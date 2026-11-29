@@ -28,13 +28,33 @@ printf 'GPU\\n'; \
 command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null || true";
 
 /// Throttled sampler holding the most recent pressure reading per machine.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PressureSampler {
+    enabled: bool,
     last_probe_ms: Option<u64>,
     cached: BTreeMap<String, HostPressure>,
 }
 
+impl Default for PressureSampler {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            last_probe_ms: None,
+            cached: BTreeMap::new(),
+        }
+    }
+}
+
 impl PressureSampler {
+    /// Enable or disable host resource probing.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.cached.clear();
+            self.last_probe_ms = None;
+        }
+    }
+
     /// Sample enrolled machines if the probe cadence elapsed, returning the
     /// latest observed pressure map. Probe failures never stall dispatch.
     pub fn sample(
@@ -43,6 +63,9 @@ impl PressureSampler {
         inventory: &HerdrInventory,
         now_ms: u64,
     ) -> BTreeMap<String, HostPressure> {
+        if !self.enabled {
+            return BTreeMap::new();
+        }
         if let Some(last) = self.last_probe_ms
             && now_ms.saturating_sub(last) < PRESSURE_PROBE_INTERVAL_MS
         {

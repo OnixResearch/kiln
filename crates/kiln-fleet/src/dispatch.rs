@@ -150,6 +150,13 @@ impl Dispatcher {
         })
     }
 
+    /// Enable or disable live host `/proc` and SSH resource pressure sampling.
+    /// Enabled by default in production; hermetic dispatch tests disable it so
+    /// builder machine load cannot make deterministic tests flaky.
+    pub fn set_pressure_sampling_enabled(&mut self, enabled: bool) {
+        self.pressure_sampler.set_enabled(enabled);
+    }
+
     /// Tick forever on the configured cadence.
     pub fn run(mut self) {
         let tick = Duration::from_millis(self.service.config.policy.tick_ms);
@@ -1995,7 +2002,7 @@ mod tests {
                 (
                     "aspen1".into(),
                     kiln_adapter_herdr::HostPressure {
-                        cpu_permille: 920,
+                        cpu_permille: 980,
                         memory_permille: 500,
                         gpu_permille: None,
                         observed_at_ms: now_ms,

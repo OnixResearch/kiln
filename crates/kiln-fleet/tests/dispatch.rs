@@ -311,7 +311,8 @@ fn fleet(real: bool) -> TestResult<Fleet> {
     }
     lattice.priority = 9;
     store.admit(&lattice, None)?;
-    let dispatcher = Dispatcher::new(Arc::clone(&service))?;
+    let mut dispatcher = Dispatcher::new(Arc::clone(&service))?;
+    dispatcher.set_pressure_sampling_enabled(false);
     Ok(Fleet {
         _directory: directory,
         root,
@@ -362,6 +363,7 @@ fn move_fixture(
         }));
     fs::write(inventory_path, serde_json::to_vec(&inventory)?)?;
     fleet.dispatcher = Dispatcher::new(Arc::clone(&fleet.service))?;
+    fleet.dispatcher.set_pressure_sampling_enabled(false);
     Ok((
         fleet,
         kiln_core::fleet::placement::MoveRequest {
@@ -866,6 +868,7 @@ fn split_fixture(
         }));
     fs::write(inventory_path, serde_json::to_vec(&inventory)?)?;
     fleet.dispatcher = Dispatcher::new(Arc::clone(&fleet.service))?;
+    fleet.dispatcher.set_pressure_sampling_enabled(false);
     let mut store = fleet.service.store.open_coordinator()?;
     let mut other = fleet.work.clone();
     other.title = "Second split unit".into();
@@ -1101,7 +1104,9 @@ impl Fleet {
         let service = Arc::new(Service::new(FleetConfig::from_json(&serde_json::to_vec(
             &document,
         )?)?)?);
-        Ok(Dispatcher::new(service)?)
+        let mut dispatcher = Dispatcher::new(service)?;
+        dispatcher.set_pressure_sampling_enabled(false);
+        Ok(dispatcher)
     }
 
     fn handoff(&self, machine: &str, attempt: &str, fence: u64, commit: &str) -> u16 {

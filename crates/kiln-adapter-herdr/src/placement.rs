@@ -20,12 +20,12 @@ pub const ATTEMPT_SHORT_HEX: usize = 12;
 pub const MAX_AGENT_NAME_BYTES: usize = 32;
 /// Maximum permille bound for normalized resource utilization (`100.0%`).
 pub const MAX_PRESSURE_PERMILLE: u16 = 1_000;
-/// Default hard CPU load-per-core ceiling (`85.0%`) above which a host refuses new placement.
-pub const DEFAULT_MAX_CPU_PERMILLE: u16 = 850;
-/// Default hard memory ceiling (`90.0%`) above which a host refuses new placement.
-pub const DEFAULT_MAX_MEMORY_PERMILLE: u16 = 900;
-/// Default hard GPU utilization/VRAM ceiling (`90.0%`) above which a host refuses new placement.
-pub const DEFAULT_MAX_GPU_PERMILLE: u16 = 900;
+/// Default hard CPU load-per-core ceiling (`95.0%`) above which a host refuses new placement.
+pub const DEFAULT_MAX_CPU_PERMILLE: u16 = 950;
+/// Default hard memory ceiling (`95.0%`) above which a host refuses new placement.
+pub const DEFAULT_MAX_MEMORY_PERMILLE: u16 = 950;
+/// Default hard GPU utilization/VRAM ceiling (`95.0%`) above which a host refuses new placement.
+pub const DEFAULT_MAX_GPU_PERMILLE: u16 = 950;
 /// Default freshness window for host pressure readings (`60s`).
 pub const DEFAULT_PRESSURE_TTL_MS: u64 = 60_000;
 /// Maximum tolerated forward clock skew for host pressure timestamps (`5s`).
@@ -962,7 +962,7 @@ mod tests {
             Some("aspen2".to_owned())
         );
 
-        // aspen1 has 0 agents but exceeds CPU ceiling (920 > 850); aspen2 has 1 agent & cool -> aspen2 wins.
+        // aspen1 has 0 agents but exceeds CPU ceiling (970 > 950); aspen2 has 1 agent & cool -> aspen2 wins.
         let mut occ_ceil = available(&[
             ("aspen1", &[]),
             ("aspen2", &[(AgentKind::Omp, 1)]),
@@ -970,7 +970,7 @@ mod tests {
         ]);
         occ_ceil
             .pressure
-            .insert("aspen1".to_owned(), pressure(920, 400, None, now));
+            .insert("aspen1".to_owned(), pressure(970, 400, None, now));
         occ_ceil
             .pressure
             .insert("aspen2".to_owned(), pressure(200, 200, None, now));
@@ -979,10 +979,10 @@ mod tests {
             Some("aspen2".to_owned())
         );
 
-        // GPU ceiling saturation on aspen2 leaves no valid host -> fail closed (None).
+        // GPU ceiling saturation on aspen2 (980 > 950) leaves no valid host -> fail closed (None).
         occ_ceil
             .pressure
-            .insert("aspen2".to_owned(), pressure(200, 200, Some(950), now));
+            .insert("aspen2".to_owned(), pressure(200, 200, Some(980), now));
         assert_eq!(
             place_with_policy(&inv, &occ_ceil, &[AgentKind::Omp], now, &policy),
             None
@@ -1049,7 +1049,7 @@ mod tests {
 
         // 2. Overloaded current host triggers mandatory rebalance.
         occ.pressure
-            .insert("aspen1".to_owned(), pressure(950, 500, None, now));
+            .insert("aspen1".to_owned(), pressure(980, 500, None, now));
         occ.pressure
             .insert("aspen2".to_owned(), pressure(250, 250, None, now));
         let decision = evaluate_queued_rebalance(
