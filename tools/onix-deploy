@@ -206,7 +206,11 @@ def build_nix_copy_cmd(ssh_dest: str, target_path: str) -> list[str]:
 
 
 def build_prev_gen_script() -> str:
-    return "set -eu\nreadlink -f /nix/var/nix/profiles/system\n"
+    return (
+        "set -eu\n"
+        "readlink -f /nix/var/nix/profiles/system\n"
+        "systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print \"PRE_FAILED:\" $1}' || true\n"
+    )
 
 
 def build_switch_script(target_path: str) -> str:
@@ -229,7 +233,7 @@ def build_rollback_script(prev_gen: str) -> str:
     )
 
 
-def build_smoke_script(host: str) -> str:
+def build_smoke_script(host: str, ignore_failed: tuple[str, ...] = ()) -> str:
     lines = ["set -eu"]
     if host == "britton-desktop":
         lines.extend(
@@ -246,15 +250,34 @@ def build_smoke_script(host: str) -> str:
                 '"$SMOKE_BIN"',
             ]
         )
+    ignore_list = " ".join(shlex.quote(u) for u in ignore_failed)
     lines.extend(
         [
-            'FAILED="$(systemctl --failed --no-legend || true)"',
+            'FAILED="$(systemctl --failed --no-legend --plain || true)"',
+            'NEW_FAILED=""',
             'if [ -n "$FAILED" ]; then',
+            '  while IFS= read -r line; do',
+            '    [ -n "$line" ] || continue',
+            '    unit="$(printf "%s\\n" "$line" | awk \'{print $1}\')"',
+            "    ignored=0",
+            f"    for pre in {ignore_list}; do",
+            '      if [ "$unit" = "$pre" ]; then ignored=1; break; fi',
+            "    done",
+            '    if [ "$ignored" -eq 1 ]; then',
+            '      printf "WARN pre-existing failed unit: %s\\n" "$line"',
+            "    else",
+            '      NEW_FAILED="${NEW_FAILED}${line}\n"',
+            "    fi",
+            "  done <<EOF_FAILED",
+            "$FAILED",
+            "EOF_FAILED",
+            "fi",
+            'if [ -n "$NEW_FAILED" ]; then',
             '  echo "ERROR: failed systemd units detected:" >&2',
-            '  printf "%s\\n" "$FAILED" >&2',
+            '  printf "%b" "$NEW_FAILED" >&2',
             "  exit 1",
             "fi",
-            'echo "OK   systemctl --failed is empty"',
+            'echo "OK   no new failed systemd units"',
         ]
     )
     if host != "britton-desktop":
@@ -580,6 +603,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=f"onix-deploy-{os.getpid()}",
         help="Agent session identifier recorded on the Kiln claim",
     )
+    parser.add_argument(
+        "--ssh-target",
+        default=None,
+        help="Override SSH destination (e.g. root@100.108.13.4) while keeping <host> for flake/claim/smoke identity",
+    )
     return parser.parse_args(argv)
 
 
@@ -619,6 +647,16 @@ def main(
         return exc.exit_code
 
     ssh_dest, is_local = ssh_destination(host, local_hostname=local_hostname)
+    if args.ssh_target:
+        raw_target = args.ssh_target.strip()
+        if not raw_target or any(ch.isspace() or _is_control_char(ch) for ch in raw_target):
+            msg = f"invalid --ssh-target: {args.ssh_target!r}"
+            err.write(f"ERROR: {msg}\n")
+            err.flush()
+            _emit_osc(err, osc_enabled, "error", msg)
+            return 2
+        ssh_dest = raw_target
+        is_local = raw_target in {"localhost", "root@localhost"}
 
     if args.smoke_only:
         _emit_osc(err, osc_enabled, "working", f"smoke-check {host}")
@@ -760,10 +798,22 @@ def main(
                 f"failed to capture PREV_GEN on {ssh_dest} (exit {prev_res.returncode})",
                 exit_code=prev_res.returncode or 1,
             )
-        prev_gen = prev_res.stdout.strip()
+        prev_lines = [ln.strip() for ln in prev_res.stdout.splitlines() if ln.strip()]
+        prev_gen = prev_lines[0] if prev_lines else ""
+        pre_failed = tuple(
+            sorted(
+                {
+                    ln[len("PRE_FAILED:") :].strip()
+                    for ln in prev_lines[1:]
+                    if ln.startswith("PRE_FAILED:") and ln[len("PRE_FAILED:") :].strip()
+                }
+            )
+        )
         if not prev_gen.startswith("/nix/store/"):
-            raise DeployError(f"unexpected PREV_GEN path on {ssh_dest}: {prev_gen!r}")
+            raise DeployError(f"unexpected PREV_GEN path on {ssh_dest}: {prev_res.stdout!r}")
         out.write(f"PREV_GEN {prev_gen}\n")
+        if pre_failed:
+            out.write(f"PRE_FAILED {', '.join(pre_failed)}\n")
         out.flush()
 
         # 4. Activate target generation
@@ -779,7 +829,10 @@ def main(
         # 5. Canary smoke gate + auto-rollback
         if not args.skip_smoke:
             smoke_res = _run_ssh_script(
-                runner, ssh_dest, build_smoke_script(host), stream_to=(out, err)
+                runner,
+                ssh_dest,
+                build_smoke_script(host, ignore_failed=pre_failed),
+                stream_to=(out, err),
             )
             if smoke_res.returncode != 0:
                 err.write(

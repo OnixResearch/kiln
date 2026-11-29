@@ -579,6 +579,35 @@ class OnixDeployTests(unittest.TestCase):
             self.assertEqual(len(runner2.calls), 1)
             self.assertEqual(runner2.calls[0][0], ["ssh", "-o", "BatchMode=yes", "root@localhost", "sh", "-s"])
 
+    def test_ssh_target_override_valid_and_invalid(self) -> None:
+        runner = FakeRunner()
+        out, err = io.StringIO(), io.StringIO()
+        rc = onix_deploy.main(
+            ["aspen3", "--smoke-only", "--ssh-target", "root@100.108.13.4"],
+            runner=runner,
+            stdout=out,
+            stderr=err,
+            local_hostname="britton-desktop",
+            install_signals=False,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            runner.calls[0][0],
+            ["ssh", "-o", "BatchMode=yes", "root@100.108.13.4", "sh", "-s"],
+        )
+
+        out_bad, err_bad = io.StringIO(), io.StringIO()
+        rc_bad = onix_deploy.main(
+            ["aspen3", "--smoke-only", "--ssh-target", "root@100.108.13.4 bad"],
+            runner=FakeRunner(),
+            stdout=out_bad,
+            stderr=err_bad,
+            local_hostname="britton-desktop",
+            install_signals=False,
+        )
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("invalid --ssh-target", err_bad.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
