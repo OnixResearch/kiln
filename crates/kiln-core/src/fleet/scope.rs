@@ -73,6 +73,18 @@ impl FleetScope {
         format!("{} {}", self.target_text(), self.path_text())
     }
 
+    /// True when this scope covers the entire repository (`.`) or machine (`system`).
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.path == ScopePath::Whole
+    }
+
+    /// True when this scope covers an entire machine (`<machine> system`).
+    #[must_use]
+    pub fn is_whole_machine(&self) -> bool {
+        matches!(self.target, FleetTarget::Machine(_)) && self.path == ScopePath::Whole
+    }
+
     /// Revalidate a scope that may have arrived through serde: it must be the
     /// exact normalized form [`parse_scope`] produces.
     ///
@@ -289,7 +301,7 @@ fn machine_path(path: &str) -> CoreResult<ScopePath> {
     if let Some(relative) = path.strip_prefix('/') {
         let trimmed = relative.trim_end_matches('/');
         if trimmed.is_empty() {
-            return Ok(ScopePath::Path("/".to_string()));
+            return Ok(ScopePath::Whole);
         }
         if !segments_admitted(trimmed) {
             return Err(refusal(
@@ -380,7 +392,9 @@ mod tests {
             &scope("aspen3 /var"),
             &scope("aspen3 /var/lib/kiln")
         ));
+        assert_eq!(scope("aspen3 /"), whole);
         assert!(overlaps(&scope("aspen3 /"), &scope("aspen3 /etc")));
+        assert!(overlaps(&scope("aspen3 /"), &scope("aspen3 kiln.service")));
         assert!(!overlaps(&scope("aspen3 /var"), &scope("aspen3 /variable")));
         assert!(!overlaps(
             &scope("aspen3 kiln"),

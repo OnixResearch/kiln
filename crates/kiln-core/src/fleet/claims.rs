@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
 
-use super::scope::{ClaimVerb, FleetScope, overlaps, scope_subject};
+use super::scope::{ClaimVerb, FleetScope, contains_scope, overlaps, scope_subject};
 use super::{bounded_line, bounded_token, content_identity, push_field, refusal};
 use crate::implementation::swarm::{
     FleetClaimBodyFacts, FleetReleaseBodyFacts, FleetSignature, MAX_MESSAGE_ID_BYTES,
@@ -24,11 +24,36 @@ use crate::types::{ContentId, CoreResult, Diagnostic};
 
 pub const FLEET_CLAIM_SCHEMA: &str = "kiln.fleet-claim.v1";
 pub const MS_PER_MINUTE: u64 = 60 * 1_000;
-pub const DEFAULT_CLAIM_LEASE_MS: u64 = 4 * 60 * MS_PER_MINUTE;
+pub const DEFAULT_CLAIM_LEASE_MS: u64 = 60 * MS_PER_MINUTE;
 pub const MIN_CLAIM_LEASE_MS: u64 = MS_PER_MINUTE;
-pub const MAX_CLAIM_LEASE_MS: u64 = 24 * 60 * MS_PER_MINUTE;
+pub const MAX_CLAIM_LEASE_MS: u64 = 4 * 60 * MS_PER_MINUTE;
+/// Whole-machine (`<machine> system`) deploy locks are capped at 30 minutes;
+/// active deploys renew via `Renew` instead of parking on a host all day.
+pub const MAX_WHOLE_MACHINE_LEASE_MS: u64 = 30 * MS_PER_MINUTE;
 pub const MAX_OPEN_FLEET_CLAIMS: usize = 256;
+/// Maximum simultaneous live claims one agent session may hold.
+pub const MAX_OPEN_CLAIMS_PER_HOLDER: usize = 6;
+/// Maximum simultaneous whole-target (`.` or `system`) live claims per holder.
+pub const MAX_WHOLE_CLAIMS_PER_HOLDER: usize = 2;
+/// Maximum simultaneous whole-machine (`<machine> system`) live claims per holder.
+pub const MAX_WHOLE_MACHINE_CLAIMS_PER_HOLDER: usize = 1;
 pub const MAX_PURPOSE_BYTES: usize = 256;
+
+/// Maximum permitted lease duration for `scope`.
+#[must_use]
+pub fn max_lease_for(scope: &FleetScope) -> u64 {
+    if scope.is_whole_machine() {
+        MAX_WHOLE_MACHINE_LEASE_MS
+    } else {
+        MAX_CLAIM_LEASE_MS
+    }
+}
+
+/// Default lease duration for `scope` (clamped to [`max_lease_for`]).
+#[must_use]
+pub fn default_lease_for(scope: &FleetScope) -> u64 {
+    DEFAULT_CLAIM_LEASE_MS.min(max_lease_for(scope))
+}
 pub const MAX_RELEASE_NOTE_BYTES: usize = 256;
 /// Bound for each of a holder's tool, host and session fields.
 pub const MAX_AGENT_FIELD_BYTES: usize = 64;
@@ -182,6 +207,21 @@ pub enum ClaimCommand {
         fence: u64,
         note: String,
     },
+    /// Atomically widen an open, non-attempt-bound claim to a strictly
+    /// containing scope without dropping the caller's lock on conflict.
+    Widen {
+        identity: ContentId,
+        fence: u64,
+        new_scope: FleetScope,
+        lease_ms: u64,
+    },
+    /// Atomically narrow an open, non-attempt-bound claim to a strictly
+    /// contained scope, freeing unused paths and whole-claim quota immediately.
+    Narrow {
+        identity: ContentId,
+        fence: u64,
+        new_scope: FleetScope,
+    },
     Sweep,
     MirrorObserved {
         identity: ContentId,
@@ -244,6 +284,8 @@ pub enum ClaimOutcome {
     Existing(FleetClaim),
     Renewed(FleetClaim),
     Released(FleetClaim),
+    Widened(FleetClaim),
+    Narrowed(FleetClaim),
     Swept(Vec<ContentId>),
     Recorded,
     Conflict(ClaimConflict),
@@ -309,6 +351,17 @@ pub fn decide(
             fence,
             note,
         } => release(registry, &identity, fence, note, context),
+        ClaimCommand::Widen {
+            identity,
+            fence,
+            new_scope,
+            lease_ms,
+        } => widen(registry, &identity, fence, new_scope, lease_ms, context),
+        ClaimCommand::Narrow {
+            identity,
+            fence,
+            new_scope,
+        } => narrow(registry, &identity, fence, new_scope, context),
         ClaimCommand::Sweep => sweep(registry, context),
         ClaimCommand::MirrorObserved {
             identity,
@@ -389,18 +442,34 @@ fn acquire(
             "purpose is empty, oversized or contains a control character",
         ));
     }
-    admit_lease(request.lease_ms)?;
+    admit_lease_for(&request.scope, request.lease_ms)?;
     if let Some(attempt) = &request.attempt {
         attempt.validate()?;
     }
-    if let Some(existing) = registry
-        .live(now_ms)
-        .find(|claim| claim.holder == request.holder && claim.scope == request.scope)
-    {
+    // Subsumption idempotency: if the same holder already covers `request.scope`,
+    // return the covering claim rather than minting a redundant narrower fence.
+    if let Some(existing) = registry.live(now_ms).find(|claim| {
+        claim.holder == request.holder && contains_scope(&claim.scope, &request.scope)
+    }) {
         return Ok((
             registry.clone(),
             ClaimOutcome::Existing(existing.clone()),
             Vec::new(),
+        ));
+    }
+    // Anti-overclaim: refuse silent widening over the holder's own narrower claim.
+    if let Some(existing) = registry
+        .live(now_ms)
+        .find(|claim| claim.holder == request.holder && overlaps(&claim.scope, &request.scope))
+    {
+        return Err(refusal(
+            "fleet_claim_overclaim",
+            "scope",
+            &format!(
+                "holder already holds narrower overlapping claim {} (fence {}); acquire a disjoint path or use explicit Widen",
+                existing.scope.text(),
+                existing.fence
+            ),
         ));
     }
     if let Some(conflict) = conflict(registry, &request, context) {
@@ -410,6 +479,7 @@ fn acquire(
             Vec::new(),
         ));
     }
+    admit_holder_bounds(registry, &request.holder, &request.scope, None, now_ms)?;
     if registry.live(now_ms).count() >= MAX_OPEN_FLEET_CLAIMS {
         return Err(refusal(
             "fleet_claim_limit",
@@ -506,8 +576,8 @@ fn renew(
     lease_ms: u64,
     now_ms: u64,
 ) -> CoreResult<Decided> {
-    admit_lease(lease_ms)?;
     let claim = current_claim(registry, identity, fence)?;
+    admit_lease_for(&claim.scope, lease_ms)?;
     if claim.expires_ms <= now_ms {
         return Err(stale("claim lease has already expired"));
     }
@@ -522,6 +592,206 @@ fn renew(
     let mut next = registry.clone();
     next.claims.insert(identity.clone(), renewed.clone());
     Ok((next, ClaimOutcome::Renewed(renewed), Vec::new()))
+}
+
+fn widen(
+    registry: &FleetClaimRegistry,
+    identity: &ContentId,
+    fence: u64,
+    new_scope: FleetScope,
+    lease_ms: u64,
+    context: &ClaimContext<'_>,
+) -> CoreResult<Decided> {
+    let now_ms = context.now_ms;
+    new_scope.validate()?;
+    let old = current_claim(registry, identity, fence)?;
+    if old.expires_ms <= now_ms {
+        return Err(stale("claim lease has already expired"));
+    }
+    if old.attempt.is_some() {
+        return Err(refusal(
+            "fleet_claim_attempt_bound",
+            "identity",
+            "attempt-bound claims cannot be widened past their frozen permitted paths",
+        ));
+    }
+    if !contains_scope(&new_scope, &old.scope) || new_scope == old.scope {
+        return Err(refusal(
+            "fleet_claim_widen",
+            "new_scope",
+            "widen requires a new scope that strictly contains the existing scope",
+        ));
+    }
+    admit_lease_for(&new_scope, lease_ms)?;
+
+    // Check conflicts against other holders, active attempts, and foreign claims
+    // BEFORE mutating so the caller never drops its existing lock on conflict.
+    let probe = Acquisition {
+        scope: new_scope.clone(),
+        holder: old.holder.clone(),
+        purpose: old.purpose.clone(),
+        lease_ms,
+        attempt: None,
+    };
+    if let Some(found) = conflict(registry, &probe, context) {
+        return Ok((registry.clone(), ClaimOutcome::Conflict(found), Vec::new()));
+    }
+    if let Some(sibling) = registry.live(now_ms).find(|claim| {
+        claim.identity != *identity
+            && claim.holder == old.holder
+            && overlaps(&claim.scope, &new_scope)
+    }) {
+        return Err(refusal(
+            "fleet_claim_overclaim",
+            "new_scope",
+            &format!(
+                "widened scope overlaps holder's sibling claim {} (fence {}); release sibling first",
+                sibling.scope.text(),
+                sibling.fence
+            ),
+        ));
+    }
+    admit_holder_bounds(registry, &old.holder, &new_scope, Some(identity), now_ms)?;
+
+    let new_fence = registry.next_fence;
+    let next_fence = new_fence.checked_add(1).ok_or_else(|| {
+        refusal(
+            "fleet_claim_fence",
+            "next_fence",
+            "fleet claim fences are exhausted",
+        )
+    })?;
+    let expires_ms = now_ms.checked_add(lease_ms).ok_or_else(|| {
+        refusal(
+            "fleet_claim_lease",
+            "lease_ms",
+            "claim lease overflows the clock",
+        )
+    })?;
+    let new_identity = claim_identity(&new_scope, &old.holder, now_ms, new_fence)?;
+    if registry.claims.contains_key(&new_identity) {
+        return Err(refusal(
+            "fleet_claim_identity",
+            "claim.identity",
+            "claim identity already exists",
+        ));
+    }
+
+    let mut retired = old.clone();
+    retired.state = ClaimState::Released {
+        at_ms: now_ms,
+        note: format!("widened to {} (fence {new_fence})", new_scope.text()),
+    };
+    retired.release_mirror = MirrorStatus::Pending;
+
+    let replacement = FleetClaim {
+        identity: new_identity.clone(),
+        scope: new_scope,
+        holder: old.holder.clone(),
+        purpose: old.purpose.clone(),
+        fence: new_fence,
+        initial_fence: Some(new_fence),
+        granted_ms: now_ms,
+        expires_ms,
+        state: ClaimState::Open,
+        attempt: None,
+        claim_mirror: MirrorStatus::Pending,
+        release_mirror: MirrorStatus::Pending,
+    };
+
+    let mut effects = Vec::new();
+    if let Some(rel) = release_effect(&retired, context.coordinator)? {
+        effects.push(rel);
+    }
+    effects.push(claim_effect(&replacement, context.coordinator)?);
+
+    let mut next = registry.clone();
+    next.next_fence = next_fence;
+    next.claims.insert(identity.clone(), retired);
+    next.claims.insert(new_identity, replacement.clone());
+    Ok((next, ClaimOutcome::Widened(replacement), effects))
+}
+
+fn narrow(
+    registry: &FleetClaimRegistry,
+    identity: &ContentId,
+    fence: u64,
+    new_scope: FleetScope,
+    context: &ClaimContext<'_>,
+) -> CoreResult<Decided> {
+    let now_ms = context.now_ms;
+    new_scope.validate()?;
+    let old = current_claim(registry, identity, fence)?;
+    if old.expires_ms <= now_ms {
+        return Err(stale("claim lease has already expired"));
+    }
+    if old.attempt.is_some() {
+        return Err(refusal(
+            "fleet_claim_attempt_bound",
+            "identity",
+            "attempt-bound claims cannot be narrowed away from their frozen permitted paths",
+        ));
+    }
+    if !contains_scope(&old.scope, &new_scope) || new_scope == old.scope {
+        return Err(refusal(
+            "fleet_claim_narrow",
+            "new_scope",
+            "narrow requires a new scope strictly contained within the existing scope",
+        ));
+    }
+
+    let new_fence = registry.next_fence;
+    let next_fence = new_fence.checked_add(1).ok_or_else(|| {
+        refusal(
+            "fleet_claim_fence",
+            "next_fence",
+            "fleet claim fences are exhausted",
+        )
+    })?;
+    let max_expires = now_ms.saturating_add(max_lease_for(&new_scope));
+    let expires_ms = old.expires_ms.min(max_expires);
+    let new_identity = claim_identity(&new_scope, &old.holder, now_ms, new_fence)?;
+    if registry.claims.contains_key(&new_identity) {
+        return Err(refusal(
+            "fleet_claim_identity",
+            "claim.identity",
+            "claim identity already exists",
+        ));
+    }
+
+    let mut retired = old.clone();
+    retired.state = ClaimState::Released {
+        at_ms: now_ms,
+        note: format!("narrowed to {} (fence {new_fence})", new_scope.text()),
+    };
+    retired.release_mirror = MirrorStatus::Pending;
+
+    let replacement = FleetClaim {
+        identity: new_identity.clone(),
+        scope: new_scope,
+        holder: old.holder.clone(),
+        purpose: old.purpose.clone(),
+        fence: new_fence,
+        initial_fence: Some(new_fence),
+        granted_ms: now_ms,
+        expires_ms,
+        state: ClaimState::Open,
+        attempt: None,
+        claim_mirror: MirrorStatus::Pending,
+        release_mirror: MirrorStatus::Pending,
+    };
+
+    let mut effects = Vec::new();
+    if let Some(rel) = release_effect(&retired, context.coordinator)? {
+        effects.push(rel);
+    }
+    effects.push(claim_effect(&replacement, context.coordinator)?);
+
+    let mut next = registry.clone();
+    next.next_fence = next_fence;
+    next.claims.insert(identity.clone(), retired);
+    next.claims.insert(new_identity, replacement.clone());
+    Ok((next, ClaimOutcome::Narrowed(replacement), effects))
 }
 
 fn release(
@@ -656,12 +926,62 @@ fn current_claim<'a>(
     Ok(claim)
 }
 
-fn admit_lease(lease_ms: u64) -> CoreResult<()> {
-    if !(MIN_CLAIM_LEASE_MS..=MAX_CLAIM_LEASE_MS).contains(&lease_ms) {
+fn admit_lease_for(scope: &FleetScope, lease_ms: u64) -> CoreResult<()> {
+    let maximum = max_lease_for(scope);
+    if !(MIN_CLAIM_LEASE_MS..=maximum).contains(&lease_ms) {
         return Err(refusal(
             "fleet_claim_lease",
             "lease_ms",
-            "claim lease is outside its bounds",
+            &format!(
+                "claim lease is outside its bounds ({}..={} minutes)",
+                MIN_CLAIM_LEASE_MS / MS_PER_MINUTE,
+                maximum / MS_PER_MINUTE
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn admit_holder_bounds(
+    registry: &FleetClaimRegistry,
+    holder: &FleetAgent,
+    scope: &FleetScope,
+    replacing: Option<&ContentId>,
+    now_ms: u64,
+) -> CoreResult<()> {
+    let mut total = 0usize;
+    let mut whole = 0usize;
+    let mut whole_machine = 0usize;
+    for claim in registry.live(now_ms) {
+        if claim.holder == *holder && replacing != Some(&claim.identity) {
+            total += 1;
+            if claim.scope.is_whole() {
+                whole += 1;
+            }
+            if claim.scope.is_whole_machine() {
+                whole_machine += 1;
+            }
+        }
+    }
+    if total >= MAX_OPEN_CLAIMS_PER_HOLDER {
+        return Err(refusal(
+            "fleet_claim_holder_limit",
+            "holder",
+            "holder reached maximum simultaneous open claims",
+        ));
+    }
+    if scope.is_whole() && whole >= MAX_WHOLE_CLAIMS_PER_HOLDER {
+        return Err(refusal(
+            "fleet_claim_holder_limit",
+            "scope",
+            "holder reached maximum simultaneous whole-target claims; use narrower paths",
+        ));
+    }
+    if scope.is_whole_machine() && whole_machine >= MAX_WHOLE_MACHINE_CLAIMS_PER_HOLDER {
+        return Err(refusal(
+            "fleet_claim_holder_limit",
+            "scope",
+            "holder already holds one whole-machine deploy claim; release it before claiming another host",
         ));
     }
     Ok(())

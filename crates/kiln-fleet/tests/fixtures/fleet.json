@@ -54,8 +54,8 @@
   "policy": {
     "attempt_lease_ms": 3600000,
     "blocked_decision_after_ms": 300000,
-    "claim_lease_ms": 14400000,
-    "max_claim_lease_ms": 86400000,
+    "claim_lease_ms": 3600000,
+    "max_claim_lease_ms": 14400000,
     "max_nudges": 2,
     "nudge_after_ms": 600000,
     "renew_before_ms": 600000,

@@ -173,8 +173,8 @@ let Policy = {
   blocked_decision_after_ms | Number | Positive | default = 300000,
   nudge_after_ms | Number | Positive | default = 600000,
   max_nudges | Number | Count | default = 2,
-  claim_lease_ms | Number | Positive | default = 14400000,
-  max_claim_lease_ms | Number | Positive | default = 86400000,
+  claim_lease_ms | Number | Positive | default = 3600000,
+  max_claim_lease_ms | Number | Positive | default = 14400000,
   stale_observation_after_ms | Number | Count | default = 900000,
   stale_keep_waiting_leases | Number | Positive | default = 2,
 }

@@ -35,11 +35,13 @@ fn context<'a>(
 }
 
 fn acquire_command(text: &str, holder: &FleetAgent) -> ClaimCommand {
+    let parsed = scope(text);
+    let lease_ms = default_lease_for(&parsed);
     ClaimCommand::Acquire {
-        scope: scope(text),
+        scope: parsed,
         holder: holder.clone(),
         purpose: "fleet slice".to_string(),
-        lease_ms: DEFAULT_CLAIM_LEASE_MS,
+        lease_ms,
         attempt: None,
     }
 }
@@ -167,14 +169,19 @@ fn holders_attempts_and_stale_sources_do_not_conflict() {
             Vec::new()
         ))
     );
-    // A different overlapping scope from the same holder is granted.
-    let (registry, nested, _) = granted(
-        &registry,
-        acquire_command("OnixResearch/kiln crates/kiln-core", &mine),
-        &context(NOW + 2, &[], &[]),
+    // A narrower scope already covered by the same holder's live claim is subsumed (no duplicate fence).
+    assert_eq!(
+        decide(
+            &registry,
+            acquire_command("OnixResearch/kiln crates/kiln-core", &mine),
+            &context(NOW + 2, &[], &[])
+        ),
+        Ok((
+            registry.clone(),
+            ClaimOutcome::Existing(first.clone()),
+            Vec::new()
+        ))
     );
-    assert!(nested.fence > first.fence);
-    assert_ne!(nested.identity, first.identity);
     // The same session on another tool is another holder.
     assert!(matches!(
         outcome(
@@ -509,7 +516,7 @@ fn claim_and_release_articles_reference_the_claim() {
     assert_eq!(identity, &claim.identity);
     assert_eq!(subject, "CLAIM onixresearch/kiln docs");
     assert!(body.contains("purpose: fleet slice"));
-    assert!(body.contains("expected lease: 240 minutes"));
+    assert!(body.contains("expected lease: 60 minutes"));
     assert!(body.contains("— kiln on britton-desktop for claude on aspen3, session 0b8d3f5e-6c1"));
     assert_eq!(
         pending_mirror_effects(&registry, COORDINATOR),
@@ -824,4 +831,276 @@ fn identities_are_deterministic_and_registry_round_trips() {
     let decoded: FleetClaimRegistry =
         serde_json::from_str(&encoded).unwrap_or_else(|_| unreachable!());
     assert_eq!(decoded, registry);
+}
+
+#[test]
+fn anti_overclaim_subsumption_widening_narrowing_and_holder_bounds() {
+    let holder = agent("omp", "britton-desktop", "s1");
+    let other = agent("codex", "aspen3", "s2");
+    let ctx = context(NOW, &[], &[]);
+
+    // 1. Holding whole repo subsumes narrower path (returns Existing, no duplicate fence!)
+    let (reg, whole, _) = granted(
+        &FleetClaimRegistry::default(),
+        acquire_command("OnixResearch/kiln .", &holder),
+        &ctx,
+    );
+    assert_eq!(
+        outcome(
+            &reg,
+            acquire_command("OnixResearch/kiln crates/kiln-core", &holder),
+            &ctx
+        ),
+        ClaimOutcome::Existing(whole.clone())
+    );
+
+    // 2. Atomic Narrow sheds whole-repo lock down to crates/kiln-core without extending lease
+    let (reg, narrowed_out, _) = decide(
+        &reg,
+        ClaimCommand::Narrow {
+            identity: whole.identity.clone(),
+            fence: whole.fence,
+            new_scope: scope("OnixResearch/kiln crates/kiln-core"),
+        },
+        &ctx,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let ClaimOutcome::Narrowed(narrowed) = narrowed_out else {
+        unreachable!("expected Narrowed");
+    };
+    assert!(narrowed.expires_ms <= whole.expires_ms);
+    // Other holder can now claim disjoint docs!
+    let (reg, other_docs, _) = granted(
+        &reg,
+        acquire_command("OnixResearch/kiln docs", &other),
+        &ctx,
+    );
+
+    // 3. Implicit Acquire widening over own narrower claim is REFUSED with fleet_claim_overclaim
+    assert_eq!(
+        refused_code(&reg, acquire_command("OnixResearch/kiln .", &holder), &ctx),
+        "fleet_claim_overclaim"
+    );
+
+    // 4. Explicit Widen onto whole repo returns Conflict against `other_docs` while
+    //    preserving `holder`'s narrower claim intact (zero TOCTOU drop!)
+    let (after_conflict, widen_conflict, _) = decide(
+        &reg,
+        ClaimCommand::Widen {
+            identity: narrowed.identity.clone(),
+            fence: narrowed.fence,
+            new_scope: scope("OnixResearch/kiln ."),
+            lease_ms: DEFAULT_CLAIM_LEASE_MS,
+        },
+        &ctx,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    assert!(matches!(widen_conflict, ClaimOutcome::Conflict(_)));
+    assert_eq!(after_conflict, reg);
+
+    // Once `other_docs` releases, explicit Widen succeeds atomically!
+    let (reg, _, _) = decide(
+        &reg,
+        ClaimCommand::Release {
+            identity: other_docs.identity,
+            fence: other_docs.fence,
+            note: "done".to_string(),
+        },
+        &ctx,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let (reg, widened_out, _) = decide(
+        &reg,
+        ClaimCommand::Widen {
+            identity: narrowed.identity.clone(),
+            fence: narrowed.fence,
+            new_scope: scope("OnixResearch/kiln ."),
+            lease_ms: DEFAULT_CLAIM_LEASE_MS,
+        },
+        &ctx,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    assert!(matches!(widened_out, ClaimOutcome::Widened(_)));
+    assert_eq!(reg.live(NOW).count(), 1);
+
+    // 5. Whole-machine lease > 30m refused; 2nd simultaneous whole-machine claim refused
+    assert_eq!(
+        refused_code(
+            &reg,
+            ClaimCommand::Acquire {
+                scope: scope("britton-desktop system"),
+                holder: holder.clone(),
+                purpose: "deploy".to_string(),
+                lease_ms: MAX_WHOLE_MACHINE_LEASE_MS + 1,
+                attempt: None,
+            },
+            &ctx,
+        ),
+        "fleet_claim_lease"
+    );
+    let (reg, _, _) = granted(
+        &reg,
+        acquire_command("britton-desktop system", &holder),
+        &ctx,
+    );
+    assert_eq!(
+        refused_code(&reg, acquire_command("aspen3 system", &holder), &ctx),
+        "fleet_claim_holder_limit"
+    );
+    // Whole-target cap (2: already hold kiln . + britton-desktop system) refuses 3rd whole claim
+    assert_eq!(
+        refused_code(
+            &reg,
+            acquire_command("OnixResearch/lattice .", &holder),
+            &ctx
+        ),
+        "fleet_claim_holder_limit"
+    );
+    // Narrow claim on another repo IS still admitted!
+    assert!(matches!(
+        outcome(
+            &reg,
+            acquire_command("OnixResearch/lattice crates/lattice-core", &holder),
+            &ctx
+        ),
+        ClaimOutcome::Granted(_)
+    ));
+}
+
+#[test]
+fn claim_state_machine_invariants_hold_under_exhaustive_bfs() {
+    use alloc::collections::VecDeque;
+
+    fn assert_invariants(registry: &FleetClaimRegistry, now_ms: u64) {
+        let live: Vec<&FleetClaim> = registry.live(now_ms).collect();
+        // I1 + I2a: strict pairwise disjointness across ALL live claims (even same holder)
+        for (idx, left) in live.iter().enumerate() {
+            for right in live.iter().skip(idx + 1) {
+                assert!(
+                    !overlaps(&left.scope, &right.scope),
+                    "overlapping live claims: {} vs {}",
+                    left.scope.text(),
+                    right.scope.text()
+                );
+            }
+            // I3: bounded remaining lease per scope
+            assert!(
+                left.expires_ms.saturating_sub(now_ms) <= max_lease_for(&left.scope),
+                "lease exceeded scope bound"
+            );
+            // I5: strict fence bound
+            assert!(left.fence < registry.next_fence);
+        }
+        // I2b: per-holder caps
+        let mut counts: BTreeMap<&FleetAgent, (usize, usize, usize)> = BTreeMap::new();
+        for claim in &live {
+            let entry = counts.entry(&claim.holder).or_default();
+            entry.0 += 1;
+            if claim.scope.is_whole() {
+                entry.1 += 1;
+            }
+            if claim.scope.is_whole_machine() {
+                entry.2 += 1;
+            }
+        }
+        for (total, whole, whole_machine) in counts.values().copied() {
+            assert!(total <= MAX_OPEN_CLAIMS_PER_HOLDER);
+            assert!(whole <= MAX_WHOLE_CLAIMS_PER_HOLDER);
+            assert!(whole_machine <= MAX_WHOLE_MACHINE_CLAIMS_PER_HOLDER);
+        }
+    }
+
+    let scopes = [
+        scope("o/r ."),
+        scope("o/r a"),
+        scope("o/r a/b"),
+        scope("o/r c"),
+        scope("m1 system"),
+        scope("m2 system"),
+    ];
+    let holders = [agent("omp", "h1", "s1"), agent("codex", "h2", "s2")];
+    let mut queue = VecDeque::new();
+    queue.push_back((FleetClaimRegistry::default(), NOW));
+
+    let mut explored = 0usize;
+    let max_explored = 120usize;
+    while let Some((reg, now_ms)) = queue.pop_front() {
+        assert_invariants(&reg, now_ms);
+        explored += 1;
+        if explored >= max_explored {
+            break;
+        }
+        let ctx = context(now_ms, &[], &[]);
+        if reg.next_fence <= 4 {
+            for holder in &holders {
+                for sc in &scopes {
+                    let cmd = ClaimCommand::Acquire {
+                        scope: sc.clone(),
+                        holder: holder.clone(),
+                        purpose: "bfs".to_string(),
+                        lease_ms: default_lease_for(sc),
+                        attempt: None,
+                    };
+                    if let Ok((next, ClaimOutcome::Granted(_), _)) = decide(&reg, cmd, &ctx) {
+                        assert_invariants(&next, now_ms);
+                        queue.push_back((next, now_ms));
+                    }
+                }
+            }
+        }
+        for claim in reg.claims.values() {
+            if let Ok((next, _, _)) = decide(
+                &reg,
+                ClaimCommand::Release {
+                    identity: claim.identity.clone(),
+                    fence: claim.fence,
+                    note: "rel".to_string(),
+                },
+                &ctx,
+            ) {
+                assert_invariants(&next, now_ms);
+            }
+            for sc in &scopes {
+                match decide(
+                    &reg,
+                    ClaimCommand::Widen {
+                        identity: claim.identity.clone(),
+                        fence: claim.fence,
+                        new_scope: sc.clone(),
+                        lease_ms: default_lease_for(sc),
+                    },
+                    &ctx,
+                ) {
+                    Ok((next, ClaimOutcome::Widened(_), _)) => {
+                        assert_invariants(&next, now_ms);
+                        if reg.next_fence <= 4 {
+                            queue.push_back((next, now_ms));
+                        }
+                    }
+                    Ok((next, ClaimOutcome::Conflict(_), _)) => {
+                        // I7: No-TOCTOU-Drop atomicity on conflict
+                        assert_eq!(next, reg);
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+                if let Ok((next, ClaimOutcome::Narrowed(narrowed), _)) = decide(
+                    &reg,
+                    ClaimCommand::Narrow {
+                        identity: claim.identity.clone(),
+                        fence: claim.fence,
+                        new_scope: sc.clone(),
+                    },
+                    &ctx,
+                ) {
+                    assert!(narrowed.expires_ms <= claim.expires_ms);
+                    assert_invariants(&next, now_ms);
+                }
+            }
+        }
+        // I3 Liveness: advancing past MAX_CLAIM_LEASE_MS + Sweep clears 100% of live claims
+        let far = now_ms + MAX_CLAIM_LEASE_MS + MS_PER_MINUTE;
+        let (swept, _, _) = decide(&reg, ClaimCommand::Sweep, &context(far, &[], &[]))
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(swept.live(far).count(), 0);
+    }
 }

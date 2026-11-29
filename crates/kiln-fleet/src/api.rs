@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 use kiln_adapter_herdr::client::{MAX_PROMPT_BYTES, codes, pane_handle};
 use kiln_adapter_herdr::{FailureClass, HerdrClient, HerdrFailure, HerdrInventory, MachineLoad};
 use kiln_core::fleet::{
-    BoardPostKind, ClaimCommand, ClaimOutcome, DEFAULT_STALE_AFTER_MS, FleetAgent, FleetSession,
-    ForeignClaim, MentionTarget, Observation, QuotaFailoverRequest, SessionState,
+    BoardPostKind, ClaimCommand, ClaimOutcome, DEFAULT_STALE_AFTER_MS, FleetAgent, FleetScope,
+    FleetSession, ForeignClaim, MentionTarget, Observation, QuotaFailoverRequest, SessionState,
     SpawnMemberRequest, SwarmEnvelope, SwarmMemberState, SwarmRole, SwarmRunConfig,
-    VerdictDecision, parse_scope_text,
+    VerdictDecision, max_lease_for, parse_scope_text,
 };
 use kiln_core::implementation::Eligibility;
 use kiln_core::types::ContentId;
@@ -192,6 +192,26 @@ struct ReleaseBody {
     fence: u64,
     #[serde(default)]
     note: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WidenBody {
+    fence: u64,
+    scope: String,
+    #[serde(default)]
+    lease_minutes: Option<u64>,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NarrowBody {
+    fence: u64,
+    scope: String,
     #[serde(default)]
     request_id: Option<String>,
 }
@@ -453,6 +473,8 @@ impl Service {
             ("POST", ["claims"]) => self.acquire(machine, &request.body, now_ms),
             ("POST", ["claims", id, "renew"]) => self.renew(machine, id, &request.body, now_ms),
             ("POST", ["claims", id, "release"]) => self.release(machine, id, &request.body, now_ms),
+            ("POST", ["claims", id, "widen"]) => self.widen(machine, id, &request.body, now_ms),
+            ("POST", ["claims", id, "narrow"]) => self.narrow(machine, id, &request.body, now_ms),
             ("GET", ["work"]) => self.work(now_ms),
             ("GET", ["attempts"]) => self.attempts(now_ms),
             ("GET", ["attempts", id, "pane"]) => self.attempt_pane(id, request.query.as_deref()),
@@ -540,7 +562,7 @@ impl Service {
                     _,
                     "members" | "board" | "verdicts" | "watchdog" | "failover" | "graph",
                 ]
-                | ["claims", _, "renew" | "release"]
+                | ["claims", _, "renew" | "release" | "widen" | "narrow"]
                 | [
                     "attempts",
                     _,
@@ -898,21 +920,23 @@ impl Service {
         }
     }
 
-    fn lease_ms(&self, minutes: Option<u64>) -> Result<u64, Response> {
+    fn lease_ms_for(&self, scope: &FleetScope, minutes: Option<u64>) -> Result<u64, Response> {
         let policy = &self.config.policy;
+        let scope_max = policy.max_claim_lease_ms.min(max_lease_for(scope));
         let Some(minutes) = minutes else {
-            return Ok(policy.claim_lease_ms);
+            return Ok(policy.claim_lease_ms.min(scope_max));
         };
         minutes
             .checked_mul(MS_PER_MINUTE)
-            .filter(|lease| *lease <= policy.max_claim_lease_ms)
+            .filter(|lease| *lease <= scope_max)
             .ok_or_else(|| {
                 Response::error(
                     400,
                     "fleet_claim_lease",
                     format!(
-                        "lease_minutes exceeds {} minutes",
-                        policy.max_claim_lease_ms / MS_PER_MINUTE
+                        "lease_minutes exceeds {} minutes for scope {}",
+                        scope_max / MS_PER_MINUTE,
+                        scope.text()
                     ),
                 )
             })
@@ -1005,7 +1029,7 @@ impl Service {
             host: machine.to_owned(),
             session: body.session,
         };
-        let lease_ms = self.lease_ms(body.lease_minutes)?;
+        let lease_ms = self.lease_ms_for(&scope, body.lease_minutes)?;
         let foreign = self.foreign(now_ms)?;
         let (outcome, _) = self
             .open("POST /v1/claims")?
@@ -1113,9 +1137,17 @@ impl Service {
         if let Some((_, _, Some(cached))) = idemp {
             return Ok(cached);
         }
-        let lease_ms = self.lease_ms(body.lease_minutes)?;
         let mut implementer = self.open("POST /v1/claims/{id}/renew")?;
         self.holder_check(&mut implementer, machine, &identity)?;
+        let claim_scope = implementer
+            .fleet_state()
+            .map_err(|error| store_error(&error))?
+            .claims
+            .claims
+            .get(&identity)
+            .map(|claim| claim.scope.clone())
+            .ok_or_else(|| Response::error(404, "fleet_claim_unknown", "no such fleet claim"))?;
+        let lease_ms = self.lease_ms_for(&claim_scope, body.lease_minutes)?;
         let (outcome, _) = implementer
             .fleet_claim(
                 ClaimCommand::Renew {
@@ -1153,6 +1185,82 @@ impl Service {
                     identity,
                     fence: body.fence,
                     note: body.note.unwrap_or_default(),
+                },
+                now_ms,
+                &self.config.machine,
+                &[],
+            )
+            .map_err(|error| store_error(&error))?;
+        let response = claim_response(outcome);
+        self.record_idempotent(idemp, &response.body)?;
+        Ok(response)
+    }
+
+    fn widen(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
+        let identity = path_identity(id)?;
+        let body: WidenBody = parse_body(body)?;
+        let new_scope = parse_scope_text(&body.scope)
+            .map_err(|error| Response::error(400, &error.code, error.message))?;
+        let idemp = self.check_idempotent(
+            "widen",
+            identity.as_str(),
+            body.request_id.as_deref(),
+            &json!({
+                "fence": body.fence,
+                "scope": new_scope.text(),
+                "lease_minutes": body.lease_minutes
+            }),
+        )?;
+        if let Some((_, _, Some(cached))) = idemp {
+            return Ok(cached);
+        }
+        let lease_ms = self.lease_ms_for(&new_scope, body.lease_minutes)?;
+        let foreign = self.foreign(now_ms)?;
+        let mut implementer = self.open("POST /v1/claims/{id}/widen")?;
+        self.holder_check(&mut implementer, machine, &identity)?;
+        let (outcome, _) = implementer
+            .fleet_claim(
+                ClaimCommand::Widen {
+                    identity,
+                    fence: body.fence,
+                    new_scope,
+                    lease_ms,
+                },
+                now_ms,
+                &self.config.machine,
+                &foreign,
+            )
+            .map_err(|error| store_error(&error))?;
+        let response = claim_response(outcome);
+        self.record_idempotent(idemp, &response.body)?;
+        Ok(response)
+    }
+
+    fn narrow(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
+        let identity = path_identity(id)?;
+        let body: NarrowBody = parse_body(body)?;
+        let new_scope = parse_scope_text(&body.scope)
+            .map_err(|error| Response::error(400, &error.code, error.message))?;
+        let idemp = self.check_idempotent(
+            "narrow",
+            identity.as_str(),
+            body.request_id.as_deref(),
+            &json!({
+                "fence": body.fence,
+                "scope": new_scope.text(),
+            }),
+        )?;
+        if let Some((_, _, Some(cached))) = idemp {
+            return Ok(cached);
+        }
+        let mut implementer = self.open("POST /v1/claims/{id}/narrow")?;
+        self.holder_check(&mut implementer, machine, &identity)?;
+        let (outcome, _) = implementer
+            .fleet_claim(
+                ClaimCommand::Narrow {
+                    identity,
+                    fence: body.fence,
+                    new_scope,
                 },
                 now_ms,
                 &self.config.machine,
@@ -2500,6 +2608,21 @@ fn claim_response(outcome: ClaimOutcome) -> Response {
         ClaimOutcome::Released(claim) => {
             Response::new(200, json!({ "outcome": "released", "claim": claim }))
         }
+        ClaimOutcome::Widened(claim) => {
+            Response::new(200, json!({ "outcome": "widened", "claim": claim }))
+        }
+        ClaimOutcome::Narrowed(claim) => {
+            Response::new(200, json!({ "outcome": "narrowed", "claim": claim }))
+        }
+        ClaimOutcome::Conflict(conflict) => Response::new(
+            409,
+            json!({
+                "outcome": "conflict",
+                "code": "fleet_claim_conflict",
+                "error": "the scope overlaps an existing claim",
+                "conflict": conflict
+            }),
+        ),
         other => Response::new(200, json!({ "outcome": other })),
     }
 }
