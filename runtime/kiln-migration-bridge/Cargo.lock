@@ -1000,7 +1000,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1514,7 +1514,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccc2776f0c61eca1ca32528f85548abd1a4be8fb53d1b21c013e4f18da1e7090"
 dependencies = [
  "data-encoding",
- "syn 2.0.117",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -1913,7 +1913,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3163,9 +3163,9 @@ dependencies = [
 
 [[package]]
 name = "iroh-base"
-version = "1.5.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eff8f9146946feac461ef2e5fcf7b4b795eff44958ef6faa85cba3cecea62ab3"
+checksum = "3ccf4cde68a02ef03c0095ab2c031c6adfe508f3bc8e7c258558a027ebe64a8e"
 dependencies = [
  "curve25519-dalek 5.0.0-rc.0",
  "data-encoding",
@@ -3176,7 +3176,6 @@ dependencies = [
  "n0-error",
  "rand 0.10.1",
  "serde",
- "tracing",
  "url",
  "zeroize",
 ]
@@ -4162,7 +4161,7 @@ dependencies = [
 [[package]]
 name = "molten"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "artifact-auth-core",
  "artifact-auth-ed25519",
@@ -4244,7 +4243,7 @@ dependencies = [
 [[package]]
 name = "molten-capability-authority-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "molten-core",
  "molten-preserves-core",
@@ -4253,7 +4252,7 @@ dependencies = [
 [[package]]
 name = "molten-catalog-upgrades-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "molten-evidence-proof-core",
  "molten-preserves-core",
@@ -4264,12 +4263,12 @@ dependencies = [
 [[package]]
 name = "molten-composition-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 
 [[package]]
 name = "molten-coordination-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -4277,7 +4276,7 @@ dependencies = [
 [[package]]
 name = "molten-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "artifact-auth-core",
  "artifact-binding-core",
@@ -4294,7 +4293,7 @@ dependencies = [
 [[package]]
 name = "molten-dataspace-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "molten-preserves-core",
  "molten-runtime-admission-core",
@@ -4304,7 +4303,7 @@ dependencies = [
 [[package]]
 name = "molten-evidence-proof-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -4312,12 +4311,12 @@ dependencies = [
 [[package]]
 name = "molten-fastpath-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 
 [[package]]
 name = "molten-job-dag-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -4325,7 +4324,7 @@ dependencies = [
 [[package]]
 name = "molten-node-host"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "cap-fs-ext 3.4.5",
  "cap-std 3.4.5",
@@ -4339,7 +4338,7 @@ dependencies = [
 [[package]]
 name = "molten-preserves-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "blake3",
 ]
@@ -4347,7 +4346,7 @@ dependencies = [
 [[package]]
 name = "molten-protocol-session-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -4355,7 +4354,7 @@ dependencies = [
 [[package]]
 name = "molten-raft-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "molten-core",
 ]
@@ -4363,7 +4362,7 @@ dependencies = [
 [[package]]
 name = "molten-reliability-model-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "serde",
 ]
@@ -4371,7 +4370,7 @@ dependencies = [
 [[package]]
 name = "molten-resources-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -4379,7 +4378,7 @@ dependencies = [
 [[package]]
 name = "molten-retention-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -4387,12 +4386,12 @@ dependencies = [
 [[package]]
 name = "molten-runtime-admission-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 
 [[package]]
 name = "molten-service-fsm-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "molten-dataspace-core",
  "molten-preserves-core",
@@ -4401,7 +4400,7 @@ dependencies = [
 [[package]]
 name = "molten-wasm-policy-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=9065a4fa8dadeecc9f80d69de40824c7bfb4eced#9065a4fa8dadeecc9f80d69de40824c7bfb4eced"
+source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
 dependencies = [
  "blake3",
  "serde",
@@ -4773,9 +4772,9 @@ dependencies = [
 
 [[package]]
 name = "noq"
-version = "1.5.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c2cf8bf3b78c2684a8485782c3357344416f264050f8d08a06c45c4642d87a2"
+checksum = "f1e6c57353d26be91a242f0ec96073066c4481a03f6be874daafb18902394515"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -4795,9 +4794,9 @@ dependencies = [
 
 [[package]]
 name = "noq-proto"
-version = "1.5.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afb15c81d1f9b529d0c1f5095ee2e799eca9f361aa5f712424e758ce90f825d3"
+checksum = "9a46813e306c29c4f86357b6ffa39a8e1c97bb274b9a296a19a56d62e4111225"
 dependencies = [
  "aes-gcm",
  "bytes",
@@ -4824,9 +4823,9 @@ dependencies = [
 
 [[package]]
 name = "noq-udp"
-version = "1.5.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "716df6621d528211d75608903c0dd54bee78745444cdcbb791bcfbc55717a29f"
+checksum = "b56d621ed2c1773b5356ab39cc68c819f8d0103f7493d8661c4a5f5f8ea55f40"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -4841,7 +4840,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6151,7 +6150,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6219,7 +6218,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6401,7 +6400,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6724,7 +6723,7 @@ version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1c97747dbf44bb1ca44a561ece23508e99cb592e862f22222dcf42f51d1e451"
 dependencies = [
- "heck 0.5.0",
+ "heck 0.4.1",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -7175,7 +7174,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7184,7 +7183,7 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8c27177b12a6399ffc08b98f76f7c9a1f4fe9fc967c784c5a071fa8d93cf7e1"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7203,7 +7202,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8658,7 +8657,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

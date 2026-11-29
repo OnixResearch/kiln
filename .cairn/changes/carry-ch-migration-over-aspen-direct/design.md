@@ -46,7 +46,7 @@ Aspen's direct-stream profile (`molten::fabric_transport::direct`) owns the tran
 
 ### Decision: Qualified cohort
 
-**Choice:** Iroh 1.1.0 (`iroh-base`/`noq` 1.5.0 as Kiln's root lock), Molten `9065a4fa8`, CH v54.0.0 from the Kiln flake's nixpkgs, `kiln-microvm` at `09326e92`. The parent bumps the single Molten pin to the Aspen revision carrying Iroh 1.1.0.
+**Choice:** Iroh 1.1.0 with `iroh-base`/`iroh-relay` 1.1.0 and `noq`/`noq-proto`/`noq-udp` 1.2.0 (pinned with `cargo update --precise`, the same cohort as Aspen `6bda6255` and `runtime/kiln-aspen-host`), Molten `6bda625569df28150f6f3d97f6dfd72c87402004`, CH v54.0.0 from the Kiln flake's nixpkgs, `kiln-microvm` at `09326e92`. Kiln's root lock keeps 1.5.0 for the workflow adapter.
 
 ## Risks / Trade-offs
 

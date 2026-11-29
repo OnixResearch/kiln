@@ -32,15 +32,18 @@ The bounded workflow exchange in `kiln-adapter-iroh` is unchanged.
 
 | Component | Selection | Pinned in |
 | --- | --- | --- |
-| Aspen/Molten | `admit-direct-lan-streams` profile | the single `molten` git rev in `runtime/kiln-migration-bridge/Cargo.toml` |
-| Iroh | **1.1.0** (with `iroh-base` and `noq` 1.5.0, as Kiln's root lock) | `iroh = "=1.1.0"` and the runtime's `Cargo.lock` |
+| Aspen/Molten | `admit-direct-lan-streams` profile at `molten` revision `6bda625569df28150f6f3d97f6dfd72c87402004` | the single `molten` git rev in `runtime/kiln-migration-bridge/Cargo.toml` |
+| Iroh | **1.1.0** with `iroh-base` 1.1.0, `iroh-relay`/`iroh-dns` 1.1.0 and `noq`/`noq-proto`/`noq-udp` 1.2.0, the cohort Aspen `6bda6255` and `runtime/kiln-aspen-host` lock | `iroh = "=1.1.0"` and the runtime's `Cargo.lock` |
 | Bridge admission | `kiln-microvm` at published revision `09326e92251c5a3dc690b5e707a586837c3e5202`, whose `bridge` module equals the workspace copy | the runtime's `Cargo.toml` |
 | Cloud Hypervisor | v54.0.0 from the Kiln flake's nixpkgs (`.#lattice-worker-guest` links it) | `flake.lock` |
 
-Iroh 1.1.0 is the qualified version; Aspen moves to it in parallel, and the new
-Aspen revision replaces the Molten rev in that one `Cargo.toml` line plus a lock
-refresh. `runtime/kiln-aspen-host` (the CI host) stays on Molten `22f8ded2`; its
-port to current Molten is tracked by `port-aspen-host-to-current-molten`.
+Iroh 1.1.0 is the qualified version (operator decision 5). A later Aspen
+revision replaces the Molten rev in that one `Cargo.toml` line plus a lock
+refresh that keeps this Iroh/NOQ cohort. Kiln's root workspace lock still
+resolves `iroh-base`/`noq` 1.5.0 for the workflow adapter; that is not this
+bridge's cohort. `runtime/kiln-aspen-host` (the CI host) stays on Molten
+`22f8ded2`; its port to current Molten is tracked by
+`port-aspen-host-to-current-molten`.
 
 ### Mapping and authority order
 

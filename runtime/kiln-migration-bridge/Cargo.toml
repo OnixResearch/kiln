@@ -37,7 +37,7 @@ iroh = "=1.1.0"
 # Published Kiln revision whose `kiln-microvm::bridge` admission is this bridge's pure core.
 kiln-microvm = { git = "https://seed.radicle.garden/z2wsvXm5S2sJGvuV1k5JHiwi1PbKE.git", rev = "09326e92251c5a3dc690b5e707a586837c3e5202" }
 # The single Aspen/Molten pin: `fabric_transport::direct` and `ProtectedSocketService`.
-molten = { git = "https://github.com/brittonr/aspen.git", rev = "9065a4fa8dadeecc9f80d69de40824c7bfb4eced" }
+molten = { git = "https://github.com/brittonr/aspen.git", rev = "6bda625569df28150f6f3d97f6dfd72c87402004" }
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
