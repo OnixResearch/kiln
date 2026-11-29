@@ -531,16 +531,10 @@ fn trailing_safe_slice(line: &str, max_bytes: usize) -> &str {
                     i += 1;
                 }
             } else if i < bytes.len() {
-                i += line[i..]
-                    .chars()
-                    .next()
-                    .map_or(1, char::len_utf8);
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
             }
         } else {
-            i += line[i..]
-                .chars()
-                .next()
-                .map_or(1, char::len_utf8);
+            i += line[i..].chars().next().map_or(1, char::len_utf8);
         }
     }
     line.get(i..).unwrap_or("")
@@ -761,6 +755,12 @@ pub fn filter_draining_occupancy(occupancy: &Occupancy, controls: &FleetControls
             .iter()
             .filter(|(label, _)| !controls.is_draining(label))
             .map(|(label, load)| (label.clone(), load.clone()))
+            .collect(),
+        pressure: occupancy
+            .pressure
+            .iter()
+            .filter(|(label, _)| !controls.is_draining(label))
+            .map(|(label, reading)| (label.clone(), reading.clone()))
             .collect(),
     }
 }
@@ -1156,6 +1156,7 @@ mod tests {
                 ("aspen3".into(), MachineLoad::Available(KindCounts::new())),
                 ("aspen1".into(), MachineLoad::Available(KindCounts::new())),
             ]),
+            pressure: BTreeMap::new(),
         };
         let filtered = filter_draining_occupancy(&occ, &controls);
         assert!(!filtered.machines.contains_key("aspen3"));

@@ -18,10 +18,11 @@ use std::time::Duration;
 
 use kiln_adapter_herdr::{
     AgentKind, AgentObservation, AgentStatus as HerdrStatus, FailureClass, HerdrClient,
-    HerdrFailure, HerdrInventory, HerdrMachine, MachineLoad, Occupancy, agent_name, attempt_short,
-    place,
+    HerdrFailure, HerdrInventory, HerdrMachine, MachineLoad, Occupancy, PressurePolicy, agent_name,
+    attempt_short, evaluate_queued_rebalance, place, place_with_policy,
 };
 use kiln_adapter_swarm::Article;
+use kiln_core::fleet::placement::MoveRequest;
 use kiln_core::fleet::{
     AgentStatus, ClaimCommand, ClaimEffect, ClaimOutcome, FleetAgent, FleetEffect, FleetScope,
     FleetSession, ForeignClaim, HandoffInstructions, Observation, Placement, SessionState,
@@ -43,6 +44,7 @@ use crate::config::read_bounded;
 use crate::controls::{DeferredItem, filter_draining_occupancy, summarize_tick};
 use crate::log;
 use crate::swarm::{learned_message_ids, mirror_status};
+use crate::telemetry::PressureSampler;
 
 /// Holder tool of the claims Kiln takes for its own attempts.
 pub const KILN_HOLDER_TOOL: &str = "kiln";
@@ -83,6 +85,7 @@ pub struct Dispatcher {
     store: Implementer,
     herdr: Option<HerdrClient>,
     capturer: Option<Capturer>,
+    pressure_sampler: PressureSampler,
     last_deferred: Vec<(String, String)>,
 }
 
@@ -142,6 +145,7 @@ impl Dispatcher {
             service,
             herdr,
             capturer,
+            pressure_sampler: PressureSampler::default(),
             last_deferred: Vec::new(),
         })
     }
@@ -210,13 +214,21 @@ impl Dispatcher {
         };
         self.observe_sessions(&herdr, now_ms)?;
         let mut session_counts = BTreeMap::new();
-        let occupancy = herdr.occupancy_with_session_counts(|machine, sessions| {
+        let mut occupancy = herdr.occupancy_with_session_counts(|machine, sessions| {
             session_counts.insert(machine.to_owned(), sessions);
         });
+        let sampled_pressure =
+            self.pressure_sampler
+                .sample(&config.machine, herdr.inventory(), now_ms);
+        occupancy.pressure.clone_from(&sampled_pressure);
         for (machine, load) in &occupancy.machines {
             let sessions = session_counts.get(machine).copied().flatten();
             self.service
                 .record_machine_load(machine, sessions, load.clone());
+            if let Some(pressure) = sampled_pressure.get(machine) {
+                self.service
+                    .record_machine_pressure(machine, pressure.clone());
+            }
         }
         let controls = self.service.controls_snapshot();
         let dispatch_paused = controls.dispatch_pause.paused;
@@ -522,14 +534,17 @@ impl Dispatcher {
             {
                 return Some(format!("overlaps the live claim on {}", scope.text()));
             }
-            let Some(machine) = choose_machine(
+            let policy = PressurePolicy::default();
+            let Some(machine) = choose_machine_with_policy(
                 inventory,
                 occupancy,
                 &config.dispatch.kinds,
                 &work.repository,
+                now_ms,
+                &policy,
             ) else {
                 return Some(format!(
-                    "no free slot on a machine with a checkout of {}",
+                    "no free slot within resource ceilings on a machine with a checkout of {}",
                     work.repository
                 ));
             };
@@ -707,21 +722,114 @@ impl Dispatcher {
                 "reservation changed during placement",
             );
         }
-        if let Err(error) = self
+        let explicit_placement = match self
             .store
             .fleet_check_explicit_launch(attempt, fence, now_ms)
         {
-            return unplaced(&mut self.store, deferred, work_id, &error);
-        }
-        let inventory = herdr.inventory();
-        let Some(machine) = planned_machine(inventory, &plan, &record, &work) else {
-            return unplaced(
-                &mut self.store,
-                deferred,
-                work_id,
-                "no inventory machine matches the planned workspace",
-            );
+            Ok(explicit) => explicit.is_some(),
+            Err(error) => return unplaced(&mut self.store, deferred, work_id, &error),
         };
+        let inventory = herdr.inventory();
+        let pressure_policy = PressurePolicy::default();
+        let mut reservation = reservation.clone();
+        let mut record = record;
+        let mut plan = plan;
+        let mut machine = match planned_machine(inventory, &plan, &record, &work) {
+            Some(machine) => machine,
+            None => {
+                return unplaced(
+                    &mut self.store,
+                    deferred,
+                    work_id,
+                    "no inventory machine matches the planned workspace",
+                );
+            }
+        };
+
+        // Respect explicit operator placement pins (move/split); only auto-rebalance
+        // Kiln-owned automatic reservations.
+        let controls = self.service.controls_snapshot();
+        let draining_set: BTreeSet<String> = controls.draining_machines().into_iter().collect();
+        if !explicit_placement
+            && let Some(decision) = evaluate_queued_rebalance(
+                &machine.label,
+                &work.repository,
+                inventory,
+                occupancy,
+                &config.dispatch.kinds,
+                &draining_set,
+                now_ms,
+                &pressure_policy,
+            )
+        {
+            match self.auto_rebalance_queued(
+                inventory,
+                attempt,
+                fence,
+                &reservation.effect_id,
+                &decision.to,
+                now_ms,
+            ) {
+                Ok(()) => {
+                    log::info(
+                        "dispatch.auto_rebalanced",
+                        json!({
+                            "attempt": attempt,
+                            "from": decision.from,
+                            "to": decision.to,
+                            "reason": decision.reason,
+                            "from_score": decision.from_score,
+                            "to_score": decision.to_score,
+                        }),
+                    );
+                    record = self
+                        .store
+                        .attempt(attempt)?
+                        .ok_or("attempt disappeared after auto-rebalance")?;
+                    let Some(new_plan) = self.store.dispatch_plan(attempt)? else {
+                        return unplaced(
+                            &mut self.store,
+                            deferred,
+                            work_id,
+                            "rebalanced attempt has no dispatch plan",
+                        );
+                    };
+                    let Some(new_res) = record.dispatch.clone() else {
+                        return unplaced(
+                            &mut self.store,
+                            deferred,
+                            work_id,
+                            "rebalanced attempt has no reservation",
+                        );
+                    };
+                    plan = new_plan;
+                    reservation = new_res;
+                    let Some(new_machine) = planned_machine(inventory, &plan, &record, &work)
+                    else {
+                        return unplaced(
+                            &mut self.store,
+                            deferred,
+                            work_id,
+                            "rebalanced workspace has no matching inventory machine",
+                        );
+                    };
+                    machine = new_machine;
+                }
+                Err(error) => {
+                    log::warn(
+                        "dispatch.auto_rebalance_skipped",
+                        json!({
+                            "attempt": attempt,
+                            "from": decision.from,
+                            "to": decision.to,
+                            "reason": decision.reason,
+                            "error": error,
+                        }),
+                    );
+                }
+            }
+        }
+
         if self.service.is_machine_draining(&machine.label) {
             return unplaced(
                 &mut self.store,
@@ -737,13 +845,25 @@ impl Dispatcher {
                 .filter(|(label, _)| **label == machine.label)
                 .map(|(label, load)| (label.clone(), load.clone()))
                 .collect(),
+            pressure: occupancy
+                .pressure
+                .iter()
+                .filter(|(label, _)| **label == machine.label)
+                .map(|(label, reading)| (label.clone(), reading.clone()))
+                .collect(),
         };
-        let Some(chosen) = place(inventory, &only, &config.dispatch.kinds) else {
+        let Some(chosen) = place_with_policy(
+            inventory,
+            &only,
+            &config.dispatch.kinds,
+            now_ms,
+            &pressure_policy,
+        ) else {
             return unplaced(
                 &mut self.store,
                 deferred,
                 work_id,
-                "the planned machine has no free slot",
+                "the planned machine has no free slot within resource ceilings",
             );
         };
         let session = match self.store.fleet_bind_reserved_session(
@@ -767,6 +887,49 @@ impl Dispatcher {
         );
         self.advance_placing(herdr, &session.identity, now_ms);
         Ok(true)
+    }
+
+    fn auto_rebalance_queued(
+        &mut self,
+        inventory: &HerdrInventory,
+        attempt: &ContentId,
+        fence: u64,
+        reservation_id: &kiln_core::types::EffectId,
+        destination: &str,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let dest_machine = inventory
+            .machine(destination)
+            .ok_or_else(|| format!("destination {destination} is not in inventory"))?;
+        let request = MoveRequest {
+            attempt: attempt.clone(),
+            fence,
+            reservation: reservation_id.clone(),
+            destination: destination.to_owned(),
+        };
+        let preview = self
+            .store
+            .fleet_prepare_move(&request, None, now_ms, |work, att, old| {
+                let source = planned_machine(inventory, old, att, work)
+                    .ok_or("no enrolled host matches old reservation")?;
+                let workspace = interactive_plan(work, att, dest_machine)
+                    .map_err(|error| format!("rebalance workspace: {error}"))?
+                    .workspace
+                    .identity;
+                Ok((source.label.clone(), workspace))
+            })?;
+        let expected = preview.plan.identity;
+        self.store
+            .fleet_prepare_move(&request, Some(&expected), now_ms, |work, att, old| {
+                let source = planned_machine(inventory, old, att, work)
+                    .ok_or("no enrolled host matches old reservation")?;
+                let workspace = interactive_plan(work, att, dest_machine)
+                    .map_err(|error| format!("rebalance workspace: {error}"))?
+                    .workspace
+                    .identity;
+                Ok((source.label.clone(), workspace))
+            })?;
+        Ok(())
     }
 
     /// Bring a `Placing` session to a started, prompted agent. Every step is
@@ -1413,21 +1576,51 @@ pub fn choose_machine(
     kinds: &[AgentKind],
     repository: &str,
 ) -> Option<String> {
+    let filtered = occupancy_for_repository(inventory, occupancy, repository);
+    place(inventory, &filtered, kinds).map(|placement| placement.machine)
+}
+
+/// The machine the provider would place `repository`'s work on now under
+/// explicit resource pressure ceilings and freshness policy.
+#[must_use]
+pub fn choose_machine_with_policy(
+    inventory: &HerdrInventory,
+    occupancy: &Occupancy,
+    kinds: &[AgentKind],
+    repository: &str,
+    now_ms: u64,
+    policy: &PressurePolicy,
+) -> Option<String> {
+    let filtered = occupancy_for_repository(inventory, occupancy, repository);
+    place_with_policy(inventory, &filtered, kinds, now_ms, policy)
+        .map(|placement| placement.machine)
+}
+
+fn occupancy_for_repository(
+    inventory: &HerdrInventory,
+    occupancy: &Occupancy,
+    repository: &str,
+) -> Occupancy {
     let with_checkout: BTreeSet<&str> = inventory
         .machines
         .iter()
         .filter(|machine| machine.checkout(repository).is_some())
         .map(|machine| machine.label.as_str())
         .collect();
-    let filtered = Occupancy {
+    Occupancy {
         machines: occupancy
             .machines
             .iter()
             .filter(|(label, _)| with_checkout.contains(label.as_str()))
             .map(|(label, load)| (label.clone(), load.clone()))
             .collect(),
-    };
-    place(inventory, &filtered, kinds).map(|placement| placement.machine)
+        pressure: occupancy
+            .pressure
+            .iter()
+            .filter(|(label, _)| with_checkout.contains(label.as_str()))
+            .map(|(label, reading)| (label.clone(), reading.clone()))
+            .collect(),
+    }
 }
 
 /// The exact git base commit of the work.
@@ -1748,6 +1941,7 @@ mod tests {
         let counts = |used: u32| MachineLoad::Available(KindCounts::from([(AgentKind::Omp, used)]));
         let occupancy = Occupancy {
             machines: BTreeMap::from([("aspen1".into(), counts(1)), ("aspen3".into(), counts(1))]),
+            pressure: BTreeMap::new(),
         };
         assert_eq!(free_slots(&inventory, &occupancy, &[AgentKind::Omp]), 4);
         assert_eq!(free_slots(&inventory, &occupancy, &[AgentKind::Claude]), 0);
@@ -1766,11 +1960,69 @@ mod tests {
         );
         let full = Occupancy {
             machines: BTreeMap::from([("aspen3".into(), counts(2))]),
+            pressure: BTreeMap::new(),
         };
         assert_eq!(free_slots(&inventory, &full, &[AgentKind::Omp]), 0);
         assert_eq!(
             choose_machine(&inventory, &full, &[AgentKind::Omp], "OnixResearch/kiln"),
             None
+        );
+    }
+
+    #[test]
+    fn choose_machine_with_policy_routes_around_saturated_host() {
+        let inventory = HerdrInventory {
+            schema: kiln_adapter_herdr::INVENTORY_SCHEMA.to_owned(),
+            executable: std::path::PathBuf::from("/bin/herdr"),
+            session: "kiln".to_owned(),
+            environment: kiln_adapter_herdr::HerdrEnvironment {
+                home: "/home/kiln".to_owned(),
+                path: "/bin".to_owned(),
+                xdg_runtime_dir: None,
+                xdg_config_home: None,
+                ssh_auth_sock: None,
+            },
+            timeout_ms: 1_000,
+            start_timeout_ms: 1_000,
+            max_output_bytes: 4_096,
+            machines: vec![machine("aspen1", true, 2), machine("aspen3", true, 2)],
+        };
+        let counts = |used: u32| MachineLoad::Available(KindCounts::from([(AgentKind::Omp, used)]));
+        let now_ms = 500_000;
+        let occupancy = Occupancy {
+            machines: BTreeMap::from([("aspen1".into(), counts(0)), ("aspen3".into(), counts(1))]),
+            pressure: BTreeMap::from([
+                (
+                    "aspen1".into(),
+                    kiln_adapter_herdr::HostPressure {
+                        cpu_permille: 920,
+                        memory_permille: 500,
+                        gpu_permille: None,
+                        observed_at_ms: now_ms,
+                    },
+                ),
+                (
+                    "aspen3".into(),
+                    kiln_adapter_herdr::HostPressure {
+                        cpu_permille: 200,
+                        memory_permille: 300,
+                        gpu_permille: Some(150),
+                        observed_at_ms: now_ms,
+                    },
+                ),
+            ]),
+        };
+        // aspen1 has 0 agents but exceeds CPU ceiling -> chooses aspen3 despite 1 active agent.
+        assert_eq!(
+            choose_machine_with_policy(
+                &inventory,
+                &occupancy,
+                &[AgentKind::Omp],
+                "OnixResearch/kiln",
+                now_ms,
+                &PressurePolicy::default(),
+            ),
+            Some("aspen3".to_owned())
         );
     }
 

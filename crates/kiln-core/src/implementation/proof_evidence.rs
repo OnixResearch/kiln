@@ -25,6 +25,7 @@ pub const LEAN_INVALID_CONTROL_COUNT: usize = 9;
 pub enum ProofBackend {
     Lean,
     Mm0,
+    Egglog,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -447,6 +448,17 @@ pub fn validate_manifest(
         }
         roles.insert(required.role.as_str());
     }
+    if policy.backend == ProofBackend::Egglog
+        && !["egglog_saturation", "invalid_control"]
+            .iter()
+            .all(|role| roles.contains(role))
+    {
+        return Err(refusal(
+            "proof_unsupported",
+            "profile.required_checks",
+            "Egglog trusted profile must require egglog_saturation and invalid_control checks",
+        ));
+    }
     if policy.backend == ProofBackend::Lean
         && (![
             "official_replay",
@@ -772,5 +784,49 @@ mod tests {
         policy.backend = ProofBackend::Mm0;
         manifest.backend = ProofBackend::Mm0;
         assert!(validate_manifest(&policy, &expected, &manifest).is_err());
+    }
+
+    #[test]
+    fn egglog_backend_validates_required_roles_and_rejects_missing_roles() {
+        let (mut policy, expected, mut manifest) = fixture();
+        policy.backend = ProofBackend::Egglog;
+        manifest.backend = ProofBackend::Egglog;
+        policy.allowed_assumptions = alloc::vec![];
+        manifest.assumptions = alloc::vec![];
+        // Missing egglog_saturation role fails closed.
+        assert!(validate_manifest(&policy, &expected, &manifest).is_err());
+
+        let sat_req = ProofCheckRequirement {
+            id: "egglog-sat".into(),
+            role: "egglog_saturation".into(),
+        };
+        let inv_req = ProofCheckRequirement {
+            id: "egglog-inv".into(),
+            role: "invalid_control".into(),
+        };
+        policy.required_checks = alloc::vec![sat_req, inv_req];
+        manifest.checks = alloc::vec![
+            ProofCheckResult {
+                id: "egglog-sat".into(),
+                role: "egglog_saturation".into(),
+                stdout: "saturated".into(),
+                stderr: String::new(),
+                disposition: ProofDisposition::Passed,
+                exit_code: Some(0),
+                stdout_blake3: blake3::hash(b"saturated").to_hex().to_string(),
+                stderr_blake3: blake3::hash(b"").to_hex().to_string(),
+            },
+            ProofCheckResult {
+                id: "egglog-inv".into(),
+                role: "invalid_control".into(),
+                stdout: "rejected".into(),
+                stderr: String::new(),
+                disposition: ProofDisposition::Passed,
+                exit_code: Some(0),
+                stdout_blake3: blake3::hash(b"rejected").to_hex().to_string(),
+                stderr_blake3: blake3::hash(b"").to_hex().to_string(),
+            },
+        ];
+        assert!(validate_manifest(&policy, &expected, &manifest).is_ok());
     }
 }

@@ -141,6 +141,7 @@ struct MachineObservation {
     last_seen_at_ms: Option<u64>,
     sessions: Option<usize>,
     load: Option<MachineLoad>,
+    pressure: Option<kiln_adapter_herdr::HostPressure>,
 }
 
 /// Shared service state for the API and the dispatch thread.
@@ -528,7 +529,10 @@ impl Service {
                 | ["machines", _, "windows"]
                 | ["machines", _, "windows", _, "capture"]
                 | ["dispatch", "status" | "pause" | "resume"]
-                | ["placement", "capabilities" | "split" | "move" | "guest-move"]
+                | [
+                    "placement",
+                    "capabilities" | "split" | "move" | "guest-move",
+                ]
                 | ["placement", "split" | "move" | "guest-move", _]
                 | ["swarms", _]
                 | [
@@ -597,6 +601,7 @@ impl Service {
                             last_seen_at_ms: None,
                             sessions: None,
                             load: None,
+                            pressure: None,
                         },
                     )
                 })
@@ -621,6 +626,19 @@ impl Service {
             }
             observation.sessions = sessions;
             observation.load = Some(load);
+        }
+    }
+
+    pub(crate) fn record_machine_pressure(
+        &self,
+        machine: &str,
+        pressure: kiln_adapter_herdr::HostPressure,
+    ) {
+        if let Ok(mut observations) = self.machine_observations.lock()
+            && let Some(observation) = observations.get_mut(machine)
+            && observation.has_route
+        {
+            observation.pressure = Some(pressure);
         }
     }
 
@@ -714,6 +732,7 @@ impl Service {
                 let last_seen_at_ms = observation.and_then(|row| row.last_seen_at_ms);
                 let sessions = observation.and_then(|row| row.sessions);
                 let load = observation.and_then(|row| row.load.as_ref());
+                let pressure = observation.and_then(|row| row.pressure.as_ref());
                 let state = match observed_at_ms {
                     None => "not_reporting",
                     Some(at) if !now_ms.checked_sub(at).is_some_and(|age| age < max_age) => "stale",
@@ -746,6 +765,22 @@ impl Service {
                     "drained_at_ms": drain.map(|record| record.updated_at_ms),
                     "inventory": inventory_machine.map(project_inventory_machine),
                 });
+                if let (Some(reading), Some(obj)) = (pressure, entry.as_object_mut()) {
+                    let pressure_policy = kiln_adapter_herdr::PressurePolicy::default();
+                    let fresh = reading.is_fresh(now_ms, pressure_policy.stale_after_ms);
+                    obj.insert(
+                        "pressure".to_owned(),
+                        json!({
+                            "cpu_permille": reading.cpu_permille,
+                            "memory_permille": reading.memory_permille,
+                            "gpu_permille": reading.gpu_permille,
+                            "observed_at_ms": reading.observed_at_ms,
+                            "fresh": fresh,
+                            "overloaded": fresh && reading.exceeds_ceiling(&pressure_policy),
+                            "score_permille": reading.composite_score_permille(),
+                        }),
+                    );
+                }
                 if self
                     .config
                     .herdr_core
@@ -2136,8 +2171,8 @@ impl Service {
         self.placement_admission(machine, request)?;
         let id = path_identity(id)?;
         let _store = self.open("GET /v1/placement/guest-move/{id}")?;
-        let guest_move = crate::guest_move::guest_move_status(self, &id)
-            .map_err(|error| store_error(&error))?;
+        let guest_move =
+            crate::guest_move::guest_move_status(self, &id).map_err(|error| store_error(&error))?;
         Ok(Response::new(200, json!({ "guest_move": guest_move })))
     }
 

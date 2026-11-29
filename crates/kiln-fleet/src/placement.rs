@@ -121,6 +121,7 @@ fn prepare_move(
         inventory,
         occupancy: Occupancy {
             machines: [(request.destination.clone(), load)].into(),
+            pressure: std::collections::BTreeMap::new(),
         },
         kinds: &service.config.dispatch.kinds,
     };
@@ -271,6 +272,7 @@ impl<'a> DestinationAdmission<'a> {
             self.inventory,
             &Occupancy {
                 machines: [(destination.to_owned(), load.clone())].into(),
+                pressure: std::collections::BTreeMap::new(),
             },
             self.kinds,
         )

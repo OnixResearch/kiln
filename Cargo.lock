@@ -3031,6 +3031,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-adapter-egglog"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "onix-kiln-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kiln-adapter-git"
 version = "0.1.0"
 dependencies = [

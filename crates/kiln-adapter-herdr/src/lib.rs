@@ -21,6 +21,10 @@ pub use inventory::{
     AgentKind, AgentSlots, HerdrEnvironment, HerdrInventory, HerdrMachine, INVENTORY_SCHEMA,
 };
 pub use placement::{
-    AGENT_NAME_PREFIX, KindCounts, MachineLoad, Occupancy, Placement, agent_name, attempt_short,
-    count_occupancy, kiln_agent_name, place, valid_agent_name,
+    AGENT_NAME_PREFIX, DEFAULT_MAX_CPU_PERMILLE, DEFAULT_MAX_GPU_PERMILLE,
+    DEFAULT_MAX_MEMORY_PERMILLE, DEFAULT_PRESSURE_TTL_MS, DEFAULT_REBALANCE_SCORE_MARGIN,
+    HostPressure, KindCounts, MAX_PRESSURE_PERMILLE, MachineLoad, Occupancy, Placement,
+    PressurePolicy, RebalanceDecision, RebalanceReason, agent_name, attempt_short, count_occupancy,
+    evaluate_queued_rebalance, kiln_agent_name, parse_linux_proc_pressure, place,
+    place_with_policy, valid_agent_name,
 };

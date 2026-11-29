@@ -747,8 +747,12 @@ fn queued_move_eligible_matches_admission_for_re_move_and_refused_states() -> Te
     // 2. Negative: split-lineage attempts are not eligible for queued move.
     let (split_fleet, split_request) = split_fixture("requirements", false)?;
     let mut split_store = split_fleet.service.store.open_coordinator()?;
-    let split_plan =
-        preview_split(&split_fleet.service, &mut split_store, split_request.clone(), clock)?;
+    let split_plan = preview_split(
+        &split_fleet.service,
+        &mut split_store,
+        split_request.clone(),
+        clock,
+    )?;
     submit_split(
         &split_fleet.service,
         &mut split_store,
@@ -758,7 +762,13 @@ fn queued_move_eligible_matches_admission_for_re_move_and_refused_states() -> Te
         },
         clock,
     )?;
-    let split_attempts = move_route(&split_fleet, COORDINATOR, "GET", "/v1/attempts", &Value::Null);
+    let split_attempts = move_route(
+        &split_fleet,
+        COORDINATOR,
+        "GET",
+        "/v1/attempts",
+        &Value::Null,
+    );
     assert_eq!(split_attempts.status, 200);
     for row in split_attempts.body["attempts"]
         .as_array()
@@ -783,17 +793,23 @@ fn queued_move_eligible_matches_admission_for_re_move_and_refused_states() -> Te
             max_children: 4,
             max_active: 2,
             strategy: FairnessStrategy::DominantShare,
-            shares: BTreeMap::from([(
-                Alias::new("tenant").map_err(|error| error.message)?,
-                1,
-            )]),
+            shares: BTreeMap::from([(Alias::new("tenant").map_err(|error| error.message)?, 1)]),
             group_limits: vec![],
             serving: None,
         };
         fair_store.admission_apply(AdmissionCommand::Configure { policy }, clock)?;
     }
-    let fair_attempts = move_route(&fair_fleet, COORDINATOR, "GET", "/v1/attempts", &Value::Null);
-    assert_eq!(fair_attempts.body["attempts"][0]["queued_move_eligible"], false);
+    let fair_attempts = move_route(
+        &fair_fleet,
+        COORDINATOR,
+        "GET",
+        "/v1/attempts",
+        &Value::Null,
+    );
+    assert_eq!(
+        fair_attempts.body["attempts"][0]["queued_move_eligible"],
+        false
+    );
 
     // 4. Negative: bound session makes attempt ineligible.
     let (sess_fleet, sess_request) = move_fixture(true)?;
@@ -815,8 +831,17 @@ fn queued_move_eligible_matches_admission_for_re_move_and_refused_states() -> Te
             clock,
         )?;
     }
-    let sess_attempts = move_route(&sess_fleet, COORDINATOR, "GET", "/v1/attempts", &Value::Null);
-    assert_eq!(sess_attempts.body["attempts"][0]["queued_move_eligible"], false);
+    let sess_attempts = move_route(
+        &sess_fleet,
+        COORDINATOR,
+        "GET",
+        "/v1/attempts",
+        &Value::Null,
+    );
+    assert_eq!(
+        sess_attempts.body["attempts"][0]["queued_move_eligible"],
+        false
+    );
     Ok(())
 }
 
@@ -1489,8 +1514,42 @@ fn enrolled_roster_reports_only_fresh_successful_herdr_counts() -> TestResult {
     // The foreign agent contributes to the total without filling a Kiln slot.
     ROSTER_CLOCK.set(2_000);
     assert_eq!(dispatcher.tick(2_000)?.free_slots, 1);
+    let strip_and_check_pressure =
+        |mut body: Value, expect_observed_ms: u64| -> Result<Value, String> {
+            let machines = body["machines"]
+                .as_array_mut()
+                .ok_or("machines array missing")?;
+            let coord = machines
+                .iter_mut()
+                .find(|entry| entry["machine"] == COORDINATOR)
+                .ok_or("coordinator entry missing")?;
+            let pressure = coord
+                .as_object_mut()
+                .ok_or("coordinator object missing")?
+                .remove("pressure")
+                .ok_or("coordinator reports live pressure")?;
+            assert!(
+                pressure["cpu_permille"]
+                    .as_u64()
+                    .is_some_and(|v| v <= 1_000)
+            );
+            assert!(
+                pressure["memory_permille"]
+                    .as_u64()
+                    .is_some_and(|v| v <= 1_000)
+            );
+            assert_eq!(pressure["observed_at_ms"], expect_observed_ms);
+            assert!(pressure["fresh"].is_boolean());
+            assert!(pressure["overloaded"].is_boolean());
+            assert!(
+                pressure["score_permille"]
+                    .as_u64()
+                    .is_some_and(|v| v <= 1_000)
+            );
+            Ok(body)
+        };
     assert_eq!(
-        read_roster(2_001),
+        strip_and_check_pressure(read_roster(2_001), 2_000)?,
         json!({ "machines": [
         not_reporting("aspen1", false),
         { "machine": PEER, "placement_configured": true, "herdr_windows_configured": true, "state": "reporting",
@@ -1509,7 +1568,7 @@ fn enrolled_roster_reports_only_fresh_successful_herdr_counts() -> TestResult {
     ROSTER_CLOCK.set(3_000);
     fs::write(root.join("unreachable"), "")?;
     dispatcher.tick(3_000)?;
-    let failure = read_roster(3_001);
+    let failure = strip_and_check_pressure(read_roster(3_001), 2_000)?;
     assert_eq!(
         failure,
         json!({ "machines": [
@@ -1527,7 +1586,10 @@ fn enrolled_roster_reports_only_fresh_successful_herdr_counts() -> TestResult {
     ] })
     );
 
-    let stale = read_roster(3_000 + service.config.policy.tick_ms * 3);
+    let stale = strip_and_check_pressure(
+        read_roster(3_000 + service.config.policy.tick_ms * 3),
+        2_000,
+    )?;
     assert_eq!(
         stale,
         json!({ "machines": [
@@ -1897,5 +1959,38 @@ fn drain_and_dispatch_pause_prevent_new_dispatches_and_pane_steering_works() -> 
         assert_eq!(resp.status, 409, "{method} {suffix}");
     }
 
+    Ok(())
+}
+
+#[test]
+fn automatic_queued_rebalance_rehomes_off_draining_host_onto_healthy_peer() -> TestResult {
+    let (mut fleet, request) = move_fixture(true)?;
+    let mut store = fleet.service.store.open_coordinator()?;
+    assert!(
+        store
+            .fleet_state()?
+            .sessions
+            .for_attempt(&request.attempt)
+            .is_none()
+    );
+
+    // Drain COORDINATOR where the automatic reservation is currently pinned.
+    let drained = move_route(
+        &fleet,
+        COORDINATOR,
+        "POST",
+        &format!("/v1/machines/{COORDINATOR}/drain"),
+        &json!({ "draining": true, "reason": "host maintenance", "request_id": "auto-rebal-1" }),
+    );
+    assert_eq!(drained.status, 200, "{}", drained.body);
+
+    // Next tick automatically re-homes the queued reservation onto PEER and binds its session.
+    fleet.dispatcher.tick(now())?;
+    let state = store.fleet_state()?;
+    let session = state
+        .sessions
+        .for_attempt(&request.attempt)
+        .ok_or("expected attempt to auto-rebalance and bind session on healthy peer")?;
+    assert_eq!(session.machine, PEER);
     Ok(())
 }

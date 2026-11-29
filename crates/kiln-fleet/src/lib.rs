@@ -27,3 +27,4 @@ pub mod repositories;
 pub mod server;
 pub mod store;
 pub mod swarm;
+pub mod telemetry;

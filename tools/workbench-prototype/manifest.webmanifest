@@ -1,0 +1,10 @@
+{
+  "name": "Kiln Factory Steering Cockpit",
+  "short_name": "Kiln",
+  "description": "Kiln Software Factory Control Plane — Ink on Paper",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ececec",
+  "theme_color": "#ececec",
+  "orientation": "any"
+}

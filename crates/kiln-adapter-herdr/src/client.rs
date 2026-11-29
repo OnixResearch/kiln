@@ -551,7 +551,10 @@ impl HerdrClient {
                 (machine.label.clone(), load)
             })
             .collect();
-        Occupancy { machines }
+        Occupancy {
+            machines,
+            pressure: std::collections::BTreeMap::new(),
+        }
     }
 
     // Deviation from the design's `create_worktree(machine, repository,
