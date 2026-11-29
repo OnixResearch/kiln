@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import re
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -166,9 +168,82 @@ def is_local_host(host: str, local_hostname: str | None = None) -> bool:
     return host in {current, short, "localhost", "127.0.0.1"} - {""}
 
 
-def ssh_destination(host: str, local_hostname: str | None = None) -> tuple[str, bool]:
+def lookup_inventory_target_host(repo: str, host: str) -> str | None:
+    """Read deploy.targetHost for `host` from inventory/core/machines.ncl if present."""
+    machines_ncl = os.path.join(repo, "inventory", "core", "machines.ncl")
+    if not os.path.isfile(machines_ncl):
+        return None
+    try:
+        with open(machines_ncl, "r", encoding="utf-8") as handle:
+            content = handle.read()
+    except OSError:
+        return None
+    # Match `<host> = { ... }` at machine definition indentation (4 spaces)
+    pat = re.compile(rf"(?m)^    {re.escape(host)}\s*=\s*\{{")
+    match = pat.search(content)
+    if not match:
+        return None
+    depth = 0
+    end_idx = len(content)
+    for idx in range(match.end() - 1, len(content)):
+        ch = content[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end_idx = idx + 1
+                break
+    block = content[match.start() : end_idx]
+    target_match = re.search(
+        r'(?m)^\s*(?:deploy\.)?targetHost\s*=\s*"([^"\s]+)"',
+        block,
+    )
+    return target_match.group(1) if target_match else None
+
+
+def ssh_destination(
+    host: str,
+    local_hostname: str | None = None,
+    *,
+    repo: str | None = None,
+) -> tuple[str, bool]:
     local = is_local_host(host, local_hostname=local_hostname)
-    return ("root@localhost", True) if local else (f"root@{host}", False)
+    if local:
+        return ("root@localhost", True)
+    if repo is not None:
+        inv_target = lookup_inventory_target_host(repo, host)
+        if inv_target:
+            return (inv_target, False)
+    return (f"root@{host}", False)
+
+
+def build_clan_update_cmd(
+    repo: str,
+    host: str,
+    *,
+    clan_bin: str = "clan",
+    remote_builders: bool = False,
+    target_host: str | None = None,
+    local_build_host: bool = False,
+) -> list[str]:
+    cmd = [
+        clan_bin,
+        "machines",
+        "update",
+        host,
+        "--flake",
+        repo,
+        "--host-key-check",
+        "accept-new",
+    ]
+    if not remote_builders:
+        cmd.extend(["--option", "builders", ""])
+    if target_host:
+        cmd.extend(["--target-host", target_host])
+    if local_build_host:
+        cmd.extend(["--build-host", "localhost"])
+    return cmd
 
 
 def build_ssh_command(ssh_dest: str) -> list[str]:
@@ -485,9 +560,11 @@ def format_dry_run_plan(
     claim_payload: dict[str, object] | None,
     build_cmd: list[str],
     skip_smoke: bool,
+    backend: str = "raw",
+    clan_cmd: list[str] | None = None,
 ) -> str:
     lines = [
-        f"DRY-RUN DEPLOY PLAN for host={host}",
+        f"DRY-RUN DEPLOY PLAN for host={host} (backend={backend})",
         f"1. preflight: repo={preflight['repo']} branch={preflight['branch']} dirty={preflight['dirty']}",
     ]
     if claim_payload is None:
@@ -496,21 +573,28 @@ def format_dry_run_plan(
         lines.append(
             f"2. claim: POST {claims_url.rstrip('/')}/v1/claims payload={json.dumps(claim_payload, sort_keys=True)}"
         )
-    lines.append(f"3. nix build: {shlex.join(build_cmd)}")
-    step_num = 4
-    if not is_local:
+    if backend == "clan" and clan_cmd is not None:
         lines.append(
-            f"{step_num}. nix copy: {shlex.join(build_nix_copy_cmd(ssh_dest, '<TARGET>'))}"
+            f"3. capture PREV_GEN & baseline failed units via {shlex.join(build_ssh_command(ssh_dest))}"
+        )
+        lines.append(f"4. clan deploy (vars + build + copy + switch): {shlex.join(clan_cmd)}")
+        step_num = 5
+    else:
+        lines.append(f"3. nix build: {shlex.join(build_cmd)}")
+        step_num = 4
+        if not is_local:
+            lines.append(
+                f"{step_num}. nix copy: {shlex.join(build_nix_copy_cmd(ssh_dest, '<TARGET>'))}"
+            )
+            step_num += 1
+        lines.append(
+            f"{step_num}. capture PREV_GEN & switch via {shlex.join(build_ssh_command(ssh_dest))}:"
+        )
+        lines.append("   PREV_GEN=$(readlink -f /nix/var/nix/profiles/system)")
+        lines.append(
+            '   nix-env -p /nix/var/nix/profiles/system --set "$TARGET" && "$TARGET/bin/switch-to-configuration" switch'
         )
         step_num += 1
-    lines.append(
-        f"{step_num}. capture PREV_GEN & switch via {shlex.join(build_ssh_command(ssh_dest))}:"
-    )
-    lines.append("   PREV_GEN=$(readlink -f /nix/var/nix/profiles/system)")
-    lines.append(
-        '   nix-env -p /nix/var/nix/profiles/system --set "$TARGET" && "$TARGET/bin/switch-to-configuration" switch'
-    )
-    step_num += 1
     if skip_smoke:
         lines.append(f"{step_num}. smoke: skipped (--skip-smoke)")
     else:
@@ -608,6 +692,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Override SSH destination (e.g. root@100.108.13.4) while keeping <host> for flake/claim/smoke identity",
     )
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "clan", "raw"),
+        default="auto",
+        help="Deploy backend: 'clan' delegates build/vars/switch to `clan machines update`, 'raw' uses nix build/copy/switch, 'auto' uses clan when on PATH (default: auto)",
+    )
+    parser.add_argument(
+        "--clan-bin",
+        default=os.environ.get("CLAN_BIN") or "clan",
+        help="Path or name of the clan CLI binary for --backend clan/auto (default: clan or $CLAN_BIN)",
+    )
     return parser.parse_args(argv)
 
 
@@ -625,6 +720,7 @@ def main(
     stderr: TextIO | None = None,
     local_hostname: str | None = None,
     install_signals: bool = True,
+    which_fn: Callable[[str], str | None] = shutil.which,
 ) -> int:
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
@@ -646,7 +742,8 @@ def main(
         _emit_osc(err, osc_enabled, "error", str(exc))
         return exc.exit_code
 
-    ssh_dest, is_local = ssh_destination(host, local_hostname=local_hostname)
+    ssh_dest, is_local = ssh_destination(host, local_hostname=local_hostname, repo=args.repo)
+    explicit_ssh_target: str | None = None
     if args.ssh_target:
         raw_target = args.ssh_target.strip()
         if not raw_target or any(ch.isspace() or _is_control_char(ch) for ch in raw_target):
@@ -656,6 +753,7 @@ def main(
             _emit_osc(err, osc_enabled, "error", msg)
             return 2
         ssh_dest = raw_target
+        explicit_ssh_target = raw_target
         is_local = raw_target in {"localhost", "root@localhost"}
 
     if args.smoke_only:
@@ -685,7 +783,34 @@ def main(
         _emit_osc(err, osc_enabled, "error", str(exc))
         return exc.exit_code
 
+    clan_resolved = which_fn(args.clan_bin)
+    if args.backend == "clan":
+        if not clan_resolved:
+            msg = f"--backend clan requested, but {args.clan_bin!r} was not found on PATH"
+            err.write(f"ERROR: {msg}\n")
+            err.flush()
+            _emit_osc(err, osc_enabled, "error", msg)
+            return 2
+        effective_backend = "clan"
+    elif args.backend == "auto" and clan_resolved:
+        effective_backend = "clan"
+    else:
+        effective_backend = "raw"
+
     build_cmd = build_nix_build_cmd(args.repo, host, remote_builders=args.remote_builders)
+    clan_target_host = explicit_ssh_target if explicit_ssh_target else ("root@localhost" if is_local else None)
+    clan_cmd = (
+        build_clan_update_cmd(
+            args.repo,
+            host,
+            clan_bin=clan_resolved or args.clan_bin,
+            remote_builders=args.remote_builders,
+            target_host=clan_target_host,
+            local_build_host=is_local,
+        )
+        if effective_backend == "clan"
+        else None
+    )
     claim_payload = (
         None if args.no_claim else build_claim_payload(host, session, lease_minutes)
     )
@@ -701,6 +826,8 @@ def main(
                 claim_payload=claim_payload,
                 build_cmd=build_cmd,
                 skip_smoke=args.skip_smoke,
+                backend=effective_backend,
+                clan_cmd=clan_cmd,
             )
         )
         out.flush()
@@ -750,81 +877,104 @@ def main(
             )
             out.flush()
 
-        # 1. Build toplevel
-        build_res = runner(build_cmd, capture_output=True)
-        if build_res.stderr:
-            err.write(build_res.stderr)
-            err.flush()
-        if build_res.returncode != 0:
-            if build_res.stdout:
-                out.write(build_res.stdout)
-                out.flush()
-            raise DeployError(
-                f"nix build failed for {host} (exit {build_res.returncode})",
-                exit_code=build_res.returncode or 1,
-            )
-        out_lines = [ln.strip() for ln in build_res.stdout.splitlines() if ln.strip()]
-        if not out_lines or not out_lines[-1].startswith("/nix/store/"):
-            raise DeployError(
-                f"nix build did not return a /nix/store path: {build_res.stdout!r}"
-            )
-        target_path = out_lines[-1]
-        out.write(f"BUILT {target_path}\n")
-        out.flush()
-
-        # 2. Copy closure if deploying remotely
-        if not is_local:
-            copy_cmd = build_nix_copy_cmd(ssh_dest, target_path)
-            copy_res = runner(copy_cmd, capture_output=True)
-            if copy_res.stdout:
-                out.write(copy_res.stdout)
-                out.flush()
-            if copy_res.stderr:
-                err.write(copy_res.stderr)
+        def _capture_prev_gen() -> tuple[str, tuple[str, ...]]:
+            prev_res = _run_ssh_script(runner, ssh_dest, build_prev_gen_script())
+            if prev_res.stderr:
+                err.write(prev_res.stderr)
                 err.flush()
-            if copy_res.returncode != 0:
+            if prev_res.returncode != 0:
                 raise DeployError(
-                    f"nix copy to {ssh_dest} failed (exit {copy_res.returncode})",
-                    exit_code=copy_res.returncode or 1,
+                    f"failed to capture PREV_GEN on {ssh_dest} (exit {prev_res.returncode})",
+                    exit_code=prev_res.returncode or 1,
                 )
+            prev_lines = [ln.strip() for ln in prev_res.stdout.splitlines() if ln.strip()]
+            gen = prev_lines[0] if prev_lines else ""
+            baseline_failed = tuple(
+                sorted(
+                    {
+                        ln[len("PRE_FAILED:") :].strip()
+                        for ln in prev_lines[1:]
+                        if ln.startswith("PRE_FAILED:") and ln[len("PRE_FAILED:") :].strip()
+                    }
+                )
+            )
+            if not gen.startswith("/nix/store/"):
+                raise DeployError(f"unexpected PREV_GEN path on {ssh_dest}: {prev_res.stdout!r}")
+            out.write(f"PREV_GEN {gen}\n")
+            if baseline_failed:
+                out.write(f"PRE_FAILED {', '.join(baseline_failed)}\n")
+            out.flush()
+            return gen, baseline_failed
 
-        # 3. Capture PREV_GEN before activating
-        prev_res = _run_ssh_script(runner, ssh_dest, build_prev_gen_script())
-        if prev_res.stderr:
-            err.write(prev_res.stderr)
-            err.flush()
-        if prev_res.returncode != 0:
-            raise DeployError(
-                f"failed to capture PREV_GEN on {ssh_dest} (exit {prev_res.returncode})",
-                exit_code=prev_res.returncode or 1,
-            )
-        prev_lines = [ln.strip() for ln in prev_res.stdout.splitlines() if ln.strip()]
-        prev_gen = prev_lines[0] if prev_lines else ""
-        pre_failed = tuple(
-            sorted(
-                {
-                    ln[len("PRE_FAILED:") :].strip()
-                    for ln in prev_lines[1:]
-                    if ln.startswith("PRE_FAILED:") and ln[len("PRE_FAILED:") :].strip()
-                }
-            )
-        )
-        if not prev_gen.startswith("/nix/store/"):
-            raise DeployError(f"unexpected PREV_GEN path on {ssh_dest}: {prev_res.stdout!r}")
-        out.write(f"PREV_GEN {prev_gen}\n")
-        if pre_failed:
-            out.write(f"PRE_FAILED {', '.join(pre_failed)}\n")
-        out.flush()
+        if effective_backend == "clan":
+            assert clan_cmd is not None
+            # 1. Capture PREV_GEN & baseline failed units before `clan machines update`
+            prev_gen, pre_failed = _capture_prev_gen()
 
-        # 4. Activate target generation
-        switch_res = _run_ssh_script(
-            runner, ssh_dest, build_switch_script(target_path), stream_to=(out, err)
-        )
-        if switch_res.returncode != 0:
-            raise DeployError(
-                f"switch-to-configuration failed on {host} (exit {switch_res.returncode})",
-                exit_code=switch_res.returncode or 1,
+            # 2. Delegate vars + build + copy + switch to `clan machines update`
+            clan_res = runner(clan_cmd, capture_output=True)
+            if clan_res.stdout:
+                out.write(clan_res.stdout)
+                out.flush()
+            if clan_res.stderr:
+                err.write(clan_res.stderr)
+                err.flush()
+            if clan_res.returncode != 0:
+                raise DeployError(
+                    f"clan machines update failed for {host} (exit {clan_res.returncode})",
+                    exit_code=clan_res.returncode or 1,
+                )
+        else:
+            # 1. Build toplevel
+            build_res = runner(build_cmd, capture_output=True)
+            if build_res.stderr:
+                err.write(build_res.stderr)
+                err.flush()
+            if build_res.returncode != 0:
+                if build_res.stdout:
+                    out.write(build_res.stdout)
+                    out.flush()
+                raise DeployError(
+                    f"nix build failed for {host} (exit {build_res.returncode})",
+                    exit_code=build_res.returncode or 1,
+                )
+            out_lines = [ln.strip() for ln in build_res.stdout.splitlines() if ln.strip()]
+            if not out_lines or not out_lines[-1].startswith("/nix/store/"):
+                raise DeployError(
+                    f"nix build did not return a /nix/store path: {build_res.stdout!r}"
+                )
+            target_path = out_lines[-1]
+            out.write(f"BUILT {target_path}\n")
+            out.flush()
+
+            # 2. Copy closure if deploying remotely
+            if not is_local:
+                copy_cmd = build_nix_copy_cmd(ssh_dest, target_path)
+                copy_res = runner(copy_cmd, capture_output=True)
+                if copy_res.stdout:
+                    out.write(copy_res.stdout)
+                    out.flush()
+                if copy_res.stderr:
+                    err.write(copy_res.stderr)
+                    err.flush()
+                if copy_res.returncode != 0:
+                    raise DeployError(
+                        f"nix copy to {ssh_dest} failed (exit {copy_res.returncode})",
+                        exit_code=copy_res.returncode or 1,
+                    )
+
+            # 3. Capture PREV_GEN & baseline failed units before activating
+            prev_gen, pre_failed = _capture_prev_gen()
+
+            # 4. Activate target generation
+            switch_res = _run_ssh_script(
+                runner, ssh_dest, build_switch_script(target_path), stream_to=(out, err)
             )
+            if switch_res.returncode != 0:
+                raise DeployError(
+                    f"switch-to-configuration failed on {host} (exit {switch_res.returncode})",
+                    exit_code=switch_res.returncode or 1,
+                )
 
         # 5. Canary smoke gate + auto-rollback
         if not args.skip_smoke:

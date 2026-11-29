@@ -205,6 +205,15 @@ class FakeRunner:
             )
         if cmd[:2] == ["nix", "copy"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if len(cmd) >= 3 and os.path.basename(cmd[0]) == "clan" and cmd[1:3] == ["machines", "update"]:
+            if callable(self.on_build):
+                self.on_build()
+            return subprocess.CompletedProcess(
+                cmd,
+                self.switch_rc,
+                stdout="clan updated\n" if self.switch_rc == 0 else "",
+                stderr="" if self.switch_rc == 0 else "clan update failed\n",
+            )
         if cmd[0] == "ssh":
             script = input_text or ""
             if "readlink -f /nix/var/nix/profiles/system" in script:
@@ -607,6 +616,93 @@ class OnixDeployTests(unittest.TestCase):
         )
         self.assertEqual(rc_bad, 2)
         self.assertIn("invalid --ssh-target", err_bad.getvalue())
+
+    def test_clan_backend_happy_path_and_inventory_target_host(self) -> None:
+        state = MockKilnState()
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as server:
+            repo = make_temp_git_repo(tmp)
+            inv_dir = os.path.join(repo, "inventory", "core")
+            os.makedirs(inv_dir, exist_ok=True)
+            with open(os.path.join(inv_dir, "machines.ncl"), "w", encoding="utf-8") as f:
+                f.write(
+                    '{\n  machines = {\n    aspen3 = {\n      name = "aspen3",\n'
+                    '      deploy.targetHost = "root@100.108.13.4",\n    },\n  },\n}\n'
+                )
+            subprocess.run(["git", "-C", repo, "add", "inventory/core/machines.ncl"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", repo, "commit", "-m", "add inventory"], check=True, capture_output=True)
+
+            runner = FakeRunner()
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                ["aspen3", "--repo", repo, "--claims-url", server.url, "--osc7501"],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+                which_fn=lambda name: "/nix/store/fake/bin/clan" if name == "clan" else None,
+            )
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(len(state.acquire_requests), 1)
+            self.assertEqual(len(state.release_requests), 1)
+            non_git = [c[0] for c in runner.calls if c[0][0] != "git"]
+            # 1. PREV_GEN via inventory targetHost, 2. clan machines update, 3. smoke via inventory targetHost
+            self.assertEqual(non_git[0], ["ssh", "-o", "BatchMode=yes", "root@100.108.13.4", "sh", "-s"])
+            self.assertEqual(
+                non_git[1],
+                [
+                    "/nix/store/fake/bin/clan",
+                    "machines",
+                    "update",
+                    "aspen3",
+                    "--flake",
+                    repo,
+                    "--host-key-check",
+                    "accept-new",
+                    "--option",
+                    "builders",
+                    "",
+                ],
+            )
+            self.assertEqual(non_git[2], ["ssh", "-o", "BatchMode=yes", "root@100.108.13.4", "sh", "-s"])
+
+    def test_clan_backend_smoke_failure_auto_rollbacks(self) -> None:
+        state = MockKilnState()
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as server:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner(smoke_rc=1)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                ["britton-desktop", "--repo", repo, "--claims-url", server.url, "--backend", "clan"],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+                which_fn=lambda name: "/usr/bin/clan" if name == "clan" else None,
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(len(state.acquire_requests), 1)
+            self.assertEqual(len(state.release_requests), 1)
+            # Verify rollback SSH call ran with PREV_GEN
+            ssh_scripts = [c[1] or "" for c in runner.calls if c[0][0] == "ssh"]
+            self.assertTrue(any("PREV_GEN=" in s and "switch-to-configuration" in s for s in ssh_scripts))
+
+    def test_clan_backend_missing_binary_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_temp_git_repo(tmp)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                ["britton-desktop", "--repo", repo, "--backend", "clan"],
+                runner=FakeRunner(),
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+                which_fn=lambda _name: None,
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("was not found on PATH", err.getvalue())
 
 
 if __name__ == "__main__":
