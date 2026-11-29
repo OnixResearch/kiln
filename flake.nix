@@ -241,7 +241,7 @@
       # Property-based testing rail for terminal surfaces. The binary is a
       # separately executed tool; it never links into Kiln.
       bombadilPackageFor = system: bombadil.packages.${system}.default;
-      packageFor =
+      workspaceBaseFor =
         system:
         let
           pkgs = import nixpkgs {
@@ -254,129 +254,206 @@
             rustc = toolchain;
           };
         in
-        rustPlatform.buildRustPackage {
-          pname = "kiln";
-          version = "0.1.0";
-          src = self;
-          cargoLock = {
-            lockFile = ./Cargo.lock;
+        {
+          inherit pkgs rustPlatform;
+          commonArgs = {
+            version = "0.1.0";
+            src = self;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+            };
+            nativeBuildInputs = [
+              pkgs.cmake
+              pkgs.pkg-config
+            ];
+            buildInputs = [
+              pkgs.zlib
+              pkgs.openssl
+            ];
           };
-          nativeBuildInputs = [
-            pkgs.cmake
-            pkgs.pkg-config
-          ];
-          # The workspace tests include kiln-fleet's dispatch tests, which
-          # create and clone fixture Git repositories.
-          nativeCheckInputs = [
-            pkgs.python3
-            pkgs.git
-            pkgs.openssl
-          ];
-          buildInputs = [
-            pkgs.zlib
-            pkgs.openssl
-          ];
-          cargoBuildFlags = [
-            "--workspace"
-            "--all-targets"
-          ];
-          cargoTestFlags = [ "--workspace" ];
-          postInstall = ''
-            install -Dm644 config/implementation-campaign-drive.ncl \
+        };
+      # Single shared workspace build for all factory binaries plus the synthetic
+      # exploration example so bumping Kiln compiles shared crates once.
+      workspaceFor =
+        system:
+        let
+          base = workspaceBaseFor system;
+          inherit (base) pkgs rustPlatform commonArgs;
+          rustTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+        in
+        rustPlatform.buildRustPackage (
+          commonArgs
+          // {
+            pname = "kiln-workspace";
+            cargoBuildFlags = [
+              "--workspace"
+              "--bins"
+            ];
+            doCheck = false;
+            postBuild = ''
+              cargo build \
+                -j "$NIX_BUILD_CORES" \
+                --target "${rustTarget}" \
+                --offline \
+                --frozen \
+                --profile release \
+                -p kiln-web-service \
+                --example explore
+            '';
+            postInstall = ''
+              install -Dm755 \
+                "target/${rustTarget}/release/examples/explore" \
+                "$out/libexec/kiln/kiln-website-exploration"
+              install -Dm644 config/implementation-campaign-drive.ncl \
+                "$out/share/kiln/implementation-campaign-drive.ncl"
+            '';
+          }
+        );
+      workspaceCheckFor =
+        system:
+        let
+          base = workspaceBaseFor system;
+          inherit (base) pkgs rustPlatform commonArgs;
+        in
+        rustPlatform.buildRustPackage (
+          commonArgs
+          // {
+            pname = "kiln";
+            # The workspace tests include kiln-fleet's dispatch tests, which
+            # create and clone fixture Git repositories.
+            nativeCheckInputs = [
+              pkgs.python3
+              pkgs.git
+              pkgs.openssl
+              pkgs.gnutar
+            ];
+            cargoBuildFlags = [
+              "--workspace"
+              "--all-targets"
+            ];
+            cargoTestFlags = [ "--workspace" ];
+            postInstall = ''
+              install -Dm644 config/implementation-campaign-drive.ncl \
+                "$out/share/kiln/implementation-campaign-drive.ncl"
+            '';
+          }
+        );
+      packageFor =
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          workspace = workspaceFor system;
+        in
+        pkgs.runCommand "kiln-0.1.0"
+          {
+            meta = {
+              description = "Kiln provider-neutral CI control plane";
+              mainProgram = "kiln";
+            };
+          }
+          ''
+            mkdir -p "$out/bin" "$out/share/kiln"
+            for bin in "${workspace}/bin/"*; do
+              ln -s "$bin" "$out/bin/$(basename "$bin")"
+            done
+            ln -s "${workspace}/share/kiln/implementation-campaign-drive.ncl" \
               "$out/share/kiln/implementation-campaign-drive.ncl"
           '';
-        };
       # r[impl kiln.web.deploy.install]
       webServicePackageFor =
         system:
-        (packageFor system).overrideAttrs (old: {
-          pname = "kiln-web-service";
-          cargoBuildFlags = [
-            "-p"
-            "kiln-web-service"
-            "--bin"
-            "kiln-web-service"
-          ];
-          cargoTestFlags = [
-            "-p"
-            "kiln-web-service"
-          ];
-          postInstall = (old.postInstall or "") + ''
-            install -Dm644 deployment/kiln-web-service.service.in \
+        let
+          pkgs = import nixpkgs { inherit system; };
+          workspace = workspaceFor system;
+        in
+        pkgs.runCommand "kiln-web-service"
+          {
+            meta = {
+              description = "Authenticated single-tenant Kiln web service with supervised deployment assets";
+              mainProgram = "kiln-web-service";
+            };
+          }
+          ''
+            mkdir -p "$out/bin" "$out/share/kiln" "$out/lib/systemd/system"
+            ln -s "${workspace}/bin/kiln-web-service" "$out/bin/kiln-web-service"
+            ln -s "${workspace}/share/kiln/implementation-campaign-drive.ncl" \
+              "$out/share/kiln/implementation-campaign-drive.ncl"
+            install -Dm644 ${./deployment/kiln-web-service.service.in} \
               "$out/lib/systemd/system/kiln-web-service.service"
             substituteInPlace "$out/lib/systemd/system/kiln-web-service.service" \
               --replace-fail '@out@' "$out"
           '';
-          meta.description = "Authenticated single-tenant Kiln web service with supervised deployment assets";
-        });
       # r[impl kiln.implementation_qualification.real_stages]
       implementationFixturesPackageFor =
         system:
-        (packageFor system).overrideAttrs (_: {
-          pname = "kiln-implementation-fixtures";
-          buildFeatures = [
-            "kiln-adapter-github/protocol-fixtures"
-            "kiln-web-service/implementation-fixtures"
-          ];
-          cargoBuildFlags = [
-            "-p"
-            "kiln-adapter-github"
-            "-p"
-            "kiln-adapter-lattice"
-            "-p"
-            "kiln-adapter-cairn"
-            "-p"
-            "kiln-web-service"
-            "--bins"
-          ];
-          cargoTestFlags = [
-            "-p"
-            "kiln-adapter-github"
-            "-p"
-            "kiln-adapter-lattice"
-            "-p"
-            "kiln-adapter-cairn"
-            "-p"
-            "kiln-web-service"
-          ];
-          meta.description = "Explicit local scripted implementation fixtures; no production provider fallback";
-        });
+        let
+          base = workspaceBaseFor system;
+          inherit (base) pkgs rustPlatform commonArgs;
+        in
+        rustPlatform.buildRustPackage (
+          commonArgs
+          // {
+            pname = "kiln-implementation-fixtures";
+            nativeCheckInputs = [
+              pkgs.python3
+              pkgs.git
+              pkgs.openssl
+            ];
+            buildFeatures = [
+              "kiln-adapter-github/protocol-fixtures"
+              "kiln-web-service/implementation-fixtures"
+            ];
+            cargoBuildFlags = [
+              "-p"
+              "kiln-adapter-github"
+              "-p"
+              "kiln-adapter-lattice"
+              "-p"
+              "kiln-adapter-cairn"
+              "-p"
+              "kiln-web-service"
+              "--bins"
+            ];
+            cargoTestFlags = [
+              "-p"
+              "kiln-adapter-github"
+              "-p"
+              "kiln-adapter-lattice"
+              "-p"
+              "kiln-adapter-cairn"
+              "-p"
+              "kiln-web-service"
+            ];
+            postInstall = ''
+              install -Dm644 config/implementation-campaign-drive.ncl \
+                "$out/share/kiln/implementation-campaign-drive.ncl"
+            '';
+            meta.description = "Explicit local scripted implementation fixtures; no production provider fallback";
+          }
+        );
       # r[impl kiln.web.exploration.scenario.deploy]
       websiteExplorationPackageFor =
         system:
         let
           pkgs = import nixpkgs { inherit system; };
+          workspace = workspaceFor system;
         in
-        (packageFor system).overrideAttrs (_: {
-          pname = "kiln-website-exploration";
-          cargoBuildFlags = [
-            "-p"
-            "kiln-web-service"
-            "--example"
-            "explore"
-          ];
-          cargoTestFlags = [
-            "-p"
-            "kiln-web-service"
-            "--example"
-            "explore"
-          ];
-          # The base postInstall ships the web service's implementation-campaign
-          # drive profile; the synthetic explorer has no use for it, and two
-          # profile packages cannot provide the same file.
-          postInstall = "";
-          installPhase = ''
-            runHook preInstall
-            install -Dm755 target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/examples/explore \
+        pkgs.runCommand "kiln-website-exploration"
+          {
+            meta = {
+              description = "Disposable loopback-only Kiln website exploration with synthetic examples";
+              mainProgram = "kiln-website-exploration";
+            };
+          }
+          ''
+            mkdir -p "$out/bin" "$out/share/systemd/user"
+            ln -s "${workspace}/libexec/kiln/kiln-website-exploration" \
               "$out/bin/kiln-website-exploration"
-            install -Dm644 deployment/kiln-website-exploration.service.in \
+            install -Dm644 ${./deployment/kiln-website-exploration.service.in} \
               "$out/share/systemd/user/kiln-website-exploration.service"
             substituteInPlace "$out/share/systemd/user/kiln-website-exploration.service" \
               --replace-fail '@out@' "$out"
-            runHook postInstall
           '';
-          meta.description = "Disposable loopback-only Kiln website exploration with synthetic examples";
-        });
       # r[impl kiln.web.exploration.browser_property_rail.scenario.cohort]
       webExplorationBombadilPackageFor =
         system:
@@ -397,52 +474,95 @@
       # Standalone Cairn intake binary from the adapter package.
       kilnCairnIntakePackageFor =
         system:
-        (packageFor system).overrideAttrs (_: {
-          pname = "kiln-cairn-intake";
-          cargoBuildFlags = [
-            "-p"
-            "kiln-adapter-cairn"
-            "--bin"
-            "kiln-cairn-intake"
-          ];
-          cargoTestFlags = [
-            "-p"
-            "kiln-adapter-cairn"
-            "--bin"
-            "kiln-cairn-intake"
-          ];
-          meta.description = "Admit complete Cairn implementation-ready snapshots into the durable Kiln work ledger";
-        });
+        let
+          pkgs = import nixpkgs { inherit system; };
+          workspace = workspaceFor system;
+        in
+        pkgs.runCommand "kiln-cairn-intake"
+          {
+            meta = {
+              description = "Admit complete Cairn implementation-ready snapshots into the durable Kiln work ledger";
+              mainProgram = "kiln-cairn-intake";
+            };
+          }
+          ''
+            mkdir -p "$out/bin"
+            ln -s "${workspace}/bin/kiln-cairn-intake" "$out/bin/kiln-cairn-intake"
+          '';
       # Fleet orchestration: claim authority, herdr dispatcher, MCP server and
-      # client commands in one binary. Its tests drive git and tar.
+      # client commands in one binary.
       # r[impl kiln.fleet.api]
       kilnFleetPackageFor =
         system:
         let
           pkgs = import nixpkgs { inherit system; };
+          workspace = workspaceFor system;
         in
-        (packageFor system).overrideAttrs (old: {
-          pname = "kiln-fleet";
-          cargoBuildFlags = [
-            "-p"
-            "kiln-fleet"
-            "--bin"
-            "kiln-fleet"
-          ];
-          cargoTestFlags = [
-            "-p"
-            "kiln-fleet"
-          ];
-          nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
-            pkgs.git
-            pkgs.gnutar
-          ];
-          postInstall = "";
-          meta = {
-            description = "Kiln fleet orchestration: claim authority and herdr dispatcher for interactive agents";
-            mainProgram = "kiln-fleet";
-          };
-        });
+        pkgs.runCommand "kiln-fleet"
+          {
+            meta = {
+              description = "Kiln fleet orchestration: claim authority and herdr dispatcher for interactive agents";
+              mainProgram = "kiln-fleet";
+            };
+          }
+          ''
+            mkdir -p "$out/bin"
+            ln -s "${workspace}/bin/kiln-fleet" "$out/bin/kiln-fleet"
+          '';
+      onixWorktreeGcPackageFor =
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        pkgs.runCommand "onix-worktree-gc"
+          {
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            meta = {
+              description = "Canonical OnixResearch repository and git worktree hygiene CLI";
+              mainProgram = "onix-worktree-gc";
+            };
+          }
+          ''
+            install -Dm755 ${./tools/onix-worktree-gc} "$out/libexec/onix-worktree-gc"
+            mkdir -p "$out/bin"
+            makeWrapper ${pkgs.python3}/bin/python3 "$out/bin/onix-worktree-gc" \
+              --add-flags "-B $out/libexec/onix-worktree-gc" \
+              --prefix PATH : ${
+                pkgs.lib.makeBinPath [
+                  pkgs.python3
+                  pkgs.git
+                  pkgs.coreutils
+                ]
+              }
+          '';
+      onixDeployPackageFor =
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        pkgs.runCommand "onix-deploy"
+          {
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            meta = {
+              description = "Canonical NixOS host deployment CLI for Onix and Kiln hosts";
+              mainProgram = "onix-deploy";
+            };
+          }
+          ''
+            install -Dm755 ${./tools/onix-deploy} "$out/libexec/onix-deploy"
+            mkdir -p "$out/bin"
+            makeWrapper ${pkgs.python3}/bin/python3 "$out/bin/onix-deploy" \
+              --add-flags "-B $out/libexec/onix-deploy" \
+              --prefix PATH : ${
+                pkgs.lib.makeBinPath [
+                  pkgs.python3
+                  pkgs.git
+                  pkgs.openssh
+                  pkgs.nix
+                  pkgs.coreutils
+                ]
+              }
+          '';
       # Reviewed guest kernel shared by every Kiln microVM guest image: the
       # pinned guest nixpkgs kernel, its stripped vmlinux and a plain-module
       # closure for an explicit root module list.
@@ -518,19 +638,7 @@
           vmmBinary = "${vmmPackage}/bin/${
             if vmm == "firecracker" then "firecracker" else "cloud-hypervisor"
           }";
-          agent = (packageFor system).overrideAttrs (_: {
-            pname = "kiln-microvm-guest-agent";
-            cargoBuildFlags = [
-              "-p"
-              "kiln-microvm"
-              "--bin"
-              "kiln-microvm-guest"
-            ];
-            cargoTestFlags = [
-              "-p"
-              "kiln-microvm"
-            ];
-          });
+          agent = workspaceFor system;
           rootModules = [
             (if vmm == "firecracker" then "virtio_mmio" else "virtio_pci")
             "virtio_blk"
@@ -634,19 +742,7 @@
           inherit (latticeWorkerCohort) lattice;
           latticeBinary = "${lattice}/bin/lattice";
           vmmBinary = "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor";
-          guestShell = (packageFor system).overrideAttrs (_: {
-            pname = "kiln-lattice-worker-guest";
-            cargoBuildFlags = [
-              "-p"
-              "kiln-microvm"
-              "--bin"
-              "kiln-lattice-worker-guest"
-            ];
-            cargoTestFlags = [
-              "-p"
-              "kiln-microvm"
-            ];
-          });
+          guestShell = workspaceFor system;
           guestShellBinary = "${guestShell}/bin/kiln-lattice-worker-guest";
           workflowNames = [
             "log-triage"
@@ -1169,6 +1265,8 @@
           celld-cohort = celldCohortPackageFor system;
           pijul-cohort-fixture-producer = pijulCohortPackageFor system;
           secretspec-cohort = secretspecPackageFor system;
+          onix-worktree-gc = onixWorktreeGcPackageFor system;
+          onix-deploy = onixDeployPackageFor system;
           default = packageFor system;
         }
         # The Firecracker guest's CPU template and module set are x86_64-only.
@@ -1290,6 +1388,16 @@
           program = "${dashboardToolsPackageFor system}/bin/kiln-dashboard-publish";
           meta.description = "Render and atomically deliver an explicitly configured dashboard catalog";
         };
+        onix-worktree-gc = {
+          type = "app";
+          program = "${onixWorktreeGcPackageFor system}/bin/onix-worktree-gc";
+          meta.description = "Manage canonical OnixResearch repository and git worktree hygiene";
+        };
+        onix-deploy = {
+          type = "app";
+          program = "${onixDeployPackageFor system}/bin/onix-deploy";
+          meta.description = "Deploy Onix and Kiln NixOS hosts from clean main with claim and smoke-rollback gates";
+        };
         default = self.apps.${system}.kiln;
       });
 
@@ -1315,7 +1423,7 @@
             cargo = radiclePatchToolchain;
             rustc = radiclePatchToolchain;
           };
-          package = packageFor system;
+          package = workspaceCheckFor system;
           hostPackage = kilnAspenHostPackageFor system;
           migrationBridgePackage = kilnMigrationBridgePackageFor system;
           # Octet for a standalone runtime whose Molten closure contains Kamacite:

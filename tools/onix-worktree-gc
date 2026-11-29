@@ -1,0 +1,895 @@
+#!/usr/bin/env python3
+"""Canonical OnixResearch repository & git worktree hygiene CLI (`onix-worktree-gc`).
+
+Pure core classification & claim-matching logic paired with a thin imperative shell
+over git, filesystem discovery, and the Kiln HTTP claims API.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Sequence
+
+DEFAULT_ROOTS: tuple[str, ...] = (
+    "/home/brittonr/git/onix-core",
+    "/home/brittonr/git/OnixResearch",
+)
+DEFAULT_CLAIMS_URL = "http://127.0.0.1:8095/v1/claims"
+DEFAULT_WORKTREE_ROOT = "~/.local/state/worktrees"
+CLAIMS_HTTP_TIMEOUT_SECONDS = 3.0
+GIT_CMD_TIMEOUT_SECONDS = 30.0
+
+BUCKET_CLAIMED_SKIP = "CLAIMED_SKIP"
+BUCKET_BROKEN_ADMIN = "BROKEN_ADMIN"
+BUCKET_STALE_DIRTY = "STALE_DIRTY"
+BUCKET_UNPUSHED = "UNPUSHED"
+BUCKET_SAFE_PRUNE = "SAFE_PRUNE"
+
+ALL_BUCKETS: tuple[str, ...] = (
+    BUCKET_CLAIMED_SKIP,
+    BUCKET_BROKEN_ADMIN,
+    BUCKET_STALE_DIRTY,
+    BUCKET_UNPUSHED,
+    BUCKET_SAFE_PRUNE,
+)
+
+STRAY_NAME_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^aspen-.*-\d{8}$"),
+    re.compile(r"^aspen-w\d+$"),
+    re.compile(r"^chaoscontrol-"),
+    re.compile(r"^octet-"),
+    re.compile(r"-wt-"),
+    re.compile(r"-\d{8}$"),
+)
+
+_SCP_REMOTE_RE = re.compile(r"^(?:[^@/\s]+@)?[^:/\s]+:([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
+_URL_REMOTE_RE = re.compile(r"^(?:https?|ssh|git)://(?:[^@/\s]+@)?[^/\s]+/([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
+
+
+@dataclasses.dataclass(frozen=True)
+class WorktreeEntry:
+    """Single entry parsed from `git worktree list --porcelain`."""
+
+    path: str
+    head: str | None
+    branch: str | None
+    detached: bool
+    bare: bool
+    locked: bool
+    prunable: bool
+    prunable_reason: str | None
+    is_main: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class ClaimInfo:
+    """Normalized open Kiln claim targeting a repository."""
+
+    repository: str
+    fence: int | None
+    holder_tool: str | None
+    holder_host: str | None
+    holder_session: str | None
+    scope_path: str | None
+
+
+@dataclasses.dataclass(frozen=True)
+class WorktreeAuditItem:
+    """Classified secondary worktree record."""
+
+    bucket: str
+    reason: str
+    worktree_path: str
+    canonical_repo: str
+    repo_slug: str | None
+    branch: str | None
+    head: str | None
+    detached: bool
+    locked: bool
+    prunable: bool
+    stray_in_root: bool
+    claims: tuple[ClaimInfo, ...] = ()
+    applied_action: str | None = None
+    apply_error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bucket": self.bucket,
+            "reason": self.reason,
+            "worktree_path": self.worktree_path,
+            "canonical_repo": self.canonical_repo,
+            "repo_slug": self.repo_slug,
+            "branch": self.branch,
+            "head": self.head,
+            "detached": self.detached,
+            "locked": self.locked,
+            "prunable": self.prunable,
+            "stray_in_root": self.stray_in_root,
+            "claims": [dataclasses.asdict(c) for c in self.claims],
+            "applied_action": self.applied_action,
+            "apply_error": self.apply_error,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Pure core functions
+# ---------------------------------------------------------------------------
+
+
+def parse_remote_repo_slug(remote_url: str) -> str | None:
+    """Extract normalized lowercase `owner/repo` from a Git remote URL.
+
+    Returns None for non-repository-slug transports (e.g. `aspen://`, `rad://`,
+    or bare local filesystem paths).
+    """
+    url = remote_url.strip()
+    if not url or url.startswith(("aspen://", "rad://", "rad::")):
+        return None
+    for pattern in (_URL_REMOTE_RE, _SCP_REMOTE_RE):
+        match = pattern.match(url)
+        if match:
+            owner, repo = match.group(1), match.group(2)
+            return f"{owner.lower()}/{repo.lower()}"
+    return None
+
+
+def parse_open_claim_repos(payload: Any) -> dict[str, list[ClaimInfo]]:
+    """Parse `/v1/claims` JSON into `{lowercase_owner_repo: [ClaimInfo, ...]}`."""
+    if isinstance(payload, dict):
+        raw_claims = payload.get("claims", [])
+    elif isinstance(payload, list):
+        raw_claims = payload
+    else:
+        raise ValueError("Claims payload must be a JSON object or list")
+
+    by_repo: dict[str, list[ClaimInfo]] = {}
+    if not isinstance(raw_claims, list):
+        raise ValueError("Claims payload 'claims' field must be a list")
+
+    for entry in raw_claims:
+        if not isinstance(entry, dict):
+            continue
+        state = str(entry.get("state", "open")).lower()
+        if state != "open":
+            continue
+        scope = entry.get("scope")
+        if not isinstance(scope, dict):
+            continue
+        target = scope.get("target")
+        if not isinstance(target, dict):
+            continue
+        repo = target.get("repository")
+        if not isinstance(repo, str) or "/" not in repo:
+            continue
+
+        norm_repo = repo.strip().lower()
+        holder = entry.get("holder") if isinstance(entry.get("holder"), dict) else {}
+        raw_path = scope.get("path")
+        if isinstance(raw_path, dict):
+            scope_path = raw_path.get("path")
+        elif isinstance(raw_path, str):
+            scope_path = raw_path
+        else:
+            scope_path = None
+
+        fence_val = entry.get("fence")
+        fence = int(fence_val) if isinstance(fence_val, int) else None
+        info = ClaimInfo(
+            repository=norm_repo,
+            fence=fence,
+            holder_tool=holder.get("tool") if isinstance(holder.get("tool"), str) else None,
+            holder_host=holder.get("host") if isinstance(holder.get("host"), str) else None,
+            holder_session=holder.get("session") if isinstance(holder.get("session"), str) else None,
+            scope_path=str(scope_path) if scope_path is not None else None,
+        )
+        by_repo.setdefault(norm_repo, []).append(info)
+    return by_repo
+
+
+def parse_worktree_porcelain(output: str) -> list[WorktreeEntry]:
+    """Parse `git worktree list --porcelain` output into WorktreeEntry objects."""
+    entries: list[WorktreeEntry] = []
+    current: dict[str, Any] = {}
+
+    def flush() -> None:
+        if "path" not in current:
+            return
+        entries.append(
+            WorktreeEntry(
+                path=current["path"],
+                head=current.get("head"),
+                branch=current.get("branch"),
+                detached=bool(current.get("detached", False)),
+                bare=bool(current.get("bare", False)),
+                locked=bool(current.get("locked", False)),
+                prunable=bool(current.get("prunable", False)),
+                prunable_reason=current.get("prunable_reason"),
+                is_main=(len(entries) == 0),
+            )
+        )
+        current.clear()
+
+    for raw_line in output.splitlines():
+        line = raw_line.rstrip("\r\n")
+        if not line:
+            flush()
+            continue
+        if line.startswith("worktree "):
+            flush()
+            current["path"] = line[len("worktree "):]
+        elif line.startswith("HEAD "):
+            current["head"] = line[len("HEAD "):]
+        elif line.startswith("branch "):
+            current["branch"] = line[len("branch "):]
+        elif line == "detached":
+            current["detached"] = True
+        elif line == "bare":
+            current["bare"] = True
+        elif line == "locked" or line.startswith("locked "):
+            current["locked"] = True
+        elif line == "prunable":
+            current["prunable"] = True
+            current["prunable_reason"] = None
+        elif line.startswith("prunable "):
+            current["prunable"] = True
+            current["prunable_reason"] = line[len("prunable "):]
+
+    flush()
+    return entries
+
+
+def classify_worktree(
+    *,
+    is_claimed: bool,
+    is_prunable_or_missing: bool,
+    is_clean: bool | None,
+    is_pushed_to_remote: bool | None,
+    dirty_error: str | None = None,
+) -> tuple[str, str]:
+    """Classify a secondary worktree into one of the five canonical buckets."""
+    if is_claimed:
+        return BUCKET_CLAIMED_SKIP, "repo has an active Kiln claim"
+    if is_prunable_or_missing:
+        return BUCKET_BROKEN_ADMIN, "worktree directory missing or prunable in git admin"
+    if dirty_error is not None:
+        return BUCKET_STALE_DIRTY, f"failed to inspect working tree ({dirty_error})"
+    if not is_clean:
+        return BUCKET_STALE_DIRTY, "working tree has staged, unstaged, or untracked changes"
+    if not is_pushed_to_remote:
+        return BUCKET_UNPUSHED, "HEAD is not an ancestor of any refs/remotes/* ref"
+    return BUCKET_SAFE_PRUNE, "unclaimed, clean tree, HEAD is an ancestor of a remote-tracking ref"
+
+
+def is_stray_worktree_name(name: str) -> bool:
+    """Return True if a top-level root entry name matches known stray patterns."""
+    return any(pattern.search(name) for pattern in STRAY_NAME_PATTERNS)
+
+
+def validate_new_args(repo_arg: str, slug: str) -> tuple[str, str, str]:
+    """Validate `<org/repo>` and `<slug>` for `onix-worktree-gc new`.
+
+    Returns `(org, repo, slug)`.
+    """
+    parts = repo_arg.strip().split("/")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError(f"Expected <org/repo>, got {repo_arg!r}")
+    org, repo = parts
+    for part in (org, repo, slug):
+        if part in (".", "..") or "/" in part or "\\" in part or part.startswith("-"):
+            raise ValueError(f"Unsafe path component: {part!r}")
+    if not slug.strip():
+        raise ValueError("Slug must not be empty")
+    return org, repo, slug.strip()
+
+
+def format_human_report(report: dict[str, Any]) -> str:
+    """Format scan/apply results for human operators."""
+    lines: list[str] = []
+    mode = "APPLY" if report["apply"] else "DRY-RUN"
+    lines.append(f"onix-worktree-gc ({mode})")
+    lines.append(f"Roots: {', '.join(report['roots'])}")
+    lines.append(
+        f"Canonical repos: {report['canonical_repo_count']} | "
+        f"Secondary worktrees: {report['total_worktrees']}"
+    )
+
+    claims_status = report["claims_status"]
+    if claims_status == "loaded":
+        lines.append(
+            f"Kiln claims: loaded {len(report['claimed_repos'])} claimed repo(s) "
+            f"from {report['claims_url']}"
+        )
+    elif claims_status == "ignored":
+        lines.append("Kiln claims: IGNORED (--ignore-claims)")
+    else:
+        lines.append(f"Kiln claims: WARNING unreachable ({report.get('claims_error')})")
+
+    counts = report["counts"]
+    summary_parts = [f"{bucket}={counts.get(bucket, 0)}" for bucket in ALL_BUCKETS]
+    lines.append("Buckets: " + " | ".join(summary_parts))
+
+    stray_worktrees = [
+        item for item in report["worktrees"] if item.get("stray_in_root")
+    ]
+    if stray_worktrees:
+        lines.append(
+            f"Stray top-level worktrees under root(s): {len(stray_worktrees)}"
+        )
+
+    for bucket in ALL_BUCKETS:
+        items = [w for w in report["worktrees"] if w["bucket"] == bucket]
+        if not items:
+            continue
+        lines.append("")
+        lines.append(f"[{bucket}] ({len(items)})")
+        for item in items:
+            repo_label = item["repo_slug"] or Path(item["canonical_repo"]).name
+            flags: list[str] = []
+            if item["stray_in_root"]:
+                flags.append("stray-root")
+            if item["locked"]:
+                flags.append("locked")
+            if item["branch"]:
+                flags.append(item["branch"].removeprefix("refs/heads/"))
+            elif item["detached"]:
+                flags.append("detached")
+            if item.get("applied_action"):
+                flags.append(f"action={item['applied_action']}")
+            if item.get("apply_error"):
+                flags.append(f"error={item['apply_error']}")
+            flag_str = f" ({', '.join(flags)})" if flags else ""
+            lines.append(f"  - {item['worktree_path']} [{repo_label}]{flag_str}")
+
+    if report["stray_non_git_dirs"]:
+        lines.append("")
+        lines.append(
+            f"[STRAY_NON_GIT_DIRS] ({len(report['stray_non_git_dirs'])}) "
+            "(informational only; never auto-deleted)"
+        )
+        for path in report["stray_non_git_dirs"]:
+            lines.append(f"  - {path}")
+
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Thin imperative shell
+# ---------------------------------------------------------------------------
+
+
+def _run_git(
+    repo_or_wt: Path,
+    args: Sequence[str],
+    *,
+    timeout: float = GIT_CMD_TIMEOUT_SECONDS,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_or_wt), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def fetch_open_claims(claims_url: str) -> dict[str, list[ClaimInfo]]:
+    """Fetch and parse open claims from Kiln HTTP API."""
+    req = urllib.request.Request(
+        claims_url,
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=CLAIMS_HTTP_TIMEOUT_SECONDS) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"HTTP {resp.status} from {claims_url}")
+        raw = resp.read().decode("utf-8")
+    payload = json.loads(raw)
+    return parse_open_claim_repos(payload)
+
+
+def _resolve_canonical_repo_from_git_file(git_file: Path) -> Path | None:
+    """Follow a linked worktree `.git` file back to its parent canonical repo."""
+    try:
+        text = git_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("gitdir:"):
+            raw_gitdir = line[len("gitdir:"):].strip()
+            gitdir = Path(raw_gitdir)
+            if not gitdir.is_absolute():
+                gitdir = (git_file.parent / gitdir).resolve()
+            else:
+                gitdir = gitdir.resolve()
+            # Typically <canonical_repo>/.git/worktrees/<name>
+            if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+                return gitdir.parent.parent.parent.resolve()
+    return None
+
+
+def discover_roots(
+    roots: Sequence[Path],
+) -> tuple[list[Path], set[Path], list[str]]:
+    """Discover canonical repos, top-level stray linked worktrees, and stray non-git dirs."""
+    canonical_repos: list[Path] = []
+    seen_repos: set[Path] = set()
+    stray_top_level_worktrees: set[Path] = set()
+    stray_non_git_dirs: list[str] = []
+
+    def add_repo(repo_path: Path) -> None:
+        resolved = repo_path.resolve()
+        if resolved not in seen_repos and (resolved / ".git").is_dir():
+            seen_repos.add(resolved)
+            canonical_repos.append(resolved)
+
+    for raw_root in roots:
+        root = raw_root.expanduser()
+        if not root.exists():
+            continue
+        resolved_root = root.resolve()
+        dot_git = resolved_root / ".git"
+        if dot_git.is_dir():
+            add_repo(resolved_root)
+        if not resolved_root.is_dir():
+            continue
+
+        try:
+            children = sorted(resolved_root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+
+        for child in children:
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            child_git = child / ".git"
+            if child_git.is_dir():
+                add_repo(child)
+            elif child_git.is_file():
+                stray_top_level_worktrees.add(child.resolve())
+                parent_repo = _resolve_canonical_repo_from_git_file(child_git)
+                if parent_repo is not None:
+                    add_repo(parent_repo)
+            elif is_stray_worktree_name(child.name):
+                stray_non_git_dirs.append(str(child.resolve()))
+
+    return canonical_repos, stray_top_level_worktrees, stray_non_git_dirs
+
+
+def get_repo_remote_slugs(repo_path: Path) -> list[str]:
+    """Return normalized `owner/repo` slugs from `origin` and `github` remotes."""
+    res = _run_git(repo_path, ["remote", "-v"])
+    if res.returncode != 0:
+        return []
+    slugs: list[str] = []
+    seen: set[str] = set()
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        remote_name, remote_url = parts[0], parts[1]
+        if remote_name not in ("origin", "github"):
+            continue
+        slug = parse_remote_repo_slug(remote_url)
+        if slug and slug not in seen:
+            seen.add(slug)
+            slugs.append(slug)
+    return slugs
+
+
+def _is_head_ancestor_of_remote(
+    repo_path: Path,
+    head_sha: str | None,
+    cache: dict[tuple[Path, str], bool],
+) -> bool:
+    if not head_sha:
+        return False
+    key = (repo_path, head_sha)
+    if key in cache:
+        return cache[key]
+    res = _run_git(
+        repo_path,
+        ["for-each-ref", "--contains", head_sha, "refs/remotes/"],
+    )
+    pushed = res.returncode == 0 and bool(res.stdout.strip())
+    cache[key] = pushed
+    return pushed
+
+
+def _check_worktree_clean(wt_path: Path) -> tuple[bool | None, str | None]:
+    res = _run_git(wt_path, ["status", "--porcelain=v1", "-uall"])
+    if res.returncode != 0:
+        err = res.stderr.strip() or f"git status exited {res.returncode}"
+        return None, err
+    return (len(res.stdout.strip()) == 0), None
+
+
+def _is_under_root_top_level(wt_path: Path, roots: Sequence[Path]) -> bool:
+    resolved_parent = wt_path.resolve().parent
+    for root in roots:
+        if root.exists() and root.resolve() == resolved_parent:
+            return True
+    return False
+
+
+def scan_and_maybe_apply(
+    *,
+    roots: Sequence[Path],
+    claims_url: str,
+    ignore_claims: bool,
+    apply: bool,
+) -> tuple[int, dict[str, Any]]:
+    """Scan worktrees across roots, classify them, and optionally prune safe ones."""
+    claims_by_repo: dict[str, list[ClaimInfo]] = {}
+    claims_status = "loaded"
+    claims_error: str | None = None
+
+    if ignore_claims:
+        claims_status = "ignored"
+    else:
+        try:
+            claims_by_repo = fetch_open_claims(claims_url)
+        except (urllib.error.URLError, TimeoutError, ValueError, RuntimeError, OSError) as exc:
+            claims_status = "unreachable"
+            claims_error = str(exc)
+
+    if apply and claims_status == "unreachable" and not ignore_claims:
+        error_report = {
+            "apply": apply,
+            "roots": [str(r.expanduser()) for r in roots],
+            "claims_url": claims_url,
+            "claims_status": claims_status,
+            "claims_error": claims_error,
+            "error": (
+                f"Refusing --apply because Kiln claims endpoint {claims_url!r} "
+                f"is unreachable ({claims_error}). Pass --ignore-claims to override."
+            ),
+            "claimed_repos": [],
+            "canonical_repo_count": 0,
+            "total_worktrees": 0,
+            "counts": {b: 0 for b in ALL_BUCKETS},
+            "worktrees": [],
+            "stray_non_git_dirs": [],
+        }
+        return 2, error_report
+
+    canonical_repos, stray_top_level_set, stray_non_git_dirs = discover_roots(roots)
+    ancestor_cache: dict[tuple[Path, str], bool] = {}
+    seen_worktrees: set[Path] = set()
+    items: list[WorktreeAuditItem] = []
+    repos_with_broken_admin_unclaimed: set[Path] = set()
+
+    for repo in canonical_repos:
+        remote_slugs = get_repo_remote_slugs(repo)
+        matched_claims: list[ClaimInfo] = []
+        matched_slug: str | None = remote_slugs[0] if remote_slugs else None
+        for slug in remote_slugs:
+            if slug in claims_by_repo:
+                matched_claims.extend(claims_by_repo[slug])
+                matched_slug = slug
+        is_claimed = len(matched_claims) > 0
+
+        wt_res = _run_git(repo, ["worktree", "list", "--porcelain"])
+        if wt_res.returncode != 0:
+            continue
+        entries = parse_worktree_porcelain(wt_res.stdout)
+
+        for entry in entries:
+            if entry.is_main:
+                continue
+            wt_path = Path(entry.path)
+            resolved_wt = wt_path.resolve() if wt_path.exists() else wt_path
+            if resolved_wt in seen_worktrees:
+                continue
+            seen_worktrees.add(resolved_wt)
+
+            missing_or_prunable = entry.prunable or (not wt_path.exists())
+            is_clean: bool | None = None
+            dirty_err: str | None = None
+            is_pushed: bool | None = None
+
+            if not is_claimed and not missing_or_prunable:
+                is_clean, dirty_err = _check_worktree_clean(wt_path)
+                if is_clean:
+                    head_sha = entry.head
+                    if not head_sha:
+                        rev_res = _run_git(wt_path, ["rev-parse", "--verify", "HEAD"])
+                        head_sha = rev_res.stdout.strip() if rev_res.returncode == 0 else None
+                    is_pushed = _is_head_ancestor_of_remote(repo, head_sha, ancestor_cache)
+
+            bucket, reason = classify_worktree(
+                is_claimed=is_claimed,
+                is_prunable_or_missing=missing_or_prunable,
+                is_clean=is_clean,
+                is_pushed_to_remote=is_pushed,
+                dirty_error=dirty_err,
+            )
+
+            stray_in_root = (
+                resolved_wt in stray_top_level_set
+                or _is_under_root_top_level(wt_path, roots)
+            )
+
+            applied_action: str | None = None
+            apply_error: str | None = None
+
+            if apply and bucket == BUCKET_SAFE_PRUNE:
+                if entry.locked:
+                    apply_error = "skipped locked worktree"
+                else:
+                    rm_res = _run_git(repo, ["worktree", "remove", str(wt_path)])
+                    if rm_res.returncode == 0:
+                        applied_action = "removed"
+                    else:
+                        apply_error = rm_res.stderr.strip() or f"exit {rm_res.returncode}"
+            elif apply and bucket == BUCKET_BROKEN_ADMIN and not is_claimed:
+                repos_with_broken_admin_unclaimed.add(repo)
+                applied_action = "pruned_admin"
+
+            items.append(
+                WorktreeAuditItem(
+                    bucket=bucket,
+                    reason=reason,
+                    worktree_path=str(wt_path),
+                    canonical_repo=str(repo),
+                    repo_slug=matched_slug,
+                    branch=entry.branch,
+                    head=entry.head,
+                    detached=entry.detached,
+                    locked=entry.locked,
+                    prunable=missing_or_prunable,
+                    stray_in_root=stray_in_root,
+                    claims=tuple(matched_claims),
+                    applied_action=applied_action,
+                    apply_error=apply_error,
+                )
+            )
+
+    prune_errors: dict[str, str] = {}
+    if apply:
+        for repo in sorted(repos_with_broken_admin_unclaimed):
+            prune_res = _run_git(repo, ["worktree", "prune"])
+            if prune_res.returncode != 0:
+                prune_errors[str(repo)] = prune_res.stderr.strip() or f"exit {prune_res.returncode}"
+        if prune_errors:
+            updated_items: list[WorktreeAuditItem] = []
+            for item in items:
+                if item.bucket == BUCKET_BROKEN_ADMIN and item.canonical_repo in prune_errors:
+                    updated_items.append(
+                        dataclasses.replace(
+                            item,
+                            applied_action=None,
+                            apply_error=prune_errors[item.canonical_repo],
+                        )
+                    )
+                else:
+                    updated_items.append(item)
+            items = updated_items
+
+    counts = {bucket: 0 for bucket in ALL_BUCKETS}
+    for item in items:
+        counts[item.bucket] = counts.get(item.bucket, 0) + 1
+
+    had_apply_error = any(item.apply_error is not None for item in items)
+    report: dict[str, Any] = {
+        "apply": apply,
+        "roots": [str(r.expanduser()) for r in roots],
+        "claims_url": claims_url,
+        "claims_status": claims_status,
+        "claims_error": claims_error,
+        "claimed_repos": sorted(claims_by_repo.keys()),
+        "canonical_repo_count": len(canonical_repos),
+        "total_worktrees": len(items),
+        "counts": counts,
+        "worktrees": [item.to_dict() for item in items],
+        "stray_non_git_dirs": stray_non_git_dirs,
+    }
+    return (1 if had_apply_error else 0), report
+
+
+def _find_canonical_repo(
+    org: str,
+    repo: str,
+    roots: Sequence[Path],
+) -> Path | None:
+    target_slug = f"{org.lower()}/{repo.lower()}"
+    canonical_repos, _, _ = discover_roots(roots)
+    for candidate in canonical_repos:
+        if target_slug in get_repo_remote_slugs(candidate):
+            return candidate
+    for candidate in canonical_repos:
+        if candidate.name.lower() == repo.lower():
+            return candidate
+    fallback_paths = [
+        Path.home() / "git" / org / repo,
+        Path.home() / "git" / repo,
+    ]
+    for fb in fallback_paths:
+        if (fb / ".git").is_dir():
+            return fb.resolve()
+    return None
+
+
+def cmd_new(
+    *,
+    repo_arg: str,
+    slug: str,
+    base_ref: str | None,
+    worktree_root: str | None,
+    roots: Sequence[Path],
+    json_output: bool,
+) -> int:
+    """Create a clean ephemeral worktree at `<worktree_root>/<org>/<repo>/<slug>`."""
+    try:
+        org, repo, clean_slug = validate_new_args(repo_arg, slug)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    canonical = _find_canonical_repo(org, repo, roots)
+    if canonical is None:
+        print(
+            f"error: canonical checkout for {org}/{repo} not found under {[str(r) for r in roots]}",
+            file=sys.stderr,
+        )
+        return 1
+
+    raw_wt_root = worktree_root or os.environ.get("ONIX_WORKTREE_ROOT") or DEFAULT_WORKTREE_ROOT
+    wt_root = Path(raw_wt_root).expanduser().resolve()
+    dest = wt_root / org / repo / clean_slug
+    if dest.exists():
+        print(f"error: destination already exists: {dest}", file=sys.stderr)
+        return 1
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    ref = base_ref or "HEAD"
+    res = _run_git(canonical, ["worktree", "add", "--detach", str(dest), ref])
+    if res.returncode != 0:
+        msg = res.stderr.strip() or res.stdout.strip() or f"git worktree add exited {res.returncode}"
+        print(f"error: {msg}", file=sys.stderr)
+        return 1
+
+    if json_output:
+        print(
+            json.dumps(
+                {
+                    "status": "created",
+                    "canonical_repo": str(canonical),
+                    "worktree_path": str(dest),
+                    "base_ref": ref,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(str(dest))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="onix-worktree-gc",
+        description="OnixResearch canonical repository and git worktree hygiene tool.",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    scan_parser = subparsers.add_parser(
+        "scan",
+        help="Audit (dry-run by default) and optionally prune safe worktrees.",
+    )
+    scan_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Remove ONLY SAFE_PRUNE worktrees and prune unclaimed BROKEN_ADMIN entries.",
+    )
+    scan_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON report.",
+    )
+    scan_parser.add_argument(
+        "--roots",
+        nargs="+",
+        default=list(DEFAULT_ROOTS),
+        help="Root directories or canonical repos to inspect.",
+    )
+    scan_parser.add_argument(
+        "--claims-url",
+        default=DEFAULT_CLAIMS_URL,
+        help=f"Kiln claims HTTP endpoint (default: {DEFAULT_CLAIMS_URL}).",
+    )
+    scan_parser.add_argument(
+        "--ignore-claims",
+        action="store_true",
+        help="Opt-in override when the Kiln claims endpoint is unreachable.",
+    )
+
+    new_parser = subparsers.add_parser(
+        "new",
+        help="Create an ephemeral worktree under $ONIX_WORKTREE_ROOT/<org>/<repo>/<slug>.",
+    )
+    new_parser.add_argument("repo", help="Target repository as <org/repo>.")
+    new_parser.add_argument("slug", help="Worktree slug directory name.")
+    new_parser.add_argument(
+        "base_ref",
+        nargs="?",
+        default=None,
+        help="Optional git ref to check out (default: HEAD).",
+    )
+    new_parser.add_argument(
+        "--worktree-root",
+        default=None,
+        help="Override worktree root (default: $ONIX_WORKTREE_ROOT or ~/.local/state/worktrees).",
+    )
+    new_parser.add_argument(
+        "--roots",
+        nargs="+",
+        default=list(DEFAULT_ROOTS),
+        help="Root directories or canonical repos to search for <org/repo>.",
+    )
+    new_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if not raw_argv or (
+        raw_argv[0] not in ("scan", "new", "-h", "--help")
+        and raw_argv[0].startswith("-")
+    ):
+        raw_argv = ["scan", *raw_argv]
+
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
+
+    if args.command == "new":
+        return cmd_new(
+            repo_arg=args.repo,
+            slug=args.slug,
+            base_ref=args.base_ref,
+            worktree_root=args.worktree_root,
+            roots=[Path(r) for r in args.roots],
+            json_output=args.json,
+        )
+
+    code, report = scan_and_maybe_apply(
+        roots=[Path(r) for r in args.roots],
+        claims_url=args.claims_url,
+        ignore_claims=args.ignore_claims,
+        apply=args.apply,
+    )
+    if code == 2:
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"error: {report['error']}", file=sys.stderr)
+        return 2
+
+    if report["claims_status"] == "unreachable" and not args.json:
+        print(
+            f"warning: Kiln claims endpoint {args.claims_url!r} unreachable "
+            f"({report['claims_error']}); dry-run proceeding without live claims.",
+            file=sys.stderr,
+        )
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_human_report(report))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
