@@ -3147,7 +3147,6 @@ dependencies = [
  "iroh",
  "kiln-adapter-lattice",
  "kiln-codec",
- "kiln-microvm",
  "kiln-provider-api",
  "lattice-workflow-contract",
  "lattice-workflow-transport",

@@ -896,6 +896,47 @@
             "--nocapture"
           ];
         };
+      # Cloud Hypervisor migration bridge over Aspen's direct-stream profile.
+      # Its Cargo.toml holds the bridge's only Molten pin.
+      kilnMigrationBridgePackageFor =
+        system:
+        let
+          pkgs = import nixpkgs {
+            inherit system;
+            overlays = [ (import rust-overlay) ];
+          };
+          toolchain = pkgs.rust-bin.fromRustupToolchainFile ./runtime/kiln-migration-bridge/rust-toolchain.toml;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = toolchain;
+            rustc = toolchain;
+          };
+        in
+        rustPlatform.buildRustPackage {
+          pname = "kiln-migration-bridge";
+          version = "0.1.0";
+          src = ./runtime/kiln-migration-bridge;
+          cargoLock = {
+            lockFile = ./runtime/kiln-migration-bridge/Cargo.lock;
+            allowBuiltinFetchGit = true;
+          };
+          nativeBuildInputs = [
+            pkgs.cmake
+            pkgs.pkg-config
+          ];
+          buildInputs = [ pkgs.zlib ];
+          preBuild = prepareKamaciteBuildSupport;
+          cargoBuildFlags = [
+            "--bin"
+            "kiln-migration-bridge"
+          ];
+          cargoTestFlags = [
+            "--workspace"
+            "--all-targets"
+            "--all-features"
+            "--"
+            "--nocapture"
+          ];
+        };
       kilnRadicleNixProviderPackageFor =
         system:
         let
@@ -1120,6 +1161,7 @@
           bombadil = bombadilPackageFor system;
           web-exploration-bombadil = webExplorationBombadilPackageFor system;
           kiln-aspen-host = kilnAspenHostPackageFor system;
+          kiln-migration-bridge = kilnMigrationBridgePackageFor system;
           kiln-radicle-nix-provider = kilnRadicleNixProviderPackageFor system;
           dashboard-tools = dashboardToolsPackageFor system;
           dashboard-index-assets = dashboardIndexPackageFor system;
@@ -1275,6 +1317,111 @@
           };
           package = packageFor system;
           hostPackage = kilnAspenHostPackageFor system;
+          migrationBridgePackage = kilnMigrationBridgePackageFor system;
+          # Octet for a standalone runtime whose Molten closure contains Kamacite:
+          # its compile-time profile lives outside the Cargo package root, so the
+          # check runs against a writable vendor view that supplies that file.
+          # `withMantleVendor` vendors through crane here instead of inside Octet,
+          # with two narrow checkout overrides that mirror Aspen's own vendoring:
+          # Mantle `dd2bebab` commits a `Cargo.toml.orig` publish backup that
+          # `cargo package -l` rejects, so that one checkout drops it; and Molten's
+          # `federation::simulationworld` includes three `molten-core` sources by
+          # path, which crane's per-package vendoring omits, so they are copied
+          # beside the vendored `molten` crate with the same bytes.
+          kamaciteRuntimeOctetCheck =
+            {
+              name,
+              src,
+              cargoLock,
+              cargoExtraArgs,
+              withMantleVendor ? false,
+            }:
+            let
+              mantleSource = "git+https://github.com/OnixResearch/mantle.git?rev=dd2bebab894688d07e7a29c75c1437f4ecc120df";
+              moltenSource = "git+https://github.com/brittonr/aspen.git?rev=";
+              fromSource =
+                prefix: checkoutPackages:
+                builtins.any (package: pkgs.lib.hasPrefix prefix (package.source or "")) checkoutPackages;
+              mantleVendor = (octetInput.inputs.crane.mkLib pkgs).vendorCargoDeps {
+                inherit cargoLock;
+                overrideVendorGitCheckout =
+                  checkoutPackages: drv:
+                  if fromSource mantleSource checkoutPackages then
+                    drv.overrideAttrs (previous: {
+                      preInstall = (previous.preInstall or "") + ''
+                        find . -name Cargo.toml.orig -type f -delete
+                      '';
+                    })
+                  else if fromSource moltenSource checkoutPackages then
+                    drv.overrideAttrs (previous: {
+                      postInstall = (previous.postInstall or "") + ''
+                        federation=crates/molten-core/src/federation
+                        mkdir -p "$out/molten-0.1.0/$federation"
+                        for file in planner.rs lifecycle.rs model.rs; do
+                          cp "$federation/$file" "$out/molten-0.1.0/$federation/$file"
+                        done
+                      '';
+                    })
+                  else
+                    drv;
+              };
+            in
+            assert octetInput.rev == "cf04e894e53eb0947230118a086ef6066ddba38c";
+            (octetInput.lib.mkConsumerCheck {
+              inherit
+                system
+                src
+                cargoExtraArgs
+                ;
+              cargoLock = if withMantleVendor then null else cargoLock;
+              packages = [ name ];
+              nativeBuildInputs = [
+                pkgs.cmake
+                pkgs.pkg-config
+              ];
+              buildInputs = [ pkgs.zlib ];
+            }).overrideAttrs
+              (
+                previous:
+                let
+                  octetCommand = "${octetInput.packages.${system}.cargo-octet}/bin/cargo-octet check";
+                  octetNeedle = builtins.unsafeDiscardStringContext octetCommand;
+                  mantleVendorSetup = pkgs.lib.optionalString withMantleVendor ''
+                    export CARGO_HOME="$PWD/.cargo-home"
+                    ${pkgs.coreutils}/bin/mkdir -p "$CARGO_HOME"
+                    ${pkgs.coreutils}/bin/cp "${mantleVendor}/config.toml" "$CARGO_HOME/config.toml"
+                  '';
+                  patchedOctetCommand = mantleVendorSetup + ''
+                    first_vendor_directory="$(${pkgs.gnused}/bin/sed -n 's/^directory = "\(.*\)"$/\1/p' "$CARGO_HOME/config.toml" | ${pkgs.coreutils}/bin/head -n 1)"
+                    test -n "$first_vendor_directory"
+                    vendor_directory="$(${pkgs.coreutils}/bin/dirname "$first_vendor_directory")"
+                    patched_vendor="$NIX_BUILD_TOP/cargo-vendor-patched"
+                    ${pkgs.coreutils}/bin/mkdir -p "$patched_vendor"
+                    ${pkgs.coreutils}/bin/cp -rs "$vendor_directory"/. "$patched_vendor"
+                    kamacite_source="$(${pkgs.findutils}/bin/find -L "$vendor_directory" -type d -name kamacite-core-0.1.0 -print -quit)"
+                    test -n "$kamacite_source"
+                    kamacite_vendor_directory="$(${pkgs.coreutils}/bin/dirname "$kamacite_source")"
+                    kamacite_vendor_key="$(${pkgs.coreutils}/bin/basename "$kamacite_vendor_directory")"
+                    ${pkgs.coreutils}/bin/rm "$patched_vendor/$kamacite_vendor_key"
+                    ${pkgs.coreutils}/bin/mkdir -p "$patched_vendor/$kamacite_vendor_key"
+                    ${pkgs.coreutils}/bin/cp -rL "$kamacite_source" "$patched_vendor/$kamacite_vendor_key/kamacite-core-0.1.0"
+                    ${pkgs.coreutils}/bin/mkdir -p "$patched_vendor/adapters/spacewasm-mvp/generated"
+                    ${pkgs.coreutils}/bin/cp \
+                      ${kamacite-build-support}/adapters/spacewasm-mvp/generated/profile.json \
+                      "$patched_vendor/adapters/spacewasm-mvp/generated/profile.json"
+                    ${pkgs.gnused}/bin/sed -i \
+                      "s|$vendor_directory|$patched_vendor|" \
+                      "$CARGO_HOME/config.toml"
+                    ${octetCommand} \
+                  '';
+                in
+                {
+                  DYLINT_RUSTFLAGS = "--deny warnings";
+                  buildCommand =
+                    assert pkgs.lib.hasInfix octetNeedle previous.buildCommand;
+                    builtins.replaceStrings [ octetNeedle ] [ patchedOctetCommand ] previous.buildCommand;
+                }
+              );
           radicleNixProviderPackage = kilnRadicleNixProviderPackageFor system;
           nixEvalWorkerCount = 1;
           nixEvalMemoryMebibytes = 512;
@@ -1740,6 +1887,7 @@
                 nativeBuildInputs = [
                   self.checks.${system}.aspen-runtime-octet-deny-all
                   self.checks.${system}.kiln-aspen-host-octet-deny-all
+                  self.checks.${system}.kiln-migration-bridge-octet-deny-all
                   self.checks.${system}.kiln-radicle-nix-provider-octet-deny-all
                   self.checks.${system}.radicle-broker-wire-octet-deny-all
                 ];
@@ -1769,56 +1917,22 @@
             '';
           };
           kiln-aspen-host-package = hostPackage;
-          kiln-aspen-host-octet-deny-all =
-            assert octetInput.rev == "cf04e894e53eb0947230118a086ef6066ddba38c";
-            (octetInput.lib.mkConsumerCheck {
-              inherit system;
-              src = ./runtime/kiln-aspen-host;
-              packages = [ "kiln-aspen-host" ];
-              cargoExtraArgs = "--all-targets --all-features";
-              cargoLock = ./runtime/kiln-aspen-host/Cargo.lock;
-              nativeBuildInputs = [
-                pkgs.cmake
-                pkgs.pkg-config
-              ];
-              buildInputs = [ pkgs.zlib ];
-            }).overrideAttrs
-              (
-                previous:
-                let
-                  octetCommand = "${octetInput.packages.${system}.cargo-octet}/bin/cargo-octet check";
-                  octetNeedle = builtins.unsafeDiscardStringContext octetCommand;
-                  patchedOctetCommand = ''
-                    first_vendor_directory="$(${pkgs.gnused}/bin/sed -n 's/^directory = "\(.*\)"$/\1/p' "$CARGO_HOME/config.toml" | ${pkgs.coreutils}/bin/head -n 1)"
-                    test -n "$first_vendor_directory"
-                    vendor_directory="$(${pkgs.coreutils}/bin/dirname "$first_vendor_directory")"
-                    patched_vendor="$NIX_BUILD_TOP/cargo-vendor-patched"
-                    ${pkgs.coreutils}/bin/mkdir -p "$patched_vendor"
-                    ${pkgs.coreutils}/bin/cp -rs "$vendor_directory"/. "$patched_vendor"
-                    kamacite_source="$(${pkgs.findutils}/bin/find -L "$vendor_directory" -type d -name kamacite-core-0.1.0 -print -quit)"
-                    test -n "$kamacite_source"
-                    kamacite_vendor_directory="$(${pkgs.coreutils}/bin/dirname "$kamacite_source")"
-                    kamacite_vendor_key="$(${pkgs.coreutils}/bin/basename "$kamacite_vendor_directory")"
-                    ${pkgs.coreutils}/bin/rm "$patched_vendor/$kamacite_vendor_key"
-                    ${pkgs.coreutils}/bin/mkdir -p "$patched_vendor/$kamacite_vendor_key"
-                    ${pkgs.coreutils}/bin/cp -rL "$kamacite_source" "$patched_vendor/$kamacite_vendor_key/kamacite-core-0.1.0"
-                    ${pkgs.coreutils}/bin/mkdir -p "$patched_vendor/adapters/spacewasm-mvp/generated"
-                    ${pkgs.coreutils}/bin/cp \
-                      ${kamacite-build-support}/adapters/spacewasm-mvp/generated/profile.json \
-                      "$patched_vendor/adapters/spacewasm-mvp/generated/profile.json"
-                    ${pkgs.gnused}/bin/sed -i \
-                      "s|$vendor_directory|$patched_vendor|" \
-                      "$CARGO_HOME/config.toml"
-                    ${octetCommand} \
-                  '';
-                in
-                {
-                  DYLINT_RUSTFLAGS = "--deny warnings";
-                  buildCommand =
-                    assert pkgs.lib.hasInfix octetNeedle previous.buildCommand;
-                    builtins.replaceStrings [ octetNeedle ] [ patchedOctetCommand ] previous.buildCommand;
-                }
-              );
+          kiln-aspen-host-octet-deny-all = kamaciteRuntimeOctetCheck {
+            name = "kiln-aspen-host";
+            src = ./runtime/kiln-aspen-host;
+            cargoLock = ./runtime/kiln-aspen-host/Cargo.lock;
+            cargoExtraArgs = "--all-targets --all-features";
+          };
+          kiln-migration-bridge-package = migrationBridgePackage;
+          # `kiln-microvm` declares the root workspace's Rust 1.97.1 while Octet's
+          # pinned lint toolchain is older; the lints still check every target.
+          kiln-migration-bridge-octet-deny-all = kamaciteRuntimeOctetCheck {
+            name = "kiln-migration-bridge";
+            src = ./runtime/kiln-migration-bridge;
+            cargoLock = ./runtime/kiln-migration-bridge/Cargo.lock;
+            cargoExtraArgs = "--all-targets --all-features --ignore-rust-version";
+            withMantleVendor = true;
+          };
           aspen-runtime-octet-deny-all =
             assert octetInput.rev == "cf04e894e53eb0947230118a086ef6066ddba38c";
             (octetInput.lib.mkConsumerCheck {

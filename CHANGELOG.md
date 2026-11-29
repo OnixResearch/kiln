@@ -17,6 +17,7 @@ entry describes the source tree prepared for the first tagged release.
 ### Changed
 
 - Console pages use shorter task-first introductions. The rail keeps Fleet visible and groups secondary tools; Overview leads with failures, Workers with execution targets, and Fleet with operator attention.
+- The Cloud Hypervisor migration bridge carries bytes only over Aspen's admitted direct-stream profile through the new standalone `runtime/kiln-migration-bridge` (Iroh 1.1.0, one Molten pin). Kiln's own Iroh migration endpoint, `kiln-adapter-iroh::migration`, is removed; the workflow exchange is unchanged. The runtime ships a per-host CLI and the two-host CH v54 precopy runbook; no two-host run, placement authority or destination resume is claimed.
 
 ### Added
 

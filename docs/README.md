@@ -101,7 +101,7 @@ The sections below group the maintained documents by the question they answer.
 - [Qualification](implementation-qualification.md): actual-consumer campaign commands, frozen acceptance controls and explicit external prerequisites.
 - [Fair admission](fair-admission.md): opt-in queues, reservation accounting, finite parent budgets and conservative unknown-effect reconciliation.
 - [Retained sessions](retained-sessions.md): opt-in host-effect journal and paired checkpoints; selected producer capabilities remain prerequisites.
-- [Migration bridge](migration-bridge.md): exact handoff/fencing and bounded direct Iroh transport; no two-host or live-migration qualification.
+- [Migration bridge](migration-bridge.md): exact admission, the Aspen direct-stream bridge runtime and the two-host CH v54 precopy runbook; no two-host or live-migration qualification.
 
 ## Hosting, pins, licensing and assurance
 

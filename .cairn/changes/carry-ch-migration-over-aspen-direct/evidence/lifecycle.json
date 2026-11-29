@@ -1,0 +1,22 @@
+{
+  "change": "carry-ch-migration-over-aspen-direct",
+  "policy": "cairn-policy/generated/cairn-policy.json",
+  "policy_hash": "62b75eb1580f61c61017761c3391b5afcab0ff7d88713ba05a9d4af51f522195",
+  "gates": [
+    {"stage": "proposal", "command": "cairn --machine gate proposal carry-ch-migration-over-aspen-direct --root . --policy cairn-policy/generated/cairn-policy.json", "valid": true, "verdict": "PASS", "receipt_hash": "73c69020ba5d8cc24b69ee8c0cbb9fea19455d1ca57fcb5946881262e37a7beb"},
+    {"stage": "design", "command": "cairn --machine gate design carry-ch-migration-over-aspen-direct --root . --policy cairn-policy/generated/cairn-policy.json", "valid": true, "verdict": "PASS", "receipt_hash": "27ffa72fe8ffaacd2cae3dbe92d72eb10d78bfd919b079f17f487b3cfe504978"},
+    {"stage": "tasks", "command": "cairn --machine gate tasks carry-ch-migration-over-aspen-direct --root . --policy cairn-policy/generated/cairn-policy.json", "valid": true, "verdict": "PASS", "receipt_hash": "69ba901a9976eebbea512fef18d897f510108ed48698b8a015ce1b532e9213fb"}
+  ],
+  "ordering": "Gates ran in the Kiln dev shell on leviathan on 2026-11-29 after a compile probe showed runtime/kiln-aspen-host cannot move to Molten 9065a4fa8; the bridge was then implemented in its own runtime. The tasks receipt above is from the final package.",
+  "decision_trace": [
+    "Operator decision 5 (2026-11-29): Iroh 1.1.0 is the qualified version; Aspen moves to it in parallel; two-host CH v54 precopy run britton-desktop to aspen3 after the operator opens the firewall port.",
+    "Parent (2026-11-29): standalone runtime/kiln-migration-bridge with one molten pin; CI host stays at 22f8ded2; replace the unused kiln-adapter-iroh::migration after confirming no callers; track the CI host pin in port-aspen-host-to-current-molten."
+  ],
+  "caller_search": "rg for kiln_adapter_iroh::migration, DirectMigrationEndpoint, MigrationReservation, MIGRATION_ALPN, ch-migration/precopy and 'adapter-iroh migration' over the worktree (crates, runtime, flake.nix, docs) found only the module itself, docs/migration-bridge.md, the archived import-basalt-attenuable-cohort change and integrate-retained-mobility review evidence.",
+  "preexisting_findings": "`cargo clippy --locked -p kiln-adapter-iroh --all-targets -- -D warnings` stops on 4 errors in crates/kiln-core/src/implementation/grant.rs (two indexing_slicing at lines 1493-1494, two redundant_closure) that predate this change on base 0bb0175f; this change does not touch kiln-core. The same command with --no-deps is clean. The `checks.x86_64-linux.octet` aggregate fails only in its `aspen-runtime-octet-deny-all` member (16 Tiger Style findings in crates/kiln-adapter-aspen/src/projected_manifests.rs and its tests); building that check from base 0bb0175f's flake fails with the same findings, and this change does not touch kiln-adapter-aspen.",
+  "vendoring": "Three Nix vendoring fixes, all mirroring Aspen's own build: (1) Mantle dd2bebab commits a Cargo.toml.orig publish backup that crane's `cargo package -l` rejects, so the bridge's Octet check vendors through crane with overrideVendorGitCheckout deleting it from that one Mantle checkout; (2) the same override copies the three molten-core federation sources that Molten's simulationworld.rs includes by path beside the vendored molten crate; (3) the runtime Cargo.toml patches Valence's SSH onix-artifact source to Molten's HTTPS source at the same revision (Aspen's workspace patch), so importCargoLock vendors one copy. The CI host's Octet derivation is unchanged.",
+  "non_claims": [
+    "A gate pass is not implementation, runtime or hardware qualification.",
+    "No two-host stream, Cloud Hypervisor migration, placement authority or destination resume was run or claimed."
+  ]
+}
