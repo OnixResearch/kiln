@@ -10,14 +10,21 @@
 //! (`kiln cockpit`, `kiln-fleet`, etc.) construct wire sequences here and write
 //! them directly to `/dev/tty` or stdout.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 /// Hard maximum byte length of a single OSC 7501 sequence (`OSC` through `ST`).
 pub const OSC_7501_MAX_BYTES: usize = 4_096;
+/// Hard maximum key length in OSC 7501.
+pub const OSC_7501_MAX_KEY_BYTES: usize = 16;
+/// Hard maximum encoded base64 length of OSC 7501 `msg`.
+pub const OSC_7501_MAX_MSG_ENCODED: usize = 2_732;
 /// Hard maximum decoded UTF-8 byte length of OSC 7501 `msg`.
 pub const OSC_7501_MAX_MSG_DECODED: usize = 2_048;
+/// Hard maximum encoded base64 length of OSC 7501 `title`.
+pub const OSC_7501_MAX_TITLE_ENCODED: usize = 256;
 /// Hard maximum decoded UTF-8 byte length of OSC 7501 `title`.
 pub const OSC_7501_MAX_TITLE_DECODED: usize = 192;
 /// Hard maximum byte length of OSC 7501 `id`.
@@ -26,6 +33,8 @@ pub const OSC_7501_MAX_ID_BYTES: usize = 128;
 pub const OSC_7501_MAX_SEGMENT_BYTES: usize = 32;
 /// Hard maximum depth of OSC 7501 `id` segments.
 pub const OSC_7501_MAX_ID_DEPTH: usize = 8;
+/// Hard maximum number of stored OSC 7501 records per terminal.
+pub const OSC_7501_MAX_RECORDS: usize = 256;
 
 /// Environment variable set by terminals supporting OSC 7577 Program Resume.
 pub const OSC_7577_TOKEN_ENV: &str = "OSC7577_TOKEN";
@@ -410,6 +419,289 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Standard RFC 4648 Base64 decoder (padding optional, per OSC 7501).
+#[must_use]
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut pad_count = 0usize;
+    let mut clean_len = bytes.len();
+    while clean_len > 0 && bytes.get(clean_len - 1) == Some(&b'=') {
+        pad_count += 1;
+        clean_len -= 1;
+    }
+    if pad_count > 2 || (pad_count > 0 && !bytes.len().is_multiple_of(4)) {
+        return None;
+    }
+    let rem = clean_len % 4;
+    if rem == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean_len * 3) / 4);
+    let mut i = 0usize;
+    while i + 4 <= clean_len {
+        let v0 = b64_val(*bytes.get(i)?)?;
+        let v1 = b64_val(*bytes.get(i + 1)?)?;
+        let v2 = b64_val(*bytes.get(i + 2)?)?;
+        let v3 = b64_val(*bytes.get(i + 3)?)?;
+        out.push((v0 << 2) | (v1 >> 4));
+        out.push((v1 << 4) | (v2 >> 2));
+        out.push((v2 << 6) | v3);
+        i += 4;
+    }
+    match rem {
+        2 => {
+            let v0 = b64_val(*bytes.get(i)?)?;
+            let v1 = b64_val(*bytes.get(i + 1)?)?;
+            out.push((v0 << 2) | (v1 >> 4));
+        }
+        3 => {
+            let v0 = b64_val(*bytes.get(i)?)?;
+            let v1 = b64_val(*bytes.get(i + 1)?)?;
+            let v2 = b64_val(*bytes.get(i + 2)?)?;
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+        }
+        _ => {}
+    }
+    Some(out)
+}
+
+const fn b64_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn valid_osc7501_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= OSC_7501_MAX_KEY_BYTES
+        && key.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+fn valid_osc7501_value(val: &str) -> bool {
+    val.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')
+    })
+}
+
+/// Strictly parse one OSC 7501 body (`state=...:app=...:msg=...`), enforcing
+/// all limits, base64 UTF-8 decoding, control-character rejection, and
+/// last-value-wins semantics from the Program Status Protocol specification.
+#[must_use]
+pub fn parse_osc7501_body(body: &str) -> Option<ProgramStatusReport> {
+    if body.len() > OSC_7501_MAX_BYTES || body.trim() == "?" {
+        return None;
+    }
+    let mut state: Option<ProgramState> = None;
+    let mut id: Option<String> = None;
+    let mut kind: Option<BlockedKind> = None;
+    let mut progress: Option<u8> = None;
+    let mut app: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut msg: Option<String> = None;
+
+    for raw_pair in body.split(':') {
+        let Some((raw_k, raw_v)) = raw_pair.split_once('=') else {
+            continue;
+        };
+        let key = raw_k.trim();
+        let val = raw_v.trim();
+        if !valid_osc7501_key(key) {
+            if key.len() > OSC_7501_MAX_KEY_BYTES {
+                return None;
+            }
+            continue;
+        }
+        if !valid_osc7501_value(val) {
+            continue;
+        }
+        match key {
+            "state" => {
+                state = match val {
+                    "idle" => Some(ProgramState::Idle),
+                    "working" => Some(ProgramState::Working),
+                    "done" => Some(ProgramState::Done),
+                    "blocked" => Some(ProgramState::Blocked),
+                    "error" => Some(ProgramState::Error),
+                    "clear" => Some(ProgramState::Clear),
+                    _ => return None,
+                };
+            }
+            "id" => {
+                if !is_valid_osc7501_id(val) {
+                    return None;
+                }
+                id = Some(val.to_string());
+            }
+            "kind" => {
+                kind = match val {
+                    "permission" => Some(BlockedKind::Permission),
+                    "question" => Some(BlockedKind::Question),
+                    "auth" => Some(BlockedKind::Auth),
+                    _ => None,
+                };
+            }
+            "progress" => {
+                progress = val.parse::<u8>().ok().filter(|p| *p <= 100);
+            }
+            "app" => {
+                app = is_valid_osc7501_segment(val).then(|| val.to_string());
+            }
+            "title" => {
+                if val.len() > OSC_7501_MAX_TITLE_ENCODED {
+                    return None;
+                }
+                let decoded = base64_decode(val)?;
+                if decoded.len() > OSC_7501_MAX_TITLE_DECODED {
+                    return None;
+                }
+                let text = String::from_utf8(decoded).ok()?;
+                if contains_control_char(&text) {
+                    return None;
+                }
+                title = Some(text);
+            }
+            "msg" => {
+                if val.len() > OSC_7501_MAX_MSG_ENCODED {
+                    return None;
+                }
+                let decoded = base64_decode(val)?;
+                if decoded.len() > OSC_7501_MAX_MSG_DECODED {
+                    return None;
+                }
+                let text = String::from_utf8(decoded).ok()?;
+                if contains_control_char(&text) {
+                    return None;
+                }
+                msg = Some(text);
+            }
+            _ => {}
+        }
+    }
+
+    let state = state?;
+    if state != ProgramState::Blocked {
+        kind = None;
+    }
+    if !matches!(state, ProgramState::Working | ProgramState::Blocked) {
+        progress = None;
+    }
+    Some(ProgramStatusReport {
+        state,
+        id,
+        kind,
+        progress,
+        app,
+        title,
+        msg,
+    })
+}
+
+/// Extract all valid OSC 7501 reports from a raw terminal output stream
+/// (terminated by either `ST` = `ESC \` or `BEL` = `0x07`).
+#[must_use]
+pub fn extract_osc7501_sequences(stream: &str) -> Vec<ProgramStatusReport> {
+    const PREFIX: &str = "\x1b]7501;";
+    let mut reports = Vec::new();
+    let mut rest = stream;
+    while let Some(start) = rest.find(PREFIX) {
+        let after_prefix = rest.get(start + PREFIX.len()..).unwrap_or("");
+        let st_pos = after_prefix.find("\x1b\\");
+        let bel_pos = after_prefix.find('\x07');
+        let (end, advance) = match (st_pos, bel_pos) {
+            (Some(s), Some(b)) if s < b => (s, s + 2),
+            (Some(_), Some(b)) => (b, b + 1),
+            (Some(s), None) => (s, s + 2),
+            (None, Some(b)) => (b, b + 1),
+            (None, None) => break,
+        };
+        if let Some(body) = after_prefix.get(..end)
+            && PREFIX.len() + body.len() + 2 <= OSC_7501_MAX_BYTES
+            && let Some(report) = parse_osc7501_body(body)
+        {
+            reports.push(report);
+        }
+        rest = after_prefix.get(advance..).unwrap_or("");
+    }
+    reports
+}
+
+/// Bounded per-terminal OSC 7501 record store (up to `256` records with LRU
+/// eviction, hierarchical `state=clear`, and `app` ancestor inheritance).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ProgramStatusStore {
+    tick: u64,
+    records: BTreeMap<String, (u64, ProgramStatusReport)>,
+}
+
+impl ProgramStatusStore {
+    /// Apply one validated OSC 7501 report to the store.
+    pub fn apply(&mut self, report: ProgramStatusReport) {
+        self.tick = self.tick.saturating_add(1);
+        if report.state == ProgramState::Clear {
+            match report.id.as_deref() {
+                None => self.records.clear(),
+                Some(target) => {
+                    let prefix = format!("{target}/");
+                    self.records
+                        .retain(|key, _| key != target && !key.starts_with(&prefix));
+                }
+            }
+            return;
+        }
+        let key = report.id.clone().unwrap_or_default();
+        if !self.records.contains_key(&key)
+            && self.records.len() >= OSC_7501_MAX_RECORDS
+            && let Some(oldest_key) = self
+                .records
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            self.records.remove(&oldest_key);
+        }
+        self.records.insert(key, (self.tick, report));
+    }
+
+    /// Return the current root record, if present.
+    #[must_use]
+    pub fn root(&self) -> Option<&ProgramStatusReport> {
+        self.records.get("").map(|(_, r)| r)
+    }
+
+    /// Return all active records ordered by record id (`""` is root).
+    #[must_use]
+    pub fn active_records(&self) -> Vec<&ProgramStatusReport> {
+        self.records.values().map(|(_, r)| r).collect()
+    }
+
+    /// Resolve effective `app` for `id`, inheriting from the nearest ancestor
+    /// (including root) when absent.
+    #[must_use]
+    pub fn effective_app(&self, id: Option<&str>) -> Option<&str> {
+        let mut cursor = id.unwrap_or("");
+        loop {
+            if let Some((_, rec)) = self.records.get(cursor)
+                && let Some(app) = rec.app.as_deref()
+            {
+                return Some(app);
+            }
+            if cursor.is_empty() {
+                return None;
+            }
+            cursor = cursor.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
+    }
+}
+
 /// Pure `no_std` FIPS 180-4 SHA-256 returning 64 lowercase hex characters
 /// (required by OSC 7577's protocol-mandated `mac` algorithm).
 #[must_use]
@@ -672,5 +964,36 @@ mod tests {
             msg: None,
         };
         assert_eq!(bad_id.encode(), Err("invalid_osc7501_id"));
+    }
+
+    #[test]
+    fn osc7501_parser_and_store_handle_roundtrip_inheritance_clear_and_malformed_input() {
+        let stream = concat!(
+            "noise before ",
+            "\x1b]7501;state=working:app=deploy:msg=RGVwbG95aW5nIHYyLjQuMQ==\x1b\\",
+            " more text ",
+            "\x1b]7501;state=blocked:kind=permission:id=eu-west/canary:title=RVUgV2VzdA:msg=QXBwcm92ZT8\x07",
+            "\x1b]7501;state=working:msg=YmFkXG5saW5l\x1b\\",
+            "\x1b]7501;state=bogus:app=evil\x1b\\",
+        );
+        let parsed = extract_osc7501_sequences(stream);
+        assert_eq!(parsed.len(), 3); // bogus state discarded; control-free base64 accepted
+
+        let mut store = ProgramStatusStore::default();
+        store.apply(parsed.first().cloned().unwrap_or_else(|| unreachable!()));
+        store.apply(parsed.get(1).cloned().unwrap_or_else(|| unreachable!()));
+        assert_eq!(store.effective_app(Some("eu-west/canary")), Some("deploy"));
+        assert_eq!(
+            store.root().and_then(|r| r.msg.as_deref()),
+            Some("Deploying v2.4.1")
+        );
+
+        // Hierarchical clear removes eu-west/canary without touching root
+        store.apply(ProgramStatusReport::clear(Some("eu-west")));
+        assert_eq!(store.active_records().len(), 1);
+        assert!(store.root().is_some());
+
+        // Control char in decoded msg ("a\nb" -> "YQpi") must be rejected whole
+        assert_eq!(parse_osc7501_body("state=working:msg=YQpi"), None);
     }
 }

@@ -2,17 +2,20 @@
 //! Rex's open terminal protocols:
 //!
 //! - **OSC 7501** (Program Status Protocol) — reports live fleet health,
-//!   active workload, and per-host overload alerts directly to the terminal.
+//!   active workload, and per-host overload alerts to the host terminal AND
+//!   parses OSC 7501 sequences emitted by coding agents inside Herdr panes.
 //! - **OSC 7577** (Program Resume Protocol) — signs resume commands with
-//!   `OSC7577_TOKEN` so Rex restores `kiln cockpit` at the exact `--url` and
-//!   `--view` after a terminal or host restart (clearing only on explicit user
-//!   quit, never on `SIGHUP`/`SIGTERM`).
+//!   `OSC7577_TOKEN` so Rex restores `kiln cockpit` at the exact `--url`,
+//!   `--view`, and `--filter` after a terminal or host restart (clearing only
+//!   on explicit user quit, never on `SIGHUP`/`SIGTERM`).
 //!
 //! Pure core state transitions and frame/protocol builders live separately from
 //! the thin imperative HTTP + `crossterm` shell.
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,7 +31,7 @@ use crossterm::terminal::{
 use kiln_ui_core::safety::CONTROL_FRESHNESS_MS;
 use kiln_ui_core::terminal_protocol::{
     BlockedKind, OSC_7577_TOKEN_ENV, ProgramResumeAction, ProgramResumeReport, ProgramState,
-    ProgramStatusReport, sanitize_osc7501_segment,
+    ProgramStatusReport, ProgramStatusStore, extract_osc7501_sequences, sanitize_osc7501_segment,
 };
 use serde_json::Value;
 
@@ -37,6 +40,8 @@ const DEFAULT_LOCAL_URL: &str = "http://127.0.0.1:8095";
 const DEFAULT_REMOTE_URL: &str = "https://kiln.blr.dev";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const CLAIM_RENEW_MINUTES: u64 = 30;
+const GAUGE_WIDTH: usize = 10;
 
 pub const USAGE: &str = "\
 usage: kiln cockpit [options]
@@ -45,17 +50,21 @@ Native terminal Steering Cockpit for Kiln Factory (OSC 7501 + OSC 7577).
 
 Options:
   --url URL          Fleet or Console base URL (default: auto 127.0.0.1:8095 or https://kiln.blr.dev)
-  --view VIEW        Initial view: machines | claims | egglog (default: machines)
+  --view VIEW        Initial view: machines | claims | work | panes | egglog (default: machines)
+  --filter TEXT      Initial live filter query (restored automatically by OSC 7577)
   --once             Fetch once, print snapshot to stdout, and exit
   --no-osc           Disable OSC 7501 / OSC 7577 terminal protocol emissions
   --help, -h         Show this help
 
 Keys (interactive):
-  1 / 2 / 3 / Tab    Switch view (Machines, Claims, Egglog Verifier)
+  1-5 / Tab          Switch view (Machines, Claims, Work, Panes, Egglog)
   j / k / Up / Down  Move selection
+  /                  Live filter (Enter applies, Esc clears)
   d                  Drain or undrain selected machine (inline y/n confirm)
   p                  Pause or resume fleet dispatch (inline y/n confirm)
-  e                  Run Egglog workflow equivalence + 4-version merge proof
+  R / x              Renew (+30m) or release selected claim (inline y/n confirm)
+  Enter              Capture selected Herdr pane & parse agent OSC 7501 status
+  e / E              Run Egglog self-check (e) or repo .kiln/egglog-*.json check (E)
   r                  Refresh immediately
   ?                  Toggle command legend
   q / Ctrl-C         Quit cleanly (clears OSC 7501 + OSC 7577 records)";
@@ -64,6 +73,8 @@ Keys (interactive):
 pub enum CockpitView {
     Machines,
     Claims,
+    Work,
+    Panes,
     Egglog,
 }
 
@@ -73,6 +84,8 @@ impl CockpitView {
         match self {
             Self::Machines => "machines",
             Self::Claims => "claims",
+            Self::Work => "work",
+            Self::Panes => "panes",
             Self::Egglog => "egglog",
         }
     }
@@ -81,9 +94,11 @@ impl CockpitView {
         match raw {
             "machines" => Ok(Self::Machines),
             "claims" => Ok(Self::Claims),
+            "work" => Ok(Self::Work),
+            "panes" => Ok(Self::Panes),
             "egglog" => Ok(Self::Egglog),
             other => Err(format!(
-                "unknown view '{other}' (expected machines, claims, or egglog)"
+                "unknown view '{other}' (expected machines, claims, work, panes, or egglog)"
             )),
         }
     }
@@ -92,7 +107,9 @@ impl CockpitView {
     pub const fn next(self) -> Self {
         match self {
             Self::Machines => Self::Claims,
-            Self::Claims => Self::Egglog,
+            Self::Claims => Self::Work,
+            Self::Work => Self::Panes,
+            Self::Panes => Self::Egglog,
             Self::Egglog => Self::Machines,
         }
     }
@@ -102,6 +119,7 @@ impl CockpitView {
 pub struct CockpitOptions {
     pub url: Option<String>,
     pub view: CockpitView,
+    pub filter: String,
     pub once: bool,
     pub osc_enabled: bool,
 }
@@ -115,6 +133,7 @@ pub enum ParseOutcome {
 pub fn parse_options(arguments: impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
     let mut url: Option<String> = None;
     let mut view = CockpitView::Machines;
+    let mut filter = String::new();
     let mut once = false;
     let mut osc_enabled = true;
     let mut iter = arguments;
@@ -130,10 +149,15 @@ pub fn parse_options(arguments: impl Iterator<Item = String>) -> Result<ParseOut
                 url = Some(value.trim_end_matches('/').to_owned());
             }
             "--view" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "--view requires machines|claims|egglog".to_owned())?;
+                let value = iter.next().ok_or_else(|| {
+                    "--view requires machines|claims|work|panes|egglog".to_owned()
+                })?;
                 view = CockpitView::parse(&value)?;
+            }
+            "--filter" => {
+                filter = iter
+                    .next()
+                    .ok_or_else(|| "--filter requires a text argument".to_owned())?;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -141,6 +165,7 @@ pub fn parse_options(arguments: impl Iterator<Item = String>) -> Result<ParseOut
     Ok(ParseOutcome::Options(CockpitOptions {
         url,
         view,
+        filter,
         once,
         osc_enabled,
     }))
@@ -159,6 +184,7 @@ pub struct MachineRow {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ClaimRow {
+    pub identity: String,
     pub scope: String,
     pub holder: String,
     pub fence: u64,
@@ -166,9 +192,28 @@ pub struct ClaimRow {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WorkRow {
+    pub repository: String,
+    pub title: String,
+    pub priority: u64,
+    pub blocked: bool,
+    pub interactive: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PaneRow {
+    pub machine: String,
+    pub pane_id: String,
+    pub title: String,
+    pub command: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CockpitSnapshot {
     pub machines: Vec<MachineRow>,
     pub claims: Vec<ClaimRow>,
+    pub work: Vec<WorkRow>,
+    pub panes: Vec<PaneRow>,
     pub dispatch_state: String,
     pub error: Option<String>,
     pub observed_at_ms: u64,
@@ -176,8 +221,23 @@ pub struct CockpitSnapshot {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PendingConfirm {
-    Drain { machine: String, draining: bool },
-    DispatchPause { pause: bool },
+    Drain {
+        machine: String,
+        draining: bool,
+    },
+    DispatchPause {
+        pause: bool,
+    },
+    RenewClaim {
+        identity: String,
+        fence: u64,
+        scope: String,
+    },
+    ReleaseClaim {
+        identity: String,
+        fence: u64,
+        scope: String,
+    },
 }
 
 /// Pure UI state for the native terminal cockpit.
@@ -185,25 +245,33 @@ enum PendingConfirm {
 struct CockpitUiState {
     url: String,
     view: CockpitView,
+    filter: String,
+    editing_filter: bool,
     selected: usize,
     show_help: bool,
     pending: Option<PendingConfirm>,
     notice: Option<String>,
     egglog_summary: Option<String>,
+    pane_preview: Option<String>,
+    pane_osc_summary: Option<String>,
     snapshot: CockpitSnapshot,
     active_alert_ids: BTreeSet<String>,
 }
 
 impl CockpitUiState {
-    fn new(url: String, view: CockpitView) -> Self {
+    fn new(url: String, view: CockpitView, filter: String) -> Self {
         Self {
             url,
             view,
+            filter,
+            editing_filter: false,
             selected: 0,
             show_help: false,
             pending: None,
             notice: None,
             egglog_summary: None,
+            pane_preview: None,
+            pane_osc_summary: None,
             snapshot: CockpitSnapshot {
                 dispatch_state: "connecting".to_owned(),
                 ..CockpitSnapshot::default()
@@ -212,10 +280,62 @@ impl CockpitUiState {
         }
     }
 
+    fn matches_filter(&self, haystack: &str) -> bool {
+        if self.filter.is_empty() {
+            return true;
+        }
+        haystack
+            .to_ascii_lowercase()
+            .contains(&self.filter.to_ascii_lowercase())
+    }
+
+    fn filtered_machines(&self) -> Vec<&MachineRow> {
+        self.snapshot
+            .machines
+            .iter()
+            .filter(|m| self.matches_filter(&m.name) || self.matches_filter(&m.health))
+            .collect()
+    }
+
+    fn filtered_claims(&self) -> Vec<&ClaimRow> {
+        self.snapshot
+            .claims
+            .iter()
+            .filter(|c| {
+                self.matches_filter(&c.scope)
+                    || self.matches_filter(&c.holder)
+                    || self.matches_filter(&c.purpose)
+            })
+            .collect()
+    }
+
+    fn filtered_work(&self) -> Vec<&WorkRow> {
+        self.snapshot
+            .work
+            .iter()
+            .filter(|w| self.matches_filter(&w.repository) || self.matches_filter(&w.title))
+            .collect()
+    }
+
+    fn filtered_panes(&self) -> Vec<&PaneRow> {
+        self.snapshot
+            .panes
+            .iter()
+            .filter(|p| {
+                self.matches_filter(&p.machine)
+                    || self.matches_filter(&p.pane_id)
+                    || self.matches_filter(&p.title)
+                    || self.matches_filter(&p.command)
+            })
+            .collect()
+    }
+
     fn current_list_len(&self) -> usize {
         match self.view {
-            CockpitView::Machines => self.snapshot.machines.len(),
-            CockpitView::Claims => self.snapshot.claims.len(),
+            CockpitView::Machines => self.filtered_machines().len(),
+            CockpitView::Claims => self.filtered_claims().len(),
+            CockpitView::Work => self.filtered_work().len(),
+            CockpitView::Panes => self.filtered_panes().len(),
             CockpitView::Egglog => 0,
         }
     }
@@ -245,17 +365,33 @@ impl CockpitUiState {
     }
 }
 
+/// Pure function rendering a bounded ASCII resource gauge (`[######----]`).
+#[must_use]
+pub fn render_bar_gauge(pct: u64) -> String {
+    let clamped = pct.min(100);
+    let filled = usize::try_from((clamped * GAUGE_WIDTH as u64 + 50) / 100)
+        .unwrap_or(0)
+        .min(GAUGE_WIDTH);
+    let empty = GAUGE_WIDTH.saturating_sub(filled);
+    format!("[{}{}]", "#".repeat(filled), "-".repeat(empty))
+}
+
 /// Pure function building the exact `argv` used in OSC 7577 Program Resume reports.
 #[must_use]
-pub fn build_resume_argv(program: &str, url: &str, view: CockpitView) -> Vec<String> {
-    vec![
+pub fn build_resume_argv(program: &str, url: &str, view: CockpitView, filter: &str) -> Vec<String> {
+    let mut argv = vec![
         program.to_owned(),
         "cockpit".to_owned(),
         "--url".to_owned(),
         url.to_owned(),
         "--view".to_owned(),
         view.as_str().to_owned(),
-    ]
+    ];
+    if !filter.is_empty() {
+        argv.push("--filter".to_owned());
+        argv.push(filter.to_owned());
+    }
+    argv
 }
 
 /// Pure function deriving OSC 7501 root and per-host child status reports from
@@ -305,9 +441,10 @@ pub fn compute_osc7501_reports(
             app: Some(APP_ID.to_owned()),
             title: None,
             msg: Some(format!(
-                "{} host(s) overloaded · {} claims · dispatch {}",
+                "{} host(s) overloaded · {} claims · {} work · dispatch {}",
                 next_alerts.len(),
                 snapshot.claims.len(),
+                snapshot.work.len(),
                 snapshot.dispatch_state
             )),
         }
@@ -316,9 +453,10 @@ pub fn compute_osc7501_reports(
             ProgramState::Working,
             APP_ID,
             Some(&format!(
-                "{} machines · {} active claims · dispatch {}",
+                "{} machines · {} claims · {} work · dispatch {}",
                 snapshot.machines.len(),
                 snapshot.claims.len(),
+                snapshot.work.len(),
                 snapshot.dispatch_state
             )),
         )
@@ -335,6 +473,37 @@ pub fn compute_osc7501_reports(
     };
     reports.insert(0, root);
     (reports, next_alerts)
+}
+
+/// Pure function extracting and summarizing OSC 7501 status records embedded in
+/// captured terminal pane text.
+#[must_use]
+pub fn summarize_pane_osc7501(raw_capture: &str) -> Option<String> {
+    let events = extract_osc7501_sequences(raw_capture);
+    if events.is_empty() {
+        return None;
+    }
+    let mut store = ProgramStatusStore::default();
+    for ev in events {
+        store.apply(ev);
+    }
+    let active = store.active_records();
+    if active.is_empty() {
+        return Some("OSC 7501: cleared".to_owned());
+    }
+    let parts: Vec<String> = active
+        .iter()
+        .map(|rec| {
+            let app = store.effective_app(rec.id.as_deref()).unwrap_or("agent");
+            let msg = rec.msg.as_deref().unwrap_or("");
+            if msg.is_empty() {
+                format!("{app}:{}", rec.state.as_str())
+            } else {
+                format!("{app}:{} ({msg})", rec.state.as_str())
+            }
+        })
+        .collect();
+    Some(format!("OSC 7501: {}", parts.join(" | ")))
 }
 
 /// Parse `/v1/machines` or `/api/fleet/machines` JSON into typed [`MachineRow`]s.
@@ -394,6 +563,11 @@ pub fn parse_claims_json(value: &Value) -> Vec<ClaimRow> {
     };
     rows.iter()
         .map(|c| {
+            let identity = c
+                .get("identity")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             let scope = c
                 .pointer("/scope/target/repository")
                 .or_else(|| c.pointer("/scope/target/machine"))
@@ -415,10 +589,82 @@ pub fn parse_claims_json(value: &Value) -> Vec<ClaimRow> {
                 .unwrap_or("")
                 .to_owned();
             ClaimRow {
+                identity,
                 scope,
                 holder: format!("{tool}@{host}"),
                 fence,
                 purpose,
+            }
+        })
+        .collect()
+}
+
+/// Parse `/v1/work` or `/api/fleet/work` JSON into typed [`WorkRow`]s.
+#[must_use]
+pub fn parse_work_json(value: &Value) -> Vec<WorkRow> {
+    let mut out = Vec::new();
+    for (key, blocked) in [("ranked", false), ("blocked", true)] {
+        if let Some(rows) = value.get(key).and_then(Value::as_array) {
+            for w in rows {
+                let repository = w
+                    .get("repository")
+                    .and_then(Value::as_str)
+                    .unwrap_or("repo")
+                    .to_owned();
+                let title = w
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(untitled)")
+                    .to_owned();
+                let priority = w.get("priority").and_then(Value::as_u64).unwrap_or(0);
+                let interactive = w
+                    .get("interactive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                out.push(WorkRow {
+                    repository,
+                    title,
+                    priority,
+                    blocked,
+                    interactive,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Parse `/v1/machines/<host>/windows` JSON into typed [`PaneRow`]s.
+#[must_use]
+pub fn parse_windows_json(machine: &str, value: &Value) -> Vec<PaneRow> {
+    let Some(rows) = value.get("windows").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .map(|w| {
+            let pane_id = w
+                .get("pane_id")
+                .or_else(|| w.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("pane")
+                .to_owned();
+            let title = w
+                .get("title")
+                .or_else(|| w.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let command = w
+                .get("command")
+                .or_else(|| w.get("current_command"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            PaneRow {
+                machine: machine.to_owned(),
+                pane_id,
+                title,
+                command,
             }
         })
         .collect()
@@ -459,6 +705,76 @@ pub fn run_local_egglog_self_check() -> String {
     )
 }
 
+/// Check `.kiln/egglog-workflow-check.json` or `.kiln/egglog-merge-quartet.json`
+/// in `root` if present (`E` key).
+pub fn run_repo_egglog_check(root: &Path) -> String {
+    let wf_path = root.join(".kiln/egglog-workflow-check.json");
+    if wf_path.is_file() {
+        return match fs::read(&wf_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        {
+            Some(v) => match (v.get("old"), v.get("new")) {
+                (Some(old), Some(new)) => {
+                    let r = kiln_adapter_egglog::check_workflow_equivalence(
+                        old,
+                        new,
+                        kiln_adapter_egglog::SaturationBounds::default(),
+                    );
+                    format!(
+                        "Repo .kiln/egglog-workflow-check.json:\n  Verdict: {:?} (rounds={}, eclasses={}, enodes={}, digest={}..)",
+                        r.verdict,
+                        r.rounds,
+                        r.eclasses,
+                        r.enodes,
+                        r.proof_digest.as_str().get(..16).unwrap_or("")
+                    )
+                }
+                _ => {
+                    "Repo .kiln/egglog-workflow-check.json missing `old` or `new` keys.".to_owned()
+                }
+            },
+            None => "Failed to read/parse .kiln/egglog-workflow-check.json.".to_owned(),
+        };
+    }
+    let merge_path = root.join(".kiln/egglog-merge-quartet.json");
+    if merge_path.is_file() {
+        return match fs::read(&merge_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        {
+            Some(v) => match (
+                v.get("base"),
+                v.get("variant_a"),
+                v.get("variant_b"),
+                v.get("candidate"),
+            ) {
+                (Some(o), Some(a), Some(b), Some(m)) => {
+                    let r = kiln_adapter_egglog::check_json_semantic_merge(
+                        o,
+                        a,
+                        b,
+                        m,
+                        kiln_adapter_egglog::SaturationBounds::default(),
+                    );
+                    format!(
+                        "Repo .kiln/egglog-merge-quartet.json:\n  Verdict: {:?} (rounds={}, eclasses={}, enodes={}, digest={}..)",
+                        r.verdict,
+                        r.rounds,
+                        r.eclasses,
+                        r.enodes,
+                        r.proof_digest.as_str().get(..16).unwrap_or("")
+                    )
+                }
+                _ => "Repo .kiln/egglog-merge-quartet.json missing quartet keys.".to_owned(),
+            },
+            None => "Failed to read/parse .kiln/egglog-merge-quartet.json.".to_owned(),
+        };
+    }
+    "No .kiln/egglog-workflow-check.json or .kiln/egglog-merge-quartet.json in current directory."
+        .to_owned()
+}
+
 /// Entrypoint for `kiln cockpit`.
 pub fn run(arguments: impl Iterator<Item = String>) -> i32 {
     let options = match parse_options(arguments) {
@@ -489,7 +805,13 @@ pub fn run(arguments: impl Iterator<Item = String>) -> i32 {
         return i32::from(snap.error.is_some());
     }
 
-    match run_interactive(&client, &url, options.view, options.osc_enabled) {
+    match run_interactive(
+        &client,
+        &url,
+        options.view,
+        options.filter,
+        options.osc_enabled,
+    ) {
         Ok(()) => 0,
         Err(err) => {
             eprintln!("kiln cockpit: {err}");
@@ -529,6 +851,7 @@ fn fetch_snapshot(client: &ureq::Agent, base_url: &str) -> CockpitSnapshot {
     let now_ms = unix_now_ms();
     let machines_res = fetch_json(client, &format!("{base_url}{prefix}/machines"));
     let claims_res = fetch_json(client, &format!("{base_url}{prefix}/claims"));
+    let work_res = fetch_json(client, &format!("{base_url}{prefix}/work"));
     let dispatch_res = fetch_json(client, &format!("{base_url}{prefix}/dispatch/status"));
 
     match machines_res {
@@ -538,6 +861,18 @@ fn fetch_snapshot(client: &ureq::Agent, base_url: &str) -> CockpitSnapshot {
                 .as_ref()
                 .map(parse_claims_json)
                 .unwrap_or_default();
+            let work = work_res.as_ref().map(parse_work_json).unwrap_or_default();
+            let mut panes = Vec::new();
+            for m in &machines {
+                if m.health == "available"
+                    && let Ok(win_val) = fetch_json(
+                        client,
+                        &format!("{base_url}{prefix}/machines/{}/windows", m.name),
+                    )
+                {
+                    panes.extend(parse_windows_json(&m.name, &win_val));
+                }
+            }
             let dispatch_state = dispatch_res
                 .ok()
                 .and_then(|v| {
@@ -549,6 +884,8 @@ fn fetch_snapshot(client: &ureq::Agent, base_url: &str) -> CockpitSnapshot {
             CockpitSnapshot {
                 machines,
                 claims,
+                work,
+                panes,
                 dispatch_state,
                 error: None,
                 observed_at_ms: now_ms,
@@ -557,6 +894,8 @@ fn fetch_snapshot(client: &ureq::Agent, base_url: &str) -> CockpitSnapshot {
         Err(err) => CockpitSnapshot {
             machines: Vec::new(),
             claims: Vec::new(),
+            work: Vec::new(),
+            panes: Vec::new(),
             dispatch_state: "unreachable".to_owned(),
             error: Some(err),
             observed_at_ms: 0,
@@ -569,27 +908,27 @@ fn post_fleet_action(
     base_url: &str,
     subpath: &str,
     payload: &Value,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let prefix = api_prefix(base_url);
     let url = format!("{base_url}{prefix}{subpath}");
-    let mut req = client
+    let req = client
         .post(&url)
         .set("Content-Type", "application/json")
         .set("Origin", base_url);
-    if base_url.starts_with("https://") {
-        req = req.set("Origin", base_url);
-    }
-    req.send_json(payload.clone())
-        .map(|_| ())
-        .map_err(|err| format!("POST {url}: {err}"))
+    let resp = req
+        .send_json(payload.clone())
+        .map_err(|err| format!("POST {url}: {err}"))?;
+    Ok(resp.into_json::<Value>().unwrap_or(Value::Null))
 }
 
 fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "KILN STEERING COCKPIT ({url}) · dispatch: {} · claims: {}\n",
+        "KILN STEERING COCKPIT ({url}) · dispatch: {} · claims: {} · work: {} · panes: {}\n",
         snap.dispatch_state,
-        snap.claims.len()
+        snap.claims.len(),
+        snap.work.len(),
+        snap.panes.len()
     ));
     if let Some(err) = &snap.error {
         out.push_str(&format!("ERROR: {err}\n"));
@@ -603,13 +942,28 @@ fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
             m.health.as_str()
         };
         let pressure = match (m.cpu_pct, m.mem_pct, m.gpu_pct) {
-            (Some(c), Some(mem), Some(g)) => format!("CPU {c}% · RAM {mem}% · GPU {g}%"),
-            (Some(c), Some(mem), None) => format!("CPU {c}% · RAM {mem}%"),
+            (Some(c), Some(mem), Some(g)) => {
+                format!(
+                    "CPU {} {:>3}% · RAM {} {:>3}% · GPU {:>3}%",
+                    render_bar_gauge(c),
+                    c,
+                    render_bar_gauge(mem),
+                    mem,
+                    g
+                )
+            }
+            (Some(c), Some(mem), None) => format!(
+                "CPU {} {:>3}% · RAM {} {:>3}%",
+                render_bar_gauge(c),
+                c,
+                render_bar_gauge(mem),
+                mem
+            ),
             _ => "no pressure sample".to_owned(),
         };
         let flag = if m.overloaded { " [OVERLOADED]" } else { "" };
         out.push_str(&format!(
-            "  - {:<18} {:<10} {}{}\n",
+            "  - {:<18} {:<11} {}{}\n",
             m.name, state, pressure, flag
         ));
     }
@@ -622,6 +976,16 @@ fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
             ));
         }
     }
+    if !snap.work.is_empty() {
+        out.push_str("WORK QUEUE:\n");
+        for w in snap.work.iter().take(6) {
+            let tag = if w.blocked { "BLOCKED" } else { "READY" };
+            out.push_str(&format!(
+                "  - [p{:<2} {tag}] {} — {}\n",
+                w.priority, w.repository, w.title
+            ));
+        }
+    }
     out
 }
 
@@ -629,6 +993,7 @@ fn run_interactive(
     client: &ureq::Agent,
     url: &str,
     initial_view: CockpitView,
+    initial_filter: String,
     osc_enabled: bool,
 ) -> Result<(), String> {
     // Capture OSC7577_TOKEN once in process memory; never propagate to children.
@@ -658,7 +1023,7 @@ fn run_interactive(
     execute!(stdout, EnterAlternateScreen, Hide)
         .map_err(|e| format!("enter alternate screen: {e}"))?;
 
-    let mut state = CockpitUiState::new(url.to_owned(), initial_view);
+    let mut state = CockpitUiState::new(url.to_owned(), initial_view, initial_filter);
     if osc_enabled {
         emit_osc7577_resume(
             &mut stdout,
@@ -701,6 +1066,7 @@ fn run_interactive(
             && let Ok(Event::Key(key)) = event::read()
         {
             let prev_view = state.view;
+            let prev_filter = state.filter.clone();
             match handle_key(client, &mut state, key) {
                 LoopControl::Quit => {
                     user_quit = true;
@@ -713,7 +1079,7 @@ fn run_interactive(
                 }
                 LoopControl::Continue => {}
             }
-            if osc_enabled && state.view != prev_view {
+            if osc_enabled && (state.view != prev_view || state.filter != prev_filter) {
                 emit_osc7577_resume(
                     &mut stdout,
                     osc7577_token.as_deref(),
@@ -728,7 +1094,6 @@ fn run_interactive(
     }
 
     if osc_enabled && user_quit {
-        // Explicit user quit: clear OSC 7501 status and OSC 7577 resume record.
         if let Ok(clear_status) = ProgramStatusReport::clear(None).encode() {
             let _ = stdout.write_all(clear_status.as_bytes());
         }
@@ -759,6 +1124,36 @@ enum LoopControl {
 fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -> LoopControl {
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
         return LoopControl::Quit;
+    }
+
+    if state.editing_filter {
+        match key.code {
+            KeyCode::Enter => {
+                state.editing_filter = false;
+                state.clamp_selection();
+                state.notice = if state.filter.is_empty() {
+                    Some("Filter cleared.".to_owned())
+                } else {
+                    Some(format!("Filter active: '{}'", state.filter))
+                };
+            }
+            KeyCode::Esc => {
+                state.editing_filter = false;
+                state.filter.clear();
+                state.clamp_selection();
+                state.notice = Some("Filter cleared.".to_owned());
+            }
+            KeyCode::Backspace => {
+                state.filter.pop();
+                state.clamp_selection();
+            }
+            KeyCode::Char(ch) if !ch.is_control() && state.filter.len() < 64 => {
+                state.filter.push(ch);
+                state.clamp_selection();
+            }
+            _ => {}
+        }
+        return LoopControl::Continue;
     }
 
     if let Some(pending) = state.pending.clone() {
@@ -793,9 +1188,31 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
                         },
                         &serde_json::json!({ "reason": "kiln cockpit operator action" }),
                     ),
+                    PendingConfirm::RenewClaim {
+                        identity, fence, ..
+                    } => post_fleet_action(
+                        client,
+                        &state.url,
+                        &format!("/claims/{identity}/renew"),
+                        &serde_json::json!({
+                            "fence": fence,
+                            "lease_minutes": CLAIM_RENEW_MINUTES
+                        }),
+                    ),
+                    PendingConfirm::ReleaseClaim {
+                        identity, fence, ..
+                    } => post_fleet_action(
+                        client,
+                        &state.url,
+                        &format!("/claims/{identity}/release"),
+                        &serde_json::json!({
+                            "fence": fence,
+                            "note": "released from kiln cockpit"
+                        }),
+                    ),
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(_) => {
                         state.notice = Some("Operator action applied.".to_owned());
                         return LoopControl::RefreshNow;
                     }
@@ -827,12 +1244,33 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             LoopControl::Continue
         }
         KeyCode::Char('3') => {
+            state.view = CockpitView::Work;
+            state.clamp_selection();
+            LoopControl::Continue
+        }
+        KeyCode::Char('4') => {
+            state.view = CockpitView::Panes;
+            state.clamp_selection();
+            LoopControl::Continue
+        }
+        KeyCode::Char('5') => {
             state.view = CockpitView::Egglog;
             LoopControl::Continue
         }
         KeyCode::Tab => {
             state.view = state.view.next();
             state.clamp_selection();
+            LoopControl::Continue
+        }
+        KeyCode::Char('/') => {
+            state.editing_filter = true;
+            state.notice = Some("Type filter text (Enter to apply, Esc to clear)".to_owned());
+            LoopControl::Continue
+        }
+        KeyCode::Esc if !state.filter.is_empty() => {
+            state.filter.clear();
+            state.clamp_selection();
+            state.notice = Some("Filter cleared.".to_owned());
             LoopControl::Continue
         }
         KeyCode::Char('j') | KeyCode::Down => {
@@ -852,19 +1290,22 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             LoopControl::Continue
         }
         KeyCode::Char('d') => {
-            if state.view == CockpitView::Machines
-                && let Some(machine) = state.snapshot.machines.get(state.selected)
-            {
-                let next = !machine.draining;
-                state.pending = Some(PendingConfirm::Drain {
-                    machine: machine.name.clone(),
-                    draining: next,
-                });
-                state.notice = Some(format!(
-                    "Confirm {} {}? [y/n]",
-                    if next { "DRAIN" } else { "UNDRAIN" },
-                    machine.name
-                ));
+            if state.view == CockpitView::Machines {
+                let target = state
+                    .filtered_machines()
+                    .get(state.selected)
+                    .map(|m| (m.name.clone(), !m.draining));
+                if let Some((machine, next)) = target {
+                    state.pending = Some(PendingConfirm::Drain {
+                        machine: machine.clone(),
+                        draining: next,
+                    });
+                    state.notice = Some(format!(
+                        "Confirm {} {}? [y/n]",
+                        if next { "DRAIN" } else { "UNDRAIN" },
+                        machine
+                    ));
+                }
             }
             LoopControl::Continue
         }
@@ -877,14 +1318,104 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             ));
             LoopControl::Continue
         }
+        KeyCode::Char('R') => {
+            if state.view == CockpitView::Claims {
+                let target = state
+                    .filtered_claims()
+                    .get(state.selected)
+                    .map(|c| (c.identity.clone(), c.fence, c.scope.clone()));
+                if let Some((identity, fence, scope)) = target
+                    && !identity.is_empty()
+                {
+                    state.pending = Some(PendingConfirm::RenewClaim {
+                        identity,
+                        fence,
+                        scope: scope.clone(),
+                    });
+                    state.notice = Some(format!(
+                        "Confirm RENEW +{CLAIM_RENEW_MINUTES}m on {scope} (fence {fence})? [y/n]"
+                    ));
+                }
+            }
+            LoopControl::Continue
+        }
+        KeyCode::Char('x') => {
+            if state.view == CockpitView::Claims {
+                let target = state
+                    .filtered_claims()
+                    .get(state.selected)
+                    .map(|c| (c.identity.clone(), c.fence, c.scope.clone()));
+                if let Some((identity, fence, scope)) = target
+                    && !identity.is_empty()
+                {
+                    state.pending = Some(PendingConfirm::ReleaseClaim {
+                        identity,
+                        fence,
+                        scope: scope.clone(),
+                    });
+                    state.notice = Some(format!(
+                        "Confirm RELEASE claim {scope} (fence {fence})? [y/n]"
+                    ));
+                }
+            }
+            LoopControl::Continue
+        }
+        KeyCode::Enter if state.view == CockpitView::Panes => {
+            let target = state
+                .filtered_panes()
+                .get(state.selected)
+                .map(|p| (p.machine.clone(), p.pane_id.clone()));
+            if let Some((machine, pane_id)) = target {
+                match post_fleet_action(
+                    client,
+                    &state.url,
+                    &format!("/machines/{machine}/windows/{pane_id}/capture"),
+                    &serde_json::json!({ "lines": 20 }),
+                ) {
+                    Ok(val) => {
+                        let text = val
+                            .get("text")
+                            .or_else(|| val.get("output"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("(empty pane capture)")
+                            .to_owned();
+                        state.pane_osc_summary = summarize_pane_osc7501(&text);
+                        state.pane_preview = Some(text);
+                        state.notice = Some(format!("Captured pane {machine}:{pane_id}"));
+                    }
+                    Err(err) => {
+                        state.notice = Some(format!("Capture failed: {err}"));
+                    }
+                }
+            }
+            LoopControl::Continue
+        }
         KeyCode::Char('e') => {
             state.view = CockpitView::Egglog;
             state.egglog_summary = Some(run_local_egglog_self_check());
-            state.notice = Some("Egglog formal verification complete.".to_owned());
+            state.notice = Some("Egglog self-check complete.".to_owned());
+            LoopControl::Continue
+        }
+        KeyCode::Char('E') => {
+            state.view = CockpitView::Egglog;
+            let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+            state.egglog_summary = Some(run_repo_egglog_check(&cwd));
+            state.notice = Some("Repo Egglog check complete.".to_owned());
             LoopControl::Continue
         }
         _ => LoopControl::Continue,
     }
+}
+
+fn viewport_slice(total: usize, selected: usize, max_rows: usize) -> (usize, usize) {
+    if total <= max_rows {
+        return (0, total);
+    }
+    let half = max_rows / 2;
+    let start = selected
+        .saturating_sub(half)
+        .min(total.saturating_sub(max_rows));
+    (start, (start + max_rows).min(total))
 }
 
 fn draw_screen(
@@ -892,9 +1423,21 @@ fn draw_screen(
     state: &CockpitUiState,
     osc7577_active: bool,
 ) -> io::Result<()> {
-    let (cols, _rows) = terminal::size().unwrap_or((100, 30));
+    let (cols, rows) = terminal::size().unwrap_or((110, 32));
     let width = usize::from(cols).max(40);
-    let rule = "-".repeat(width.min(110));
+    let max_list_rows = usize::from(rows).saturating_sub(11).max(6);
+    let rule = "-".repeat(width.min(114));
+    let now_ms = unix_now_ms();
+    let age_secs = if state.snapshot.observed_at_ms > 0 {
+        now_ms.saturating_sub(state.snapshot.observed_at_ms) / 1_000
+    } else {
+        0
+    };
+    let fresh_tag = if state.is_fresh(now_ms) {
+        format!("FRESH {age_secs}s")
+    } else {
+        format!("STALE {age_secs}s")
+    };
 
     execute!(stdout, MoveTo(0, 0), Clear(ClearType::All))?;
     execute!(
@@ -903,19 +1446,34 @@ fn draw_screen(
         Print("KILN FACTORY STEERING COCKPIT"),
         ResetColor,
         Print(format!(
-            "  {}  |  DISPATCH: {}  |  OSC7501:ON  OSC7577:{}\r\n",
+            "  {}  |  DISPATCH: {}  |  {}  |  OSC7501:ON  OSC7577:{}\r\n",
             state.url,
             state.snapshot.dispatch_state.to_uppercase(),
+            fresh_tag,
             if osc7577_active { "SIGNED" } else { "STANDBY" }
         )),
         Print(format!(
-            "[1] Machines ({})   [2] Claims ({})   [3] Egglog Verifier   Active: {}\r\n",
+            "[1] Machines ({})  [2] Claims ({})  [3] Work ({})  [4] Panes ({})  [5] Egglog  Active: {}\r\n",
             state.snapshot.machines.len(),
             state.snapshot.claims.len(),
+            state.snapshot.work.len(),
+            state.snapshot.panes.len(),
             state.view.as_str().to_uppercase()
-        )),
-        Print(format!("{rule}\r\n"))
+        ))
     )?;
+    if state.editing_filter || !state.filter.is_empty() {
+        execute!(
+            stdout,
+            SetForegroundColor(Color::Yellow),
+            Print(format!(
+                "FILTER: /{}{}\r\n",
+                state.filter,
+                if state.editing_filter { "_" } else { "" }
+            )),
+            ResetColor
+        )?;
+    }
+    execute!(stdout, Print(format!("{rule}\r\n")))?;
 
     if let Some(err) = &state.snapshot.error {
         execute!(
@@ -928,11 +1486,13 @@ fn draw_screen(
 
     match state.view {
         CockpitView::Machines => {
+            let list = state.filtered_machines();
+            let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
             execute!(
                 stdout,
                 Print("  HOST                STATE       RESOURCE PRESSURE\r\n")
             )?;
-            for (idx, m) in state.snapshot.machines.iter().enumerate() {
+            for (idx, m) in list.iter().enumerate().take(end).skip(start) {
                 let marker = if idx == state.selected { ">" } else { " " };
                 let st = if m.draining {
                     "draining"
@@ -940,10 +1500,21 @@ fn draw_screen(
                     m.health.as_str()
                 };
                 let pressure = match (m.cpu_pct, m.mem_pct, m.gpu_pct) {
-                    (Some(c), Some(mem), Some(g)) => {
-                        format!("CPU {c:>3}%  RAM {mem:>3}%  GPU {g:>3}%")
-                    }
-                    (Some(c), Some(mem), None) => format!("CPU {c:>3}%  RAM {mem:>3}%"),
+                    (Some(c), Some(mem), Some(g)) => format!(
+                        "CPU {} {:>3}%  RAM {} {:>3}%  GPU {:>3}%",
+                        render_bar_gauge(c),
+                        c,
+                        render_bar_gauge(mem),
+                        mem,
+                        g
+                    ),
+                    (Some(c), Some(mem), None) => format!(
+                        "CPU {} {:>3}%  RAM {} {:>3}%",
+                        render_bar_gauge(c),
+                        c,
+                        render_bar_gauge(mem),
+                        mem
+                    ),
                     _ => "no pressure sample".to_owned(),
                 };
                 let color = if m.overloaded {
@@ -966,16 +1537,18 @@ fn draw_screen(
                     })
                 )?;
             }
-            if state.snapshot.machines.is_empty() {
-                execute!(stdout, Print("  (no enrolled machines reported)\r\n"))?;
+            if list.is_empty() {
+                execute!(stdout, Print("  (no matching enrolled machines)\r\n"))?;
             }
         }
         CockpitView::Claims => {
+            let list = state.filtered_claims();
+            let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
             execute!(
                 stdout,
                 Print("  FENCE  SCOPE                         HOLDER                 PURPOSE\r\n")
             )?;
-            for (idx, c) in state.snapshot.claims.iter().take(18).enumerate() {
+            for (idx, c) in list.iter().enumerate().take(end).skip(start) {
                 let marker = if idx == state.selected { ">" } else { " " };
                 let purpose: String = c.purpose.chars().take(42).collect();
                 execute!(
@@ -988,8 +1561,95 @@ fn draw_screen(
                     ))
                 )?;
             }
-            if state.snapshot.claims.is_empty() {
-                execute!(stdout, Print("  (no open fleet claims)\r\n"))?;
+            if list.is_empty() {
+                execute!(stdout, Print("  (no matching fleet claims)\r\n"))?;
+            }
+        }
+        CockpitView::Work => {
+            let list = state.filtered_work();
+            let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
+            execute!(
+                stdout,
+                Print("  PRI  STATUS   REPOSITORY                    TITLE\r\n")
+            )?;
+            for (idx, w) in list.iter().enumerate().take(end).skip(start) {
+                let marker = if idx == state.selected { ">" } else { " " };
+                let tag = if w.blocked {
+                    "BLOCKED"
+                } else if w.interactive {
+                    "INTERACT"
+                } else {
+                    "READY"
+                };
+                let color = if w.blocked { Color::Red } else { Color::Green };
+                execute!(
+                    stdout,
+                    Print(format!("{marker} p{:<2}  ", w.priority)),
+                    SetForegroundColor(color),
+                    Print(format!("{:<8} ", tag)),
+                    ResetColor,
+                    Print(format!(
+                        "{:<28}  {}\r\n",
+                        w.repository.chars().take(28).collect::<String>(),
+                        w.title.chars().take(48).collect::<String>()
+                    ))
+                )?;
+            }
+            if list.is_empty() {
+                execute!(stdout, Print("  (no matching work items in queue)\r\n"))?;
+            }
+        }
+        CockpitView::Panes => {
+            let list = state.filtered_panes();
+            let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows.min(8));
+            execute!(
+                stdout,
+                Print("  HOST                PANE          COMMAND               TITLE\r\n")
+            )?;
+            for (idx, p) in list.iter().enumerate().take(end).skip(start) {
+                let marker = if idx == state.selected { ">" } else { " " };
+                execute!(
+                    stdout,
+                    Print(format!(
+                        "{marker} {:<18}  {:<12}  {:<20}  {}\r\n",
+                        p.machine.chars().take(18).collect::<String>(),
+                        p.pane_id.chars().take(12).collect::<String>(),
+                        p.command.chars().take(20).collect::<String>(),
+                        p.title.chars().take(36).collect::<String>(),
+                    ))
+                )?;
+            }
+            if list.is_empty() {
+                execute!(
+                    stdout,
+                    Print("  (no active Herdr panes in kiln session — press r to refresh)\r\n")
+                )?;
+            }
+            if let Some(osc) = &state.pane_osc_summary {
+                execute!(
+                    stdout,
+                    SetForegroundColor(Color::Cyan),
+                    Print(format!("\r\n  {osc}\r\n")),
+                    ResetColor
+                )?;
+            }
+            if let Some(preview) = &state.pane_preview {
+                execute!(stdout, Print("\r\n  PANE CAPTURE (last 8 lines):\r\n"))?;
+                for line in preview
+                    .lines()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
+                    let clean: String = line
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(width.saturating_sub(4))
+                        .collect();
+                    execute!(stdout, Print(format!("  | {clean}\r\n")))?;
+                }
             }
         }
         CockpitView::Egglog => {
@@ -1010,7 +1670,7 @@ fn draw_screen(
                 execute!(
                     stdout,
                     Print(
-                        "  Press [e] to execute workflow-equivalence + 4-version merge verification.\r\n"
+                        "  Press [e] for built-in equivalence + 4-version merge self-check,\r\n  or [E] to verify .kiln/egglog-*.json in current working directory.\r\n"
                     )
                 )?;
             }
@@ -1030,14 +1690,14 @@ fn draw_screen(
         execute!(
             stdout,
             Print(
-                "KEYS: 1-3/Tab views | j/k select | d drain/undrain | p pause/resume | e egglog | r refresh | q quit\r\n"
+                "KEYS: 1-5/Tab views | / filter | j/k move | d drain | p pause | R renew | x release | Enter capture | e/E egglog | q quit\r\n"
             )
         )?;
     } else {
         execute!(
             stdout,
             Print(
-                "1-3 views · j/k move · d drain · p pause · e egglog · r refresh · ? help · q quit\r\n"
+                "1-5 views · / filter · j/k move · d drain · p pause · R/x claim · e/E egglog · ? help · q quit\r\n"
             )
         )?;
     }
@@ -1059,7 +1719,7 @@ fn emit_osc7577_resume(
         pid,
         time: unix_now_secs(),
         action: ProgramResumeAction::Resume {
-            argv: build_resume_argv(program, &state.url, state.view),
+            argv: build_resume_argv(program, &state.url, state.view, &state.filter),
             cwd: cwd.map(ToOwned::to_owned),
         },
     };
@@ -1070,8 +1730,6 @@ fn emit_osc7577_resume(
 }
 
 fn resolve_resume_program() -> String {
-    // Prefer bare "kiln" if invoked via PATH, or absolute executable path so
-    // OSC 7577 never emits a forbidden relative path.
     if let Some(arg0) = std::env::args().next()
         && arg0 == "kiln"
     {
@@ -1113,6 +1771,8 @@ mod tests {
                 overloaded: true,
             }],
             claims: vec![],
+            work: vec![],
+            panes: vec![],
             dispatch_state: "running".into(),
             error: None,
             observed_at_ms: 1_000,
@@ -1140,6 +1800,8 @@ mod tests {
                 overloaded: false,
             }],
             claims: vec![],
+            work: vec![],
+            panes: vec![],
             dispatch_state: "running".into(),
             error: None,
             observed_at_ms: 2_000,
@@ -1154,8 +1816,21 @@ mod tests {
     }
 
     #[test]
-    fn resume_argv_encodes_valid_osc7577_sequence() {
-        let argv = build_resume_argv("kiln", "https://kiln.blr.dev", CockpitView::Claims);
+    fn resume_argv_preserves_filter_and_encodes_valid_osc7577_sequence() {
+        let argv = build_resume_argv("kiln", "https://kiln.blr.dev", CockpitView::Work, "aspen");
+        assert_eq!(
+            argv,
+            vec![
+                "kiln",
+                "cockpit",
+                "--url",
+                "https://kiln.blr.dev",
+                "--view",
+                "work",
+                "--filter",
+                "aspen"
+            ]
+        );
         let report = ProgramResumeReport {
             pid: 4242,
             time: 1795543200,
@@ -1170,6 +1845,19 @@ mod tests {
             encoded
                 .unwrap_or_default()
                 .starts_with("\x1b]7577;pid=4242:")
+        );
+    }
+
+    #[test]
+    fn bar_gauge_and_pane_osc7501_summarizer_work() {
+        assert_eq!(render_bar_gauge(0), "[----------]");
+        assert_eq!(render_bar_gauge(60), "[######----]");
+        assert_eq!(render_bar_gauge(100), "[##########]");
+
+        let pane_out = "running tests...\n\x1b]7501;state=blocked:kind=permission:app=omp:msg=QXBwcm92ZSBkZXBsb3k/\x1b\\";
+        assert_eq!(
+            summarize_pane_osc7501(pane_out),
+            Some("OSC 7501: omp:blocked (Approve deploy?)".to_owned())
         );
     }
 

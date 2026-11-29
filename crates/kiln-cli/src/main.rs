@@ -55,7 +55,7 @@ Fleet & CI:
       multi-machine claims & agent dispatch (delegates to kiln-fleet)
   ci --profile PATH --identity BLAKE3 <subcommand> [arguments]
       explicit, profile-pinned HTTPS developer CI client
-  cockpit [--url URL] [--view machines|claims|egglog] [--once]
+  cockpit [--url URL] [--view machines|claims|work|panes|egglog] [--filter TEXT] [--once]
       launch the native terminal Steering Cockpit (OSC 7501 + OSC 7577)
   dashboard --journal PATH --profile PATH
       render the read-only dashboard; `kiln dashboard --help` lists every option
