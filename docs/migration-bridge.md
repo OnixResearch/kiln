@@ -32,8 +32,8 @@ The bounded workflow exchange in `kiln-adapter-iroh` is unchanged.
 
 | Component | Selection | Pinned in |
 | --- | --- | --- |
-| Aspen/Molten | `admit-direct-lan-streams` profile at `molten` revision `6bda625569df28150f6f3d97f6dfd72c87402004` | the single `molten` git rev in `runtime/kiln-migration-bridge/Cargo.toml` |
-| Iroh | **1.1.0** with `iroh-base` 1.1.0, `iroh-relay`/`iroh-dns` 1.1.0 and `noq`/`noq-proto`/`noq-udp` 1.2.0, the cohort Aspen `6bda6255` and `runtime/kiln-aspen-host` lock | `iroh = "=1.1.0"` and the runtime's `Cargo.lock` |
+| Aspen/Molten | `admit-direct-lan-streams` profile at `molten` revision `7d1cbbb9f08895742bd7b82598a4148010e99913` | the single `molten` git rev in `runtime/kiln-migration-bridge/Cargo.toml` |
+| Iroh | **1.1.0** with `iroh-base` 1.1.0, `iroh-relay`/`iroh-dns` 1.1.0 and `noq`/`noq-proto`/`noq-udp` 1.2.0, the cohort Aspen `7d1cbbb9f` and `runtime/kiln-aspen-host` lock | `iroh = "=1.1.0"` and the runtime's `Cargo.lock` |
 | Bridge admission | `kiln-microvm` at published revision `09326e92251c5a3dc690b5e707a586837c3e5202`, whose `bridge` module equals the workspace copy | the runtime's `Cargo.toml` |
 | Cloud Hypervisor | v54.0.0 from the Kiln flake's nixpkgs (`.#lattice-worker-guest` links it) | `flake.lock` |
 
@@ -121,13 +121,16 @@ qualification.
 
 ## Two-host Cloud Hypervisor v54 precopy runbook
 
-Source britton-desktop (192.168.1.252), target aspen3 (192.168.1.132, ssh alias
-`aspen3-1`). The operator holds both machine claims and has opened UDP `$PORT`
-on aspen3 for 192.168.1.252. The source is paused before `send-migration`, so
-CH v54 sends `CompletePaused` and the destination stays paused; **never resume
-the destination**. Both CPUs are Zen 5 but different models, so this qualifies
-the byte stream only; the destination's restore outcome is recorded, not
-claimed.
+Source aspen1 (192.168.1.239, ssh `aspen1.local`), target aspen3 (192.168.1.132,
+ssh alias `aspen3-1`), UDP `PORT=47923`: onix-core declares that port on both
+hosts for Aspen's direct streams, accepting each from the other's address. The
+operator holds both machine claims. The source is paused before
+`send-migration`, so CH v54 sends `CompletePaused` and the destination stays
+paused; **never resume the destination**. Both hosts are Ryzen AI MAX+ 395 with
+microcode `0xb700037`, but their kernels differ (7.3.0 and 6.18.60), so the run
+qualifies the byte stream; the destination's restore outcome is recorded, not
+claimed. This pair replaces decision 5's britton-desktop → aspen3, which is not
+run.
 
 ### 0. Build and stage (britton-desktop)
 
@@ -135,13 +138,17 @@ claimed.
 set -euo pipefail
 export KILN_MICROVM_REQUIRED=1
 KILN_REV=<pushed Kiln commit>          # exact revision under test
-PORT=<operator-opened UDP port on aspen3>
+PORT=47923
 nix build "git+https://github.com/OnixResearch/kiln?rev=$KILN_REV#kiln-migration-bridge" --out-link /tmp/kbq-bridge
 nix build "git+https://github.com/OnixResearch/kiln?rev=$KILN_REV#lattice-worker-guest" --out-link /tmp/kbq-guest
 BRIDGE=$(readlink -f /tmp/kbq-bridge)/bin/kiln-migration-bridge
 GUEST=$(readlink -f /tmp/kbq-guest)
 CH=$(readlink -f "$GUEST/cloud-hypervisor"); CHR=$(dirname "$CH")/ch-remote
-nix copy --to ssh://aspen3-1 "$(readlink -f /tmp/kbq-bridge)" "$GUEST"
+for h in aspen1.local aspen3-1; do
+  nix copy --to "ssh-ng://$h" "$(readlink -f /tmp/kbq-bridge)" "$GUEST"
+  # aspen3 GCs at min-free; root the closures on each host before use
+  ssh "$h" sh -c "'nix-store --add-root /tmp/kbq-root-bridge -r $(readlink -f /tmp/kbq-bridge) && nix-store --add-root /tmp/kbq-root-guest -r $GUEST'"
+done
 "$CH" --version                         # must print: cloud-hypervisor v54.0.0
 ```
 
@@ -172,7 +179,7 @@ for file in plan expectation; do jq -n \
   --arg ssock "$Q/sock/source.sock" --arg tsock "$Q/sock/target.sock" \
   "{schema:\"kiln.migration-bridge.v2\", operation:\$op, session:\$session, execution:\$exec, vm:\$vm,
     attempt:\$attempt, fence:1, checkpoint:\$checkpoint,
-    source:{host:\"britton-desktop\",generation:1}, target:{host:\"aspen3\",generation:2},
+    source:{host:\"aspen1\",generation:1}, target:{host:\"aspen3\",generation:2},
     source_endpoint:{id:\$src}, target_endpoint:{id:\$dst},
     source_socket:\$ssock, target_socket:\$tsock, protocol_generation:1, memory_mode:\"precopy\",
     max_connections:1, max_stream_bytes:2147483648, deadline_ms:300000}" > "$Q/$file.json"; done'
@@ -194,7 +201,7 @@ TARGET_BRIDGE=$!
 until grep -q '^READY' "$Q/bridge.log"; do sleep 0.1; done
 ```
 
-### 3. Source VMM, pause and send (britton-desktop)
+### 3. Source VMM, pause and send (aspen1)
 
 ```sh
 scp aspen3-1:"$Q/handoff.preserves" "$Q/handoff.preserves"
@@ -207,7 +214,7 @@ sleep 10; "$CHR" --api-socket "$Q/api.sock" info > "$Q/info-before.json"   # sta
 "$CHR" --api-socket "$Q/api.sock" pause
 "$CHR" --api-socket "$Q/api.sock" info > "$Q/info-paused.json"           # state Paused
 "$BRIDGE" source --plan "$Q/plan.json" --expectation "$Q/expectation.json" --key "$Q/keys/host.key" \
-  --bind 192.168.1.252:0 --handoff "$Q/handoff.preserves" --state "$Q/state" \
+  --bind 192.168.1.239:0 --handoff "$Q/handoff.preserves" --state "$Q/state" \
   --evidence "$Q/evidence" --vmm-pid $SRC_VMM --vmm-binary "$CH" > "$Q/bridge.log" 2>&1 &
 SOURCE_BRIDGE=$!
 while [ ! -S "$Q/sock/source.sock" ]; do sleep 0.1; done   # send within the 30 s idle bound
@@ -223,10 +230,11 @@ wait $SOURCE_BRIDGE; echo "bridge exit=$?" >> "$Q/bridge.log"
 wait $TARGET_BRIDGE; echo "bridge exit=$?" >> "$Q/bridge.log"
 "$CHR" --api-socket "$Q/api.sock" info > "$Q/info-after.json"   # expected state Paused; DO NOT resume
 "$CHR" --api-socket "$Q/api.sock" shutdown-vmm
-# britton-desktop: on success the source VMM has exited (CH v54); otherwise record and shut it down
+# aspen1: on success the source VMM has exited (CH v54); otherwise record and shut it down
 kill -0 $SRC_VMM 2>/dev/null && { "$CHR" --api-socket "$Q/api.sock" info > "$Q/info-after.json"; "$CHR" --api-socket "$Q/api.sock" shutdown-vmm; }
 # both hosts: run manifest
-{ echo "run=$RUN kiln=$KILN_REV"; hostname; uname -a; grep -m1 'model name' /proc/cpuinfo; ip -br addr;
+{ echo "run=$RUN kiln=$KILN_REV"; hostname; uname -a; grep -m1 'model name' /proc/cpuinfo;
+  grep -m1 microcode /proc/cpuinfo; nix shell nixpkgs#cpuid -c cpuid -1 -r | b3sum; ip -br addr;
   nix path-info -r "$BRIDGE" | sort | b3sum; b3sum "$CH" "$GUEST/vmlinux" "$(readlink -f "$GUEST/initrd")"; date -u; } > "$Q/manifest.txt"
 ```
 
@@ -248,12 +256,12 @@ distinct actual peers on the two hosts.
 
 | Case | Injection | Expected |
 | --- | --- | --- |
-| Replay | Rerun step 2–3 with the previous case's `$Q`, plan and state | Source exit 1 (existing `source.sock` is not reused); target exit 2 (consumed marker); no bytes reach either VMM |
+| Replay | After a delivered case, rerun steps 2–3 with its plan, expectation, keys and `state/`, a fresh `--handoff` and `--evidence` path, and its stale `sock/source.sock` and `sock/target.sock` removed (reusing `$Q/evidence` only tests the create-only evidence guard) | Both exit 2 `refused` on the consumed marker; no new ledger marker; no bytes reach either VMM |
 | Wrong peer | Target plan/expectation names a third key as the source endpoint | Source exit 2 (endpoint import refused); target refuses or is stopped with `kill -TERM` before consumption, exit 2; no consumed markers |
 | Cancellation | `kill -TERM $SOURCE_BRIDGE` 2 s after `send-migration` starts | Both exit 3, source terminal `cancelled`; `send-migration` fails; record source and destination VMM state |
 | Reset | `kill -KILL $TARGET_BRIDGE` 2 s after `send-migration` starts | Source exit 3 (disconnected/reset); target leaves only its consumed marker (reconcile); destination receive fails |
 | Revocation | `touch $Q/state/revoked` on aspen3 2 s after `send-migration` starts | Both exit 3; no later frames |
-| Backpressure | `kill -STOP $DEST_VMM` for 10 s during transfer, then `kill -CONT $DEST_VMM` | Both exit 0; `duration_ms` ≥ 10,000; bytes equal; destination `Paused` |
+| Backpressure | `kill -STOP $DEST_VMM` for 10 s during transfer, then `kill -CONT $DEST_VMM`. **Deviation:** only for this case, start the destination VMM with `--seccomp log`, because CH v54 under `--seccomp true` dies with SIGSYS on `restart_syscall` after SIGCONT | Both exit 0; `duration_ms` ≥ 10,000; bytes equal; destination `Paused`; record the kernel's seccomp log lines |
 | Idle bound | `kill -STOP $DEST_VMM` for 40 s | Both exit 3 (timeout); `kill -CONT` then record |
 | Wrong VMM | Start the target bridge with `--vmm-pid` of `sleep 600 &` | Exit 1 with `KILN_MICROVM_REQUIRED=1: VMM process … runs …`; no socket, network or ledger effect |
 | Clean EOF | The positive run | Both half-closes acknowledged; `clean` |
@@ -261,6 +269,35 @@ distinct actual peers on the two hosts.
 A lost final CH acknowledgement (CH #9208) is not injectable at this boundary
 and is not claimed. Record every non-positive outcome verbatim, including VMM
 states after failure.
+
+**Runbook caveat:** `ch-remote send-migration` returns 0 as soon as CH accepts
+the request. A failed send appears only in the source `vmm.log` (`Migration
+failed …`), and the source VMM is left `Paused`.
+
+### Recorded run (aspen1 → aspen3, 2026-11-29)
+
+Evidence and `run-manifest.json` are in
+`.cairn/changes/carry-ch-migration-over-aspen-direct/evidence/two-host-20261129/`.
+
+- **Positive:** met every criterion. 805,347,678 bytes went source to target
+  and 256 back, `clean`/`delivered`, and the destination stayed `Paused`.
+- **Matched the table:** cancellation, reset, revocation, idle bound, wrong
+  peer and wrong VMM.
+- **Replay** (rerun with the procedure above): both sides exited 2 `refused`
+  with terminal `denied`, no new ledger marker and no bytes. The first attempt
+  reused `$Q/evidence`, so it tested the evidence-directory guard, not replay;
+  it is kept on record under that label.
+- **Backpressure with `--seccomp true`** is kept as a Cloud Hypervisor v54
+  finding. Both bridges held through the 10 s stop. On `kill -CONT`, CH's
+  seccomp filter killed the destination with SIGSYS (syscall 219,
+  `restart_syscall`, thread `migrate-receive`), so both bridges exited 3
+  `disconnected`. The idle-bound case shows the same death after its timeout.
+  A stopped seccomp-on CH VMM cannot resume.
+- **Backpressure with `--seccomp log`** on the destination only: both bridges
+  exited 0 `delivered`. `duration_ms` was 24,493 at the source and 35,491 at
+  the target. 805,347,720 bytes went across, and the destination stayed
+  `Paused`. The kernel logged one seccomp line: `type=1326 …
+  comm="migrate-receive" … syscall=219 … code=0x7ffc0000`.
 
 ## Non-claims
 

@@ -22,4 +22,4 @@ Operator decision 5 (2026-11-29) selects that composition: Iroh **1.1.0** is the
 
 `runtime/kiln-migration-bridge` (new), `crates/kiln-adapter-iroh` (migration module removed), `flake.nix`, `docs/migration-bridge.md`, the `migration-bridge` spec and `integrate-retained-mobility` task 3.3 linkage. `runtime/kiln-aspen-host` stays on Molten `22f8ded2`. No deployment, placement authority, destination resume or live-migration enablement.
 
-Depends on, outside Kiln: Aspen `admit-direct-lan-streams` at `molten` `6bda625569df28150f6f3d97f6dfd72c87402004` (Iroh 1.1.0; first built against `9065a4fa8`), an operator-opened UDP port on aspen3, and the operator's two-host run.
+Depends on, outside Kiln: Aspen `admit-direct-lan-streams` at `molten` `7d1cbbb9f08895742bd7b82598a4148010e99913` (Iroh 1.1.0; first built against `9065a4fa8`, then `6bda6255`), onix-core's declared UDP 47923 on aspen3, and the operator's aspen1 → aspen3 run (design "Qualified cohort").
