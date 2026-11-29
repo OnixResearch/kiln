@@ -4161,7 +4161,7 @@ dependencies = [
 [[package]]
 name = "molten"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "artifact-auth-core",
  "artifact-auth-ed25519",
@@ -4243,7 +4243,7 @@ dependencies = [
 [[package]]
 name = "molten-capability-authority-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "molten-core",
  "molten-preserves-core",
@@ -4252,7 +4252,7 @@ dependencies = [
 [[package]]
 name = "molten-catalog-upgrades-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "molten-evidence-proof-core",
  "molten-preserves-core",
@@ -4263,12 +4263,12 @@ dependencies = [
 [[package]]
 name = "molten-composition-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 
 [[package]]
 name = "molten-coordination-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -4276,7 +4276,7 @@ dependencies = [
 [[package]]
 name = "molten-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "artifact-auth-core",
  "artifact-binding-core",
@@ -4293,7 +4293,7 @@ dependencies = [
 [[package]]
 name = "molten-dataspace-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "molten-preserves-core",
  "molten-runtime-admission-core",
@@ -4303,7 +4303,7 @@ dependencies = [
 [[package]]
 name = "molten-evidence-proof-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -4311,12 +4311,12 @@ dependencies = [
 [[package]]
 name = "molten-fastpath-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 
 [[package]]
 name = "molten-job-dag-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -4324,7 +4324,7 @@ dependencies = [
 [[package]]
 name = "molten-node-host"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "cap-fs-ext 3.4.5",
  "cap-std 3.4.5",
@@ -4338,7 +4338,7 @@ dependencies = [
 [[package]]
 name = "molten-preserves-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "blake3",
 ]
@@ -4346,7 +4346,7 @@ dependencies = [
 [[package]]
 name = "molten-protocol-session-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -4354,7 +4354,7 @@ dependencies = [
 [[package]]
 name = "molten-raft-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "molten-core",
 ]
@@ -4362,7 +4362,7 @@ dependencies = [
 [[package]]
 name = "molten-reliability-model-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "serde",
 ]
@@ -4370,7 +4370,7 @@ dependencies = [
 [[package]]
 name = "molten-resources-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -4378,7 +4378,7 @@ dependencies = [
 [[package]]
 name = "molten-retention-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "molten-preserves-core",
 ]
@@ -4386,12 +4386,12 @@ dependencies = [
 [[package]]
 name = "molten-runtime-admission-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 
 [[package]]
 name = "molten-service-fsm-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "molten-dataspace-core",
  "molten-preserves-core",
@@ -4400,7 +4400,7 @@ dependencies = [
 [[package]]
 name = "molten-wasm-policy-core"
 version = "0.1.0"
-source = "git+https://github.com/brittonr/aspen.git?rev=6bda625569df28150f6f3d97f6dfd72c87402004#6bda625569df28150f6f3d97f6dfd72c87402004"
+source = "git+https://github.com/brittonr/aspen.git?rev=7d1cbbb9f08895742bd7b82598a4148010e99913#7d1cbbb9f08895742bd7b82598a4148010e99913"
 dependencies = [
  "blake3",
  "serde",
