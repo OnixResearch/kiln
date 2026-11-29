@@ -1,3 +1,4 @@
+mod cockpit;
 mod dashboard;
 mod dispatch;
 mod doctor;
@@ -23,6 +24,7 @@ const COMMAND_FLEET: &str = "fleet";
 const COMMAND_CI: &str = "ci";
 const COMMAND_EVIDENCE: &str = "evidence";
 const COMMAND_HOST_QUALIFY: &str = "host-qualify";
+const COMMAND_COCKPIT: &str = "cockpit";
 const COMMAND_DASHBOARD: &str = "dashboard";
 const COMMAND_NATIVE_GIT: &str = "native-git";
 const COMMAND_NATIVE_GIT_WORKER: &str = "__native-git-worker";
@@ -53,6 +55,8 @@ Fleet & CI:
       multi-machine claims & agent dispatch (delegates to kiln-fleet)
   ci --profile PATH --identity BLAKE3 <subcommand> [arguments]
       explicit, profile-pinned HTTPS developer CI client
+  cockpit [--url URL] [--view machines|claims|egglog] [--once]
+      launch the native terminal Steering Cockpit (OSC 7501 + OSC 7577)
   dashboard --journal PATH --profile PATH
       render the read-only dashboard; `kiln dashboard --help` lists every option
 
@@ -173,6 +177,9 @@ fn main() {
                 Path::new(&receipt),
                 Path::new(&artifacts),
             )
+        }
+        COMMAND_COCKPIT => {
+            std::process::exit(cockpit::run(arguments));
         }
         COMMAND_DASHBOARD => {
             let code = dashboard::dashboard(arguments);

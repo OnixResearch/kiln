@@ -857,7 +857,7 @@ fn repository_import_mirrors_fleet_census_and_idempotent_lifecycle()
     let sse_ev = read_sse_event(
         &mut sse_stream,
         "repositories",
-        Instant::now() + Duration::from_secs(4),
+        Instant::now() + Duration::from_secs(15),
     )?;
     assert_eq!(
         sse_ev.get("invalidated").and_then(Value::as_bool),

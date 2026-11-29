@@ -21,11 +21,15 @@ kiln-standalone.workspace = true
 kiln-adapter-git.workspace = true
 kiln-implementer.workspace = true
 kiln-adapter-cairn.workspace = true
+kiln-adapter-egglog.workspace = true
+kiln-ui-core.workspace = true
 kiln-web-service = { path = "../kiln-web-service" }
+crossterm = "0.29.0"
 git2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 signal-hook = "0.3.18"
+ureq = { version = "=2.12.1", default-features = false, features = ["tls", "json"] }
 
 [lints]
 workspace = true

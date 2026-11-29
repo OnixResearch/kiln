@@ -4858,18 +4858,22 @@ name = "onix-kiln-cli"
 version = "0.1.0"
 dependencies = [
  "bounded-exec",
+ "crossterm",
  "git2",
  "kiln-adapter-cairn",
+ "kiln-adapter-egglog",
  "kiln-adapter-git",
  "kiln-codec",
  "kiln-dashboard",
  "kiln-implementer",
  "kiln-standalone",
+ "kiln-ui-core",
  "kiln-web-service",
  "onix-kiln-core",
  "serde",
  "serde_json",
  "signal-hook",
+ "ureq",
 ]
 
 [[package]]

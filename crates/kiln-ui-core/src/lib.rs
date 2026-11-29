@@ -14,6 +14,7 @@ pub mod keymap;
 pub mod layout;
 pub mod safety;
 pub mod selection;
+pub mod terminal_protocol;
 pub mod uri;
 
 use alloc::collections::BTreeMap;
