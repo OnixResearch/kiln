@@ -868,11 +868,17 @@ function renderActivityPane() {
   const machinesHtml = machines.map((m) => {
     const ok = m.health === "available";
     const slots = m.inventory?.agents?.map((a) => `${a.slots} ${a.kind}`).join(", ") || "offline";
+    const p = m.pressure;
+    const pTxt = p
+      ? `CPU ${Math.round(p.cpu_permille / 10)}% · RAM ${Math.round(p.memory_permille / 10)}%${p.gpu_permille != null ? ` · GPU ${Math.round(p.gpu_permille / 10)}%` : ""}`
+      : "";
+    const dotCls = p?.overloaded ? "dot-danger" : ok ? "dot-ok" : "dot-warn";
     return `
       <div class="machine-pill">
-        <span class="dot ${ok ? "dot-ok" : "dot-warn"}"></span>
+        <span class="dot ${dotCls}"></span>
         <strong>${esc(m.machine)}</strong>
         <span class="muted">${esc(slots)}</span>
+        ${pTxt ? `<span class="pill ${p.overloaded ? "pill-danger" : ""}">${esc(pTxt)}</span>` : ""}
       </div>
     `;
   }).join("");

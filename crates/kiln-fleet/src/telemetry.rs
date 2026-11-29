@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use kiln_adapter_herdr::{HerdrInventory, HerdrMachine, HostPressure, parse_linux_proc_pressure};
 
@@ -19,6 +19,9 @@ pub const PRESSURE_PROBE_INTERVAL_MS: u64 = 15_000;
 pub const PRESSURE_PROBE_TIMEOUT_MS: u64 = 2_000;
 /// Maximum stdout bytes accepted from a single host resource probe (`8 KiB`).
 pub const MAX_PRESSURE_PROBE_BYTES: usize = 8_192;
+/// Optional environment variable pointing to an immutable read-only remote
+/// pressure probe helper (`<helper> <ssh_target>`).
+pub const PRESSURE_HELPER_ENV: &str = "KILN_FLEET_PRESSURE_HELPER";
 
 const REMOTE_PROBE_SCRIPT: &str = "printf 'CPUS:%s\\n' \"$(nproc 2>/dev/null || echo 0)\"; \
 printf 'LOADAVG:%s\\n' \"$(head -n 1 /proc/loadavg 2>/dev/null)\"; \
@@ -80,9 +83,9 @@ impl PressureSampler {
             .collect();
         for machine in &inventory.machines {
             let observed = if machine.label == coordinator {
-                probe_local(&environment, now_ms)
+                probe_local(&inventory.environment.path, &environment, now_ms)
             } else {
-                probe_remote(machine, &environment, now_ms)
+                probe_remote(machine, &inventory.environment.path, &environment, now_ms)
             };
             if let Ok(pressure) = observed {
                 self.cached.insert(machine.label.clone(), pressure);
@@ -90,6 +93,16 @@ impl PressureSampler {
         }
         self.cached.clone()
     }
+}
+
+fn resolve_in_path(binary: &str, path_env: &str) -> PathBuf {
+    for dir in std::env::split_paths(path_env) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(binary)
 }
 
 /// Parse the structured stdout produced by [`REMOTE_PROBE_SCRIPT`] into a
@@ -134,7 +147,11 @@ pub fn parse_combined_probe_output(raw: &str, observed_at_ms: u64) -> Result<Hos
     parse_linux_proc_pressure(load, &meminfo, cpus, gpu_opt, observed_at_ms)
 }
 
-fn probe_local(environment: &[(OsString, OsString)], now_ms: u64) -> Result<HostPressure, String> {
+fn probe_local(
+    path_env: &str,
+    environment: &[(OsString, OsString)],
+    now_ms: u64,
+) -> Result<HostPressure, String> {
     let loadavg = std::fs::read_to_string("/proc/loadavg")
         .map_err(|error| format!("read /proc/loadavg: {error}"))?;
     let meminfo = std::fs::read_to_string("/proc/meminfo")
@@ -142,13 +159,14 @@ fn probe_local(environment: &[(OsString, OsString)], now_ms: u64) -> Result<Host
     let cpus = std::thread::available_parallelism()
         .map(|count| u32::try_from(count.get()).unwrap_or(u32::MAX))
         .unwrap_or(0);
-    let gpu_csv = probe_local_nvidia_smi(environment);
+    let gpu_csv = probe_local_nvidia_smi(path_env, environment);
     parse_linux_proc_pressure(&loadavg, &meminfo, cpus, gpu_csv.as_deref(), now_ms)
 }
 
-fn probe_local_nvidia_smi(environment: &[(OsString, OsString)]) -> Option<String> {
+fn probe_local_nvidia_smi(path_env: &str, environment: &[(OsString, OsString)]) -> Option<String> {
+    let bin = resolve_in_path("nvidia-smi", path_env);
     let mut child = Child::new(
-        Path::new("nvidia-smi"),
+        &bin,
         Path::new("/"),
         PRESSURE_PROBE_TIMEOUT_MS,
         MAX_PRESSURE_PROBE_BYTES,
@@ -170,6 +188,7 @@ fn probe_local_nvidia_smi(environment: &[(OsString, OsString)]) -> Option<String
 
 fn probe_remote(
     machine: &HerdrMachine,
+    path_env: &str,
     environment: &[(OsString, OsString)],
     now_ms: u64,
 ) -> Result<HostPressure, String> {
@@ -177,20 +196,33 @@ fn probe_remote(
         .ssh_target
         .as_deref()
         .ok_or_else(|| format!("machine {} has no ssh_target", machine.label))?;
-    let mut child = Child::new(
-        Path::new("ssh"),
-        Path::new("/"),
-        PRESSURE_PROBE_TIMEOUT_MS,
-        MAX_PRESSURE_PROBE_BYTES,
-    )
-    .args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=2",
-        target,
-        REMOTE_PROBE_SCRIPT,
-    ]);
+    let mut child = if let Some(helper) =
+        std::env::var_os(PRESSURE_HELPER_ENV).filter(|value| !value.is_empty())
+    {
+        Child::new(
+            Path::new(&helper),
+            Path::new("/"),
+            PRESSURE_PROBE_TIMEOUT_MS,
+            MAX_PRESSURE_PROBE_BYTES,
+        )
+        .args([target])
+    } else {
+        let ssh_bin = resolve_in_path("ssh", path_env);
+        Child::new(
+            &ssh_bin,
+            Path::new("/"),
+            PRESSURE_PROBE_TIMEOUT_MS,
+            MAX_PRESSURE_PROBE_BYTES,
+        )
+        .args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=2",
+            target,
+            REMOTE_PROBE_SCRIPT,
+        ])
+    };
     for (name, value) in environment {
         child = child.env(name.clone(), value.clone());
     }

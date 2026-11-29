@@ -507,7 +507,7 @@ pub fn verify_candidate(
                 }
         })
     });
-    let checks: Vec<_> = observations
+    let mut checks: Vec<_> = observations
         .iter()
         .filter(|row| !row.baseline)
         .map(|row| CiCheck {
@@ -529,6 +529,14 @@ pub fn verify_candidate(
             artifact_digest: Some(row.evidence_hash.clone()),
         })
         .collect();
+    if let Some(first_candidate) = observations.iter().find(|row| !row.baseline) {
+        let snapshot_root = evidence_directory
+            .join(format!("candidate-{}", first_candidate.check_id))
+            .join("source");
+        if let Some(egglog_check) = maybe_run_egglog_gate(&snapshot_root, &evidence_directory)? {
+            checks.push(egglog_check);
+        }
+    }
     let run = CiFact {
         project: work.project.clone(),
         repository: work.repository.clone(),
@@ -903,6 +911,155 @@ pub fn command(check: &VerificationCheck) -> Vec<String> {
     std::iter::once(check.program.path.to_string_lossy().into_owned())
         .chain(check.arguments.iter().cloned())
         .collect()
+}
+
+/// Run bounded Egglog workflow/Nickel refactor equivalence verification and
+/// optionally persist the deterministic BLAKE3 receipt into `evidence_dir`.
+///
+/// # Errors
+/// Returns a diagnostic if writing the receipt to `evidence_dir` fails.
+pub fn verify_egglog_workflow_equivalence(
+    old_workflow: &serde_json::Value,
+    new_workflow: &serde_json::Value,
+    evidence_dir: Option<&Path>,
+) -> Result<kiln_adapter_egglog::EgglogProofReceipt, String> {
+    let receipt = kiln_adapter_egglog::check_workflow_equivalence(
+        old_workflow,
+        new_workflow,
+        kiln_adapter_egglog::SaturationBounds::default(),
+    );
+    if let Some(dir) = evidence_dir {
+        fs::create_dir_all(dir).map_err(text)?;
+        fs::write(
+            dir.join("egglog-workflow-equivalence-receipt.json"),
+            serde_json::to_vec_pretty(&receipt).map_err(text)?,
+        )
+        .map_err(text)?;
+    }
+    Ok(receipt)
+}
+
+/// Run bounded Egglog four-version `(O, A, B, M)` semantic-merge verification
+/// and optionally persist the deterministic BLAKE3 receipt into `evidence_dir`.
+///
+/// # Errors
+/// Returns a diagnostic if writing the receipt to `evidence_dir` fails.
+pub fn verify_egglog_semantic_merge(
+    base: &serde_json::Value,
+    variant_a: &serde_json::Value,
+    variant_b: &serde_json::Value,
+    candidate: &serde_json::Value,
+    evidence_dir: Option<&Path>,
+) -> Result<kiln_adapter_egglog::EgglogProofReceipt, String> {
+    let receipt = kiln_adapter_egglog::check_json_semantic_merge(
+        base,
+        variant_a,
+        variant_b,
+        candidate,
+        kiln_adapter_egglog::SaturationBounds::default(),
+    );
+    if let Some(dir) = evidence_dir {
+        fs::create_dir_all(dir).map_err(text)?;
+        fs::write(
+            dir.join("egglog-semantic-merge-receipt.json"),
+            serde_json::to_vec_pretty(&receipt).map_err(text)?,
+        )
+        .map_err(text)?;
+    }
+    Ok(receipt)
+}
+
+const EGGLOG_WORKFLOW_CHECK_PATH: &str = ".kiln/egglog-workflow-check.json";
+const EGGLOG_MERGE_QUARTET_PATH: &str = ".kiln/egglog-merge-quartet.json";
+
+/// Automatically run bounded Egglog formal verification when a verified
+/// candidate snapshot provides `.kiln/egglog-workflow-check.json` or
+/// `.kiln/egglog-merge-quartet.json`.
+///
+/// Fails closed: `Counterexample`, `Exhausted`, `Unknown`, and malformed proof
+/// manifests all produce non-passing `CiCheck` outcomes so a candidate cannot
+/// pass verification on behavioral drift or budget exhaustion.
+pub(crate) fn maybe_run_egglog_gate(
+    snapshot_root: &Path,
+    evidence_dir: &Path,
+) -> Result<Option<CiCheck>, String> {
+    let workflow_path = snapshot_root.join(EGGLOG_WORKFLOW_CHECK_PATH);
+    if workflow_path.exists() {
+        let bytes = retained_artifact(snapshot_root, EGGLOG_WORKFLOW_CHECK_PATH)?;
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return Ok(Some(CiCheck {
+                name: "egglog-formal-proof".into(),
+                kind: "proof".into(),
+                outcome: "fail".into(),
+                artifact_digest: Some(digest(&bytes)),
+            }));
+        };
+        let (Some(old), Some(new)) = (parsed.get("old"), parsed.get("new")) else {
+            return Ok(Some(CiCheck {
+                name: "egglog-formal-proof".into(),
+                kind: "proof".into(),
+                outcome: "fail".into(),
+                artifact_digest: Some(digest(&bytes)),
+            }));
+        };
+        let receipt = verify_egglog_workflow_equivalence(old, new, Some(evidence_dir))?;
+        return Ok(Some(egglog_receipt_to_check(&receipt)));
+    }
+
+    let merge_path = snapshot_root.join(EGGLOG_MERGE_QUARTET_PATH);
+    if merge_path.exists() {
+        let bytes = retained_artifact(snapshot_root, EGGLOG_MERGE_QUARTET_PATH)?;
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return Ok(Some(CiCheck {
+                name: "egglog-formal-proof".into(),
+                kind: "proof".into(),
+                outcome: "fail".into(),
+                artifact_digest: Some(digest(&bytes)),
+            }));
+        };
+        let (Some(base), Some(variant_a), Some(variant_b), Some(candidate)) = (
+            parsed.get("base"),
+            parsed.get("variant_a"),
+            parsed.get("variant_b"),
+            parsed.get("candidate"),
+        ) else {
+            return Ok(Some(CiCheck {
+                name: "egglog-formal-proof".into(),
+                kind: "proof".into(),
+                outcome: "fail".into(),
+                artifact_digest: Some(digest(&bytes)),
+            }));
+        };
+        let receipt = verify_egglog_semantic_merge(
+            base,
+            variant_a,
+            variant_b,
+            candidate,
+            Some(evidence_dir),
+        )?;
+        return Ok(Some(egglog_receipt_to_check(&receipt)));
+    }
+
+    Ok(None)
+}
+
+fn egglog_receipt_to_check(receipt: &kiln_adapter_egglog::EgglogProofReceipt) -> CiCheck {
+    use kiln_core::semantic_merge::CheckerVerdict;
+    let outcome = match receipt.verdict {
+        CheckerVerdict::Verified => "pass",
+        CheckerVerdict::Exhausted(_)
+        | CheckerVerdict::Unknown
+        | CheckerVerdict::Unsupported
+        | CheckerVerdict::Cancelled
+        | CheckerVerdict::ToolError => "unknown",
+        CheckerVerdict::Counterexample => "fail",
+    };
+    CiCheck {
+        name: "egglog-formal-proof".into(),
+        kind: "proof".into(),
+        outcome: outcome.into(),
+        artifact_digest: Some(receipt.proof_digest.as_str().to_owned()),
+    }
 }
 
 fn retained_artifact(root: &Path, relative: &str) -> Result<Vec<u8>, String> {

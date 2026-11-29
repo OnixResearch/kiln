@@ -963,7 +963,10 @@ fn retrieve_result_with_verification_projects_authorized_evidence_and_redacts_hi
         COORDINATOR_SEED,
         candidate.repository(),
         Some(&attempt),
-        &[(alpha_scope.clone(), vec![SourceViewOperation::RetrieveResult])],
+        &[(
+            alpha_scope.clone(),
+            vec![SourceViewOperation::RetrieveResult],
+        )],
         EXPIRES_S,
     );
     let signer = alpha_fix.signer();

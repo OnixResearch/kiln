@@ -428,3 +428,68 @@ fn frozen_proof_invocation_identity_changes_with_program_args_and_limits() -> Te
     assert_ne!(identity, changed.invocation_identity()?);
     Ok(())
 }
+
+#[test]
+fn egglog_gate_passes_equivalent_refactor_fails_drift_and_skips_when_absent() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let evidence = root.path().join("evidence");
+    let snap = root.path().join("snapshot");
+    fs::create_dir_all(&snap)?;
+
+    // Absent manifest -> skipped cleanly
+    assert!(maybe_run_egglog_gate(&snap, &evidence)?.is_none());
+
+    // Equivalent workflow refactor (reordered depends_on & keys) -> pass
+    let kiln_dir = snap.join(".kiln");
+    fs::create_dir_all(&kiln_dir)?;
+    let wf_file = kiln_dir.join("egglog-workflow-check.json");
+    fs::write(
+        &wf_file,
+        serde_json::to_vec(&serde_json::json!({
+            "old": { "nodes": { "gate": { "kind": "test", "depends_on": ["fmt", "lint"] } } },
+            "new": { "nodes": { "gate": { "depends_on": ["lint", "fmt", "fmt"], "kind": "test" } } }
+        }))?,
+    )?;
+    let pass_check = maybe_run_egglog_gate(&snap, &evidence)?
+        .ok_or("expected egglog check when workflow manifest exists")?;
+    assert_eq!(pass_check.name, "egglog-formal-proof");
+    assert_eq!(pass_check.kind, "proof");
+    assert_eq!(pass_check.outcome, "pass");
+    assert!(pass_check.artifact_digest.is_some());
+
+    // Behavioral drift (dropped dependency) -> fail-closed
+    fs::write(
+        &wf_file,
+        serde_json::to_vec(&serde_json::json!({
+            "old": { "nodes": { "gate": { "kind": "test", "depends_on": ["fmt", "lint"] } } },
+            "new": { "nodes": { "gate": { "kind": "test", "depends_on": ["fmt"] } } }
+        }))?,
+    )?;
+    let fail_check =
+        maybe_run_egglog_gate(&snap, &evidence)?.ok_or("expected egglog check on drift")?;
+    assert_eq!(fail_check.outcome, "fail");
+
+    // Malformed JSON -> fail-closed
+    fs::write(&wf_file, b"{not valid json")?;
+    let malformed = maybe_run_egglog_gate(&snap, &evidence)?
+        .ok_or("expected fail-closed egglog check on malformed manifest")?;
+    assert_eq!(malformed.outcome, "fail");
+
+    // Clean semantic merge quartet -> pass
+    fs::remove_file(&wf_file)?;
+    let merge_file = kiln_dir.join("egglog-merge-quartet.json");
+    fs::write(
+        &merge_file,
+        serde_json::to_vec(&serde_json::json!({
+            "base": { "a": 1, "b": 2 },
+            "variant_a": { "a": 10, "b": 2 },
+            "variant_b": { "a": 1, "b": 20 },
+            "candidate": { "a": 10, "b": 20 }
+        }))?,
+    )?;
+    let merge_pass = maybe_run_egglog_gate(&snap, &evidence)?
+        .ok_or("expected egglog check when merge quartet exists")?;
+    assert_eq!(merge_pass.outcome, "pass");
+
+    Ok(())
+}

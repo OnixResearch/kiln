@@ -398,15 +398,13 @@ fn safe_execution_id(value: &str) -> bool {
 }
 
 fn safe_label(value: &str, max_len: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max_len
-        && !value.chars().any(char::is_control)
+    !value.is_empty() && value.len() <= max_len && !value.chars().any(char::is_control)
 }
 
 fn safe_log_text(value: &str) -> bool {
-    !value.chars().any(|ch| {
-        ch == '\0' || (ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t')
-    })
+    !value
+        .chars()
+        .any(|ch| ch == '\0' || (ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t'))
 }
 
 /// Pure query admission: requires exact ordered `attempt=<hex64>&fence=<u64>&work=<hex64>`.
@@ -594,10 +592,7 @@ fn redact_line(line: &str) -> (String, bool) {
 }
 
 fn redact_kv_or_prefix(token: &str) -> Option<String> {
-    if token.starts_with("ghp_")
-        || token.starts_with("github_pat_")
-        || token.starts_with("sk-")
-    {
+    if token.starts_with("ghp_") || token.starts_with("github_pat_") || token.starts_with("sk-") {
         return Some("[REDACTED]".to_owned());
     }
     if let Some((key, val)) = token.split_once('=') {
@@ -727,7 +722,10 @@ fn project_logs(
         }
         raw_total_bytes = raw_total_bytes.saturating_add(entry.text.len() as u64);
     }
-    let total_bytes = logs.total_bytes.unwrap_or(raw_total_bytes).max(raw_total_bytes);
+    let total_bytes = logs
+        .total_bytes
+        .unwrap_or(raw_total_bytes)
+        .max(raw_total_bytes);
     let mut any_redacted = logs.redacted;
     let mut any_truncated = logs.truncated;
     let mut retained_bytes = 0usize;
@@ -1064,10 +1062,18 @@ pub fn response(
         Err(err) => return json_error(err.status, err.code, None),
     };
     let (Some(database), Some(profile)) = (database, profile) else {
-        return json_error(503, "execution_artifacts_not_configured", Some("unavailable"));
+        return json_error(
+            503,
+            "execution_artifacts_not_configured",
+            Some("unavailable"),
+        );
     };
     if profile.implementation_database.as_path() != database {
-        return json_error(503, "execution_artifacts_database_mismatch", Some("unavailable"));
+        return json_error(
+            503,
+            "execution_artifacts_database_mismatch",
+            Some("unavailable"),
+        );
     }
     let Ok(now_ms) = host_time_ms() else {
         return json_error(503, "clock_unavailable", Some("unavailable"));
@@ -1105,14 +1111,16 @@ fn evaluate_for_attempt(
             now_ms,
             profile.bounds.freshness_window_ms,
         )),
-        RouteSelection::Unsupported { execution, reason } => json_ok(&unconfigured_or_unobserved_view(
-            attempt,
-            "unsupported",
-            reason,
-            Some(execution),
-            now_ms,
-            profile.bounds.freshness_window_ms,
-        )),
+        RouteSelection::Unsupported { execution, reason } => {
+            json_ok(&unconfigured_or_unobserved_view(
+                attempt,
+                "unsupported",
+                reason,
+                Some(execution),
+                now_ms,
+                profile.bounds.freshness_window_ms,
+            ))
+        }
         RouteSelection::UnsafeIdentity => {
             json_error(503, "execution_artifacts_unsafe_path", Some("unavailable"))
         }
@@ -1149,9 +1157,11 @@ fn evaluate_for_attempt(
             };
             match project_artifact(&bytes, attempt, route, now_ms, &profile.bounds) {
                 Ok(view) => json_ok(&view),
-                Err(ProjectionError::IdentityMismatch) => {
-                    json_error(409, "execution_artifacts_identity_mismatch", Some("unavailable"))
-                }
+                Err(ProjectionError::IdentityMismatch) => json_error(
+                    409,
+                    "execution_artifacts_identity_mismatch",
+                    Some("unavailable"),
+                ),
                 Err(ProjectionError::Malformed) => {
                     json_error(503, "execution_artifacts_malformed", Some("unavailable"))
                 }
@@ -1379,7 +1389,11 @@ mod tests {
         assert_eq!(fresh.logs.status, "available");
         assert!(fresh.logs.redacted);
         assert!(!fresh.logs.truncated);
-        let first_entry = fresh.logs.entries.first().ok_or("missing first log entry")?;
+        let first_entry = fresh
+            .logs
+            .entries
+            .first()
+            .ok_or("missing first log entry")?;
         assert_eq!(first_entry.text, "Bearer [REDACTED]\nok\n");
         assert!(first_entry.redacted);
 
@@ -1425,7 +1439,11 @@ mod tests {
         assert_eq!(view.logs.retained_entries, 2);
         assert_eq!(view.logs.omitted_entries, 1);
         assert_eq!(view.logs.total_bytes, 16);
-        let second = view.logs.entries.get(1).ok_or("missing truncated second entry")?;
+        let second = view
+            .logs
+            .entries
+            .get(1)
+            .ok_or("missing truncated second entry")?;
         assert_eq!(second.text, "abcd");
         assert!(second.truncated);
         Ok(())

@@ -2812,8 +2812,7 @@ fn restricted_cairn_observer_non_interference_from_hidden_scale_and_obligations(
     let mut obs = observed("chg/*", MemberStage::Ready, Some(w_vis_id));
     obs.remaining_obligations =
         BTreeSet::from(["chg/task-1".to_string(), "hid-0/secret-obl".to_string()]);
-    camp.observe(obs)
-        .unwrap_or_else(|e| unreachable!("{e:?}"));
+    camp.observe(obs).unwrap_or_else(|e| unreachable!("{e:?}"));
 
     let snap = CanonicalSnapshot {
         work: Some(ledger),

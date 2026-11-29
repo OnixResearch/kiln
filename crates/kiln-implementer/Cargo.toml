@@ -11,6 +11,7 @@ blake3.workspace = true
 bounded-exec.workspace = true
 git2.workspace = true
 kiln-adapter-basalt.workspace = true
+kiln-adapter-egglog.workspace = true
 kiln-core.workspace = true
 kiln-provider-api.workspace = true
 rusqlite.workspace = true

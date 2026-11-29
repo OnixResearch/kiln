@@ -163,9 +163,7 @@ impl Options {
         };
         let profile = crate::execution_artifacts::ExecutionArtifactsProfile::load(path)?;
         if self.implementation_work.as_deref() != Some(profile.implementation_database.as_path()) {
-            return Err(
-                "execution artifacts requires the same implementation database".to_owned(),
-            );
+            return Err("execution artifacts requires the same implementation database".to_owned());
         }
         Ok(Some(profile))
     }
@@ -1144,6 +1142,92 @@ fn route(
     {
         return swarm_html_response(&request, context, principal.as_ref());
     }
+    if request.method == "GET" && request.target == crate::cockpit::ROUTE {
+        if principal.is_none() {
+            return denied(&request, context, None, 401, "unauthorized");
+        }
+        return render_cockpit_page(context, None, None);
+    }
+    if request.method == "POST" && request.target == crate::cockpit::ACTION_ROUTE {
+        let Some(principal) = principal else {
+            return denied(&request, context, None, 401, "unauthorized");
+        };
+        if principal.role != crate::engine::Role::Operator {
+            return denied(
+                &request,
+                context,
+                Some(&principal),
+                403,
+                "operator_required",
+            );
+        }
+        if header(&request, "origin") != Some(context.profile.origin.as_str()) {
+            return denied(&request, context, Some(&principal), 403, "origin_required");
+        }
+        return match crate::cockpit::parse_action(&request.body) {
+            Ok(crate::cockpit::CockpitAction::DrainMachine { machine, draining }) => {
+                let payload = serde_json::json!({
+                    "draining": draining,
+                    "reason": "cockpit operator action",
+                })
+                .to_string();
+                let path = format!("/v1/machines/{machine}/drain");
+                match context
+                    .fleet
+                    .map(|client| client.call("POST", &path, Some(payload.as_bytes())))
+                {
+                    Some(Ok(reply)) if (200..300).contains(&reply.status) => {
+                        crate::cockpit::redirect_to_cockpit()
+                    }
+                    _ => render_cockpit_page(
+                        context,
+                        Some("Fleet coordinator rejected drain update"),
+                        None,
+                    ),
+                }
+            }
+            Ok(crate::cockpit::CockpitAction::DispatchPause) => {
+                let payload = br#"{"reason":"cockpit operator pause"}"#;
+                match context
+                    .fleet
+                    .map(|client| client.call("POST", "/v1/dispatch/pause", Some(payload)))
+                {
+                    Some(Ok(reply)) if (200..300).contains(&reply.status) => {
+                        crate::cockpit::redirect_to_cockpit()
+                    }
+                    _ => render_cockpit_page(
+                        context,
+                        Some("Fleet coordinator rejected dispatch pause"),
+                        None,
+                    ),
+                }
+            }
+            Ok(crate::cockpit::CockpitAction::DispatchResume) => {
+                match context
+                    .fleet
+                    .map(|client| client.call("POST", "/v1/dispatch/resume", Some(b"{}")))
+                {
+                    Some(Ok(reply)) if (200..300).contains(&reply.status) => {
+                        crate::cockpit::redirect_to_cockpit()
+                    }
+                    _ => render_cockpit_page(
+                        context,
+                        Some("Fleet coordinator rejected dispatch resume"),
+                        None,
+                    ),
+                }
+            }
+            Ok(crate::cockpit::CockpitAction::EgglogVerify { payload }) => {
+                let verify = crate::egglog_verify::response("POST", payload.as_bytes());
+                let pretty = serde_json::from_slice::<serde_json::Value>(&verify.body)
+                    .ok()
+                    .and_then(|value| serde_json::to_string_pretty(&value).ok())
+                    .unwrap_or_else(|| String::from_utf8_lossy(&verify.body).into_owned());
+                render_cockpit_page(context, None, Some(&pretty))
+            }
+            Err(code) => render_cockpit_page(context, Some(code), None),
+        };
+    }
     if request.target.starts_with("/api/") {
         if let Err((status, code)) =
             api_admission(&request, &context.profile.origin, principal.as_ref())
@@ -1434,6 +1518,30 @@ fn route(
                 &request.body,
                 principal.role,
             );
+        }
+        if path == crate::egglog_verify::ROUTE {
+            if principal.role != crate::engine::Role::Operator {
+                return denied(
+                    &request,
+                    context,
+                    Some(&principal),
+                    403,
+                    "operator_required",
+                );
+            }
+            return crate::egglog_verify::response(&request.method, &request.body);
+        }
+        if path == crate::cockpit::EVALUATE_ROUTE {
+            if principal.role == crate::engine::Role::Worker {
+                return denied(
+                    &request,
+                    context,
+                    Some(&principal),
+                    403,
+                    "cockpit_forbidden",
+                );
+            }
+            return crate::cockpit::evaluate_response(&request.method, &request.body);
         }
         let is_rollup_read = request.method == "GET"
             && (path == "/api/runbooks/dispatches"
@@ -3603,6 +3711,48 @@ fn feed_api(
     error_response(404, "feed_route_invalid")
 }
 
+fn render_cockpit_page(
+    context: &Context<'_>,
+    notice: Option<&str>,
+    egglog_result: Option<&str>,
+) -> ApiResponse {
+    let machines = context.fleet.and_then(|client| {
+        client
+            .call("GET", "/v1/machines", None)
+            .ok()
+            .filter(|reply| (200..300).contains(&reply.status))
+            .and_then(|reply| serde_json::from_slice(&reply.body).ok())
+    });
+    let claims = context.fleet.and_then(|client| {
+        client
+            .call("GET", "/v1/claims", None)
+            .ok()
+            .filter(|reply| (200..300).contains(&reply.status))
+            .and_then(|reply| serde_json::from_slice(&reply.body).ok())
+    });
+    let dispatch = context.fleet.and_then(|client| {
+        client
+            .call("GET", "/v1/dispatch/status", None)
+            .ok()
+            .filter(|reply| (200..300).contains(&reply.status))
+            .and_then(|reply| serde_json::from_slice(&reply.body).ok())
+    });
+    let run_count = context
+        .engine
+        .lock()
+        .ok()
+        .map_or(0, |engine| engine.code_review_ci().len());
+    crate::cockpit::render_html(
+        &context.profile.origin,
+        machines.as_ref(),
+        claims.as_ref(),
+        dispatch.as_ref(),
+        run_count,
+        notice,
+        egglog_result,
+    )
+}
+
 fn api_admission(
     request: &Request,
     origin: &str,
@@ -3709,6 +3859,7 @@ fn write_response<W: Write>(writer: &mut W, response: ApiResponse) -> std::io::R
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
+        303 => "See Other",
         304 => "Not Modified",
         503 => "Service Unavailable",
         _ => "Response",
@@ -4195,13 +4346,11 @@ mod tests {
         );
         // Operator passes auth gate and hits fleet_unavailable (503) when fleet is None.
         assert_eq!(
-            fleet_bridge_call(&get_req, false, None, &operator)
-                .map(|r| r.status),
+            fleet_bridge_call(&get_req, false, None, &operator).map(|r| r.status),
             Ok(503)
         );
         assert_eq!(
-            fleet_bridge_call(&post_req, false, None, &operator)
-                .map(|r| r.status),
+            fleet_bridge_call(&post_req, false, None, &operator).map(|r| r.status),
             Ok(503)
         );
         // Restricted projection refuses even the operator.

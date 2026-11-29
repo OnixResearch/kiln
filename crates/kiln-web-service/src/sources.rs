@@ -1096,7 +1096,10 @@ impl Browser {
             let Some(entry) = entries.into_iter().find(|e| e.readable) else {
                 return Err(public_unavailable());
             };
-            let display_name = entry.display_path.clone().unwrap_or_else(|| path.to_owned());
+            let display_name = entry
+                .display_path
+                .clone()
+                .unwrap_or_else(|| path.to_owned());
             let Ok(manifest_entry) = view.resolve(
                 &partial,
                 &joined,
@@ -1189,8 +1192,9 @@ impl Browser {
         }
         let offset = match values.get("cursor") {
             None => 0,
-            Some(token) => decode_search_cursor(token, &view, query_text)
-                .ok_or_else(public_unavailable)?,
+            Some(token) => {
+                decode_search_cursor(token, &view, query_text).ok_or_else(public_unavailable)?
+            }
         };
         let ceiling = ViewCeiling::from_definition(repo.definition);
         let needle = query_text.to_lowercase();
@@ -1201,8 +1205,7 @@ impl Browser {
         };
         let tree = match &repository {
             Some(git_repo) => {
-                let commit_obj =
-                    commit(git_repo, pinned_rev).map_err(|_| public_unavailable())?;
+                let commit_obj = commit(git_repo, pinned_rev).map_err(|_| public_unavailable())?;
                 Some(tree(git_repo, &commit_obj).map_err(|_| public_unavailable())?)
             }
             None => None,
@@ -1270,7 +1273,8 @@ impl Browser {
         }
         let end = offset.saturating_add(limit).min(all_matches.len());
         let page = all_matches[offset..end].to_vec();
-        let next_cursor = (end < all_matches.len()).then(|| encode_search_cursor(&view, query_text, end));
+        let next_cursor =
+            (end < all_matches.len()).then(|| encode_search_cursor(&view, query_text, end));
         let exact_rev = if policy.kind == "pijul" {
             Value::Null
         } else {
@@ -2570,8 +2574,7 @@ fn pijul_raw_file(
     if !revision.is_empty() {
         return Err("source_revision_unsupported".into());
     }
-    let run =
-        pijul_run(policy, pijul_base_args(policy, "list")).map_err(|e| e.to_string())?;
+    let run = pijul_run(policy, pijul_base_args(policy, "list")).map_err(|e| e.to_string())?;
     let text = std::str::from_utf8(&run.stdout).map_err(|_| "source_unavailable".to_string())?;
     let relative = components.join("/");
     if !text.lines().any(|line| line.trim() == relative) {
@@ -2642,7 +2645,8 @@ fn git_search(
     let mut paths = Vec::new();
     tree_obj
         .walk(git2::TreeWalkMode::PreOrder, |root, entry| {
-            if entry.kind() == Some(ObjectType::Blob) && entry.filemode() != 0o120000
+            if entry.kind() == Some(ObjectType::Blob)
+                && entry.filemode() != 0o120000
                 && let Ok(name) = entry.name()
             {
                 paths.push(format!("{root}{name}"));
