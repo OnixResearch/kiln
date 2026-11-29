@@ -1,0 +1,942 @@
+//! Pure `no_std + alloc` fleet cockpit snapshot models, JSON parsers, and filter predicates.
+//!
+//! Shared across `kiln-ui-core`, `kiln cockpit` (`kiln-cli`), and WASM/web shells so
+//! `/v1/{machines,claims,work,machines/*/windows}` parsing and filtering live in one place.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
+
+/// Maximum JSON nesting depth accepted by the bounded `no_std` parser.
+pub const MAX_JSON_DEPTH: usize = 64;
+/// Divisor converting permille (`0..=1000`) telemetry into whole percentages.
+pub const PERMILLE_DIVISOR: u64 = 10;
+/// Upper bound applied when clamping percentage telemetry.
+pub const MAX_PRESSURE_PCT: u64 = 100;
+
+/// Active section / view inside the Kiln Steering Cockpit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CockpitSection {
+    Machines,
+    Claims,
+    Work,
+    Panes,
+    Egglog,
+}
+
+impl CockpitSection {
+    /// Canonical lowercase CLI/wire identifier for this section.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Machines => "machines",
+            Self::Claims => "claims",
+            Self::Work => "work",
+            Self::Panes => "panes",
+            Self::Egglog => "egglog",
+        }
+    }
+
+    /// Parse a CLI or query view name into a [`CockpitSection`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic describing the expected section names if `raw` is unknown.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "machines" => Ok(Self::Machines),
+            "claims" => Ok(Self::Claims),
+            "work" => Ok(Self::Work),
+            "panes" => Ok(Self::Panes),
+            "egglog" => Ok(Self::Egglog),
+            other => Err(format!(
+                "unknown view '{other}' (expected machines, claims, work, panes, or egglog)"
+            )),
+        }
+    }
+
+    /// Advance to the next section in tab order.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Machines => Self::Claims,
+            Self::Claims => Self::Work,
+            Self::Work => Self::Panes,
+            Self::Panes => Self::Egglog,
+            Self::Egglog => Self::Machines,
+        }
+    }
+}
+
+/// Normalized machine telemetry row parsed from `/v1/machines` or `/api/fleet/machines`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MachineSnapshot {
+    pub name: String,
+    pub health: String,
+    pub draining: bool,
+    pub cpu_pct: Option<u64>,
+    pub mem_pct: Option<u64>,
+    pub gpu_pct: Option<u64>,
+    pub overloaded: bool,
+}
+
+impl MachineSnapshot {
+    /// Returns `true` when `filter` matches this machine's name or health.
+    #[must_use]
+    pub fn matches(&self, filter: &str) -> bool {
+        matches_filter(&self.name, filter) || matches_filter(&self.health, filter)
+    }
+}
+
+/// Normalized lease/claim row parsed from `/v1/claims` or `/api/fleet/claims`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClaimSnapshot {
+    pub identity: String,
+    pub scope: String,
+    pub holder: String,
+    pub fence: u64,
+    pub purpose: String,
+}
+
+impl ClaimSnapshot {
+    /// Returns `true` when `filter` matches this claim's scope, holder, or purpose.
+    #[must_use]
+    pub fn matches(&self, filter: &str) -> bool {
+        matches_filter(&self.scope, filter)
+            || matches_filter(&self.holder, filter)
+            || matches_filter(&self.purpose, filter)
+    }
+}
+
+/// Normalized queue work item parsed from `/v1/work` or `/api/fleet/work`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorkSnapshot {
+    pub repository: String,
+    pub title: String,
+    pub priority: u64,
+    pub blocked: bool,
+    pub interactive: bool,
+}
+
+impl WorkSnapshot {
+    /// Returns `true` when `filter` matches this work item's repository or title.
+    #[must_use]
+    pub fn matches(&self, filter: &str) -> bool {
+        matches_filter(&self.repository, filter) || matches_filter(&self.title, filter)
+    }
+}
+
+/// Normalized Herdr terminal pane row parsed from `/v1/machines/<host>/windows`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PaneSnapshot {
+    pub machine: String,
+    pub pane_id: String,
+    pub title: String,
+    pub command: String,
+}
+
+impl PaneSnapshot {
+    /// Returns `true` when `filter` matches this pane's host, id, title, or command.
+    #[must_use]
+    pub fn matches(&self, filter: &str) -> bool {
+        matches_filter(&self.machine, filter)
+            || matches_filter(&self.pane_id, filter)
+            || matches_filter(&self.title, filter)
+            || matches_filter(&self.command, filter)
+    }
+}
+
+/// Combined fleet snapshot displayed by the Steering Cockpit.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CockpitSnapshot {
+    pub machines: Vec<MachineSnapshot>,
+    pub claims: Vec<ClaimSnapshot>,
+    pub work: Vec<WorkSnapshot>,
+    pub panes: Vec<PaneSnapshot>,
+    pub dispatch_state: String,
+    pub error: Option<String>,
+    pub observed_at_ms: u64,
+}
+
+impl CockpitSnapshot {
+    /// Return machines matching `filter` (case-insensitive ASCII substring).
+    #[must_use]
+    pub fn filtered_machines(&self, filter: &str) -> Vec<&MachineSnapshot> {
+        self.machines
+            .iter()
+            .filter(|m| m.matches(filter))
+            .collect()
+    }
+
+    /// Return claims matching `filter` (case-insensitive ASCII substring).
+    #[must_use]
+    pub fn filtered_claims(&self, filter: &str) -> Vec<&ClaimSnapshot> {
+        self.claims.iter().filter(|c| c.matches(filter)).collect()
+    }
+
+    /// Return work items matching `filter` (case-insensitive ASCII substring).
+    #[must_use]
+    pub fn filtered_work(&self, filter: &str) -> Vec<&WorkSnapshot> {
+        self.work.iter().filter(|w| w.matches(filter)).collect()
+    }
+
+    /// Return panes matching `filter` (case-insensitive ASCII substring).
+    #[must_use]
+    pub fn filtered_panes(&self, filter: &str) -> Vec<&PaneSnapshot> {
+        self.panes.iter().filter(|p| p.matches(filter)).collect()
+    }
+}
+
+/// Case-insensitive ASCII substring filter predicate (empty filter matches everything).
+#[must_use]
+pub fn matches_filter(haystack: &str, filter: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    let needle = filter.as_bytes();
+    let hay = haystack.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn clamp_permille_pct(pressure: Option<&JsonValue>, key: &str) -> Option<u64> {
+    pressure
+        .and_then(|p| p.get(key))
+        .and_then(JsonValue::as_u64)
+        .map(|v| (v / PERMILLE_DIVISOR).min(MAX_PRESSURE_PCT))
+}
+
+/// Parse `/v1/machines` or `/api/fleet/machines` JSON into typed [`MachineSnapshot`]s.
+#[must_use]
+pub fn parse_machines_json(raw: &str) -> Vec<MachineSnapshot> {
+    let Ok(value) = parse_json(raw) else {
+        return Vec::new();
+    };
+    let Some(rows) = value.get("machines").and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|m| m.as_object().is_some())
+        .map(|m| {
+            let name = m
+                .get("machine")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let health = m
+                .get("health")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let draining = m
+                .get("draining")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let pressure = m.get("pressure").filter(|p| p.as_object().is_some());
+            let cpu_pct = clamp_permille_pct(pressure, "cpu_permille");
+            let mem_pct = clamp_permille_pct(pressure, "memory_permille");
+            let gpu_pct = clamp_permille_pct(pressure, "gpu_permille");
+            let overloaded = pressure
+                .and_then(|p| p.get("overloaded"))
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            MachineSnapshot {
+                name,
+                health,
+                draining,
+                cpu_pct,
+                mem_pct,
+                gpu_pct,
+                overloaded,
+            }
+        })
+        .collect()
+}
+
+/// Parse `/v1/claims` or `/api/fleet/claims` JSON into typed [`ClaimSnapshot`]s.
+#[must_use]
+pub fn parse_claims_json(raw: &str) -> Vec<ClaimSnapshot> {
+    let Ok(value) = parse_json(raw) else {
+        return Vec::new();
+    };
+    let Some(rows) = value.get("claims").and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|c| c.as_object().is_some())
+        .map(|c| {
+            let identity = c
+                .get("identity")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            let scope = c
+                .pointer("/scope/target/repository")
+                .or_else(|| c.pointer("/scope/target/machine"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("scope")
+                .to_string();
+            let tool = c
+                .pointer("/holder/tool")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("agent");
+            let host = c
+                .pointer("/holder/host")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("host");
+            let fence = c.get("fence").and_then(JsonValue::as_u64).unwrap_or(0);
+            let purpose = c
+                .get("purpose")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            ClaimSnapshot {
+                identity,
+                scope,
+                holder: format!("{tool}@{host}"),
+                fence,
+                purpose,
+            }
+        })
+        .collect()
+}
+
+/// Parse `/v1/work` or `/api/fleet/work` JSON into typed [`WorkSnapshot`]s.
+#[must_use]
+pub fn parse_work_json(raw: &str) -> Vec<WorkSnapshot> {
+    let Ok(value) = parse_json(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, blocked) in [("ranked", false), ("blocked", true)] {
+        if let Some(rows) = value.get(key).and_then(JsonValue::as_array) {
+            for w in rows {
+                if w.as_object().is_none() {
+                    continue;
+                }
+                let repository = w
+                    .get("repository")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("repo")
+                    .to_string();
+                let title = w
+                    .get("title")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("(untitled)")
+                    .to_string();
+                let priority = w.get("priority").and_then(JsonValue::as_u64).unwrap_or(0);
+                let interactive = w
+                    .get("interactive")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                out.push(WorkSnapshot {
+                    repository,
+                    title,
+                    priority,
+                    blocked,
+                    interactive,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Parse `/v1/machines/<host>/windows` JSON into typed [`PaneSnapshot`]s.
+#[must_use]
+pub fn parse_windows_json(machine: &str, raw: &str) -> Vec<PaneSnapshot> {
+    let Ok(value) = parse_json(raw) else {
+        return Vec::new();
+    };
+    let Some(rows) = value.get("windows").and_then(JsonValue::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|w| w.as_object().is_some())
+        .map(|w| {
+            let pane_id = w
+                .get("pane_id")
+                .or_else(|| w.get("id"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("pane")
+                .to_string();
+            let title = w
+                .get("title")
+                .or_else(|| w.get("name"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            let command = w
+                .get("command")
+                .or_else(|| w.get("current_command"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            PaneSnapshot {
+                machine: machine.to_string(),
+                pane_id,
+                title,
+                command,
+            }
+        })
+        .collect()
+}
+
+/// Parse `/v1/dispatch/status` or `/api/fleet/dispatch/status` JSON `state` field.
+#[must_use]
+pub fn parse_dispatch_state_json(raw: &str) -> Option<String> {
+    parse_json(raw)
+        .ok()
+        .and_then(|v| v.get("state").and_then(JsonValue::as_str).map(ToString::to_string))
+}
+
+#[derive(Debug)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    U64(u64),
+    OtherNumber,
+    Str(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        match self {
+            Self::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::U64(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&JsonValue> {
+        self.as_object().and_then(|map| map.get(key))
+    }
+
+    fn pointer(&self, path: &str) -> Option<&JsonValue> {
+        let rest = path.strip_prefix('/')?;
+        let mut cursor = self;
+        for segment in rest.split('/') {
+            cursor = cursor.get(segment)?;
+        }
+        Some(cursor)
+    }
+}
+
+fn parse_json(raw: &str) -> Result<JsonValue, ()> {
+    let mut parser = JsonParser {
+        bytes: raw.as_bytes(),
+        pos: 0,
+    };
+    let value = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.peek().is_some() {
+        return Err(());
+    }
+    Ok(value)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl JsonParser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos = self.pos.saturating_add(1);
+        Some(b)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos = self.pos.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), ()> {
+        for &expected in lit {
+            if self.bump() != Some(expected) {
+                return Err(());
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, ()> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(());
+        }
+        self.skip_ws();
+        match self.peek().ok_or(())? {
+            b'n' => {
+                self.expect_literal(b"null")?;
+                Ok(JsonValue::Null)
+            }
+            b't' => {
+                self.expect_literal(b"true")?;
+                Ok(JsonValue::Bool(true))
+            }
+            b'f' => {
+                self.expect_literal(b"false")?;
+                Ok(JsonValue::Bool(false))
+            }
+            b'"' => self.parse_string().map(JsonValue::Str),
+            b'[' => self.parse_array(depth + 1),
+            b'{' => self.parse_object(depth + 1),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err(()),
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, ()> {
+        if self.bump() != Some(b'"') {
+            return Err(());
+        }
+        let mut out = String::new();
+        loop {
+            let b = self.peek().ok_or(())?;
+            if b == b'"' {
+                self.pos = self.pos.saturating_add(1);
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos = self.pos.saturating_add(1);
+                let esc = self.bump().ok_or(())?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0C'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bump() != Some(b'\\') || self.bump() != Some(b'u') {
+                                return Err(());
+                            }
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(());
+                            }
+                            let combined =
+                                0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                            let ch = char::from_u32(combined).ok_or(())?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err(());
+                        } else {
+                            let ch = char::from_u32(u32::from(code)).ok_or(())?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err(()),
+                }
+                continue;
+            }
+            if b < 0x20 {
+                return Err(());
+            }
+            if b < 0x80 {
+                self.pos = self.pos.saturating_add(1);
+                out.push(b as char);
+            } else {
+                let tail = self.bytes.get(self.pos..).ok_or(())?;
+                let s = core::str::from_utf8(tail).map_err(|_| ())?;
+                let ch = s.chars().next().ok_or(())?;
+                self.pos = self.pos.saturating_add(ch.len_utf8());
+                out.push(ch);
+            }
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, ()> {
+        let mut val: u16 = 0;
+        for _ in 0..4 {
+            let b = self.bump().ok_or(())?;
+            let nibble = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
+                _ => return Err(()),
+            };
+            val = (val << 4) | nibble;
+        }
+        Ok(val)
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, ()> {
+        let start = self.pos;
+        let mut is_nonneg_int = true;
+        if self.peek() == Some(b'-') {
+            is_nonneg_int = false;
+            self.pos = self.pos.saturating_add(1);
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos = self.pos.saturating_add(1);
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(());
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos = self.pos.saturating_add(1);
+                }
+            }
+            _ => return Err(()),
+        }
+        if self.peek() == Some(b'.') {
+            is_nonneg_int = false;
+            self.pos = self.pos.saturating_add(1);
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos = self.pos.saturating_add(1);
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_nonneg_int = false;
+            self.pos = self.pos.saturating_add(1);
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos = self.pos.saturating_add(1);
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos = self.pos.saturating_add(1);
+            }
+        }
+        if !is_nonneg_int {
+            return Ok(JsonValue::OtherNumber);
+        }
+        let slice = self.bytes.get(start..self.pos).ok_or(())?;
+        let text = core::str::from_utf8(slice).map_err(|_| ())?;
+        Ok(match text.parse::<u64>() {
+            Ok(n) => JsonValue::U64(n),
+            Err(_) => JsonValue::OtherNumber,
+        })
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, ()> {
+        if self.bump() != Some(b'[') {
+            return Err(());
+        }
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos = self.pos.saturating_add(1);
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.bump().ok_or(())? {
+                b',' => continue,
+                b']' => return Ok(JsonValue::Array(items)),
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, ()> {
+        if self.bump() != Some(b'{') {
+            return Err(());
+        }
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos = self.pos.saturating_add(1);
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bump() != Some(b':') {
+                return Err(());
+            }
+            let val = self.parse_value(depth)?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.bump().ok_or(())? {
+                b',' => continue,
+                b'}' => return Ok(JsonValue::Object(map)),
+                _ => return Err(()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn parses_valid_machines_and_clamps_permille_pressure() {
+        let payload = r#"{
+            "machines": [
+                {
+                    "machine": "aspen3",
+                    "health": "available",
+                    "draining": false,
+                    "pressure": {
+                        "cpu_permille": 825,
+                        "memory_permille": 1450,
+                        "gpu_permille": 1000,
+                        "overloaded": true
+                    }
+                },
+                {
+                    "machine": "britton-desktop",
+                    "health": "degraded",
+                    "draining": true,
+                    "pressure": {
+                        "cpu_permille": -50,
+                        "memory_permille": "bad"
+                    }
+                }
+            ]
+        }"#;
+        let parsed = parse_machines_json(payload);
+        assert_eq!(
+            parsed,
+            vec![
+                MachineSnapshot {
+                    name: "aspen3".into(),
+                    health: "available".into(),
+                    draining: false,
+                    cpu_pct: Some(82),
+                    mem_pct: Some(100),
+                    gpu_pct: Some(100),
+                    overloaded: true,
+                },
+                MachineSnapshot {
+                    name: "britton-desktop".into(),
+                    health: "degraded".into(),
+                    draining: true,
+                    cpu_pct: None,
+                    mem_pct: None,
+                    gpu_pct: None,
+                    overloaded: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_claims_work_windows_and_dispatch_state() {
+        let claims_json = r#"{
+            "claims": [
+                {
+                    "identity": "abc123",
+                    "scope": { "target": { "repository": "onixresearch/kiln" } },
+                    "holder": { "tool": "antigravity", "host": "aspen3" },
+                    "fence": 1279,
+                    "purpose": "Eliminate \"Vein\" seams"
+                },
+                {
+                    "scope": { "target": { "machine": "aspen1" } }
+                }
+            ]
+        }"#;
+        let claims = parse_claims_json(claims_json);
+        assert_eq!(claims.len(), 2);
+        assert_eq!(
+            claims.first(),
+            Some(&ClaimSnapshot {
+                identity: "abc123".into(),
+                scope: "onixresearch/kiln".into(),
+                holder: "antigravity@aspen3".into(),
+                fence: 1279,
+                purpose: "Eliminate \"Vein\" seams".into(),
+            })
+        );
+        assert_eq!(
+            claims.get(1),
+            Some(&ClaimSnapshot {
+                identity: String::new(),
+                scope: "aspen1".into(),
+                holder: "agent@host".into(),
+                fence: 0,
+                purpose: String::new(),
+            })
+        );
+
+        let work_json = r#"{
+            "ranked": [{ "repository": "kiln", "title": "Fix gate", "priority": 2, "interactive": true }],
+            "blocked": [{ "title": "Waiting on lease" }]
+        }"#;
+        let work = parse_work_json(work_json);
+        assert_eq!(
+            work,
+            vec![
+                WorkSnapshot {
+                    repository: "kiln".into(),
+                    title: "Fix gate".into(),
+                    priority: 2,
+                    blocked: false,
+                    interactive: true,
+                },
+                WorkSnapshot {
+                    repository: "repo".into(),
+                    title: "Waiting on lease".into(),
+                    priority: 0,
+                    blocked: true,
+                    interactive: false,
+                },
+            ]
+        );
+
+        let windows_json = r#"{
+            "windows": [
+                { "pane_id": "%4", "title": "kiln-ui", "command": "cargo" },
+                { "id": "%9", "name": "shell", "current_command": "zsh" }
+            ]
+        }"#;
+        let panes = parse_windows_json("aspen3", windows_json);
+        assert_eq!(
+            panes,
+            vec![
+                PaneSnapshot {
+                    machine: "aspen3".into(),
+                    pane_id: "%4".into(),
+                    title: "kiln-ui".into(),
+                    command: "cargo".into(),
+                },
+                PaneSnapshot {
+                    machine: "aspen3".into(),
+                    pane_id: "%9".into(),
+                    title: "shell".into(),
+                    command: "zsh".into(),
+                },
+            ]
+        );
+
+        assert_eq!(
+            parse_dispatch_state_json(r#"{"state":"running"}"#),
+            Some("running".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_json_and_handles_missing_fields_safely() {
+        assert!(parse_machines_json("{not valid json").is_empty());
+        assert!(parse_machines_json(r#"{"machines":"wrong-type"}"#).is_empty());
+        assert!(parse_machines_json(r#"{"machines":[123,null]} trailing"#).is_empty());
+        assert!(parse_claims_json("[]").is_empty());
+        assert!(parse_work_json("{}").is_empty());
+        assert!(parse_windows_json("aspen3", r#"{"windows":[null]}"#).is_empty());
+        assert_eq!(parse_dispatch_state_json(r#"{"state":42}"#), None);
+
+        // Missing fields fall back to safe defaults without panicking.
+        let defaulted = parse_machines_json(r#"{"machines":[{}]}"#);
+        assert_eq!(
+            defaulted,
+            vec![MachineSnapshot {
+                name: "unknown".into(),
+                health: "unknown".into(),
+                draining: false,
+                cpu_pct: None,
+                mem_pct: None,
+                gpu_pct: None,
+                overloaded: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn case_insensitive_filtering_and_sections_behave_deterministically() {
+        assert!(matches_filter("Aspen3-Compute", ""));
+        assert!(matches_filter("Aspen3-Compute", "aspen3"));
+        assert!(matches_filter("aspen3-compute", "ASPEN3"));
+        assert!(!matches_filter("aspen", "aspen3-compute"));
+        assert!(!matches_filter("leviathan", "aspen"));
+
+        let snap = CockpitSnapshot {
+            machines: vec![MachineSnapshot {
+                name: "Aspen3".into(),
+                health: "Available".into(),
+                ..MachineSnapshot::default()
+            }],
+            claims: vec![ClaimSnapshot {
+                scope: "OnixResearch/kiln".into(),
+                holder: "Antigravity@Aspen3".into(),
+                purpose: "UI Unify".into(),
+                ..ClaimSnapshot::default()
+            }],
+            work: vec![WorkSnapshot {
+                repository: "OnixResearch/kiln".into(),
+                title: "Hoist Identity".into(),
+                ..WorkSnapshot::default()
+            }],
+            panes: vec![PaneSnapshot {
+                machine: "Aspen3".into(),
+                pane_id: "%1".into(),
+                title: "Build".into(),
+                command: "cargo".into(),
+            }],
+            dispatch_state: "running".into(),
+            error: None,
+            observed_at_ms: 100,
+        };
+
+        assert_eq!(snap.filtered_machines("ASPEN").len(), 1);
+        assert_eq!(snap.filtered_claims("unify").len(), 1);
+        assert_eq!(snap.filtered_work("hoist").len(), 1);
+        assert_eq!(snap.filtered_panes("CARGO").len(), 1);
+        assert!(snap.filtered_machines("missing").is_empty());
+
+        assert_eq!(CockpitSection::parse("machines"), Ok(CockpitSection::Machines));
+        assert_eq!(CockpitSection::Machines.next(), CockpitSection::Claims);
+        assert_eq!(CockpitSection::Egglog.next(), CockpitSection::Machines);
+        assert!(CockpitSection::parse("invalid").is_err());
+    }
+}

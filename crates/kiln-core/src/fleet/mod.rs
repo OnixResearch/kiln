@@ -8,10 +8,13 @@
 
 pub mod claims;
 pub mod decision;
+pub mod drift;
+pub mod finalizers;
 pub mod git_ai;
 pub mod guest_move;
 pub mod placement;
 pub mod prompt;
+pub mod scheduling;
 pub mod scope;
 pub mod session;
 pub mod swarm;

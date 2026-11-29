@@ -10,6 +10,8 @@
 
 extern crate alloc;
 
+pub mod fleet_snapshot;
+pub mod identity;
 pub mod keymap;
 pub mod layout;
 pub mod safety;

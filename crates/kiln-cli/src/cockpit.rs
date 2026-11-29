@@ -28,6 +28,12 @@ use crossterm::terminal::{
     self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
     enable_raw_mode,
 };
+pub use kiln_ui_core::fleet_snapshot::{
+    ClaimSnapshot as ClaimRow, CockpitSection as CockpitView, CockpitSnapshot,
+    MachineSnapshot as MachineRow, PaneSnapshot as PaneRow, WorkSnapshot as WorkRow,
+    parse_claims_json, parse_dispatch_state_json, parse_machines_json, parse_windows_json,
+    parse_work_json,
+};
 use kiln_ui_core::safety::CONTROL_FRESHNESS_MS;
 use kiln_ui_core::terminal_protocol::{
     BlockedKind, OSC_7577_TOKEN_ENV, ProgramResumeAction, ProgramResumeReport, ProgramState,
@@ -68,52 +74,6 @@ Keys (interactive):
   r                  Refresh immediately
   ?                  Toggle command legend
   q / Ctrl-C         Quit cleanly (clears OSC 7501 + OSC 7577 records)";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CockpitView {
-    Machines,
-    Claims,
-    Work,
-    Panes,
-    Egglog,
-}
-
-impl CockpitView {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Machines => "machines",
-            Self::Claims => "claims",
-            Self::Work => "work",
-            Self::Panes => "panes",
-            Self::Egglog => "egglog",
-        }
-    }
-
-    fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
-            "machines" => Ok(Self::Machines),
-            "claims" => Ok(Self::Claims),
-            "work" => Ok(Self::Work),
-            "panes" => Ok(Self::Panes),
-            "egglog" => Ok(Self::Egglog),
-            other => Err(format!(
-                "unknown view '{other}' (expected machines, claims, work, panes, or egglog)"
-            )),
-        }
-    }
-
-    #[must_use]
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Machines => Self::Claims,
-            Self::Claims => Self::Work,
-            Self::Work => Self::Panes,
-            Self::Panes => Self::Egglog,
-            Self::Egglog => Self::Machines,
-        }
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CockpitOptions {
@@ -169,54 +129,6 @@ pub fn parse_options(arguments: impl Iterator<Item = String>) -> Result<ParseOut
         once,
         osc_enabled,
     }))
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MachineRow {
-    pub name: String,
-    pub health: String,
-    pub draining: bool,
-    pub cpu_pct: Option<u64>,
-    pub mem_pct: Option<u64>,
-    pub gpu_pct: Option<u64>,
-    pub overloaded: bool,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ClaimRow {
-    pub identity: String,
-    pub scope: String,
-    pub holder: String,
-    pub fence: u64,
-    pub purpose: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WorkRow {
-    pub repository: String,
-    pub title: String,
-    pub priority: u64,
-    pub blocked: bool,
-    pub interactive: bool,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PaneRow {
-    pub machine: String,
-    pub pane_id: String,
-    pub title: String,
-    pub command: String,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct CockpitSnapshot {
-    pub machines: Vec<MachineRow>,
-    pub claims: Vec<ClaimRow>,
-    pub work: Vec<WorkRow>,
-    pub panes: Vec<PaneRow>,
-    pub dispatch_state: String,
-    pub error: Option<String>,
-    pub observed_at_ms: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -280,54 +192,20 @@ impl CockpitUiState {
         }
     }
 
-    fn matches_filter(&self, haystack: &str) -> bool {
-        if self.filter.is_empty() {
-            return true;
-        }
-        haystack
-            .to_ascii_lowercase()
-            .contains(&self.filter.to_ascii_lowercase())
-    }
-
     fn filtered_machines(&self) -> Vec<&MachineRow> {
-        self.snapshot
-            .machines
-            .iter()
-            .filter(|m| self.matches_filter(&m.name) || self.matches_filter(&m.health))
-            .collect()
+        self.snapshot.filtered_machines(&self.filter)
     }
 
     fn filtered_claims(&self) -> Vec<&ClaimRow> {
-        self.snapshot
-            .claims
-            .iter()
-            .filter(|c| {
-                self.matches_filter(&c.scope)
-                    || self.matches_filter(&c.holder)
-                    || self.matches_filter(&c.purpose)
-            })
-            .collect()
+        self.snapshot.filtered_claims(&self.filter)
     }
 
     fn filtered_work(&self) -> Vec<&WorkRow> {
-        self.snapshot
-            .work
-            .iter()
-            .filter(|w| self.matches_filter(&w.repository) || self.matches_filter(&w.title))
-            .collect()
+        self.snapshot.filtered_work(&self.filter)
     }
 
     fn filtered_panes(&self) -> Vec<&PaneRow> {
-        self.snapshot
-            .panes
-            .iter()
-            .filter(|p| {
-                self.matches_filter(&p.machine)
-                    || self.matches_filter(&p.pane_id)
-                    || self.matches_filter(&p.title)
-                    || self.matches_filter(&p.command)
-            })
-            .collect()
+        self.snapshot.filtered_panes(&self.filter)
     }
 
     fn current_list_len(&self) -> usize {
@@ -506,170 +384,6 @@ pub fn summarize_pane_osc7501(raw_capture: &str) -> Option<String> {
     Some(format!("OSC 7501: {}", parts.join(" | ")))
 }
 
-/// Parse `/v1/machines` or `/api/fleet/machines` JSON into typed [`MachineRow`]s.
-#[must_use]
-pub fn parse_machines_json(value: &Value) -> Vec<MachineRow> {
-    let Some(rows) = value.get("machines").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    rows.iter()
-        .map(|m| {
-            let name = m
-                .get("machine")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            let health = m
-                .get("health")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            let draining = m.get("draining").and_then(Value::as_bool).unwrap_or(false);
-            let pressure = m.get("pressure").and_then(Value::as_object);
-            let cpu_pct = pressure
-                .and_then(|p| p.get("cpu_permille"))
-                .and_then(Value::as_u64)
-                .map(|v| v / 10);
-            let mem_pct = pressure
-                .and_then(|p| p.get("memory_permille"))
-                .and_then(Value::as_u64)
-                .map(|v| v / 10);
-            let gpu_pct = pressure
-                .and_then(|p| p.get("gpu_permille"))
-                .and_then(Value::as_u64)
-                .map(|v| v / 10);
-            let overloaded = pressure
-                .and_then(|p| p.get("overloaded"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            MachineRow {
-                name,
-                health,
-                draining,
-                cpu_pct,
-                mem_pct,
-                gpu_pct,
-                overloaded,
-            }
-        })
-        .collect()
-}
-
-/// Parse `/v1/claims` or `/api/fleet/claims` JSON into typed [`ClaimRow`]s.
-#[must_use]
-pub fn parse_claims_json(value: &Value) -> Vec<ClaimRow> {
-    let Some(rows) = value.get("claims").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    rows.iter()
-        .map(|c| {
-            let identity = c
-                .get("identity")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let scope = c
-                .pointer("/scope/target/repository")
-                .or_else(|| c.pointer("/scope/target/machine"))
-                .and_then(Value::as_str)
-                .unwrap_or("scope")
-                .to_owned();
-            let tool = c
-                .pointer("/holder/tool")
-                .and_then(Value::as_str)
-                .unwrap_or("agent");
-            let host = c
-                .pointer("/holder/host")
-                .and_then(Value::as_str)
-                .unwrap_or("host");
-            let fence = c.get("fence").and_then(Value::as_u64).unwrap_or(0);
-            let purpose = c
-                .get("purpose")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            ClaimRow {
-                identity,
-                scope,
-                holder: format!("{tool}@{host}"),
-                fence,
-                purpose,
-            }
-        })
-        .collect()
-}
-
-/// Parse `/v1/work` or `/api/fleet/work` JSON into typed [`WorkRow`]s.
-#[must_use]
-pub fn parse_work_json(value: &Value) -> Vec<WorkRow> {
-    let mut out = Vec::new();
-    for (key, blocked) in [("ranked", false), ("blocked", true)] {
-        if let Some(rows) = value.get(key).and_then(Value::as_array) {
-            for w in rows {
-                let repository = w
-                    .get("repository")
-                    .and_then(Value::as_str)
-                    .unwrap_or("repo")
-                    .to_owned();
-                let title = w
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("(untitled)")
-                    .to_owned();
-                let priority = w.get("priority").and_then(Value::as_u64).unwrap_or(0);
-                let interactive = w
-                    .get("interactive")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                out.push(WorkRow {
-                    repository,
-                    title,
-                    priority,
-                    blocked,
-                    interactive,
-                });
-            }
-        }
-    }
-    out
-}
-
-/// Parse `/v1/machines/<host>/windows` JSON into typed [`PaneRow`]s.
-#[must_use]
-pub fn parse_windows_json(machine: &str, value: &Value) -> Vec<PaneRow> {
-    let Some(rows) = value.get("windows").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    rows.iter()
-        .map(|w| {
-            let pane_id = w
-                .get("pane_id")
-                .or_else(|| w.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("pane")
-                .to_owned();
-            let title = w
-                .get("title")
-                .or_else(|| w.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let command = w
-                .get("command")
-                .or_else(|| w.get("current_command"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            PaneRow {
-                machine: machine.to_owned(),
-                pane_id,
-                title,
-                command,
-            }
-        })
-        .collect()
-}
-
 /// Pure Egglog local verification summary for the Egglog Verifier view (`e` key).
 #[must_use]
 pub fn run_local_egglog_self_check() -> String {
@@ -837,49 +551,48 @@ fn api_prefix(base_url: &str) -> &'static str {
     }
 }
 
-fn fetch_json(client: &ureq::Agent, url: &str) -> Result<Value, String> {
+fn fetch_text(client: &ureq::Agent, url: &str) -> Result<String, String> {
     let resp = client
         .get(url)
         .call()
         .map_err(|err| format!("GET {url}: {err}"))?;
-    resp.into_json::<Value>()
+    resp.into_string()
         .map_err(|err| format!("decode {url}: {err}"))
 }
 
 fn fetch_snapshot(client: &ureq::Agent, base_url: &str) -> CockpitSnapshot {
     let prefix = api_prefix(base_url);
     let now_ms = unix_now_ms();
-    let machines_res = fetch_json(client, &format!("{base_url}{prefix}/machines"));
-    let claims_res = fetch_json(client, &format!("{base_url}{prefix}/claims"));
-    let work_res = fetch_json(client, &format!("{base_url}{prefix}/work"));
-    let dispatch_res = fetch_json(client, &format!("{base_url}{prefix}/dispatch/status"));
+    let machines_res = fetch_text(client, &format!("{base_url}{prefix}/machines"));
+    let claims_res = fetch_text(client, &format!("{base_url}{prefix}/claims"));
+    let work_res = fetch_text(client, &format!("{base_url}{prefix}/work"));
+    let dispatch_res = fetch_text(client, &format!("{base_url}{prefix}/dispatch/status"));
 
     match machines_res {
-        Ok(machines_val) => {
-            let machines = parse_machines_json(&machines_val);
+        Ok(machines_raw) => {
+            let machines = parse_machines_json(&machines_raw);
             let claims = claims_res
-                .as_ref()
+                .as_deref()
                 .map(parse_claims_json)
                 .unwrap_or_default();
-            let work = work_res.as_ref().map(parse_work_json).unwrap_or_default();
+            let work = work_res
+                .as_deref()
+                .map(parse_work_json)
+                .unwrap_or_default();
             let mut panes = Vec::new();
             for m in &machines {
                 if m.health == "available"
-                    && let Ok(win_val) = fetch_json(
+                    && let Ok(win_raw) = fetch_text(
                         client,
                         &format!("{base_url}{prefix}/machines/{}/windows", m.name),
                     )
                 {
-                    panes.extend(parse_windows_json(&m.name, &win_val));
+                    panes.extend(parse_windows_json(&m.name, &win_raw));
                 }
             }
             let dispatch_state = dispatch_res
                 .ok()
-                .and_then(|v| {
-                    v.get("state")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
+                .and_then(|raw| parse_dispatch_state_json(&raw))
                 .unwrap_or_else(|| "unknown".to_owned());
             CockpitSnapshot {
                 machines,
