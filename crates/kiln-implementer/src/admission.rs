@@ -1994,7 +1994,7 @@ fn apply_intend_child_grant(
         .map_or(max_concurrent_children, |policy| {
             max_concurrent_children.min(policy.max_children)
         });
-    let limit = ChildConcurrencyLimit::new(effective_cap).map_err(|err| {
+    let limit = ChildConcurrencyLimit::new(effective_cap).inspect_err(|err| {
         let _ = state.record_grant_denial(&RedactedGrantDenial::redacted(
             parent_binding.work.clone(),
             Some(parent_binding.attempt.clone()),
@@ -2004,7 +2004,6 @@ fn apply_intend_child_grant(
             revocation_generation,
             now_ms,
         ));
-        err
     })?;
     let ancestors = issuance_state.ancestors_of(&parent_binding.identity)?;
     let budget_snapshot = request.budget.clone();

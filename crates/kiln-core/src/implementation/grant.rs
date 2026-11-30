@@ -1489,9 +1489,13 @@ pub fn is_redacted_token(value: &str) -> bool {
 pub fn format_grant_ref_digest(grant_ref: &[u8; AUTHORITY_DIGEST_BYTES]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(GRANT_REF_HEX_CHARS);
-    for byte in grant_ref {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
+    for &byte in grant_ref {
+        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
+            out.push(char::from(hi));
+        }
+        if let Some(&lo) = HEX.get(usize::from(byte & 0x0f)) {
+            out.push(char::from(lo));
+        }
     }
     out
 }

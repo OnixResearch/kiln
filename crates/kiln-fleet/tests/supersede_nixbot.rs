@@ -808,3 +808,249 @@ fn remediate_plan_handles_enqueue_cooldown_and_escalation() -> Result<(), String
 
     Ok(())
 }
+
+#[test]
+fn workload_identity_jwks_persists_across_service_restart_and_key_rotation() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    write_enrollment(dir.path()).map_err(|error| error.to_string())?;
+    let build_service = || -> Result<Service, String> {
+        let document = config(dir.path(), &FAKE_TAILSCALE);
+        let bytes = serde_json::to_vec(&document).map_err(|error| error.to_string())?;
+        let fleet_config = FleetConfig::from_json(&bytes)?;
+        let mut service = Service::new(fleet_config)?;
+        service.clock = fixed_clock;
+        Ok(service)
+    };
+
+    let service_v1 = build_service()?;
+    let jwks_v1 = service_v1.handle(
+        REMOTE_IP,
+        &req("GET", "/.well-known/jwks.json", None, None)?,
+    );
+    assert_eq!(jwks_v1.status, 200, "{}", jwks_v1.body);
+    let kid_v1 = jwks_v1
+        .body
+        .pointer("/keys/0/kid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing initial kid".to_owned())?
+        .to_owned();
+
+    let token_before_restart = service_v1.handle(
+        LOOPBACK_IP,
+        &req(
+            "POST",
+            "/v1/workload-identity/token",
+            Some(json!({
+                "audience": "kiln-deploy",
+                "format": "oidc_jwt",
+                "repository": "OnixResearch/kiln",
+                "revision": "1234567890abcdef",
+                "branch": "main",
+                "candidate_id": "cand-persist-1",
+                "is_pull_request": false,
+                "actor": "aspen3"
+            })),
+            None,
+        )?,
+    );
+    assert_eq!(
+        token_before_restart.status, 200,
+        "{}",
+        token_before_restart.body
+    );
+    let jwt_before_restart = token_before_restart
+        .body
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing jwt before restart".to_owned())?
+        .to_owned();
+    drop(service_v1);
+
+    // Recreate Service against the same store directory: kid and JWKS survive restart!
+    let service_v2 = build_service()?;
+    let jwks_v2 = service_v2.handle(
+        REMOTE_IP,
+        &req("GET", "/.well-known/jwks.json", None, None)?,
+    );
+    assert_eq!(jwks_v2.status, 200, "{}", jwks_v2.body);
+    assert_eq!(
+        jwks_v2.body.pointer("/keys/0/kid").and_then(Value::as_str),
+        Some(kid_v1.as_str())
+    );
+    let _ = verify_jwt_against_jwks(&jwt_before_restart, &jwks_v2.body)?;
+
+    // Rotate key on live Service: old token still verifies strictly while new token signs under new kid.
+    let rotated_kid = service_v2.rotate_workload_identity_key()?;
+    assert_ne!(rotated_kid, kid_v1);
+    let jwks_rotated = service_v2.handle(
+        REMOTE_IP,
+        &req("GET", "/.well-known/jwks.json", None, None)?,
+    );
+    assert_eq!(jwks_rotated.status, 200, "{}", jwks_rotated.body);
+    assert_eq!(
+        jwks_rotated
+            .body
+            .get("keys")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+    let _ = verify_jwt_against_jwks(&jwt_before_restart, &jwks_rotated.body)?;
+
+    let token_after_rotate = service_v2.handle(
+        LOOPBACK_IP,
+        &req(
+            "POST",
+            "/v1/workload-identity/token",
+            Some(json!({
+                "audience": "kiln-deploy",
+                "format": "oidc_jwt",
+                "repository": "OnixResearch/kiln",
+                "revision": "1234567890abcdef",
+                "branch": "main",
+                "candidate_id": "cand-persist-2",
+                "is_pull_request": false,
+                "actor": "aspen3"
+            })),
+            None,
+        )?,
+    );
+    assert_eq!(
+        token_after_rotate.status, 200,
+        "{}",
+        token_after_rotate.body
+    );
+    let jwt_after_rotate = token_after_rotate
+        .body
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing jwt after rotate".to_owned())?
+        .to_owned();
+    let (rotated_header, _) = verify_jwt_against_jwks(&jwt_after_rotate, &jwks_rotated.body)?;
+    assert_eq!(
+        rotated_header.get("kid").and_then(Value::as_str),
+        Some(rotated_kid.as_str())
+    );
+
+    Ok(())
+}
+
+#[test]
+fn report_machine_status_degraded_attaches_remediation_plan() -> Result<(), String> {
+    let (_dir, service) = test_service()?;
+
+    // Healthy status report preserves existing response keys and omits remediation.
+    let healthy = service.route(
+        COORDINATOR,
+        &req(
+            "POST",
+            "/v1/machines/aspen3/status",
+            Some(json!({
+                "observed_rev": "rev-healthy-1",
+                "observed_generation": 1,
+                "conditions": [{
+                    "kind": "ready",
+                    "status": "true",
+                    "observed_generation": 1,
+                    "reason": "all units active",
+                    "updated_ms": FIXED_NOW_MS
+                }]
+            })),
+            None,
+        )?,
+        FIXED_NOW_MS,
+    );
+    assert_eq!(healthy.status, 200, "{}", healthy.body);
+    assert!(healthy.body.get("report").is_some());
+    assert!(healthy.body.get("rv").is_some());
+    assert!(healthy.body.get("remediation").is_none());
+
+    // Degraded=True triggers automatic deploy-guard remediation planning.
+    let degraded = service.route(
+        COORDINATOR,
+        &req(
+            "POST",
+            "/v1/machines/aspen3/status",
+            Some(json!({
+                "observed_rev": "rev-broken-2",
+                "observed_generation": 2,
+                "conditions": [{
+                    "kind": "degraded",
+                    "status": "true",
+                    "observed_generation": 2,
+                    "reason": "systemd unit kiln-fleet.service failed health check",
+                    "updated_ms": FIXED_NOW_MS + 10
+                }]
+            })),
+            None,
+        )?,
+        FIXED_NOW_MS + 10,
+    );
+    assert_eq!(degraded.status, 200, "{}", degraded.body);
+    assert!(degraded.body.get("report").is_some());
+    assert!(degraded.body.get("rv").is_some());
+    let degraded_fp = degraded
+        .body
+        .pointer("/remediation/fingerprint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing remediation fingerprint: {}", degraded.body))?;
+    assert!(!degraded_fp.is_empty());
+    let degraded_outcome = degraded
+        .body
+        .pointer("/remediation/decision/outcome")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing remediation outcome: {}", degraded.body))?;
+    assert!(
+        matches!(
+            degraded_outcome,
+            "enqueue_repair_work" | "escalate_operator"
+        ),
+        "unexpected remediation outcome: {degraded_outcome}"
+    );
+    assert_eq!(
+        degraded
+            .body
+            .pointer("/remediation/decision/priority_label")
+            .and_then(Value::as_str),
+        Some("urgent")
+    );
+
+    // SmokePassed=False also triggers deploy-guard remediation planning.
+    let smoke_failed = service.route(
+        COORDINATOR,
+        &req(
+            "POST",
+            "/v1/machines/aspen3/status",
+            Some(json!({
+                "observed_rev": "rev-broken-3",
+                "observed_generation": 3,
+                "conditions": [{
+                    "kind": "smoke_passed",
+                    "status": "false",
+                    "observed_generation": 3,
+                    "reason": "nix smoke check returned exit code 1",
+                    "updated_ms": FIXED_NOW_MS + 20
+                }]
+            })),
+            None,
+        )?,
+        FIXED_NOW_MS + 20,
+    );
+    assert_eq!(smoke_failed.status, 200, "{}", smoke_failed.body);
+    assert!(
+        smoke_failed
+            .body
+            .pointer("/remediation/fingerprint")
+            .and_then(Value::as_str)
+            .is_some_and(|fp| !fp.is_empty())
+    );
+    assert_eq!(
+        smoke_failed
+            .body
+            .pointer("/remediation/decision/outcome")
+            .and_then(Value::as_str),
+        Some("enqueue_repair_work")
+    );
+
+    Ok(())
+}

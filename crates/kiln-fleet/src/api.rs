@@ -8,14 +8,15 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use kiln_adapter_herdr::client::{MAX_PROMPT_BYTES, codes, pane_handle};
 use kiln_adapter_herdr::{FailureClass, HerdrClient, HerdrFailure, HerdrInventory, MachineLoad};
 use kiln_core::fleet::drift::{
-    DEFAULT_STATUS_STALE_AFTER_MS, MachineCondition, MachineObservedStatus, SpecUpdateRequest,
-    classify_machine_drift,
+    ConditionStatus, DEFAULT_STATUS_STALE_AFTER_MS, MachineCondition, MachineConditionKind,
+    MachineObservedStatus, SpecUpdateRequest, classify_machine_drift,
 };
 use kiln_core::fleet::finalizers::{FinalizerCommand, FinalizerKey};
 use kiln_core::fleet::reconciler::{
@@ -23,8 +24,8 @@ use kiln_core::fleet::reconciler::{
     plan_finalizer_reconcile,
 };
 use kiln_core::fleet::remediation::{
-    FailureSource, RemediationAttemptRecord, RemediationFailureReport, RemediationPolicy,
-    compute_failure_fingerprint, plan_remediation,
+    FailureSource, MAX_ERROR_SUMMARY_BYTES, MAX_REVISION_BYTES, RemediationAttemptRecord,
+    RemediationFailureReport, RemediationPolicy, compute_failure_fingerprint, plan_remediation,
 };
 use kiln_core::fleet::scheduling::{
     CordonState, DEFAULT_DRAIN_TIMEOUT_MS, FleetDisruptionBudget, MachineTaint,
@@ -140,7 +141,12 @@ impl CoreObservations {
 fn core_counts_expire_and_missing_hosts_are_not_idle() {
     use crate::core_observer::CoreHost;
     let mut view = CoreObservations::default();
-    assert_eq!(view.project("local", 1)["state"], "unreachable");
+    assert_eq!(
+        view.project("local", 1)
+            .get("state")
+            .and_then(Value::as_str),
+        Some("unreachable")
+    );
     view.update(
         Some(BTreeMap::from([(
             "local".to_owned(),
@@ -152,14 +158,35 @@ fn core_counts_expire_and_missing_hosts_are_not_idle() {
         )])),
         2,
     );
-    assert_eq!(view.project("local", 2)["terminals"], 0);
-    assert_eq!(view.project("absent", 2)["state"], "not_reporting");
-    assert_eq!(view.project("local", 2 + CORE_STALE_MS)["state"], "stale");
+    assert_eq!(
+        view.project("local", 2)
+            .get("terminals")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        view.project("absent", 2)
+            .get("state")
+            .and_then(Value::as_str),
+        Some("not_reporting")
+    );
+    assert_eq!(
+        view.project("local", 2 + CORE_STALE_MS)
+            .get("state")
+            .and_then(Value::as_str),
+        Some("stale")
+    );
     view.update(None, 3);
     let stale = view.project("local", 3);
-    assert_eq!(stale["state"], "stale");
-    assert_eq!(stale["last_seen_at_ms"], 2);
-    assert!(stale["terminals"].is_null() && stale["statuses"].is_null());
+    assert_eq!(stale.get("state").and_then(Value::as_str), Some("stale"));
+    assert_eq!(
+        stale.get("last_seen_at_ms").and_then(Value::as_u64),
+        Some(2)
+    );
+    assert!(
+        stale.get("terminals").is_some_and(Value::is_null)
+            && stale.get("statuses").is_some_and(Value::is_null)
+    );
 }
 
 #[derive(Debug)]
@@ -186,7 +213,8 @@ pub struct Service {
     herdr: Mutex<Option<HerdrClient>>,
     last_tick: Mutex<Option<TickSummary>>,
     watch_notifier: Arc<(Mutex<u64>, Condvar)>,
-    workload_issuer: WorkloadIdentityIssuer,
+    workload_issuer: Mutex<WorkloadIdentityIssuer>,
+    workload_identity_key_path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -561,13 +589,32 @@ impl Service {
                 }
             }
         }
-        let workload_issuer = WorkloadIdentityIssuer::new_ephemeral(
-            format!("http://{}:8095", config.machine),
+        let issuer_url = config
+            .workload_identity_issuer
+            .clone()
+            .unwrap_or_else(|| format!("http://{}:8095", config.machine));
+        let allowed_audiences = if config.workload_identity_audiences.is_empty() {
             DEFAULT_WORKLOAD_AUDIENCES
                 .iter()
                 .map(|audience| (*audience).to_owned())
-                .collect(),
-        )?;
+                .collect()
+        } else {
+            config.workload_identity_audiences.clone()
+        };
+        let workload_identity_key_path = config.workload_identity_key_path.clone().or_else(|| {
+            config
+                .implementer
+                .database
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(|parent| parent.join("workload-identity-keys.json"))
+        });
+        let workload_issuer = match &workload_identity_key_path {
+            Some(path) => {
+                WorkloadIdentityIssuer::load_or_create(path, issuer_url, allowed_audiences)?
+            }
+            None => WorkloadIdentityIssuer::new_ephemeral(issuer_url, allowed_audiences)?,
+        };
         Ok(Self {
             identity: PeerIdentity::new(&config),
             config: Arc::new(config),
@@ -580,8 +627,22 @@ impl Service {
             herdr: Mutex::default(),
             last_tick: Mutex::default(),
             watch_notifier: Arc::new((Mutex::new(0), Condvar::new())),
-            workload_issuer,
+            workload_issuer: Mutex::new(workload_issuer),
+            workload_identity_key_path,
         })
+    }
+
+    /// Rotate the active Ed25519 workload identity signing key while keeping
+    /// previously active public keys in JWKS for zero-downtime verification.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if the issuer lock is poisoned or key rotation/persistence fails.
+    pub fn rotate_workload_identity_key(&self) -> Result<String, String> {
+        let mut issuer = self
+            .workload_issuer
+            .lock()
+            .map_err(|_| "workload_identity_lock: workload issuer lock is poisoned".to_owned())?;
+        issuer.rotate_key(self.workload_identity_key_path.as_deref())
     }
 
     /// Wake all threads long-polling `/v1/watch` or `/v1/version`.
@@ -628,13 +689,20 @@ impl Service {
             if request.method != "GET" {
                 return Response::error(405, "fleet_method", "method not allowed on this route");
             }
+            let Ok(issuer) = self.workload_issuer.lock() else {
+                return Response::error(
+                    500,
+                    "workload_identity_lock",
+                    "workload identity issuer lock is poisoned",
+                );
+            };
             return if request.path == "/.well-known/openid-configuration" {
-                match self.workload_issuer.discovery_document() {
+                match issuer.discovery_document() {
                     Ok(document) => Response::new(200, json!(document)),
                     Err(error) => Response::error(500, "workload_identity_discovery", error),
                 }
             } else {
-                match self.workload_issuer.jwks_document() {
+                match issuer.jwks_document() {
                     Ok(jwks) => Response::new(200, json!(jwks)),
                     Err(error) => Response::error(500, "workload_identity_jwks", error),
                 }
@@ -840,7 +908,11 @@ impl Service {
                 | ["remediate", "plan"]
                 | ["tokens", _, "revoke"]
                 | ["approvals", _, "approve"]
-                | ["machines", _, "drain" | "spec" | "status" | "cordon" | "uncordon" | "taints"]
+                | [
+                    "machines",
+                    _,
+                    "drain" | "spec" | "status" | "cordon" | "uncordon" | "taints",
+                ]
                 | ["machines", _, "windows"]
                 | ["machines", _, "windows", _, "capture"]
                 | ["finalizers", _, "confirm" | "force-clear"]
@@ -1135,10 +1207,14 @@ impl Service {
                     .herdr_core
                     .as_ref()
                     .is_some_and(|config| config.hosts.contains_key(machine))
+                    && let Some(obj) = entry.as_object_mut()
                 {
-                    entry["core"] = core.as_ref().map_or_else(
-                        || CoreObservations::default().project(machine, now_ms),
-                        |view| view.project(machine, now_ms),
+                    obj.insert(
+                        "core".to_owned(),
+                        core.as_ref().map_or_else(
+                            || CoreObservations::default().project(machine, now_ms),
+                            |view| view.project(machine, now_ms),
+                        ),
                     );
                 }
                 entry
@@ -1647,7 +1723,11 @@ impl Service {
                     }
                     let bm_data =
                         serde_json::to_string(&bookmark).unwrap_or_else(|_| "{}".to_owned());
-                    let _ = writeln!(out, "id: {}\nevent: bookmark\ndata: {bm_data}\n", bookmark.rv);
+                    let _ = writeln!(
+                        out,
+                        "id: {}\nevent: bookmark\ndata: {bm_data}\n",
+                        bookmark.rv
+                    );
                     Ok(Response::sse(out))
                 } else {
                     Ok(Response::new(
@@ -1713,13 +1793,7 @@ impl Service {
 
     // r[impl kiln.fleet.machine_drift.cas]
     // r[impl kiln.fleet.machine_drift.cas.conflict]
-    fn set_machine_spec(
-        &self,
-        machine: &str,
-        name: &str,
-        body: &[u8],
-        now_ms: u64,
-    ) -> Handled {
+    fn set_machine_spec(&self, machine: &str, name: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator(machine)?;
         if !machine_label(name) {
             return Err(Response::error(
@@ -1804,7 +1878,19 @@ impl Service {
             .open("POST /v1/machines/{name}/status")?
             .fleet_report_machine_status(status, now_ms)
             .map_err(|error| store_error(&error))?;
-        Ok(Response::new(200, json!({ "report": report, "rv": rv })))
+        let mut payload = json!({ "report": report, "rv": rv });
+        if let Some(observed) = report.status.as_ref()
+            && let Some(remediation) = plan_deploy_guard_remediation(
+                &report.machine,
+                observed,
+                report.spec.as_ref().map(|spec| spec.target_rev.as_str()),
+                now_ms,
+            )
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("remediation".to_owned(), remediation);
+        }
+        Ok(Response::new(200, payload))
     }
 
     // r[impl kiln.fleet.cordon.no_schedule]
@@ -1831,7 +1917,8 @@ impl Service {
         let reason = validate_reason(Some(&body.reason))
             .map_err(|msg| Response::error(400, "fleet_body", msg))?
             .ok_or_else(|| Response::error(400, "fleet_body", "cordon reason is required"))?;
-        let deadline = now_ms.saturating_add(body.drain_timeout_ms.unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS));
+        let deadline =
+            now_ms.saturating_add(body.drain_timeout_ms.unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS));
         let (cordon, rv) = self
             .open("POST /v1/machines/{name}/cordon")?
             .fleet_cordon_machine(
@@ -2115,14 +2202,18 @@ impl Service {
                     }),
                 ),
             };
-            payload["foreign_claims"] = Value::Array(foreign_claims);
-            payload["foreign_mirror"] = foreign_mirror;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("foreign_claims".to_owned(), Value::Array(foreign_claims));
+                obj.insert("foreign_mirror".to_owned(), foreign_mirror);
+            }
         }
         if include.expired {
             let (expired_claims, expired_truncated) =
                 select_expired_claims(&state.claims.claims, now_ms, MAX_EXPIRED_CLAIMS);
-            payload["expired_claims"] = json!(expired_claims);
-            payload["expired_truncated"] = json!(expired_truncated);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("expired_claims".to_owned(), json!(expired_claims));
+                obj.insert("expired_truncated".to_owned(), json!(expired_truncated));
+            }
         }
         Ok(Response::new(200, payload))
     }
@@ -3186,7 +3277,9 @@ impl Service {
                 }
                 controls.set_dispatch_pause(paused, reason.clone(), machine, now_ms);
                 let mut payload = self.dispatch_status_payload(controls);
-                payload["request_id"] = json!(request_id);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("request_id".to_owned(), json!(request_id));
+                }
                 if let Some(key) = req_key {
                     controls.record_request(key, hash, payload.clone());
                 }
@@ -3700,10 +3793,18 @@ impl Service {
             requested_ttl_secs: parsed.requested_ttl_secs,
             requested_capabilities: parsed.requested_capabilities,
         };
-        let (token, prepared) = self
-            .workload_issuer
-            .issue_token(&request, now_ms)
-            .map_err(|error| workload_identity_error(&error))?;
+        let (token, prepared) = {
+            let issuer = self.workload_issuer.lock().map_err(|_| {
+                Response::error(
+                    500,
+                    "workload_identity_lock",
+                    "workload identity issuer lock is poisoned",
+                )
+            })?;
+            issuer
+                .issue_token(&request, now_ms)
+                .map_err(|error| workload_identity_error(&error))?
+        };
         log::info(
             "api.workload_identity_issued",
             json!({
@@ -3983,6 +4084,116 @@ impl Service {
             }),
         ))
     }
+}
+
+const DEPLOY_GUARD_REPOSITORY: &str = "fleet/deploy-guard";
+const DEPLOY_GUARD_BRANCH: &str = "main";
+
+fn sanitize_bounded_summary(raw: &str, fallback: &str, max_bytes: usize) -> String {
+    let mut normalized = String::new();
+    for word in raw.split_whitespace() {
+        let cleaned: String = word.chars().filter(|ch| !ch.is_control()).collect();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if !normalized.is_empty() {
+            if normalized.len().saturating_add(1) > max_bytes {
+                break;
+            }
+            normalized.push(' ');
+        }
+        let remaining = max_bytes.saturating_sub(normalized.len());
+        if remaining == 0 {
+            break;
+        }
+        if cleaned.len() <= remaining {
+            normalized.push_str(&cleaned);
+        } else {
+            let mut end = remaining;
+            while end > 0 && !cleaned.is_char_boundary(end) {
+                end = end.saturating_sub(1);
+            }
+            normalized.push_str(cleaned.get(..end).unwrap_or_default());
+            break;
+        }
+    }
+    if normalized.is_empty() {
+        fallback.to_owned()
+    } else {
+        normalized
+    }
+}
+
+fn sanitize_bounded_revision(candidate: Option<&str>) -> String {
+    match candidate {
+        Some(rev)
+            if !rev.is_empty()
+                && rev.len() <= MAX_REVISION_BYTES
+                && rev.bytes().all(|byte| byte.is_ascii_graphic()) =>
+        {
+            rev.to_owned()
+        }
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn plan_deploy_guard_remediation(
+    host: &str,
+    status: &MachineObservedStatus,
+    target_rev: Option<&str>,
+    now_ms: u64,
+) -> Option<Value> {
+    let (failed_check, reason, default_reason) = status
+        .conditions
+        .iter()
+        .find(|cond| {
+            cond.kind == MachineConditionKind::Degraded && cond.status == ConditionStatus::True
+        })
+        .map(|cond| {
+            (
+                "degraded",
+                cond.reason.as_str(),
+                "machine reported degraded",
+            )
+        })
+        .or_else(|| {
+            status
+                .conditions
+                .iter()
+                .find(|cond| {
+                    cond.kind == MachineConditionKind::SmokePassed
+                        && cond.status == ConditionStatus::False
+                })
+                .map(|cond| {
+                    (
+                        "smoke_passed",
+                        cond.reason.as_str(),
+                        "machine smoke check failed",
+                    )
+                })
+        })?;
+
+    let failure_report = RemediationFailureReport {
+        repository: DEPLOY_GUARD_REPOSITORY.to_owned(),
+        branch: DEPLOY_GUARD_BRANCH.to_owned(),
+        revision: sanitize_bounded_revision(status.observed_rev.as_deref().or(target_rev)),
+        candidate_id: format!("deploy-guard-{host}-gen-{}", status.observed_generation),
+        source: FailureSource::DeployGuardDegraded {
+            host: host.to_owned(),
+            failed_check: failed_check.to_owned(),
+        },
+        error_summary: sanitize_bounded_summary(reason, default_reason, MAX_ERROR_SUMMARY_BYTES),
+        log_tail: String::new(),
+        eval_warnings: Vec::new(),
+        reported_ms: now_ms,
+    };
+    let policy = RemediationPolicy::default();
+    let fingerprint = compute_failure_fingerprint(&failure_report).ok()?;
+    let decision = plan_remediation(&policy, &failure_report, &[], now_ms).ok()?;
+    Some(json!({
+        "fingerprint": fingerprint,
+        "decision": decision,
+    }))
 }
 
 fn required_token_action(method: &str, path: &str) -> ApiTokenAction {

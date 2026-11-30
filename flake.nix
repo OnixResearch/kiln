@@ -563,6 +563,18 @@
                 ]
               }
           '';
+      kilnAlertsPackageFor =
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        pkgs.runCommand "kiln-alerts"
+          {
+            meta.description = "Prometheus alerting rules for Kiln fleet, deploy-guard, build-egress, and Harmonia cache";
+          }
+          ''
+            install -Dm644 ${./nix/monitoring/kiln-alerts.yml} "$out/share/kiln/kiln-alerts.yml"
+          '';
       # Reviewed guest kernel shared by every Kiln microVM guest image: the
       # pinned guest nixpkgs kernel, its stripped vmlinux and a plain-module
       # closure for an explicit root module list.
@@ -1243,6 +1255,22 @@
       onixModules.kiln-web-service = {
         file = ./deployment/onixos-module.ncl;
       };
+      nixosModules = {
+        deploy-guard = ./nix/modules/deploy-guard.nix;
+        build-egress = ./nix/modules/build-egress.nix;
+        default = {
+          imports = [
+            ./nix/modules/deploy-guard.nix
+            ./nix/modules/build-egress.nix
+          ];
+        };
+      };
+      clan.modules = {
+        kiln = ./nix/clan-services/kiln/default.nix;
+      };
+      monitoringRules = {
+        kiln = ./nix/monitoring/kiln-alerts.yml;
+      };
 
       packages = eachSystem (
         system:
@@ -1267,6 +1295,7 @@
           secretspec-cohort = secretspecPackageFor system;
           onix-worktree-gc = onixWorktreeGcPackageFor system;
           onix-deploy = onixDeployPackageFor system;
+          kiln-alerts = kilnAlertsPackageFor system;
           default = packageFor system;
         }
         # The Firecracker guest's CPU template and module set are x86_64-only.

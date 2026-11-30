@@ -482,8 +482,10 @@ fn bound_trailing_lines(
         lines.remove(0);
         truncated = true;
     }
-    if lines.len() == 1 && lines[0].len() > max_bytes {
-        lines[0] = trailing_safe_slice(&lines[0], max_bytes).to_owned();
+    if let [only] = lines.as_mut_slice()
+        && only.len() > max_bytes
+    {
+        *only = trailing_safe_slice(only, max_bytes).to_owned();
         truncated = true;
     }
     let text = lines.join(separator);
@@ -506,44 +508,58 @@ fn trailing_safe_slice(line: &str, max_bytes: usize) -> &str {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < min_start {
-        if bytes[i] == 0x1b {
+        let Some(&byte) = bytes.get(i) else {
+            break;
+        };
+        if byte == 0x1b {
             i += 1;
-            if i < bytes.len() && bytes[i] == b'[' {
-                i += 1;
-                while i < bytes.len() {
-                    let b = bytes[i];
+            match bytes.get(i).copied() {
+                Some(b'[') => {
                     i += 1;
-                    if (0x40..=0x7e).contains(&b) {
-                        break;
-                    }
-                }
-            } else if i < bytes.len() && bytes[i] == b']' {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == 0x07 {
+                    while let Some(&b) = bytes.get(i) {
                         i += 1;
-                        break;
+                        if (0x40..=0x7e).contains(&b) {
+                            break;
+                        }
                     }
-                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
                 }
-            } else if i < bytes.len() && matches!(bytes[i], b'P' | b'_' | b'^' | b'X') {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
-                    }
+                Some(b']') => {
                     i += 1;
+                    while let Some(&b) = bytes.get(i) {
+                        if b == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if b == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
                 }
-            } else if i < bytes.len() {
-                i += line[i..].chars().next().map_or(1, char::len_utf8);
+                Some(b'P' | b'_' | b'^' | b'X') => {
+                    i += 1;
+                    while let Some(&b) = bytes.get(i) {
+                        if b == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                Some(_) => {
+                    i += line
+                        .get(i..)
+                        .and_then(|rest| rest.chars().next())
+                        .map_or(1, char::len_utf8);
+                }
+                None => {}
             }
         } else {
-            i += line[i..].chars().next().map_or(1, char::len_utf8);
+            i += line
+                .get(i..)
+                .and_then(|rest| rest.chars().next())
+                .map_or(1, char::len_utf8);
         }
     }
     line.get(i..).unwrap_or("")
@@ -553,37 +569,40 @@ fn strip_ansi_and_controls(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
-    while i < bytes.len() {
-        let byte = bytes[i];
+    while let Some(&byte) = bytes.get(i) {
         if byte == 0x1b {
             i += 1;
-            if i < bytes.len() && bytes[i] == b'[' {
-                // CSI sequence: ESC [ ... final byte 0x40..=0x7E
-                i += 1;
-                while i < bytes.len() {
-                    let b = bytes[i];
+            match bytes.get(i).copied() {
+                Some(b'[') => {
+                    // CSI sequence: ESC [ ... final byte 0x40..=0x7E
                     i += 1;
-                    if (0x40..=0x7e).contains(&b) {
-                        break;
-                    }
-                }
-            } else if i < bytes.len() && bytes[i] == b']' {
-                // OSC sequence: ESC ] ... BEL (0x07) or ST (ESC \)
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == 0x07 {
+                    while let Some(&b) = bytes.get(i) {
                         i += 1;
-                        break;
+                        if (0x40..=0x7e).contains(&b) {
+                            break;
+                        }
                     }
-                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
+                }
+                Some(b']') => {
+                    // OSC sequence: ESC ] ... BEL (0x07) or ST (ESC \)
+                    i += 1;
+                    while let Some(&b) = bytes.get(i) {
+                        if b == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if b == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
                     }
+                }
+                Some(_) => {
+                    // Single-character ESC sequence.
                     i += 1;
                 }
-            } else if i < bytes.len() {
-                // Single-character ESC sequence.
-                i += 1;
+                None => {}
             }
             continue;
         }

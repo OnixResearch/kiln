@@ -66,6 +66,7 @@ pub struct FleetRpcSpec {
     pub authority_route: &'static str,
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn rpc(
     id: &'static str,
     method: HttpMethod,

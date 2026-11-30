@@ -753,10 +753,7 @@ fn project_internal(
         .iter()
         .filter(|diag| {
             visible_project_ids.contains(diag.project_id.as_str())
-                && diag
-                    .file_path
-                    .as_deref()
-                    .is_none_or(|path| path_authorized(path))
+                && diag.file_path.as_deref().is_none_or(path_authorized)
         })
         .map(|diag| ProjectedToolDiagnostic {
             project_id: diag.project_id.clone(),
@@ -774,10 +771,7 @@ fn project_internal(
         .iter()
         .filter(|artifact| {
             visible_project_ids.contains(artifact.project_id.as_str())
-                && artifact
-                    .path
-                    .as_deref()
-                    .is_none_or(|path| path_authorized(path))
+                && artifact.path.as_deref().is_none_or(path_authorized)
         })
         .map(|artifact| ProjectedOutputArtifact {
             project_id: artifact.project_id.clone(),

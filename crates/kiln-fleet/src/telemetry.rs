@@ -68,9 +68,11 @@ fn hash_machine_label(label: &String) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+type PressureCacheInner = Cache<String, HostPressure, fn(&String) -> u64>;
+
 /// Bounded LRU cache retaining recent [`HostPressure`] samples per machine.
 pub struct PressureCache {
-    inner: Option<Cache<String, HostPressure, fn(&String) -> u64>>,
+    inner: Option<PressureCacheInner>,
     capacity: u32,
 }
 

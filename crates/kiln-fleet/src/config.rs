@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use kiln_adapter_herdr::AgentKind;
 use kiln_adapter_swarm::SwarmConfig;
 use kiln_core::fleet::scheduling::{FleetDisruptionBudget, MachineTaint};
+use kiln_core::fleet::workload_identity::{
+    MAX_AUDIENCE_ALLOWLIST, MAX_CLAIM_FIELD_BYTES, build_oidc_discovery,
+};
 use kiln_core::fleet::{
     DEFAULT_ATTEMPT_LEASE_MS, DEFAULT_BLOCKED_DECISION_AFTER_MS, DEFAULT_CLAIM_LEASE_MS,
     DEFAULT_MAX_NUDGES, DEFAULT_NUDGE_AFTER_MS, DEFAULT_RENEW_BEFORE_MS,
@@ -104,6 +107,15 @@ pub struct FleetConfig {
     /// Optional static machine taints seeded on startup for enrolled machines.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub taints: BTreeMap<String, Vec<MachineTaint>>,
+    /// Optional absolute path for persisted Ed25519 workload identity keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_identity_key_path: Option<PathBuf>,
+    /// Optional OIDC/UCAN issuer URL override (defaults to `http://<machine>:8095`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_identity_issuer: Option<String>,
+    /// Optional allowed OIDC/UCAN audience allowlist override.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workload_identity_audiences: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,7 +428,10 @@ impl FleetConfig {
                 || budget.name.len() > MAX_SCHEDULING_NAME_BYTES
                 || budget.name.chars().any(char::is_control)
             {
-                return Err(format!("disruption budget name {:?} is invalid", budget.name));
+                return Err(format!(
+                    "disruption budget name {:?} is invalid",
+                    budget.name
+                ));
             }
             if !budget_names.insert(budget.name.as_str()) {
                 return Err(format!("disruption budget {:?} is duplicated", budget.name));
@@ -454,6 +469,29 @@ impl FleetConfig {
                 {
                     return Err(format!("taint on host {host:?} has invalid key or value"));
                 }
+            }
+        }
+        if let Some(key_path) = &self.workload_identity_key_path {
+            absolute(key_path, "workload_identity_key_path")?;
+        }
+        if let Some(issuer) = &self.workload_identity_issuer {
+            let _ = build_oidc_discovery(issuer)
+                .map_err(|diag| format!("workload_identity_issuer: {}", diag.message))?;
+        }
+        if self.workload_identity_audiences.len() > MAX_AUDIENCE_ALLOWLIST {
+            return Err(format!(
+                "workload_identity_audiences must name at most {MAX_AUDIENCE_ALLOWLIST} audiences"
+            ));
+        }
+        for audience in &self.workload_identity_audiences {
+            if audience.is_empty()
+                || audience.len() > MAX_CLAIM_FIELD_BYTES
+                || audience.trim() != audience
+                || audience.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "workload_identity_audiences entry {audience:?} is invalid"
+                ));
             }
         }
         self.validate_policy()?;
@@ -1136,6 +1174,55 @@ mod tests {
             value,
             "/taints",
             json!({ "aspen3": [{ "key": "", "effect": "NoSchedule" }] })
+        )));
+    }
+
+    #[test]
+    fn workload_identity_overrides_are_optional_and_validated() {
+        let mut positive = document();
+        set(
+            &mut positive,
+            "/workload_identity_key_path",
+            json!("/var/lib/kiln/workload-identity-keys.json"),
+        );
+        set(
+            &mut positive,
+            "/workload_identity_issuer",
+            json!("https://kiln.internal:8095"),
+        );
+        set(
+            &mut positive,
+            "/workload_identity_audiences",
+            json!(["kiln-deploy", "nix-cache"]),
+        );
+        let parsed = parse(&positive).unwrap_or_else(|error| unreachable!("{error}"));
+        assert_eq!(
+            parsed.workload_identity_key_path,
+            Some(PathBuf::from("/var/lib/kiln/workload-identity-keys.json"))
+        );
+        assert_eq!(
+            parsed.workload_identity_issuer.as_deref(),
+            Some("https://kiln.internal:8095")
+        );
+        assert_eq!(
+            parsed.workload_identity_audiences,
+            vec!["kiln-deploy".to_owned(), "nix-cache".to_owned()]
+        );
+
+        assert!(refused(|value| set(
+            value,
+            "/workload_identity_key_path",
+            json!("relative/keys.json")
+        )));
+        assert!(refused(|value| set(
+            value,
+            "/workload_identity_issuer",
+            json!("not-a-url")
+        )));
+        assert!(refused(|value| set(
+            value,
+            "/workload_identity_audiences",
+            json!([""])
         )));
     }
 }

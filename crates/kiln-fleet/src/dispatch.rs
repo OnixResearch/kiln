@@ -1447,7 +1447,7 @@ impl Dispatcher {
         let attempt_key = session.attempt.as_str().to_owned();
         let target_outcome = if matches!(session.state, SessionState::Cancelled { .. }) {
             TargetOutcome::Cancelled
-        } else if matches!(session.state, SessionState::Captured { .. }) {
+        } else if matches!(session.state, SessionState::Captured) {
             TargetOutcome::Succeeded
         } else {
             TargetOutcome::Failed
@@ -1460,19 +1460,19 @@ impl Dispatcher {
             },
             now_ms,
         );
-        if let Some(agent) = &session.agent_name {
-            if let Err(error) = tolerated(herdr.interrupt(&session.machine, agent)) {
-                let _ = self.store.fleet_step_finalizer(
-                    &attempt_key,
-                    FinalizerCommand::FailAttempt {
-                        key: FinalizerKey::HerdrPaneClosed,
-                        error: error.clone(),
-                        now_ms,
-                    },
+        if let Some(agent) = &session.agent_name
+            && let Err(error) = tolerated(herdr.interrupt(&session.machine, agent))
+        {
+            let _ = self.store.fleet_step_finalizer(
+                &attempt_key,
+                FinalizerCommand::FailAttempt {
+                    key: FinalizerKey::HerdrPaneClosed,
+                    error: error.clone(),
                     now_ms,
-                );
-                return Err(error);
-            }
+                },
+                now_ms,
+            );
+            return Err(error);
         }
         let _ = self.store.fleet_step_finalizer(
             &attempt_key,

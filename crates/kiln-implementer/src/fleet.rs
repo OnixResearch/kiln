@@ -411,6 +411,7 @@ impl Implementer {
     /// # Errors
     /// Returns `fleet_disruption_budget_exceeded`, `fleet_operator_required`,
     /// `fleet_resource_version_conflict`, or a store error.
+    #[allow(clippy::too_many_arguments)]
     pub fn fleet_cordon_machine(
         &mut self,
         machine: &str,
