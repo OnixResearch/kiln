@@ -697,7 +697,7 @@ pub const FLEET_RPC_REGISTRY: &[FleetRpcSpec] = &[
         AccessTier::PublicRead,
         Some("reconcile-plan"),
         Some("kiln_reconcile_plan"),
-        WebProxyPolicy::Denied,
+        WebProxyPolicy::ExactPath,
         "GET /v1/reconcile/plan",
     ),
 ];
@@ -930,6 +930,7 @@ fn is_valid_concrete_v1_path(path: &str) -> bool {
     if path.contains('?')
         || path.contains('#')
         || path.contains('\\')
+        || path.contains('%')
         || path.contains('{')
         || path.contains('}')
     {

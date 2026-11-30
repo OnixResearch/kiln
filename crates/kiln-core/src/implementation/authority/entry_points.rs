@@ -442,6 +442,7 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     operator(FLEET_API, "POST /v1/swarms/{id}/watchdog"),
     operator(FLEET_API, "POST /v1/swarms/{id}/failover"),
     observe(FLEET_API, "GET /v1/swarms/{id}/graph"),
+    observe(FLEET_API, "GET /v1/reconcile/plan"),
     // ── Web campaign controls ──
     observe(CONTROLS, "GET /api/implementation/campaign-definitions"),
     observe(CONTROLS, "GET /api/implementation/campaigns/inbox"),

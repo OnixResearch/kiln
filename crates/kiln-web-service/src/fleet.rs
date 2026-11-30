@@ -389,6 +389,7 @@ pub fn upstream_path(method: &str, target: &str) -> Option<String> {
             Some("/v1/disruption-budgets".into())
         }
         ("GET", ["finalizers"]) if query.is_none() => Some("/v1/finalizers".into()),
+        ("GET", ["reconcile", "plan"]) if query.is_none() => Some("/v1/reconcile/plan".to_owned()),
         ("POST", ["finalizers", id, action @ ("confirm" | "force-clear")])
             if query.is_none() && finalizer_attempt_id(id) =>
         {
@@ -1458,6 +1459,7 @@ mod tests {
                 "/api/fleet/finalizers/att-1/force-clear",
                 "/v1/finalizers/att-1/force-clear",
             ),
+            ("GET", "/api/fleet/reconcile/plan", "/v1/reconcile/plan"),
         ] {
             assert_eq!(
                 upstream_path(method, path).as_deref(),
@@ -1469,6 +1471,8 @@ mod tests {
         for (method, path) in [
             ("POST", "/api/fleet/snapshot"),
             ("POST", "/api/fleet/watch"),
+            ("POST", "/api/fleet/reconcile/plan"),
+            ("GET", "/api/fleet/reconcile/plan?x=1"),
             ("GET", "/api/fleet/watch?since=abc"),
             ("GET", "/api/fleet/watch?format=xml"),
             ("GET", "/api/fleet/watch?since=1&since=2"),

@@ -1,7 +1,7 @@
 ## Phase 1: Normalized Schema & Watch Log
 
 - [ ] [serial] Add DDL and indexes for `fleet_watch_log`, `fleet_claims`, `fleet_machine_specs`, `fleet_machine_statuses`, `fleet_cordons`, `fleet_taints`, `fleet_finalizers`, and `fleet_meta` in `crates/kiln-implementer/src/fleet.rs`. r[kiln.storage.normalized_tables]
-- [ ] [serial] Implement monotonic `rv` assignment, incremental row reads/writes, and bounded `MAX_WATCH_RING_EVENTS` pruning with `WatchError::TooOld` cursor checks on `fleet_watch_log`. r[kiln.storage.watch_log]
+- [x] [serial] Implement monotonic `rv` assignment, incremental row reads/writes, and bounded `MAX_WATCH_RING_EVENTS` pruning with `WatchError::TooOld` cursor checks on `fleet_watch_log`. r[kiln.storage.watch_log]
 
 ## Phase 2: Migration & Dual-Write Parity
 

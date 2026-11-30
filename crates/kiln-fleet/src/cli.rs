@@ -27,7 +27,7 @@ pub const USAGE: &str = "usage:
   kiln-fleet hold --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N] [--server URL] -- <command> [args...]
   kiln-fleet renew --claim ID --fence N [--lease-minutes N]
   kiln-fleet release --claim ID --fence N [--note TEXT]
-  kiln-fleet claims | work | attempts | decisions | snapshot | drift | budgets | finalizers
+  kiln-fleet claims | work | attempts | decisions | snapshot | drift | budgets | finalizers | reconcile-plan
   kiln-fleet status [--format json|waybar|tmux] [--server URL]
   kiln-fleet watch [--interval SECONDS] [--iterations N] [--server URL]
   kiln-fleet events [--since RV] [--wait-ms MS] [--server URL]
@@ -94,6 +94,8 @@ pub fn main_with(arguments: &[String]) -> i32 {
             .and_then(|flags| call(&flags, "GET", "/v1/machines/drift".to_owned(), None)),
         "budgets" => flags(rest, &[], &["--server"])
             .and_then(|flags| call(&flags, "GET", "/v1/disruption-budgets".to_owned(), None)),
+        "reconcile-plan" => flags(rest, &[], &["--server"])
+            .and_then(|flags| call(&flags, "GET", "/v1/reconcile/plan".to_owned(), None)),
         "events" => flags(rest, &[], &["--since", "--wait-ms", "--server"]).and_then(|flags| {
             let mut query_parts = Vec::new();
             if flags.contains_key("--since") {

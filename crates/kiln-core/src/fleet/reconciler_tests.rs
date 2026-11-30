@@ -450,7 +450,9 @@ fn finalizer_reconciler_schedules_backoff_escalates_and_never_auto_clears_stuck(
             FinalizerReconcileAction::EscalateStuck {
                 attempt_id: "att-1".to_string(),
                 key: FinalizerKey::HerdrPaneClosed,
-                reason: "exhausted 5/5 cleanup attempts for kiln.herdr/pane-closed".to_string(),
+                reason: alloc::format!(
+                    "exhausted {DEFAULT_MAX_CLEANUP_ATTEMPTS}/{DEFAULT_MAX_CLEANUP_ATTEMPTS} cleanup attempts for kiln.herdr/pane-closed"
+                ),
             },
         ]
     );

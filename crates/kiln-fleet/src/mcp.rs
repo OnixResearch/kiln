@@ -388,6 +388,7 @@ impl McpServer {
             "kiln_drift" => ("GET", "/v1/machines/drift".to_owned(), None),
             "kiln_disruption_budgets" => ("GET", "/v1/disruption-budgets".to_owned(), None),
             "kiln_finalizers" => ("GET", "/v1/finalizers".to_owned(), None),
+            "kiln_reconcile_plan" => ("GET", "/v1/reconcile/plan".to_owned(), None),
             "kiln_cordon" => {
                 let host = valid_machine_label(&text("machine")?)?;
                 let mut body = json!({ "reason": text("reason")? });
@@ -503,6 +504,7 @@ fn resource_entry(uri: &str) -> Option<&'static str> {
         "kiln-fleet://swarms" => Some("/v1/swarms"),
         "kiln-fleet://drift" => Some("/v1/machines/drift"),
         "kiln-fleet://finalizers" => Some("/v1/finalizers"),
+        "kiln-fleet://reconcile-plan" => Some("/v1/reconcile/plan"),
         _ => None,
     }
 }
@@ -543,6 +545,11 @@ fn resources() -> Value {
             "kiln-fleet://finalizers",
             "Attempt lifecycle finalizers",
             "Cleanup finalizer state machines for terminating and stuck attempts.",
+        ),
+        (
+            "kiln-fleet://reconcile-plan",
+            "Dry-run reconciliation plan",
+            "Side-effect-free drift rollout and finalizer cleanup plan (GET /v1/reconcile/plan).",
         ),
     ]
     .into_iter()
@@ -802,6 +809,11 @@ fn tools() -> Value {
                 "required": ["machine"],
                 "additionalProperties": false,
             },
+        },
+        {
+            "name": "kiln_reconcile_plan",
+            "description": format!("Compute a read-only dry-run fleet drift and finalizer reconciliation plan without mutating claims, cordons, or machine state (GET /v1/reconcile/plan). {UNTRUSTED}"),
+            "inputSchema": empty,
         },
     ])
 }

@@ -52,6 +52,10 @@ pub const FLEET_STATE_SCHEMA: &str = "kiln.fleet-state.v1";
 /// Lease used only to probe whether ranked work could be claimed now. The
 /// probe runs on a scratch copy of the attempt ledger; nothing is claimed.
 const READINESS_PROBE_LEASE_MS: u64 = DEFAULT_LEASE_MS;
+/// Maximum number of durable watch events retained in `fleet_watch_log`.
+const MAX_DURABLE_WATCH_LOG_ROWS: u64 = 10_000;
+/// Maximum number of watch events returned per `fleet_watch_since` query.
+const WATCH_LOG_QUERY_LIMIT: usize = 512;
 
 /// Fleet claims, sessions, decisions, swarm runs, drift, scheduling, finalizers and watch ring,
 /// persisted as one versioned blob.
@@ -217,7 +221,14 @@ impl Implementer {
     /// # Errors
     /// Returns the store diagnostic.
     pub fn fleet_head_rv(&mut self) -> Result<u64, String> {
-        self.with_fleet(Access::Read, |fleet| Ok(fleet.watch.head_rv()))
+        let transaction = begin(&mut self.connection, Access::Read)?;
+        if let Some((_, head_rv)) = watch_log_bounds(&transaction)? {
+            transaction.commit().map_err(text)?;
+            return Ok(head_rv);
+        }
+        let (fleet, _) = load_fleet(&transaction)?;
+        transaction.commit().map_err(text)?;
+        Ok(fleet.watch.head_rv())
     }
 
     /// Return all watch events strictly after `cursor_rv`, or a [`WatchError`]
@@ -229,13 +240,40 @@ impl Implementer {
         &mut self,
         cursor_rv: u64,
     ) -> Result<Result<(u64, Vec<WatchEvent>), WatchError>, String> {
-        self.with_fleet(Access::Read, |fleet| {
+        let transaction = begin(&mut self.connection, Access::Read)?;
+        let Some((oldest_rv, head_rv)) = watch_log_bounds(&transaction)? else {
+            let (fleet, _) = load_fleet(&transaction)?;
+            transaction.commit().map_err(text)?;
             let head_rv = fleet.watch.head_rv();
-            Ok(fleet
+            return Ok(fleet
                 .watch
                 .watch_since(cursor_rv)
-                .map(|events| (head_rv, events)))
-        })
+                .map(|events| (head_rv, events)));
+        };
+
+        if cursor_rv > head_rv {
+            transaction.commit().map_err(text)?;
+            return Ok(Err(WatchError::CursorAhead {
+                cursor_rv,
+                current_head_rv: head_rv,
+            }));
+        }
+        if cursor_rv > 0 && cursor_rv.saturating_add(1) < oldest_rv {
+            transaction.commit().map_err(text)?;
+            return Ok(Err(WatchError::TooOld {
+                cursor_rv,
+                oldest_rv,
+                current_head_rv: head_rv,
+            }));
+        }
+        if cursor_rv == head_rv {
+            transaction.commit().map_err(text)?;
+            return Ok(Ok((head_rv, Vec::new())));
+        }
+
+        let events = query_watch_log_since(&transaction, cursor_rv, WATCH_LOG_QUERY_LIMIT)?;
+        transaction.commit().map_err(text)?;
+        Ok(Ok((head_rv, events)))
     }
 
     /// Update one machine's desired `MachineSpec` with optimistic generation CAS
@@ -252,7 +290,7 @@ impl Implementer {
         actor_is_operator: bool,
         now_ms: u64,
     ) -> Result<(MachineSpec, u64), String> {
-        self.with_fleet(Access::Write, |fleet| {
+        self.with_fleet_tx(Access::Write, |transaction, fleet| {
             let admission_req = AdmissionRequest {
                 kind: AdmissionMutationKind::MachineSpecUpdate,
                 actor: actor.to_owned(),
@@ -275,16 +313,15 @@ impl Implementer {
                 .machine_specs
                 .insert(request.machine.clone(), next.clone());
             let payload = serde_json::to_string(&next).ok();
-            let event = fleet
-                .watch
-                .record(
-                    kind,
-                    WatchResourceKind::MachineDrift,
-                    request.machine.clone(),
-                    now_ms,
-                    payload,
-                )
-                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            let event = record_watch_event(
+                transaction,
+                fleet,
+                kind,
+                WatchResourceKind::MachineDrift,
+                request.machine.clone(),
+                now_ms,
+                payload,
+            )?;
             Ok((next, event.rv))
         })
     }
@@ -298,7 +335,7 @@ impl Implementer {
         status: MachineObservedStatus,
         now_ms: u64,
     ) -> Result<(MachineDriftReport, u64), String> {
-        self.with_fleet(Access::Write, |fleet| {
+        self.with_fleet_tx(Access::Write, |transaction, fleet| {
             let machine = status.machine.clone();
             let existed = fleet.machine_statuses.contains_key(&machine);
             fleet.machine_statuses.insert(machine.clone(), status.clone());
@@ -316,20 +353,19 @@ impl Implementer {
                 drift,
             };
             let payload = serde_json::to_string(&report).ok();
-            let event = fleet
-                .watch
-                .record(
-                    if existed {
-                        WatchEventKind::Modified
-                    } else {
-                        WatchEventKind::Added
-                    },
-                    WatchResourceKind::MachineDrift,
-                    machine,
-                    now_ms,
-                    payload,
-                )
-                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            let event = record_watch_event(
+                transaction,
+                fleet,
+                if existed {
+                    WatchEventKind::Modified
+                } else {
+                    WatchEventKind::Added
+                },
+                WatchResourceKind::MachineDrift,
+                machine,
+                now_ms,
+                payload,
+            )?;
             Ok((report, event.rv))
         })
     }
@@ -388,7 +424,7 @@ impl Implementer {
         actor_is_operator: bool,
         now_ms: u64,
     ) -> Result<(CordonState, u64), String> {
-        self.with_fleet(Access::Write, |fleet| {
+        self.with_fleet_tx(Access::Write, |transaction, fleet| {
             let admission_req = AdmissionRequest {
                 kind: AdmissionMutationKind::MachineCordon,
                 actor: actor.to_owned(),
@@ -409,16 +445,15 @@ impl Implementer {
                 .machine_cordons
                 .insert(machine.to_owned(), state.clone());
             let payload = serde_json::to_string(&state).ok();
-            let event = fleet
-                .watch
-                .record(
-                    WatchEventKind::Modified,
-                    WatchResourceKind::MachineScheduling,
-                    machine.to_owned(),
-                    now_ms,
-                    payload,
-                )
-                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            let event = record_watch_event(
+                transaction,
+                fleet,
+                WatchEventKind::Modified,
+                WatchResourceKind::MachineScheduling,
+                machine.to_owned(),
+                now_ms,
+                payload,
+            )?;
             Ok((state, event.rv))
         })
     }
@@ -436,7 +471,7 @@ impl Implementer {
         actor_is_operator: bool,
         now_ms: u64,
     ) -> Result<(CordonState, u64), String> {
-        self.with_fleet(Access::Write, |fleet| {
+        self.with_fleet_tx(Access::Write, |transaction, fleet| {
             let drift = classify_machine_drift(
                 fleet.machine_specs.get(machine),
                 fleet.machine_statuses.get(machine),
@@ -459,16 +494,15 @@ impl Implementer {
                 .machine_cordons
                 .insert(machine.to_owned(), CordonState::Active);
             let payload = serde_json::to_string(&CordonState::Active).ok();
-            let event = fleet
-                .watch
-                .record(
-                    WatchEventKind::Modified,
-                    WatchResourceKind::MachineScheduling,
-                    machine.to_owned(),
-                    now_ms,
-                    payload,
-                )
-                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            let event = record_watch_event(
+                transaction,
+                fleet,
+                WatchEventKind::Modified,
+                WatchResourceKind::MachineScheduling,
+                machine.to_owned(),
+                now_ms,
+                payload,
+            )?;
             Ok((CordonState::Active, event.rv))
         })
     }
@@ -486,7 +520,7 @@ impl Implementer {
         actor_is_operator: bool,
         now_ms: u64,
     ) -> Result<(Vec<MachineTaint>, u64), String> {
-        self.with_fleet(Access::Write, |fleet| {
+        self.with_fleet_tx(Access::Write, |transaction, fleet| {
             let admission_req = AdmissionRequest {
                 kind: AdmissionMutationKind::MachineTaintUpdate,
                 actor: actor.to_owned(),
@@ -502,16 +536,15 @@ impl Implementer {
                 .machine_taints
                 .insert(machine.to_owned(), taints.clone());
             let payload = serde_json::to_string(&taints).ok();
-            let event = fleet
-                .watch
-                .record(
-                    WatchEventKind::Modified,
-                    WatchResourceKind::MachineScheduling,
-                    machine.to_owned(),
-                    now_ms,
-                    payload,
-                )
-                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            let event = record_watch_event(
+                transaction,
+                fleet,
+                WatchEventKind::Modified,
+                WatchResourceKind::MachineScheduling,
+                machine.to_owned(),
+                now_ms,
+                payload,
+            )?;
             Ok((taints, event.rv))
         })
     }
@@ -528,7 +561,7 @@ impl Implementer {
         actor_is_operator: bool,
         now_ms: u64,
     ) -> Result<(Vec<FleetDisruptionBudget>, u64), String> {
-        self.with_fleet(Access::Write, |fleet| {
+        self.with_fleet_tx(Access::Write, |transaction, fleet| {
             let admission_req = AdmissionRequest {
                 kind: AdmissionMutationKind::DisruptionBudgetUpdate,
                 actor: actor.to_owned(),
@@ -542,16 +575,15 @@ impl Implementer {
             admit_mutation(&admission_req, &ctx).map_err(admission_error)?;
             fleet.disruption_budgets = budgets.clone();
             let payload = serde_json::to_string(&budgets).ok();
-            let event = fleet
-                .watch
-                .record(
-                    WatchEventKind::Modified,
-                    WatchResourceKind::DisruptionBudget,
-                    "disruption_budgets".to_owned(),
-                    now_ms,
-                    payload,
-                )
-                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            let event = record_watch_event(
+                transaction,
+                fleet,
+                WatchEventKind::Modified,
+                WatchResourceKind::DisruptionBudget,
+                "disruption_budgets".to_owned(),
+                now_ms,
+                payload,
+            )?;
             Ok((budgets, event.rv))
         })
     }
@@ -581,7 +613,7 @@ impl Implementer {
         command: FinalizerCommand,
         now_ms: u64,
     ) -> Result<(FinalizerState, Vec<FinalizerEffect>, u64), String> {
-        self.with_fleet(Access::Write, |fleet| {
+        self.with_fleet_tx(Access::Write, |transaction, fleet| {
             let current = fleet
                 .finalizers
                 .get(attempt_id)
@@ -593,20 +625,19 @@ impl Implementer {
                 .finalizers
                 .insert(attempt_id.to_owned(), next.clone());
             let payload = serde_json::to_string(&next).ok();
-            let event = fleet
-                .watch
-                .record(
-                    if existed {
-                        WatchEventKind::Modified
-                    } else {
-                        WatchEventKind::Added
-                    },
-                    WatchResourceKind::Finalizer,
-                    attempt_id.to_owned(),
-                    now_ms,
-                    payload,
-                )
-                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            let event = record_watch_event(
+                transaction,
+                fleet,
+                if existed {
+                    WatchEventKind::Modified
+                } else {
+                    WatchEventKind::Added
+                },
+                WatchResourceKind::Finalizer,
+                attempt_id.to_owned(),
+                now_ms,
+                payload,
+            )?;
             Ok((next, effects, event.rv))
         })
     }
@@ -645,7 +676,7 @@ impl Implementer {
         coordinator: &str,
         foreign: &[ForeignClaim],
     ) -> Result<(ClaimOutcome, Vec<ClaimEffect>), String> {
-        self.with_fleet_ledgers(Access::Write, |ledgers, fleet| {
+        self.with_fleet_ledgers_tx(Access::Write, |transaction, ledgers, fleet| {
             // Enforce Fleet Disruption Budgets on whole-machine (`<host> system`) claims.
             if let ClaimCommand::Acquire { ref scope, .. } = command
                 && scope.is_whole_machine()
@@ -680,49 +711,7 @@ impl Implementer {
             let (claims, outcome, effects) =
                 fleet::decide(&fleet.claims, command, &context).map_err(diagnostic)?;
             fleet.claims = claims;
-            match &outcome {
-                ClaimOutcome::Granted(claim) => {
-                    let _ = fleet.watch.record(
-                        WatchEventKind::Added,
-                        WatchResourceKind::Claim,
-                        claim.identity.as_str().to_owned(),
-                        now_ms,
-                        serde_json::to_string(claim).ok(),
-                    );
-                }
-                ClaimOutcome::Renewed(claim)
-                | ClaimOutcome::Widened(claim)
-                | ClaimOutcome::Narrowed(claim) => {
-                    let _ = fleet.watch.record(
-                        WatchEventKind::Modified,
-                        WatchResourceKind::Claim,
-                        claim.identity.as_str().to_owned(),
-                        now_ms,
-                        serde_json::to_string(claim).ok(),
-                    );
-                }
-                ClaimOutcome::Released(claim) => {
-                    let _ = fleet.watch.record(
-                        WatchEventKind::Deleted,
-                        WatchResourceKind::Claim,
-                        claim.identity.as_str().to_owned(),
-                        now_ms,
-                        serde_json::to_string(claim).ok(),
-                    );
-                }
-                ClaimOutcome::Swept(swept) => {
-                    for claim_id in swept {
-                        let _ = fleet.watch.record(
-                            WatchEventKind::Deleted,
-                            WatchResourceKind::Claim,
-                            claim_id.as_str().to_owned(),
-                            now_ms,
-                            None,
-                        );
-                    }
-                }
-                _ => {}
-            }
+            record_claim_watch_outcome(transaction, fleet, &outcome, now_ms)?;
             Ok((outcome, effects))
         })
     }
@@ -1305,9 +1294,17 @@ impl Implementer {
         access: Access,
         apply: impl FnOnce(&mut FleetState) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.with_fleet_tx(access, |_, state| apply(state))
+    }
+
+    fn with_fleet_tx<T>(
+        &mut self,
+        access: Access,
+        apply: impl FnOnce(&Transaction<'_>, &mut FleetState) -> Result<T, String>,
+    ) -> Result<T, String> {
         let transaction = begin(&mut self.connection, access)?;
         let (mut state, version) = load_fleet(&transaction)?;
-        let result = apply(&mut state)?;
+        let result = apply(&transaction, &mut state)?;
         finish(transaction, access, version, &state)?;
         Ok(result)
     }
@@ -1317,11 +1314,19 @@ impl Implementer {
         access: Access,
         apply: impl FnOnce(&Ledgers, &mut FleetState) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.with_fleet_ledgers_tx(access, |_, ledgers, state| apply(ledgers, state))
+    }
+
+    fn with_fleet_ledgers_tx<T>(
+        &mut self,
+        access: Access,
+        apply: impl FnOnce(&Transaction<'_>, &Ledgers, &mut FleetState) -> Result<T, String>,
+    ) -> Result<T, String> {
         let transaction = begin(&mut self.connection, access)?;
         let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         let (mut state, version) = load_fleet(&transaction)?;
-        let result = apply(&Ledgers { work, attempts }, &mut state)?;
+        let result = apply(&transaction, &Ledgers { work, attempts }, &mut state)?;
         finish(transaction, access, version, &state)?;
         Ok(result)
     }
@@ -1600,5 +1605,453 @@ fn finalizer_error(error: FinalizerError) -> String {
         | FinalizerError::InvalidForceClearReason => {
             format!("fleet_finalizer_invalid: {error}")
         }
+    }
+}
+
+fn encode_watch_kind(kind: WatchEventKind) -> Result<String, String> {
+    match serde_json::to_value(kind).map_err(text)? {
+        serde_json::Value::String(value) => Ok(value),
+        other => Err(format!("unexpected serialized watch kind: {other}")),
+    }
+}
+
+fn decode_watch_kind(raw: &str) -> Result<WatchEventKind, String> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(text)
+}
+
+fn encode_watch_resource(resource: WatchResourceKind) -> Result<String, String> {
+    match serde_json::to_value(resource).map_err(text)? {
+        serde_json::Value::String(value) => Ok(value),
+        other => Err(format!("unexpected serialized watch resource: {other}")),
+    }
+}
+
+fn decode_watch_resource(raw: &str) -> Result<WatchResourceKind, String> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(text)
+}
+
+fn append_watch_log_row(transaction: &Transaction<'_>, event: &WatchEvent) -> Result<(), String> {
+    let rv = i64::try_from(event.rv).map_err(text)?;
+    let observed_ms = i64::try_from(event.observed_ms).map_err(text)?;
+    let kind = encode_watch_kind(event.kind)?;
+    let resource = encode_watch_resource(event.resource)?;
+    transaction
+        .execute(
+            "INSERT OR REPLACE INTO fleet_watch_log (rv, kind, resource, key, observed_ms, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                rv,
+                kind,
+                resource,
+                event.key,
+                observed_ms,
+                event.payload_json
+            ],
+        )
+        .map_err(text)?;
+    if event.rv > MAX_DURABLE_WATCH_LOG_ROWS {
+        let prune_through =
+            i64::try_from(event.rv.saturating_sub(MAX_DURABLE_WATCH_LOG_ROWS)).map_err(text)?;
+        transaction
+            .execute(
+                "DELETE FROM fleet_watch_log WHERE rv <= ?1",
+                rusqlite::params![prune_through],
+            )
+            .map_err(text)?;
+    }
+    Ok(())
+}
+
+fn record_watch_event(
+    transaction: &Transaction<'_>,
+    fleet: &mut FleetState,
+    kind: WatchEventKind,
+    resource: WatchResourceKind,
+    key: String,
+    observed_ms: u64,
+    payload_json: Option<String>,
+) -> Result<WatchEvent, String> {
+    let event = fleet
+        .watch
+        .record(kind, resource, key, observed_ms, payload_json)
+        .map_err(|error| format!("fleet_watch_record: {error}"))?;
+    append_watch_log_row(transaction, &event)?;
+    Ok(event)
+}
+
+fn record_claim_watch_outcome(
+    transaction: &Transaction<'_>,
+    fleet: &mut FleetState,
+    outcome: &ClaimOutcome,
+    now_ms: u64,
+) -> Result<(), String> {
+    let single = match outcome {
+        ClaimOutcome::Granted(claim) => Some((
+            WatchEventKind::Added,
+            claim.identity.as_str().to_owned(),
+            serde_json::to_string(claim).ok(),
+        )),
+        ClaimOutcome::Renewed(claim)
+        | ClaimOutcome::Widened(claim)
+        | ClaimOutcome::Narrowed(claim) => Some((
+            WatchEventKind::Modified,
+            claim.identity.as_str().to_owned(),
+            serde_json::to_string(claim).ok(),
+        )),
+        ClaimOutcome::Released(claim) => Some((
+            WatchEventKind::Deleted,
+            claim.identity.as_str().to_owned(),
+            serde_json::to_string(claim).ok(),
+        )),
+        ClaimOutcome::Swept(swept) => {
+            for claim_id in swept {
+                if let Ok(event) = fleet.watch.record(
+                    WatchEventKind::Deleted,
+                    WatchResourceKind::Claim,
+                    claim_id.as_str().to_owned(),
+                    now_ms,
+                    None,
+                ) {
+                    append_watch_log_row(transaction, &event)?;
+                }
+            }
+            None
+        }
+        _ => None,
+    };
+    if let Some((kind, key, payload)) = single
+        && let Ok(event) =
+            fleet
+                .watch
+                .record(kind, WatchResourceKind::Claim, key, now_ms, payload)
+    {
+        append_watch_log_row(transaction, &event)?;
+    }
+    Ok(())
+}
+
+fn watch_log_table_exists(transaction: &Transaction<'_>) -> Result<bool, String> {
+    match transaction.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fleet_watch_log' LIMIT 1",
+        [],
+        |row| row.get::<_, i64>(0),
+    ) {
+        Ok(_) => Ok(true),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+        Err(error) => Err(text(error)),
+    }
+}
+
+fn watch_log_bounds(transaction: &Transaction<'_>) -> Result<Option<(u64, u64)>, String> {
+    if !watch_log_table_exists(transaction)? {
+        return Ok(None);
+    }
+    let (oldest, head): (Option<i64>, Option<i64>) = transaction
+        .query_row(
+            "SELECT MIN(rv), MAX(rv) FROM fleet_watch_log",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(text)?;
+    match (oldest, head) {
+        (Some(oldest), Some(head)) => Ok(Some((
+            u64::try_from(oldest).map_err(text)?,
+            u64::try_from(head).map_err(text)?,
+        ))),
+        (None, None) => Ok(None),
+        _ => Err("fleet_watch_log bounds were inconsistent".to_owned()),
+    }
+}
+
+fn query_watch_log_since(
+    transaction: &Transaction<'_>,
+    cursor_rv: u64,
+    limit: usize,
+) -> Result<Vec<WatchEvent>, String> {
+    let cursor = i64::try_from(cursor_rv).map_err(text)?;
+    let limit = i64::try_from(limit).map_err(text)?;
+    let mut statement = transaction
+        .prepare(
+            "SELECT rv, kind, resource, key, observed_ms, payload_json
+             FROM fleet_watch_log
+             WHERE rv > ?1
+             ORDER BY rv ASC
+             LIMIT ?2",
+        )
+        .map_err(text)?;
+    let mut rows = statement
+        .query(rusqlite::params![cursor, limit])
+        .map_err(text)?;
+    let mut events = Vec::new();
+    while let Some(row) = rows.next().map_err(text)? {
+        let rv = u64::try_from(row.get::<_, i64>(0).map_err(text)?).map_err(text)?;
+        let kind_raw: String = row.get(1).map_err(text)?;
+        let resource_raw: String = row.get(2).map_err(text)?;
+        let key: String = row.get(3).map_err(text)?;
+        let observed_ms = u64::try_from(row.get::<_, i64>(4).map_err(text)?).map_err(text)?;
+        let payload_json: Option<String> = row.get(5).map_err(text)?;
+        events.push(WatchEvent {
+            rv,
+            kind: decode_watch_kind(&kind_raw)?,
+            resource: decode_watch_resource(&resource_raw)?,
+            key,
+            observed_ms,
+            payload_json,
+        });
+    }
+    Ok(events)
+}
+
+#[cfg(test)]
+mod watch_log_tests {
+    use std::collections::BTreeSet;
+
+    use kiln_core::fleet::finalizers::FinalizerKey;
+    use kiln_core::implementation::Enrollment;
+
+    use super::*;
+
+    fn test_enrollment() -> Enrollment {
+        Enrollment {
+            repositories: BTreeSet::new(),
+            actors: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn fleet_watch_log_persists_across_reopen_and_resumes_in_order() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(text)?;
+        let db_path = dir.path().join("ledger.sqlite");
+
+        {
+            let mut implementer = Implementer::open(&db_path, test_enrollment())?;
+            assert_eq!(implementer.fleet_head_rv()?, 0);
+            assert_eq!(implementer.fleet_watch_since(0)?, Ok((0, Vec::new())));
+
+            let (_, rv1) = implementer.fleet_set_machine_spec(
+                &SpecUpdateRequest {
+                    machine: "aspen3".to_owned(),
+                    target_rev: "rev-1".to_owned(),
+                    target_flake_ref: "github:OnixResearch/onix-core/rev-1".to_owned(),
+                    expected_generation: None,
+                },
+                None,
+                "operator",
+                true,
+                1_000,
+            )?;
+            assert_eq!(rv1, 1);
+
+            let (_, rv2) = implementer.fleet_cordon_machine(
+                "aspen3",
+                "deploy maintenance".to_owned(),
+                5_000,
+                Some(rv1),
+                "operator",
+                true,
+                2_000,
+            )?;
+            assert_eq!(rv2, 2);
+
+            let (_, _, rv3) = implementer.fleet_step_finalizer(
+                "attempt-1",
+                FinalizerCommand::Attach {
+                    key: FinalizerKey::WorktreePruned,
+                },
+                3_000,
+            )?;
+            assert_eq!(rv3, 3);
+
+            let row_count: i64 = implementer
+                .connection
+                .query_row("SELECT COUNT(*) FROM fleet_watch_log", [], |row| row.get(0))
+                .map_err(text)?;
+            assert_eq!(row_count, 3);
+        }
+
+        let mut reopened = Implementer::open(&db_path, test_enrollment())?;
+        assert_eq!(reopened.fleet_head_rv()?, 3);
+
+        let (head_rv, all_events) = reopened
+            .fleet_watch_since(0)?
+            .map_err(|error| format!("unexpected watch error: {error}"))?;
+        assert_eq!(head_rv, 3);
+        let rvs: Vec<u64> = all_events.iter().map(|event| event.rv).collect();
+        assert_eq!(rvs, vec![1, 2, 3]);
+        assert_eq!(
+            all_events.first().map(|event| (
+                event.kind,
+                event.resource,
+                event.key.as_str(),
+                event.observed_ms
+            )),
+            Some((
+                WatchEventKind::Added,
+                WatchResourceKind::MachineDrift,
+                "aspen3",
+                1_000
+            ))
+        );
+        assert_eq!(
+            all_events.get(1).map(|event| (
+                event.kind,
+                event.resource,
+                event.key.as_str(),
+                event.observed_ms
+            )),
+            Some((
+                WatchEventKind::Modified,
+                WatchResourceKind::MachineScheduling,
+                "aspen3",
+                2_000
+            ))
+        );
+        assert_eq!(
+            all_events.get(2).map(|event| (
+                event.kind,
+                event.resource,
+                event.key.as_str(),
+                event.observed_ms
+            )),
+            Some((
+                WatchEventKind::Added,
+                WatchResourceKind::Finalizer,
+                "attempt-1",
+                3_000
+            ))
+        );
+        assert!(all_events.iter().all(|event| event.payload_json.is_some()));
+
+        let (head_after_1, resumed) = reopened
+            .fleet_watch_since(1)?
+            .map_err(|error| format!("unexpected watch error: {error}"))?;
+        assert_eq!(head_after_1, 3);
+        let resumed_rvs: Vec<u64> = resumed.iter().map(|event| event.rv).collect();
+        assert_eq!(resumed_rvs, vec![2, 3]);
+        assert_eq!(reopened.fleet_watch_since(3)?, Ok((3, Vec::new())));
+        Ok(())
+    }
+
+    #[test]
+    fn fleet_watch_since_rejects_cursor_ahead_and_evicted_cursor() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(text)?;
+        let db_path = dir.path().join("ledger.sqlite");
+        let mut implementer = Implementer::open(&db_path, test_enrollment())?;
+
+        let (_, rv1) = implementer.fleet_set_machine_spec(
+            &SpecUpdateRequest {
+                machine: "aspen1".to_owned(),
+                target_rev: "rev-1".to_owned(),
+                target_flake_ref: "github:OnixResearch/onix-core/rev-1".to_owned(),
+                expected_generation: None,
+            },
+            None,
+            "operator",
+            true,
+            1_000,
+        )?;
+        let (_, rv2) = implementer.fleet_cordon_machine(
+            "aspen1",
+            "drain".to_owned(),
+            4_000,
+            Some(rv1),
+            "operator",
+            true,
+            2_000,
+        )?;
+        let (_, _, rv3) = implementer.fleet_step_finalizer(
+            "attempt-2",
+            FinalizerCommand::Attach {
+                key: FinalizerKey::ClaimReleased,
+            },
+            3_000,
+        )?;
+        assert_eq!(rv2, 2);
+        assert_eq!(rv3, 3);
+
+        assert_eq!(
+            implementer.fleet_watch_since(4)?,
+            Err(WatchError::CursorAhead {
+                cursor_rv: 4,
+                current_head_rv: 3,
+            })
+        );
+
+        let pruned_head = MAX_DURABLE_WATCH_LOG_ROWS.saturating_add(2);
+        {
+            let transaction = begin(&mut implementer.connection, Access::Write)?;
+            append_watch_log_row(
+                &transaction,
+                &WatchEvent {
+                    rv: pruned_head,
+                    kind: WatchEventKind::Modified,
+                    resource: WatchResourceKind::MachineDrift,
+                    key: "aspen1".to_owned(),
+                    observed_ms: 9_000,
+                    payload_json: None,
+                },
+            )?;
+            transaction.commit().map_err(text)?;
+        }
+
+        assert_eq!(
+            implementer.fleet_watch_since(1)?,
+            Err(WatchError::TooOld {
+                cursor_rv: 1,
+                oldest_rv: 3,
+                current_head_rv: pruned_head,
+            })
+        );
+
+        let (head, tail) = implementer
+            .fleet_watch_since(2)?
+            .map_err(|error| format!("unexpected watch error: {error}"))?;
+        assert_eq!(head, pruned_head);
+        let tail_rvs: Vec<u64> = tail.iter().map(|event| event.rv).collect();
+        assert_eq!(tail_rvs, vec![3, pruned_head]);
+        Ok(())
+    }
+
+    #[test]
+    fn fleet_watch_since_falls_back_to_blob_ring_when_watch_log_is_empty() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(text)?;
+        let db_path = dir.path().join("ledger.sqlite");
+        let mut implementer = Implementer::open(&db_path, test_enrollment())?;
+
+        let _ = implementer.fleet_set_machine_spec(
+            &SpecUpdateRequest {
+                machine: "aspen2".to_owned(),
+                target_rev: "rev-1".to_owned(),
+                target_flake_ref: "github:OnixResearch/onix-core/rev-1".to_owned(),
+                expected_generation: None,
+            },
+            None,
+            "operator",
+            true,
+            1_000,
+        )?;
+        let _ = implementer.fleet_cordon_machine(
+            "aspen2",
+            "maintenance".to_owned(),
+            5_000,
+            None,
+            "operator",
+            true,
+            2_000,
+        )?;
+
+        implementer
+            .connection
+            .execute("DELETE FROM fleet_watch_log", [])
+            .map_err(text)?;
+
+        assert_eq!(implementer.fleet_head_rv()?, 2);
+        let (head, events) = implementer
+            .fleet_watch_since(1)?
+            .map_err(|error| format!("unexpected watch error: {error}"))?;
+        assert_eq!(head, 2);
+        let rvs: Vec<u64> = events.iter().map(|event| event.rv).collect();
+        assert_eq!(rvs, vec![2]);
+        Ok(())
     }
 }

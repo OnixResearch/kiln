@@ -27,7 +27,8 @@ pub const DEFAULT_CLEANUP_BASE_BACKOFF_MS: u64 = 5_000;
 /// Default maximum capped backoff delay (5 minutes) between finalizer cleanup retries.
 pub const DEFAULT_CLEANUP_MAX_BACKOFF_MS: u64 = 300_000;
 /// Default maximum cleanup attempts per finalizer obligation before escalating to stuck.
-pub const DEFAULT_MAX_CLEANUP_ATTEMPTS: u32 = 5;
+/// Matches [`super::finalizers::MAX_FINALIZER_ATTEMPTS`].
+pub const DEFAULT_MAX_CLEANUP_ATTEMPTS: u32 = super::finalizers::MAX_FINALIZER_ATTEMPTS;
 
 const ROLLOUT_CORDON_REASON: &str = "rolling-deploy";
 const ROLLOUT_UNCORDON_REASON: &str = "rollout-complete";
@@ -264,7 +265,7 @@ pub fn plan_drift_reconcile(
     for (host, state) in &classified {
         if matches!(state, MachineDriftState::InSync { .. })
             && let Some(reason) = cordon_reason(host.cordon.as_ref())
-            && (is_rollout_cordon_reason(reason) || host.system_claim_held)
+            && is_rollout_cordon_reason(reason)
             && can_uncordon(false).is_ok()
         {
             actions.push(DriftReconcileAction::UncordonHost {
@@ -428,13 +429,17 @@ pub fn plan_finalizer_reconcile(
 
     for (attempt_id, state) in finalizers {
         match &state.phase {
-            AttemptLifecyclePhase::Terminating { .. } => {
+            AttemptLifecyclePhase::Terminating { started_ms, .. } => {
                 terminating_attempts = terminating_attempts.saturating_add(1);
                 for &key in &state.pending {
                     let (attempts, last_attempt_ms) = attempt_counts
                         .get(&(attempt_id.clone(), key))
                         .copied()
-                        .unwrap_or_else(|| (state.attempts.get(&key).copied().unwrap_or(0), 0));
+                        .unwrap_or_else(|| {
+                            let recorded = state.attempts.get(&key).copied().unwrap_or(0);
+                            let fallback_ts = if recorded > 0 { *started_ms } else { 0 };
+                            (recorded, fallback_ts)
+                        });
 
                     if attempts >= policy.max_attempts {
                         actions.push(FinalizerReconcileAction::EscalateStuck {

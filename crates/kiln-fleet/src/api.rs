@@ -18,15 +18,19 @@ use kiln_core::fleet::drift::{
     classify_machine_drift,
 };
 use kiln_core::fleet::finalizers::{FinalizerCommand, FinalizerKey};
+use kiln_core::fleet::reconciler::{
+    FinalizerBackoffPolicy, HostReconcileInput, RolloutPolicy, plan_drift_reconcile,
+    plan_finalizer_reconcile,
+};
 use kiln_core::fleet::scheduling::{
     CordonState, DEFAULT_DRAIN_TIMEOUT_MS, FleetDisruptionBudget, MachineTaint,
 };
 use kiln_core::fleet::watch::{WatchError, WatchEvent};
 use kiln_core::fleet::{
     BoardPostKind, ClaimCommand, ClaimOutcome, DEFAULT_STALE_AFTER_MS, FleetAgent, FleetScope,
-    FleetSession, ForeignClaim, MentionTarget, Observation, QuotaFailoverRequest, SessionState,
-    SpawnMemberRequest, SwarmEnvelope, SwarmMemberState, SwarmRole, SwarmRunConfig,
-    VerdictDecision, max_lease_for, parse_scope_text,
+    FleetSession, FleetTarget, ForeignClaim, MentionTarget, Observation, QuotaFailoverRequest,
+    ScopePath, SessionState, SpawnMemberRequest, SwarmEnvelope, SwarmMemberState, SwarmRole,
+    SwarmRunConfig, VerdictDecision, max_lease_for, parse_scope_text,
 };
 use kiln_core::implementation::Eligibility;
 use kiln_core::types::ContentId;
@@ -646,6 +650,7 @@ impl Service {
                 self.swarm_failover(machine, id, &request.body, now_ms)
             }
             ("GET", ["swarms", id, "graph"]) => self.swarm_graph(id, request.query.as_deref()),
+            ("GET", ["reconcile", "plan"]) => self.reconcile_plan(now_ms),
             (
                 _,
                 [
@@ -654,6 +659,7 @@ impl Service {
                     | "disruption-budgets" | "finalizers",
                 ]
                 | ["machines", "drift"]
+                | ["reconcile", "plan"]
                 | ["machines", _, "drain" | "spec" | "status" | "cordon" | "uncordon" | "taints"]
                 | ["machines", _, "windows"]
                 | ["machines", _, "windows", _, "capture"]
@@ -1823,6 +1829,68 @@ impl Service {
         Ok(Response::new(
             200,
             json!({ "attempt": id, "finalizer": state, "effects": effects, "rv": rv }),
+        ))
+    }
+
+    // r[impl kiln.fleet.reconcile.dry_run_plan]
+    fn reconcile_plan(&self, now_ms: u64) -> Handled {
+        let state = self
+            .open("GET /v1/reconcile/plan")?
+            .fleet_state()
+            .map_err(|error| store_error(&error))?;
+        let live_claims: Vec<_> = state.claims.live(now_ms).collect();
+        let inputs: Vec<HostReconcileInput> = self
+            .config
+            .machines()
+            .into_iter()
+            .map(|host| {
+                let active_attempts = state
+                    .sessions
+                    .sessions
+                    .values()
+                    .filter(|session| session.machine == host && !session.state.is_ended())
+                    .count();
+                let system_claim_held = live_claims.iter().any(|claim| {
+                    matches!(
+                        (&claim.scope.target, &claim.scope.path),
+                        (FleetTarget::Machine(claimed_host), ScopePath::Whole)
+                            if claimed_host == host
+                    ) || matches!(
+                        (&claim.scope.target, &claim.scope.path),
+                        (FleetTarget::Machine(claimed_host), ScopePath::Path(path))
+                            if claimed_host == host && path == "system"
+                    )
+                });
+                HostReconcileInput {
+                    machine: host.to_owned(),
+                    spec: state.machine_specs.get(host).cloned(),
+                    status: state.machine_statuses.get(host).cloned(),
+                    cordon: state.machine_cordons.get(host).cloned(),
+                    active_attempts,
+                    system_claim_held,
+                }
+            })
+            .collect();
+        let drift_plan = plan_drift_reconcile(
+            &inputs,
+            &state.disruption_budgets,
+            &RolloutPolicy::default(),
+            now_ms,
+        );
+        let finalizer_plan = plan_finalizer_reconcile(
+            &state.finalizers,
+            &BTreeMap::new(),
+            &FinalizerBackoffPolicy::default(),
+            now_ms,
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "observed_ms": now_ms,
+                "dry_run": true,
+                "drift_plan": drift_plan,
+                "finalizer_plan": finalizer_plan,
+            }),
         ))
     }
 

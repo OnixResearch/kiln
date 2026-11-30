@@ -138,9 +138,13 @@ fn web_proxy_admission_matches_policy() {
         "/v1/attempts/att-1/handoff"
     ));
     assert!(!is_web_proxy_admitted(HttpMethod::Post, "/v1/swarms"));
-    assert!(!is_web_proxy_admitted(
+    assert!(is_web_proxy_admitted(
         HttpMethod::Get,
         "/v1/reconcile/plan"
+    ));
+    assert!(!is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/machines/%2e%2e/cordon"
     ));
     assert!(!is_web_proxy_admitted(HttpMethod::Get, "/v1/unknown"));
 }

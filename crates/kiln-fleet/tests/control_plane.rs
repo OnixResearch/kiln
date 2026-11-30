@@ -535,3 +535,211 @@ fn watch_and_version_long_poll_wake_immediately_on_mutation() {
         "long-poll should wake immediately on mutation, took {elapsed:?}"
     );
 }
+
+#[test]
+fn reconcile_plan_is_read_only_plans_drifted_wave_and_halts_on_degraded() {
+    let (_dir, service) = test_service();
+    let now = 1_700_000_000_000;
+
+    // 1. Configure aspen3 spec + lagging status -> Drifted.
+    let spec = service.route(
+        COORDINATOR,
+        &req(
+            "POST",
+            "/v1/machines/aspen3/spec",
+            None,
+            Some(json!({
+                "target_rev": "rev-2",
+                "target_flake_ref": "github:onixcomputer/onix-core/rev-2",
+                "expected_generation": 0
+            })),
+        ),
+        now,
+    );
+    assert_eq!(spec.status, 200, "{}", spec.body);
+
+    let status_lag = service.route(
+        PEER,
+        &req(
+            "POST",
+            "/v1/machines/aspen3/status",
+            None,
+            Some(json!({
+                "observed_rev": "rev-1",
+                "observed_generation": 0,
+                "system_path": "/nix/store/old-system",
+                "conditions": [{
+                    "kind": "ready",
+                    "status": "true",
+                    "observed_generation": 0,
+                    "reason": "booted",
+                    "updated_ms": now + 5
+                }]
+            })),
+        ),
+        now + 5,
+    );
+    assert_eq!(status_lag.status, 200, "{}", status_lag.body);
+    assert_eq!(status_lag.body["report"]["drift"]["state"], "drifted");
+
+    // 2. Attach one terminating finalizer obligation via store.
+    let attempt_id = "attempt-reconcile-001";
+    {
+        let mut store = service
+            .store
+            .open_coordinator()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = store
+            .fleet_step_finalizer(
+                attempt_id,
+                FinalizerCommand::Attach {
+                    key: FinalizerKey::WorktreePruned,
+                },
+                now + 6,
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let _ = store
+            .fleet_step_finalizer(
+                attempt_id,
+                FinalizerCommand::RequestFinish {
+                    target: TargetOutcome::Succeeded,
+                    now_ms: now + 7,
+                },
+                now + 7,
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    let snap_before = service.route(COORDINATOR, &req("GET", "/v1/snapshot", None, None), now + 8);
+    assert_eq!(snap_before.status, 200, "{}", snap_before.body);
+    let head_rv_before = snap_before.body["head_rv"].clone();
+    let claims_before = snap_before.body["claims"]["claims"].clone();
+
+    // 3. Dry-run GET /v1/reconcile/plan plans AcquireDeployClaim for aspen3 and ExecuteCleanup for the finalizer.
+    let plan = service.route(
+        COORDINATOR,
+        &req("GET", "/v1/reconcile/plan", None, None),
+        now + 10,
+    );
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    assert_eq!(plan.body["dry_run"], json!(true));
+    assert_eq!(plan.body["observed_ms"], json!(now + 10));
+    assert_eq!(plan.body["drift_plan"]["drifted_hosts"], json!(["aspen3"]));
+    assert_eq!(
+        plan.body["drift_plan"]["actions"],
+        json!([{
+            "acquire_deploy_claim": {
+                "machine": "aspen3",
+                "target_rev": "rev-2",
+                "spec_generation": 1
+            }
+        }])
+    );
+    assert_eq!(plan.body["finalizer_plan"]["terminating_attempts"], json!(1));
+    assert_eq!(
+        plan.body["finalizer_plan"]["actions"],
+        json!([{
+            "execute_cleanup": {
+                "attempt_id": attempt_id,
+                "key": "worktree_pruned",
+                "attempt_number": 1
+            }
+        }])
+    );
+
+    // Negative: POST /v1/reconcile/plan is refused with 405.
+    let method_denied = service.route(
+        COORDINATOR,
+        &req("POST", "/v1/reconcile/plan", None, Some(json!({}))),
+        now + 11,
+    );
+    assert_eq!(method_denied.status, 405, "{}", method_denied.body);
+
+    // Read-only guarantee: head_rv and claims are unchanged.
+    let snap_after = service.route(
+        COORDINATOR,
+        &req("GET", "/v1/snapshot", None, None),
+        now + 12,
+    );
+    assert_eq!(snap_after.status, 200, "{}", snap_after.body);
+    assert_eq!(snap_after.body["head_rv"], head_rv_before);
+    assert_eq!(snap_after.body["claims"]["claims"], claims_before);
+
+    // 4. Mark aspen1 Degraded -> reconcile plan immediately emits HaltRollout with zero deploy actions.
+    let spec_aspen1 = service.route(
+        COORDINATOR,
+        &req(
+            "POST",
+            "/v1/machines/aspen1/spec",
+            None,
+            Some(json!({
+                "target_rev": "rev-2",
+                "target_flake_ref": "github:onixcomputer/onix-core/rev-2",
+                "expected_generation": 0
+            })),
+        ),
+        now + 15,
+    );
+    assert_eq!(spec_aspen1.status, 200, "{}", spec_aspen1.body);
+
+    let status_degraded = service.route(
+        PEER_TWO,
+        &req(
+            "POST",
+            "/v1/machines/aspen1/status",
+            None,
+            Some(json!({
+                "observed_rev": "rev-2",
+                "observed_generation": 1,
+                "conditions": [{
+                    "kind": "smoke_passed",
+                    "status": "false",
+                    "observed_generation": 1,
+                    "reason": "unit failed",
+                    "updated_ms": now + 16
+                }]
+            })),
+        ),
+        now + 16,
+    );
+    assert_eq!(status_degraded.status, 200, "{}", status_degraded.body);
+    assert_eq!(status_degraded.body["report"]["drift"]["state"], "degraded");
+
+    let snap_degraded_before = service.route(
+        COORDINATOR,
+        &req("GET", "/v1/snapshot", None, None),
+        now + 17,
+    );
+    assert_eq!(snap_degraded_before.status, 200);
+    let head_rv_degraded = snap_degraded_before.body["head_rv"].clone();
+    let claims_degraded = snap_degraded_before.body["claims"]["claims"].clone();
+
+    let halted = service.route(
+        COORDINATOR,
+        &req("GET", "/v1/reconcile/plan", None, None),
+        now + 20,
+    );
+    assert_eq!(halted.status, 200, "{}", halted.body);
+    assert_eq!(halted.body["drift_plan"]["degraded_hosts"], json!(["aspen1"]));
+    assert_eq!(
+        halted.body["drift_plan"]["actions"],
+        json!([{
+            "halt_rollout": {
+                "reason": {
+                    "degraded_hosts": {
+                        "hosts": ["aspen1"]
+                    }
+                }
+            }
+        }])
+    );
+
+    let snap_degraded_after = service.route(
+        COORDINATOR,
+        &req("GET", "/v1/snapshot", None, None),
+        now + 21,
+    );
+    assert_eq!(snap_degraded_after.status, 200);
+    assert_eq!(snap_degraded_after.body["head_rv"], head_rv_degraded);
+    assert_eq!(snap_degraded_after.body["claims"]["claims"], claims_degraded);
+}

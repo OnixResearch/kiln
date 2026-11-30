@@ -1271,8 +1271,15 @@ fn control_plane_cli_subcommands_round_trip() -> TestResult {
     kiln_fleet::server::spawn(listeners, &service)?;
     let server = format!("http://{address}");
 
-    // Read endpoints: drift, budgets, finalizers, snapshot, events.
-    for cmd in ["drift", "budgets", "finalizers", "snapshot", "events"] {
+    // Read endpoints: drift, budgets, finalizers, snapshot, events, reconcile-plan.
+    for cmd in [
+        "drift",
+        "budgets",
+        "finalizers",
+        "snapshot",
+        "events",
+        "reconcile-plan",
+    ] {
         let out = kiln_fleet(&[cmd, "--server", &server])?;
         assert_eq!(
             out.status.code(),

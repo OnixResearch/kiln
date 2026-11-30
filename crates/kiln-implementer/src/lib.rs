@@ -82,6 +82,14 @@ CREATE TABLE IF NOT EXISTS implementation_state (
     kind TEXT PRIMARY KEY,
     version INTEGER NOT NULL,
     bytes BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fleet_watch_log (
+    rv INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    key TEXT NOT NULL,
+    observed_ms INTEGER NOT NULL,
+    payload_json TEXT
 );";
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -814,6 +814,7 @@ fn mcp_tools_call_the_api() -> TestResult {
             "kiln_finalizers",
             "kiln_cordon",
             "kiln_uncordon",
+            "kiln_reconcile_plan",
         ]
     );
     assert!(
@@ -837,6 +838,7 @@ fn mcp_tools_call_the_api() -> TestResult {
             "kiln-fleet://swarms",
             "kiln-fleet://drift",
             "kiln-fleet://finalizers",
+            "kiln-fleet://reconcile-plan",
         ]
     );
     let claims_resource = mcp_call(
@@ -879,6 +881,23 @@ fn mcp_tools_call_the_api() -> TestResult {
         json!({ "name": "kiln_claims", "arguments": {} }),
     )?;
     assert!(text(&listed, "/result/content/0/text").contains("docs"));
+    let reconcile_plan = mcp_call(
+        &mut server,
+        12,
+        "tools/call",
+        json!({ "name": "kiln_reconcile_plan", "arguments": {} }),
+    )?;
+    assert_eq!(
+        reconcile_plan.pointer("/result/isError"),
+        Some(&json!(false))
+    );
+    let reconcile_payload: Value =
+        serde_json::from_str(text(&reconcile_plan, "/result/content/0/text"))?;
+    assert_eq!(reconcile_payload.pointer("/status"), Some(&json!(200)));
+    assert_eq!(
+        reconcile_payload.pointer("/response/dry_run"),
+        Some(&json!(true))
+    );
     let missing = mcp_call(
         &mut server,
         7,
