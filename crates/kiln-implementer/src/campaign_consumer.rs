@@ -67,7 +67,7 @@ impl Implementer {
         let request_digest =
             ContentId::from_blake3_hex(blake3::hash(request_bytes).to_hex().to_string())
                 .map_err(crate::diagnostic)?;
-        self.with_ledgers(|_, attempts| {
+        self.with_attempt_ledger(|attempts| {
             attempts.bind_dispatch_request(work, attempt, fence, now_ms, &request_digest)
         })
     }

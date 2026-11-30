@@ -113,6 +113,8 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     // Enrollment-gated intake; supersession only ends older attempts.
     operator(LIB, "admit"),
     operator(LIB, "admit_with_supersession"),
+    operator(LIB, "admit_cairn_snapshot_batch"),
+    operator(LIB, "compact_work_ledger"),
     operator(LIB, "supersede"),
     // Expires ended leases; it never extends or grants one.
     operator(LIB, "recover"),

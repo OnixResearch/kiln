@@ -50,7 +50,7 @@ use kiln_fleet_core::{
     ScopePath, SessionState, SpawnMemberRequest, SwarmEnvelope, SwarmMemberState, SwarmRole,
     SwarmRunConfig, VerdictDecision, max_lease_for, parse_scope_text,
 };
-use kiln_impl_core::Eligibility;
+use kiln_impl_core::{AttemptLedger, Eligibility, WorkLedger};
 use kiln_types::{ContentId, Diagnostic};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -73,7 +73,7 @@ use crate::swarm::SwarmLink;
 use crate::workload_identity::{DEFAULT_WORKLOAD_AUDIENCES, WorkloadIdentityIssuer};
 
 pub const API_VERSION: &str = "v1";
-pub const MAX_LISTED_WORK: usize = 100;
+pub const MAX_LISTED_WORK: usize = 500;
 pub const MAX_LISTED_ATTEMPTS: usize = 256;
 pub const MAX_LISTED_DECISIONS: usize = 256;
 pub const MS_PER_MINUTE: u64 = 60_000;
@@ -1717,50 +1717,8 @@ impl Service {
         });
 
         // Work (matching `/v1/work`)
-        let ready = ledger.ranked();
-        let ranked: Vec<Value> = ready
-            .iter()
-            .take(MAX_LISTED_WORK)
-            .filter_map(|row| {
-                let work = ledger.get(&row.canonical_key)?;
-                Some(json!({
-                    "identity": row.identity,
-                    "priority": row.priority,
-                    "repository": work.repository,
-                    "title": work.title,
-                    "permitted_paths": work.permitted_paths,
-                    "sources": work.aliases,
-                    "interactive": work.permitted_effects.contains(kiln_impl_core::INTERACTIVE_AGENT_EFFECT),
-                }))
-            })
-            .collect();
-        let mut blocked = ledger.current().filter_map(|work| {
-            let key = work.canonical_key().ok()?;
-            match ledger.eligibility_of(&key)? {
-                Eligibility::Blocked { reasons } => Some((work.identity().ok()?, work, reasons)),
-                Eligibility::Ready => None,
-            }
-        });
-        let blocked_rows: Vec<Value> = blocked
-            .by_ref()
-            .take(MAX_LISTED_WORK)
-            .map(|(identity, work, reasons)| {
-                json!({
-                    "identity": identity,
-                    "repository": work.repository,
-                    "title": work.title,
-                    "sources": work.aliases,
-                    "reasons": reasons,
-                })
-            })
-            .collect();
-        let work_truncated = ready.len() > MAX_LISTED_WORK || blocked.next().is_some();
-        let work_payload = json!({
-            "ready_unclaimed": snap.ready_work,
-            "ranked": ranked,
-            "blocked": blocked_rows,
-            "truncated": work_truncated,
-        });
+        let work_payload =
+            self.build_work_payload(ledger, attempts_ledger, snap.ready_work, now_ms);
 
         // Attempts (matching `/v1/attempts`)
         let policy = self.config.policy.fleet();
@@ -2724,18 +2682,57 @@ impl Service {
         Ok(response)
     }
 
-    fn work(&self, now_ms: u64) -> Handled {
-        let mut implementer = self.open("GET /v1/work")?;
-        let ledger = implementer.work().map_err(|error| store_error(&error))?;
-        let ready_unclaimed = implementer
-            .fleet_ready_work(now_ms)
-            .map_err(|error| store_error(&error))?;
+    fn build_work_payload(
+        &self,
+        ledger: &WorkLedger,
+        attempts_ledger: &AttemptLedger,
+        ready_unclaimed: u32,
+        now_ms: u64,
+    ) -> Value {
         let ready = ledger.ranked();
+        let total_ranked = ready.len();
+        let mut attempt_counts: BTreeMap<ContentId, usize> = BTreeMap::new();
+        for attempt in attempts_ledger.attempts() {
+            *attempt_counts
+                .entry(attempt.canonical_key.clone())
+                .or_insert(0) += 1;
+        }
+        let mut deferrals: BTreeMap<String, String> = BTreeMap::new();
+        if let Ok(guard) = self.last_tick.lock()
+            && let Some(tick) = guard.as_ref()
+        {
+            for item in &tick.deferred {
+                if let Some(work_id) = &item.work {
+                    deferrals
+                        .entry(work_id.clone())
+                        .or_insert_with(|| item.reason.clone());
+                }
+            }
+        }
+        let mut probe = attempts_ledger.clone();
         let ranked: Vec<Value> = ready
             .iter()
             .take(MAX_LISTED_WORK)
             .filter_map(|row| {
                 let work = ledger.get(&row.canonical_key)?;
+                let interactive = work
+                    .permitted_effects
+                    .contains(kiln_impl_core::INTERACTIVE_AGENT_EFFECT);
+                let exhausted = matches!(
+                    probe.claim(work, now_ms, 1),
+                    Err(ref diag) if diag.code == "implementation_budget_exhausted"
+                );
+                let attempt_count = attempt_counts.get(&row.canonical_key).copied().unwrap_or(0);
+                let dispatch_target = if interactive { "fleet" } else { "lattice" };
+                let deferral_reason = deferrals
+                    .get(row.identity.as_str())
+                    .cloned()
+                    .or_else(|| exhausted.then(|| "attempt budget exhausted".to_owned()))
+                    .or_else(|| {
+                        (!interactive).then(|| {
+                            "work does not permit interactive_agent; left for Lattice".to_owned()
+                        })
+                    });
                 Some(json!({
                     "identity": row.identity,
                     "priority": row.priority,
@@ -2743,19 +2740,30 @@ impl Service {
                     "title": work.title,
                     "permitted_paths": work.permitted_paths,
                     "sources": work.aliases,
-                    "interactive": work.permitted_effects.contains(kiln_impl_core::INTERACTIVE_AGENT_EFFECT),
+                    "interactive": interactive,
+                    "exhausted": exhausted,
+                    "attempt_count": attempt_count,
+                    "budget_attempts": work.budget.attempts,
+                    "dispatch_target": dispatch_target,
+                    "deferral_reason": deferral_reason,
                 }))
             })
             .collect();
-        let mut blocked = ledger.current().filter_map(|work| {
-            let key = work.canonical_key().ok()?;
-            match ledger.eligibility_of(&key)? {
-                Eligibility::Blocked { reasons } => Some((work.identity().ok()?, work, reasons)),
-                Eligibility::Ready => None,
-            }
-        });
-        let blocked_rows: Vec<Value> = blocked
-            .by_ref()
+        let all_blocked: Vec<_> = ledger
+            .current()
+            .filter_map(|work| {
+                let key = work.canonical_key().ok()?;
+                match ledger.eligibility_of(&key)? {
+                    Eligibility::Blocked { reasons } => {
+                        Some((work.identity().ok()?, work, reasons))
+                    }
+                    Eligibility::Ready => None,
+                }
+            })
+            .collect();
+        let total_blocked = all_blocked.len();
+        let blocked_rows: Vec<Value> = all_blocked
+            .into_iter()
             .take(MAX_LISTED_WORK)
             .map(|(identity, work, reasons)| {
                 json!({
@@ -2767,10 +2775,29 @@ impl Service {
                 })
             })
             .collect();
-        let truncated = ready.len() > MAX_LISTED_WORK || blocked.next().is_some();
+        let truncated = total_ranked > MAX_LISTED_WORK || total_blocked > MAX_LISTED_WORK;
+        json!({
+            "ready_unclaimed": ready_unclaimed,
+            "total_ranked": total_ranked,
+            "total_blocked": total_blocked,
+            "ranked": ranked,
+            "blocked": blocked_rows,
+            "truncated": truncated,
+        })
+    }
+
+    fn work(&self, now_ms: u64) -> Handled {
+        let mut implementer = self.open("GET /v1/work")?;
+        let ledger = implementer.work().map_err(|error| store_error(&error))?;
+        let attempts = implementer
+            .attempts()
+            .map_err(|error| store_error(&error))?;
+        let ready_unclaimed = implementer
+            .fleet_ready_work(now_ms)
+            .map_err(|error| store_error(&error))?;
         Ok(Response::new(
             200,
-            json!({ "ready_unclaimed": ready_unclaimed, "ranked": ranked, "blocked": blocked_rows, "truncated": truncated }),
+            self.build_work_payload(&ledger, &attempts, ready_unclaimed, now_ms),
         ))
     }
 
@@ -5205,4 +5232,240 @@ pub fn match_rpc_endpoint(
     };
     validate_rpc_query(spec, query).map_err(|message| (400, "fleet_query", message))?;
     Ok(Some(spec))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+
+    use kiln_impl_core::{
+        AcceptanceObligation, AttemptLedger, Enrollment, IMPLEMENTATION_WORK_SCHEMA,
+        INTERACTIVE_AGENT_EFFECT, ImplementationWork, SourceRef, TerminalPolicy, WorkBudget,
+        WorkLedger, WorkSourceKind,
+    };
+    use kiln_types::{ContentId, ExternalRef};
+    use serde_json::json;
+
+    use super::{MAX_LISTED_WORK, Service};
+    use crate::config::FleetConfig;
+    use crate::controls::{DeferredItem, TickSummary};
+
+    fn test_content(ch: char) -> Result<ContentId, String> {
+        ContentId::from_blake3_hex(ch.to_string().repeat(64)).map_err(|e| e.message)
+    }
+
+    fn test_work(
+        title: &str,
+        priority: u8,
+        interactive: bool,
+        budget_attempts: u8,
+        source_seed: char,
+    ) -> Result<ImplementationWork, String> {
+        let mut effects = BTreeSet::new();
+        if interactive {
+            effects.insert(INTERACTIVE_AGENT_EFFECT.to_owned());
+        }
+        Ok(ImplementationWork {
+            schema: IMPLEMENTATION_WORK_SCHEMA.to_owned(),
+            revision: 1,
+            actor: "operator".to_owned(),
+            repository: "onix/kiln".to_owned(),
+            project: "kiln".to_owned(),
+            base: Some(ExternalRef::new("git", "commit", &"a".repeat(40)).map_err(|e| e.message)?),
+            title: title.to_owned(),
+            requested_outcome: format!("{title} done"),
+            acceptance: vec![AcceptanceObligation {
+                id: "case".to_owned(),
+                statement: format!("{title} passes"),
+            }],
+            dependencies: Vec::new(),
+            permitted_paths: vec!["crates/kiln-fleet".to_owned()],
+            permitted_effects: effects,
+            verification_profile: test_content('b')?,
+            budget: WorkBudget {
+                attempts: budget_attempts,
+                minutes_per_attempt: 15,
+            },
+            terminal_policy: TerminalPolicy::VerifiedPullRequest,
+            priority,
+            aliases: vec![SourceRef {
+                kind: WorkSourceKind::CairnTask,
+                source: ExternalRef::new("cairn", "task", title).map_err(|e| e.message)?,
+                native_id: title.to_owned(),
+                version: test_content(source_seed)?,
+            }],
+        })
+    }
+
+    fn test_service(root: &std::path::Path) -> Result<Service, String> {
+        let enrollment = Enrollment {
+            repositories: BTreeSet::from(["onix/kiln".to_owned()]),
+            actors: BTreeSet::from(["operator".to_owned()]),
+        };
+        let enrollment_path = root.join("enrollment.json");
+        fs::write(
+            &enrollment_path,
+            serde_json::to_vec(&enrollment).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let doc = json!({
+            "schema": "kiln.fleet.v1",
+            "machine": "britton-desktop",
+            "listen": ["127.0.0.1:8095"],
+            "peers": {},
+            "operators": ["britton-desktop"],
+            "tailscale": root.join("tailscale"),
+            "implementer": {
+                "database": root.join("implementer.sqlite"),
+                "enrollment": enrollment_path,
+            },
+            "inventory": root.join("inventory.json"),
+            "swarm": null,
+            "capture": null,
+            "policy": {},
+            "dispatch": { "enabled": false, "kinds": [] },
+            "authority_operator": "britton-desktop",
+        });
+        let config = FleetConfig::from_json(&serde_json::to_vec(&doc).map_err(|e| e.to_string())?)?;
+        Service::new(config)
+    }
+
+    #[test]
+    fn max_listed_work_is_five_hundred() {
+        assert_eq!(MAX_LISTED_WORK, 500);
+    }
+
+    #[test]
+    fn build_work_payload_reports_exhausted_lattice_deferrals_and_totals() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let service = test_service(dir.path())?;
+
+        let fleet_ready = test_work("fleet-ready", 30, true, 2, '1')?;
+        let exhausted_work = test_work("greet-by-name", 20, true, 2, '2')?;
+        let lattice_work = test_work("lattice-task", 10, false, 2, '3')?;
+        let mut blocked_work = test_work("blocked-task", 5, true, 2, '4')?;
+        blocked_work.dependencies = vec![test_content('c')?];
+
+        let enrollment = Enrollment {
+            repositories: BTreeSet::from(["onix/kiln".to_owned()]),
+            actors: BTreeSet::from(["operator".to_owned()]),
+        };
+        let mut work_ledger = WorkLedger::default();
+        for w in [&fleet_ready, &exhausted_work, &lattice_work, &blocked_work] {
+            work_ledger
+                .admit(w, None, &enrollment)
+                .map_err(|e| e.message)?;
+        }
+
+        let mut attempts = AttemptLedger::default();
+        for n in 0..2 {
+            let claimed = attempts
+                .claim(&exhausted_work, 1_000 + n * 100, 50)
+                .map_err(|e| e.message)?;
+            attempts
+                .block(&claimed.identity, claimed.fence, 1_010 + n * 100, "failed")
+                .map_err(|e| e.message)?;
+        }
+
+        let fleet_ready_id = fleet_ready.identity().map_err(|e| e.message)?;
+        service.record_tick_summary(TickSummary {
+            ticked_at_ms: 2_000,
+            free_slots: 0,
+            planned_count: 0,
+            performed_count: 0,
+            deferred_count: 1,
+            deferred: vec![DeferredItem {
+                work: Some(fleet_ready_id.as_str().to_owned()),
+                reason: "all available machines are draining".to_owned(),
+            }],
+            deferral_counts: BTreeMap::from([(
+                "all available machines are draining".to_owned(),
+                1,
+            )]),
+        });
+
+        let payload = service.build_work_payload(&work_ledger, &attempts, 1, 2_000);
+        assert_eq!(payload.get("ready_unclaimed"), Some(&json!(1)));
+        assert_eq!(payload.get("total_ranked"), Some(&json!(3)));
+        assert_eq!(payload.get("total_blocked"), Some(&json!(1)));
+        assert_eq!(payload.get("truncated"), Some(&json!(false)));
+
+        let ranked = payload
+            .get("ranked")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "ranked array missing".to_owned())?;
+        assert_eq!(ranked.len(), 3);
+
+        let first = ranked
+            .first()
+            .ok_or_else(|| "missing ranked[0]".to_owned())?;
+        assert_eq!(first.get("title"), Some(&json!("fleet-ready")));
+        assert_eq!(first.get("exhausted"), Some(&json!(false)));
+        assert_eq!(first.get("attempt_count"), Some(&json!(0)));
+        assert_eq!(first.get("dispatch_target"), Some(&json!("fleet")));
+        assert_eq!(
+            first.get("deferral_reason"),
+            Some(&json!("all available machines are draining"))
+        );
+
+        let second = ranked
+            .get(1)
+            .ok_or_else(|| "missing ranked[1]".to_owned())?;
+        assert_eq!(second.get("title"), Some(&json!("greet-by-name")));
+        assert_eq!(second.get("exhausted"), Some(&json!(true)));
+        assert_eq!(second.get("attempt_count"), Some(&json!(2)));
+        assert_eq!(second.get("budget_attempts"), Some(&json!(2)));
+        assert_eq!(second.get("dispatch_target"), Some(&json!("fleet")));
+        assert_eq!(
+            second.get("deferral_reason"),
+            Some(&json!("attempt budget exhausted"))
+        );
+
+        let third = ranked
+            .get(2)
+            .ok_or_else(|| "missing ranked[2]".to_owned())?;
+        assert_eq!(third.get("title"), Some(&json!("lattice-task")));
+        assert_eq!(third.get("exhausted"), Some(&json!(false)));
+        assert_eq!(third.get("attempt_count"), Some(&json!(0)));
+        assert_eq!(third.get("dispatch_target"), Some(&json!("lattice")));
+        assert_eq!(
+            third.get("deferral_reason"),
+            Some(&json!(
+                "work does not permit interactive_agent; left for Lattice"
+            ))
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn active_claim_at_budget_cap_is_not_reported_exhausted() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let service = test_service(dir.path())?;
+        let active_work = test_work("active-work", 10, true, 1, '5')?;
+
+        let enrollment = Enrollment {
+            repositories: BTreeSet::from(["onix/kiln".to_owned()]),
+            actors: BTreeSet::from(["operator".to_owned()]),
+        };
+        let mut work_ledger = WorkLedger::default();
+        work_ledger
+            .admit(&active_work, None, &enrollment)
+            .map_err(|e| e.message)?;
+
+        let mut attempts = AttemptLedger::default();
+        let _claimed = attempts
+            .claim(&active_work, 1_000, 60_000)
+            .map_err(|e| e.message)?;
+
+        let payload = service.build_work_payload(&work_ledger, &attempts, 0, 2_000);
+        let first = payload
+            .pointer("/ranked/0")
+            .ok_or_else(|| "missing ranked/0".to_owned())?;
+        assert_eq!(first.get("attempt_count"), Some(&json!(1)));
+        assert_eq!(first.get("exhausted"), Some(&json!(false)));
+        assert_eq!(first.get("deferral_reason"), Some(&json!(null)));
+        Ok(())
+    }
 }

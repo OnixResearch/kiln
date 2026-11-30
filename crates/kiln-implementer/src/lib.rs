@@ -328,6 +328,24 @@ pub struct ClaimSelection {
     pub deferred: Vec<(String, String)>,
 }
 
+/// Summary of a single-transaction Cairn snapshot batch admission and reconciliation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CairnBatchIntakeReport {
+    pub admitted: usize,
+    pub duplicate: usize,
+    pub superseded: usize,
+    pub retired: usize,
+}
+
+/// Summary of a work-ledger superseded-history compaction and SQLite `VACUUM`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CompactionReport {
+    pub before_superseded: usize,
+    pub after_superseded: usize,
+    pub removed: usize,
+    pub vacuumed: bool,
+}
+
 /// One attempt's dispatch state, read by [`Implementer::dispatch_record`]
 /// from a single ledger snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -677,23 +695,40 @@ impl Implementer {
         now_ms: u64,
     ) -> Result<AdmissionDecision, String> {
         let enrollment = self.enrollment.clone();
-        let (decision, superseded) = self.with_ledgers(|ledger, attempts| {
-            let decision = ledger.admit(work, mapping, &enrollment)?;
-            let superseded = if matches!(decision, AdmissionDecision::Superseded { .. }) {
-                attempts
-                    .supersede(&work.canonical_key()?, work.revision, rule, now_ms)?
-                    .map(|attempt_id| {
-                        let is_unknown = attempts.get(&attempt_id).is_some_and(|attempt| {
-                            attempt.failure
-                                == Some(kiln_core::implementation::FailureClass::Unknown)
-                        });
-                        (attempt_id, is_unknown)
-                    })
-            } else {
-                None
-            };
-            Ok((decision, superseded))
-        })?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        let (mut ledger, work_version) = load::<WorkLedger>(&transaction, WORK_KIND)?;
+        let (mut attempts, attempt_version) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
+        let decision = ledger
+            .admit(work, mapping, &enrollment)
+            .map_err(diagnostic)?;
+        let work_mutated = matches!(
+            decision,
+            AdmissionDecision::Admitted { .. } | AdmissionDecision::Superseded { .. }
+        );
+        let superseded = if matches!(decision, AdmissionDecision::Superseded { .. }) {
+            let key = work.canonical_key().map_err(diagnostic)?;
+            attempts
+                .supersede(&key, work.revision, rule, now_ms)
+                .map_err(diagnostic)?
+                .map(|attempt_id| {
+                    let is_unknown = attempts.get(&attempt_id).is_some_and(|attempt| {
+                        attempt.failure == Some(kiln_core::implementation::FailureClass::Unknown)
+                    });
+                    (attempt_id, is_unknown)
+                })
+        } else {
+            None
+        };
+        if work_mutated {
+            save(&transaction, WORK_KIND, work_version, &ledger)?;
+        }
+        if superseded.is_some() {
+            save(&transaction, ATTEMPT_KIND, attempt_version, &attempts)?;
+        }
+        transaction.commit().map_err(text)?;
         if let Some((attempt_id, is_unknown)) = superseded
             && (rule == kiln_core::implementation::SupersessionRule::AbortActive || is_unknown)
         {
@@ -707,6 +742,165 @@ impl Implementer {
         Ok(decision)
     }
 
+    /// Admit a complete Cairn implementation-ready snapshot and reconcile
+    /// missing `cairn_task` entries for `repository` in one transaction.
+    ///
+    /// Never reconciles or retires on incomplete or non-final outcomes. Performs
+    /// zero SQLite writes and zero ledger re-serialization when no work item
+    /// is admitted, superseded, or retired.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when the snapshot outcome is incomplete/unsupported,
+    /// the repository is not enrolled, any work item fails validation or belongs
+    /// to another repository, or SQLite fails to commit.
+    pub fn admit_cairn_snapshot_batch(
+        &mut self,
+        repository: &str,
+        outcome: &str,
+        complete: bool,
+        works: &[ImplementationWork],
+        now_ms: u64,
+    ) -> Result<CairnBatchIntakeReport, String> {
+        if !complete || !matches!(outcome, "ready" | "empty" | "blocked" | "completion_only") {
+            return Err(format!(
+                "cairn_snapshot_incomplete: refusing batch admission/reconciliation for outcome={outcome} complete={complete}"
+            ));
+        }
+        if outcome == "ready" && works.is_empty() {
+            return Err(
+                "cairn_snapshot_selection: ready Cairn snapshot batch cannot be empty".into(),
+            );
+        }
+        if outcome != "ready" && !works.is_empty() {
+            return Err(
+                "cairn_snapshot_selection: non-ready Cairn snapshot batch must have no works"
+                    .into(),
+            );
+        }
+        if !self.enrollment.repositories.contains(repository) {
+            return Err(format!(
+                "implementation_unenrolled: repository `{repository}` is not enrolled for implementation"
+            ));
+        }
+        for work in works {
+            if !work.repository.eq_ignore_ascii_case(repository) {
+                return Err(format!(
+                    "cairn_snapshot_repository_mismatch: work repository `{}` does not match `{repository}`",
+                    work.repository
+                ));
+            }
+        }
+        let enrollment = self.enrollment.clone();
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        let (mut ledger, work_version) = load::<WorkLedger>(&transaction, WORK_KIND)?;
+        let (mut attempts, attempt_version) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
+        let mut report = CairnBatchIntakeReport::default();
+        let mut active_keys = std::collections::BTreeSet::new();
+        let mut superseded_attempts: Vec<(ContentId, bool)> = Vec::new();
+        let mut work_mutated = false;
+        let mut attempts_mutated = false;
+
+        for work in works {
+            let key = work.canonical_key().map_err(diagnostic)?;
+            active_keys.insert(key.as_str().to_owned());
+            let decision = ledger.admit(work, None, &enrollment).map_err(diagnostic)?;
+            match decision {
+                AdmissionDecision::Admitted { .. } => {
+                    report.admitted += 1;
+                    work_mutated = true;
+                }
+                AdmissionDecision::Duplicate { .. } => {
+                    report.duplicate += 1;
+                }
+                AdmissionDecision::Stale { .. } => {}
+                AdmissionDecision::Superseded { .. } => {
+                    report.superseded += 1;
+                    work_mutated = true;
+                    if let Some(attempt_id) = attempts
+                        .supersede(
+                            &key,
+                            work.revision,
+                            kiln_core::implementation::SupersessionRule::AbortActive,
+                            now_ms,
+                        )
+                        .map_err(diagnostic)?
+                    {
+                        attempts_mutated = true;
+                        let is_unknown = attempts.get(&attempt_id).is_some_and(|attempt| {
+                            attempt.failure
+                                == Some(kiln_core::implementation::FailureClass::Unknown)
+                        });
+                        superseded_attempts.push((attempt_id, is_unknown));
+                    }
+                }
+            }
+        }
+
+        let referenced_work: std::collections::BTreeSet<(ContentId, u64)> = attempts
+            .attempts()
+            .map(|attempt| (attempt.work_identity.clone(), attempt.work_revision))
+            .collect();
+        let retired = ledger.retire_missing_cairn_work(repository, &active_keys, &referenced_work);
+        report.retired = retired.len();
+        if !retired.is_empty() {
+            work_mutated = true;
+        }
+
+        if work_mutated {
+            save(&transaction, WORK_KIND, work_version, &ledger)?;
+        }
+        if attempts_mutated {
+            save(&transaction, ATTEMPT_KIND, attempt_version, &attempts)?;
+        }
+        transaction.commit().map_err(text)?;
+
+        for (attempt_id, is_unknown) in superseded_attempts {
+            grant_issuance::fence_or_revoke_for_attempt(
+                &self.database,
+                &attempt_id,
+                is_unknown,
+                now_ms,
+            )?;
+        }
+        Ok(report)
+    }
+
+    /// Compact redundant `WorkLedger.superseded` entries while preserving every
+    /// `(work_identity, work_revision)` referenced by any retained attempt, save
+    /// only if changed, and run SQLite `VACUUM` to reclaim disk space.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when the ledger cannot be loaded, saved, or vacuumed.
+    pub fn compact_work_ledger(&mut self) -> Result<CompactionReport, String> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        let (mut work, work_version) = load::<WorkLedger>(&transaction, WORK_KIND)?;
+        let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
+        let referenced_work: std::collections::BTreeSet<(ContentId, u64)> = attempts
+            .attempts()
+            .map(|attempt| (attempt.work_identity.clone(), attempt.work_revision))
+            .collect();
+        let before_superseded = work.superseded().len();
+        let removed = work.compact_superseded(&referenced_work);
+        let after_superseded = work.superseded().len();
+        if removed > 0 {
+            save(&transaction, WORK_KIND, work_version, &work)?;
+        }
+        transaction.commit().map_err(text)?;
+        self.connection.execute_batch("VACUUM").map_err(text)?;
+        Ok(CompactionReport {
+            before_superseded,
+            after_superseded,
+            removed,
+            vacuumed: true,
+        })
+    }
+
     /// Transactional currentness observation, not a physical resource grant.
     /// A caller must separately reserve its effect before external transport.
     pub fn authorize_current(
@@ -715,7 +909,7 @@ impl Implementer {
         fence: u64,
         now_ms: u64,
     ) -> Result<ImplementationAttempt, String> {
-        self.with_ledgers(|_, attempts| {
+        self.with_attempt_ledger_read(|attempts| {
             if !attempts.is_current(identity, fence, now_ms) {
                 return Err(kiln_core::types::Diagnostic::new(
                     "implementation_fence_stale",
@@ -743,7 +937,7 @@ impl Implementer {
         fence: u64,
         now_ms: u64,
     ) -> Result<ImplementationWork, String> {
-        self.with_ledgers(|work, attempts| {
+        self.with_ledgers_read(|work, attempts| {
             let refusal = || kiln_core::types::Diagnostic::new(
                 "implementation_frozen_work_stale", "attempt.work",
                 "frozen work requires a current active claim and explicit finish-active lineage",
@@ -776,7 +970,9 @@ impl Implementer {
         fence: u64,
         termination: &kiln_core::types::ExternalRef,
     ) -> Result<(), String> {
-        self.with_ledgers(|_, attempts| attempts.reconcile_unknown(identity, fence, termination))?;
+        self.with_attempt_ledger(|attempts| {
+            attempts.reconcile_unknown(identity, fence, termination)
+        })?;
         grant_issuance::resolve_unknown_for_attempt(&self.database, identity, termination)
     }
 
@@ -1041,7 +1237,8 @@ impl Implementer {
     ) -> Result<ClaimSelection, String> {
         let lease = lease_ms.to_string();
         let selection = self.with_claim_ledgers(|ledger, attempts, governed, authority, profile| {
-            attempts.expire(now_ms)?;
+            let expired = attempts.expire(now_ms)?;
+            let mut attempts_mutated = !expired.is_empty();
             let mut deferred = Vec::new();
             for row in ledger.ranked() {
                 let Some(work) = ledger
@@ -1081,10 +1278,14 @@ impl Implementer {
                             &[&lease],
                             now_ms,
                         )?;
-                        return Ok(ClaimSelection {
-                            attempt: Some(attempt),
-                            deferred,
-                        });
+                        attempts_mutated = true;
+                        return Ok((
+                            ClaimSelection {
+                                attempt: Some(attempt),
+                                deferred,
+                            },
+                            attempts_mutated,
+                        ));
                     }
                     Err(error)
                         if matches!(
@@ -1097,10 +1298,13 @@ impl Implementer {
                     Err(error) => return Err(error),
                 }
             }
-            Ok(ClaimSelection {
-                attempt: None,
-                deferred,
-            })
+            Ok((
+                ClaimSelection {
+                    attempt: None,
+                    deferred,
+                },
+                attempts_mutated,
+            ))
         })?;
         if selection.attempt.is_some() {
             self.mirror_reconcile(now_ms);
@@ -1115,7 +1319,7 @@ impl Implementer {
     pub fn swarm_snapshots(
         &mut self,
     ) -> Result<Vec<kiln_core::implementation::swarm::AttemptSnapshot>, String> {
-        self.with_ledgers(|ledger, attempts| {
+        self.with_ledgers_read(|ledger, attempts| {
             let mut snapshots = Vec::new();
             for attempt in attempts.attempts() {
                 let Some(work) = ledger.current().find(|work| {
@@ -1168,7 +1372,7 @@ impl Implementer {
         )?;
         let currentness = self.attempt_currentness(identity, fence, now_ms);
         self.authorize_and_revalidate(&request, currentness, now_ms)?;
-        self.with_ledgers(|_, attempts| attempts.renew(identity, fence, now_ms, lease_ms))
+        self.with_attempt_ledger(|attempts| attempts.renew(identity, fence, now_ms, lease_ms))
     }
 
     // r[impl kiln.implementation.authority.dispatch]
@@ -1276,18 +1480,20 @@ impl Implementer {
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<ImplementationDispatchPlan>, String> {
-        self.with_ledgers(|_, attempts| Ok(attempts.dispatch_plan(identity).cloned()))
+        self.with_attempt_ledger_read(|attempts| Ok(attempts.dispatch_plan(identity).cloned()))
     }
 
     pub fn dispatch_requires_recovery(&mut self, identity: &ContentId) -> Result<bool, String> {
-        self.with_ledgers(|_, attempts| Ok(attempts.dispatch_requires_recovery(identity)))
+        self.with_attempt_ledger_read(|attempts| Ok(attempts.dispatch_requires_recovery(identity)))
     }
 
     pub fn dispatch_reservation(
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<DispatchReservation>, String> {
-        self.with_ledgers(|_, attempts| Ok(attempts.dispatch_reservation(identity).cloned()))
+        self.with_attempt_ledger_read(|attempts| {
+            Ok(attempts.dispatch_reservation(identity).cloned())
+        })
     }
 
     // r[impl kiln.implementation.authority.dispatch]
@@ -1364,7 +1570,7 @@ impl Implementer {
         )?;
         let currentness = self.attempt_currentness(identity, fence, now_ms);
         self.authorize_and_revalidate(&request, currentness, now_ms)?;
-        self.with_ledgers(|_, attempts| {
+        self.with_attempt_ledger(|attempts| {
             attempts.reconcile_dispatch(identity, fence, now_ms, observed)
         })
     }
@@ -1398,7 +1604,7 @@ impl Implementer {
         usage: AttemptUsage,
         traces: Vec<kiln_core::types::ExternalRef>,
     ) -> Result<AttemptMetrics, String> {
-        self.with_ledgers(|_, attempts| {
+        self.with_attempt_ledger_read(|attempts| {
             attempts.observe_metrics(identity, fence, now_ms, usage, traces)
         })
     }
@@ -1411,13 +1617,13 @@ impl Implementer {
         usage: AttemptUsage,
         traces: Vec<kiln_core::types::ExternalRef>,
     ) -> Result<AttemptMetrics, String> {
-        self.with_ledgers(|_, attempts| {
+        self.with_attempt_ledger(|attempts| {
             attempts.record_metrics(identity, fence, now_ms, usage, traces)
         })
     }
 
     pub fn metrics(&mut self, identity: &ContentId) -> Result<Option<AttemptMetrics>, String> {
-        self.with_ledgers(|_, attempts| Ok(attempts.metrics(identity).cloned()))
+        self.with_attempt_ledger_read(|attempts| Ok(attempts.metrics(identity).cloned()))
     }
 
     /// Observe a claim-time window without rewriting ledgers or row versions.
@@ -1441,7 +1647,7 @@ impl Implementer {
         fence: u64,
         observation: &WorkerObservation,
     ) -> Result<(), String> {
-        self.with_ledgers(|_, attempts| {
+        self.with_attempt_ledger(|attempts| {
             attempts.record_worker_observation(identity, fence, observation)
         })
     }
@@ -1453,7 +1659,7 @@ impl Implementer {
         fence: u64,
         outcome: VerificationOutcome,
     ) -> Result<(), String> {
-        self.with_ledgers(|_, attempts| {
+        self.with_attempt_ledger(|attempts| {
             attempts.record_verification_outcome(identity, fence, outcome)
         })
     }
@@ -1479,7 +1685,7 @@ impl Implementer {
         )?;
         let currentness = self.attempt_currentness(identity, fence, now_ms);
         self.authorize_and_revalidate(&request, currentness, now_ms)?;
-        self.with_ledgers(|_, attempts| {
+        self.with_attempt_ledger(|attempts| {
             attempts.admit_candidate_handoff(work, identity, fence, now_ms, handoff)
         })
     }
@@ -1519,7 +1725,6 @@ impl Implementer {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(text)?;
-        let (work_ledger, work_version) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (mut attempts, attempt_version) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         if stack_publication::has_retained_stack_plan(&transaction, identity)? {
             return Err("single-PR publication conflicts with retained stack publication".into());
@@ -1527,7 +1732,6 @@ impl Implementer {
         let result = attempts
             .prepare_publication(work, identity, fence, handoff, verification, plan)
             .map_err(diagnostic)?;
-        save(&transaction, WORK_KIND, work_version, &work_ledger)?;
         save(&transaction, ATTEMPT_KIND, attempt_version, &attempts)?;
         transaction.commit().map_err(text)?;
         Ok(result)
@@ -1537,7 +1741,7 @@ impl Implementer {
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<PublicationRecord>, String> {
-        self.with_ledgers(|_, attempts| Ok(attempts.publication_record(identity).cloned()))
+        self.with_attempt_ledger_read(|attempts| Ok(attempts.publication_record(identity).cloned()))
     }
 
     pub fn record_integration(
@@ -1570,14 +1774,18 @@ impl Implementer {
         )?;
         let currentness = self.attempt_currentness(identity, fence, now_ms);
         self.authorize_and_revalidate(&request, currentness, now_ms)?;
-        self.with_ledgers(|_, attempts| attempts.record_integration(work, identity, fence, receipt))
+        self.with_attempt_ledger(|attempts| {
+            attempts.record_integration(work, identity, fence, receipt)
+        })
     }
 
     pub fn integration_receipt(
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<IntegrationReceipt>, String> {
-        self.with_ledgers(|_, attempts| Ok(attempts.integration_receipt(identity).cloned()))
+        self.with_attempt_ledger_read(|attempts| {
+            Ok(attempts.integration_receipt(identity).cloned())
+        })
     }
 
     pub fn record_source_status(
@@ -1610,7 +1818,7 @@ impl Implementer {
         )?;
         let currentness = self.attempt_currentness(identity, fence, now_ms);
         self.authorize_and_revalidate(&request, currentness, now_ms)?;
-        self.with_ledgers(|_, attempts| {
+        self.with_attempt_ledger(|attempts| {
             attempts.record_source_status(work, identity, fence, plan, receipt)
         })
     }
@@ -1619,7 +1827,9 @@ impl Implementer {
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<SourceStatusReceipt>, String> {
-        self.with_ledgers(|_, attempts| Ok(attempts.source_status_receipt(identity).cloned()))
+        self.with_attempt_ledger_read(|attempts| {
+            Ok(attempts.source_status_receipt(identity).cloned())
+        })
     }
 
     pub fn record_branch_published(
@@ -1649,7 +1859,7 @@ impl Implementer {
         )?;
         let currentness = self.attempt_currentness(identity, fence, now_ms);
         self.authorize_and_revalidate(&request, currentness, now_ms)?;
-        self.with_ledgers(|_, attempts| {
+        self.with_attempt_ledger(|attempts| {
             attempts.record_branch_published(identity, fence, remote_head)
         })
     }
@@ -1682,7 +1892,7 @@ impl Implementer {
         )?;
         let currentness = self.attempt_currentness(identity, fence, now_ms);
         self.authorize_and_revalidate(&request, currentness, now_ms)?;
-        self.with_ledgers(|_, attempts| {
+        self.with_attempt_ledger(|attempts| {
             attempts.record_pull_request_published(identity, fence, pull_request, head)
         })
     }
@@ -1713,7 +1923,7 @@ impl Implementer {
         )?;
         let currentness = self.attempt_currentness(identity, fence, now_ms);
         self.authorize_and_revalidate(&request, currentness, now_ms)?;
-        let result = self.with_ledgers(|_, attempts| {
+        let result = self.with_attempt_ledger(|attempts| {
             attempts.record_verification(work, identity, fence, now_ms, handoff, verification)
         });
         if result.is_ok() {
@@ -1726,14 +1936,16 @@ impl Implementer {
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<CandidateVerification>, String> {
-        self.with_ledgers(|_, attempts| Ok(attempts.verification_receipt(identity).cloned()))
+        self.with_attempt_ledger_read(|attempts| {
+            Ok(attempts.verification_receipt(identity).cloned())
+        })
     }
 
     pub fn candidate_handoff(
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<CandidateHandoff>, String> {
-        self.with_ledgers(|_, attempts| Ok(attempts.candidate_handoff(identity).cloned()))
+        self.with_attempt_ledger_read(|attempts| Ok(attempts.candidate_handoff(identity).cloned()))
     }
 
     pub fn produce_candidate(
@@ -1743,7 +1955,7 @@ impl Implementer {
         now_ms: u64,
         candidate: &kiln_core::types::ExternalRef,
     ) -> Result<(), String> {
-        self.with_ledgers(|_, attempts| {
+        self.with_attempt_ledger(|attempts| {
             attempts.produce_candidate(identity, fence, now_ms, candidate)
         })
     }
@@ -1754,7 +1966,7 @@ impl Implementer {
         fence: u64,
         now_ms: u64,
     ) -> Result<(), String> {
-        self.with_ledgers(|_, attempts| attempts.begin_verification(identity, fence, now_ms))
+        self.with_attempt_ledger(|attempts| attempts.begin_verification(identity, fence, now_ms))
     }
 
     pub fn fail(
@@ -1765,8 +1977,8 @@ impl Implementer {
         class: kiln_core::implementation::FailureClass,
         cause: &str,
     ) -> Result<(), String> {
-        let result =
-            self.with_ledgers(|_, attempts| attempts.fail(identity, fence, now_ms, class, cause));
+        let result = self
+            .with_attempt_ledger(|attempts| attempts.fail(identity, fence, now_ms, class, cause));
         if result.is_ok() {
             grant_issuance::fence_or_revoke_for_attempt(
                 &self.database,
@@ -1787,7 +1999,7 @@ impl Implementer {
         cause: &str,
     ) -> Result<(), String> {
         let result =
-            self.with_ledgers(|_, attempts| attempts.block(identity, fence, now_ms, cause));
+            self.with_attempt_ledger(|attempts| attempts.block(identity, fence, now_ms, cause));
         if result.is_ok() {
             grant_issuance::fence_or_revoke_for_attempt(&self.database, identity, false, now_ms)?;
             self.mirror_reconcile(now_ms);
@@ -1826,7 +2038,7 @@ impl Implementer {
         rule: kiln_core::implementation::SupersessionRule,
         now_ms: u64,
     ) -> Result<Option<ContentId>, String> {
-        let (superseded, is_unknown) = self.with_ledgers(|_, attempts| {
+        let (superseded, is_unknown) = self.with_attempt_ledger(|attempts| {
             let superseded = attempts.supersede(canonical_key, new_revision, rule, now_ms)?;
             let is_unknown = superseded.as_ref().is_some_and(|attempt_id| {
                 attempts.get(attempt_id).is_some_and(|a| {
@@ -1852,7 +2064,7 @@ impl Implementer {
     /// Expire ended leases and return the active/reconciliation set.
     // r[impl kiln.implementation.recovery]
     pub fn recover(&mut self, now_ms: u64) -> Result<Recovery, String> {
-        let (recovery, expired_statuses) = self.with_ledgers(|_, attempts| {
+        let (recovery, expired_statuses) = self.with_attempt_ledger(|attempts| {
             let expired = attempts.expire(now_ms)?;
             let statuses: Vec<(ContentId, bool)> = expired
                 .iter()
@@ -1883,30 +2095,30 @@ impl Implementer {
     }
 
     pub fn work(&mut self) -> Result<WorkLedger, String> {
-        self.with_ledgers(|ledger, _| Ok(ledger.clone()))
+        self.with_work_ledger_read(|ledger| Ok(ledger.clone()))
     }
 
     pub fn attempts(&mut self) -> Result<AttemptLedger, String> {
-        self.with_ledgers(|_, attempts| Ok(attempts.clone()))
+        self.with_attempt_ledger_read(|attempts| Ok(attempts.clone()))
     }
 
     pub fn attempt(
         &mut self,
         identity: &ContentId,
     ) -> Result<Option<ImplementationAttempt>, String> {
-        self.with_ledgers(|_, attempts| Ok(attempts.get(identity).cloned()))
+        self.with_attempt_ledger_read(|attempts| Ok(attempts.get(identity).cloned()))
     }
 
     /// Apply one plan-review command in the work-ledger transaction (#93).
     /// Acceptance only records a decision; a claim still needs ready work.
     // r[impl kiln.implementation.plan_review]
     pub fn plan_review(&mut self, command: &PlanReviewCommand) -> Result<PlanReviewResult, String> {
-        self.with_ledgers(|ledger, _| ledger.apply_plan_review(command))
+        self.with_work_ledger(|ledger| ledger.apply_plan_review(command))
     }
 
     /// Feedback on the latest plan of one exact work version, for its author.
     pub fn plan_feedback(&mut self, work: &ContentId) -> Result<PlanFeedback, String> {
-        self.with_ledgers(|ledger, _| ledger.plan_feedback(work))
+        self.with_work_ledger_read(|ledger| ledger.plan_feedback(work))
     }
 
     /// Insert or update one minted API token record in `fleet_api_tokens`.
@@ -2236,45 +2448,102 @@ impl Implementer {
         })
     }
 
-    fn with_ledgers<T>(
+    pub(crate) fn with_attempt_ledger<T>(
         &mut self,
-        apply: impl FnOnce(
-            &mut WorkLedger,
-            &mut AttemptLedger,
-        ) -> Result<T, kiln_core::types::Diagnostic>,
+        apply: impl FnOnce(&mut AttemptLedger) -> Result<T, kiln_core::types::Diagnostic>,
     ) -> Result<T, String> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(text)?;
-        let (mut work, work_version) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (mut attempts, attempt_version) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
-        let result = apply(&mut work, &mut attempts)
-            .map_err(|error| format!("{}: {}", error.code, error.message))?;
-        save(&transaction, WORK_KIND, work_version, &work)?;
+        let result =
+            apply(&mut attempts).map_err(|error| format!("{}: {}", error.code, error.message))?;
         save(&transaction, ATTEMPT_KIND, attempt_version, &attempts)?;
         transaction.commit().map_err(text)?;
         Ok(result)
     }
 
-    /// `with_ledgers` plus whether a host-owner admission policy governs every
-    /// claim, read in the same immediate transaction that writes the claim,
-    /// and the selected authority that admits the claim before it commits.
-    fn with_claim_ledgers<T>(
+    fn with_attempt_ledger_read<T>(
         &mut self,
-        apply: impl FnOnce(
-            &mut WorkLedger,
-            &mut AttemptLedger,
-            bool,
-            &mut Option<Box<dyn ProtectedAuthority>>,
-            &AuthoritySelection,
-        ) -> Result<T, kiln_core::types::Diagnostic>,
+        apply: impl FnOnce(&AttemptLedger) -> Result<T, kiln_core::types::Diagnostic>,
+    ) -> Result<T, String> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
+        let result =
+            apply(&attempts).map_err(|error| format!("{}: {}", error.code, error.message))?;
+        transaction.commit().map_err(text)?;
+        Ok(result)
+    }
+
+    fn with_work_ledger<T>(
+        &mut self,
+        apply: impl FnOnce(&mut WorkLedger) -> Result<T, kiln_core::types::Diagnostic>,
     ) -> Result<T, String> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(text)?;
         let (mut work, work_version) = load::<WorkLedger>(&transaction, WORK_KIND)?;
+        let result =
+            apply(&mut work).map_err(|error| format!("{}: {}", error.code, error.message))?;
+        save(&transaction, WORK_KIND, work_version, &work)?;
+        transaction.commit().map_err(text)?;
+        Ok(result)
+    }
+
+    fn with_work_ledger_read<T>(
+        &mut self,
+        apply: impl FnOnce(&WorkLedger) -> Result<T, kiln_core::types::Diagnostic>,
+    ) -> Result<T, String> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
+        let result = apply(&work).map_err(|error| format!("{}: {}", error.code, error.message))?;
+        transaction.commit().map_err(text)?;
+        Ok(result)
+    }
+
+    fn with_ledgers_read<T>(
+        &mut self,
+        apply: impl FnOnce(&WorkLedger, &AttemptLedger) -> Result<T, kiln_core::types::Diagnostic>,
+    ) -> Result<T, String> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
+        let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
+        let result = apply(&work, &attempts)
+            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+        transaction.commit().map_err(text)?;
+        Ok(result)
+    }
+
+    /// Read-only work ledger plus mutable attempt ledger, whether a host-owner
+    /// admission policy governs every claim, and the selected authority that
+    /// admits the claim before it commits. Never serializes or saves `work`,
+    /// and saves `attempts` only when the closure reports a mutation.
+    fn with_claim_ledgers<T>(
+        &mut self,
+        apply: impl FnOnce(
+            &WorkLedger,
+            &mut AttemptLedger,
+            bool,
+            &mut Option<Box<dyn ProtectedAuthority>>,
+            &AuthoritySelection,
+        ) -> Result<(T, bool), kiln_core::types::Diagnostic>,
+    ) -> Result<T, String> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (mut attempts, attempt_version) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         let (admission, _) = load::<kiln_core::fair_admission::AdmissionLedger>(
             &transaction,
@@ -2282,24 +2551,26 @@ impl Implementer {
         )?;
         let governed = kiln_core::fair_admission::host_owner_governed(&admission)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
-        let result = apply(
-            &mut work,
+        let (result, attempts_mutated) = apply(
+            &work,
             &mut attempts,
             governed,
             &mut self.authority,
             &self.authority_profile,
         )
         .map_err(|error| format!("{}: {}", error.code, error.message))?;
-        save(&transaction, WORK_KIND, work_version, &work)?;
-        save(&transaction, ATTEMPT_KIND, attempt_version, &attempts)?;
+        if attempts_mutated {
+            save(&transaction, ATTEMPT_KIND, attempt_version, &attempts)?;
+        }
         transaction.commit().map_err(text)?;
         Ok(result)
     }
 
-    /// `with_ledgers` plus a [`authority_bridge::DispatchGate`] over the
-    /// selected authority and the recorded launches, read in the same
-    /// transaction. `persist` saves the ledgers after `apply` succeeds; an
-    /// error from `apply`, including an authority denial, saves nothing.
+    /// Read-only work ledger plus mutable attempt ledger and a
+    /// [`authority_bridge::DispatchGate`] over the selected authority and the
+    /// recorded launches, read in the same transaction. `persist` saves
+    /// `attempts` after `apply` succeeds (never `work`, which is read-only);
+    /// an error from `apply`, including an authority denial, saves nothing.
     /// Without `persist` the transaction is read-only and its ledger copies
     /// are discarded.
     fn with_dispatch_ledgers<T>(
@@ -2307,7 +2578,7 @@ impl Implementer {
         now_ms: u64,
         persist: bool,
         apply: impl FnOnce(
-            &mut WorkLedger,
+            &WorkLedger,
             &mut AttemptLedger,
             &mut authority_bridge::DispatchGate<'_>,
         ) -> Result<T, String>,
@@ -2321,7 +2592,7 @@ impl Implementer {
             .connection
             .transaction_with_behavior(behavior)
             .map_err(text)?;
-        let (mut work, work_version) = load::<WorkLedger>(&transaction, WORK_KIND)?;
+        let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (mut attempts, attempt_version) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         let (launches, _) = load::<kiln_core::implementation::TransportLaunches>(
             &transaction,
@@ -2334,9 +2605,8 @@ impl Implementer {
             launches: &launches,
             now_ms,
         };
-        let result = apply(&mut work, &mut attempts, &mut gate)?;
+        let result = apply(&work, &mut attempts, &mut gate)?;
         if persist {
-            save(&transaction, WORK_KIND, work_version, &work)?;
             save(&transaction, ATTEMPT_KIND, attempt_version, &attempts)?;
         }
         transaction.commit().map_err(text)?;

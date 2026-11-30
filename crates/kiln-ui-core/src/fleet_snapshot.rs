@@ -159,13 +159,33 @@ pub struct WorkSnapshot {
     pub priority: u64,
     pub blocked: bool,
     pub interactive: bool,
+    #[serde(default)]
+    pub exhausted: bool,
+    #[serde(default)]
+    pub attempt_count: u32,
+    #[serde(default)]
+    pub dispatch_target: String,
+    #[serde(default)]
+    pub deferral_reason: Option<String>,
+    #[serde(default)]
+    pub permitted_paths: Vec<String>,
+    #[serde(default)]
+    pub source_kind: String,
 }
 
 impl WorkSnapshot {
-    /// Returns `true` when `filter` matches this work item's repository or title.
+    /// Returns `true` when `filter` matches this work item's repository, title,
+    /// dispatch target, source kind, or deferral reason.
     #[must_use]
     pub fn matches(&self, filter: &str) -> bool {
-        matches_filter(&self.repository, filter) || matches_filter(&self.title, filter)
+        matches_filter(&self.repository, filter)
+            || matches_filter(&self.title, filter)
+            || matches_filter(&self.dispatch_target, filter)
+            || matches_filter(&self.source_kind, filter)
+            || self
+                .deferral_reason
+                .as_deref()
+                .is_some_and(|reason| matches_filter(reason, filter))
     }
 }
 
@@ -203,6 +223,12 @@ pub struct CockpitSnapshot {
     pub head_rv: u64,
     #[serde(default)]
     pub finalizers: Vec<FinalizerSnapshot>,
+    #[serde(default)]
+    pub work_ready_unclaimed: u32,
+    #[serde(default)]
+    pub work_total_ranked: u32,
+    #[serde(default)]
+    pub work_truncated: bool,
 }
 
 impl CockpitSnapshot {
@@ -429,10 +455,10 @@ pub fn parse_unified_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<Coc
         .get("claims")
         .map(parse_claims_from_value)
         .unwrap_or_default();
-    let work = value
-        .get("work")
-        .map(parse_work_from_value)
-        .unwrap_or_default();
+    let work_val = value.get("work");
+    let work = work_val.map(parse_work_from_value).unwrap_or_default();
+    let (work_ready_unclaimed, work_total_ranked, work_truncated) =
+        work_val.map_or((0, 0, false), parse_work_summary_from_value);
     let finalizers = parse_finalizers_from_value(&value);
     let head_rv = value
         .get("head_rv")
@@ -448,6 +474,9 @@ pub fn parse_unified_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<Coc
         observed_at_ms,
         head_rv,
         finalizers,
+        work_ready_unclaimed,
+        work_total_ranked,
+        work_truncated,
     })
 }
 
@@ -503,6 +532,39 @@ pub fn parse_claims_json(raw: &str) -> Vec<ClaimSnapshot> {
     parse_claims_from_value(&value)
 }
 
+fn parse_work_summary_from_value(value: &JsonValue) -> (u32, u32, bool) {
+    let ready_unclaimed = value
+        .get("ready_unclaimed")
+        .and_then(JsonValue::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let total_ranked = value
+        .get("total_ranked")
+        .and_then(JsonValue::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or_else(|| {
+            value
+                .get("ranked")
+                .and_then(JsonValue::as_array)
+                .and_then(|arr| u32::try_from(arr.len()).ok())
+                .unwrap_or(0)
+        });
+    let truncated = value
+        .get("truncated")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    (ready_unclaimed, total_ranked, truncated)
+}
+
+/// Parse `/v1/work` summary counts `(ready_unclaimed, total_ranked, truncated)`.
+#[must_use]
+pub fn parse_work_summary_json(raw: &str) -> (u32, u32, bool) {
+    let Ok(value) = parse_json(raw) else {
+        return (0, 0, false);
+    };
+    parse_work_summary_from_value(&value)
+}
+
 fn parse_work_from_value(value: &JsonValue) -> Vec<WorkSnapshot> {
     let mut out = Vec::new();
     for (key, blocked) in [("ranked", false), ("blocked", true)] {
@@ -526,12 +588,59 @@ fn parse_work_from_value(value: &JsonValue) -> Vec<WorkSnapshot> {
                     .get("interactive")
                     .and_then(JsonValue::as_bool)
                     .unwrap_or(false);
+                let exhausted = w
+                    .get("exhausted")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let attempt_count = w
+                    .get("attempt_count")
+                    .and_then(JsonValue::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0);
+                let dispatch_target = w
+                    .get("dispatch_target")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let deferral_reason = w
+                    .get("deferral_reason")
+                    .and_then(JsonValue::as_str)
+                    .map(ToString::to_string);
+                let permitted_paths = w
+                    .get("permitted_paths")
+                    .and_then(JsonValue::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(JsonValue::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let source_kind = w
+                    .get("source_kind")
+                    .and_then(JsonValue::as_str)
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        w.get("sources")
+                            .and_then(JsonValue::as_array)
+                            .and_then(|arr| arr.first())
+                            .and_then(|src| src.get("kind"))
+                            .and_then(JsonValue::as_str)
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_default();
                 out.push(WorkSnapshot {
                     repository,
                     title,
                     priority,
                     blocked,
                     interactive,
+                    exhausted,
+                    attempt_count,
+                    dispatch_target,
+                    deferral_reason,
+                    permitted_paths,
+                    source_kind,
                 });
             }
         }
@@ -1034,6 +1143,7 @@ mod tests {
                     priority: 2,
                     blocked: false,
                     interactive: true,
+                    ..WorkSnapshot::default()
                 },
                 WorkSnapshot {
                     repository: "repo".into(),
@@ -1041,6 +1151,7 @@ mod tests {
                     priority: 0,
                     blocked: true,
                     interactive: false,
+                    ..WorkSnapshot::default()
                 },
             ]
         );
@@ -1141,6 +1252,7 @@ mod tests {
             observed_at_ms: 100,
             head_rv: 0,
             finalizers: Vec::new(),
+            ..CockpitSnapshot::default()
         };
 
         assert_eq!(snap.filtered_machines("ASPEN").len(), 1);
@@ -1207,5 +1319,141 @@ mod tests {
         let stale = parse_watch_json(watch_410).unwrap_or_else(|| unreachable!());
         assert!(stale.resync_required);
         assert_eq!(stale.head_rv, 99);
+    }
+
+    #[test]
+    fn parses_rich_and_legacy_work_and_snapshot_payloads_safely() {
+        // Positive: rich /v1/work payload populates all additive fields.
+        let rich_work = r#"{
+            "ready_unclaimed": 1,
+            "total_ranked": 120,
+            "total_blocked": 2,
+            "truncated": true,
+            "ranked": [
+                {
+                    "repository": "onixresearch/kiln",
+                    "title": "greet-by-name",
+                    "priority": 10,
+                    "interactive": true,
+                    "exhausted": true,
+                    "attempt_count": 2,
+                    "dispatch_target": "fleet",
+                    "deferral_reason": "attempt budget exhausted",
+                    "permitted_paths": ["src/main.rs", "tests/"],
+                    "sources": [{ "kind": "cairn_task", "native_id": "greet-by-name" }]
+                },
+                {
+                    "repository": "onixresearch/lattice",
+                    "title": "background-sweep",
+                    "priority": 30,
+                    "interactive": false,
+                    "exhausted": false,
+                    "attempt_count": 0,
+                    "dispatch_target": "lattice",
+                    "deferral_reason": "work does not permit interactive_agent; left for Lattice",
+                    "permitted_paths": ["docs/"],
+                    "source_kind": "github_issue"
+                }
+            ],
+            "blocked": []
+        }"#;
+        let parsed = parse_work_json(rich_work);
+        assert_eq!(parsed.len(), 2);
+        let first = parsed.first().unwrap_or_else(|| unreachable!());
+        assert!(first.exhausted);
+        assert_eq!(first.attempt_count, 2);
+        assert_eq!(first.dispatch_target, "fleet");
+        assert_eq!(
+            first.deferral_reason.as_deref(),
+            Some("attempt budget exhausted")
+        );
+        assert_eq!(
+            first.permitted_paths,
+            vec!["src/main.rs".to_string(), "tests/".to_string()]
+        );
+        assert_eq!(first.source_kind, "cairn_task");
+        assert!(first.matches("exhausted"));
+        assert!(first.matches("fleet"));
+        assert!(first.matches("cairn_task"));
+
+        let second = parsed.get(1).unwrap_or_else(|| unreachable!());
+        assert!(!second.exhausted);
+        assert_eq!(second.dispatch_target, "lattice");
+        assert_eq!(second.source_kind, "github_issue");
+        assert!(second.matches("lattice"));
+
+        assert_eq!(parse_work_summary_json(rich_work), (1, 120, true));
+
+        // Positive: unified /v1/snapshot propagates work summary counters.
+        let unified_rich = format!(
+            r#"{{
+                "head_rv": 42,
+                "machines": {{ "machines": [] }},
+                "claims": {{ "claims": [] }},
+                "work": {rich_work}
+            }}"#
+        );
+        let snap = parse_unified_snapshot_json(&unified_rich, 999)
+            .unwrap_or_else(|| unreachable!("rich unified snapshot should parse"));
+        assert_eq!(snap.work_ready_unclaimed, 1);
+        assert_eq!(snap.work_total_ranked, 120);
+        assert!(snap.work_truncated);
+        assert_eq!(snap.work.len(), 2);
+
+        // Positive: legacy /v1/snapshot without new fields defaults cleanly.
+        let unified_legacy = r#"{
+            "head_rv": 5,
+            "machines": { "machines": [] },
+            "claims": { "claims": [] },
+            "work": {
+                "ready_unclaimed": 1,
+                "ranked": [{ "repository": "kiln", "title": "old-item", "priority": 5, "interactive": true }],
+                "blocked": []
+            }
+        }"#;
+        let legacy_snap = parse_unified_snapshot_json(unified_legacy, 100)
+            .unwrap_or_else(|| unreachable!("legacy unified snapshot should parse"));
+        assert_eq!(legacy_snap.work_ready_unclaimed, 1);
+        assert_eq!(legacy_snap.work_total_ranked, 1);
+        assert!(!legacy_snap.work_truncated);
+        let legacy_item = legacy_snap.work.first().unwrap_or_else(|| unreachable!());
+        assert!(!legacy_item.exhausted);
+        assert_eq!(legacy_item.attempt_count, 0);
+        assert_eq!(legacy_item.dispatch_target, "");
+        assert_eq!(legacy_item.deferral_reason, None);
+        assert!(legacy_item.permitted_paths.is_empty());
+        assert_eq!(legacy_item.source_kind, "");
+
+        // Negative: wrong field types fail safe to defaults without panicking or dropping valid siblings.
+        let malformed_fields = r#"{
+            "ready_unclaimed": "not-a-number",
+            "total_ranked": -10,
+            "truncated": "yes",
+            "ranked": [
+                {
+                    "repository": "kiln",
+                    "title": "bad-types",
+                    "priority": 1,
+                    "interactive": "true",
+                    "exhausted": 123,
+                    "attempt_count": -5,
+                    "dispatch_target": 99,
+                    "deferral_reason": false,
+                    "permitted_paths": ["ok", 42, null],
+                    "sources": "wrong"
+                }
+            ]
+        }"#;
+        assert_eq!(parse_work_summary_json(malformed_fields), (0, 1, false));
+        let bad_parsed = parse_work_json(malformed_fields);
+        assert_eq!(bad_parsed.len(), 1);
+        let item = bad_parsed.first().unwrap_or_else(|| unreachable!());
+        assert!(!item.interactive);
+        assert!(!item.exhausted);
+        assert_eq!(item.attempt_count, 0);
+        assert_eq!(item.dispatch_target, "");
+        assert_eq!(item.deferral_reason, None);
+        assert_eq!(item.permitted_paths, vec!["ok".to_string()]);
+        assert_eq!(item.source_kind, "");
     }
 }

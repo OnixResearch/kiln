@@ -1,4 +1,5 @@
-//! Admit one Cairn implementation-ready snapshot into the durable ledger.
+//! Admit one Cairn implementation-ready snapshot into the durable ledger,
+//! or compact redundant historical entries in an existing ledger.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -14,37 +15,64 @@ fn main() {
     }
 }
 
+struct ParsedArgs {
+    compact: bool,
+    flags: BTreeMap<String, String>,
+}
+
 fn run() -> Result<(), ()> {
-    let flags = match parse_flags(std::env::args().skip(1).collect()) {
-        Ok(flags) => flags,
+    let parsed = match parse_flags(std::env::args().skip(1).collect()) {
+        Ok(parsed) => parsed,
         Err(error) => return fail(&error),
     };
-    let database = match required_path(&flags, "--database") {
+    let database = match required_path(&parsed.flags, "--database") {
         Ok(path) => path,
         Err(error) => return fail(&error),
     };
-    let enrollment_file = match required_path(&flags, "--enrollment") {
+    let enrollment_file = match required_path(&parsed.flags, "--enrollment") {
         Ok(path) => path,
         Err(error) => return fail(&error),
     };
-    let snapshot_file = match required_path(&flags, "--snapshot") {
+    let enrollment: Enrollment = match read_json(&enrollment_file) {
+        Ok(enrollment) => enrollment,
+        Err(error) => return fail(&error),
+    };
+
+    if parsed.compact {
+        for forbidden in ["--snapshot", "--policy", "--sequence"] {
+            if parsed.flags.contains_key(forbidden) {
+                return fail(&format!("{forbidden} cannot be combined with --compact"));
+            }
+        }
+        let mut implementer = match Implementer::open(&database, enrollment) {
+            Ok(implementer) => implementer,
+            Err(error) => return fail(&error),
+        };
+        let report = match implementer.compact_work_ledger() {
+            Ok(report) => report,
+            Err(error) => return fail(&error),
+        };
+        println!(
+            "{{\"mode\":\"compact\",\"before_superseded\":{},\"after_superseded\":{},\"removed\":{},\"vacuumed\":{}}}",
+            report.before_superseded, report.after_superseded, report.removed, report.vacuumed
+        );
+        return Ok(());
+    }
+
+    let snapshot_file = match required_path(&parsed.flags, "--snapshot") {
         Ok(path) => path,
         Err(error) => return fail(&error),
     };
-    let policy_file = match required_path(&flags, "--policy") {
+    let policy_file = match required_path(&parsed.flags, "--policy") {
         Ok(path) => path,
         Err(error) => return fail(&error),
     };
-    let sequence = match flags.get("--sequence") {
+    let sequence = match parsed.flags.get("--sequence") {
         Some(value) => match value.parse::<u64>() {
             Ok(sequence) => sequence,
             Err(_) => return fail("--sequence must be a non-negative integer"),
         },
         None => return fail("--sequence is required"),
-    };
-    let enrollment: Enrollment = match read_json(&enrollment_file) {
-        Ok(enrollment) => enrollment,
-        Err(error) => return fail(&error),
     };
     let policy: CairnImplementationPolicy = match read_json(&policy_file) {
         Ok(policy) => policy,
@@ -58,39 +86,58 @@ fn run() -> Result<(), ()> {
         Ok(admission) => admission,
         Err(error) => return fail(&format!("{error:?}")),
     };
+    let now_ms = match current_unix_ms() {
+        Ok(now_ms) => now_ms,
+        Err(error) => return fail(&error),
+    };
     let mut implementer = match Implementer::open(&database, enrollment) {
         Ok(implementer) => implementer,
         Err(error) => return fail(&error),
     };
-    let mut admitted = 0usize;
-    let mut duplicates = 0usize;
-    let mut superseded = 0usize;
-    for work in &admission.works {
-        match implementer.admit(work, None) {
-            Ok(kiln_core::implementation::AdmissionDecision::Duplicate { .. }) => {
-                duplicates += 1;
-            }
-            Ok(kiln_core::implementation::AdmissionDecision::Superseded { .. }) => {
-                superseded += 1;
-            }
-            Ok(_) => admitted += 1,
-            Err(error) => return fail(&error),
-        }
-    }
+    let report = match implementer.admit_cairn_snapshot_batch(
+        &policy.repository,
+        &admission.outcome,
+        true,
+        &admission.works,
+        now_ms,
+    ) {
+        Ok(report) => report,
+        Err(error) => return fail(&error),
+    };
     println!(
-        "{{\"outcome\":\"{}\",\"selected\":{},\"admitted\":{admitted},\"duplicate\":{duplicates},\"superseded\":{superseded}}}",
+        "{{\"outcome\":\"{}\",\"selected\":{},\"admitted\":{},\"duplicate\":{},\"superseded\":{},\"retired\":{}}}",
         admission.outcome,
-        admission.works.len()
+        admission.works.len(),
+        report.admitted,
+        report.duplicate,
+        report.superseded,
+        report.retired,
     );
     Ok(())
 }
 
-fn parse_flags(values: Vec<String>) -> Result<BTreeMap<String, String>, String> {
+fn current_unix_ms() -> Result<u64, String> {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_millis();
+    u64::try_from(millis).map_err(|error| error.to_string())
+}
+
+fn parse_flags(values: Vec<String>) -> Result<ParsedArgs, String> {
+    let mut compact = false;
     let mut flags = BTreeMap::new();
     let mut values = values.into_iter();
     while let Some(flag) = values.next() {
         if !flag.starts_with("--") {
             return Err(format!("unexpected argument {flag}"));
+        }
+        if flag == "--compact" {
+            if compact {
+                return Err("--compact is repeated".to_string());
+            }
+            compact = true;
+            continue;
         }
         let value = values
             .next()
@@ -99,7 +146,7 @@ fn parse_flags(values: Vec<String>) -> Result<BTreeMap<String, String>, String> 
             return Err(format!("{flag} is repeated"));
         }
     }
-    Ok(flags)
+    Ok(ParsedArgs { compact, flags })
 }
 
 fn required_path(flags: &BTreeMap<String, String>, key: &str) -> Result<PathBuf, String> {

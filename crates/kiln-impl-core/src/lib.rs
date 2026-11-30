@@ -385,6 +385,9 @@ impl WorkLedger {
                 }
             }
             core::cmp::Ordering::Greater => {
+                if existing_identity == identity {
+                    return Ok(AdmissionDecision::Duplicate { identity });
+                }
                 let previous = self.current.insert(key_text, work.clone()).ok_or_else(|| {
                     Diagnostic::new(
                         "implementation_ledger",
@@ -399,6 +402,110 @@ impl WorkLedger {
                 })
             }
         }
+    }
+
+    /// Retire current `cairn_task`-only work items for `repository` whose
+    /// canonical keys are absent from `active_keys`.
+    ///
+    /// Non-Cairn work (including `github_issue`, `cairn_artifact`, or mapped
+    /// multi-source items) and work belonging to other repositories are never
+    /// modified. Retired items whose exact `(identity, revision)` is referenced
+    /// in `referenced_work` are preserved in `superseded` (once) so attempt
+    /// lookups still resolve; unreferenced items are dropped cleanly. Returns
+    /// the canonical keys of all retired items.
+    pub fn retire_missing_cairn_work(
+        &mut self,
+        repository: &str,
+        active_keys: &BTreeSet<String>,
+        referenced_work: &BTreeSet<(ContentId, u64)>,
+    ) -> Vec<ContentId> {
+        let stale_keys: Vec<String> = self
+            .current
+            .iter()
+            .filter(|(key, work)| {
+                work.repository.eq_ignore_ascii_case(repository)
+                    && !work.aliases.is_empty()
+                    && work
+                        .aliases
+                        .iter()
+                        .all(|alias| alias.kind == WorkSourceKind::CairnTask)
+                    && !active_keys.contains(key.as_str())
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut retired = Vec::with_capacity(stale_keys.len());
+        for key_text in stale_keys {
+            let Some(work) = self.current.remove(&key_text) else {
+                continue;
+            };
+            if let Ok(canonical_key) = work
+                .canonical_key()
+                .or_else(|_| ContentId::from_blake3_hex(key_text))
+            {
+                retired.push(canonical_key);
+            }
+            if let Ok(identity) = work.identity()
+                && referenced_work.contains(&(identity.clone(), work.revision))
+            {
+                let already_retained = self.superseded.iter().any(|existing| {
+                    existing.revision == work.revision
+                        && existing.identity().is_ok_and(|id| id == identity)
+                });
+                if !already_retained {
+                    self.superseded.push(work);
+                }
+            }
+        }
+        retired
+    }
+
+    /// Compact `superseded` by removing redundant entries while preserving every
+    /// exact `(work_identity, work_revision)` pair in `referenced_work` (once)
+    /// and at most one copy per unreferenced distinct `identity` whose identity
+    /// differs from `current` for the same canonical key.
+    ///
+    /// Returns the number of entries removed from `superseded`.
+    pub fn compact_superseded(&mut self, referenced_work: &BTreeSet<(ContentId, u64)>) -> usize {
+        let before = self.superseded.len();
+        let current_identities: BTreeMap<String, ContentId> = self
+            .current
+            .iter()
+            .filter_map(|(key, work)| work.identity().ok().map(|id| (key.clone(), id)))
+            .collect();
+        let mut covered_identities = BTreeSet::new();
+        for entry in &self.superseded {
+            if let Ok(identity) = entry.identity()
+                && referenced_work.contains(&(identity.clone(), entry.revision))
+            {
+                covered_identities.insert(identity);
+            }
+        }
+        let mut seen_referenced = BTreeSet::new();
+        let mut retained = Vec::with_capacity(before);
+        for entry in core::mem::take(&mut self.superseded) {
+            let Ok(identity) = entry.identity() else {
+                retained.push(entry);
+                continue;
+            };
+            let Ok(key) = entry.canonical_key() else {
+                retained.push(entry);
+                continue;
+            };
+            if referenced_work.contains(&(identity.clone(), entry.revision)) {
+                if seen_referenced.insert((identity, entry.revision)) {
+                    retained.push(entry);
+                }
+                continue;
+            }
+            if current_identities.get(key.as_str()) == Some(&identity) {
+                continue;
+            }
+            if covered_identities.insert(identity) {
+                retained.push(entry);
+            }
+        }
+        self.superseded = retained;
+        before.saturating_sub(self.superseded.len())
     }
 
     /// Ready work ordered by reviewed priority, then canonical identity.
@@ -1148,5 +1255,203 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn higher_revision_with_identical_content_returns_duplicate_without_growing_superseded() {
+        let mut ledger = WorkLedger::default();
+        let mut candidate = work(vec![source(WorkSourceKind::CairnTask, "demo/task:1", '1')]);
+        let identity = candidate.identity().unwrap_or_else(|_| unreachable!());
+        assert!(matches!(
+            ledger.admit(&candidate, None, &enrollment()),
+            Ok(AdmissionDecision::Admitted { .. })
+        ));
+        for rev in 2..=10 {
+            candidate.revision = rev;
+            assert_eq!(
+                ledger.admit(&candidate, None, &enrollment()),
+                Ok(AdmissionDecision::Duplicate {
+                    identity: identity.clone(),
+                })
+            );
+        }
+        assert_eq!(ledger.current().count(), 1);
+        assert_eq!(
+            ledger.current().next().map(|w| w.revision),
+            Some(1),
+            "original admitted revision remains in current on no-op bumps"
+        );
+        assert!(ledger.superseded().is_empty());
+
+        // Genuinely changed content at higher revision still supersedes.
+        candidate.revision = 11;
+        candidate.title = "Updated title".to_string();
+        let updated_id = candidate.identity().unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            ledger.admit(&candidate, None, &enrollment()),
+            Ok(AdmissionDecision::Superseded {
+                previous: identity,
+                identity: updated_id,
+            })
+        );
+        assert_eq!(ledger.superseded().len(), 1);
+    }
+
+    #[test]
+    fn retire_missing_cairn_work_only_retires_unlisted_cairn_tasks_for_target_repo() {
+        let mut ledger = WorkLedger::default();
+        let mut env = enrollment();
+        env.repositories.insert("onix/other".to_string());
+
+        let active_cairn = work(vec![source(
+            WorkSourceKind::CairnTask,
+            "active/task:1",
+            '1',
+        )]);
+        let stale_unreferenced = work(vec![source(WorkSourceKind::CairnTask, "old/task:1", '2')]);
+        let stale_referenced = work(vec![source(
+            WorkSourceKind::CairnTask,
+            "archived-ref/task:1",
+            '3',
+        )]);
+        let github = work(vec![source(WorkSourceKind::GitHubIssue, "99", '4')]);
+        let artifact = work(vec![source(
+            WorkSourceKind::CairnArtifact,
+            "change/design",
+            '5',
+        )]);
+        let mixed = work(vec![
+            source(WorkSourceKind::GitHubIssue, "100", '6'),
+            source(WorkSourceKind::CairnTask, "linked/task:1", '7'),
+        ]);
+        let mapping = SourceMapping {
+            issue: source(WorkSourceKind::GitHubIssue, "100", '6'),
+            tasks: vec![source(WorkSourceKind::CairnTask, "linked/task:1", '7')],
+        };
+        let mut other_repo = work(vec![source(WorkSourceKind::CairnTask, "other/task:1", '8')]);
+        other_repo.repository = "onix/other".to_string();
+
+        for (item, map) in [
+            (&active_cairn, None),
+            (&stale_unreferenced, None),
+            (&stale_referenced, None),
+            (&github, None),
+            (&artifact, None),
+            (&mixed, Some(&mapping)),
+            (&other_repo, None),
+        ] {
+            assert!(ledger.admit(item, map, &env).is_ok());
+        }
+        assert_eq!(ledger.current().count(), 7);
+
+        let active_keys = BTreeSet::from([active_cairn
+            .canonical_key()
+            .unwrap_or_else(|_| unreachable!())
+            .as_str()
+            .to_string()]);
+        let ref_id = stale_referenced
+            .identity()
+            .unwrap_or_else(|_| unreachable!());
+        let referenced = BTreeSet::from([(ref_id.clone(), stale_referenced.revision)]);
+
+        // Case-insensitive repository match retires only the two stale cairn_task items.
+        let retired = ledger.retire_missing_cairn_work("ONIX/KILN", &active_keys, &referenced);
+        assert_eq!(retired.len(), 2);
+        let retired_set: BTreeSet<_> = retired.into_iter().collect();
+        assert!(
+            retired_set.contains(
+                &stale_unreferenced
+                    .canonical_key()
+                    .unwrap_or_else(|_| unreachable!())
+            )
+        );
+        assert!(
+            retired_set.contains(
+                &stale_referenced
+                    .canonical_key()
+                    .unwrap_or_else(|_| unreachable!())
+            )
+        );
+
+        // 5 items remain in current: active_cairn, github, artifact, mixed, other_repo.
+        assert_eq!(ledger.current().count(), 5);
+        assert!(
+            ledger
+                .get(
+                    &stale_unreferenced
+                        .canonical_key()
+                        .unwrap_or_else(|_| unreachable!())
+                )
+                .is_none()
+        );
+        assert!(
+            ledger
+                .get(
+                    &stale_referenced
+                        .canonical_key()
+                        .unwrap_or_else(|_| unreachable!())
+                )
+                .is_none()
+        );
+
+        // Referenced item is preserved in superseded; unreferenced item is dropped.
+        assert_eq!(ledger.superseded().len(), 1);
+        assert_eq!(
+            ledger.superseded().first().and_then(|w| w.identity().ok()),
+            Some(ref_id)
+        );
+    }
+
+    #[test]
+    fn compact_superseded_deduplicates_and_preserves_attempt_referenced_versions() {
+        let mut ledger = WorkLedger::default();
+        let mut item_a = work(vec![source(WorkSourceKind::CairnTask, "a/task:1", '1')]);
+        let id_a1 = item_a.identity().unwrap_or_else(|_| unreachable!());
+        assert!(ledger.admit(&item_a, None, &enrollment()).is_ok());
+
+        // Simulate legacy bloat: push duplicate copies of item_a at revisions 1..=5
+        // while current is also id_a1 at rev 6.
+        for rev in 1..=5 {
+            let mut dup = item_a.clone();
+            dup.revision = rev;
+            ledger.superseded.push(dup);
+        }
+        item_a.revision = 6;
+        ledger.current.insert(
+            item_a
+                .canonical_key()
+                .unwrap_or_else(|_| unreachable!())
+                .as_str()
+                .to_string(),
+            item_a.clone(),
+        );
+
+        // Item B moved to id_b2; superseded has 3 redundant copies of id_b1 (rev 1, 2, 3)
+        // plus one duplicate copy of rev 2.
+        let mut item_b = work(vec![source(WorkSourceKind::CairnTask, "b/task:1", '2')]);
+        let id_b1 = item_b.identity().unwrap_or_else(|_| unreachable!());
+        for rev in [1, 2, 2, 3] {
+            let mut old_b = item_b.clone();
+            old_b.revision = rev;
+            ledger.superseded.push(old_b);
+        }
+        item_b.revision = 4;
+        item_b.title = "B v2".to_string();
+        assert!(ledger.admit(&item_b, None, &enrollment()).is_ok());
+
+        // Attempt referenced (id_a1, 3) and (id_b1, 2).
+        let referenced = BTreeSet::from([(id_a1.clone(), 3), (id_b1.clone(), 2)]);
+        let removed = ledger.compact_superseded(&referenced);
+        assert_eq!(removed, 7);
+        assert_eq!(ledger.superseded().len(), 2);
+        let retained: BTreeSet<(ContentId, u64)> = ledger
+            .superseded()
+            .iter()
+            .filter_map(|w| w.identity().ok().map(|id| (id, w.revision)))
+            .collect();
+        assert_eq!(retained, referenced);
+
+        // Second compaction is a zero-removal no-op.
+        assert_eq!(ledger.compact_superseded(&referenced), 0);
     }
 }

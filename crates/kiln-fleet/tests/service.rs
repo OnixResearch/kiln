@@ -3844,3 +3844,103 @@ fn repositories_census_observes_local_git_and_jj_and_reports_offline_hosts() -> 
 
     Ok(())
 }
+
+#[test]
+fn work_and_snapshot_endpoints_expose_exhausted_lattice_and_totals() -> TestResult {
+    let fixture = fixture()?;
+    let profile = common::content('b');
+    let mut exhausted = common::work(&"a".repeat(40), &profile, &["src"])?;
+    exhausted.title = "greet-by-name".to_owned();
+    exhausted.priority = 30;
+    exhausted.budget.attempts = 2;
+
+    let mut lattice = common::work(&"a".repeat(40), &profile, &["docs"])?;
+    lattice.title = "docs-lattice".to_owned();
+    lattice.priority = 20;
+    lattice.permitted_effects.clear();
+    lattice.aliases = vec![SourceRef {
+        kind: WorkSourceKind::CairnTask,
+        source: ExternalRef::new("cairn", "task", "docs/task-1")
+            .map_err(|error| error.message)?,
+        native_id: "docs/task-1".into(),
+        version: common::content('3'),
+    }];
+
+    let mut blocked = common::work(&"a".repeat(40), &profile, &["tests"])?;
+    blocked.title = "blocked-dep".to_owned();
+    blocked.priority = 10;
+    blocked.dependencies = vec![common::content('c')];
+    blocked.aliases = vec![SourceRef {
+        kind: WorkSourceKind::CairnTask,
+        source: ExternalRef::new("cairn", "task", "tests/task-2")
+            .map_err(|error| error.message)?,
+        native_id: "tests/task-2".into(),
+        version: common::content('4'),
+    }];
+
+    let mut store = fixture.service.store.open_coordinator()?;
+    store.admit(&exhausted, None)?;
+    store.admit(&lattice, None)?;
+    store.admit(&blocked, None)?;
+    for n in 0..2 {
+        let claimed = store
+            .claim_next(1_000 + n * 100, 50)?
+            .ok_or("exhausted work not claimed")?;
+        store.block(&claimed.identity, claimed.fence, 1_010 + n * 100, "failed")?;
+    }
+    drop(store);
+
+    for path in ["/v1/work", "/v1/snapshot"] {
+        let resp = fixture.call(PEER, "GET", path, None);
+        assert_eq!(resp.status, 200, "{path}: {}", resp.body);
+        let work_obj = if path == "/v1/snapshot" {
+            resp.body.get("work").ok_or("missing work in snapshot")?
+        } else {
+            &resp.body
+        };
+        assert_eq!(work_obj.get("total_ranked"), Some(&json!(2)));
+        assert_eq!(work_obj.get("total_blocked"), Some(&json!(1)));
+        assert_eq!(work_obj.get("ready_unclaimed"), Some(&json!(1)));
+        assert_eq!(work_obj.get("truncated"), Some(&json!(false)));
+        assert_eq!(
+            work_obj.pointer("/ranked/0/title"),
+            Some(&json!("greet-by-name"))
+        );
+        assert_eq!(
+            work_obj.pointer("/ranked/0/exhausted"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            work_obj.pointer("/ranked/0/attempt_count"),
+            Some(&json!(2))
+        );
+        assert_eq!(
+            work_obj.pointer("/ranked/0/dispatch_target"),
+            Some(&json!("fleet"))
+        );
+        assert_eq!(
+            work_obj.pointer("/ranked/0/deferral_reason"),
+            Some(&json!("attempt budget exhausted"))
+        );
+        assert_eq!(
+            work_obj.pointer("/ranked/1/title"),
+            Some(&json!("docs-lattice"))
+        );
+        assert_eq!(
+            work_obj.pointer("/ranked/1/exhausted"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            work_obj.pointer("/ranked/1/dispatch_target"),
+            Some(&json!("lattice"))
+        );
+        assert_eq!(
+            work_obj.pointer("/ranked/1/deferral_reason"),
+            Some(&json!(
+                "work does not permit interactive_agent; left for Lattice"
+            ))
+        );
+    }
+
+    Ok(())
+}

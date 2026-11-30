@@ -2281,3 +2281,239 @@ fn mirror_observer_runs_after_claim_and_block() {
     implementer.set_mirror(None);
     assert!(counter.load(std::sync::atomic::Ordering::SeqCst) > 0);
 }
+
+fn state_versions(path: &Path) -> Vec<(String, i64)> {
+    let connection = rusqlite::Connection::open(path).unwrap_or_else(|_| unreachable!());
+    let mut statement = connection
+        .prepare("SELECT kind, version FROM implementation_state ORDER BY kind")
+        .unwrap_or_else(|_| unreachable!());
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0).unwrap_or_else(|_| unreachable!()),
+                row.get::<_, i64>(1).unwrap_or_else(|_| unreachable!()),
+            ))
+        })
+        .unwrap_or_else(|_| unreachable!());
+    rows.map(|r| r.unwrap_or_else(|_| unreachable!())).collect()
+}
+
+fn cairn_work(native_id: &str, version_char: char, revision: u64) -> ImplementationWork {
+    let mut item = work();
+    item.revision = revision;
+    item.title = format!("Cairn {native_id}");
+    item.aliases = vec![SourceRef {
+        kind: WorkSourceKind::CairnTask,
+        source: ExternalRef::new("cairn", "task", native_id).unwrap_or_else(|_| unreachable!()),
+        native_id: native_id.to_string(),
+        version: content(version_char),
+    }];
+    item
+}
+
+#[test]
+fn claim_next_deferred_skips_writes_on_noop_and_never_rewrites_work_ledger() {
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let path = directory.path().join("implementation.db");
+    let mut implementer = open(path.as_path());
+    let candidate = work();
+    implementer
+        .admit(&candidate, None)
+        .unwrap_or_else(|_| unreachable!());
+    let initial_versions = state_versions(&path);
+    assert_eq!(initial_versions, vec![("work".to_string(), 1)]);
+
+    // Deferring all candidates with no lease expirations must not write or bump any version.
+    let deferred = implementer
+        .claim_next_deferred(100, LEASE, &|_| Some("deferred for test".to_string()))
+        .unwrap_or_else(|_| unreachable!());
+    assert!(deferred.attempt.is_none());
+    assert_eq!(deferred.deferred.len(), 1);
+    assert_eq!(state_versions(&path), initial_versions);
+
+    // Claiming an attempt updates `attempts` only, never `work`.
+    let claimed = implementer
+        .claim_next_deferred(100, LEASE, &|_| None)
+        .unwrap_or_else(|_| unreachable!());
+    assert!(claimed.attempt.is_some());
+    assert_eq!(
+        state_versions(&path),
+        vec![("attempts".to_string(), 1), ("work".to_string(), 1)]
+    );
+
+    // Expiring a lease during claim_next_deferred saves `attempts`, never `work`,
+    // even if all candidates are subsequently deferred.
+    let expired_deferred = implementer
+        .claim_next_deferred(100 + LEASE, LEASE, &|_| Some("still deferred".to_string()))
+        .unwrap_or_else(|_| unreachable!());
+    assert!(expired_deferred.attempt.is_none());
+    assert_eq!(
+        state_versions(&path),
+        vec![("attempts".to_string(), 2), ("work".to_string(), 1)]
+    );
+}
+
+#[test]
+fn cairn_snapshot_batch_reconciles_in_one_tx_and_elides_noop_writes() {
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let path = directory.path().join("implementation.db");
+    let mut implementer = open(path.as_path());
+
+    // Keep one GitHub issue work item to verify Cairn reconciliation never touches it.
+    let github_item = work();
+    implementer
+        .admit(&github_item, None)
+        .unwrap_or_else(|_| unreachable!());
+
+    let c1 = cairn_work("change-a/task:1", '1', 10);
+    let c2 = cairn_work("change-b/task:1", '2', 10);
+    let report = implementer
+        .admit_cairn_snapshot_batch("onix/kiln", "ready", true, &[c1.clone(), c2.clone()], 1_000)
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(report.admitted, 2);
+    assert_eq!(report.duplicate, 0);
+    assert_eq!(report.superseded, 0);
+    assert_eq!(report.retired, 0);
+    let after_admit = state_versions(&path);
+    assert_eq!(after_admit, vec![("work".to_string(), 2)]);
+
+    // Claim c1 so we also verify an attempt-referenced retired item is preserved in `superseded`.
+    let claim = implementer
+        .claim_next_deferred(1_000, LEASE, &|candidate| {
+            (candidate.aliases.first().map(|a| a.native_id.as_str()) != Some("change-a/task:1"))
+                .then_some("skip".to_string())
+        })
+        .unwrap_or_else(|_| unreachable!());
+    let claimed_attempt = claim.attempt.unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        claimed_attempt.work_identity,
+        c1.identity().unwrap_or_else(|_| unreachable!())
+    );
+    let versions_before_noop = state_versions(&path);
+
+    // Re-running with identical content at a higher revision must be a zero-write no-op.
+    let c1_bump = cairn_work("change-a/task:1", '1', 20);
+    let c2_bump = cairn_work("change-b/task:1", '2', 20);
+    let noop_report = implementer
+        .admit_cairn_snapshot_batch("onix/kiln", "ready", true, &[c1_bump, c2_bump], 2_000)
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(noop_report.admitted, 0);
+    assert_eq!(noop_report.duplicate, 2);
+    assert_eq!(noop_report.superseded, 0);
+    assert_eq!(noop_report.retired, 0);
+    assert_eq!(state_versions(&path), versions_before_noop);
+
+    // Incomplete or non-final snapshots must fail and NEVER retire any work.
+    assert!(
+        implementer
+            .admit_cairn_snapshot_batch("onix/kiln", "empty", false, &[], 3_000)
+            .is_err()
+    );
+    assert!(
+        implementer
+            .admit_cairn_snapshot_batch("onix/kiln", "incomplete_limit", true, &[], 3_000)
+            .is_err()
+    );
+    assert_eq!(
+        implementer
+            .work()
+            .unwrap_or_else(|_| unreachable!())
+            .current()
+            .count(),
+        3
+    );
+
+    // Complete empty snapshot retires both Cairn items while leaving GitHub item intact.
+    // c1 (referenced by claimed_attempt) is preserved in `superseded`; c2 (unreferenced) is dropped.
+    let retire_report = implementer
+        .admit_cairn_snapshot_batch("onix/kiln", "empty", true, &[], 4_000)
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(retire_report.retired, 2);
+    let ledger = implementer.work().unwrap_or_else(|_| unreachable!());
+    assert_eq!(ledger.current().count(), 1);
+    assert!(
+        ledger
+            .get(
+                &github_item
+                    .canonical_key()
+                    .unwrap_or_else(|_| unreachable!())
+            )
+            .is_some()
+    );
+    assert_eq!(ledger.superseded().len(), 1);
+    assert_eq!(
+        ledger.superseded().first().and_then(|w| w.identity().ok()),
+        Some(claimed_attempt.work_identity)
+    );
+}
+
+#[test]
+fn compact_work_ledger_removes_redundant_superseded_copies_and_preserves_attempt_refs() {
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let path = directory.path().join("implementation.db");
+    let mut implementer = open(path.as_path());
+    let c1 = cairn_work("compact/task:1", '1', 1);
+    implementer
+        .admit(&c1, None)
+        .unwrap_or_else(|_| unreachable!());
+    let attempt = implementer
+        .claim_next(100, LEASE)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    drop(implementer);
+
+    // Inject legacy duplicate superseded rows into the stored WorkLedger JSON.
+    {
+        let connection = rusqlite::Connection::open(&path).unwrap_or_else(|_| unreachable!());
+        let bytes: Vec<u8> = connection
+            .query_row(
+                "SELECT bytes FROM implementation_state WHERE kind = 'work'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| unreachable!());
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| unreachable!());
+        let mut copies = Vec::new();
+        for rev in 1..=5 {
+            let mut copy = c1.clone();
+            copy.revision = rev;
+            copies.push(serde_json::to_value(&copy).unwrap_or_else(|_| unreachable!()));
+        }
+        value
+            .as_object_mut()
+            .unwrap_or_else(|| unreachable!())
+            .insert("superseded".to_string(), serde_json::Value::Array(copies));
+        let updated = serde_json::to_vec(&value).unwrap_or_else(|_| unreachable!());
+        connection
+            .execute(
+                "UPDATE implementation_state SET bytes = ?1 WHERE kind = 'work'",
+                rusqlite::params![updated],
+            )
+            .unwrap_or_else(|_| unreachable!());
+    }
+
+    let mut implementer = open(path.as_path());
+    let report = implementer
+        .compact_work_ledger()
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(report.before_superseded, 5);
+    assert_eq!(report.after_superseded, 1);
+    assert_eq!(report.removed, 4);
+    assert!(report.vacuumed);
+
+    // Attempt's exact frozen (work_identity, work_revision) is still preserved and unambiguous.
+    let active = implementer
+        .active_work(&attempt.identity, attempt.fence, 200)
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(active.revision, attempt.work_revision);
+
+    // Second compaction removes nothing and bumps no version.
+    let before_second = state_versions(&path);
+    let second = implementer
+        .compact_work_ledger()
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(second.removed, 0);
+    assert!(second.vacuumed);
+    assert_eq!(state_versions(&path), before_second);
+}

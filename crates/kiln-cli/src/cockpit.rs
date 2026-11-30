@@ -1230,6 +1230,7 @@ fn fetch_snapshot_bundle(
                     observed_at_ms: now_ms,
                     head_rv: 0,
                     finalizers: Vec::new(),
+                    ..CockpitSnapshot::default()
                 },
                 drift_map,
             )
@@ -1245,6 +1246,7 @@ fn fetch_snapshot_bundle(
                 observed_at_ms: 0,
                 head_rv: 0,
                 finalizers: Vec::new(),
+                ..CockpitSnapshot::default()
             },
             BTreeMap::new(),
         ),

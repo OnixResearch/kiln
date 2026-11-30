@@ -27,6 +27,7 @@ fn supersede_from_second_connection(
         Implementer::open(db, enrollment()).unwrap_or_else(|error| unreachable!("{error}"));
     let mut newer = w.clone();
     newer.revision += 1;
+    newer.requested_outcome = "superseded slice".into();
     second
         .admit_with_supersession(&newer, None, SupersessionRule::AbortActive, T + 2)
         .unwrap_or_else(|error| unreachable!("{error}"));
