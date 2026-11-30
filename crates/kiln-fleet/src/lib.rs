@@ -9,6 +9,7 @@
 //! effects and reports observations. Agent and swarm text is data.
 
 pub mod api;
+pub mod autoscaler;
 pub mod capture;
 pub mod cli;
 pub mod client;

@@ -116,6 +116,24 @@ pub struct FleetConfig {
     /// Optional allowed OIDC/UCAN audience allowlist override.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workload_identity_audiences: Vec<String>,
+    /// Opt-in autonomous drift/finalizer reconciler execution during dispatch ticks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub autonomous_reconcile: bool,
+    /// Opt-in closed-loop automatic remediation toggle.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_remediate: bool,
+    /// Explicit SQLite WAL mode override (`None` lets `serve` default to WAL and tests to rollback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_mode: Option<bool>,
+    /// Optional local directory for live microVM compute autoscaler worker leases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autoscale_state_dir: Option<PathBuf>,
+    /// Optional Cloud Hypervisor runtime endpoints for fleet machines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cloud_hypervisor_endpoints: Vec<crate::guest_move::CloudHypervisorEndpoint>,
+    /// Source file path populated by [`FleetConfig::load`] for live disk reloads.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +285,10 @@ const fn default_stale_keep_waiting_leases() -> u32 {
 fn default_decision_group() -> String {
     DEFAULT_DECISION_GROUP.to_owned()
 }
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -285,7 +307,9 @@ impl FleetConfig {
     /// or invalid document.
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = read_bounded(path, MAX_CONFIG_BYTES)?;
-        Self::from_json(&bytes)
+        let mut config = Self::from_json(&bytes)?;
+        config.source_path = Some(path.to_path_buf());
+        Ok(config)
     }
 
     /// Parse and validate one JSON document.
@@ -491,6 +515,41 @@ impl FleetConfig {
             {
                 return Err(format!(
                     "workload_identity_audiences entry {audience:?} is invalid"
+                ));
+            }
+        }
+        if let Some(dir) = &self.autoscale_state_dir {
+            absolute(dir, "autoscale_state_dir")?;
+        }
+        if self.cloud_hypervisor_endpoints.len() > crate::guest_move::MAX_CH_ENDPOINTS {
+            return Err(format!(
+                "cloud_hypervisor_endpoints must name at most {} entries",
+                crate::guest_move::MAX_CH_ENDPOINTS
+            ));
+        }
+        let mut seen_ch_machines = BTreeSet::new();
+        for endpoint in &self.cloud_hypervisor_endpoints {
+            if !machine_label(&endpoint.machine)
+                || !seen_ch_machines.insert(endpoint.machine.as_str())
+            {
+                return Err(format!(
+                    "cloud_hypervisor_endpoints machine {:?} is invalid or duplicated",
+                    endpoint.machine
+                ));
+            }
+            absolute(
+                &endpoint.api_socket,
+                "cloud_hypervisor_endpoints.api_socket",
+            )?;
+            absolute(
+                &endpoint.snapshot_dir,
+                "cloud_hypervisor_endpoints.snapshot_dir",
+            )?;
+            if endpoint.max_slots > kiln_core::fleet::live_policy::MAX_MACHINE_SLOT_CAP {
+                return Err(format!(
+                    "cloud_hypervisor_endpoints machine {:?} max_slots exceeds {}",
+                    endpoint.machine,
+                    kiln_core::fleet::live_policy::MAX_MACHINE_SLOT_CAP
                 ));
             }
         }
@@ -1223,6 +1282,87 @@ mod tests {
             value,
             "/workload_identity_audiences",
             json!([""])
+        )));
+    }
+
+    #[test]
+    fn live_sdlc_control_fields_are_optional_and_validated() {
+        let base = parse(&document()).unwrap_or_else(|error| unreachable!("{error}"));
+        assert!(!base.autonomous_reconcile);
+        assert!(!base.auto_remediate);
+        assert_eq!(base.wal_mode, None);
+        assert_eq!(base.autoscale_state_dir, None);
+        assert!(base.cloud_hypervisor_endpoints.is_empty());
+        assert_eq!(base.source_path, None);
+
+        let mut positive = document();
+        set(&mut positive, "/autonomous_reconcile", json!(true));
+        set(&mut positive, "/auto_remediate", json!(true));
+        set(&mut positive, "/wal_mode", json!(true));
+        set(
+            &mut positive,
+            "/autoscale_state_dir",
+            json!("/var/lib/kiln/autoscale"),
+        );
+        set(
+            &mut positive,
+            "/cloud_hypervisor_endpoints",
+            json!([{
+                "machine": "aspen3",
+                "api_socket": "/run/cloud-hypervisor/aspen3.sock",
+                "snapshot_dir": "/var/lib/kiln/snapshots",
+                "max_slots": 4
+            }]),
+        );
+        let parsed = parse(&positive).unwrap_or_else(|error| unreachable!("{error}"));
+        assert!(parsed.autonomous_reconcile);
+        assert!(parsed.auto_remediate);
+        assert_eq!(parsed.wal_mode, Some(true));
+        assert_eq!(
+            parsed.autoscale_state_dir,
+            Some(PathBuf::from("/var/lib/kiln/autoscale"))
+        );
+        assert_eq!(parsed.cloud_hypervisor_endpoints.len(), 1);
+
+        let dir = tempfile::tempdir().unwrap_or_else(|error| unreachable!("{error}"));
+        let cfg_path = dir.path().join("fleet.json");
+        let encoded = serde_json::to_vec(&positive).unwrap_or_else(|error| unreachable!("{error}"));
+        std::fs::write(&cfg_path, encoded).unwrap_or_else(|error| unreachable!("{error}"));
+        let loaded = FleetConfig::load(&cfg_path).unwrap_or_else(|error| unreachable!("{error}"));
+        assert_eq!(loaded.source_path, Some(cfg_path));
+
+        assert!(refused(|value| set(
+            value,
+            "/autoscale_state_dir",
+            json!("relative/autoscale")
+        )));
+        assert!(refused(|value| set(
+            value,
+            "/cloud_hypervisor_endpoints",
+            json!([{
+                "machine": "aspen3",
+                "api_socket": "relative.sock",
+                "snapshot_dir": "/var/lib/kiln/snapshots",
+                "max_slots": 4
+            }])
+        )));
+        assert!(refused(|value| set(
+            value,
+            "/cloud_hypervisor_endpoints",
+            json!([
+                {
+                    "machine": "aspen3",
+                    "api_socket": "/run/ch/a.sock",
+                    "snapshot_dir": "/var/lib/kiln/snapshots",
+                    "max_slots": 4
+                },
+                {
+                    "machine": "aspen3",
+                    "api_socket": "/run/ch/b.sock",
+                    "snapshot_dir": "/var/lib/kiln/snapshots",
+                    "max_slots": 4
+                }
+            ])
         )));
     }
 }

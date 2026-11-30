@@ -7,12 +7,14 @@
 //! store, the herdr transport, the swarm mirror and clocks.
 
 pub mod admission;
+pub mod autoscaler;
 pub mod claims;
 pub mod decision;
 pub mod drift;
 pub mod finalizers;
 pub mod git_ai;
 pub mod guest_move;
+pub mod live_policy;
 pub mod placement;
 pub mod prompt;
 pub mod reconciler;

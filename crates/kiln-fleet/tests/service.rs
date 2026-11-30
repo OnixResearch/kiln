@@ -823,6 +823,10 @@ fn mcp_tools_call_the_api() -> TestResult {
             "kiln_approvals",
             "kiln_approve_pr",
             "kiln_remediate_plan",
+            "kiln_config_reload",
+            "kiln_remediate_apply",
+            "kiln_scale_plan",
+            "kiln_scale_apply",
         ]
     );
     assert!(

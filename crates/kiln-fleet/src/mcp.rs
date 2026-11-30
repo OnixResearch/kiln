@@ -606,40 +606,24 @@ impl McpServer {
                 )
             }
             "kiln_remediate_plan" => {
-                let report = arguments
-                    .get("report")
-                    .filter(|value| value.is_object())
-                    .ok_or("kiln_remediate_plan needs an object report")?;
-                for key in [
-                    "repository",
-                    "branch",
-                    "revision",
-                    "candidate_id",
-                    "error_summary",
-                ] {
-                    if report.get(key).and_then(Value::as_str).is_none() {
-                        return Err(format!("kiln_remediate_plan report needs a string {key}"));
-                    }
-                }
-                if !report.get("source").is_some_and(Value::is_object) {
-                    return Err("kiln_remediate_plan report needs an object source".to_owned());
-                }
-                let mut body = json!({ "report": report });
-                if let Some(object) = body.as_object_mut() {
-                    if let Some(policy) = arguments.get("policy") {
-                        if !policy.is_object() {
-                            return Err("kiln_remediate_plan policy must be an object".to_owned());
-                        }
-                        object.insert("policy".into(), policy.clone());
-                    }
-                    if let Some(history) = arguments.get("history") {
-                        if !history.is_array() {
-                            return Err("kiln_remediate_plan history must be an array".to_owned());
-                        }
-                        object.insert("history".into(), history.clone());
-                    }
-                }
+                let body = build_remediate_body("kiln_remediate_plan", &arguments, true)?;
                 ("POST", "/v1/remediate/plan".to_owned(), Some(body))
+            }
+            "kiln_config_reload" => {
+                let body = build_config_reload_body(&arguments)?;
+                ("POST", "/v1/config/reload".to_owned(), Some(body))
+            }
+            "kiln_remediate_apply" => {
+                let body = build_remediate_body("kiln_remediate_apply", &arguments, false)?;
+                ("POST", "/v1/remediate/apply".to_owned(), Some(body))
+            }
+            "kiln_scale_plan" => {
+                let body = build_scale_body("kiln_scale_plan", &arguments)?;
+                ("POST", "/v1/compute/scale/plan".to_owned(), Some(body))
+            }
+            "kiln_scale_apply" => {
+                let body = build_scale_body("kiln_scale_apply", &arguments)?;
+                ("POST", "/v1/compute/scale/apply".to_owned(), Some(body))
             }
             _ => return Err(format!("unknown tool {name}")),
         };
@@ -744,6 +728,274 @@ fn valid_path_id(value: &str, field: &str) -> Result<String, String> {
     } else {
         Err(format!("{field} must be a valid path identifier"))
     }
+}
+
+fn build_remediate_body(
+    tool_name: &str,
+    arguments: &Value,
+    allow_history: bool,
+) -> Result<Value, String> {
+    let report = arguments
+        .get("report")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| format!("{tool_name} needs an object report"))?;
+    for key in [
+        "repository",
+        "branch",
+        "revision",
+        "candidate_id",
+        "error_summary",
+    ] {
+        if report.get(key).and_then(Value::as_str).is_none() {
+            return Err(format!("{tool_name} report needs a string {key}"));
+        }
+    }
+    if !report.get("source").is_some_and(Value::is_object) {
+        return Err(format!("{tool_name} report needs an object source"));
+    }
+    let mut body = json!({ "report": report });
+    if let Some(object) = body.as_object_mut() {
+        if let Some(policy) = arguments.get("policy") {
+            if !policy.is_object() {
+                return Err(format!("{tool_name} policy must be an object"));
+            }
+            object.insert("policy".into(), policy.clone());
+        }
+        if allow_history && let Some(history) = arguments.get("history") {
+            if !history.is_array() {
+                return Err(format!("{tool_name} history must be an array"));
+            }
+            object.insert("history".into(), history.clone());
+        }
+    }
+    Ok(body)
+}
+
+fn build_config_reload_body(arguments: &Value) -> Result<Value, String> {
+    use kiln_core::fleet::live_policy::{
+        MAX_LIVE_POLICY_OVERRIDES, MAX_MACHINE_LABEL_BYTES, MAX_MACHINE_SLOT_CAP, MAX_TICK_MS,
+        MAX_WORKLOAD_AUDIENCES, MIN_TICK_MS,
+    };
+
+    let mut body = json!({});
+    let Some(object) = body.as_object_mut() else {
+        return Ok(body);
+    };
+    if let Some(raw_from_disk) = arguments.get("reload_from_disk") {
+        let from_disk = raw_from_disk
+            .as_bool()
+            .ok_or("kiln_config_reload reload_from_disk must be a boolean")?;
+        object.insert("reload_from_disk".into(), json!(from_disk));
+    }
+    if let Some(raw_slots) = arguments.get("machine_slots") {
+        let slots = raw_slots
+            .as_array()
+            .ok_or("kiln_config_reload machine_slots must be an array")?;
+        if slots.len() > MAX_LIVE_POLICY_OVERRIDES {
+            return Err(format!(
+                "kiln_config_reload machine_slots exceeds {MAX_LIVE_POLICY_OVERRIDES}"
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut validated = Vec::with_capacity(slots.len());
+        for entry in slots {
+            let machine = entry
+                .get("machine")
+                .and_then(Value::as_str)
+                .filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= MAX_MACHINE_LABEL_BYTES
+                        && value.bytes().all(|byte| byte.is_ascii_graphic())
+                })
+                .ok_or("kiln_config_reload machine_slots entries need a valid string machine")?;
+            if !seen.insert(machine) {
+                return Err(format!(
+                    "kiln_config_reload duplicate machine slot override {machine}"
+                ));
+            }
+            let max_slots = entry
+                .get("max_slots")
+                .and_then(Value::as_u64)
+                .ok_or("kiln_config_reload machine_slots entries need an integer max_slots")?;
+            if max_slots > u64::from(MAX_MACHINE_SLOT_CAP) {
+                return Err(format!(
+                    "kiln_config_reload max_slots must not exceed {MAX_MACHINE_SLOT_CAP}"
+                ));
+            }
+            validated.push(json!({ "machine": machine, "max_slots": max_slots }));
+        }
+        object.insert("machine_slots".into(), Value::Array(validated));
+    }
+    if let Some(raw_reconcile) = arguments.get("autonomous_reconcile") {
+        let reconcile = raw_reconcile
+            .as_bool()
+            .ok_or("kiln_config_reload autonomous_reconcile must be a boolean")?;
+        object.insert("autonomous_reconcile".into(), json!(reconcile));
+    }
+    if let Some(raw_remediate) = arguments.get("auto_remediate") {
+        let remediate = raw_remediate
+            .as_bool()
+            .ok_or("kiln_config_reload auto_remediate must be a boolean")?;
+        object.insert("auto_remediate".into(), json!(remediate));
+    }
+    if let Some(raw_tick) = arguments.get("tick_ms") {
+        let tick_ms = raw_tick
+            .as_u64()
+            .ok_or("kiln_config_reload tick_ms must be an integer")?;
+        if !(MIN_TICK_MS..=MAX_TICK_MS).contains(&tick_ms) {
+            return Err(format!(
+                "kiln_config_reload tick_ms must be between {MIN_TICK_MS} and {MAX_TICK_MS}"
+            ));
+        }
+        object.insert("tick_ms".into(), json!(tick_ms));
+    }
+    if let Some(raw_audiences) = arguments.get("workload_identity_audiences") {
+        let audiences = raw_audiences
+            .as_array()
+            .ok_or("kiln_config_reload workload_identity_audiences must be an array")?;
+        if audiences.len() > MAX_WORKLOAD_AUDIENCES {
+            return Err(format!(
+                "kiln_config_reload workload_identity_audiences exceeds {MAX_WORKLOAD_AUDIENCES}"
+            ));
+        }
+        if !audiences
+            .iter()
+            .all(|item| item.as_str().is_some_and(|value| !value.trim().is_empty()))
+        {
+            return Err(
+                "kiln_config_reload workload_identity_audiences entries must be non-empty strings"
+                    .to_owned(),
+            );
+        }
+        object.insert(
+            "workload_identity_audiences".into(),
+            Value::Array(audiences.clone()),
+        );
+    }
+    Ok(body)
+}
+
+fn build_scale_body(tool_name: &str, arguments: &Value) -> Result<Value, String> {
+    use kiln_core::fleet::autoscaler::{
+        MAX_COOLDOWN_MS, MAX_HOURLY_BUDGET_CENTS, MAX_POOL_ID_BYTES, MAX_POOL_WORKERS,
+        MAX_PRESSURE_PERMILLE, MAX_SCALE_STEP, MIN_COOLDOWN_MS,
+    };
+
+    let spec = arguments
+        .get("spec")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| format!("{tool_name} needs an object spec"))?;
+    let observation = arguments
+        .get("observation")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| format!("{tool_name} needs an object observation"))?;
+
+    let pool_id = spec
+        .get("pool_id")
+        .and_then(Value::as_str)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= MAX_POOL_ID_BYTES
+                && value.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+        .ok_or_else(|| format!("{tool_name} spec needs a valid string pool_id"))?;
+    let _ = pool_id;
+
+    let provider = spec
+        .get("provider")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{tool_name} spec needs a string provider"))?;
+    if !matches!(
+        provider,
+        "micro_vm_pool" | "cloud_api" | "bare_metal_wake" | "dry_run"
+    ) {
+        return Err(format!(
+            "{tool_name} spec.provider must be micro_vm_pool, cloud_api, bare_metal_wake, or dry_run"
+        ));
+    }
+
+    let spec_u64 = |key: &str| -> Result<u64, String> {
+        spec.get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{tool_name} spec needs an integer {key}"))
+    };
+    let min_workers = spec_u64("min_workers")?;
+    let max_workers = spec_u64("max_workers")?;
+    if max_workers > u64::from(MAX_POOL_WORKERS) || min_workers > max_workers {
+        return Err(format!(
+            "{tool_name} spec requires min_workers <= max_workers <= {MAX_POOL_WORKERS}"
+        ));
+    }
+    let target_queue = spec_u64("target_queue_per_worker")?;
+    if target_queue == 0 {
+        return Err(format!(
+            "{tool_name} spec.target_queue_per_worker must be at least 1"
+        ));
+    }
+    let up_cooldown = spec_u64("scale_up_cooldown_ms")?;
+    let down_cooldown = spec_u64("scale_down_cooldown_ms")?;
+    if !(MIN_COOLDOWN_MS..=MAX_COOLDOWN_MS).contains(&up_cooldown)
+        || !(MIN_COOLDOWN_MS..=MAX_COOLDOWN_MS).contains(&down_cooldown)
+    {
+        return Err(format!(
+            "{tool_name} spec cooldowns must be within {MIN_COOLDOWN_MS}..={MAX_COOLDOWN_MS}"
+        ));
+    }
+    let max_step = spec_u64("max_scale_step")?;
+    if max_step == 0 || max_step > u64::from(MAX_SCALE_STEP) {
+        return Err(format!(
+            "{tool_name} spec.max_scale_step must be within 1..={MAX_SCALE_STEP}"
+        ));
+    }
+    let _unit_cost = spec_u64("unit_cost_cents_per_hour")?;
+    let budget = spec_u64("max_hourly_budget_cents")?;
+    if budget > MAX_HOURLY_BUDGET_CENTS {
+        return Err(format!(
+            "{tool_name} spec.max_hourly_budget_cents exceeds {MAX_HOURLY_BUDGET_CENTS}"
+        ));
+    }
+
+    let obs_u64 = |key: &str| -> Result<u64, String> {
+        observation
+            .get(key)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{tool_name} observation needs an integer {key}"))
+    };
+    let _queue = obs_u64("queue_depth")?;
+    let _active = obs_u64("active_workers")?;
+    let _idle = obs_u64("idle_workers")?;
+    let pressure = obs_u64("pressure_permille")?;
+    if pressure > u64::from(MAX_PRESSURE_PERMILLE) {
+        return Err(format!(
+            "{tool_name} observation.pressure_permille must not exceed {MAX_PRESSURE_PERMILLE}"
+        ));
+    }
+    if let Some(raw_draining) = observation.get("draining_workers")
+        && raw_draining.as_u64().is_none()
+    {
+        return Err(format!(
+            "{tool_name} observation.draining_workers must be an integer"
+        ));
+    }
+    if let Some(raw_now) = observation.get("now_ms")
+        && !raw_now.is_null()
+        && raw_now.as_u64().is_none()
+    {
+        return Err(format!("{tool_name} observation.now_ms must be an integer"));
+    }
+    if let Some(raw_last) = observation.get("last_scale_ms")
+        && !raw_last.is_null()
+        && raw_last.as_u64().is_none()
+    {
+        return Err(format!(
+            "{tool_name} observation.last_scale_ms must be an integer or null"
+        ));
+    }
+
+    Ok(json!({
+        "spec": spec,
+        "observation": observation,
+    }))
 }
 
 fn resource_entry(uri: &str) -> Option<&'static str> {
@@ -1212,6 +1464,141 @@ fn tools() -> Value {
     ]) {
         list.extend(extra);
     }
+    let scale_input_schema = json!({
+        "type": "object",
+        "properties": {
+            "spec": {
+                "type": "object",
+                "properties": {
+                    "pool_id": { "type": "string" },
+                    "provider": {
+                        "type": "string",
+                        "enum": ["micro_vm_pool", "cloud_api", "bare_metal_wake", "dry_run"],
+                    },
+                    "min_workers": { "type": "integer", "minimum": 0 },
+                    "max_workers": { "type": "integer", "minimum": 0 },
+                    "target_queue_per_worker": { "type": "integer", "minimum": 1 },
+                    "scale_up_cooldown_ms": { "type": "integer", "minimum": 10_000 },
+                    "scale_down_cooldown_ms": { "type": "integer", "minimum": 10_000 },
+                    "max_scale_step": { "type": "integer", "minimum": 1 },
+                    "unit_cost_cents_per_hour": { "type": "integer", "minimum": 0 },
+                    "max_hourly_budget_cents": { "type": "integer", "minimum": 0 },
+                },
+                "required": [
+                    "pool_id",
+                    "provider",
+                    "min_workers",
+                    "max_workers",
+                    "target_queue_per_worker",
+                    "scale_up_cooldown_ms",
+                    "scale_down_cooldown_ms",
+                    "max_scale_step",
+                    "unit_cost_cents_per_hour",
+                    "max_hourly_budget_cents",
+                ],
+                "additionalProperties": false,
+            },
+            "observation": {
+                "type": "object",
+                "properties": {
+                    "queue_depth": { "type": "integer", "minimum": 0 },
+                    "active_workers": { "type": "integer", "minimum": 0 },
+                    "idle_workers": { "type": "integer", "minimum": 0 },
+                    "draining_workers": { "type": "integer", "minimum": 0 },
+                    "pressure_permille": { "type": "integer", "minimum": 0, "maximum": 1000 },
+                    "now_ms": { "type": "integer", "minimum": 0 },
+                    "last_scale_ms": { "type": ["integer", "null"], "minimum": 0 },
+                },
+                "required": [
+                    "queue_depth",
+                    "active_workers",
+                    "idle_workers",
+                    "pressure_permille",
+                ],
+                "additionalProperties": false,
+            },
+        },
+        "required": ["spec", "observation"],
+        "additionalProperties": false,
+    });
+    if let Value::Array(extra_sdlc) = json!([
+        {
+            "name": "kiln_config_reload",
+            "description": format!("Hot-reload fleet policy and per-machine slot overrides without restarting the daemon (POST /v1/config/reload). {UNTRUSTED}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reload_from_disk": { "type": "boolean" },
+                    "machine_slots": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "machine": { "type": "string" },
+                                "max_slots": { "type": "integer", "minimum": 0 },
+                            },
+                            "required": ["machine", "max_slots"],
+                            "additionalProperties": false,
+                        },
+                    },
+                    "autonomous_reconcile": { "type": "boolean" },
+                    "auto_remediate": { "type": "boolean" },
+                    "tick_ms": { "type": "integer", "minimum": 1000 },
+                    "workload_identity_audiences": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                    },
+                },
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "kiln_remediate_apply",
+            "description": format!("Persist and idempotently enqueue a closed-loop self-healing CI/deploy remediation attempt (POST /v1/remediate/apply). {UNTRUSTED}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "report": {
+                        "type": "object",
+                        "properties": {
+                            "repository": { "type": "string" },
+                            "branch": { "type": "string" },
+                            "revision": { "type": "string" },
+                            "candidate_id": { "type": "string" },
+                            "source": { "type": "object" },
+                            "error_summary": { "type": "string" },
+                            "log_tail": { "type": "string" },
+                            "eval_warnings": { "type": "array", "items": { "type": "string" } },
+                            "reported_ms": { "type": "integer", "minimum": 0 },
+                        },
+                        "required": [
+                            "repository",
+                            "branch",
+                            "revision",
+                            "candidate_id",
+                            "source",
+                            "error_summary",
+                        ],
+                    },
+                    "policy": { "type": "object" },
+                },
+                "required": ["report"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "kiln_scale_plan",
+            "description": format!("Compute a read-only deterministic compute pool autoscaling plan honoring bounds, cooldowns, and hourly budget caps (POST /v1/compute/scale/plan). {UNTRUSTED}"),
+            "inputSchema": scale_input_schema,
+        },
+        {
+            "name": "kiln_scale_apply",
+            "description": format!("Plan and apply a compute pool autoscaling action through the configured provisioner (POST /v1/compute/scale/apply). {UNTRUSTED}"),
+            "inputSchema": scale_input_schema,
+        },
+    ]) {
+        list.extend(extra_sdlc);
+    }
     Value::Array(list)
 }
 
@@ -1290,8 +1677,13 @@ mod tests {
                 "kiln_approvals",
                 "kiln_approve_pr",
                 "kiln_remediate_plan",
+                "kiln_config_reload",
+                "kiln_remediate_apply",
+                "kiln_scale_plan",
+                "kiln_scale_apply",
             ]
         );
+        assert_eq!(names.len(), 33);
         for entry in entries {
             let desc = entry
                 .get("description")
@@ -1350,6 +1742,97 @@ mod tests {
             (
                 "kiln_remediate_plan",
                 json!({ "report": { "repository": "OnixResearch/kiln" } }),
+            ),
+            ("kiln_config_reload", json!({ "tick_ms": 10 })),
+            (
+                "kiln_config_reload",
+                json!({
+                    "machine_slots": [
+                        { "machine": "aspen1", "max_slots": 999 }
+                    ]
+                }),
+            ),
+            (
+                "kiln_config_reload",
+                json!({
+                    "machine_slots": [
+                        { "machine": "aspen1", "max_slots": 2 },
+                        { "machine": "aspen1", "max_slots": 4 }
+                    ]
+                }),
+            ),
+            (
+                "kiln_remediate_apply",
+                json!({ "report": { "repository": "OnixResearch/kiln" } }),
+            ),
+            (
+                "kiln_scale_plan",
+                json!({
+                    "spec": {
+                        "pool_id": "pool-1",
+                        "provider": "unknown_provider",
+                        "min_workers": 1,
+                        "max_workers": 4,
+                        "target_queue_per_worker": 2,
+                        "scale_up_cooldown_ms": 30_000,
+                        "scale_down_cooldown_ms": 60_000,
+                        "max_scale_step": 2,
+                        "unit_cost_cents_per_hour": 100,
+                        "max_hourly_budget_cents": 1_000,
+                    },
+                    "observation": {
+                        "queue_depth": 4,
+                        "active_workers": 1,
+                        "idle_workers": 0,
+                        "pressure_permille": 500,
+                    }
+                }),
+            ),
+            (
+                "kiln_scale_apply",
+                json!({
+                    "spec": {
+                        "pool_id": "pool-1",
+                        "provider": "micro_vm_pool",
+                        "min_workers": 5,
+                        "max_workers": 2,
+                        "target_queue_per_worker": 2,
+                        "scale_up_cooldown_ms": 30_000,
+                        "scale_down_cooldown_ms": 60_000,
+                        "max_scale_step": 2,
+                        "unit_cost_cents_per_hour": 100,
+                        "max_hourly_budget_cents": 1_000,
+                    },
+                    "observation": {
+                        "queue_depth": 4,
+                        "active_workers": 1,
+                        "idle_workers": 0,
+                        "pressure_permille": 500,
+                    }
+                }),
+            ),
+            (
+                "kiln_scale_apply",
+                json!({
+                    "spec": {
+                        "pool_id": "pool-1",
+                        "provider": "micro_vm_pool",
+                        "min_workers": 1,
+                        "max_workers": 4,
+                        "target_queue_per_worker": 2,
+                        "scale_up_cooldown_ms": 30_000,
+                        "scale_down_cooldown_ms": 60_000,
+                        "max_scale_step": 2,
+                        "unit_cost_cents_per_hour": 100,
+                        "max_hourly_budget_cents": 1_000,
+                    },
+                    "observation": {
+                        "queue_depth": 4,
+                        "active_workers": 1,
+                        "idle_workers": 0,
+                        "pressure_permille": 1_500,
+                    }
+                }),
             ),
         ] {
             let request = json!({

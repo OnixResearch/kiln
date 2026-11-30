@@ -7,7 +7,7 @@ use crate::implementation::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
 #[test]
 fn registry_validates_cleanly() {
     assert_eq!(validate_rpc_registry(FLEET_RPC_REGISTRY), Ok(()));
-    assert_eq!(FLEET_RPC_REGISTRY.len(), 68);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 72);
 }
 
 #[test]
@@ -72,6 +72,22 @@ fn lookup_rpc_matches_exact_and_parameterized_routes() {
         lookup_rpc(HttpMethod::Post, "/v1/remediate/plan").map(|spec| spec.id),
         Some("fleet.remediate.plan")
     );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/config/reload").map(|spec| spec.id),
+        Some("fleet.config.reload")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/remediate/apply").map(|spec| spec.id),
+        Some("fleet.remediate.apply")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/compute/scale/plan").map(|spec| spec.id),
+        Some("fleet.compute.scale_plan")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/compute/scale/apply").map(|spec| spec.id),
+        Some("fleet.compute.scale_apply")
+    );
 }
 
 #[test]
@@ -89,6 +105,10 @@ fn lookup_mcp_tool_resolves_registered_tools() {
         ("kiln_approvals", "fleet.approvals.list"),
         ("kiln_approve_pr", "fleet.approvals.approve"),
         ("kiln_remediate_plan", "fleet.remediate.plan"),
+        ("kiln_config_reload", "fleet.config.reload"),
+        ("kiln_remediate_apply", "fleet.remediate.apply"),
+        ("kiln_scale_plan", "fleet.compute.scale_plan"),
+        ("kiln_scale_apply", "fleet.compute.scale_apply"),
     ] {
         assert_eq!(
             lookup_mcp_tool(tool).map(|spec| spec.id),
@@ -192,6 +212,19 @@ fn web_proxy_admission_matches_policy() {
     assert!(is_web_proxy_admitted(
         HttpMethod::Post,
         "/v1/remediate/plan"
+    ));
+    assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/config/reload"));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/remediate/apply"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/compute/scale/plan"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/compute/scale/apply"
     ));
     assert!(!is_web_proxy_admitted(
         HttpMethod::Get,

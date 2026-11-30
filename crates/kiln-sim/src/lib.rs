@@ -338,9 +338,8 @@ mod tests {
     #[test]
     fn self_healing_remediation_never_exceeds_attempt_budget_under_chaos() -> Result<(), String> {
         use kiln_core::fleet::remediation::{
-            FailureSource, RemediationAttemptRecord, RemediationDecision,
-            RemediationFailureReport, RemediationPolicy, compute_failure_fingerprint,
-            plan_remediation,
+            FailureSource, RemediationAttemptRecord, RemediationDecision, RemediationFailureReport,
+            RemediationPolicy, compute_failure_fingerprint, plan_remediation,
         };
         let policy = RemediationPolicy {
             enabled: true,
@@ -378,8 +377,8 @@ mod tests {
                 reported_ms: now_ms,
             };
             let fp = compute_failure_fingerprint(&report).map_err(|e| e.message)?;
-            let decision = plan_remediation(&policy, &report, &history, now_ms)
-                .map_err(|e| e.message)?;
+            let decision =
+                plan_remediation(&policy, &report, &history, now_ms).map_err(|e| e.message)?;
             match decision {
                 RemediationDecision::EnqueueRepairWork(plan) => {
                     assert_eq!(plan.fingerprint, fp);
@@ -411,6 +410,479 @@ mod tests {
         assert!(skipped >= 1);
         assert!(deferred >= 1);
         assert!(escalated >= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn live_policy_multi_seed_chaos_preserves_monotonic_generation_and_bounds() -> Result<(), String>
+    {
+        use kiln_core::fleet::live_policy::{
+            LiveMachineSlotOverride, LivePolicyPatch, LivePolicyState, MAX_LIVE_POLICY_OVERRIDES,
+            MAX_MACHINE_SLOT_CAP, MAX_TICK_MS, MAX_WORKLOAD_AUDIENCES, MIN_TICK_MS,
+            apply_live_policy_patch,
+        };
+
+        let run_seed = |seed: u64| -> Result<(LivePolicyState, u64, u64, u64), String> {
+            let mut rng = SimRng::new(seed);
+            let mut state = LivePolicyState::default();
+            let mut now_ms = SIM_EPOCH_MS;
+            let mut valid_applied = 0_u64;
+            let mut invalid_rejected = 0_u64;
+            let mut cap_rejected = 0_u64;
+
+            for step in 0..120_u64 {
+                now_ms = now_ms.saturating_add(rng.next_range_u64(1, 30_000));
+                let mode = rng.next_usize(8);
+                let prev = state.clone();
+
+                let (patch, expect_valid) = match mode {
+                    // Valid partial slot override + toggle update.
+                    0..=3 => {
+                        let count = rng.next_usize(4).saturating_add(1);
+                        let mut machine_slots = Vec::with_capacity(count);
+                        let mut used = std::collections::BTreeSet::new();
+                        for _ in 0..count {
+                            // Keep host pool within MAX_LIVE_POLICY_OVERRIDES during normal steps.
+                            let host_idx = rng.next_usize(16);
+                            if used.insert(host_idx) {
+                                let max_slots = u32::try_from(
+                                    rng.next_range_u64(0, u64::from(MAX_MACHINE_SLOT_CAP)),
+                                )
+                                .unwrap_or(MAX_MACHINE_SLOT_CAP);
+                                machine_slots.push(LiveMachineSlotOverride {
+                                    machine: format!("aspen-{host_idx}"),
+                                    max_slots,
+                                });
+                            }
+                        }
+                        let tick_ms = if rng.chance(1, 2) {
+                            Some(rng.next_range_u64(MIN_TICK_MS, MAX_TICK_MS))
+                        } else {
+                            None
+                        };
+                        let audiences = if rng.chance(1, 3) {
+                            let aud_count = rng.next_usize(4);
+                            let mut list = Vec::with_capacity(aud_count);
+                            for idx in 0..aud_count {
+                                list.push(format!("kiln-aud-{step}-{idx}"));
+                            }
+                            Some(list)
+                        } else {
+                            None
+                        };
+                        (
+                            LivePolicyPatch {
+                                machine_slots,
+                                autonomous_reconcile: if rng.chance(1, 2) {
+                                    Some(rng.chance(1, 2))
+                                } else {
+                                    None
+                                },
+                                auto_remediate: if rng.chance(1, 2) {
+                                    Some(rng.chance(1, 2))
+                                } else {
+                                    None
+                                },
+                                tick_ms,
+                                workload_identity_audiences: audiences,
+                                reload_from_disk: rng.chance(1, 4),
+                            },
+                            true,
+                        )
+                    }
+                    // Invalid: max_slots exceeds MAX_MACHINE_SLOT_CAP.
+                    4 => (
+                        LivePolicyPatch {
+                            machine_slots: vec![LiveMachineSlotOverride {
+                                machine: String::from("aspen-0"),
+                                max_slots: MAX_MACHINE_SLOT_CAP.saturating_add(1),
+                            }],
+                            ..LivePolicyPatch::default()
+                        },
+                        false,
+                    ),
+                    // Invalid: duplicate machine in single patch.
+                    5 => (
+                        LivePolicyPatch {
+                            machine_slots: vec![
+                                LiveMachineSlotOverride {
+                                    machine: String::from("aspen-dup"),
+                                    max_slots: 2,
+                                },
+                                LiveMachineSlotOverride {
+                                    machine: String::from("aspen-dup"),
+                                    max_slots: 4,
+                                },
+                            ],
+                            ..LivePolicyPatch::default()
+                        },
+                        false,
+                    ),
+                    // Invalid: tick_ms out of bounds.
+                    6 => {
+                        let bad_tick = if rng.chance(1, 2) {
+                            MIN_TICK_MS.saturating_sub(1)
+                        } else {
+                            MAX_TICK_MS.saturating_add(1)
+                        };
+                        (
+                            LivePolicyPatch {
+                                tick_ms: Some(bad_tick),
+                                ..LivePolicyPatch::default()
+                            },
+                            false,
+                        )
+                    }
+                    // Invalid: audience count cap or control char.
+                    _ => {
+                        let audiences = if rng.chance(1, 2) {
+                            (0..=MAX_WORKLOAD_AUDIENCES)
+                                .map(|i| format!("aud-{i}"))
+                                .collect()
+                        } else {
+                            vec![String::from("bad\naudience")]
+                        };
+                        (
+                            LivePolicyPatch {
+                                workload_identity_audiences: Some(audiences),
+                                ..LivePolicyPatch::default()
+                            },
+                            false,
+                        )
+                    }
+                };
+
+                match apply_live_policy_patch(&state, &patch, now_ms) {
+                    Ok(next) => {
+                        if !expect_valid {
+                            return Err(format!(
+                                "seed {seed} step {step}: expected invalid patch refusal, got Ok"
+                            ));
+                        }
+                        assert_eq!(next.generation, prev.generation.saturating_add(1));
+                        assert_eq!(next.updated_ms, now_ms);
+                        assert!(next.machine_slot_overrides.len() <= MAX_LIVE_POLICY_OVERRIDES);
+                        for &slots in next.machine_slot_overrides.values() {
+                            assert!(slots <= MAX_MACHINE_SLOT_CAP);
+                        }
+                        if let Some(tick) = next.tick_ms {
+                            assert!((MIN_TICK_MS..=MAX_TICK_MS).contains(&tick));
+                        }
+                        if let Some(auds) = &next.workload_identity_audiences {
+                            assert!(auds.len() <= MAX_WORKLOAD_AUDIENCES);
+                        }
+                        if patch.autonomous_reconcile.is_none() {
+                            assert_eq!(next.autonomous_reconcile, prev.autonomous_reconcile);
+                        }
+                        if patch.auto_remediate.is_none() {
+                            assert_eq!(next.auto_remediate, prev.auto_remediate);
+                        }
+                        if patch.tick_ms.is_none() {
+                            assert_eq!(next.tick_ms, prev.tick_ms);
+                        }
+                        state = next;
+                        valid_applied = valid_applied.saturating_add(1);
+                    }
+                    Err(_) => {
+                        if expect_valid {
+                            return Err(format!(
+                                "seed {seed} step {step}: valid live policy patch unexpectedly failed"
+                            ));
+                        }
+                        assert_eq!(state, prev);
+                        invalid_rejected = invalid_rejected.saturating_add(1);
+                    }
+                }
+            }
+
+            // Exercise merged MAX_LIVE_POLICY_OVERRIDES ceiling explicitly.
+            let mut overflow_state = LivePolicyState::default();
+            for idx in 0..MAX_LIVE_POLICY_OVERRIDES {
+                let patch = LivePolicyPatch {
+                    machine_slots: vec![LiveMachineSlotOverride {
+                        machine: format!("cap-host-{idx}"),
+                        max_slots: 1,
+                    }],
+                    ..LivePolicyPatch::default()
+                };
+                overflow_state = apply_live_policy_patch(&overflow_state, &patch, now_ms)
+                    .map_err(|e| e.message)?;
+            }
+            let one_too_many = LivePolicyPatch {
+                machine_slots: vec![LiveMachineSlotOverride {
+                    machine: String::from("cap-host-overflow"),
+                    max_slots: 1,
+                }],
+                ..LivePolicyPatch::default()
+            };
+            if apply_live_policy_patch(&overflow_state, &one_too_many, now_ms).is_err() {
+                cap_rejected = cap_rejected.saturating_add(1);
+            } else {
+                return Err(String::from("expected MAX_LIVE_POLICY_OVERRIDES refusal"));
+            }
+
+            Ok((state, valid_applied, invalid_rejected, cap_rejected))
+        };
+
+        let mut total_valid = 0_u64;
+        let mut total_invalid = 0_u64;
+        let mut total_cap = 0_u64;
+        for idx in 1..=12_u64 {
+            let seed = 0x11CE_0000_u64.wrapping_add(idx.wrapping_mul(0x9E37_79B9));
+            let first = run_seed(seed)?;
+            let second = run_seed(seed)?;
+            assert_eq!(first, second, "live_policy sim must be deterministic");
+            total_valid = total_valid.saturating_add(first.1);
+            total_invalid = total_invalid.saturating_add(first.2);
+            total_cap = total_cap.saturating_add(first.3);
+        }
+        assert!(total_valid > 100);
+        assert!(total_invalid > 100);
+        assert_eq!(total_cap, 12);
+        Ok(())
+    }
+
+    #[test]
+    fn autoscaler_multi_seed_chaos_preserves_scaling_cooldown_and_budget_invariants()
+    -> Result<(), String> {
+        use kiln_core::fleet::autoscaler::{
+            AutoscaleDecision, AutoscaleObservation, AutoscalePoolSpec, ComputeProviderKind,
+            MAX_HOURLY_BUDGET_CENTS, MAX_POOL_WORKERS, MAX_PRESSURE_PERMILLE, MAX_SCALE_STEP,
+            MIN_COOLDOWN_MS, plan_compute_scale,
+        };
+
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        struct AutoscaleSweepSummary {
+            final_workers: u32,
+            scale_ups: u64,
+            scale_downs: u64,
+            holds: u64,
+            cooldowns: u64,
+            budget_caps: u64,
+        }
+
+        let providers = [
+            ComputeProviderKind::MicroVmPool,
+            ComputeProviderKind::CloudApi,
+            ComputeProviderKind::BareMetalWake,
+            ComputeProviderKind::DryRun,
+        ];
+
+        let run_seed = |seed: u64| -> Result<AutoscaleSweepSummary, String> {
+            let mut rng = SimRng::new(seed);
+            let provider = providers
+                .get(rng.next_usize(providers.len()))
+                .copied()
+                .unwrap_or(ComputeProviderKind::DryRun);
+            let min_workers = u32::try_from(rng.next_range_u64(0, 3)).unwrap_or(1);
+            let max_workers = min_workers
+                .saturating_add(u32::try_from(rng.next_range_u64(4, 16)).unwrap_or(8))
+                .min(MAX_POOL_WORKERS);
+            let unit_cost_cents_per_hour = rng.next_range_u64(100, 500);
+            let affordable_cap = rng.next_range_u64(
+                u64::from(min_workers.saturating_add(2)),
+                u64::from(max_workers),
+            );
+            let max_hourly_budget_cents = unit_cost_cents_per_hour
+                .saturating_mul(affordable_cap)
+                .min(MAX_HOURLY_BUDGET_CENTS);
+            let spec = AutoscalePoolSpec {
+                pool_id: format!("pool-{seed:x}"),
+                provider,
+                min_workers,
+                max_workers,
+                target_queue_per_worker: u32::try_from(rng.next_range_u64(1, 4)).unwrap_or(2),
+                scale_up_cooldown_ms: rng.next_range_u64(MIN_COOLDOWN_MS, 60_000),
+                scale_down_cooldown_ms: rng.next_range_u64(MIN_COOLDOWN_MS, 90_000),
+                max_scale_step: u32::try_from(rng.next_range_u64(1, 4))
+                    .unwrap_or(2)
+                    .min(MAX_SCALE_STEP),
+                unit_cost_cents_per_hour,
+                max_hourly_budget_cents,
+            };
+
+            let mut total_workers = min_workers;
+            let mut now_ms = SIM_EPOCH_MS;
+            let mut last_scale_ms: Option<u64> = None;
+            let mut summary = AutoscaleSweepSummary {
+                final_workers: total_workers,
+                scale_ups: 0,
+                scale_downs: 0,
+                holds: 0,
+                cooldowns: 0,
+                budget_caps: 0,
+            };
+
+            for step in 0..150_u64 {
+                // Alternate short steps (triggering cooldowns) and long steps (allowing scale).
+                let advance_ms = if rng.chance(1, 3) {
+                    rng.next_range_u64(1_000, MIN_COOLDOWN_MS.saturating_sub(1))
+                } else {
+                    rng.next_range_u64(15_000, 120_000)
+                };
+                now_ms = now_ms.saturating_add(advance_ms);
+
+                // Mix empty queue (scale-down), moderate load, and heavy bursts (budget cap).
+                let queue_depth = match rng.next_usize(4) {
+                    0 => 0,
+                    1 => u32::try_from(rng.next_range_u64(1, 8)).unwrap_or(4),
+                    2 => u32::try_from(rng.next_range_u64(10, 40)).unwrap_or(20),
+                    _ => u32::try_from(rng.next_range_u64(50, 150)).unwrap_or(80),
+                };
+                let active_workers = if queue_depth == 0 {
+                    if total_workers > 0 && rng.chance(1, 4) {
+                        u32::try_from(rng.next_range_u64(0, u64::from(total_workers))).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                } else {
+                    total_workers.min(queue_depth)
+                };
+                let idle_workers = total_workers.saturating_sub(active_workers);
+                let pressure_permille =
+                    u16::try_from(rng.next_range_u64(0, u64::from(MAX_PRESSURE_PERMILLE)))
+                        .unwrap_or(0);
+                let obs = AutoscaleObservation {
+                    queue_depth,
+                    active_workers,
+                    idle_workers,
+                    draining_workers: u32::try_from(rng.next_usize(3)).unwrap_or(0),
+                    pressure_permille,
+                    now_ms,
+                    last_scale_ms,
+                };
+
+                let decision = plan_compute_scale(&spec, &obs)
+                    .map_err(|e| format!("seed {seed} step {step}: {}", e.message))?;
+
+                match decision {
+                    AutoscaleDecision::ScaleUp {
+                        delta,
+                        current_workers,
+                        target_workers,
+                        estimated_hourly_cents,
+                        ..
+                    } => {
+                        assert_eq!(current_workers, total_workers);
+                        assert!(delta >= 1 && delta <= spec.max_scale_step);
+                        assert_eq!(target_workers, current_workers.saturating_add(delta));
+                        assert!(target_workers <= spec.max_workers);
+                        assert_eq!(
+                            estimated_hourly_cents,
+                            u64::from(target_workers).saturating_mul(spec.unit_cost_cents_per_hour)
+                        );
+                        if spec.unit_cost_cents_per_hour > 0 {
+                            assert!(estimated_hourly_cents <= spec.max_hourly_budget_cents);
+                        }
+                        if let Some(last) = last_scale_ms {
+                            assert!(now_ms >= last.saturating_add(spec.scale_up_cooldown_ms));
+                        }
+                        total_workers = target_workers;
+                        last_scale_ms = Some(now_ms);
+                        summary.scale_ups = summary.scale_ups.saturating_add(1);
+                    }
+                    AutoscaleDecision::ScaleDown {
+                        delta,
+                        current_workers,
+                        target_workers,
+                        estimated_hourly_cents,
+                        ..
+                    } => {
+                        assert_eq!(queue_depth, 0, "must never scale down with non-zero queue");
+                        assert_eq!(current_workers, total_workers);
+                        assert!(delta >= 1 && delta <= spec.max_scale_step);
+                        assert!(delta <= idle_workers, "must never terminate active workers");
+                        assert_eq!(target_workers, current_workers.saturating_sub(delta));
+                        assert!(target_workers >= spec.min_workers);
+                        assert_eq!(
+                            estimated_hourly_cents,
+                            u64::from(target_workers).saturating_mul(spec.unit_cost_cents_per_hour)
+                        );
+                        if let Some(last) = last_scale_ms {
+                            assert!(now_ms >= last.saturating_add(spec.scale_down_cooldown_ms));
+                        }
+                        total_workers = target_workers;
+                        last_scale_ms = Some(now_ms);
+                        summary.scale_downs = summary.scale_downs.saturating_add(1);
+                    }
+                    AutoscaleDecision::Hold {
+                        current_workers, ..
+                    } => {
+                        assert_eq!(current_workers, total_workers);
+                        summary.holds = summary.holds.saturating_add(1);
+                    }
+                    AutoscaleDecision::CooldownActive { retry_after_ms, .. } => {
+                        assert!(retry_after_ms > 0);
+                        assert!(last_scale_ms.is_some());
+                        summary.cooldowns = summary.cooldowns.saturating_add(1);
+                    }
+                    AutoscaleDecision::BudgetCapped {
+                        current_workers,
+                        max_affordable_workers,
+                        max_hourly_budget_cents: capped_budget,
+                        ..
+                    } => {
+                        assert_eq!(current_workers, total_workers);
+                        assert_eq!(capped_budget, spec.max_hourly_budget_cents);
+                        assert!(spec.unit_cost_cents_per_hour > 0);
+                        assert!(max_affordable_workers <= current_workers);
+                        summary.budget_caps = summary.budget_caps.saturating_add(1);
+                    }
+                }
+            }
+
+            // Negative checks: invalid pressure or spec bounds are rejected.
+            let bad_obs = AutoscaleObservation {
+                queue_depth: 1,
+                active_workers: 0,
+                idle_workers: 0,
+                draining_workers: 0,
+                pressure_permille: MAX_PRESSURE_PERMILLE.saturating_add(1),
+                now_ms,
+                last_scale_ms: None,
+            };
+            assert!(plan_compute_scale(&spec, &bad_obs).is_err());
+
+            let mut bad_spec = spec.clone();
+            bad_spec.min_workers = bad_spec.max_workers.saturating_add(1);
+            let ok_obs = AutoscaleObservation {
+                queue_depth: 0,
+                active_workers: 0,
+                idle_workers: 0,
+                draining_workers: 0,
+                pressure_permille: 0,
+                now_ms,
+                last_scale_ms: None,
+            };
+            assert!(plan_compute_scale(&bad_spec, &ok_obs).is_err());
+
+            summary.final_workers = total_workers;
+            Ok(summary)
+        };
+
+        let mut total_up = 0_u64;
+        let mut total_down = 0_u64;
+        let mut total_hold = 0_u64;
+        let mut total_cooldown = 0_u64;
+        let mut total_budget = 0_u64;
+
+        for idx in 1..=16_u64 {
+            let seed = 0x5CA1_E000_u64.wrapping_add(idx.wrapping_mul(0x9E37_79B9));
+            let first = run_seed(seed)?;
+            let second = run_seed(seed)?;
+            assert_eq!(first, second, "autoscaler sim must be deterministic");
+            total_up = total_up.saturating_add(first.scale_ups);
+            total_down = total_down.saturating_add(first.scale_downs);
+            total_hold = total_hold.saturating_add(first.holds);
+            total_cooldown = total_cooldown.saturating_add(first.cooldowns);
+            total_budget = total_budget.saturating_add(first.budget_caps);
+        }
+
+        assert!(total_up > 0, "expected scale-up decisions");
+        assert!(total_down > 0, "expected scale-down decisions");
+        assert!(total_hold > 0, "expected hold decisions");
+        assert!(total_cooldown > 0, "expected cooldown decisions");
+        assert!(total_budget > 0, "expected budget-cap decisions");
         Ok(())
     }
 }

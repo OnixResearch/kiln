@@ -499,7 +499,17 @@ pub fn upstream_path(method: &str, target: &str) -> Option<String> {
         ("POST", ["approvals", id, "approve"]) if query.is_none() && finalizer_attempt_id(id) => {
             Some(format!("/v1/approvals/{id}/approve"))
         }
+        ("POST", ["config", "reload"]) if query.is_none() => Some("/v1/config/reload".to_owned()),
         ("POST", ["remediate", "plan"]) if query.is_none() => Some("/v1/remediate/plan".to_owned()),
+        ("POST", ["remediate", "apply"]) if query.is_none() => {
+            Some("/v1/remediate/apply".to_owned())
+        }
+        ("POST", ["compute", "scale", "plan"]) if query.is_none() => {
+            Some("/v1/compute/scale/plan".to_owned())
+        }
+        ("POST", ["compute", "scale", "apply"]) if query.is_none() => {
+            Some("/v1/compute/scale/apply".to_owned())
+        }
         ("POST", ["workload-identity", "token"]) if query.is_none() => {
             Some("/v1/workload-identity/token".to_owned())
         }
@@ -1486,7 +1496,19 @@ mod tests {
                 "/api/fleet/approvals/apr-1/approve",
                 "/v1/approvals/apr-1/approve",
             ),
+            ("POST", "/api/fleet/config/reload", "/v1/config/reload"),
             ("POST", "/api/fleet/remediate/plan", "/v1/remediate/plan"),
+            ("POST", "/api/fleet/remediate/apply", "/v1/remediate/apply"),
+            (
+                "POST",
+                "/api/fleet/compute/scale/plan",
+                "/v1/compute/scale/plan",
+            ),
+            (
+                "POST",
+                "/api/fleet/compute/scale/apply",
+                "/v1/compute/scale/apply",
+            ),
             (
                 "POST",
                 "/api/fleet/workload-identity/token",
@@ -1525,8 +1547,16 @@ mod tests {
             ("GET", "/api/fleet/approvals/apr-1/approve"),
             ("POST", "/api/fleet/approvals/../approve"),
             ("POST", "/api/fleet/approvals/bad%20id/approve"),
+            ("GET", "/api/fleet/config/reload"),
+            ("POST", "/api/fleet/config/reload?x=1"),
             ("GET", "/api/fleet/remediate/plan"),
             ("POST", "/api/fleet/remediate/plan?x=1"),
+            ("GET", "/api/fleet/remediate/apply"),
+            ("POST", "/api/fleet/remediate/apply?x=1"),
+            ("GET", "/api/fleet/compute/scale/plan"),
+            ("POST", "/api/fleet/compute/scale/plan?x=1"),
+            ("GET", "/api/fleet/compute/scale/apply"),
+            ("POST", "/api/fleet/compute/scale/apply?x=1"),
             ("GET", "/api/fleet/workload-identity/token"),
             ("POST", "/api/fleet/workload-identity/token?x=1"),
         ] {

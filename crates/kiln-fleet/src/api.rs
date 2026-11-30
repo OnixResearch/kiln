@@ -9,16 +9,21 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use kiln_adapter_herdr::client::{MAX_PROMPT_BYTES, codes, pane_handle};
 use kiln_adapter_herdr::{FailureClass, HerdrClient, HerdrFailure, HerdrInventory, MachineLoad};
+use kiln_core::fleet::autoscaler::{AutoscaleObservation, AutoscalePoolSpec, plan_compute_scale};
 use kiln_core::fleet::drift::{
     ConditionStatus, DEFAULT_STATUS_STALE_AFTER_MS, MachineCondition, MachineConditionKind,
     MachineObservedStatus, SpecUpdateRequest, classify_machine_drift,
 };
 use kiln_core::fleet::finalizers::{FinalizerCommand, FinalizerKey};
+use kiln_core::fleet::live_policy::{
+    LiveMachineSlotOverride, LivePolicyPatch, LivePolicyState, apply_live_policy_patch,
+    validate_live_policy_patch,
+};
 use kiln_core::fleet::reconciler::{
     FinalizerBackoffPolicy, HostReconcileInput, RolloutPolicy, plan_drift_reconcile,
     plan_finalizer_reconcile,
@@ -50,6 +55,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::autoscaler::{FailClosedProvisioner, LocalMicroVmProvisioner, apply_compute_scale};
 use crate::config::{FleetConfig, fleet_console_target, machine_label, validate_console_url};
 use crate::controls::{
     ControlStore, FleetControls, MAX_EXPIRED_CLAIMS, MAX_PANE_TEXT_BYTES, RequestIdConflict,
@@ -215,6 +221,7 @@ pub struct Service {
     watch_notifier: Arc<(Mutex<u64>, Condvar)>,
     workload_issuer: Mutex<WorkloadIdentityIssuer>,
     workload_identity_key_path: Option<PathBuf>,
+    live_policy: RwLock<LivePolicyState>,
 }
 
 #[derive(Deserialize)]
@@ -538,14 +545,66 @@ struct RemediatePlanBody {
     history: Vec<RemediationAttemptRecord>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct LivePolicyPatchBody {
+    machine_slots: Vec<LiveMachineSlotOverride>,
+    autonomous_reconcile: Option<bool>,
+    auto_remediate: Option<bool>,
+    tick_ms: Option<u64>,
+    workload_identity_audiences: Option<Vec<String>>,
+    reload_from_disk: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemediateApplyBody {
+    #[serde(default)]
+    policy: Option<RemediationPolicy>,
+    report: RemediationFailureReportBody,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutoscaleObservationBody {
+    queue_depth: u32,
+    active_workers: u32,
+    idle_workers: u32,
+    #[serde(default)]
+    draining_workers: u32,
+    pressure_permille: u16,
+    #[serde(default)]
+    now_ms: Option<u64>,
+    #[serde(default)]
+    last_scale_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComputeScaleBody {
+    spec: AutoscalePoolSpec,
+    observation: AutoscaleObservationBody,
+}
+
 type Handled = Result<Response, Response>;
 
 impl Service {
-    /// Build the service from a validated configuration.
+    /// Build the service from a validated configuration (defaults to rollback
+    /// journal unless `config.wal_mode` is explicitly set to `Some(true)`).
     ///
     /// # Errors
     /// Returns the enrollment or swarm diagnostic.
     pub fn new(config: FleetConfig) -> Result<Self, String> {
+        let wal_mode = config.wal_mode.unwrap_or(false);
+        Self::new_with_wal(config, wal_mode)
+    }
+
+    /// Build the service from a validated configuration with an explicit SQLite
+    /// WAL journal mode selection.
+    ///
+    /// # Errors
+    /// Returns the enrollment or swarm diagnostic.
+    pub fn new_with_wal(config: FleetConfig, wal_mode: bool) -> Result<Self, String> {
         if let Some(console_url) = &config.console_url {
             validate_console_url(console_url)?;
         }
@@ -554,7 +613,8 @@ impl Service {
             &config.implementer.enrollment,
             config.authority_operator.as_deref(),
             config.authority_config.as_deref(),
-        )?;
+        )?
+        .with_wal(wal_mode);
         let swarm = match config.active_swarm() {
             Some(swarm) => Some(Arc::new(SwarmLink::new(swarm)?)),
             None => None,
@@ -615,6 +675,20 @@ impl Service {
             }
             None => WorkloadIdentityIssuer::new_ephemeral(issuer_url, allowed_audiences)?,
         };
+        let initial_audiences = if config.workload_identity_audiences.is_empty() {
+            None
+        } else {
+            Some(config.workload_identity_audiences.clone())
+        };
+        let initial_live_policy = LivePolicyState {
+            generation: 0,
+            machine_slot_overrides: BTreeMap::new(),
+            autonomous_reconcile: config.autonomous_reconcile,
+            auto_remediate: config.auto_remediate,
+            tick_ms: Some(config.policy.tick_ms),
+            workload_identity_audiences: initial_audiences,
+            updated_ms: 0,
+        };
         Ok(Self {
             identity: PeerIdentity::new(&config),
             config: Arc::new(config),
@@ -629,7 +703,155 @@ impl Service {
             watch_notifier: Arc::new((Mutex::new(0), Condvar::new())),
             workload_issuer: Mutex::new(workload_issuer),
             workload_identity_key_path,
+            live_policy: RwLock::new(initial_live_policy),
         })
+    }
+
+    /// Reconfigure SQLite WAL journal mode on the service store.
+    #[must_use]
+    pub fn with_wal(mut self, enabled: bool) -> Self {
+        self.store = self.store.with_wal(enabled);
+        self
+    }
+
+    /// Snapshot the current hot-reloaded live policy state.
+    #[must_use]
+    pub fn live_policy_snapshot(&self) -> LivePolicyState {
+        self.live_policy
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Effective slot ceiling for `machine`, checking live policy overrides
+    /// before falling back to static Herdr inventory or Cloud Hypervisor endpoints.
+    #[must_use]
+    pub fn effective_machine_slots(&self, machine: &str) -> u32 {
+        if let Ok(guard) = self.live_policy.read()
+            && let Some(override_slots) = guard.machine_slot_overrides.get(machine)
+        {
+            return *override_slots;
+        }
+        if let Some(herdr) = self.herdr_client()
+            && let Some(host) = herdr.inventory().machine(machine)
+        {
+            return host
+                .agents
+                .iter()
+                .map(|agent| agent.slots)
+                .fold(0_u32, u32::saturating_add);
+        }
+        if let Some(endpoint) = self
+            .config
+            .cloud_hypervisor_endpoints
+            .iter()
+            .find(|endpoint| endpoint.machine == machine)
+        {
+            return endpoint.max_slots;
+        }
+        0
+    }
+
+    /// Reload live policy overrides from `config.source_path` on disk, atomically
+    /// updating `live_policy` and refreshing workload identity audiences if changed.
+    ///
+    /// Callable from both `POST /v1/config/reload` and `SIGHUP` in `kiln-fleet serve`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if no `source_path` is configured, the disk file is
+    /// unreadable/malformed/invalid, or lock/audience refresh fails.
+    pub fn reload_config_from_disk(&self, now_ms: u64) -> Result<LivePolicyState, String> {
+        let patch = LivePolicyPatch {
+            reload_from_disk: true,
+            ..LivePolicyPatch::default()
+        };
+        self.apply_live_policy_with_optional_disk(&patch, now_ms)
+    }
+
+    fn apply_live_policy_with_optional_disk(
+        &self,
+        inline_patch: &LivePolicyPatch,
+        now_ms: u64,
+    ) -> Result<LivePolicyState, String> {
+        validate_live_policy_patch(inline_patch)
+            .map_err(|diagnostic| format!("{}: {}", diagnostic.code, diagnostic.message))?;
+
+        let effective_patch = if inline_patch.reload_from_disk {
+            let Some(path) = self.config.source_path.as_deref() else {
+                return Err(
+                    "live_policy_no_source_path: fleet configuration has no source_path on disk"
+                        .to_owned(),
+                );
+            };
+            let disk_config = FleetConfig::load(path)
+                .map_err(|error| format!("live_policy_disk_reload: {error}"))?;
+            let mut merged_slots: BTreeMap<String, u32> = disk_config
+                .cloud_hypervisor_endpoints
+                .iter()
+                .map(|endpoint| (endpoint.machine.clone(), endpoint.max_slots))
+                .collect();
+            for entry in &inline_patch.machine_slots {
+                merged_slots.insert(entry.machine.clone(), entry.max_slots);
+            }
+            let machine_slots: Vec<LiveMachineSlotOverride> = merged_slots
+                .into_iter()
+                .map(|(machine, max_slots)| LiveMachineSlotOverride { machine, max_slots })
+                .collect();
+            LivePolicyPatch {
+                machine_slots,
+                autonomous_reconcile: inline_patch
+                    .autonomous_reconcile
+                    .or(Some(disk_config.autonomous_reconcile)),
+                auto_remediate: inline_patch
+                    .auto_remediate
+                    .or(Some(disk_config.auto_remediate)),
+                tick_ms: inline_patch.tick_ms.or(Some(disk_config.policy.tick_ms)),
+                workload_identity_audiences: inline_patch
+                    .workload_identity_audiences
+                    .clone()
+                    .or_else(|| Some(disk_config.workload_identity_audiences.clone())),
+                reload_from_disk: true,
+            }
+        } else {
+            inline_patch.clone()
+        };
+
+        let mut guard = self
+            .live_policy
+            .write()
+            .map_err(|_| "live_policy_lock: live policy lock is poisoned".to_owned())?;
+        let next = apply_live_policy_patch(&guard, &effective_patch, now_ms)
+            .map_err(|diagnostic| format!("{}: {}", diagnostic.code, diagnostic.message))?;
+        if let Some(audiences) = &effective_patch.workload_identity_audiences {
+            self.update_workload_issuer_audiences(audiences)?;
+        }
+        *guard = next.clone();
+        Ok(next)
+    }
+
+    fn update_workload_issuer_audiences(&self, audiences: &[String]) -> Result<(), String> {
+        let resolved: Vec<String> = if audiences.is_empty() {
+            DEFAULT_WORKLOAD_AUDIENCES
+                .iter()
+                .map(|audience| (*audience).to_owned())
+                .collect()
+        } else {
+            audiences.to_vec()
+        };
+        let mut issuer = self
+            .workload_issuer
+            .lock()
+            .map_err(|_| "workload_identity_lock: workload issuer lock is poisoned".to_owned())?;
+        if issuer.policy().allowed_audiences == resolved {
+            return Ok(());
+        }
+        let issuer_url = issuer.policy().issuer_url.clone();
+        let refreshed = match &self.workload_identity_key_path {
+            Some(path) => WorkloadIdentityIssuer::load_or_create(path, issuer_url, resolved)?,
+            None => WorkloadIdentityIssuer::new_ephemeral(issuer_url, resolved)?,
+        };
+        *issuer = refreshed;
+        Ok(())
     }
 
     /// Rotate the active Ed25519 workload identity signing key while keeping
@@ -895,6 +1117,16 @@ impl Service {
                 self.approve_pr(machine, id, &request.body, now_ms)
             }
             ("POST", ["remediate", "plan"]) => self.remediate_plan(&request.body, now_ms),
+            ("POST", ["config", "reload"]) => self.reload_config(machine, &request.body, now_ms),
+            ("POST", ["remediate", "apply"]) => {
+                self.remediate_apply(machine, &request.body, now_ms)
+            }
+            ("POST", ["compute", "scale", "plan"]) => {
+                self.compute_scale_plan(&request.body, now_ms)
+            }
+            ("POST", ["compute", "scale", "apply"]) => {
+                self.compute_scale_apply(machine, &request.body, now_ms)
+            }
             (
                 _,
                 [
@@ -905,7 +1137,9 @@ impl Service {
                 | ["machines", "drift"]
                 | ["reconcile", "plan"]
                 | ["workload-identity", "token"]
-                | ["remediate", "plan"]
+                | ["remediate", "plan" | "apply"]
+                | ["config", "reload"]
+                | ["compute", "scale", "plan" | "apply"]
                 | ["tokens", _, "revoke"]
                 | ["approvals", _, "approve"]
                 | [
@@ -4084,6 +4318,156 @@ impl Service {
             }),
         ))
     }
+
+    fn operator_or_token(&self, machine: &str) -> Result<(), Response> {
+        if self.config.is_operator(machine) || machine.starts_with("token:") {
+            Ok(())
+        } else {
+            Err(Response::error(
+                403,
+                "fleet_operator",
+                "only an operator machine or authorized admin token may use this route",
+            ))
+        }
+    }
+
+    fn reload_config(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let trimmed = body.trim_ascii();
+        let patch = if trimmed.is_empty() {
+            LivePolicyPatch {
+                reload_from_disk: self.config.source_path.is_some(),
+                ..LivePolicyPatch::default()
+            }
+        } else {
+            let raw: Value = parse_body(trimmed)?;
+            if matches!(&raw, Value::Object(map) if map.is_empty()) {
+                LivePolicyPatch {
+                    reload_from_disk: self.config.source_path.is_some(),
+                    ..LivePolicyPatch::default()
+                }
+            } else {
+                let parsed: LivePolicyPatchBody = serde_json::from_value(raw).map_err(|error| {
+                    Response::error(
+                        400,
+                        "fleet_body",
+                        format!("request body is invalid: {error}"),
+                    )
+                })?;
+                LivePolicyPatch {
+                    machine_slots: parsed.machine_slots,
+                    autonomous_reconcile: parsed.autonomous_reconcile,
+                    auto_remediate: parsed.auto_remediate,
+                    tick_ms: parsed.tick_ms,
+                    workload_identity_audiences: parsed.workload_identity_audiences,
+                    reload_from_disk: parsed.reload_from_disk,
+                }
+            }
+        };
+        let updated = self
+            .apply_live_policy_with_optional_disk(&patch, now_ms)
+            .map_err(|error| live_policy_error(&error))?;
+        log::info(
+            "api.config_reloaded",
+            json!({
+                "actor": machine,
+                "generation": updated.generation,
+                "reload_from_disk": patch.reload_from_disk,
+                "autonomous_reconcile": updated.autonomous_reconcile,
+                "auto_remediate": updated.auto_remediate,
+                "slot_override_count": updated.machine_slot_overrides.len(),
+            }),
+        );
+        Ok(Response::new(200, json!({ "policy": updated })))
+    }
+
+    fn remediate_apply(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: RemediateApplyBody = parse_body(body)?;
+        let report = RemediationFailureReport {
+            repository: parsed.report.repository,
+            branch: parsed.report.branch,
+            revision: parsed.report.revision,
+            candidate_id: parsed.report.candidate_id,
+            source: parsed.report.source,
+            error_summary: parsed.report.error_summary,
+            log_tail: parsed.report.log_tail,
+            eval_warnings: parsed.report.eval_warnings,
+            reported_ms: parsed.report.reported_ms.unwrap_or(now_ms),
+        };
+        let policy = parsed.policy.unwrap_or_default();
+        let outcome = self
+            .open("POST /v1/remediate/apply")?
+            .enqueue_remediation_work(&policy, &report, now_ms)
+            .map_err(|error| remediation_apply_error(&error))?;
+        log::info(
+            "api.remediation_applied",
+            json!({
+                "actor": machine,
+                "fingerprint": outcome.fingerprint,
+                "enqueued": outcome.enqueued,
+                "attempt_key": outcome.attempt_key,
+                "work_identity": outcome.work_identity,
+            }),
+        );
+        let status = if outcome.enqueued { 201 } else { 200 };
+        Ok(Response::new(status, json!(outcome)))
+    }
+
+    fn compute_scale_plan(&self, body: &[u8], now_ms: u64) -> Handled {
+        let parsed: ComputeScaleBody = parse_body(body)?;
+        let observation = AutoscaleObservation {
+            queue_depth: parsed.observation.queue_depth,
+            active_workers: parsed.observation.active_workers,
+            idle_workers: parsed.observation.idle_workers,
+            draining_workers: parsed.observation.draining_workers,
+            pressure_permille: parsed.observation.pressure_permille,
+            now_ms: parsed.observation.now_ms.unwrap_or(now_ms),
+            last_scale_ms: parsed.observation.last_scale_ms,
+        };
+        let decision = plan_compute_scale(&parsed.spec, &observation)
+            .map_err(|diagnostic| Response::error(400, &diagnostic.code, diagnostic.message))?;
+        Ok(Response::new(200, json!({ "decision": decision })))
+    }
+
+    fn compute_scale_apply(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: ComputeScaleBody = parse_body(body)?;
+        let observation = AutoscaleObservation {
+            queue_depth: parsed.observation.queue_depth,
+            active_workers: parsed.observation.active_workers,
+            idle_workers: parsed.observation.idle_workers,
+            draining_workers: parsed.observation.draining_workers,
+            pressure_permille: parsed.observation.pressure_permille,
+            now_ms: parsed.observation.now_ms.unwrap_or(now_ms),
+            last_scale_ms: parsed.observation.last_scale_ms,
+        };
+        let report = match &self.config.autoscale_state_dir {
+            Some(dir) => {
+                let provisioner = LocalMicroVmProvisioner::new(dir.clone())
+                    .map_err(|error| autoscale_error(&error))?;
+                apply_compute_scale(&parsed.spec, &observation, &provisioner)
+                    .map_err(|error| autoscale_error(&error))?
+            }
+            None => {
+                let provisioner = FailClosedProvisioner::default();
+                apply_compute_scale(&parsed.spec, &observation, &provisioner)
+                    .map_err(|error| autoscale_error(&error))?
+            }
+        };
+        log::info(
+            "api.compute_scale_applied",
+            json!({
+                "actor": machine,
+                "pool_id": report.pool_id,
+                "provider": report.provider,
+                "applied": report.applied,
+                "provisioned": report.provisioned.len(),
+                "retired": report.retired.len(),
+            }),
+        );
+        Ok(Response::new(200, json!({ "report": report })))
+    }
 }
 
 const DEPLOY_GUARD_REPOSITORY: &str = "fleet/deploy-guard";
@@ -4207,13 +4591,61 @@ fn required_token_action(method: &str, path: &str) -> ApiTokenAction {
         ApiTokenAction::ApprovePr
     } else if trimmed == "/v1/claims" || trimmed.starts_with("/v1/claims/") {
         ApiTokenAction::ManageClaims
-    } else if trimmed == "/v1/workload-identity/token" {
+    } else if trimmed == "/v1/workload-identity/token" || trimmed == "/v1/remediate/apply" {
         ApiTokenAction::ManageEffects
-    } else if trimmed == "/v1/remediate/plan" {
+    } else if trimmed == "/v1/remediate/plan" || trimmed == "/v1/compute/scale/plan" {
         ApiTokenAction::ReadFleet
     } else {
         ApiTokenAction::AdminControl
     }
+}
+
+fn live_policy_error(error: &str) -> Response {
+    let code = error_code(error);
+    let status = match code {
+        Some(
+            "live_policy_invalid_patch"
+            | "live_policy_override_cap"
+            | "live_policy_no_source_path"
+            | "live_policy_disk_reload",
+        ) => 400,
+        Some("live_policy_generation_overflow") => 409,
+        _ => 500,
+    };
+    Response::error(status, code.unwrap_or("live_policy_error"), error)
+}
+
+fn remediation_apply_error(error: &str) -> Response {
+    let code = error_code(error);
+    match code {
+        Some(other) if other.starts_with("remediation_") => Response::error(400, other, error),
+        Some("fleet_remediation_limit" | "fleet_remediation_exists") => {
+            Response::error(409, code.unwrap_or("fleet_remediation"), error)
+        }
+        _ => store_error(error),
+    }
+}
+
+fn autoscale_error(error: &str) -> Response {
+    let code = error_code(error);
+    let status = match code {
+        Some(
+            "autoscaler_invalid_spec"
+            | "autoscaler_invalid_observation"
+            | "autoscaler_pool_id"
+            | "autoscaler_path"
+            | "autoscaler_config"
+            | "autoscaler_scale_up",
+        ) => 400,
+        Some(
+            "compute_provisioner_unavailable"
+            | "compute_provisioner_mismatch"
+            | "autoscaler_capacity"
+            | "autoscaler_scale_down",
+        ) => 409,
+        _ => 500,
+    };
+    Response::error(status, code.unwrap_or("autoscaler_error"), error)
 }
 
 fn redact_token_record(record: &ApiTokenRecord) -> Value {

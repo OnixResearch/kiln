@@ -266,6 +266,9 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     observe(LIB, "list_pr_approvals"),
     operator(LIB, "record_nix_build_reuse"),
     observe(LIB, "lookup_nix_build_reuse"),
+    operator(LIB, "record_remediation_attempt"),
+    observe(LIB, "list_remediation_attempts"),
+    operator(LIB, "enqueue_remediation_work"),
     // ── Implementer: fleet ledger ──
     // Normalized fleet storage dual-write controls, backfill, and parity reads.
     operator(FLEET, "set_dual_write_mode"),
@@ -465,6 +468,10 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     observe(FLEET_API, "GET /v1/approvals"),
     operator(FLEET_API, "POST /v1/approvals/{id}/approve"),
     observe(FLEET_API, "POST /v1/remediate/plan"),
+    operator(FLEET_API, "POST /v1/config/reload"),
+    operator(FLEET_API, "POST /v1/remediate/apply"),
+    observe(FLEET_API, "POST /v1/compute/scale/plan"),
+    operator(FLEET_API, "POST /v1/compute/scale/apply"),
     // ── Web campaign controls ──
     observe(CONTROLS, "GET /api/implementation/campaign-definitions"),
     observe(CONTROLS, "GET /api/implementation/campaigns/inbox"),

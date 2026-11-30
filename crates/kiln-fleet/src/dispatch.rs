@@ -24,14 +24,19 @@ use kiln_adapter_herdr::{
 use kiln_adapter_swarm::Article;
 use kiln_core::fleet::finalizers::{FinalizerCommand, FinalizerKey, TargetOutcome};
 use kiln_core::fleet::placement::MoveRequest;
+use kiln_core::fleet::reconciler::{
+    FinalizerBackoffPolicy, HostReconcileInput, RolloutPolicy, plan_drift_reconcile,
+    plan_finalizer_reconcile,
+};
 use kiln_core::fleet::scheduling::{
     CordonState, DEFAULT_CPU_SHED_PCT, DEFAULT_MEMORY_SHED_PCT, SchedulingMatch,
     evaluate_machine_placement, synthesize_pressure_taints,
 };
 use kiln_core::fleet::{
     AgentStatus, ClaimCommand, ClaimEffect, ClaimOutcome, FleetAgent, FleetEffect, FleetScope,
-    FleetSession, ForeignClaim, HandoffInstructions, Observation, Placement, SessionState,
-    SessionWorkspace, branch_name, overlaps, parse_scope, render_attempt_prompt,
+    FleetSession, FleetTarget, ForeignClaim, HandoffInstructions, Observation, Placement,
+    ScopePath, SessionState, SessionWorkspace, branch_name, overlaps, parse_scope,
+    render_attempt_prompt,
 };
 use kiln_core::implementation::{
     DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, FailureClass as AttemptFailure,
@@ -74,6 +79,8 @@ pub const DECISION_SUBJECT_PREFIX: &str = "DECISION";
 pub const SHORT_IDENTITY_CHARS: usize = 12;
 /// Characters of a stored failure reason.
 pub const MAX_REASON_CHARS: usize = 400;
+/// Bounded number of planned reconcile actions included per structured telemetry log.
+const MAX_RECONCILE_LOG_ACTIONS: usize = 16;
 
 /// What one tick did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -164,7 +171,6 @@ impl Dispatcher {
 
     /// Tick forever on the configured cadence.
     pub fn run(mut self) {
-        let tick = Duration::from_millis(self.service.config.policy.tick_ms);
         loop {
             let now_ms = (self.service.clock)();
             match self.tick(now_ms) {
@@ -178,7 +184,12 @@ impl Dispatcher {
                 Ok(_) => {}
                 Err(error) => log::warn("dispatch.tick_failed", json!({ "error": error })),
             }
-            std::thread::sleep(tick);
+            let tick_ms = self
+                .service
+                .live_policy_snapshot()
+                .tick_ms
+                .unwrap_or(self.service.config.policy.tick_ms);
+            std::thread::sleep(Duration::from_millis(tick_ms));
         }
     }
 
@@ -189,6 +200,7 @@ impl Dispatcher {
     /// Returns a store diagnostic that stopped the tick.
     pub fn tick(&mut self, now_ms: u64) -> Result<TickReport, String> {
         let config = Arc::clone(&self.service.config);
+        let live_policy = self.service.live_policy_snapshot();
         if self.herdr.is_some() {
             let recovery = self.store.recover(now_ms)?;
             if !recovery.expired.is_empty() {
@@ -222,6 +234,9 @@ impl Dispatcher {
             log::info("claims.swept", json!({ "claims": swept }));
         }
         self.mirror(window.as_deref())?;
+        if live_policy.autonomous_reconcile {
+            self.autonomous_reconcile_step(now_ms);
+        }
         let Some(herdr) = self.herdr.clone() else {
             self.service
                 .record_tick_summary(summarize_tick(now_ms, 0, 0, 0, Vec::new()));
@@ -248,6 +263,35 @@ impl Dispatcher {
         let controls = self.service.controls_snapshot();
         let dispatch_paused = controls.dispatch_pause.paused;
         let mut dispatch_occupancy = filter_draining_occupancy(&occupancy, &controls);
+        if !live_policy.machine_slot_overrides.is_empty() {
+            let mut capped_out = BTreeSet::new();
+            for (machine, load) in &dispatch_occupancy.machines {
+                if !live_policy.machine_slot_overrides.contains_key(machine) {
+                    continue;
+                }
+                let cap = self.service.effective_machine_slots(machine);
+                let used = match load {
+                    MachineLoad::Available(counts) => config
+                        .dispatch
+                        .kinds
+                        .iter()
+                        .map(|kind| counts.get(kind).copied().unwrap_or(0))
+                        .fold(0_u32, u32::saturating_add),
+                    _ => u32::MAX,
+                };
+                if used >= cap {
+                    capped_out.insert(machine.clone());
+                }
+            }
+            if !capped_out.is_empty() {
+                dispatch_occupancy
+                    .machines
+                    .retain(|label, _| !capped_out.contains(label));
+                dispatch_occupancy
+                    .pressure
+                    .retain(|label, _| !capped_out.contains(label));
+            }
+        }
         if let Ok(scheduling) = self.store.fleet_scheduling_state() {
             let mut rejected = BTreeSet::new();
             for machine in dispatch_occupancy.machines.keys() {
@@ -256,11 +300,7 @@ impl Dispatcher {
                     .get(machine)
                     .cloned()
                     .unwrap_or(CordonState::Active);
-                let mut taints = scheduling
-                    .taints
-                    .get(machine)
-                    .cloned()
-                    .unwrap_or_default();
+                let mut taints = scheduling.taints.get(machine).cloned().unwrap_or_default();
                 if let Some(pressure) = sampled_pressure.get(machine) {
                     let policy = PressurePolicy::default();
                     let cpu_pct = u8::try_from((pressure.cpu_permille / 10).min(100)).ok();
@@ -289,13 +329,28 @@ impl Dispatcher {
                     .retain(|label, _| !rejected.contains(label));
             }
         }
-        let raw_free_slots = free_slots(
+        let raw_free_slots = free_slots_with_overrides(
             herdr.inventory(),
             &dispatch_occupancy,
             &config.dispatch.kinds,
+            |machine| {
+                live_policy
+                    .machine_slot_overrides
+                    .contains_key(machine)
+                    .then(|| self.service.effective_machine_slots(machine))
+            },
         );
-        let total_unfiltered_slots =
-            free_slots(herdr.inventory(), &occupancy, &config.dispatch.kinds);
+        let total_unfiltered_slots = free_slots_with_overrides(
+            herdr.inventory(),
+            &occupancy,
+            &config.dispatch.kinds,
+            |machine| {
+                live_policy
+                    .machine_slot_overrides
+                    .contains_key(machine)
+                    .then(|| self.service.effective_machine_slots(machine))
+            },
+        );
         let free_slots = if dispatch_paused { 0 } else { raw_free_slots };
         let policy = config.policy.fleet();
         let planned = self.store.fleet_plan(now_ms, free_slots, &policy)?;
@@ -344,6 +399,93 @@ impl Dispatcher {
             planned,
             performed,
         })
+    }
+
+    /// Compute the bounded fleet drift and finalizer reconciliation plans and
+    /// emit structured telemetry when `autonomous_reconcile` is enabled.
+    fn autonomous_reconcile_step(&mut self, now_ms: u64) {
+        let state = match self.store.fleet_state() {
+            Ok(state) => state,
+            Err(error) => {
+                log::warn(
+                    "dispatch.autonomous_reconcile_failed",
+                    json!({ "observed_ms": now_ms, "error": error }),
+                );
+                return;
+            }
+        };
+        let live_claims: Vec<_> = state.claims.live(now_ms).collect();
+        let inputs: Vec<HostReconcileInput> = self
+            .service
+            .config
+            .machines()
+            .into_iter()
+            .map(|host| {
+                let active_attempts = state
+                    .sessions
+                    .sessions
+                    .values()
+                    .filter(|session| session.machine == host && !session.state.is_ended())
+                    .count();
+                let system_claim_held = live_claims.iter().any(|claim| {
+                    matches!(
+                        (&claim.scope.target, &claim.scope.path),
+                        (FleetTarget::Machine(claimed_host), ScopePath::Whole)
+                            if claimed_host == host
+                    ) || matches!(
+                        (&claim.scope.target, &claim.scope.path),
+                        (FleetTarget::Machine(claimed_host), ScopePath::Path(path))
+                            if claimed_host == host && path == "system"
+                    )
+                });
+                HostReconcileInput {
+                    machine: host.to_owned(),
+                    spec: state.machine_specs.get(host).cloned(),
+                    status: state.machine_statuses.get(host).cloned(),
+                    cordon: state.machine_cordons.get(host).cloned(),
+                    active_attempts,
+                    system_claim_held,
+                }
+            })
+            .collect();
+        let drift_plan = plan_drift_reconcile(
+            &inputs,
+            &state.disruption_budgets,
+            &RolloutPolicy::default(),
+            now_ms,
+        );
+        let finalizer_plan = plan_finalizer_reconcile(
+            &state.finalizers,
+            &BTreeMap::new(),
+            &FinalizerBackoffPolicy::default(),
+            now_ms,
+        );
+        let drift_actions: Vec<_> = drift_plan
+            .actions
+            .iter()
+            .take(MAX_RECONCILE_LOG_ACTIONS)
+            .collect();
+        let finalizer_actions: Vec<_> = finalizer_plan
+            .actions
+            .iter()
+            .take(MAX_RECONCILE_LOG_ACTIONS)
+            .collect();
+        log::info(
+            "dispatch.autonomous_reconcile",
+            json!({
+                "observed_ms": now_ms,
+                "in_sync_hosts": drift_plan.in_sync_hosts.len(),
+                "drifted_hosts": drift_plan.drifted_hosts.len(),
+                "degraded_hosts": drift_plan.degraded_hosts.len(),
+                "unknown_hosts": drift_plan.unknown_hosts.len(),
+                "drift_action_count": drift_plan.actions.len(),
+                "drift_actions": drift_actions,
+                "terminating_attempts": finalizer_plan.terminating_attempts,
+                "stuck_attempts": finalizer_plan.stuck_attempts,
+                "finalizer_action_count": finalizer_plan.actions.len(),
+                "finalizer_actions": finalizer_actions,
+            }),
+        );
     }
 
     // r[impl kiln.fleet.mirror]
@@ -1694,20 +1836,52 @@ impl Dispatcher {
 /// Free slots of the dispatch kinds on machines observed this round.
 #[must_use]
 pub fn free_slots(inventory: &HerdrInventory, occupancy: &Occupancy, kinds: &[AgentKind]) -> u32 {
+    free_slots_with_overrides(inventory, occupancy, kinds, |_| None)
+}
+
+/// Free slots of the dispatch kinds on machines observed this round, honoring
+/// any live per-machine slot cap overrides returned by `override_cap`.
+#[must_use]
+pub fn free_slots_with_overrides<F>(
+    inventory: &HerdrInventory,
+    occupancy: &Occupancy,
+    kinds: &[AgentKind],
+    mut override_cap: F,
+) -> u32
+where
+    F: FnMut(&str) -> Option<u32>,
+{
     inventory
         .machines
         .iter()
         .filter_map(|machine| match occupancy.machines.get(&machine.label) {
-            Some(MachineLoad::Available(counts)) => Some(
-                kinds
-                    .iter()
-                    .map(|kind| {
-                        machine
-                            .slots(*kind)
-                            .saturating_sub(counts.get(kind).copied().unwrap_or(0))
-                    })
-                    .fold(0_u32, u32::saturating_add),
-            ),
+            Some(MachineLoad::Available(counts)) => {
+                if let Some(cap) = override_cap(&machine.label) {
+                    if !machine
+                        .agents
+                        .iter()
+                        .any(|agent| kinds.contains(&agent.kind))
+                    {
+                        return Some(0);
+                    }
+                    let used = kinds
+                        .iter()
+                        .map(|kind| counts.get(kind).copied().unwrap_or(0))
+                        .fold(0_u32, u32::saturating_add);
+                    Some(cap.saturating_sub(used))
+                } else {
+                    Some(
+                        kinds
+                            .iter()
+                            .map(|kind| {
+                                machine
+                                    .slots(*kind)
+                                    .saturating_sub(counts.get(kind).copied().unwrap_or(0))
+                            })
+                            .fold(0_u32, u32::saturating_add),
+                    )
+                }
+            }
             _ => None,
         })
         .fold(0_u32, u32::saturating_add)
@@ -2202,5 +2376,36 @@ mod tests {
         ] {
             assert_ne!(other, base);
         }
+    }
+
+    #[test]
+    fn free_slots_with_overrides_applies_live_slot_caps() {
+        let inventory = inventory();
+        let counts = |used: u32| MachineLoad::Available(KindCounts::from([(AgentKind::Omp, used)]));
+        let occupancy = Occupancy {
+            machines: BTreeMap::from([("aspen1".into(), counts(1)), ("aspen3".into(), counts(1))]),
+            pressure: BTreeMap::new(),
+        };
+        // Static: aspen1 (4 - 1 = 3) + aspen3 (2 - 1 = 1) = 4.
+        assert_eq!(
+            free_slots_with_overrides(&inventory, &occupancy, &[AgentKind::Omp], |_| None),
+            4
+        );
+        // Live override raises aspen3 from 2 -> 6 and throttles aspen1 from 4 -> 1 (0 free).
+        assert_eq!(
+            free_slots_with_overrides(&inventory, &occupancy, &[AgentKind::Omp], |label| {
+                match label {
+                    "aspen1" => Some(1),
+                    "aspen3" => Some(6),
+                    _ => None,
+                }
+            }),
+            5
+        );
+        // Unsupported kind still yields 0 even with a non-zero live override.
+        assert_eq!(
+            free_slots_with_overrides(&inventory, &occupancy, &[AgentKind::Claude], |_| Some(8)),
+            0
+        );
     }
 }

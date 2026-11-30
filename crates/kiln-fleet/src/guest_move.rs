@@ -7,8 +7,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use kiln_core::fleet::guest_move::{
     DestinationAdmission, DestinationPlacementGrant, GuestCompatibilityProfile, GuestMoveEffect,
@@ -160,6 +164,19 @@ pub trait GuestMoveProvider {
         plan: &GuestMovePlan,
         step: GuestMoveStepKind,
     ) -> Result<GuestMoveReconcileObservation, String>;
+
+    /// Roll back a paused source guest (e.g. `PUT /api/v1/vm.resume`) after a
+    /// confirmed post-pause failure and before destination restore succeeds.
+    /// Never called on `LostReply` (`Uncertain`) to avoid split-brain.
+    fn rollback_source(
+        &mut self,
+        _plan: &GuestMovePlan,
+    ) -> Result<ProviderStepReply<ContentId>, String> {
+        Ok(ProviderStepReply::Failed {
+            cause: "guest_move_rollback_unsupported: provider does not implement source rollback"
+                .into(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -268,6 +285,1304 @@ impl GuestMoveProvider for UnavailableGuestMoveProvider {
         _step: GuestMoveStepKind,
     ) -> Result<GuestMoveReconcileObservation, String> {
         Err(Self::unavailable_error())
+    }
+
+    fn rollback_source(
+        &mut self,
+        _plan: &GuestMovePlan,
+    ) -> Result<ProviderStepReply<ContentId>, String> {
+        Err(Self::unavailable_error())
+    }
+}
+
+/// Default read/write timeout for Cloud Hypervisor Unix-socket API requests.
+pub const DEFAULT_CH_IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum HTTP response size accepted from a Cloud Hypervisor API socket.
+pub const MAX_CH_RESPONSE_BYTES: usize = 64 * 1_024;
+/// Maximum total bytes hashed or copied for one guest checkpoint snapshot.
+pub const MAX_CH_SNAPSHOT_BYTES: u64 = 512 * 1_024 * 1_024;
+/// Maximum regular files permitted inside one guest checkpoint snapshot directory.
+pub const MAX_CH_SNAPSHOT_FILES: usize = 256;
+/// Maximum directory recursion depth permitted inside a snapshot directory.
+const MAX_CH_SNAPSHOT_DEPTH: usize = 4;
+/// Maximum configured Cloud Hypervisor machine endpoints per provider.
+pub const MAX_CH_ENDPOINTS: usize = 64;
+/// Chunk size used for streaming BLAKE3 hashing and bounded snapshot copies.
+const SNAPSHOT_IO_CHUNK_BYTES: usize = 64 * 1_024;
+/// Domain separation tag for checkpoint directory BLAKE3 digests.
+const CHECKPOINT_DIGEST_DOMAIN: &[u8] = b"kiln.fleet-guest-checkpoint.v1\0";
+
+static STAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Configured Cloud Hypervisor runtime endpoint for one fleet machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudHypervisorEndpoint {
+    pub machine: String,
+    pub api_socket: PathBuf,
+    pub snapshot_dir: PathBuf,
+    pub max_slots: u32,
+}
+
+/// Verified checkpoint artifact summary emitted after `PUT /api/v1/vm.snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestCheckpointReceipt {
+    pub move_id: ContentId,
+    pub digest: ContentId,
+    pub total_bytes: u64,
+    pub file_count: usize,
+    pub source_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct UnixHttpResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum UnixHttpError {
+    /// Failed before transmitting request bytes (e.g. connect error or invalid path).
+    BeforeSend(String),
+    /// Request bytes were written, but response was timed out, truncated, or malformed.
+    AfterSend(String),
+}
+
+fn blake3_content_id(domain: &str, parts: &[&str]) -> Result<ContentId, String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain.as_bytes());
+    hasher.update(&[0]);
+    for part in parts {
+        hasher.update(&(part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    ContentId::from_blake3_hex(hasher.finalize().to_hex().as_str())
+        .map_err(|e| format!("failed to derive content identity for {domain}: {e:?}"))
+}
+
+fn default_ch_profile() -> Result<GuestCompatibilityProfile, String> {
+    Ok(GuestCompatibilityProfile {
+        vmm_version: "cloud-hypervisor".into(),
+        vmm_binary: blake3_content_id("kiln.ch.profile.vmm_binary.v1", &["cloud-hypervisor"])?,
+        kernel: blake3_content_id("kiln.ch.profile.kernel.v1", &["default"])?,
+        initrd: blake3_content_id("kiln.ch.profile.initrd.v1", &["default"])?,
+        cpu_profile: blake3_content_id("kiln.ch.profile.cpu.v1", &["x86_64"])?,
+        memory_backing: blake3_content_id("kiln.ch.profile.memory.v1", &["file"])?,
+        devices: blake3_content_id("kiln.ch.profile.devices.v1", &["vsock-only"])?,
+        vcpus: 2,
+        memory_mib: 1024,
+    })
+}
+
+fn validate_move_id(move_id: &str) -> Result<(), String> {
+    if move_id.len() != 64
+        || !move_id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "guest_move_invalid_id: move id '{move_id}' must be a 64-character lowercase hex digest"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_clean_root_path(path: &Path, label: &str) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("guest_move_path: {label} path must not be empty"));
+    }
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("guest_move_path: {label} path must be valid UTF-8"))?;
+    if text.chars().any(char::is_control) {
+        return Err(format!(
+            "guest_move_path: {label} path must not contain control characters"
+        ));
+    }
+    for component in path.components() {
+        if matches!(component, Component::ParentDir) {
+            return Err(format!(
+                "guest_move_path: {label} path traversal component '..' is forbidden"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn safe_move_subdir(snapshot_root: &Path, move_id: &str) -> Result<PathBuf, String> {
+    validate_clean_root_path(snapshot_root, "snapshot_dir")?;
+    validate_move_id(move_id)?;
+    let joined = snapshot_root.join(move_id);
+    if joined.parent() != Some(snapshot_root) {
+        return Err("guest_move_path: resolved move directory escaped snapshot root".into());
+    }
+    if let Ok(meta) = fs::symlink_metadata(&joined) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "guest_move_path: snapshot move directory {} must not be a symlink",
+                joined.display()
+            ));
+        }
+    }
+    Ok(joined)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SnapshotLimits {
+    max_files: usize,
+    max_bytes: u64,
+}
+
+fn collect_snapshot_entries_recursive(
+    root: &Path,
+    current: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    limits: SnapshotLimits,
+    total_bytes: &mut u64,
+    out: &mut Vec<(String, PathBuf, u64)>,
+) -> Result<(), String> {
+    if depth > MAX_CH_SNAPSHOT_DEPTH {
+        return Err("guest_move_checkpoint: snapshot directory nesting exceeds limit".into());
+    }
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(current)
+        .map_err(|e| format!("cannot read snapshot dir {}: {e}", current.display()))?
+    {
+        let entry = entry.map_err(|e| format!("cannot read snapshot dir entry: {e}"))?;
+        let file_name = entry.file_name();
+        let leaf = file_name
+            .to_str()
+            .ok_or_else(|| "guest_move_checkpoint: non-UTF-8 snapshot filename".to_owned())?;
+        if leaf.is_empty()
+            || leaf == "."
+            || leaf == ".."
+            || leaf.contains('/')
+            || leaf.contains('\\')
+            || leaf.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "guest_move_checkpoint: invalid snapshot entry name '{leaf}'"
+            ));
+        }
+        entries.push((leaf.to_owned(), entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (leaf, abs_path) in entries {
+        if !abs_path.starts_with(root) {
+            return Err("guest_move_checkpoint: snapshot entry escaped root directory".into());
+        }
+        let meta = fs::symlink_metadata(&abs_path)
+            .map_err(|e| format!("cannot inspect snapshot entry {}: {e}", abs_path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(format!(
+                "guest_move_checkpoint: symlink refused inside snapshot directory: {}",
+                abs_path.display()
+            ));
+        }
+        let rel = if rel_prefix.is_empty() {
+            leaf
+        } else {
+            format!("{rel_prefix}/{leaf}")
+        };
+        if ft.is_dir() {
+            collect_snapshot_entries_recursive(
+                root,
+                &abs_path,
+                &rel,
+                depth.saturating_add(1),
+                limits,
+                total_bytes,
+                out,
+            )?;
+        } else if ft.is_file() {
+            if out.len() >= limits.max_files {
+                return Err(format!(
+                    "guest_move_checkpoint: snapshot file count exceeds limit {}",
+                    limits.max_files
+                ));
+            }
+            let len = meta.len();
+            *total_bytes = total_bytes.checked_add(len).ok_or_else(|| {
+                "guest_move_checkpoint: snapshot total byte size overflow".to_owned()
+            })?;
+            if *total_bytes > limits.max_bytes {
+                return Err(format!(
+                    "guest_move_checkpoint: snapshot size {} exceeds max {} bytes",
+                    *total_bytes, limits.max_bytes
+                ));
+            }
+            out.push((rel, abs_path, len));
+        } else {
+            return Err(format!(
+                "guest_move_checkpoint: non-regular file refused in snapshot directory: {}",
+                abs_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn hash_snapshot_dir(
+    dir: &Path,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<(ContentId, u64, usize), String> {
+    let dir_meta = fs::symlink_metadata(dir).map_err(|e| {
+        format!(
+            "guest_move_checkpoint: missing snapshot dir {}: {e}",
+            dir.display()
+        )
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "guest_move_checkpoint: snapshot path {} must be a regular directory",
+            dir.display()
+        ));
+    }
+
+    let mut total_bytes: u64 = 0;
+    let mut entries = Vec::new();
+    let limits = SnapshotLimits {
+        max_files,
+        max_bytes,
+    };
+    collect_snapshot_entries_recursive(dir, dir, "", 0, limits, &mut total_bytes, &mut entries)?;
+    if entries.is_empty() {
+        return Err(format!(
+            "guest_move_checkpoint: snapshot directory {} contains no files",
+            dir.display()
+        ));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(CHECKPOINT_DIGEST_DOMAIN);
+    let mut buf = vec![0u8; SNAPSHOT_IO_CHUNK_BYTES];
+    let mut hashed_total: u64 = 0;
+
+    for (rel_path, abs_path, expected_len) in &entries {
+        hasher.update(&(rel_path.len() as u64).to_be_bytes());
+        hasher.update(rel_path.as_bytes());
+        hasher.update(&expected_len.to_be_bytes());
+
+        let mut file = fs::File::open(abs_path).map_err(|e| {
+            format!(
+                "guest_move_checkpoint: cannot open snapshot file {}: {e}",
+                abs_path.display()
+            )
+        })?;
+        let mut read_file: u64 = 0;
+        loop {
+            let n = file.read(&mut buf).map_err(|e| {
+                format!(
+                    "guest_move_checkpoint: read error on {}: {e}",
+                    abs_path.display()
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            let slice = buf
+                .get(..n)
+                .ok_or_else(|| "guest_move_checkpoint: read length exceeded buffer".to_owned())?;
+            read_file = read_file.checked_add(n as u64).ok_or_else(|| {
+                "guest_move_checkpoint: file length overflow while hashing".to_owned()
+            })?;
+            hashed_total = hashed_total.checked_add(n as u64).ok_or_else(|| {
+                "guest_move_checkpoint: total byte overflow while hashing".to_owned()
+            })?;
+            if hashed_total > max_bytes {
+                return Err(format!(
+                    "guest_move_checkpoint: snapshot size exceeded max {max_bytes} bytes while hashing"
+                ));
+            }
+            hasher.update(slice);
+        }
+        if read_file != *expected_len {
+            return Err(format!(
+                "guest_move_checkpoint: snapshot file {} size changed while hashing ({read_file} != {expected_len})",
+                abs_path.display()
+            ));
+        }
+    }
+
+    let digest = ContentId::from_blake3_hex(hasher.finalize().to_hex().as_str())
+        .map_err(|e| format!("guest_move_checkpoint: invalid blake3 digest: {e:?}"))?;
+    Ok((digest, hashed_total, entries.len()))
+}
+
+fn copy_snapshot_dir_atomic(
+    src_dir: &Path,
+    dest_root: &Path,
+    move_id: &str,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<PathBuf, String> {
+    let dst_dir = safe_move_subdir(dest_root, move_id)?;
+    fs::create_dir_all(dest_root).map_err(|e| {
+        format!(
+            "guest_move_transfer: cannot create destination snapshot root {}: {e}",
+            dest_root.display()
+        )
+    })?;
+
+    let mut total_bytes: u64 = 0;
+    let mut entries = Vec::new();
+    let limits = SnapshotLimits {
+        max_files,
+        max_bytes,
+    };
+    collect_snapshot_entries_recursive(
+        src_dir,
+        src_dir,
+        "",
+        0,
+        limits,
+        &mut total_bytes,
+        &mut entries,
+    )?;
+    if entries.is_empty() {
+        return Err(format!(
+            "guest_move_transfer: source snapshot directory {} contains no files",
+            src_dir.display()
+        ));
+    }
+
+    let seq = STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let stage_name = format!(".{move_id}.stage.{}.{seq}", std::process::id());
+    let stage_dir = dest_root.join(&stage_name);
+    fs::create_dir_all(&stage_dir).map_err(|e| {
+        format!(
+            "guest_move_transfer: cannot create staging dir {}: {e}",
+            stage_dir.display()
+        )
+    })?;
+
+    let copy_result: Result<(), String> = (|| {
+        let mut buf = vec![0u8; SNAPSHOT_IO_CHUNK_BYTES];
+        let mut copied_total: u64 = 0;
+        for (rel_path, abs_src, expected_len) in &entries {
+            let rel_as_path = Path::new(rel_path);
+            for comp in rel_as_path.components() {
+                if !matches!(comp, Component::Normal(_)) {
+                    return Err(format!(
+                        "guest_move_transfer: refusing unsafe relative snapshot path '{rel_path}'"
+                    ));
+                }
+            }
+            let target = stage_dir.join(rel_as_path);
+            if !target.starts_with(&stage_dir) {
+                return Err(format!(
+                    "guest_move_transfer: target path escaped staging directory for '{rel_path}'"
+                ));
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "guest_move_transfer: cannot create staging subdir {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            let mut src_file = fs::File::open(abs_src).map_err(|e| {
+                format!(
+                    "guest_move_transfer: cannot open source file {}: {e}",
+                    abs_src.display()
+                )
+            })?;
+            let mut dst_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .map_err(|e| {
+                    format!(
+                        "guest_move_transfer: cannot create staged file {}: {e}",
+                        target.display()
+                    )
+                })?;
+            let mut copied_file: u64 = 0;
+            loop {
+                let n = src_file.read(&mut buf).map_err(|e| {
+                    format!(
+                        "guest_move_transfer: read failed on {}: {e}",
+                        abs_src.display()
+                    )
+                })?;
+                if n == 0 {
+                    break;
+                }
+                let slice = buf
+                    .get(..n)
+                    .ok_or_else(|| "guest_move_transfer: read length exceeded buffer".to_owned())?;
+                copied_file = copied_file
+                    .checked_add(n as u64)
+                    .ok_or_else(|| "guest_move_transfer: file byte count overflow".to_owned())?;
+                copied_total = copied_total
+                    .checked_add(n as u64)
+                    .ok_or_else(|| "guest_move_transfer: total byte count overflow".to_owned())?;
+                if copied_total > max_bytes {
+                    return Err(format!(
+                        "guest_move_transfer: copied snapshot exceeded max {max_bytes} bytes"
+                    ));
+                }
+                dst_file.write_all(slice).map_err(|e| {
+                    format!(
+                        "guest_move_transfer: write failed on {}: {e}",
+                        target.display()
+                    )
+                })?;
+            }
+            if copied_file != *expected_len {
+                return Err(format!(
+                    "guest_move_transfer: file {} length changed during copy ({copied_file} != {expected_len})",
+                    abs_src.display()
+                ));
+            }
+            dst_file.sync_all().map_err(|e| {
+                format!(
+                    "guest_move_transfer: fsync failed on {}: {e}",
+                    target.display()
+                )
+            })?;
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(&dst_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "guest_move_transfer: refusing to replace symlink at {}",
+                    dst_dir.display()
+                ));
+            }
+            fs::remove_dir_all(&dst_dir).map_err(|e| {
+                format!(
+                    "guest_move_transfer: cannot remove stale destination dir {}: {e}",
+                    dst_dir.display()
+                )
+            })?;
+        }
+        fs::rename(&stage_dir, &dst_dir).map_err(|e| {
+            format!(
+                "guest_move_transfer: cannot atomically publish {} -> {}: {e}",
+                stage_dir.display(),
+                dst_dir.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if let Err(err) = copy_result {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err);
+    }
+    Ok(dst_dir)
+}
+
+#[cfg(unix)]
+fn find_http_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|pos| pos.saturating_add(4))
+}
+
+#[cfg(unix)]
+fn parse_http_headers(header_bytes: &[u8]) -> Result<(u16, Option<usize>), String> {
+    let header_text = std::str::from_utf8(header_bytes)
+        .map_err(|_| "Cloud Hypervisor HTTP response headers are not valid UTF-8".to_owned())?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "Cloud Hypervisor HTTP response missing status line".to_owned())?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts
+        .next()
+        .ok_or_else(|| "Cloud Hypervisor HTTP response missing protocol version".to_owned())?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(format!(
+            "Cloud Hypervisor HTTP response has unsupported version '{version}'"
+        ));
+    }
+    let status_str = parts
+        .next()
+        .ok_or_else(|| "Cloud Hypervisor HTTP response missing status code".to_owned())?;
+    let status = status_str
+        .parse::<u16>()
+        .map_err(|_| format!("Cloud Hypervisor HTTP response invalid status '{status_str}'"))?;
+
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                let parsed = value.trim().parse::<usize>().map_err(|_| {
+                    format!(
+                        "Cloud Hypervisor HTTP response invalid Content-Length '{}'",
+                        value.trim()
+                    )
+                })?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(
+                            "Cloud Hypervisor HTTP response has conflicting Content-Length headers"
+                                .to_owned(),
+                        );
+                    }
+                }
+                content_length = Some(parsed);
+            }
+        }
+    }
+    Ok((status, content_length))
+}
+
+#[cfg(unix)]
+fn send_unix_http_request(
+    socket_path: &Path,
+    method: &str,
+    target_path: &str,
+    json_body: Option<&[u8]>,
+    timeout: Duration,
+    max_response_bytes: usize,
+) -> Result<UnixHttpResponse, UnixHttpError> {
+    if !socket_path.exists() {
+        return Err(UnixHttpError::BeforeSend(format!(
+            "Cloud Hypervisor API socket does not exist: {}",
+            socket_path.display()
+        )));
+    }
+    let mut stream = UnixStream::connect(socket_path).map_err(|e| {
+        UnixHttpError::BeforeSend(format!(
+            "cannot connect to Cloud Hypervisor socket {}: {e}",
+            socket_path.display()
+        ))
+    })?;
+    stream.set_read_timeout(Some(timeout)).map_err(|e| {
+        UnixHttpError::BeforeSend(format!("cannot configure socket read timeout: {e}"))
+    })?;
+    stream.set_write_timeout(Some(timeout)).map_err(|e| {
+        UnixHttpError::BeforeSend(format!("cannot configure socket write timeout: {e}"))
+    })?;
+
+    let mut req = Vec::new();
+    match json_body {
+        Some(body) => {
+            let head = format!(
+                "{method} {target_path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            req.extend_from_slice(head.as_bytes());
+            req.extend_from_slice(body);
+        }
+        None => {
+            let head = format!(
+                "{method} {target_path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            req.extend_from_slice(head.as_bytes());
+        }
+    }
+
+    stream.write_all(&req).map_err(|e| {
+        UnixHttpError::AfterSend(format!(
+            "failed writing {method} {target_path} to {}: {e}",
+            socket_path.display()
+        ))
+    })?;
+    let _ = stream.flush();
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4_096];
+    let mut parsed_header: Option<(usize, u16, Option<usize>)> = None;
+
+    loop {
+        if let Some((header_end, status, content_length)) = parsed_header {
+            if status == 204 || status == 304 || (100..200).contains(&status) {
+                break;
+            }
+            if let Some(cl) = content_length {
+                let expected_total = header_end.saturating_add(cl);
+                if raw.len() >= expected_total {
+                    break;
+                }
+            }
+        }
+        let remaining = max_response_bytes
+            .saturating_add(1)
+            .saturating_sub(raw.len());
+        if remaining == 0 {
+            return Err(UnixHttpError::AfterSend(format!(
+                "Cloud Hypervisor response for {method} {target_path} exceeded {max_response_bytes} bytes"
+            )));
+        }
+        let to_read = remaining.min(chunk.len());
+        let read_slice = chunk
+            .get_mut(..to_read)
+            .ok_or_else(|| UnixHttpError::AfterSend("response read slice bounds error".into()))?;
+        let n = stream.read(read_slice).map_err(|e| {
+            UnixHttpError::AfterSend(format!(
+                "failed reading reply for {method} {target_path} from {}: {e}",
+                socket_path.display()
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        let received = read_slice
+            .get(..n)
+            .ok_or_else(|| UnixHttpError::AfterSend("received slice bounds error".into()))?;
+        raw.extend_from_slice(received);
+        if raw.len() > max_response_bytes {
+            return Err(UnixHttpError::AfterSend(format!(
+                "Cloud Hypervisor response for {method} {target_path} exceeded {max_response_bytes} bytes"
+            )));
+        }
+        if parsed_header.is_none() {
+            if let Some(header_end) = find_http_header_end(&raw) {
+                let header_bytes = raw.get(..header_end).ok_or_else(|| {
+                    UnixHttpError::AfterSend("response header bounds error".into())
+                })?;
+                let (status, content_length) =
+                    parse_http_headers(header_bytes).map_err(UnixHttpError::AfterSend)?;
+                if let Some(cl) = content_length {
+                    if header_end.saturating_add(cl) > max_response_bytes {
+                        return Err(UnixHttpError::AfterSend(format!(
+                            "Cloud Hypervisor Content-Length {cl} exceeds max {max_response_bytes} bytes"
+                        )));
+                    }
+                }
+                parsed_header = Some((header_end, status, content_length));
+            }
+        }
+    }
+
+    let (header_end, status, content_length) = parsed_header.ok_or_else(|| {
+        UnixHttpError::AfterSend(format!(
+            "Cloud Hypervisor closed connection before complete HTTP headers for {method} {target_path}"
+        ))
+    })?;
+    let body_slice = raw.get(header_end..).unwrap_or(&[]);
+    let body = match content_length {
+        Some(cl) if body_slice.len() >= cl => body_slice.get(..cl).unwrap_or(&[]).to_vec(),
+        Some(cl) => {
+            return Err(UnixHttpError::AfterSend(format!(
+                "Cloud Hypervisor truncated response body ({} < {cl} bytes) for {method} {target_path}",
+                body_slice.len()
+            )));
+        }
+        None => body_slice.to_vec(),
+    };
+
+    Ok(UnixHttpResponse { status, body })
+}
+
+#[cfg(not(unix))]
+fn send_unix_http_request(
+    _socket_path: &Path,
+    _method: &str,
+    _target_path: &str,
+    _json_body: Option<&[u8]>,
+    _timeout: Duration,
+    _max_response_bytes: usize,
+) -> Result<UnixHttpResponse, UnixHttpError> {
+    Err(UnixHttpError::BeforeSend(
+        "Cloud Hypervisor Unix domain sockets are unsupported on this platform".into(),
+    ))
+}
+
+/// Real Cloud Hypervisor `GuestMoveProvider` communicating over local Unix
+/// domain sockets using bounded HTTP/1.1 requests and BLAKE3 checkpoint digests.
+#[derive(Clone, Debug)]
+pub struct CloudHypervisorGuestMoveProvider {
+    endpoints: BTreeMap<String, CloudHypervisorEndpoint>,
+    io_timeout: Duration,
+    max_response_bytes: usize,
+    max_snapshot_bytes: u64,
+    max_snapshot_files: usize,
+    default_profile: GuestCompatibilityProfile,
+    source_overrides: BTreeMap<String, GuestMoveSource>,
+    checkpoints: BTreeMap<String, GuestCheckpointReceipt>,
+}
+
+impl CloudHypervisorGuestMoveProvider {
+    /// Create a provider from explicit Cloud Hypervisor endpoints.
+    /// An empty endpoint set is allowed here and fails closed on `check_available()`.
+    pub fn new(
+        endpoints: impl IntoIterator<Item = CloudHypervisorEndpoint>,
+    ) -> Result<Self, String> {
+        let mut map = BTreeMap::new();
+        for ep in endpoints {
+            if ep.machine.trim().is_empty() || ep.machine.chars().any(char::is_control) {
+                return Err("guest_move_config: endpoint machine label must be non-empty".into());
+            }
+            if map.len() >= MAX_CH_ENDPOINTS {
+                return Err(format!(
+                    "guest_move_config: configured endpoints exceed limit {MAX_CH_ENDPOINTS}"
+                ));
+            }
+            if map.contains_key(&ep.machine) {
+                return Err(format!(
+                    "guest_move_config: duplicate Cloud Hypervisor endpoint for machine '{}'",
+                    ep.machine
+                ));
+            }
+            validate_clean_root_path(&ep.api_socket, "api_socket")?;
+            validate_clean_root_path(&ep.snapshot_dir, "snapshot_dir")?;
+            map.insert(ep.machine.clone(), ep);
+        }
+        Ok(Self {
+            endpoints: map,
+            io_timeout: DEFAULT_CH_IO_TIMEOUT,
+            max_response_bytes: MAX_CH_RESPONSE_BYTES,
+            max_snapshot_bytes: MAX_CH_SNAPSHOT_BYTES,
+            max_snapshot_files: MAX_CH_SNAPSHOT_FILES,
+            default_profile: default_ch_profile()?,
+            source_overrides: BTreeMap::new(),
+            checkpoints: BTreeMap::new(),
+        })
+    }
+
+    /// Create an unconfigured provider with zero endpoints (fails closed before any I/O).
+    pub fn empty() -> Result<Self, String> {
+        Self::new(std::iter::empty())
+    }
+
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn with_default_profile(mut self, profile: GuestCompatibilityProfile) -> Self {
+        self.default_profile = profile;
+        self
+    }
+
+    /// Register explicit source guest metadata for a session (useful when the
+    /// fleet store does not yet hold full VMM compatibility metadata).
+    #[must_use]
+    pub fn with_source(mut self, source: GuestMoveSource) -> Self {
+        self.source_overrides
+            .insert(source.session.as_str().to_owned(), source);
+        self
+    }
+
+    #[must_use]
+    pub fn endpoints(&self) -> &BTreeMap<String, CloudHypervisorEndpoint> {
+        &self.endpoints
+    }
+
+    #[must_use]
+    pub fn last_checkpoint_receipt(&self, move_id: &ContentId) -> Option<&GuestCheckpointReceipt> {
+        self.checkpoints.get(move_id.as_str())
+    }
+
+    fn endpoint(&self, machine: &str) -> Result<&CloudHypervisorEndpoint, String> {
+        self.endpoints.get(machine).ok_or_else(|| {
+            format!(
+                "fleet_placement_unavailable: no Cloud Hypervisor endpoint configured for machine '{machine}'"
+            )
+        })
+    }
+
+    fn call_endpoint(
+        &self,
+        machine: &str,
+        method: &str,
+        target_path: &str,
+        json_body: Option<&[u8]>,
+    ) -> Result<Result<UnixHttpResponse, ProviderStepReply<ContentId>>, String> {
+        let ep = self.endpoint(machine)?;
+        match send_unix_http_request(
+            &ep.api_socket,
+            method,
+            target_path,
+            json_body,
+            self.io_timeout,
+            self.max_response_bytes,
+        ) {
+            Ok(resp) if (200..=299).contains(&resp.status) => Ok(Ok(resp)),
+            Ok(resp) => {
+                let body_preview = String::from_utf8_lossy(&resp.body);
+                let trimmed = body_preview.trim();
+                let cause = if trimmed.is_empty() {
+                    format!(
+                        "cloud-hypervisor {method} {target_path} on '{machine}' returned HTTP {}",
+                        resp.status
+                    )
+                } else {
+                    format!(
+                        "cloud-hypervisor {method} {target_path} on '{machine}' returned HTTP {}: {trimmed}",
+                        resp.status
+                    )
+                };
+                Ok(Err(ProviderStepReply::Failed { cause }))
+            }
+            Err(UnixHttpError::BeforeSend(cause)) => Ok(Err(ProviderStepReply::Failed { cause })),
+            Err(UnixHttpError::AfterSend(cause)) => Ok(Err(ProviderStepReply::LostReply { cause })),
+        }
+    }
+
+    /// Execute `PUT /api/v1/vm.snapshot` on the source host and return a
+    /// BLAKE3-verified [`GuestCheckpointReceipt`] with exact digest and byte size.
+    pub fn capture_checkpoint_receipt(
+        &mut self,
+        plan: &GuestMovePlan,
+    ) -> Result<ProviderStepReply<GuestCheckpointReceipt>, String> {
+        let ep = self.endpoint(&plan.source_host)?.clone();
+        let move_id = plan.identity.as_str();
+        let snap_dir = safe_move_subdir(&ep.snapshot_dir, move_id)?;
+        fs::create_dir_all(&snap_dir).map_err(|e| {
+            format!(
+                "guest_move_checkpoint: cannot create source snapshot dir {}: {e}",
+                snap_dir.display()
+            )
+        })?;
+        let destination_url = format!("file://{}", snap_dir.display());
+        let body = serde_json::to_vec(&serde_json::json!({
+            "destination_url": destination_url,
+        }))
+        .map_err(|e| e.to_string())?;
+
+        match self.call_endpoint(&plan.source_host, "PUT", "/api/v1/vm.snapshot", Some(&body))? {
+            Ok(_) => {}
+            Err(ProviderStepReply::Failed { cause }) => {
+                return Ok(ProviderStepReply::Failed { cause });
+            }
+            Err(ProviderStepReply::LostReply { cause }) => {
+                return Ok(ProviderStepReply::LostReply { cause });
+            }
+            Err(ProviderStepReply::Confirmed(_)) => {
+                return Err("unexpected confirmed error branch".into());
+            }
+        }
+
+        let (digest, total_bytes, file_count) =
+            match hash_snapshot_dir(&snap_dir, self.max_snapshot_files, self.max_snapshot_bytes) {
+                Ok(summary) => summary,
+                Err(cause) => return Ok(ProviderStepReply::Failed { cause }),
+            };
+        let receipt = GuestCheckpointReceipt {
+            move_id: plan.identity.clone(),
+            digest,
+            total_bytes,
+            file_count,
+            source_dir: snap_dir,
+        };
+        self.checkpoints
+            .insert(plan.identity.as_str().to_owned(), receipt.clone());
+        Ok(ProviderStepReply::Confirmed(receipt))
+    }
+}
+
+impl GuestMoveProvider for CloudHypervisorGuestMoveProvider {
+    fn check_available(&self) -> Result<(), String> {
+        if self.endpoints.is_empty() {
+            return Err(
+                "fleet_placement_unavailable: guest_move_unsupported: no Cloud Hypervisor endpoints configured; failing closed before any socket I/O"
+                    .into(),
+            );
+        }
+        for ep in self.endpoints.values() {
+            if ep.max_slots == 0 {
+                return Err(format!(
+                    "fleet_placement_unavailable: Cloud Hypervisor endpoint '{}' has max_slots = 0",
+                    ep.machine
+                ));
+            }
+            if !ep.api_socket.exists() {
+                return Err(format!(
+                    "fleet_placement_unavailable: Cloud Hypervisor API socket missing for '{}': {}",
+                    ep.machine,
+                    ep.api_socket.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_source(
+        &self,
+        store: &mut Implementer,
+        request: &GuestMoveRequest,
+        now_ms: u64,
+    ) -> Result<GuestMoveSource, String> {
+        let source = if let Some(overridden) = self.source_overrides.get(request.session.as_str()) {
+            overridden.clone()
+        } else {
+            let vm = blake3_content_id(
+                "kiln.ch.vm.v1",
+                &[request.attempt.as_str(), request.session.as_str()],
+            )?;
+            classify_fleet_source(
+                store,
+                request,
+                now_ms,
+                request.placement_version,
+                self.default_profile.clone(),
+                vm,
+                true,
+            )?
+        };
+        let _ = self.endpoint(&source.source_host)?;
+        Ok(source)
+    }
+
+    fn admit_destination(
+        &self,
+        service: &Service,
+        destination: &str,
+        profile: &GuestCompatibilityProfile,
+    ) -> Result<DestinationAdmission, String> {
+        let ep = self.endpoint(destination)?;
+        let socket_ready = ep.api_socket.exists();
+        let disk_ready =
+            ep.snapshot_dir.exists() || ep.snapshot_dir.parent().is_some_and(Path::exists);
+        let draining = service.controls_snapshot().is_draining(destination);
+        Ok(DestinationAdmission {
+            host: destination.to_owned(),
+            profile: profile.clone(),
+            disk_ready: disk_ready && socket_ready,
+            has_free_capacity: ep.max_slots > 0 && socket_ready,
+            draining,
+        })
+    }
+
+    fn grant_destination_placement(
+        &mut self,
+        plan: &GuestMovePlan,
+    ) -> Result<ProviderStepReply<DestinationPlacementGrant>, String> {
+        let src = self.endpoint(&plan.source_host)?;
+        let dst = self.endpoint(&plan.request.destination)?;
+        if !src.api_socket.exists() || !dst.api_socket.exists() {
+            return Ok(ProviderStepReply::Failed {
+                cause: "Cloud Hypervisor source or destination socket unavailable during placement grant".into(),
+            });
+        }
+        let target_ver = plan.target_placement_version.to_string();
+        let fence_str = plan.request.fence.to_string();
+        let grant_id = blake3_content_id(
+            "kiln.ch.placement-grant.v1",
+            &[
+                plan.identity.as_str(),
+                &plan.request.destination,
+                &target_ver,
+            ],
+        )?;
+        let source_resources_fenced = blake3_content_id(
+            "kiln.ch.source-fence.v1",
+            &[plan.identity.as_str(), &plan.source_host, &fence_str],
+        )?;
+        Ok(ProviderStepReply::Confirmed(DestinationPlacementGrant {
+            plan: plan.identity.clone(),
+            attempt: plan.request.attempt.clone(),
+            session: plan.request.session.clone(),
+            fence: plan.request.fence,
+            source_host: plan.source_host.clone(),
+            source_placement_version: plan.request.placement_version,
+            destination_host: plan.request.destination.clone(),
+            destination_placement_version: plan.target_placement_version,
+            grant_id,
+            source_resources_fenced,
+        }))
+    }
+
+    fn fence_source_resources(
+        &mut self,
+        plan: &GuestMovePlan,
+        grant: &DestinationPlacementGrant,
+    ) -> Result<ProviderStepReply<ContentId>, String> {
+        let _ = self.endpoint(&plan.source_host)?;
+        if grant.plan != plan.identity {
+            return Ok(ProviderStepReply::Failed {
+                cause: "placement grant identity does not match active move plan".into(),
+            });
+        }
+        Ok(ProviderStepReply::Confirmed(
+            grant.source_resources_fenced.clone(),
+        ))
+    }
+
+    fn pause_source(
+        &mut self,
+        _effect: &GuestMoveEffect,
+        plan: &GuestMovePlan,
+    ) -> Result<ProviderStepReply<ContentId>, String> {
+        match self.call_endpoint(&plan.source_host, "PUT", "/api/v1/vm.pause", None)? {
+            Ok(resp) => {
+                let status = resp.status.to_string();
+                let evidence = blake3_content_id(
+                    "kiln.ch.vm-pause.v1",
+                    &[plan.identity.as_str(), &plan.source_host, &status],
+                )?;
+                Ok(ProviderStepReply::Confirmed(evidence))
+            }
+            Err(reply) => Ok(reply),
+        }
+    }
+
+    fn capture_checkpoint(
+        &mut self,
+        _effect: &GuestMoveEffect,
+        plan: &GuestMovePlan,
+    ) -> Result<ProviderStepReply<ContentId>, String> {
+        match self.capture_checkpoint_receipt(plan)? {
+            ProviderStepReply::Confirmed(receipt) => {
+                Ok(ProviderStepReply::Confirmed(receipt.digest))
+            }
+            ProviderStepReply::LostReply { cause } => Ok(ProviderStepReply::LostReply { cause }),
+            ProviderStepReply::Failed { cause } => Ok(ProviderStepReply::Failed { cause }),
+        }
+    }
+
+    fn transfer_checkpoint(
+        &mut self,
+        _effect: &GuestMoveEffect,
+        plan: &GuestMovePlan,
+        checkpoint: &ContentId,
+    ) -> Result<ProviderStepReply<ContentId>, String> {
+        let src_ep = self.endpoint(&plan.source_host)?.clone();
+        let dst_ep = self.endpoint(&plan.request.destination)?.clone();
+        let move_id = plan.identity.as_str();
+        let src_dir = match safe_move_subdir(&src_ep.snapshot_dir, move_id) {
+            Ok(path) => path,
+            Err(cause) => return Ok(ProviderStepReply::Failed { cause }),
+        };
+
+        let (src_digest, _, _) =
+            match hash_snapshot_dir(&src_dir, self.max_snapshot_files, self.max_snapshot_bytes) {
+                Ok(summary) => summary,
+                Err(cause) => return Ok(ProviderStepReply::Failed { cause }),
+            };
+        if &src_digest != checkpoint {
+            return Ok(ProviderStepReply::Failed {
+                cause: format!(
+                    "guest_move_checkpoint_tampered: source snapshot BLAKE3 digest mismatch (expected {}, observed {})",
+                    checkpoint.as_str(),
+                    src_digest.as_str()
+                ),
+            });
+        }
+
+        let dst_dir = match copy_snapshot_dir_atomic(
+            &src_dir,
+            &dst_ep.snapshot_dir,
+            move_id,
+            self.max_snapshot_files,
+            self.max_snapshot_bytes,
+        ) {
+            Ok(path) => path,
+            Err(cause) => return Ok(ProviderStepReply::Failed { cause }),
+        };
+
+        let (dst_digest, _, _) =
+            match hash_snapshot_dir(&dst_dir, self.max_snapshot_files, self.max_snapshot_bytes) {
+                Ok(summary) => summary,
+                Err(cause) => {
+                    let _ = fs::remove_dir_all(&dst_dir);
+                    return Ok(ProviderStepReply::Failed { cause });
+                }
+            };
+        if &dst_digest != checkpoint {
+            let _ = fs::remove_dir_all(&dst_dir);
+            return Ok(ProviderStepReply::Failed {
+                cause: format!(
+                    "guest_move_checkpoint_tampered: destination snapshot BLAKE3 digest mismatch (expected {}, observed {})",
+                    checkpoint.as_str(),
+                    dst_digest.as_str()
+                ),
+            });
+        }
+
+        Ok(ProviderStepReply::Confirmed(dst_digest))
+    }
+
+    fn restore_destination(
+        &mut self,
+        _effect: &GuestMoveEffect,
+        plan: &GuestMovePlan,
+        _grant: &DestinationPlacementGrant,
+    ) -> Result<ProviderStepReply<ContentId>, String> {
+        let dst_ep = self.endpoint(&plan.request.destination)?.clone();
+        let move_id = plan.identity.as_str();
+        let dst_dir = match safe_move_subdir(&dst_ep.snapshot_dir, move_id) {
+            Ok(path) => path,
+            Err(cause) => return Ok(ProviderStepReply::Failed { cause }),
+        };
+
+        if let Some(receipt) = self.checkpoints.get(move_id) {
+            let (observed_digest, _, _) =
+                match hash_snapshot_dir(&dst_dir, self.max_snapshot_files, self.max_snapshot_bytes)
+                {
+                    Ok(summary) => summary,
+                    Err(cause) => return Ok(ProviderStepReply::Failed { cause }),
+                };
+            if observed_digest != receipt.digest {
+                return Ok(ProviderStepReply::Failed {
+                    cause: format!(
+                        "guest_move_checkpoint_tampered: destination snapshot altered before restore (expected {}, observed {})",
+                        receipt.digest.as_str(),
+                        observed_digest.as_str()
+                    ),
+                });
+            }
+        }
+
+        let source_url = format!("file://{}", dst_dir.display());
+        let body = serde_json::to_vec(&serde_json::json!({
+            "source_url": source_url,
+        }))
+        .map_err(|e| e.to_string())?;
+
+        let restore_status = match self.call_endpoint(
+            &plan.request.destination,
+            "PUT",
+            "/api/v1/vm.restore",
+            Some(&body),
+        )? {
+            Ok(resp) => resp.status,
+            Err(reply) => return Ok(reply),
+        };
+
+        let resume_status = match self.call_endpoint(
+            &plan.request.destination,
+            "PUT",
+            "/api/v1/vm.resume",
+            None,
+        )? {
+            Ok(resp) => resp.status,
+            Err(reply) => {
+                let _ = self.call_endpoint(
+                    &plan.request.destination,
+                    "PUT",
+                    "/api/v1/vm.shutdown",
+                    None,
+                );
+                return Ok(reply);
+            }
+        };
+
+        let statuses = format!("{restore_status}:{resume_status}");
+        let evidence = blake3_content_id(
+            "kiln.ch.vm-restore-resume.v1",
+            &[plan.identity.as_str(), &plan.request.destination, &statuses],
+        )?;
+        Ok(ProviderStepReply::Confirmed(evidence))
+    }
+
+    fn reconnect_restored_guest(
+        &mut self,
+        _effect: &GuestMoveEffect,
+        plan: &GuestMovePlan,
+        grant: &DestinationPlacementGrant,
+    ) -> Result<ProviderStepReply<ReconnectConfirmation>, String> {
+        let dst_ep = self.endpoint(&plan.request.destination)?;
+        if !dst_ep.api_socket.exists() {
+            return Ok(ProviderStepReply::Failed {
+                cause: format!(
+                    "destination Cloud Hypervisor socket missing during reconnect on '{}'",
+                    plan.request.destination
+                ),
+            });
+        }
+        let epoch_str = grant.destination_placement_version.to_string();
+        let reconnect_id = blake3_content_id(
+            "kiln.ch.reconnect.v1",
+            &[
+                plan.identity.as_str(),
+                plan.request.session.as_str(),
+                &epoch_str,
+            ],
+        )?;
+        Ok(ProviderStepReply::Confirmed(ReconnectConfirmation {
+            plan: plan.identity.clone(),
+            attempt: plan.request.attempt.clone(),
+            session: plan.request.session.clone(),
+            epoch: grant.destination_placement_version,
+            reconnect_id,
+        }))
+    }
+
+    fn retire_source(
+        &mut self,
+        _effect: &GuestMoveEffect,
+        plan: &GuestMovePlan,
+        _grant: &DestinationPlacementGrant,
+        _reconnect: &ReconnectConfirmation,
+    ) -> Result<ProviderStepReply<ContentId>, String> {
+        let src_ep = self.endpoint(&plan.source_host)?.clone();
+        let shutdown_status =
+            match self.call_endpoint(&plan.source_host, "PUT", "/api/v1/vm.shutdown", None)? {
+                Ok(resp) => resp.status,
+                Err(reply) => return Ok(reply),
+            };
+
+        if let Ok(src_dir) = safe_move_subdir(&src_ep.snapshot_dir, plan.identity.as_str()) {
+            if src_dir.exists() {
+                let _ = fs::remove_dir_all(&src_dir);
+            }
+        }
+        self.checkpoints.remove(plan.identity.as_str());
+
+        let status = shutdown_status.to_string();
+        let evidence = blake3_content_id(
+            "kiln.ch.vm-shutdown.v1",
+            &[plan.identity.as_str(), &plan.source_host, &status],
+        )?;
+        Ok(ProviderStepReply::Confirmed(evidence))
+    }
+
+    fn reconcile_native_step(
+        &self,
+        plan: &GuestMovePlan,
+        step: GuestMoveStepKind,
+    ) -> Result<GuestMoveReconcileObservation, String> {
+        let host = match step {
+            GuestMoveStepKind::Pause
+            | GuestMoveStepKind::Checkpoint
+            | GuestMoveStepKind::RetireSource => &plan.source_host,
+            GuestMoveStepKind::Transfer
+            | GuestMoveStepKind::Restore
+            | GuestMoveStepKind::Reconnect => &plan.request.destination,
+        };
+        match self.call_endpoint(host, "GET", "/api/v1/vm.info", None)? {
+            Ok(resp) => {
+                let status = resp.status.to_string();
+                let evidence = blake3_content_id(
+                    "kiln.ch.reconcile.v1",
+                    &[plan.identity.as_str(), step.as_str(), &status],
+                )?;
+                Ok(GuestMoveReconcileObservation::Observed { evidence })
+            }
+            Err(ProviderStepReply::Failed { cause })
+            | Err(ProviderStepReply::LostReply { cause }) => {
+                Ok(GuestMoveReconcileObservation::StillUnknown { cause })
+            }
+            Err(ProviderStepReply::Confirmed(evidence)) => {
+                Ok(GuestMoveReconcileObservation::Observed { evidence })
+            }
+        }
+    }
+
+    fn rollback_source(
+        &mut self,
+        plan: &GuestMovePlan,
+    ) -> Result<ProviderStepReply<ContentId>, String> {
+        match self.call_endpoint(&plan.source_host, "PUT", "/api/v1/vm.resume", None)? {
+            Ok(resp) => {
+                let status = resp.status.to_string();
+                let evidence = blake3_content_id(
+                    "kiln.ch.vm-rollback-resume.v1",
+                    &[plan.identity.as_str(), &plan.source_host, &status],
+                )?;
+                Ok(ProviderStepReply::Confirmed(evidence))
+            }
+            Err(reply) => Ok(reply),
+        }
     }
 }
 
@@ -532,10 +1847,8 @@ pub fn submit_with_provider<P: GuestMoveProvider>(
                     return Ok(GuestMoveStatus::from_state(&state, now_ms));
                 }
                 ProviderStepReply::Failed { cause } => {
-                    if let Some(step) = state
-                        .plan
-                        .steps
-                        .get_mut(GuestMoveStepKind::Restore.index())
+                    let _ = provider.rollback_source(&state.plan);
+                    if let Some(step) = state.plan.steps.get_mut(GuestMoveStepKind::Restore.index())
                     {
                         step.status = GuestMoveStepStatus::Failed;
                         step.diagnostic = Some(cause);
@@ -559,8 +1872,7 @@ pub fn submit_with_provider<P: GuestMoveProvider>(
                         .map_err(|e| map_core_error(&e.code, &e.message))?;
                     persist_entry(&path, &mut journal, &state, now_ms)?;
                 }
-                ProviderStepReply::LostReply { cause }
-                | ProviderStepReply::Failed { cause } => {
+                ProviderStepReply::LostReply { cause } | ProviderStepReply::Failed { cause } => {
                     state
                         .mark_step_uncertain(GuestMoveStepKind::RetireSource, &cause)
                         .map_err(|e| map_core_error(&e.code, &e.message))?;
@@ -613,6 +1925,7 @@ pub fn submit_with_provider<P: GuestMoveProvider>(
                         return Ok(GuestMoveStatus::from_state(&state, now_ms));
                     }
                     ProviderStepReply::Failed { cause } => {
+                        let _ = provider.rollback_source(&state.plan);
                         state
                             .observe_step(kind, GuestMoveStepObservation::Failed { cause })
                             .map_err(|e| map_core_error(&e.code, &e.message))?;
@@ -639,6 +1952,7 @@ pub fn submit_with_provider<P: GuestMoveProvider>(
                         return Ok(GuestMoveStatus::from_state(&state, now_ms));
                     }
                     ProviderStepReply::Failed { cause } => {
+                        let _ = provider.rollback_source(&state.plan);
                         state
                             .observe_step(kind, GuestMoveStepObservation::Failed { cause })
                             .map_err(|e| map_core_error(&e.code, &e.message))?;
@@ -666,6 +1980,7 @@ pub fn submit_with_provider<P: GuestMoveProvider>(
                         return Ok(GuestMoveStatus::from_state(&state, now_ms));
                     }
                     ProviderStepReply::Failed { cause } => {
+                        let _ = provider.rollback_source(&state.plan);
                         state
                             .observe_step(kind, GuestMoveStepObservation::Failed { cause })
                             .map_err(|e| map_core_error(&e.code, &e.message))?;
@@ -755,7 +2070,10 @@ fn persist_entry(
     save_journal(path, journal)
 }
 
-pub fn guest_move_status(service: &Service, identity: &ContentId) -> Result<GuestMoveStatus, String> {
+pub fn guest_move_status(
+    service: &Service,
+    identity: &ContentId,
+) -> Result<GuestMoveStatus, String> {
     identity
         .validate()
         .map_err(|e| map_core_error(&e.code, &e.message))?;
@@ -916,7 +2234,10 @@ mod tests {
             ("GET", "/v1/placement/guest-move"),
             ("POST", "/v1/placement/guest-move/plan"),
             ("POST", "/v1/placement/guest-move"),
-            ("GET", &format!("/v1/placement/guest-move/{}", id('a').as_str())),
+            (
+                "GET",
+                &format!("/v1/placement/guest-move/{}", id('a').as_str()),
+            ),
         ] {
             let res = route(&service, "peer-a", method, path, b"{}");
             assert_eq!(res.status, 403, "{method} {path}");
@@ -956,7 +2277,10 @@ mod tests {
         );
         assert_eq!(preview_res.status, 409);
         assert!(
-            preview_res.body.to_string().contains("guest_move_unsupported"),
+            preview_res
+                .body
+                .to_string()
+                .contains("guest_move_unsupported"),
             "{}",
             preview_res.body
         );
@@ -979,7 +2303,10 @@ mod tests {
         );
         assert_eq!(submit_res.status, 409);
         assert!(
-            submit_res.body.to_string().contains("guest_move_unsupported"),
+            submit_res
+                .body
+                .to_string()
+                .contains("guest_move_unsupported"),
             "{}",
             submit_res.body
         );
@@ -1280,8 +2607,13 @@ mod tests {
             placement_version: req.placement_version,
             destination: req.destination.clone(),
         };
-        let status_val =
-            submit_with_provider(&service, &mut store, submit_req.clone(), 1_001, &mut provider)?;
+        let status_val = submit_with_provider(
+            &service,
+            &mut store,
+            submit_req.clone(),
+            1_001,
+            &mut provider,
+        )?;
         assert_eq!(status_val.outcome, GuestMoveOutcome::Completed);
         assert!(status_val.source_retired);
         let read_back = guest_move_status(&service, &plan.identity)?;

@@ -20,7 +20,7 @@ pub const EXIT_REFUSED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 
 pub const USAGE: &str = "usage:
-  kiln-fleet run --config FILE [--console-url URL]
+  kiln-fleet run --config FILE [--console-url URL] [--legacy-sync] [--no-wal]
   kiln-fleet check-config --config FILE
   kiln-fleet mcp [--server URL] [--tool NAME]
   kiln-fleet claim --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N]
@@ -33,6 +33,10 @@ pub const USAGE: &str = "usage:
   kiln-fleet token-revoke TOKEN_ID [--server URL]
   kiln-fleet approve APPROVAL_ID --candidate ID [--reject] [--reason TEXT] [--repo OWNER/REPO] [--pr NUM] [--rev REV] [--author NAME] [--association ASSOC] [--server URL]
   kiln-fleet remediate-plan --repo OWNER/REPO --branch BRANCH --rev REV --candidate ID --summary TEXT [--attr NIX_ATTR] [--drv DRV_PATH] [--host HOST --failed-check NAME] [--gate NAME] [--log-tail TEXT] [--server URL]
+  kiln-fleet remediate-apply --repo OWNER/REPO --branch BRANCH --rev REV --candidate ID --summary TEXT [--attr NIX_ATTR] [--drv DRV_PATH] [--host HOST --failed-check NAME] [--gate NAME] [--log-tail TEXT] [--server URL]
+  kiln-fleet config-reload [--from-disk] [--slot MACHINE=MAX_SLOTS]... [--autonomous-reconcile true|false] [--auto-remediate true|false] [--tick-ms MS] [--audience AUD]... [--server URL]
+  kiln-fleet scale-plan --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--server URL]
+  kiln-fleet scale-apply --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--server URL]
   kiln-fleet status [--format json|waybar|tmux] [--server URL]
   kiln-fleet watch [--interval SECONDS] [--iterations N] [--server URL]
   kiln-fleet events [--since RV] [--wait-ms MS] [--server URL]
@@ -47,6 +51,14 @@ client commands take --server URL (default $KILN_FLEET_SERVER, git config kiln.u
 
 #[derive(Debug, PartialEq, Eq)]
 struct Usage(String);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunOptions {
+    config: PathBuf,
+    console_url: Option<String>,
+    legacy_sync: bool,
+    no_wal: bool,
+}
 
 #[derive(Debug, PartialEq)]
 struct ParsedRequest {
@@ -69,7 +81,7 @@ pub fn main_with(arguments: &[String]) -> i32 {
         return EXIT_OK;
     }
     let outcome = match command.as_str() {
-        "run" => flags(rest, &["--config"], &["--console-url"]).map(|flags| run(&flags)),
+        "run" => parse_run_options(rest).map(|options| run(&options)),
         "check-config" => flags(rest, &["--config"], &[]).map(|flags| check_config(&flags)),
         "mcp" => flags(rest, &[], &["--server", "--tool"]).and_then(|flags| mcp(&flags)),
         "claim" => flags(
@@ -111,6 +123,10 @@ pub fn main_with(arguments: &[String]) -> i32 {
         "token-revoke" => parse_token_revoke(rest).and_then(execute_parsed),
         "approve" => parse_approve(rest).and_then(execute_parsed),
         "remediate-plan" => parse_remediate_plan(rest).and_then(execute_parsed),
+        "remediate-apply" => parse_remediate_apply(rest).and_then(execute_parsed),
+        "config-reload" => parse_config_reload(rest).and_then(execute_parsed),
+        "scale-plan" => parse_scale_plan(rest).and_then(execute_parsed),
+        "scale-apply" => parse_scale_apply(rest).and_then(execute_parsed),
         "drift" => flags(rest, &[], &["--server"])
             .and_then(|flags| call(&flags, "GET", "/v1/machines/drift".to_owned(), None)),
         "budgets" => flags(rest, &[], &["--server"])
@@ -979,7 +995,64 @@ fn parse_approve(arguments: &[String]) -> Result<ParsedRequest, Usage> {
     })
 }
 
+fn parse_run_options(arguments: &[String]) -> Result<RunOptions, Usage> {
+    let mut parsed = Flags::new();
+    let mut legacy_sync = false;
+    let mut no_wal = false;
+    let mut iterator = arguments.iter();
+    while let Some(arg) = iterator.next() {
+        match arg.as_str() {
+            "--legacy-sync" => {
+                if legacy_sync {
+                    return Err(Usage("--legacy-sync is repeated".into()));
+                }
+                legacy_sync = true;
+            }
+            "--no-wal" => {
+                if no_wal {
+                    return Err(Usage("--no-wal is repeated".into()));
+                }
+                no_wal = true;
+            }
+            "--config" | "--console-url" => {
+                let value = iterator
+                    .next()
+                    .ok_or_else(|| Usage(format!("{arg} needs a value")))?;
+                if parsed.insert(arg.clone(), value.clone()).is_some() {
+                    return Err(Usage(format!("{arg} is repeated")));
+                }
+            }
+            other => return Err(Usage(format!("unknown argument {other}"))),
+        }
+    }
+    let config = PathBuf::from(required(&parsed, "--config")?);
+    Ok(RunOptions {
+        config,
+        console_url: parsed.get("--console-url").cloned(),
+        legacy_sync,
+        no_wal,
+    })
+}
+
+const fn resolve_wal_mode(config_wal_mode: Option<bool>, no_wal: bool) -> bool {
+    if no_wal {
+        false
+    } else if let Some(explicit) = config_wal_mode {
+        explicit
+    } else {
+        true
+    }
+}
+
 fn parse_remediate_plan(arguments: &[String]) -> Result<ParsedRequest, Usage> {
+    parse_remediate_request(arguments, "/v1/remediate/plan")
+}
+
+fn parse_remediate_apply(arguments: &[String]) -> Result<ParsedRequest, Usage> {
+    parse_remediate_request(arguments, "/v1/remediate/apply")
+}
+
+fn parse_remediate_request(arguments: &[String], path: &str) -> Result<ParsedRequest, Usage> {
     let parsed = flags(
         arguments,
         &["--repo", "--branch", "--rev", "--candidate", "--summary"],
@@ -1039,8 +1112,345 @@ fn parse_remediate_plan(arguments: &[String]) -> Result<ParsedRequest, Usage> {
     Ok(ParsedRequest {
         server: parsed.get("--server").cloned(),
         method: "POST",
-        path: "/v1/remediate/plan".to_owned(),
+        path: path.to_owned(),
         body: Some(json!({ "report": report })),
+    })
+}
+
+fn parse_strict_bool_flag(flags: &Flags, name: &str) -> Result<Option<bool>, Usage> {
+    match flags.get(name).map(String::as_str) {
+        None => Ok(None),
+        Some("true") => Ok(Some(true)),
+        Some("false") => Ok(Some(false)),
+        Some(_) => Err(Usage(format!("{name} must be true or false"))),
+    }
+}
+
+fn parse_config_reload(arguments: &[String]) -> Result<ParsedRequest, Usage> {
+    use kiln_core::fleet::live_policy::{
+        MAX_LIVE_POLICY_OVERRIDES, MAX_MACHINE_LABEL_BYTES, MAX_MACHINE_SLOT_CAP, MAX_TICK_MS,
+        MAX_WORKLOAD_AUDIENCES, MIN_TICK_MS,
+    };
+
+    const VALUE_FLAGS: &[&str] = &[
+        "--autonomous-reconcile",
+        "--auto-remediate",
+        "--tick-ms",
+        "--server",
+    ];
+    let mut parsed = Flags::new();
+    let mut from_disk = false;
+    let mut machine_slots = Vec::new();
+    let mut seen_machines = std::collections::BTreeSet::new();
+    let mut audiences = Vec::new();
+    let mut iterator = arguments.iter();
+    while let Some(arg) = iterator.next() {
+        match arg.as_str() {
+            "--from-disk" => {
+                if from_disk {
+                    return Err(Usage("--from-disk is repeated".into()));
+                }
+                from_disk = true;
+            }
+            "--slot" => {
+                let raw = iterator
+                    .next()
+                    .ok_or_else(|| Usage("--slot needs a MACHINE=MAX_SLOTS value".into()))?;
+                let Some((machine, slots_raw)) = raw.split_once('=') else {
+                    return Err(Usage(
+                        "--slot must be formatted as MACHINE=MAX_SLOTS".into(),
+                    ));
+                };
+                if machine.is_empty()
+                    || machine.len() > MAX_MACHINE_LABEL_BYTES
+                    || !machine.bytes().all(|byte| byte.is_ascii_graphic())
+                {
+                    return Err(Usage(
+                        "--slot machine must be a bounded non-empty ASCII token".into(),
+                    ));
+                }
+                if !seen_machines.insert(machine.to_owned()) {
+                    return Err(Usage(format!("--slot machine {machine} is duplicated")));
+                }
+                let max_slots = slots_raw
+                    .parse::<u32>()
+                    .map_err(|_| Usage("--slot MAX_SLOTS must be a non-negative integer".into()))?;
+                if max_slots > MAX_MACHINE_SLOT_CAP {
+                    return Err(Usage(format!(
+                        "--slot MAX_SLOTS must not exceed {MAX_MACHINE_SLOT_CAP}"
+                    )));
+                }
+                machine_slots.push(json!({ "machine": machine, "max_slots": max_slots }));
+            }
+            "--audience" => {
+                let value = iterator
+                    .next()
+                    .ok_or_else(|| Usage("--audience needs a value".into()))?;
+                if value.trim().is_empty() {
+                    return Err(Usage("--audience must not be empty".into()));
+                }
+                audiences.push(value.clone());
+            }
+            name if VALUE_FLAGS.contains(&name) => {
+                let value = iterator
+                    .next()
+                    .ok_or_else(|| Usage(format!("{name} needs a value")))?;
+                if parsed.insert(name.to_owned(), value.clone()).is_some() {
+                    return Err(Usage(format!("{name} is repeated")));
+                }
+            }
+            other => return Err(Usage(format!("unknown argument {other}"))),
+        }
+    }
+    if machine_slots.len() > MAX_LIVE_POLICY_OVERRIDES {
+        return Err(Usage(format!(
+            "--slot count must not exceed {MAX_LIVE_POLICY_OVERRIDES}"
+        )));
+    }
+    if audiences.len() > MAX_WORKLOAD_AUDIENCES {
+        return Err(Usage(format!(
+            "--audience count must not exceed {MAX_WORKLOAD_AUDIENCES}"
+        )));
+    }
+    let autonomous_reconcile = parse_strict_bool_flag(&parsed, "--autonomous-reconcile")?;
+    let auto_remediate = parse_strict_bool_flag(&parsed, "--auto-remediate")?;
+    let tick_ms = if parsed.contains_key("--tick-ms") {
+        let value = number(&parsed, "--tick-ms")?;
+        if !(MIN_TICK_MS..=MAX_TICK_MS).contains(&value) {
+            return Err(Usage(format!(
+                "--tick-ms must be between {MIN_TICK_MS} and {MAX_TICK_MS}"
+            )));
+        }
+        Some(value)
+    } else {
+        None
+    };
+
+    let mut body = json!({});
+    if let Some(object) = body.as_object_mut() {
+        if from_disk {
+            object.insert("reload_from_disk".into(), json!(true));
+        }
+        if !machine_slots.is_empty() {
+            object.insert("machine_slots".into(), Value::Array(machine_slots));
+        }
+        if let Some(value) = autonomous_reconcile {
+            object.insert("autonomous_reconcile".into(), json!(value));
+        }
+        if let Some(value) = auto_remediate {
+            object.insert("auto_remediate".into(), json!(value));
+        }
+        if let Some(value) = tick_ms {
+            object.insert("tick_ms".into(), json!(value));
+        }
+        if !audiences.is_empty() {
+            object.insert("workload_identity_audiences".into(), json!(audiences));
+        }
+    }
+    Ok(ParsedRequest {
+        server: parsed.get("--server").cloned(),
+        method: "POST",
+        path: "/v1/config/reload".to_owned(),
+        body: Some(body),
+    })
+}
+
+fn parse_scale_plan(arguments: &[String]) -> Result<ParsedRequest, Usage> {
+    parse_scale_request(arguments, "/v1/compute/scale/plan")
+}
+
+fn parse_scale_apply(arguments: &[String]) -> Result<ParsedRequest, Usage> {
+    parse_scale_request(arguments, "/v1/compute/scale/apply")
+}
+
+fn parse_u32_flag(flags: &Flags, name: &str) -> Result<u32, Usage> {
+    let raw = number(flags, name)?;
+    u32::try_from(raw).map_err(|_| Usage(format!("{name} exceeds u32 range")))
+}
+
+fn parse_scale_request(arguments: &[String], path: &str) -> Result<ParsedRequest, Usage> {
+    use kiln_core::fleet::autoscaler::{
+        MAX_COOLDOWN_MS, MAX_HOURLY_BUDGET_CENTS, MAX_POOL_ID_BYTES, MAX_POOL_WORKERS,
+        MAX_PRESSURE_PERMILLE, MAX_SCALE_STEP, MIN_COOLDOWN_MS,
+    };
+
+    const DEFAULT_TARGET_QUEUE_PER_WORKER: u32 = 1;
+    const DEFAULT_SCALE_UP_COOLDOWN_MS: u64 = 60_000;
+    const DEFAULT_SCALE_DOWN_COOLDOWN_MS: u64 = 300_000;
+    const DEFAULT_MAX_SCALE_STEP: u32 = 4;
+
+    let parsed = flags(
+        arguments,
+        &[
+            "--pool",
+            "--provider",
+            "--min",
+            "--max",
+            "--queue",
+            "--active",
+            "--idle",
+        ],
+        &[
+            "--draining",
+            "--pressure",
+            "--target-queue",
+            "--max-step",
+            "--up-cooldown-ms",
+            "--down-cooldown-ms",
+            "--unit-cost-cents",
+            "--budget-cents",
+            "--last-scale-ms",
+            "--server",
+        ],
+    )?;
+
+    let pool_id = required(&parsed, "--pool")?;
+    if pool_id.is_empty()
+        || pool_id.len() > MAX_POOL_ID_BYTES
+        || !pool_id.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(Usage(
+            "--pool must be a bounded non-empty ASCII token".into(),
+        ));
+    }
+
+    let provider = required(&parsed, "--provider")?;
+    if !matches!(
+        provider.as_str(),
+        "micro_vm_pool" | "cloud_api" | "bare_metal_wake" | "dry_run"
+    ) {
+        return Err(Usage(
+            "--provider must be micro_vm_pool, cloud_api, bare_metal_wake, or dry_run".into(),
+        ));
+    }
+
+    let min_workers = parse_u32_flag(&parsed, "--min")?;
+    let max_workers = parse_u32_flag(&parsed, "--max")?;
+    if max_workers > MAX_POOL_WORKERS || min_workers > max_workers {
+        return Err(Usage(format!(
+            "--min must be <= --max and --max must not exceed {MAX_POOL_WORKERS}"
+        )));
+    }
+
+    let queue_depth = parse_u32_flag(&parsed, "--queue")?;
+    let active_workers = parse_u32_flag(&parsed, "--active")?;
+    let idle_workers = parse_u32_flag(&parsed, "--idle")?;
+    if active_workers.checked_add(idle_workers).is_none() {
+        return Err(Usage("--active + --idle overflows u32".into()));
+    }
+    let draining_workers = if parsed.contains_key("--draining") {
+        parse_u32_flag(&parsed, "--draining")?
+    } else {
+        0
+    };
+    let pressure_permille = if parsed.contains_key("--pressure") {
+        let raw = number(&parsed, "--pressure")?;
+        let pressure = u16::try_from(raw)
+            .map_err(|_| Usage(format!("--pressure must be 0..={MAX_PRESSURE_PERMILLE}")))?;
+        if pressure > MAX_PRESSURE_PERMILLE {
+            return Err(Usage(format!(
+                "--pressure must be 0..={MAX_PRESSURE_PERMILLE}"
+            )));
+        }
+        pressure
+    } else {
+        0
+    };
+    let target_queue_per_worker = if parsed.contains_key("--target-queue") {
+        let value = parse_u32_flag(&parsed, "--target-queue")?;
+        if value == 0 {
+            return Err(Usage("--target-queue must be at least 1".into()));
+        }
+        value
+    } else {
+        DEFAULT_TARGET_QUEUE_PER_WORKER
+    };
+    let max_scale_step = if parsed.contains_key("--max-step") {
+        let value = parse_u32_flag(&parsed, "--max-step")?;
+        if value == 0 || value > MAX_SCALE_STEP {
+            return Err(Usage(format!(
+                "--max-step must be between 1 and {MAX_SCALE_STEP}"
+            )));
+        }
+        value
+    } else {
+        DEFAULT_MAX_SCALE_STEP
+    };
+    let scale_up_cooldown_ms = if parsed.contains_key("--up-cooldown-ms") {
+        let value = number(&parsed, "--up-cooldown-ms")?;
+        if !(MIN_COOLDOWN_MS..=MAX_COOLDOWN_MS).contains(&value) {
+            return Err(Usage(format!(
+                "--up-cooldown-ms must be between {MIN_COOLDOWN_MS} and {MAX_COOLDOWN_MS}"
+            )));
+        }
+        value
+    } else {
+        DEFAULT_SCALE_UP_COOLDOWN_MS
+    };
+    let scale_down_cooldown_ms = if parsed.contains_key("--down-cooldown-ms") {
+        let value = number(&parsed, "--down-cooldown-ms")?;
+        if !(MIN_COOLDOWN_MS..=MAX_COOLDOWN_MS).contains(&value) {
+            return Err(Usage(format!(
+                "--down-cooldown-ms must be between {MIN_COOLDOWN_MS} and {MAX_COOLDOWN_MS}"
+            )));
+        }
+        value
+    } else {
+        DEFAULT_SCALE_DOWN_COOLDOWN_MS
+    };
+    let unit_cost_cents_per_hour = if parsed.contains_key("--unit-cost-cents") {
+        number(&parsed, "--unit-cost-cents")?
+    } else {
+        0
+    };
+    let max_hourly_budget_cents = if parsed.contains_key("--budget-cents") {
+        let value = number(&parsed, "--budget-cents")?;
+        if value > MAX_HOURLY_BUDGET_CENTS {
+            return Err(Usage(format!(
+                "--budget-cents must not exceed {MAX_HOURLY_BUDGET_CENTS}"
+            )));
+        }
+        value
+    } else {
+        0
+    };
+    let last_scale_ms = if parsed.contains_key("--last-scale-ms") {
+        Some(number(&parsed, "--last-scale-ms")?)
+    } else {
+        None
+    };
+
+    let mut observation = json!({
+        "queue_depth": queue_depth,
+        "active_workers": active_workers,
+        "idle_workers": idle_workers,
+        "draining_workers": draining_workers,
+        "pressure_permille": pressure_permille,
+    });
+    if let (Some(last_ms), Some(object)) = (last_scale_ms, observation.as_object_mut()) {
+        object.insert("last_scale_ms".into(), json!(last_ms));
+    }
+
+    let body = json!({
+        "spec": {
+            "pool_id": pool_id,
+            "provider": provider,
+            "min_workers": min_workers,
+            "max_workers": max_workers,
+            "target_queue_per_worker": target_queue_per_worker,
+            "scale_up_cooldown_ms": scale_up_cooldown_ms,
+            "scale_down_cooldown_ms": scale_down_cooldown_ms,
+            "max_scale_step": max_scale_step,
+            "unit_cost_cents_per_hour": unit_cost_cents_per_hour,
+            "max_hourly_budget_cents": max_hourly_budget_cents,
+        },
+        "observation": observation,
+    });
+    Ok(ParsedRequest {
+        server: parsed.get("--server").cloned(),
+        method: "POST",
+        path: path.to_owned(),
+        body: Some(body),
     })
 }
 
@@ -1468,10 +1878,13 @@ fn check_config(flags: &Flags) -> i32 {
     }
 }
 
-fn run(flags: &Flags) -> i32 {
-    let path = PathBuf::from(flags.get("--config").cloned().unwrap_or_default());
-    let console_url = flags.get("--console-url").map(String::as_str);
-    match serve_with_console_url(&path, console_url) {
+fn run(options: &RunOptions) -> i32 {
+    match serve_with_console_url(
+        &options.config,
+        options.console_url.as_deref(),
+        !options.legacy_sync,
+        options.no_wal,
+    ) {
         Ok(()) => EXIT_OK,
         Err(error) => {
             log::warn("service.failed", json!({ "error": error }));
@@ -1485,12 +1898,57 @@ fn run(flags: &Flags) -> i32 {
 /// # Errors
 /// Returns a start-up diagnostic.
 pub fn serve(path: &std::path::Path) -> Result<(), String> {
-    serve_with_console_url(path, None)
+    serve_with_console_url(path, None, true, false)
+}
+
+fn spawn_sighup_reloader(service: Arc<Service>) {
+    let signals = match signal_hook::iterator::Signals::new([signal_hook::consts::SIGHUP]) {
+        Ok(signals) => signals,
+        Err(error) => {
+            log::warn(
+                "service.sighup_unavailable",
+                json!({ "error": error.to_string() }),
+            );
+            return;
+        }
+    };
+    if std::thread::Builder::new()
+        .name("kiln-fleet-sighup".into())
+        .spawn(move || {
+            let mut signals = signals;
+            for _ in signals.forever() {
+                let now_ms = (service.clock)();
+                match service.reload_config_from_disk(now_ms) {
+                    Ok(state) => log::info(
+                        "service.config_reloaded",
+                        json!({
+                            "trigger": "sighup",
+                            "generation": state.generation,
+                            "autonomous_reconcile": state.autonomous_reconcile,
+                            "auto_remediate": state.auto_remediate,
+                        }),
+                    ),
+                    Err(error) => log::warn(
+                        "service.config_reload_failed",
+                        json!({
+                            "trigger": "sighup",
+                            "error": error,
+                        }),
+                    ),
+                }
+            }
+        })
+        .is_err()
+    {
+        log::warn("service.sighup_thread_unavailable", json!({}));
+    }
 }
 
 fn serve_with_console_url(
     path: &std::path::Path,
     cli_console_url: Option<&str>,
+    use_async: bool,
+    no_wal: bool,
 ) -> Result<(), String> {
     let mut config = FleetConfig::load(path)?;
     if let Some(raw) = cli_console_url {
@@ -1504,9 +1962,16 @@ fn serve_with_console_url(
             }
         }
     }
+    let use_wal = resolve_wal_mode(config.wal_mode, no_wal);
     let addresses = config.listen_addresses()?;
-    let service = Arc::new(Service::new(config)?);
-    let listeners = server::bind(&addresses)?;
+    let service = Arc::new(Service::new_with_wal(config, use_wal)?);
+
+    let legacy_listeners = if use_async {
+        None
+    } else {
+        Some(server::bind(&addresses)?)
+    };
+
     // The dispatcher owns a non-Send store connection, so it is built on its
     // own thread and reports start-up through a channel.
     let (ready, started) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -1536,14 +2001,52 @@ fn serve_with_console_url(
             log::warn("core.observer_thread_unavailable", json!({}));
         }
     }
-    let api = server::spawn(listeners, &service)?;
-    log::info(
-        "service.started",
-        json!({ "machine": service.config.machine, "listen": service.config.listen, "dispatch": service.config.dispatch.enabled }),
-    );
-    let _ = dispatch.join();
-    for handle in api {
-        let _ = handle.join();
+    spawn_sighup_reloader(Arc::clone(&service));
+
+    if let Some(listeners) = legacy_listeners {
+        let api = server::spawn(listeners, &service)?;
+        log::info(
+            "service.started",
+            json!({
+                "machine": service.config.machine,
+                "listen": service.config.listen,
+                "dispatch": service.config.dispatch.enabled,
+                "transport": "legacy_sync",
+                "wal": use_wal,
+            }),
+        );
+        let _ = dispatch.join();
+        for handle in api {
+            let _ = handle.join();
+        }
+    } else {
+        let limits = kiln_http_shell::async_server::AsyncHttpLimits::default();
+        let mut async_handles = Vec::with_capacity(addresses.len());
+        for address in &addresses {
+            match server::spawn_async_runtime(*address, Arc::clone(&service), limits) {
+                Ok(handle) => async_handles.push(handle),
+                Err(error) => {
+                    for started_handle in async_handles {
+                        let _ = started_handle.shutdown();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        log::info(
+            "service.started",
+            json!({
+                "machine": service.config.machine,
+                "listen": service.config.listen,
+                "dispatch": service.config.dispatch.enabled,
+                "transport": "async",
+                "wal": use_wal,
+            }),
+        );
+        let _ = dispatch.join();
+        for handle in async_handles {
+            let _ = handle.shutdown();
+        }
     }
     Err("the service threads stopped".to_owned())
 }
@@ -1566,6 +2069,12 @@ mod tests {
             "approvals",
             "approve",
             "remediate-plan",
+            "remediate-apply",
+            "config-reload",
+            "scale-plan",
+            "scale-apply",
+            "--legacy-sync",
+            "--no-wal",
             "hosts.toml",
             "KILN_FLEET_TOKEN",
         ] {
@@ -2009,6 +2518,388 @@ mod tests {
                 "missing check",
                 "--host",
                 "aspen1",
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_run_options_with_legacy_sync_no_wal_and_wal_precedence() {
+        assert_eq!(
+            parse_run_options(&args(&["--config", "/etc/kiln/fleet.json"])),
+            Ok(RunOptions {
+                config: PathBuf::from("/etc/kiln/fleet.json"),
+                console_url: None,
+                legacy_sync: false,
+                no_wal: false,
+            })
+        );
+        assert_eq!(
+            parse_run_options(&args(&[
+                "--config",
+                "/etc/kiln/fleet.json",
+                "--console-url",
+                "https://kiln.example",
+                "--legacy-sync",
+                "--no-wal",
+            ])),
+            Ok(RunOptions {
+                config: PathBuf::from("/etc/kiln/fleet.json"),
+                console_url: Some("https://kiln.example".to_owned()),
+                legacy_sync: true,
+                no_wal: true,
+            })
+        );
+
+        assert!(resolve_wal_mode(None, false));
+        assert!(!resolve_wal_mode(None, true));
+        assert!(resolve_wal_mode(Some(true), false));
+        assert!(!resolve_wal_mode(Some(false), false));
+        assert!(!resolve_wal_mode(Some(true), true));
+
+        assert!(parse_run_options(&args(&[])).is_err());
+        assert!(
+            parse_run_options(&args(&[
+                "--config",
+                "/etc/kiln/fleet.json",
+                "--legacy-sync",
+                "--legacy-sync",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_run_options(&args(&[
+                "--config",
+                "/etc/kiln/fleet.json",
+                "--no-wal",
+                "--no-wal",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_run_options(&args(&["--config", "/etc/kiln/fleet.json", "--bogus"])).is_err()
+        );
+    }
+
+    #[test]
+    fn parses_config_reload_and_rejects_invalid_inputs() {
+        assert_eq!(
+            parse_config_reload(&args(&[])),
+            Ok(ParsedRequest {
+                server: None,
+                method: "POST",
+                path: "/v1/config/reload".to_owned(),
+                body: Some(json!({})),
+            })
+        );
+
+        let full = parse_config_reload(&args(&[
+            "--from-disk",
+            "--slot",
+            "aspen1=4",
+            "--slot",
+            "aspen2=8",
+            "--autonomous-reconcile",
+            "true",
+            "--auto-remediate",
+            "false",
+            "--tick-ms",
+            "5000",
+            "--audience",
+            "kiln-deploy",
+            "--server",
+            "http://127.0.0.1:8095",
+        ]));
+        assert_eq!(
+            full,
+            Ok(ParsedRequest {
+                server: Some("http://127.0.0.1:8095".to_owned()),
+                method: "POST",
+                path: "/v1/config/reload".to_owned(),
+                body: Some(json!({
+                    "reload_from_disk": true,
+                    "machine_slots": [
+                        { "machine": "aspen1", "max_slots": 4 },
+                        { "machine": "aspen2", "max_slots": 8 },
+                    ],
+                    "autonomous_reconcile": true,
+                    "auto_remediate": false,
+                    "tick_ms": 5000,
+                    "workload_identity_audiences": ["kiln-deploy"],
+                })),
+            })
+        );
+
+        assert!(parse_config_reload(&args(&["--from-disk", "--from-disk"])).is_err());
+        assert!(parse_config_reload(&args(&["--slot", "missing-eq"])).is_err());
+        assert!(parse_config_reload(&args(&["--slot", "aspen1=999"])).is_err());
+        assert!(parse_config_reload(&args(&["--slot", "aspen1=2", "--slot", "aspen1=4"])).is_err());
+        assert!(parse_config_reload(&args(&["--autonomous-reconcile", "yes"])).is_err());
+        assert!(parse_config_reload(&args(&["--auto-remediate", "1"])).is_err());
+        assert!(parse_config_reload(&args(&["--tick-ms", "100"])).is_err());
+        assert!(parse_config_reload(&args(&["--tick-ms", "999999"])).is_err());
+        assert!(parse_config_reload(&args(&["--unknown", "x"])).is_err());
+    }
+
+    #[test]
+    fn parses_remediate_apply_with_same_flags_as_plan() {
+        let applied = parse_remediate_apply(&args(&[
+            "--repo",
+            "OnixResearch/kiln",
+            "--branch",
+            "main",
+            "--rev",
+            "abc123",
+            "--candidate",
+            "cand-apply-1",
+            "--summary",
+            "cargo clippy failed",
+            "--gate",
+            "clippy",
+            "--log-tail",
+            "warning: unused",
+            "--server",
+            "http://127.0.0.1:8095",
+        ]));
+        assert_eq!(
+            applied,
+            Ok(ParsedRequest {
+                server: Some("http://127.0.0.1:8095".to_owned()),
+                method: "POST",
+                path: "/v1/remediate/apply".to_owned(),
+                body: Some(json!({
+                    "report": {
+                        "repository": "OnixResearch/kiln",
+                        "branch": "main",
+                        "revision": "abc123",
+                        "candidate_id": "cand-apply-1",
+                        "source": {
+                            "kind": "check_gate",
+                            "gate_name": "clippy",
+                        },
+                        "error_summary": "cargo clippy failed",
+                        "log_tail": "warning: unused",
+                    }
+                })),
+            })
+        );
+        assert!(parse_remediate_apply(&args(&["--repo", "OnixResearch/kiln"])).is_err());
+    }
+
+    #[test]
+    fn parses_scale_plan_and_scale_apply_and_rejects_invalid_inputs() {
+        let planned = parse_scale_plan(&args(&[
+            "--pool",
+            "microvm-ci",
+            "--provider",
+            "micro_vm_pool",
+            "--min",
+            "1",
+            "--max",
+            "8",
+            "--queue",
+            "12",
+            "--active",
+            "2",
+            "--idle",
+            "0",
+        ]));
+        assert_eq!(
+            planned,
+            Ok(ParsedRequest {
+                server: None,
+                method: "POST",
+                path: "/v1/compute/scale/plan".to_owned(),
+                body: Some(json!({
+                    "spec": {
+                        "pool_id": "microvm-ci",
+                        "provider": "micro_vm_pool",
+                        "min_workers": 1,
+                        "max_workers": 8,
+                        "target_queue_per_worker": 1,
+                        "scale_up_cooldown_ms": 60_000,
+                        "scale_down_cooldown_ms": 300_000,
+                        "max_scale_step": 4,
+                        "unit_cost_cents_per_hour": 0,
+                        "max_hourly_budget_cents": 0,
+                    },
+                    "observation": {
+                        "queue_depth": 12,
+                        "active_workers": 2,
+                        "idle_workers": 0,
+                        "draining_workers": 0,
+                        "pressure_permille": 0,
+                    },
+                })),
+            })
+        );
+
+        let applied = parse_scale_apply(&args(&[
+            "--pool",
+            "cloud-burst",
+            "--provider",
+            "cloud_api",
+            "--min",
+            "0",
+            "--max",
+            "16",
+            "--queue",
+            "20",
+            "--active",
+            "4",
+            "--idle",
+            "1",
+            "--draining",
+            "2",
+            "--pressure",
+            "900",
+            "--target-queue",
+            "2",
+            "--max-step",
+            "3",
+            "--up-cooldown-ms",
+            "30000",
+            "--down-cooldown-ms",
+            "120000",
+            "--unit-cost-cents",
+            "250",
+            "--budget-cents",
+            "5000",
+            "--last-scale-ms",
+            "1000000",
+            "--server",
+            "http://127.0.0.1:8095",
+        ]));
+        assert_eq!(
+            applied,
+            Ok(ParsedRequest {
+                server: Some("http://127.0.0.1:8095".to_owned()),
+                method: "POST",
+                path: "/v1/compute/scale/apply".to_owned(),
+                body: Some(json!({
+                    "spec": {
+                        "pool_id": "cloud-burst",
+                        "provider": "cloud_api",
+                        "min_workers": 0,
+                        "max_workers": 16,
+                        "target_queue_per_worker": 2,
+                        "scale_up_cooldown_ms": 30_000,
+                        "scale_down_cooldown_ms": 120_000,
+                        "max_scale_step": 3,
+                        "unit_cost_cents_per_hour": 250,
+                        "max_hourly_budget_cents": 5_000,
+                    },
+                    "observation": {
+                        "queue_depth": 20,
+                        "active_workers": 4,
+                        "idle_workers": 1,
+                        "draining_workers": 2,
+                        "pressure_permille": 900,
+                        "last_scale_ms": 1_000_000,
+                    },
+                })),
+            })
+        );
+
+        assert!(parse_scale_plan(&args(&["--pool", "p"])).is_err());
+        assert!(
+            parse_scale_plan(&args(&[
+                "--pool",
+                "p",
+                "--provider",
+                "invalid",
+                "--min",
+                "1",
+                "--max",
+                "4",
+                "--queue",
+                "1",
+                "--active",
+                "1",
+                "--idle",
+                "0",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_scale_plan(&args(&[
+                "--pool",
+                "p",
+                "--provider",
+                "dry_run",
+                "--min",
+                "5",
+                "--max",
+                "2",
+                "--queue",
+                "1",
+                "--active",
+                "1",
+                "--idle",
+                "0",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_scale_apply(&args(&[
+                "--pool",
+                "p",
+                "--provider",
+                "bare_metal_wake",
+                "--min",
+                "1",
+                "--max",
+                "4",
+                "--queue",
+                "1",
+                "--active",
+                "1",
+                "--idle",
+                "0",
+                "--pressure",
+                "1001",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_scale_apply(&args(&[
+                "--pool",
+                "p",
+                "--provider",
+                "dry_run",
+                "--min",
+                "1",
+                "--max",
+                "4",
+                "--queue",
+                "1",
+                "--active",
+                "1",
+                "--idle",
+                "0",
+                "--target-queue",
+                "0",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_scale_apply(&args(&[
+                "--pool",
+                "p",
+                "--provider",
+                "dry_run",
+                "--min",
+                "1",
+                "--max",
+                "4",
+                "--queue",
+                "1",
+                "--active",
+                "1",
+                "--idle",
+                "0",
+                "--max-step",
+                "0",
             ]))
             .is_err()
         );
