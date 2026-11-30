@@ -12,7 +12,7 @@
 
 - [x] [serial] Positive and negative tests over real Aspen endpoints and Unix sockets: delivery, crossed plan, wrong key, deadline, shared directory, existing socket, revocation, replay, cancellation and wrong VMM peer. r[kiln.hosted.bridge.direct.scenario.delivered] r[kiln.hosted.bridge.direct.scenario.refused] r[kiln.hosted.bridge.direct.scenario.uncertain]
 - [x] [serial] Update `docs/migration-bridge.md` with the cohort, decisions and the exact two-host CH v54 precopy runbook. r[kiln.hosted.bridge.direct]
-- [ ] [serial] Operator runs the runbook on aspen1 to aspen3 (design "Qualified cohort": same CPU model and microcode `0xb700037`, kernels 7.3.0 and 6.18.60; replaces decision 5's britton-desktop to aspen3, which is not run) over onix-core's declared UDP 47923 at Molten `7d1cbbb9f`, retains both hosts' evidence and the run manifest, and comments on Kiln #54 and Aspen #15. r[kiln.hosted.bridge.direct.scenario.delivered]
+- [x] [serial] Operator runs the runbook on aspen1 to aspen3 (design "Qualified cohort": same CPU model and microcode `0xb700037`, kernels 7.3.0 and 6.18.60; replaces decision 5's britton-desktop to aspen3, which is not run) over onix-core's declared UDP 47923 at Molten `7d1cbbb9f`, retains both hosts' evidence and the run manifest, and comments on Kiln #54 and Aspen #15. r[kiln.hosted.bridge.direct.scenario.delivered]
 
 ## Verification (2026-11-29, Molten repin and aspen1 → aspen3 run)
 
@@ -23,4 +23,4 @@
   - Cancellation, reset, revocation, idle bound, wrong peer and wrong VMM matched the table.
   - Replay, rerun with a fresh evidence directory and handoff and the stale sockets removed: both sides exited 2 `refused` on the consumed `state/`, with no bytes. The first attempt is kept, labelled "evidence-dir guard, not replay".
   - Backpressure with `--seccomp true` is a recorded CH v54 finding: on SIGCONT, CH's seccomp filter kills the VMM with SIGSYS on `restart_syscall`. Rerun with `--seccomp log` on the destination only (a disclosed deviation): both exited 0 `delivered`, `duration_ms` 24493/35491, bytes equal, destination `Paused`, with one seccomp audit line for syscall 219.
-- Task 3.3 stays open only because the Kiln #54 and Aspen #15 comments are not posted.
+- Comments: [Kiln #54](https://github.com/OnixResearch/kiln/issues/54#issuecomment-7262889482) and [Aspen #15](https://github.com/brittonr/aspen/issues/15#issuecomment-7264209117), posted 2026-11-29 with the operator's go-ahead, record the run, its evidence and its non-claims; neither issue is closed. Aspen archived its half as `admit-direct-lan-streams` at `molten` `d10094c73`. Task 3.3 is complete.

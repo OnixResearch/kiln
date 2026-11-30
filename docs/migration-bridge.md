@@ -239,7 +239,7 @@ kill -0 $SRC_VMM 2>/dev/null && { "$CHR" --api-socket "$Q/api.sock" info > "$Q/i
 ```
 
 Retain both hosts' `$Q` directories (minus `keys/host.key`) under
-`.cairn/changes/carry-ch-migration-over-aspen-direct/evidence/two-host-<date>/`.
+`evidence/two-host-<date>/` in the Cairn change that requests the run.
 
 ### Positive acceptance
 
@@ -277,7 +277,7 @@ failed …`), and the source VMM is left `Paused`.
 ### Recorded run (aspen1 → aspen3, 2026-11-29)
 
 Evidence and `run-manifest.json` are in
-`.cairn/changes/carry-ch-migration-over-aspen-direct/evidence/two-host-20261129/`.
+`.cairn/archive/2026-11-30-carry-ch-migration-over-aspen-direct/evidence/two-host-20261129/`.
 
 - **Positive:** met every criterion. 805,347,678 bytes went source to target
   and 256 back, `clean`/`delivered`, and the destination stayed `Paused`.
