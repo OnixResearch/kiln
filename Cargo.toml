@@ -57,6 +57,7 @@ members = [
   "crates/kiln-adapter-aspen",
   "crates/kiln-aspen-extension",
   "crates/kiln-conformance",
+  "crates/kiln-sim",
   "crates/kiln-cli",
 ]
 # Live Factory default tier: excludes experimental/off-by-default adapters
@@ -117,6 +118,7 @@ default-members = [
   "crates/kiln-adapter-aspen",
   "crates/kiln-aspen-extension",
   "crates/kiln-conformance",
+  "crates/kiln-sim",
   "crates/kiln-cli",
 ]
 exclude = [

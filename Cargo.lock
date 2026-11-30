@@ -3756,6 +3756,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-sim"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "onix-kiln-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kiln-standalone"
 version = "0.1.0"
 dependencies = [

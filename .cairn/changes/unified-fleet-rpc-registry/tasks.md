@@ -1,7 +1,7 @@
 ## Phase 1: Pure Registry & Query/Path Validator
 
-- [ ] [serial] Define `AccessTier`, `HttpMethod`, `QueryParamBound`, `SurfaceExposure`, `RpcEndpointSpec`, `FLEET_RPC_REGISTRY`, `validate_rpc_registry`, and `match_rpc_endpoint` in `crates/kiln-core/src/fleet/rpc_registry.rs` (`#![no_std]` + `alloc`). r[kiln.fleet.rpc_registry.catalog] r[kiln.fleet.rpc_registry.query_bounds]
-- [ ] [serial] Add positive and negative core unit tests covering unique `(method, path_template)`, valid `min <= max` bounds, parameter matching, and rejection of unknown query keys or out-of-range integers. r[kiln.fleet.rpc_registry.query_bounds] r[kiln.fleet.rpc_registry.query_bounds.rejected]
+- [x] [serial] Define `AccessTier`, `HttpMethod`, `QueryParamBound`, `SurfaceExposure`, `RpcEndpointSpec`, `FLEET_RPC_REGISTRY`, `validate_rpc_registry`, and `match_rpc_endpoint` in `crates/kiln-core/src/fleet/rpc_registry.rs` (`#![no_std]` + `alloc`). r[kiln.fleet.rpc_registry.catalog] r[kiln.fleet.rpc_registry.query_bounds]
+- [x] [serial] Add positive and negative core unit tests covering unique `(method, path_template)`, valid `min <= max` bounds, parameter matching, and rejection of unknown query keys or out-of-range integers. r[kiln.fleet.rpc_registry.query_bounds] r[kiln.fleet.rpc_registry.query_bounds.rejected]
 
 ## Phase 2: Shell Integration
 

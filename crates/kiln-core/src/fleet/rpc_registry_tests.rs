@@ -1,0 +1,249 @@
+use alloc::collections::BTreeSet;
+use alloc::format;
+
+use super::*;
+use crate::implementation::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
+
+#[test]
+fn registry_validates_cleanly() {
+    assert_eq!(validate_rpc_registry(FLEET_RPC_REGISTRY), Ok(()));
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 61);
+}
+
+#[test]
+fn lookup_rpc_matches_exact_and_parameterized_routes() {
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/snapshot").map(|spec| spec.id),
+        Some("fleet.snapshot")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/machines/drift").map(|spec| spec.id),
+        Some("fleet.machines.drift")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/reconcile/plan").map(|spec| spec.id),
+        Some("fleet.reconcile.plan")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/machines/aspen3/cordon").map(|spec| spec.id),
+        Some("fleet.machines.cordon")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/finalizers/att-1/force-clear").map(|spec| spec.id),
+        Some("fleet.finalizers.force_clear")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/claims/abc/widen").map(|spec| spec.id),
+        Some("fleet.claims.widen")
+    );
+    assert_eq!(
+        lookup_rpc(
+            HttpMethod::Post,
+            "/v1/machines/aspen3/windows/w1:p1/capture"
+        )
+        .map(|spec| spec.id),
+        Some("fleet.machines.windows.capture")
+    );
+}
+
+#[test]
+fn lookup_mcp_tool_resolves_registered_tools() {
+    for (tool, expected_id) in [
+        ("kiln_claims", "fleet.claims.list"),
+        ("kiln_drift", "fleet.machines.drift"),
+        ("kiln_cordon", "fleet.machines.cordon"),
+        ("kiln_finalizers", "fleet.finalizers.list"),
+        ("kiln_reconcile_plan", "fleet.reconcile.plan"),
+    ] {
+        assert_eq!(
+            lookup_mcp_tool(tool).map(|spec| spec.id),
+            Some(expected_id),
+            "{tool}"
+        );
+    }
+    assert_eq!(lookup_mcp_tool("kiln_nonexistent"), None);
+    assert_eq!(lookup_mcp_tool(""), None);
+    assert_eq!(lookup_mcp_tool("kiln claims"), None);
+}
+
+#[test]
+fn registry_matches_authority_entry_points_fleet_api() {
+    let authority_fleet_routes: BTreeSet<&str> = ENTRY_POINTS
+        .iter()
+        .filter(|entry| entry.path == FLEET_API)
+        .map(|entry| entry.item)
+        .collect();
+
+    let mut registry_routes = BTreeSet::new();
+    for spec in FLEET_RPC_REGISTRY {
+        let expected = format!("{} {}", spec.method.as_str(), spec.path);
+        assert_eq!(spec.authority_route, expected, "{}", spec.id);
+        assert!(registry_routes.insert(spec.authority_route), "{}", spec.id);
+
+        if let Some(entry) = ENTRY_POINTS
+            .iter()
+            .find(|entry| entry.path == FLEET_API && entry.item == spec.authority_route)
+        {
+            let valid_mapping = matches!(
+                (spec.access, entry.class),
+                (AccessTier::PublicRead, EntryClass::ObservationOnly)
+                    | (
+                        AccessTier::PeerWrite | AccessTier::OperatorWrite,
+                        EntryClass::Protected(_)
+                            | EntryClass::Reconcile(_)
+                            | EntryClass::OperatorConfig,
+                    )
+            ) || (spec.access == AccessTier::OperatorWrite
+                && entry.class == EntryClass::ObservationOnly
+                && spec.path.starts_with("/v1/placement/"));
+            assert!(
+                valid_mapping,
+                "authority mismatch for `{}`: access={:?}, class={:?}",
+                spec.authority_route, spec.access, entry.class
+            );
+        } else {
+            assert_eq!(
+                spec.authority_route, "GET /v1/reconcile/plan",
+                "missing ENTRY_POINTS row for `{}`",
+                spec.authority_route
+            );
+        }
+    }
+
+    for route in authority_fleet_routes {
+        assert!(
+            registry_routes.contains(route),
+            "FLEET_API route `{route}` missing from FLEET_RPC_REGISTRY"
+        );
+    }
+}
+
+#[test]
+fn web_proxy_admission_matches_policy() {
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/snapshot"));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/machines/aspen3/cordon"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/placement/guest-move"
+    ));
+    assert!(!is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/claims/abc/widen"
+    ));
+    assert!(!is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/attempts/att-1/handoff"
+    ));
+    assert!(!is_web_proxy_admitted(HttpMethod::Post, "/v1/swarms"));
+    assert!(!is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/reconcile/plan"
+    ));
+    assert!(!is_web_proxy_admitted(HttpMethod::Get, "/v1/unknown"));
+}
+
+#[test]
+fn validate_rpc_registry_rejects_invalid_entries() {
+    let base = FleetRpcSpec {
+        id: "fleet.sample.read",
+        method: HttpMethod::Get,
+        path: "/v1/sample",
+        access: AccessTier::PublicRead,
+        cli_command: Some("sample"),
+        mcp_tool: Some("kiln_sample"),
+        web_proxy: WebProxyPolicy::ExactPath,
+        authority_route: "GET /v1/sample",
+    };
+
+    let dup_route = [
+        base,
+        FleetRpcSpec {
+            id: "fleet.sample.read.two",
+            mcp_tool: Some("kiln_sample_two"),
+            ..base
+        },
+    ];
+    assert!(validate_rpc_registry(&dup_route).is_err());
+
+    let dup_id = [
+        base,
+        FleetRpcSpec {
+            method: HttpMethod::Post,
+            path: "/v1/sample/other",
+            access: AccessTier::PeerWrite,
+            mcp_tool: Some("kiln_sample_other"),
+            authority_route: "POST /v1/sample/other",
+            ..base
+        },
+    ];
+    assert!(validate_rpc_registry(&dup_id).is_err());
+
+    let dup_mcp = [
+        base,
+        FleetRpcSpec {
+            id: "fleet.sample.other",
+            path: "/v1/sample/other",
+            authority_route: "GET /v1/sample/other",
+            ..base
+        },
+    ];
+    assert!(validate_rpc_registry(&dup_mcp).is_err());
+
+    let bad_prefix = [FleetRpcSpec {
+        path: "/api/fleet/sample",
+        authority_route: "GET /api/fleet/sample",
+        ..base
+    }];
+    assert!(validate_rpc_registry(&bad_prefix).is_err());
+
+    let mismatched_authority = [FleetRpcSpec {
+        authority_route: "POST /v1/sample",
+        ..base
+    }];
+    assert!(validate_rpc_registry(&mismatched_authority).is_err());
+
+    let empty_id = [FleetRpcSpec { id: "", ..base }];
+    assert!(validate_rpc_registry(&empty_id).is_err());
+
+    let get_write = [FleetRpcSpec {
+        access: AccessTier::OperatorWrite,
+        ..base
+    }];
+    assert!(validate_rpc_registry(&get_write).is_err());
+
+    let bad_proxy_policy = [FleetRpcSpec {
+        path: "/v1/sample/{id}",
+        authority_route: "GET /v1/sample/{id}",
+        web_proxy: WebProxyPolicy::ExactPath,
+        ..base
+    }];
+    assert!(validate_rpc_registry(&bad_proxy_policy).is_err());
+}
+
+#[test]
+fn lookup_rpc_rejects_wrong_method_traversal_and_unknown_paths() {
+    assert_eq!(lookup_rpc(HttpMethod::Post, "/v1/snapshot"), None);
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/machines/aspen3/cordon"),
+        None
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/machines/aspen3/cordon/.."),
+        None
+    );
+    assert_eq!(lookup_rpc(HttpMethod::Get, "/v1/machines/../claims"), None);
+    assert_eq!(lookup_rpc(HttpMethod::Get, "/v1/snapshot/."), None);
+    assert_eq!(lookup_rpc(HttpMethod::Get, "/v1/snapshot/"), None);
+    assert_eq!(lookup_rpc(HttpMethod::Get, "/v1//snapshot"), None);
+    assert_eq!(lookup_rpc(HttpMethod::Get, "/v1/snapshot?since=1"), None);
+    assert_eq!(lookup_rpc(HttpMethod::Get, "/v1/snapshot#frag"), None);
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/machines/{name}/cordon"),
+        None
+    );
+    assert_eq!(lookup_rpc(HttpMethod::Get, "/v1/unknown"), None);
+    assert_eq!(lookup_rpc(HttpMethod::Get, "/v2/snapshot"), None);
+}

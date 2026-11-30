@@ -15,6 +15,8 @@ pub mod git_ai;
 pub mod guest_move;
 pub mod placement;
 pub mod prompt;
+pub mod reconciler;
+pub mod rpc_registry;
 pub mod scheduling;
 pub mod scope;
 pub mod session;
