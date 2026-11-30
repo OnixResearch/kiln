@@ -18,19 +18,21 @@ use kiln_core::fleet::drift::{
     SpecUpdateError, SpecUpdateRequest, apply_spec_update, classify_machine_drift,
 };
 use kiln_core::fleet::finalizers::{
-    FinalizerCommand, FinalizerEffect, FinalizerError, FinalizerState, step_finalizers,
+    AttemptLifecyclePhase, FinalizerCommand, FinalizerEffect, FinalizerError, FinalizerState,
+    retry_delay_ms, step_finalizers,
 };
-use kiln_core::fleet::scheduling::{CordonState, FleetDisruptionBudget, MachineTaint};
+use kiln_core::fleet::scheduling::{CordonState, FleetDisruptionBudget, MachineTaint, TaintEffect};
 use kiln_core::fleet::watch::{
     WatchError, WatchEvent, WatchEventKind, WatchResourceKind, WatchRing,
 };
 use kiln_core::fleet::{
     self, AttemptScope, AttemptView, AttemptViewState, BoardPost, BoardPostKind, BoardReadResult,
-    ClaimCommand, ClaimContext, ClaimEffect, ClaimOutcome, Decision, DecisionLedger,
-    FleetClaimRegistry, FleetEffect, FleetPolicy, FleetSession, ForeignClaim, MentionGraph,
-    MentionTarget, Observation, Placement, QuotaFailoverRequest, SessionLedger, SpawnMemberRequest,
-    SwarmLedger, SwarmMember, SwarmMemberState, SwarmRun, SwarmRunConfig, TickInput,
-    VerdictDecision, VerdictOutcome, VerifierVerdict, WHOLE_REPOSITORY_PATH, WatchdogAction,
+    ClaimCommand, ClaimContext, ClaimEffect, ClaimOutcome, ClaimState, Decision, DecisionLedger,
+    FleetClaim, FleetClaimRegistry, FleetEffect, FleetPolicy, FleetSession, ForeignClaim,
+    MentionGraph, MentionTarget, Observation, Placement, QuotaFailoverRequest, SessionLedger,
+    SpawnMemberRequest, SwarmLedger, SwarmMember, SwarmMemberState, SwarmRun, SwarmRunConfig,
+    TickInput, VerdictDecision, VerdictOutcome, VerifierVerdict, WHOLE_REPOSITORY_PATH,
+    WatchdogAction,
 };
 use kiln_core::implementation::{
     AttemptLedger, DEFAULT_LEASE_MS, INTERACTIVE_PROVIDER_PROFILE, ImplementationAttempt,
@@ -42,8 +44,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::authority_bridge::{self, DispatchGate};
 use crate::{
-    ATTEMPT_KIND, Implementer, TRANSPORT_LAUNCH_KIND, WORK_KIND, diagnostic, load, load_version,
-    save, text,
+    ATTEMPT_KIND, Implementer, TRANSPORT_LAUNCH_KIND, WORK_KIND, diagnostic, i64_to_u64, load,
+    load_version, save, text, u64_to_i64,
 };
 
 /// `implementation_state` row holding the fleet state.
@@ -56,6 +58,76 @@ const READINESS_PROBE_LEASE_MS: u64 = DEFAULT_LEASE_MS;
 const MAX_DURABLE_WATCH_LOG_ROWS: u64 = 10_000;
 /// Maximum number of watch events returned per `fleet_watch_since` query.
 const WATCH_LOG_QUERY_LIMIT: usize = 512;
+/// Maximum rows written to any single normalized fleet table in one sync transaction.
+const MAX_NORMALIZED_TABLE_ROWS: usize = 10_000;
+
+const META_KEY_SCHEMA: &str = "schema";
+const META_KEY_HEAD_RV: &str = "head_rv";
+const META_KEY_OLDEST_RETAINED_RV: &str = "oldest_retained_rv";
+const META_KEY_BACKFILLED_AT_MS: &str = "backfilled_at_ms";
+const META_KEY_MIGRATED_FROM_BLOB: &str = "migrated_from_blob";
+const META_KEY_NEXT_FENCE: &str = "next_fence";
+
+const NORMALIZED_FLEET_TABLES: [&str; 7] = [
+    "fleet_claims",
+    "fleet_machine_specs",
+    "fleet_machine_statuses",
+    "fleet_cordons",
+    "fleet_taints",
+    "fleet_finalizers",
+    "fleet_meta",
+];
+
+/// Controls whether fleet mutations mirror state into both the legacy
+/// `implementation_state` `"fleet"` blob and the normalized SQLite tables, or
+/// write only the normalized tables.
+// r[impl kiln.storage.dual_write]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DualWriteMode {
+    #[default]
+    Enabled,
+    NormalizedOnly,
+}
+
+/// Summary returned by [`Implementer::backfill_normalized_fleet_tables`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedBackfillReport {
+    pub schema: String,
+    pub head_rv: u64,
+    pub backfilled_at_ms: u64,
+    pub claims: usize,
+    pub machine_specs: usize,
+    pub machine_statuses: usize,
+    pub cordons: usize,
+    pub taints: usize,
+    pub finalizers: usize,
+    pub watch_events: usize,
+    pub already_migrated: bool,
+}
+
+/// One domain-level mismatch detected by [`Implementer::verify_normalized_fleet_parity`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedParityMismatch {
+    pub domain: String,
+    pub detail: String,
+}
+
+/// Comparison report between the legacy `implementation_state` `"fleet"` blob
+/// and the normalized fleet tables read in one consistent transaction.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedParityReport {
+    pub in_sync: bool,
+    pub legacy_head_rv: u64,
+    pub normalized_head_rv: u64,
+    pub claims_count: usize,
+    pub machine_specs_count: usize,
+    pub machine_statuses_count: usize,
+    pub cordons_count: usize,
+    pub taints_count: usize,
+    pub finalizers_count: usize,
+    pub mismatches: Vec<NormalizedParityMismatch>,
+}
 
 /// Fleet claims, sessions, decisions, swarm runs, drift, scheduling, finalizers and watch ring,
 /// persisted as one versioned blob.
@@ -145,6 +217,85 @@ enum Access {
 }
 
 impl Implementer {
+    /// Configure whether fleet mutations mirror state into both the legacy
+    /// `implementation_state` `"fleet"` blob and the normalized SQLite tables
+    /// (`DualWriteMode::Enabled`), or write only to the normalized tables
+    /// (`DualWriteMode::NormalizedOnly`).
+    // r[impl kiln.storage.dual_write]
+    pub fn set_dual_write_mode(&mut self, mode: DualWriteMode) {
+        self.dual_write_mode = mode;
+    }
+
+    /// Currently active [`DualWriteMode`] for fleet state persistence.
+    #[must_use]
+    pub const fn dual_write_mode(&self) -> DualWriteMode {
+        self.dual_write_mode
+    }
+
+    /// Idempotently backfill all 7 normalized fleet tables (`fleet_claims`,
+    /// `fleet_machine_specs`, `fleet_machine_statuses`, `fleet_cordons`,
+    /// `fleet_taints`, `fleet_finalizers`, `fleet_meta`) and any unmirrored
+    /// watch ring entries from the legacy `implementation_state` (`kind = 'fleet'`)
+    /// blob in a single `IMMEDIATE` SQLite transaction.
+    ///
+    /// # Errors
+    /// Returns a store or schema diagnostic if the legacy blob is unsupported,
+    /// normalized tables are missing, or row counts exceed bounds.
+    // r[impl kiln.storage.migration] r[impl kiln.storage.normalized_tables]
+    pub fn backfill_normalized_fleet_tables(&mut self) -> Result<NormalizedBackfillReport, String> {
+        let now_ms = self.now_ms();
+        let transaction = begin(&mut self.connection, Access::Write)?;
+        ensure_normalized_tables_exist(&transaction)?;
+        let (fleet, _) = load_fleet(&transaction)?;
+        let already_migrated =
+            read_fleet_meta(&transaction, META_KEY_MIGRATED_FROM_BLOB)?.as_deref() == Some("1");
+        let counts = sync_normalized_fleet_tables(&transaction, &fleet)?;
+        let mut watch_events: usize = 0;
+        for event in &fleet.watch.events {
+            let inserted = insert_watch_log_row_if_missing(&transaction, event)?;
+            if inserted {
+                watch_events = watch_events.saturating_add(1);
+            }
+        }
+        upsert_fleet_meta(&transaction, META_KEY_BACKFILLED_AT_MS, &now_ms.to_string())?;
+        upsert_fleet_meta(&transaction, META_KEY_MIGRATED_FROM_BLOB, "1")?;
+        transaction.commit().map_err(text)?;
+        Ok(NormalizedBackfillReport {
+            schema: fleet.schema,
+            head_rv: fleet.watch.head_rv(),
+            backfilled_at_ms: now_ms,
+            claims: counts.claims,
+            machine_specs: counts.machine_specs,
+            machine_statuses: counts.machine_statuses,
+            cordons: counts.cordons,
+            taints: counts.taints,
+            finalizers: counts.finalizers,
+            watch_events,
+            already_migrated,
+        })
+    }
+
+    /// Verify exact parity between the legacy `implementation_state` `"fleet"`
+    /// blob and all normalized fleet tables inside one consistent read
+    /// transaction.
+    ///
+    /// Checks claims (and `next_fence`), machine specs, machine statuses,
+    /// cordons, taints, finalizers, indexed columns against `payload_json`,
+    /// and `head_rv`.
+    ///
+    /// # Errors
+    /// Returns a store or schema diagnostic when normalized tables are missing
+    /// or SQLite cannot read the snapshot.
+    // r[impl kiln.storage.dual_write] r[impl kiln.storage.normalized_tables]
+    pub fn verify_normalized_fleet_parity(&self) -> Result<NormalizedParityReport, String> {
+        let transaction = self.connection.unchecked_transaction().map_err(text)?;
+        ensure_normalized_tables_exist(&transaction)?;
+        let (legacy, _) = load_fleet(&transaction)?;
+        let report = compute_normalized_parity(&transaction, &legacy)?;
+        transaction.commit().map_err(text)?;
+        Ok(report)
+    }
+
     /// The persisted fleet state; empty before the first fleet write.
     ///
     /// # Errors
@@ -192,8 +343,9 @@ impl Implementer {
     /// # Errors
     /// Returns the store diagnostic.
     pub fn fleet_snapshot(&mut self, now_ms: u64) -> Result<FleetSnapshot, String> {
+        let mode = self.dual_write_mode;
         let transaction = begin(&mut self.connection, Access::Read)?;
-        let (fleet, fleet_ver) = load_fleet(&transaction)?;
+        let (fleet, fleet_ver) = load_fleet_with_mode(&transaction, mode)?;
         let (work, work_ver) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (attempts, attempts_ver) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         transaction.commit().map_err(text)?;
@@ -225,6 +377,13 @@ impl Implementer {
             transaction.commit().map_err(text)?;
             return Ok(head_rv);
         }
+        if let Some(meta_oldest) = read_meta_u64(&transaction, META_KEY_OLDEST_RETAINED_RV)?
+            && meta_oldest > 1
+            && let Some(meta_head) = read_meta_u64(&transaction, META_KEY_HEAD_RV)?
+        {
+            transaction.commit().map_err(text)?;
+            return Ok(meta_head);
+        }
         let (fleet, _) = load_fleet(&transaction)?;
         transaction.commit().map_err(text)?;
         Ok(fleet.watch.head_rv())
@@ -235,12 +394,36 @@ impl Implementer {
     ///
     /// # Errors
     /// Returns the store diagnostic on SQLite/decoding failure.
+    // r[impl kiln.storage.watch_log] r[impl kiln.storage.watch_log.too_old]
     pub fn fleet_watch_since(
         &mut self,
         cursor_rv: u64,
     ) -> Result<Result<(u64, Vec<WatchEvent>), WatchError>, String> {
         let transaction = begin(&mut self.connection, Access::Read)?;
-        let Some((oldest_rv, head_rv)) = watch_log_bounds(&transaction)? else {
+        let Some((log_oldest_rv, log_head_rv)) = watch_log_bounds(&transaction)? else {
+            if let Some(meta_oldest) = read_meta_u64(&transaction, META_KEY_OLDEST_RETAINED_RV)?
+                && meta_oldest > 1
+            {
+                let head_rv = match read_meta_u64(&transaction, META_KEY_HEAD_RV)? {
+                    Some(head) => head,
+                    None => load_fleet(&transaction)?.0.watch.head_rv(),
+                };
+                transaction.commit().map_err(text)?;
+                if cursor_rv > head_rv {
+                    return Ok(Err(WatchError::CursorAhead {
+                        cursor_rv,
+                        current_head_rv: head_rv,
+                    }));
+                }
+                if cursor_rv > 0 && cursor_rv.saturating_add(1) < meta_oldest {
+                    return Ok(Err(WatchError::TooOld {
+                        cursor_rv,
+                        oldest_rv: meta_oldest,
+                        current_head_rv: head_rv,
+                    }));
+                }
+                return Ok(Ok((head_rv, Vec::new())));
+            }
             let (fleet, _) = load_fleet(&transaction)?;
             transaction.commit().map_err(text)?;
             let head_rv = fleet.watch.head_rv();
@@ -249,6 +432,10 @@ impl Implementer {
                 .watch_since(cursor_rv)
                 .map(|events| (head_rv, events)));
         };
+
+        let meta_oldest = read_meta_u64(&transaction, META_KEY_OLDEST_RETAINED_RV)?;
+        let oldest_rv = meta_oldest.map_or(log_oldest_rv, |meta| log_oldest_rv.max(meta));
+        let head_rv = log_head_rv;
 
         if cursor_rv > head_rv {
             transaction.commit().map_err(text)?;
@@ -1298,10 +1485,11 @@ impl Implementer {
         access: Access,
         apply: impl FnOnce(&Transaction<'_>, &mut FleetState) -> Result<T, String>,
     ) -> Result<T, String> {
+        let mode = self.dual_write_mode;
         let transaction = begin(&mut self.connection, access)?;
-        let (mut state, version) = load_fleet(&transaction)?;
+        let (mut state, version) = load_fleet_with_mode(&transaction, mode)?;
         let result = apply(&transaction, &mut state)?;
-        finish(transaction, access, version, &state)?;
+        finish(transaction, access, version, &state, mode)?;
         Ok(result)
     }
 
@@ -1318,12 +1506,13 @@ impl Implementer {
         access: Access,
         apply: impl FnOnce(&Transaction<'_>, &Ledgers, &mut FleetState) -> Result<T, String>,
     ) -> Result<T, String> {
+        let mode = self.dual_write_mode;
         let transaction = begin(&mut self.connection, access)?;
         let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
-        let (mut state, version) = load_fleet(&transaction)?;
+        let (mut state, version) = load_fleet_with_mode(&transaction, mode)?;
         let result = apply(&transaction, &Ledgers { work, attempts }, &mut state)?;
-        finish(transaction, access, version, &state)?;
+        finish(transaction, access, version, &state, mode)?;
         Ok(result)
     }
 
@@ -1342,11 +1531,12 @@ impl Implementer {
             &mut DispatchGate<'_>,
         ) -> Result<T, String>,
     ) -> Result<T, String> {
+        let mode = self.dual_write_mode;
         let transaction = begin(&mut self.connection, access)?;
         let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         let (launches, _) = load::<TransportLaunches>(&transaction, TRANSPORT_LAUNCH_KIND)?;
-        let (mut state, version) = load_fleet(&transaction)?;
+        let (mut state, version) = load_fleet_with_mode(&transaction, mode)?;
         let mut gate = DispatchGate {
             authority: &mut self.authority,
             profile: &self.authority_profile,
@@ -1360,7 +1550,7 @@ impl Implementer {
             &mut state,
             &mut gate,
         )?;
-        finish(transaction, access, version, &state)?;
+        finish(transaction, access, version, &state, mode)?;
         Ok(result)
     }
 }
@@ -1378,11 +1568,28 @@ fn finish(
     access: Access,
     version: u64,
     state: &FleetState,
+    mode: DualWriteMode,
 ) -> Result<(), String> {
     if access == Access::Write {
-        save(&transaction, FLEET_STATE_KIND, version, state)?;
+        if all_normalized_tables_exist(&transaction)? {
+            let _ = sync_normalized_fleet_tables(&transaction, state)?;
+        }
+        if mode == DualWriteMode::Enabled {
+            save(&transaction, FLEET_STATE_KIND, version, state)?;
+        }
     }
     transaction.commit().map_err(text)
+}
+
+fn load_fleet_with_mode(
+    transaction: &Transaction<'_>,
+    mode: DualWriteMode,
+) -> Result<(FleetState, u64), String> {
+    let (mut state, version) = load_fleet(transaction)?;
+    if mode == DualWriteMode::NormalizedOnly && all_normalized_tables_exist(transaction)? {
+        overlay_normalized_fleet_tables(transaction, &mut state)?;
+    }
+    Ok((state, version))
 }
 
 fn load_fleet(transaction: &Transaction<'_>) -> Result<(FleetState, u64), String> {
@@ -1627,8 +1834,8 @@ fn decode_watch_resource(raw: &str) -> Result<WatchResourceKind, String> {
 }
 
 fn append_watch_log_row(transaction: &Transaction<'_>, event: &WatchEvent) -> Result<(), String> {
-    let rv = i64::try_from(event.rv).map_err(text)?;
-    let observed_ms = i64::try_from(event.observed_ms).map_err(text)?;
+    let rv = u64_to_i64(event.rv)?;
+    let observed_ms = u64_to_i64(event.observed_ms)?;
     let kind = encode_watch_kind(event.kind)?;
     let resource = encode_watch_resource(event.resource)?;
     transaction
@@ -1645,17 +1852,740 @@ fn append_watch_log_row(transaction: &Transaction<'_>, event: &WatchEvent) -> Re
             ],
         )
         .map_err(text)?;
+    let has_meta = table_exists(transaction, "fleet_meta")?;
+    if has_meta {
+        let current_head = read_meta_u64(transaction, META_KEY_HEAD_RV)?.unwrap_or(0);
+        if event.rv > current_head {
+            upsert_fleet_meta(transaction, META_KEY_HEAD_RV, &event.rv.to_string())?;
+        }
+    }
     if event.rv > MAX_DURABLE_WATCH_LOG_ROWS {
-        let prune_through =
-            i64::try_from(event.rv.saturating_sub(MAX_DURABLE_WATCH_LOG_ROWS)).map_err(text)?;
+        let prune_through_u64 = event.rv.saturating_sub(MAX_DURABLE_WATCH_LOG_ROWS);
+        let prune_through = u64_to_i64(prune_through_u64)?;
         transaction
             .execute(
                 "DELETE FROM fleet_watch_log WHERE rv <= ?1",
                 rusqlite::params![prune_through],
             )
             .map_err(text)?;
+        if has_meta {
+            let min_rv: Option<i64> = transaction
+                .query_row("SELECT MIN(rv) FROM fleet_watch_log", [], |row| row.get(0))
+                .map_err(text)?;
+            let oldest_retained = match min_rv {
+                Some(rv) => i64_to_u64(rv)?,
+                None => prune_through_u64.saturating_add(1),
+            };
+            upsert_fleet_meta(
+                transaction,
+                META_KEY_OLDEST_RETAINED_RV,
+                &oldest_retained.to_string(),
+            )?;
+        }
     }
     Ok(())
+}
+
+fn insert_watch_log_row_if_missing(
+    transaction: &Transaction<'_>,
+    event: &WatchEvent,
+) -> Result<bool, String> {
+    let rv = u64_to_i64(event.rv)?;
+    let observed_ms = u64_to_i64(event.observed_ms)?;
+    let kind = encode_watch_kind(event.kind)?;
+    let resource = encode_watch_resource(event.resource)?;
+    let changed = transaction
+        .execute(
+            "INSERT OR IGNORE INTO fleet_watch_log (rv, kind, resource, key, observed_ms, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                rv,
+                kind,
+                resource,
+                event.key,
+                observed_ms,
+                event.payload_json
+            ],
+        )
+        .map_err(text)?;
+    Ok(changed > 0)
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct NormalizedSyncCounts {
+    claims: usize,
+    machine_specs: usize,
+    machine_statuses: usize,
+    cordons: usize,
+    taints: usize,
+    finalizers: usize,
+}
+
+fn table_exists(transaction: &Transaction<'_>, name: &str) -> Result<bool, String> {
+    match transaction.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        rusqlite::params![name],
+        |row| row.get::<_, i64>(0),
+    ) {
+        Ok(_) => Ok(true),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+        Err(error) => Err(text(error)),
+    }
+}
+
+fn all_normalized_tables_exist(transaction: &Transaction<'_>) -> Result<bool, String> {
+    for table in NORMALIZED_FLEET_TABLES {
+        if !table_exists(transaction, table)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn ensure_normalized_tables_exist(transaction: &Transaction<'_>) -> Result<(), String> {
+    for table in NORMALIZED_FLEET_TABLES {
+        if !table_exists(transaction, table)? {
+            return Err(format!(
+                "fleet_normalized_schema: normalized table `{table}` does not exist"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn upsert_fleet_meta(transaction: &Transaction<'_>, key: &str, value: &str) -> Result<(), String> {
+    transaction
+        .execute(
+            "INSERT INTO fleet_meta (meta_key, meta_value) VALUES (?1, ?2)
+             ON CONFLICT(meta_key) DO UPDATE SET meta_value = excluded.meta_value",
+            rusqlite::params![key, value],
+        )
+        .map_err(text)?;
+    Ok(())
+}
+
+fn read_fleet_meta(transaction: &Transaction<'_>, key: &str) -> Result<Option<String>, String> {
+    if !table_exists(transaction, "fleet_meta")? {
+        return Ok(None);
+    }
+    match transaction.query_row(
+        "SELECT meta_value FROM fleet_meta WHERE meta_key = ?1",
+        rusqlite::params![key],
+        |row| row.get::<_, String>(0),
+    ) {
+        Ok(value) => Ok(Some(value)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(error) => Err(text(error)),
+    }
+}
+
+fn read_meta_u64(transaction: &Transaction<'_>, key: &str) -> Result<Option<u64>, String> {
+    let Some(raw) = read_fleet_meta(transaction, key)? else {
+        return Ok(None);
+    };
+    let parsed = raw
+        .parse::<u64>()
+        .map_err(|error| format!("fleet_meta.{key}: invalid integer `{raw}`: {error}"))?;
+    Ok(Some(parsed))
+}
+
+const fn claim_state_tag(state: &ClaimState) -> &'static str {
+    match state {
+        ClaimState::Open => "open",
+        ClaimState::Released { .. } => "released",
+        ClaimState::Expired { .. } => "expired",
+    }
+}
+
+const fn taint_effect_tag(effect: TaintEffect) -> &'static str {
+    match effect {
+        TaintEffect::NoSchedule => "NoSchedule",
+        TaintEffect::PreferNoSchedule => "PreferNoSchedule",
+        TaintEffect::NoExecute => "NoExecute",
+    }
+}
+
+const fn finalizer_phase_tag(phase: &AttemptLifecyclePhase) -> &'static str {
+    match phase {
+        AttemptLifecyclePhase::Running => "running",
+        AttemptLifecyclePhase::Terminating { .. } => "terminating",
+        AttemptLifecyclePhase::FinalizerStuck { .. } => "finalizer_stuck",
+        AttemptLifecyclePhase::Terminal { .. } => "terminal",
+    }
+}
+
+fn finalizer_index_fields(state: &FinalizerState) -> (String, i64, i64) {
+    let status = finalizer_phase_tag(&state.phase).to_owned();
+    let total_attempts: u32 = state
+        .attempts
+        .values()
+        .copied()
+        .fold(0_u32, u32::saturating_add);
+    let max_attempts = state.attempts.values().copied().max().unwrap_or(0);
+    let next_retry_u64 = match state.phase {
+        AttemptLifecyclePhase::Terminating { started_ms, .. } if !state.pending.is_empty() => {
+            if max_attempts == 0 {
+                started_ms
+            } else {
+                started_ms.saturating_add(retry_delay_ms(max_attempts))
+            }
+        }
+        _ => 0,
+    };
+    let attempt_count = i64::from(total_attempts);
+    let next_retry_ms = i64::try_from(next_retry_u64).unwrap_or(i64::MAX);
+    (status, attempt_count, next_retry_ms)
+}
+
+fn check_normalized_bound(table: &str, count: usize) -> Result<(), String> {
+    if count > MAX_NORMALIZED_TABLE_ROWS {
+        return Err(format!(
+            "fleet_normalized_bound: {table} row count {count} exceeds limit {MAX_NORMALIZED_TABLE_ROWS}"
+        ));
+    }
+    Ok(())
+}
+
+// r[impl kiln.storage.normalized_tables]
+fn sync_normalized_fleet_tables(
+    transaction: &Transaction<'_>,
+    state: &FleetState,
+) -> Result<NormalizedSyncCounts, String> {
+    let total_taints: usize = state.machine_taints.values().map(Vec::len).sum();
+    check_normalized_bound("fleet_claims", state.claims.claims.len())?;
+    check_normalized_bound("fleet_machine_specs", state.machine_specs.len())?;
+    check_normalized_bound("fleet_machine_statuses", state.machine_statuses.len())?;
+    check_normalized_bound("fleet_cordons", state.machine_cordons.len())?;
+    check_normalized_bound("fleet_taints", total_taints)?;
+    check_normalized_bound("fleet_finalizers", state.finalizers.len())?;
+
+    transaction
+        .execute("DELETE FROM fleet_claims", [])
+        .map_err(text)?;
+    {
+        let mut stmt = transaction
+            .prepare(
+                "INSERT INTO fleet_claims (
+                    claim_id, target, scope_path, state, fence, expires_ms, holder_tool, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(text)?;
+        for (claim_id, claim) in &state.claims.claims {
+            let payload_json = serde_json::to_string(claim).map_err(text)?;
+            stmt.execute(rusqlite::params![
+                claim_id.as_str(),
+                claim.scope.target_text(),
+                claim.scope.path_text(),
+                claim_state_tag(&claim.state),
+                u64_to_i64(claim.fence)?,
+                u64_to_i64(claim.expires_ms)?,
+                claim.holder.tool,
+                payload_json,
+            ])
+            .map_err(text)?;
+        }
+    }
+
+    transaction
+        .execute("DELETE FROM fleet_machine_specs", [])
+        .map_err(text)?;
+    {
+        let mut stmt = transaction
+            .prepare(
+                "INSERT INTO fleet_machine_specs (
+                    host, spec_generation, target_rev, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(text)?;
+        for (host, spec) in &state.machine_specs {
+            let payload_json = serde_json::to_string(spec).map_err(text)?;
+            stmt.execute(rusqlite::params![
+                host,
+                u64_to_i64(spec.spec_generation)?,
+                spec.target_rev,
+                payload_json,
+            ])
+            .map_err(text)?;
+        }
+    }
+
+    transaction
+        .execute("DELETE FROM fleet_machine_statuses", [])
+        .map_err(text)?;
+    {
+        let mut stmt = transaction
+            .prepare(
+                "INSERT INTO fleet_machine_statuses (
+                    host, observed_generation, observed_rev, updated_ms, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(text)?;
+        for (host, status) in &state.machine_statuses {
+            let payload_json = serde_json::to_string(status).map_err(text)?;
+            stmt.execute(rusqlite::params![
+                host,
+                u64_to_i64(status.observed_generation)?,
+                status.observed_rev,
+                u64_to_i64(status.reported_ms)?,
+                payload_json,
+            ])
+            .map_err(text)?;
+        }
+    }
+
+    transaction
+        .execute("DELETE FROM fleet_cordons", [])
+        .map_err(text)?;
+    {
+        let mut stmt = transaction
+            .prepare(
+                "INSERT INTO fleet_cordons (
+                    host, cordoned, updated_ms, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(text)?;
+        for (host, cordon) in &state.machine_cordons {
+            let (cordoned, updated_ms) = match cordon {
+                CordonState::Active => (0_i64, 0_i64),
+                CordonState::Cordoned { since_ms, .. } => (1_i64, u64_to_i64(*since_ms)?),
+            };
+            let payload_json = serde_json::to_string(cordon).map_err(text)?;
+            stmt.execute(rusqlite::params![host, cordoned, updated_ms, payload_json])
+                .map_err(text)?;
+        }
+    }
+
+    transaction
+        .execute("DELETE FROM fleet_taints", [])
+        .map_err(text)?;
+    {
+        let mut stmt = transaction
+            .prepare(
+                "INSERT INTO fleet_taints (
+                    host, taint_key, taint_effect, taint_value, ordinal, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .map_err(text)?;
+        for (host, taints) in &state.machine_taints {
+            for (ordinal, taint) in taints.iter().enumerate() {
+                let ordinal_i64 = i64::try_from(ordinal).map_err(text)?;
+                let payload_json = serde_json::to_string(taint).map_err(text)?;
+                stmt.execute(rusqlite::params![
+                    host,
+                    taint.key,
+                    taint_effect_tag(taint.effect),
+                    taint.value,
+                    ordinal_i64,
+                    payload_json,
+                ])
+                .map_err(text)?;
+            }
+        }
+    }
+
+    transaction
+        .execute("DELETE FROM fleet_finalizers", [])
+        .map_err(text)?;
+    {
+        let mut stmt = transaction
+            .prepare(
+                "INSERT INTO fleet_finalizers (
+                    attempt_id, status, attempt_count, next_retry_ms, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(text)?;
+        for (attempt_id, finalizer) in &state.finalizers {
+            let (status, attempt_count, next_retry_ms) = finalizer_index_fields(finalizer);
+            let payload_json = serde_json::to_string(finalizer).map_err(text)?;
+            stmt.execute(rusqlite::params![
+                attempt_id,
+                status,
+                attempt_count,
+                next_retry_ms,
+                payload_json,
+            ])
+            .map_err(text)?;
+        }
+    }
+
+    upsert_fleet_meta(transaction, META_KEY_SCHEMA, &state.schema)?;
+    upsert_fleet_meta(
+        transaction,
+        META_KEY_HEAD_RV,
+        &state.watch.head_rv().to_string(),
+    )?;
+    upsert_fleet_meta(
+        transaction,
+        META_KEY_NEXT_FENCE,
+        &state.claims.next_fence.to_string(),
+    )?;
+
+    Ok(NormalizedSyncCounts {
+        claims: state.claims.claims.len(),
+        machine_specs: state.machine_specs.len(),
+        machine_statuses: state.machine_statuses.len(),
+        cordons: state.machine_cordons.len(),
+        taints: total_taints,
+        finalizers: state.finalizers.len(),
+    })
+}
+
+struct NormalizedDomainRows {
+    claims: BTreeMap<ContentId, FleetClaim>,
+    machine_specs: BTreeMap<String, MachineSpec>,
+    machine_statuses: BTreeMap<String, MachineObservedStatus>,
+    machine_cordons: BTreeMap<String, CordonState>,
+    machine_taints: BTreeMap<String, Vec<MachineTaint>>,
+    finalizers: BTreeMap<String, FinalizerState>,
+    head_rv: Option<u64>,
+    next_fence: Option<u64>,
+    index_mismatches: Vec<NormalizedParityMismatch>,
+}
+
+fn load_normalized_domain_rows(
+    transaction: &Transaction<'_>,
+) -> Result<NormalizedDomainRows, String> {
+    let mut index_mismatches = Vec::new();
+
+    let mut claims = BTreeMap::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT claim_id, target, scope_path, state, fence, expires_ms, holder_tool, payload_json
+                 FROM fleet_claims
+                 ORDER BY claim_id ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let claim_id_raw: String = row.get(0).map_err(text)?;
+            let target: String = row.get(1).map_err(text)?;
+            let scope_path: String = row.get(2).map_err(text)?;
+            let state_tag: String = row.get(3).map_err(text)?;
+            let fence = i64_to_u64(row.get::<_, i64>(4).map_err(text)?)?;
+            let expires_ms = i64_to_u64(row.get::<_, i64>(5).map_err(text)?)?;
+            let holder_tool: String = row.get(6).map_err(text)?;
+            let payload_json: String = row.get(7).map_err(text)?;
+            let claim: FleetClaim = serde_json::from_str(&payload_json).map_err(text)?;
+            if claim_id_raw != claim.identity.as_str()
+                || target != claim.scope.target_text()
+                || scope_path != claim.scope.path_text()
+                || state_tag != claim_state_tag(&claim.state)
+                || fence != claim.fence
+                || expires_ms != claim.expires_ms
+                || holder_tool != claim.holder.tool
+            {
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_claims".to_owned(),
+                    detail: format!(
+                        "indexed columns disagree with payload_json for claim `{claim_id_raw}`"
+                    ),
+                });
+            }
+            claims.insert(claim.identity.clone(), claim);
+        }
+    }
+
+    let mut machine_specs = BTreeMap::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT host, spec_generation, target_rev, payload_json
+                 FROM fleet_machine_specs
+                 ORDER BY host ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let host: String = row.get(0).map_err(text)?;
+            let spec_generation = i64_to_u64(row.get::<_, i64>(1).map_err(text)?)?;
+            let target_rev: String = row.get(2).map_err(text)?;
+            let payload_json: String = row.get(3).map_err(text)?;
+            let spec: MachineSpec = serde_json::from_str(&payload_json).map_err(text)?;
+            if host != spec.machine
+                || spec_generation != spec.spec_generation
+                || target_rev != spec.target_rev
+            {
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_machine_specs".to_owned(),
+                    detail: format!("indexed columns disagree with payload_json for host `{host}`"),
+                });
+            }
+            machine_specs.insert(host, spec);
+        }
+    }
+
+    let mut machine_statuses = BTreeMap::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT host, observed_generation, observed_rev, updated_ms, payload_json
+                 FROM fleet_machine_statuses
+                 ORDER BY host ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let host: String = row.get(0).map_err(text)?;
+            let observed_generation = i64_to_u64(row.get::<_, i64>(1).map_err(text)?)?;
+            let observed_rev: Option<String> = row.get(2).map_err(text)?;
+            let updated_ms = i64_to_u64(row.get::<_, i64>(3).map_err(text)?)?;
+            let payload_json: String = row.get(4).map_err(text)?;
+            let status: MachineObservedStatus =
+                serde_json::from_str(&payload_json).map_err(text)?;
+            if host != status.machine
+                || observed_generation != status.observed_generation
+                || observed_rev != status.observed_rev
+                || updated_ms != status.reported_ms
+            {
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_machine_statuses".to_owned(),
+                    detail: format!("indexed columns disagree with payload_json for host `{host}`"),
+                });
+            }
+            machine_statuses.insert(host, status);
+        }
+    }
+
+    let mut machine_cordons = BTreeMap::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT host, cordoned, updated_ms, payload_json
+                 FROM fleet_cordons
+                 ORDER BY host ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let host: String = row.get(0).map_err(text)?;
+            let cordoned: i64 = row.get(1).map_err(text)?;
+            let updated_ms = i64_to_u64(row.get::<_, i64>(2).map_err(text)?)?;
+            let payload_json: String = row.get(3).map_err(text)?;
+            let cordon: CordonState = serde_json::from_str(&payload_json).map_err(text)?;
+            let (expected_cordoned, expected_updated_ms) = match cordon {
+                CordonState::Active => (0_i64, 0_u64),
+                CordonState::Cordoned { since_ms, .. } => (1_i64, since_ms),
+            };
+            if cordoned != expected_cordoned || updated_ms != expected_updated_ms {
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_cordons".to_owned(),
+                    detail: format!("indexed columns disagree with payload_json for host `{host}`"),
+                });
+            }
+            machine_cordons.insert(host, cordon);
+        }
+    }
+
+    let mut machine_taints: BTreeMap<String, Vec<MachineTaint>> = BTreeMap::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT host, taint_key, taint_effect, taint_value, payload_json
+                 FROM fleet_taints
+                 ORDER BY host ASC, ordinal ASC, taint_key ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let host: String = row.get(0).map_err(text)?;
+            let taint_key: String = row.get(1).map_err(text)?;
+            let taint_effect: String = row.get(2).map_err(text)?;
+            let taint_value: String = row.get(3).map_err(text)?;
+            let payload_json: String = row.get(4).map_err(text)?;
+            let taint: MachineTaint = serde_json::from_str(&payload_json).map_err(text)?;
+            if taint_key != taint.key
+                || taint_effect != taint_effect_tag(taint.effect)
+                || taint_value != taint.value
+            {
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_taints".to_owned(),
+                    detail: format!(
+                        "indexed columns disagree with payload_json for host `{host}` taint `{taint_key}`"
+                    ),
+                });
+            }
+            machine_taints.entry(host).or_default().push(taint);
+        }
+    }
+
+    let mut finalizers = BTreeMap::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT attempt_id, status, payload_json
+                 FROM fleet_finalizers
+                 ORDER BY attempt_id ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let attempt_id: String = row.get(0).map_err(text)?;
+            let status: String = row.get(1).map_err(text)?;
+            let payload_json: String = row.get(2).map_err(text)?;
+            let finalizer: FinalizerState = serde_json::from_str(&payload_json).map_err(text)?;
+            if status != finalizer_phase_tag(&finalizer.phase) {
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_finalizers".to_owned(),
+                    detail: format!(
+                        "indexed status `{status}` disagrees with payload_json for attempt `{attempt_id}`"
+                    ),
+                });
+            }
+            finalizers.insert(attempt_id, finalizer);
+        }
+    }
+
+    let head_rv = read_meta_u64(transaction, META_KEY_HEAD_RV)?;
+    let next_fence = read_meta_u64(transaction, META_KEY_NEXT_FENCE)?;
+
+    Ok(NormalizedDomainRows {
+        claims,
+        machine_specs,
+        machine_statuses,
+        machine_cordons,
+        machine_taints,
+        finalizers,
+        head_rv,
+        next_fence,
+        index_mismatches,
+    })
+}
+
+fn overlay_normalized_fleet_tables(
+    transaction: &Transaction<'_>,
+    state: &mut FleetState,
+) -> Result<(), String> {
+    if read_fleet_meta(transaction, META_KEY_SCHEMA)?.is_none() {
+        return Ok(());
+    }
+    let normalized = load_normalized_domain_rows(transaction)?;
+    state.claims.claims = normalized.claims;
+    if let Some(next_fence) = normalized.next_fence {
+        state.claims.next_fence = next_fence;
+    }
+    state.machine_specs = normalized.machine_specs;
+    state.machine_statuses = normalized.machine_statuses;
+    state.machine_cordons = normalized.machine_cordons;
+    state.machine_taints = normalized.machine_taints;
+    state.finalizers = normalized.finalizers;
+    if let Some(head_rv) = normalized.head_rv
+        && head_rv > state.watch.head_rv
+    {
+        state.watch.head_rv = head_rv;
+    }
+    Ok(())
+}
+
+fn compute_normalized_parity(
+    transaction: &Transaction<'_>,
+    legacy: &FleetState,
+) -> Result<NormalizedParityReport, String> {
+    let normalized = load_normalized_domain_rows(transaction)?;
+    let mut mismatches = normalized.index_mismatches;
+
+    if legacy.claims.claims != normalized.claims {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_claims".to_owned(),
+            detail: format!(
+                "claims differ (legacy={}, normalized={})",
+                legacy.claims.claims.len(),
+                normalized.claims.len()
+            ),
+        });
+    }
+    if let Some(normalized_next_fence) = normalized.next_fence
+        && normalized_next_fence != legacy.claims.next_fence
+    {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_meta.next_fence".to_owned(),
+            detail: format!(
+                "next_fence differs (legacy={}, normalized={normalized_next_fence})",
+                legacy.claims.next_fence
+            ),
+        });
+    }
+    if legacy.machine_specs != normalized.machine_specs {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_machine_specs".to_owned(),
+            detail: format!(
+                "machine specs differ (legacy={}, normalized={})",
+                legacy.machine_specs.len(),
+                normalized.machine_specs.len()
+            ),
+        });
+    }
+    if legacy.machine_statuses != normalized.machine_statuses {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_machine_statuses".to_owned(),
+            detail: format!(
+                "machine statuses differ (legacy={}, normalized={})",
+                legacy.machine_statuses.len(),
+                normalized.machine_statuses.len()
+            ),
+        });
+    }
+    if legacy.machine_cordons != normalized.machine_cordons {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_cordons".to_owned(),
+            detail: format!(
+                "machine cordons differ (legacy={}, normalized={})",
+                legacy.machine_cordons.len(),
+                normalized.machine_cordons.len()
+            ),
+        });
+    }
+    let legacy_non_empty_taints: BTreeMap<String, Vec<MachineTaint>> = legacy
+        .machine_taints
+        .iter()
+        .filter(|(_, taints)| !taints.is_empty())
+        .map(|(host, taints)| (host.clone(), taints.clone()))
+        .collect();
+    if legacy_non_empty_taints != normalized.machine_taints {
+        let legacy_taint_count: usize = legacy_non_empty_taints.values().map(Vec::len).sum();
+        let norm_taint_count: usize = normalized.machine_taints.values().map(Vec::len).sum();
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_taints".to_owned(),
+            detail: format!(
+                "machine taints differ (legacy={legacy_taint_count}, normalized={norm_taint_count})"
+            ),
+        });
+    }
+    if legacy.finalizers != normalized.finalizers {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_finalizers".to_owned(),
+            detail: format!(
+                "finalizers differ (legacy={}, normalized={})",
+                legacy.finalizers.len(),
+                normalized.finalizers.len()
+            ),
+        });
+    }
+
+    let legacy_head_rv = legacy.watch.head_rv();
+    let normalized_head_rv = normalized.head_rv.unwrap_or(0);
+    if legacy_head_rv != normalized_head_rv {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_meta.head_rv".to_owned(),
+            detail: format!(
+                "head_rv differs (legacy={legacy_head_rv}, normalized={normalized_head_rv})"
+            ),
+        });
+    }
+
+    let taints_count: usize = normalized.machine_taints.values().map(Vec::len).sum();
+    Ok(NormalizedParityReport {
+        in_sync: mismatches.is_empty(),
+        legacy_head_rv,
+        normalized_head_rv,
+        claims_count: normalized.claims.len(),
+        machine_specs_count: normalized.machine_specs.len(),
+        machine_statuses_count: normalized.machine_statuses.len(),
+        cordons_count: normalized.machine_cordons.len(),
+        taints_count,
+        finalizers_count: normalized.finalizers.len(),
+        mismatches,
+    })
 }
 
 fn record_watch_event(

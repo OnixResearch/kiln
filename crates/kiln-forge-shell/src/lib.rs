@@ -82,6 +82,12 @@ impl ResolvedSecret {
             )
         })
     }
+
+    /// Compare this secret with `candidate` in constant time without exposing secret bytes.
+    #[must_use]
+    pub fn constant_time_eq(&self, candidate: &[u8]) -> bool {
+        constant_time_eq(self.as_bytes(), candidate)
+    }
 }
 
 fn domain_err(code: &str, field: &str, message: &str) -> PortFailure {
@@ -268,6 +274,12 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+/// Constant-time equality comparison for UTF-8 secret or token strings.
+#[must_use]
+pub fn constant_time_str_eq(left: &str, right: &str) -> bool {
+    constant_time_eq(left.as_bytes(), right.as_bytes())
+}
+
 /// Shared webhook HMAC-SHA256 verification and Git/forge identifier validators.
 pub mod webhook {
     use hmac::{Hmac, Mac};
@@ -275,6 +287,12 @@ pub mod webhook {
 
     /// Maximum webhook header value bytes (`64`).
     pub const MAX_HEADER_BYTES: usize = 64;
+    /// Maximum webhook delivery identifier bytes (`128`; covers UUIDs and BLAKE3 hex IDs).
+    pub const MAX_DELIVERY_ID_BYTES: usize = 128;
+    /// Maximum HTTP `Authorization: Bearer` token bytes (`8 KiB`).
+    pub const MAX_BEARER_TOKEN_BYTES: usize = 8_192;
+    /// Maximum outbound HTTPS forge webhook/status endpoint URL bytes (`2 KiB`).
+    pub const MAX_ENDPOINT_BYTES: usize = 2_048;
     /// Maximum webhook signing secret bytes (`64 KiB`).
     pub const MAX_WEBHOOK_SECRET_BYTES: usize = 65_536;
     /// Maximum Git reference length in bytes (`1 KiB`).
@@ -288,6 +306,34 @@ pub mod webhook {
             b'a'..=b'f' => Some(byte - b'a' + 10),
             _ => None,
         }
+    }
+
+    /// Compute a bounded webhook HMAC-SHA256 lowercase hex digest.
+    ///
+    /// Returns `None` when `secret` is empty or exceeds [`MAX_WEBHOOK_SECRET_BYTES`].
+    /// When `include_sha256_prefix` is `true`, returns `"sha256=<64-hex>"` (GitHub/Tangled);
+    /// otherwise returns the bare 64-character lowercase hex digest (Gitea).
+    #[must_use]
+    pub fn sign_hmac_sha256_hex(
+        body: &[u8],
+        secret: &[u8],
+        include_sha256_prefix: bool,
+    ) -> Option<String> {
+        if secret.is_empty() || secret.len() > MAX_WEBHOOK_SECRET_BYTES {
+            return None;
+        }
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret).ok()?;
+        mac.update(body);
+        let digest = mac.finalize().into_bytes();
+        let mut out = String::with_capacity(if include_sha256_prefix { 71 } else { 64 });
+        if include_sha256_prefix {
+            out.push_str("sha256=");
+        }
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        Some(out)
     }
 
     /// Verify a webhook HMAC-SHA256 hex digest in constant time.
@@ -407,6 +453,62 @@ pub mod webhook {
                 .split('/')
                 .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
     }
+
+    /// Extract a bounded `Authorization: Bearer <token>` value, failing closed on empty,
+    /// whitespace-containing, control-character, or oversized tokens.
+    #[must_use]
+    pub fn extract_bearer_token(header: Option<&str>, max_bytes: usize) -> Option<&str> {
+        let bound = max_bytes.min(MAX_BEARER_TOKEN_BYTES);
+        let token = header?.strip_prefix("Bearer ")?;
+        if token.is_empty()
+            || token.len() > bound
+            || token
+                .bytes()
+                .any(|byte| byte <= b' ' || byte == 0x7f || !byte.is_ascii())
+        {
+            return None;
+        }
+        Some(token)
+    }
+
+    /// Validate a bounded single-line printable ASCII HTTP header value (rejects CRLF/NUL injection).
+    #[must_use]
+    pub fn valid_header_value(value: &str, max_bytes: usize) -> bool {
+        !value.is_empty()
+            && value.len() <= max_bytes
+            && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+    }
+
+    /// Validate a bounded forge webhook delivery identifier (covers UUIDs and BLAKE3 hex digests).
+    #[must_use]
+    pub fn valid_delivery_id(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= MAX_DELIVERY_ID_BYTES
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    }
+
+    /// Validate a bounded HTTPS forge status/webhook endpoint URL.
+    #[must_use]
+    pub fn valid_https_endpoint(url: &str) -> bool {
+        let Some(rest) = url.strip_prefix("https://") else {
+            return false;
+        };
+        if url.len() > MAX_ENDPOINT_BYTES || rest.is_empty() {
+            return false;
+        }
+        let host = rest.split('/').next().unwrap_or("");
+        !host.is_empty()
+            && !host.starts_with(':')
+            && url.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    }
+
+    /// Validate that a bounded HTTP payload is non-empty and does not exceed `max_bytes`.
+    #[must_use]
+    pub fn validate_bounded_http_body(body: &[u8], max_bytes: usize) -> bool {
+        !body.is_empty() && body.len() <= max_bytes
+    }
 }
 
 #[cfg(test)]
@@ -415,33 +517,48 @@ mod tests {
 
     #[test]
     fn webhook_hmac_and_validators_accept_valid_and_reject_forged() {
-        use hmac::{Hmac, Mac};
-        use sha2::Sha256;
-
         let secret = b"top-secret-webhook-key";
         let body = br#"{"zen":"keep it pure"}"#;
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap_or_else(|_| unreachable!());
-        mac.update(body);
-        let digest: String = mac
-            .finalize()
-            .into_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let prefixed = format!("sha256={digest}");
+        let prefixed = webhook::sign_hmac_sha256_hex(body, secret, true)
+            .unwrap_or_else(|| unreachable!("valid secret must sign"));
+        let digest = webhook::sign_hmac_sha256_hex(body, secret, false)
+            .unwrap_or_else(|| unreachable!("valid secret must sign"));
+        assert_eq!(prefixed, format!("sha256={digest}"));
 
-        assert!(webhook::verify_hmac_sha256_hex(&prefixed, body, secret, true));
-        assert!(!webhook::verify_hmac_sha256_hex(&digest, body, secret, true));
-        assert!(webhook::verify_hmac_sha256_hex(&prefixed, body, secret, false));
-        assert!(webhook::verify_hmac_sha256_hex(&digest, body, secret, false));
+        assert!(webhook::verify_hmac_sha256_hex(
+            &prefixed, body, secret, true
+        ));
+        assert!(!webhook::verify_hmac_sha256_hex(
+            &digest, body, secret, true
+        ));
+        assert!(webhook::verify_hmac_sha256_hex(
+            &prefixed, body, secret, false
+        ));
+        assert!(webhook::verify_hmac_sha256_hex(
+            &digest, body, secret, false
+        ));
         assert!(!webhook::verify_hmac_sha256_hex(
             &format!("sha1={digest}"),
             body,
             secret,
             false
         ));
-        assert!(!webhook::verify_hmac_sha256_hex(&prefixed, b"tampered", secret, true));
+        assert!(!webhook::verify_hmac_sha256_hex(
+            &prefixed,
+            b"tampered",
+            secret,
+            true
+        ));
         assert!(!webhook::verify_hmac_sha256_hex(&prefixed, body, b"", true));
+        assert!(webhook::sign_hmac_sha256_hex(body, b"", true).is_none());
+        let oversized_secret = vec![b's'; webhook::MAX_WEBHOOK_SECRET_BYTES + 1];
+        assert!(webhook::sign_hmac_sha256_hex(body, &oversized_secret, true).is_none());
+        assert!(!webhook::verify_hmac_sha256_hex(
+            &prefixed,
+            body,
+            &oversized_secret,
+            true
+        ));
         assert!(!webhook::verify_hmac_sha256_hex(
             &prefixed.to_ascii_uppercase(),
             body,
@@ -449,14 +566,72 @@ mod tests {
             true
         ));
 
-        assert!(webhook::valid_delivery_uuid("12345678-1234-1234-1234-1234567890ab"));
+        assert!(webhook::valid_delivery_uuid(
+            "12345678-1234-1234-1234-1234567890ab"
+        ));
         assert!(!webhook::valid_delivery_uuid("not-a-uuid"));
         assert!(webhook::valid_event_name("pull_request"));
         assert!(!webhook::valid_event_name("Pull-Request"));
         assert!(webhook::valid_push_reference("refs/heads/main"));
         assert!(!webhook::valid_push_reference("refs/heads/bad..ref"));
-        assert!(webhook::nonzero_sha("0123456789abcdef0123456789abcdef01234567"));
+        assert!(webhook::nonzero_sha(
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
         assert!(!webhook::nonzero_sha(&"0".repeat(40)));
+    }
+
+    #[test]
+    fn bounded_header_bearer_delivery_and_endpoint_helpers_fail_closed() {
+        assert_eq!(
+            webhook::extract_bearer_token(Some("Bearer abc.def-123"), 64),
+            Some("abc.def-123")
+        );
+        assert_eq!(webhook::extract_bearer_token(None, 64), None);
+        assert_eq!(webhook::extract_bearer_token(Some("Basic abc"), 64), None);
+        assert_eq!(webhook::extract_bearer_token(Some("Bearer "), 64), None);
+        assert_eq!(
+            webhook::extract_bearer_token(Some("Bearer bad token"), 64),
+            None
+        );
+        assert_eq!(
+            webhook::extract_bearer_token(Some("Bearer bad\r\nX: 1"), 64),
+            None
+        );
+        assert_eq!(
+            webhook::extract_bearer_token(Some("Bearer toolong"), 4),
+            None
+        );
+
+        assert!(webhook::valid_header_value("org.tangled.ci.pipeline", 64));
+        assert!(!webhook::valid_header_value("", 64));
+        assert!(!webhook::valid_header_value("bad\r\nHeader: x", 64));
+        assert!(!webhook::valid_header_value("bad\x00nul", 64));
+        assert!(!webhook::valid_header_value("abcdef", 4));
+
+        assert!(webhook::valid_delivery_id(
+            "12345678-1234-1234-1234-1234567890ab"
+        ));
+        assert!(webhook::valid_delivery_id(&"a".repeat(64)));
+        assert!(!webhook::valid_delivery_id(""));
+        assert!(!webhook::valid_delivery_id("has space"));
+        assert!(!webhook::valid_delivery_id(
+            &"a".repeat(webhook::MAX_DELIVERY_ID_BYTES + 1)
+        ));
+
+        assert!(webhook::valid_https_endpoint(
+            "https://spindle.example.com/status"
+        ));
+        assert!(!webhook::valid_https_endpoint(
+            "http://spindle.example.com/status"
+        ));
+        assert!(!webhook::valid_https_endpoint("https://"));
+        assert!(!webhook::valid_https_endpoint("https://:443/path"));
+        assert!(!webhook::valid_https_endpoint("https://host/bad path"));
+        assert!(!webhook::valid_https_endpoint("https://host/\r\n"));
+
+        assert!(webhook::validate_bounded_http_body(b"{}", 64));
+        assert!(!webhook::validate_bounded_http_body(b"", 64));
+        assert!(!webhook::validate_bounded_http_body(b"12345", 4));
     }
 
     #[test]
@@ -464,6 +639,8 @@ mod tests {
         assert!(constant_time_eq(b"abcdef", b"abcdef"));
         assert!(!constant_time_eq(b"abcdef", b"abcdeg"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(constant_time_str_eq("tok_1234", "tok_1234"));
+        assert!(!constant_time_str_eq("tok_1234", "tok_1235"));
     }
 
     #[test]
@@ -480,6 +657,9 @@ mod tests {
             .unwrap_or_else(|_| unreachable!());
         let s2 = ResolvedSecret::from_bytes_for("forge", b"much-longer-secret-value".to_vec())
             .unwrap_or_else(|_| unreachable!());
+        assert!(s1.constant_time_eq(b"short"));
+        assert!(!s1.constant_time_eq(b"shorx"));
+        assert!(!s1.constant_time_eq(b"much-longer-secret-value"));
         assert_eq!(format!("{s1:?}"), "ResolvedSecret([REDACTED])");
         assert_eq!(format!("{s1:?}"), format!("{s2:?}"));
     }

@@ -29,8 +29,9 @@ pub mod verification;
 pub mod workspace_branch;
 
 pub use fleet::{
-    FLEET_STATE_KIND, FLEET_STATE_SCHEMA, FleetSchedulingState, FleetSnapshot, FleetState,
-    MachineDriftReport,
+    DualWriteMode, FLEET_STATE_KIND, FLEET_STATE_SCHEMA, FleetSchedulingState, FleetSnapshot,
+    FleetState, MachineDriftReport, NormalizedBackfillReport, NormalizedParityMismatch,
+    NormalizedParityReport,
 };
 pub use queue::{DeliveryQueue, DeliveryQueueError, QueuedDelivery};
 pub use runbook_routing::{RunbookRoutingLock, RunbookRoutingStore};
@@ -66,6 +67,10 @@ const TRANSPORT_LAUNCH_KIND: &str = "transport_launches";
 /// document so binaries that read launches without knowing about it still can.
 const TRANSPORT_REQUEST_KIND: &str = "transport_requests";
 const BUSY_TIMEOUT_MS: u64 = 10_000;
+const WAL_BUSY_TIMEOUT_MS: u64 = 5_000;
+const WAL_AUTOCHECKPOINT_PAGES: u32 = 1_000;
+const SNAPSHOT_BACKUP_PAGES_PER_STEP: i32 = 128;
+const SNAPSHOT_BACKUP_STEP_SLEEP_MS: u64 = 5;
 /// The SQLite database header, and in it the file format write and read
 /// versions, which are both `2` for a database in WAL mode
 /// (<https://www.sqlite.org/fileformat.html#the_database_header>).
@@ -82,6 +87,34 @@ fn sqlite_header_names_wal(header: &[u8]) -> bool {
         .any(|offset| header.get(*offset) == Some(&SQLITE_WAL_VERSION))
 }
 
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn sqlite_immutable_uri(path: &Path) -> Result<String, String> {
+    let absolute = std::fs::canonicalize(path).map_err(text)?;
+    let raw = absolute.to_str().ok_or_else(|| {
+        format!(
+            "database snapshot path is not valid UTF-8: {}",
+            absolute.display()
+        )
+    })?;
+    let mut encoded = String::with_capacity(raw.len().saturating_add(24));
+    encoded.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            other => encoded.push(other),
+        }
+    }
+    encoded.push_str("?immutable=1");
+    Ok(encoded)
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS implementation_state (
     kind TEXT PRIMARY KEY,
@@ -95,6 +128,67 @@ CREATE TABLE IF NOT EXISTS fleet_watch_log (
     key TEXT NOT NULL,
     observed_ms INTEGER NOT NULL,
     payload_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_fleet_watch_log_resource_rv
+    ON fleet_watch_log (resource, rv);
+CREATE INDEX IF NOT EXISTS idx_fleet_watch_log_observed_ms
+    ON fleet_watch_log (observed_ms);
+CREATE TABLE IF NOT EXISTS fleet_claims (
+    claim_id TEXT PRIMARY KEY,
+    target TEXT NOT NULL,
+    scope_path TEXT NOT NULL,
+    state TEXT NOT NULL,
+    fence INTEGER NOT NULL,
+    expires_ms INTEGER NOT NULL,
+    holder_tool TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fleet_claims_state_expires
+    ON fleet_claims (state, expires_ms);
+CREATE INDEX IF NOT EXISTS idx_fleet_claims_scope_state
+    ON fleet_claims (target, scope_path, state);
+CREATE TABLE IF NOT EXISTS fleet_machine_specs (
+    host TEXT PRIMARY KEY,
+    spec_generation INTEGER NOT NULL,
+    target_rev TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fleet_machine_statuses (
+    host TEXT PRIMARY KEY,
+    observed_generation INTEGER NOT NULL,
+    observed_rev TEXT,
+    updated_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fleet_cordons (
+    host TEXT PRIMARY KEY,
+    cordoned INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fleet_taints (
+    host TEXT NOT NULL,
+    taint_key TEXT NOT NULL,
+    taint_effect TEXT NOT NULL,
+    taint_value TEXT NOT NULL DEFAULT '',
+    ordinal INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (host, taint_key, taint_effect, taint_value, ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_fleet_taints_host
+    ON fleet_taints (host, ordinal);
+CREATE TABLE IF NOT EXISTS fleet_finalizers (
+    attempt_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL,
+    next_retry_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fleet_finalizers_status_retry
+    ON fleet_finalizers (status, next_retry_ms);
+CREATE TABLE IF NOT EXISTS fleet_meta (
+    meta_key TEXT PRIMARY KEY,
+    meta_value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS fleet_api_tokens (
     token_id TEXT PRIMARY KEY,
@@ -157,6 +251,7 @@ pub struct Implementer {
     authority_profile: AuthoritySelection,
     authority_last: Option<(AuthoritySessionId, AuthorityRequest)>,
     clock_ms: Option<u64>,
+    dual_write_mode: DualWriteMode,
 }
 
 impl std::fmt::Debug for Implementer {
@@ -224,6 +319,44 @@ impl Implementer {
         Ok(Self::with_connection(connection, path, enrollment))
     }
 
+    /// Open or create the durable ledger in SQLite WAL mode for concurrent hot
+    /// writer pools (`PRAGMA journal_mode = WAL`, `synchronous = NORMAL`,
+    /// bounded `wal_autocheckpoint`, `busy_timeout = 5000`, `foreign_keys = ON`,
+    /// and `temp_store = MEMORY`).
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when SQLite cannot open the database, enable
+    /// WAL mode, or initialize the schema.
+    // r[impl kiln.storage.wal_writer]
+    pub fn open_wal(path: &Path, enrollment: Enrollment) -> Result<Self, String> {
+        let connection = Connection::open(path).map_err(text)?;
+        connection
+            .busy_timeout(Duration::from_millis(WAL_BUSY_TIMEOUT_MS))
+            .map_err(text)?;
+        let journal_mode: String = connection
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .map_err(text)?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(format!(
+                "failed to enable SQLite WAL journal mode (got `{journal_mode}`)"
+            ));
+        }
+        connection
+            .pragma_update(None, "synchronous", "NORMAL")
+            .map_err(text)?;
+        connection
+            .pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)
+            .map_err(text)?;
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .map_err(text)?;
+        connection
+            .pragma_update(None, "temp_store", "MEMORY")
+            .map_err(text)?;
+        connection.execute_batch(SCHEMA).map_err(text)?;
+        Ok(Self::with_connection(connection, path, enrollment))
+    }
+
     /// Construct an [`Implementer`] around a previously initialized [`PooledConnection`],
     /// skipping redundant SQLite open, `busy_timeout`, and schema initialization.
     #[must_use]
@@ -250,6 +383,7 @@ impl Implementer {
     /// # Errors
     /// Returns a message when the database is missing, unreadable or in WAL
     /// mode.
+    // r[impl kiln.storage.read_only_snapshot.refusal]
     pub fn open_read_only(path: &Path, enrollment: Enrollment) -> Result<Self, String> {
         use std::io::Read;
         let mut header = Vec::new();
@@ -276,6 +410,85 @@ impl Implementer {
         Ok(Self::with_connection(connection, path, enrollment))
     }
 
+    /// Open a consistent point-in-time read-only snapshot of an existing ledger
+    /// (either WAL-mode or rollback-journal) into an isolated in-memory SQLite
+    /// connection with `PRAGMA query_only = ON`.
+    ///
+    /// Refuses missing files without creating any database or sidecar files.
+    /// For a cleanly closed WAL file without `-wal`/`-shm` sidecars, reads the
+    /// source with SQLite's `immutable=1` URI flag so zero sidecar files are
+    /// created next to `path`; for an active WAL writer with live `-wal`/`-shm`
+    /// sidecars, reads through SQLite's online backup API without blocking or
+    /// mutating the source file.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when `path` does not exist, cannot be read,
+    /// or fails online backup into memory.
+    // r[impl kiln.storage.read_only_snapshot]
+    pub fn open_read_only_snapshot(path: &Path, enrollment: Enrollment) -> Result<Self, String> {
+        use std::io::Read;
+        if !path.is_file() {
+            return Err(format!(
+                "database snapshot source does not exist: {}",
+                path.display()
+            ));
+        }
+        let mut header = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(SQLITE_HEADER_BYTES).read_to_end(&mut header))
+            .map_err(text)?;
+
+        let wal_mode = sqlite_header_names_wal(&header);
+        let has_wal_sidecar = sqlite_sidecar_path(path, "-wal").exists()
+            || sqlite_sidecar_path(path, "-shm").exists();
+
+        let source = if wal_mode && !has_wal_sidecar {
+            let uri = sqlite_immutable_uri(path)?;
+            Connection::open_with_flags(
+                uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(text)?
+        } else {
+            let conn = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(text)?;
+            conn.busy_timeout(Duration::from_millis(WAL_BUSY_TIMEOUT_MS))
+                .map_err(text)?;
+            conn.pragma_update(None, "query_only", true).map_err(text)?;
+            conn
+        };
+
+        let mut snapshot = Connection::open_in_memory().map_err(text)?;
+        {
+            let backup = rusqlite::backup::Backup::new(&source, &mut snapshot).map_err(text)?;
+            backup
+                .run_to_completion(
+                    SNAPSHOT_BACKUP_PAGES_PER_STEP,
+                    Duration::from_millis(SNAPSHOT_BACKUP_STEP_SLEEP_MS),
+                    None,
+                )
+                .map_err(text)?;
+        }
+        drop(source);
+
+        snapshot
+            .pragma_update(None, "foreign_keys", true)
+            .map_err(text)?;
+        snapshot
+            .pragma_update(None, "temp_store", "MEMORY")
+            .map_err(text)?;
+        snapshot
+            .pragma_update(None, "query_only", true)
+            .map_err(text)?;
+        Ok(Self::with_connection(snapshot, path, enrollment))
+    }
+
     fn with_connection(connection: Connection, path: &Path, enrollment: Enrollment) -> Self {
         Self {
             connection,
@@ -287,6 +500,7 @@ impl Implementer {
             authority_profile: AuthoritySelection::Absent,
             authority_last: None,
             clock_ms: None,
+            dual_write_mode: DualWriteMode::Enabled,
         }
     }
 
@@ -2467,6 +2681,65 @@ mod normalized_table_tests {
         assert!(read_only.upsert_pr_approval(&approval).is_err());
         assert!(read_only.record_nix_build_reuse(&hit).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn open_wal_and_snapshot_configure_exact_pragmas() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(text)?;
+        let db_path = dir.path().join("wal-pragmas.sqlite");
+
+        {
+            let implementer = Implementer::open_wal(&db_path, test_enrollment())?;
+            let journal_mode: String = implementer
+                .connection
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .map_err(text)?;
+            let synchronous: i64 = implementer
+                .connection
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .map_err(text)?;
+            let wal_autocheckpoint: i64 = implementer
+                .connection
+                .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+                .map_err(text)?;
+            let busy_timeout: i64 = implementer
+                .connection
+                .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                .map_err(text)?;
+            let foreign_keys: i64 = implementer
+                .connection
+                .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+                .map_err(text)?;
+            let temp_store: i64 = implementer
+                .connection
+                .query_row("PRAGMA temp_store", [], |row| row.get(0))
+                .map_err(text)?;
+
+            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+            assert_eq!(synchronous, 1);
+            assert_eq!(wal_autocheckpoint, i64::from(WAL_AUTOCHECKPOINT_PAGES));
+            assert_eq!(busy_timeout, u64_to_i64(WAL_BUSY_TIMEOUT_MS)?);
+            assert_eq!(foreign_keys, 1);
+            assert_eq!(temp_store, 2);
+        }
+
+        let snapshot = Implementer::open_read_only_snapshot(&db_path, test_enrollment())?;
+        let query_only: i64 = snapshot
+            .connection
+            .query_row("PRAGMA query_only", [], |row| row.get(0))
+            .map_err(text)?;
+        let foreign_keys: i64 = snapshot
+            .connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .map_err(text)?;
+        let temp_store: i64 = snapshot
+            .connection
+            .query_row("PRAGMA temp_store", [], |row| row.get(0))
+            .map_err(text)?;
+        assert_eq!(query_only, 1);
+        assert_eq!(foreign_keys, 1);
+        assert_eq!(temp_store, 2);
         Ok(())
     }
 }

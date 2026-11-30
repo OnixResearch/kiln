@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -419,6 +419,828 @@ fn visit(
         visit(&entry.path(), inspect)?;
     }
     Ok(())
+}
+
+/// Architectural dependency boundary rules enforced over a workspace crate DAG.
+// r[impl kiln.arch.core_split.dag]
+// r[impl kiln.arch.core_split.zero_providers]
+// r[impl kiln.arch.core_split.dag.forbidden_edge]
+// r[impl kiln.transport.async.core_sync]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoundaryRules {
+    /// Pure core crates that must never reach provider, adapter, or storage crates.
+    pub pure_core_crates: Vec<String>,
+    /// Forbidden target crate names or prefix globs ending with `*` (e.g. `kiln-adapter-*`).
+    pub forbidden_provider_targets: Vec<String>,
+    /// Core crates that must remain strictly synchronous without async runtimes.
+    pub sync_core_crates: Vec<String>,
+    /// Forbidden async runtime crate names or prefix globs (e.g. `tokio`, `hyper`, `hyper-util`).
+    pub forbidden_async_targets: Vec<String>,
+    /// Explicit forbidden cross-domain directed reachability edges `(source_crate, target_pattern)`.
+    pub forbidden_cross_domain_edges: Vec<(String, String)>,
+}
+
+/// Concrete architectural DAG violation reported by [`validate_workspace_dag`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DagViolation {
+    /// A directed cycle was detected in the crate dependency graph.
+    Cycle { path: Vec<String> },
+    /// A pure core crate can reach a forbidden provider, adapter, or storage crate.
+    ForbiddenProviderEdge {
+        source_crate: String,
+        target_crate: String,
+        path: Vec<String>,
+    },
+    /// A synchronous core crate can reach a forbidden async runtime crate.
+    ForbiddenAsyncRuntimeEdge {
+        source_crate: String,
+        target_crate: String,
+        path: Vec<String>,
+    },
+    /// A domain crate can reach a forbidden cross-domain crate.
+    ForbiddenCrossDomainEdge {
+        source_crate: String,
+        target_crate: String,
+        path: Vec<String>,
+    },
+}
+
+/// Default Kiln workspace architectural boundary rules for pure cores and split domain crates.
+#[must_use]
+pub fn default_workspace_boundary_rules() -> BoundaryRules {
+    BoundaryRules {
+        pure_core_crates: vec![
+            String::from("onix-kiln-core"),
+            String::from("kiln-types"),
+            String::from("kiln-ui-core"),
+            String::from("kiln-ci-core"),
+            String::from("kiln-review-core"),
+            String::from("kiln-impl-core"),
+            String::from("kiln-fleet-core"),
+        ],
+        forbidden_provider_targets: vec![
+            String::from("kiln-adapter-*"),
+            String::from("kiln-http-shell"),
+            String::from("kiln-forge-shell"),
+            String::from("rusqlite"),
+            String::from("git2"),
+            String::from("reqwest"),
+            String::from("ureq"),
+        ],
+        sync_core_crates: vec![
+            String::from("onix-kiln-core"),
+            String::from("kiln-types"),
+            String::from("kiln-ui-core"),
+            String::from("kiln-ci-core"),
+            String::from("kiln-review-core"),
+            String::from("kiln-impl-core"),
+            String::from("kiln-fleet-core"),
+        ],
+        forbidden_async_targets: vec![
+            String::from("tokio"),
+            String::from("hyper"),
+            String::from("hyper-util"),
+        ],
+        forbidden_cross_domain_edges: vec![
+            (String::from("kiln-types"), String::from("onix-kiln-core")),
+            (String::from("kiln-types"), String::from("kiln-ci-core")),
+            (String::from("kiln-types"), String::from("kiln-review-core")),
+            (String::from("kiln-types"), String::from("kiln-impl-core")),
+            (String::from("kiln-types"), String::from("kiln-fleet-core")),
+            (
+                String::from("kiln-ci-core"),
+                String::from("kiln-fleet-core"),
+            ),
+            (String::from("kiln-ci-core"), String::from("kiln-impl-core")),
+            (
+                String::from("kiln-ci-core"),
+                String::from("kiln-review-core"),
+            ),
+            (
+                String::from("kiln-review-core"),
+                String::from("kiln-fleet-core"),
+            ),
+            (
+                String::from("kiln-review-core"),
+                String::from("kiln-impl-core"),
+            ),
+            (
+                String::from("kiln-impl-core"),
+                String::from("kiln-fleet-core"),
+            ),
+            (
+                String::from("kiln-impl-core"),
+                String::from("kiln-review-core"),
+            ),
+            (
+                String::from("kiln-fleet-core"),
+                String::from("kiln-review-core"),
+            ),
+        ],
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DfsState {
+    Visiting,
+    Visited,
+}
+
+fn crate_base_name(node: &str) -> &str {
+    node.split('@').next().unwrap_or(node)
+}
+
+fn crate_pattern_matches(crate_name: &str, pattern: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        crate_name.starts_with(prefix)
+    } else {
+        crate_name == pattern
+    }
+}
+
+fn detect_cycles<'a>(edges: &'a BTreeMap<String, Vec<String>>, violations: &mut Vec<DagViolation>) {
+    let mut nodes: BTreeSet<&'a str> = BTreeSet::new();
+    for (src, targets) in edges {
+        nodes.insert(src.as_str());
+        for target in targets {
+            nodes.insert(target.as_str());
+        }
+    }
+
+    let mut state: BTreeMap<&'a str, DfsState> = BTreeMap::new();
+    let mut stack: Vec<&'a str> = Vec::new();
+    let mut recorded_cycles: BTreeSet<Vec<String>> = BTreeSet::new();
+
+    for node in nodes {
+        if state.contains_key(node) {
+            continue;
+        }
+        dfs_cycles(
+            node,
+            edges,
+            &mut state,
+            &mut stack,
+            &mut recorded_cycles,
+            violations,
+        );
+    }
+}
+
+fn dfs_cycles<'a>(
+    node: &'a str,
+    edges: &'a BTreeMap<String, Vec<String>>,
+    state: &mut BTreeMap<&'a str, DfsState>,
+    stack: &mut Vec<&'a str>,
+    recorded_cycles: &mut BTreeSet<Vec<String>>,
+    violations: &mut Vec<DagViolation>,
+) {
+    state.insert(node, DfsState::Visiting);
+    stack.push(node);
+
+    if let Some(targets) = edges.get(node) {
+        let mut sorted_targets: Vec<&'a str> = targets.iter().map(String::as_str).collect();
+        sorted_targets.sort_unstable();
+        sorted_targets.dedup();
+
+        for target in sorted_targets {
+            match state.get(target).copied() {
+                None => dfs_cycles(target, edges, state, stack, recorded_cycles, violations),
+                Some(DfsState::Visiting) => {
+                    if let Some(start_idx) = stack.iter().position(|entry| *entry == target)
+                        && let Some(slice) = stack.get(start_idx..)
+                    {
+                        let mut cycle_path: Vec<String> =
+                            slice.iter().map(|entry| (*entry).to_string()).collect();
+                        cycle_path.push(target.to_string());
+                        if recorded_cycles.insert(cycle_path.clone()) {
+                            violations.push(DagViolation::Cycle { path: cycle_path });
+                        }
+                    }
+                }
+                Some(DfsState::Visited) => {}
+            }
+        }
+    }
+
+    let _ = stack.pop();
+    state.insert(node, DfsState::Visited);
+}
+
+fn shortest_reachable_paths<'a>(
+    edges: &'a BTreeMap<String, Vec<String>>,
+    start: &'a str,
+) -> BTreeMap<&'a str, Vec<String>> {
+    let mut paths: BTreeMap<&'a str, Vec<String>> = BTreeMap::new();
+    let mut queue: VecDeque<(&'a str, Vec<String>)> = VecDeque::new();
+    queue.push_back((start, vec![start.to_string()]));
+
+    while let Some((current, path)) = queue.pop_front() {
+        let Some(targets) = edges.get(current) else {
+            continue;
+        };
+        let mut sorted_targets: Vec<&'a str> = targets.iter().map(String::as_str).collect();
+        sorted_targets.sort_unstable();
+        sorted_targets.dedup();
+
+        for target in sorted_targets {
+            if paths.contains_key(target) {
+                continue;
+            }
+            let mut next_path = path.clone();
+            next_path.push(target.to_string());
+            paths.insert(target, next_path.clone());
+            queue.push_back((target, next_path));
+        }
+    }
+
+    paths
+}
+
+/// Validate acyclicity and architectural dependency boundaries over a directed crate graph.
+///
+/// Checks:
+/// 1. Acyclicity across all nodes in `edges`.
+/// 2. Zero forbidden provider/adapter/storage crates reachable from `rules.pure_core_crates`.
+/// 3. Zero forbidden async runtime crates reachable from `rules.sync_core_crates`.
+/// 4. Zero forbidden cross-domain edges in `rules.forbidden_cross_domain_edges`.
+///
+/// # Errors
+/// Returns all detected [`DagViolation`] entries when any architectural boundary fails.
+pub fn validate_workspace_dag(
+    edges: &BTreeMap<String, Vec<String>>,
+    rules: &BoundaryRules,
+) -> Result<(), Vec<DagViolation>> {
+    let mut violations: Vec<DagViolation> = Vec::new();
+    detect_cycles(edges, &mut violations);
+
+    let mut reachability_cache: BTreeMap<&str, BTreeMap<&str, Vec<String>>> = BTreeMap::new();
+
+    for source in &rules.pure_core_crates {
+        if !edges.contains_key(source.as_str()) {
+            continue;
+        }
+        let reachable = reachability_cache
+            .entry(source.as_str())
+            .or_insert_with(|| shortest_reachable_paths(edges, source.as_str()));
+        for (target, path) in reachable.iter() {
+            let base = crate_base_name(target);
+            if rules
+                .forbidden_provider_targets
+                .iter()
+                .any(|pattern| crate_pattern_matches(base, pattern))
+            {
+                violations.push(DagViolation::ForbiddenProviderEdge {
+                    source_crate: source.clone(),
+                    target_crate: base.to_string(),
+                    path: path.clone(),
+                });
+            }
+        }
+    }
+
+    for source in &rules.sync_core_crates {
+        if !edges.contains_key(source.as_str()) {
+            continue;
+        }
+        let reachable = reachability_cache
+            .entry(source.as_str())
+            .or_insert_with(|| shortest_reachable_paths(edges, source.as_str()));
+        for (target, path) in reachable.iter() {
+            let base = crate_base_name(target);
+            if rules
+                .forbidden_async_targets
+                .iter()
+                .any(|pattern| crate_pattern_matches(base, pattern))
+            {
+                violations.push(DagViolation::ForbiddenAsyncRuntimeEdge {
+                    source_crate: source.clone(),
+                    target_crate: base.to_string(),
+                    path: path.clone(),
+                });
+            }
+        }
+    }
+
+    for (source, target_pattern) in &rules.forbidden_cross_domain_edges {
+        if !edges.contains_key(source.as_str()) {
+            continue;
+        }
+        let reachable = reachability_cache
+            .entry(source.as_str())
+            .or_insert_with(|| shortest_reachable_paths(edges, source.as_str()));
+        for (target, path) in reachable.iter() {
+            let base = crate_base_name(target);
+            if crate_pattern_matches(base, target_pattern) {
+                violations.push(DagViolation::ForbiddenCrossDomainEdge {
+                    source_crate: source.clone(),
+                    target_crate: base.to_string(),
+                    path: path.clone(),
+                });
+            }
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+const MAX_METADATA_JSON_DEPTH: usize = 64;
+
+#[derive(Debug)]
+enum JsonValue {
+    Null,
+    Bool,
+    Number,
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        match self {
+            Self::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[JsonValue]> {
+        match self {
+            Self::Array(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    input: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { input, pos: 0 }
+    }
+
+    fn parse(mut self) -> Result<JsonValue, String> {
+        self.skip_ws();
+        let value = self.parse_value(0)?;
+        self.skip_ws();
+        if self.pos != self.input.len() {
+            return Err(format!(
+                "unexpected trailing JSON content at byte {}",
+                self.pos
+            ));
+        }
+        Ok(value)
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.input.as_bytes().get(self.pos).copied()
+    }
+
+    fn bump_byte(&mut self) -> Option<u8> {
+        let byte = self.peek_byte()?;
+        self.pos = self.pos.saturating_add(1);
+        Some(byte)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(byte) = self.peek_byte() {
+            if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos = self.pos.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_METADATA_JSON_DEPTH {
+            return Err(String::from("JSON nesting exceeds maximum depth"));
+        }
+        self.skip_ws();
+        let Some(byte) = self.peek_byte() else {
+            return Err(String::from("unexpected end of JSON input"));
+        };
+        match byte {
+            b'{' => self.parse_object(depth.saturating_add(1)),
+            b'[' => self.parse_array(depth.saturating_add(1)),
+            b'"' => self.parse_string().map(JsonValue::String),
+            b't' => self.expect_literal("true").map(|()| JsonValue::Bool),
+            b'f' => self.expect_literal("false").map(|()| JsonValue::Bool),
+            b'n' => self.expect_literal("null").map(|()| JsonValue::Null),
+            b'-' | b'0'..=b'9' => self.parse_number().map(|()| JsonValue::Number),
+            other => Err(format!(
+                "unexpected JSON byte 0x{other:02x} at offset {}",
+                self.pos
+            )),
+        }
+    }
+
+    fn expect_literal(&mut self, literal: &str) -> Result<(), String> {
+        if self
+            .input
+            .get(self.pos..)
+            .is_some_and(|rest| rest.starts_with(literal))
+        {
+            self.pos = self.pos.saturating_add(literal.len());
+            Ok(())
+        } else {
+            Err(format!("expected `{literal}` at offset {}", self.pos))
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
+        let _ = self.bump_byte(); // '{'
+        self.skip_ws();
+        let mut map = BTreeMap::new();
+        if self.peek_byte() == Some(b'}') {
+            let _ = self.bump_byte();
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bump_byte() != Some(b':') {
+                return Err(format!(
+                    "expected `:` in JSON object at offset {}",
+                    self.pos
+                ));
+            }
+            let value = self.parse_value(depth)?;
+            map.insert(key, value);
+            self.skip_ws();
+            match self.bump_byte() {
+                Some(b',') => continue,
+                Some(b'}') => return Ok(JsonValue::Object(map)),
+                _ => {
+                    return Err(format!(
+                        "expected `,` or `}}` in JSON object at offset {}",
+                        self.pos
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        let _ = self.bump_byte(); // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek_byte() == Some(b']') {
+            let _ = self.bump_byte();
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            let value = self.parse_value(depth)?;
+            items.push(value);
+            self.skip_ws();
+            match self.bump_byte() {
+                Some(b',') => continue,
+                Some(b']') => return Ok(JsonValue::Array(items)),
+                _ => {
+                    return Err(format!(
+                        "expected `,` or `]` in JSON array at offset {}",
+                        self.pos
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        let mut value: u16 = 0;
+        for _ in 0..4 {
+            let Some(byte) = self.bump_byte() else {
+                return Err(String::from("truncated \\uXXXX escape in JSON string"));
+            };
+            let digit = match byte {
+                b'0'..=b'9' => u16::from(byte - b'0'),
+                b'a'..=b'f' => u16::from(byte - b'a' + 10),
+                b'A'..=b'F' => u16::from(byte - b'A' + 10),
+                _ => {
+                    return Err(format!(
+                        "invalid hex digit in \\uXXXX escape at offset {}",
+                        self.pos
+                    ));
+                }
+            };
+            value = (value << 4) | digit;
+        }
+        Ok(value)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.bump_byte() != Some(b'"') {
+            return Err(format!("expected `\"` at offset {}", self.pos));
+        }
+        let mut out = String::new();
+        loop {
+            let Some(rest) = self.input.get(self.pos..) else {
+                return Err(String::from("unterminated JSON string"));
+            };
+            let Some(ch) = rest.chars().next() else {
+                return Err(String::from("unterminated JSON string"));
+            };
+            self.pos = self.pos.saturating_add(ch.len_utf8());
+            match ch {
+                '"' => return Ok(out),
+                '\\' => {
+                    let Some(escaped) = self.bump_byte() else {
+                        return Err(String::from("truncated JSON string escape"));
+                    };
+                    match escaped {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bump_byte() != Some(b'\\') || self.bump_byte() != Some(b'u')
+                                {
+                                    return Err(String::from(
+                                        "missing low surrogate in JSON \\u escape",
+                                    ));
+                                }
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(String::from(
+                                        "invalid low surrogate in JSON \\u escape",
+                                    ));
+                                }
+                                let combined = 0x10000_u32
+                                    + ((u32::from(code - 0xD800) << 10) | u32::from(low - 0xDC00));
+                                let scalar = char::from_u32(combined).ok_or_else(|| {
+                                    String::from("invalid Unicode scalar in JSON surrogate pair")
+                                })?;
+                                out.push(scalar);
+                            } else {
+                                let scalar = char::from_u32(u32::from(code)).ok_or_else(|| {
+                                    String::from("invalid Unicode scalar in JSON \\u escape")
+                                })?;
+                                out.push(scalar);
+                            }
+                        }
+                        other => {
+                            return Err(format!(
+                                "invalid JSON escape `\\x{other:02x}` at offset {}",
+                                self.pos
+                            ));
+                        }
+                    }
+                }
+                c if c.is_control() => {
+                    return Err(format!(
+                        "unescaped control character in JSON string at offset {}",
+                        self.pos
+                    ));
+                }
+                c => out.push(c),
+            }
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<(), String> {
+        if self.peek_byte() == Some(b'-') {
+            let _ = self.bump_byte();
+        }
+        let mut saw_digit = false;
+        while let Some(b'0'..=b'9') = self.peek_byte() {
+            saw_digit = true;
+            let _ = self.bump_byte();
+        }
+        if !saw_digit {
+            return Err(format!("invalid JSON number at offset {}", self.pos));
+        }
+        if self.peek_byte() == Some(b'.') {
+            let _ = self.bump_byte();
+            let mut saw_frac = false;
+            while let Some(b'0'..=b'9') = self.peek_byte() {
+                saw_frac = true;
+                let _ = self.bump_byte();
+            }
+            if !saw_frac {
+                return Err(format!(
+                    "invalid JSON fractional number at offset {}",
+                    self.pos
+                ));
+            }
+        }
+        if matches!(self.peek_byte(), Some(b'e' | b'E')) {
+            let _ = self.bump_byte();
+            if matches!(self.peek_byte(), Some(b'+' | b'-')) {
+                let _ = self.bump_byte();
+            }
+            let mut saw_exp = false;
+            while let Some(b'0'..=b'9') = self.peek_byte() {
+                saw_exp = true;
+                let _ = self.bump_byte();
+            }
+            if !saw_exp {
+                return Err(format!("invalid JSON exponent at offset {}", self.pos));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parse normal and build dependency edges from `cargo metadata --no-deps --format-version 1` JSON.
+///
+/// Dev-only dependencies are excluded because Cargo permits dev-dependency cycles and dev tools
+/// do not enter compiled library artifacts.
+///
+/// # Errors
+/// Returns an error string if the JSON is malformed or missing `packages`.
+pub fn parse_cargo_metadata_no_deps_edges(
+    metadata_json: &str,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let root = JsonParser::new(metadata_json).parse()?;
+    let root_obj = root
+        .as_object()
+        .ok_or_else(|| String::from("cargo metadata root must be a JSON object"))?;
+    let packages = root_obj
+        .get("packages")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| String::from("cargo metadata missing `packages` array"))?;
+
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for pkg in packages {
+        let pkg_obj = pkg
+            .as_object()
+            .ok_or_else(|| String::from("package entry must be a JSON object"))?;
+        let name = pkg_obj
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| String::from("package entry missing `name` string"))?;
+        let deps_array = pkg_obj
+            .get("dependencies")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| String::from("package entry missing `dependencies` array"))?;
+
+        let mut dep_names: BTreeSet<String> = BTreeSet::new();
+        for dep in deps_array {
+            let dep_obj = dep
+                .as_object()
+                .ok_or_else(|| String::from("dependency entry must be a JSON object"))?;
+            let is_dev_only = matches!(
+                dep_obj.get("kind"),
+                Some(JsonValue::String(kind)) if kind == "dev"
+            );
+            if is_dev_only {
+                continue;
+            }
+            let dep_name = dep_obj
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| String::from("dependency entry missing `name` string"))?;
+            dep_names.insert(dep_name.to_string());
+        }
+
+        edges.insert(name.to_string(), dep_names.into_iter().collect());
+    }
+
+    Ok(edges)
+}
+
+/// Parse resolved normal and build dependency edges from `cargo metadata --format-version 1` JSON.
+///
+/// Workspace members retain their exact package names; duplicate non-workspace third-party
+/// package versions are disambiguated with `@version#index` so multi-version Cargo graphs
+/// never produce false-positive cycles while [`validate_workspace_dag`] still matches base names.
+///
+/// # Errors
+/// Returns an error string if the JSON is malformed or missing `packages` / `resolve.nodes`.
+pub fn parse_cargo_metadata_resolved_edges(
+    metadata_json: &str,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let root = JsonParser::new(metadata_json).parse()?;
+    let root_obj = root
+        .as_object()
+        .ok_or_else(|| String::from("cargo metadata root must be a JSON object"))?;
+    let packages = root_obj
+        .get("packages")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| String::from("cargo metadata missing `packages` array"))?;
+
+    let mut workspace_members: BTreeSet<String> = BTreeSet::new();
+    if let Some(members) = root_obj
+        .get("workspace_members")
+        .and_then(JsonValue::as_array)
+    {
+        for member in members {
+            if let Some(id) = member.as_str() {
+                workspace_members.insert(id.to_string());
+            }
+        }
+    }
+
+    let mut package_rows: Vec<(String, String, String)> = Vec::with_capacity(packages.len());
+    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for pkg in packages {
+        let pkg_obj = pkg
+            .as_object()
+            .ok_or_else(|| String::from("package entry must be a JSON object"))?;
+        let id = pkg_obj
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| String::from("package entry missing `id` string"))?;
+        let name = pkg_obj
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| String::from("package entry missing `name` string"))?;
+        let version = pkg_obj
+            .get("version")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("0.0.0");
+        let count = name_counts.entry(name.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+        package_rows.push((id.to_string(), name.to_string(), version.to_string()));
+    }
+
+    let mut id_to_key: BTreeMap<String, String> = BTreeMap::new();
+    for (index, (id, name, version)) in package_rows.into_iter().enumerate() {
+        let is_workspace = workspace_members.contains(&id);
+        let unique_name = name_counts.get(&name).copied().unwrap_or(0) <= 1;
+        let key = if is_workspace || unique_name {
+            name
+        } else {
+            format!("{name}@{version}#{index}")
+        };
+        id_to_key.insert(id, key);
+    }
+
+    let resolve_nodes = root_obj
+        .get("resolve")
+        .and_then(JsonValue::as_object)
+        .and_then(|resolve| resolve.get("nodes"))
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| String::from("cargo metadata missing `resolve.nodes` array"))?;
+
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for node in resolve_nodes {
+        let node_obj = node
+            .as_object()
+            .ok_or_else(|| String::from("resolve node must be a JSON object"))?;
+        let src_id = node_obj
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| String::from("resolve node missing `id` string"))?;
+        let src_key = id_to_key
+            .get(src_id)
+            .ok_or_else(|| format!("resolve node id not found in packages: {src_id}"))?;
+
+        let mut dep_keys: BTreeSet<String> = BTreeSet::new();
+        if let Some(deps) = node_obj.get("deps").and_then(JsonValue::as_array) {
+            for dep in deps {
+                let dep_obj = dep
+                    .as_object()
+                    .ok_or_else(|| String::from("resolve dep must be a JSON object"))?;
+                let include_dep = match dep_obj.get("dep_kinds").and_then(JsonValue::as_array) {
+                    Some(kinds) if !kinds.is_empty() => kinds.iter().any(|entry| {
+                        entry
+                            .as_object()
+                            .and_then(|obj| obj.get("kind"))
+                            .is_none_or(
+                                |kind| !matches!(kind, JsonValue::String(name) if name == "dev"),
+                            )
+                    }),
+                    _ => true,
+                };
+                if !include_dep {
+                    continue;
+                }
+                let dst_id = dep_obj
+                    .get("pkg")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| String::from("resolve dep missing `pkg` string"))?;
+                let dst_key = id_to_key
+                    .get(dst_id)
+                    .ok_or_else(|| format!("resolve dep pkg not found in packages: {dst_id}"))?;
+                dep_keys.insert(dst_key.clone());
+            }
+        }
+
+        edges.insert(src_key.clone(), dep_keys.into_iter().collect());
+    }
+
+    Ok(edges)
 }
 
 #[cfg(test)]

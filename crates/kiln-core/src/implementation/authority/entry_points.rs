@@ -90,6 +90,7 @@ const fn operator(path: &'static str, item: &'static str) -> EntryPoint {
 pub const ENTRY_POINTS: &[EntryPoint] = &[
     // ── Implementer: composition (lib.rs, authority_config.rs) ──
     operator(LIB, "open"),
+    operator(LIB, "open_wal"),
     operator(LIB, "from_pooled"),
     observe(LIB, "into_pooled"),
     operator(LIB, "set_authority"),
@@ -99,6 +100,7 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     // A query-only connection under the absent profile: every mutating method
     // fails inside SQLite, and no protected operation can admit.
     observe(LIB, "open_read_only"),
+    observe(LIB, "open_read_only_snapshot"),
     operator(CONFIG, "select_authority"),
     // A fixed clock only makes currentness reproducible; it never creates authority.
     operator(LIB, "set_clock_ms"),
@@ -265,6 +267,11 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     operator(LIB, "record_nix_build_reuse"),
     observe(LIB, "lookup_nix_build_reuse"),
     // ── Implementer: fleet ledger ──
+    // Normalized fleet storage dual-write controls, backfill, and parity reads.
+    operator(FLEET, "set_dual_write_mode"),
+    observe(FLEET, "dual_write_mode"),
+    operator(FLEET, "backfill_normalized_fleet_tables"),
+    observe(FLEET, "verify_normalized_fleet_parity"),
     // A fleet scope lease between authenticated fleet machines; it creates no
     // attempt. Attempt claims go through `claim_next_deferred`.
     operator(FLEET, "fleet_claim"),

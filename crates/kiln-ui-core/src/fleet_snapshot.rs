@@ -209,10 +209,7 @@ impl CockpitSnapshot {
     /// Return machines matching `filter` (case-insensitive ASCII substring).
     #[must_use]
     pub fn filtered_machines(&self, filter: &str) -> Vec<&MachineSnapshot> {
-        self.machines
-            .iter()
-            .filter(|m| m.matches(filter))
-            .collect()
+        self.machines.iter().filter(|m| m.matches(filter)).collect()
     }
 
     /// Return claims matching `filter` (case-insensitive ASCII substring).
@@ -594,13 +591,15 @@ pub fn parse_windows_json(machine: &str, raw: &str) -> Vec<PaneSnapshot> {
 /// Parse `/v1/dispatch/status` or `/api/fleet/dispatch/status` JSON `state` field.
 #[must_use]
 pub fn parse_dispatch_state_json(raw: &str) -> Option<String> {
-    parse_json(raw)
-        .ok()
-        .and_then(|v| v.get("state").and_then(JsonValue::as_str).map(ToString::to_string))
+    parse_json(raw).ok().and_then(|v| {
+        v.get("state")
+            .and_then(JsonValue::as_str)
+            .map(ToString::to_string)
+    })
 }
 
 #[derive(Debug)]
-enum JsonValue {
+pub(crate) enum JsonValue {
     Null,
     Bool(bool),
     U64(u64),
@@ -611,46 +610,46 @@ enum JsonValue {
 }
 
 impl JsonValue {
-    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+    pub(crate) fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
         match self {
             Self::Object(map) => Some(map),
             _ => None,
         }
     }
 
-    fn as_array(&self) -> Option<&[JsonValue]> {
+    pub(crate) fn as_array(&self) -> Option<&[JsonValue]> {
         match self {
             Self::Array(items) => Some(items.as_slice()),
             _ => None,
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
 
-    fn as_bool(&self) -> Option<bool> {
+    pub(crate) fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             Self::U64(n) => Some(*n),
             _ => None,
         }
     }
 
-    fn get(&self, key: &str) -> Option<&JsonValue> {
+    pub(crate) fn get(&self, key: &str) -> Option<&JsonValue> {
         self.as_object().and_then(|map| map.get(key))
     }
 
-    fn pointer(&self, path: &str) -> Option<&JsonValue> {
+    pub(crate) fn pointer(&self, path: &str) -> Option<&JsonValue> {
         let rest = path.strip_prefix('/')?;
         let mut cursor = self;
         for segment in rest.split('/') {
@@ -660,7 +659,7 @@ impl JsonValue {
     }
 }
 
-fn parse_json(raw: &str) -> Result<JsonValue, ()> {
+pub(crate) fn parse_json(raw: &str) -> Result<JsonValue, ()> {
     let mut parser = JsonParser {
         bytes: raw.as_bytes(),
         pos: 0,
@@ -767,8 +766,9 @@ impl JsonParser<'_> {
                             if !(0xDC00..=0xDFFF).contains(&low) {
                                 return Err(());
                             }
-                            let combined =
-                                0x10000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                            let combined = 0x10000
+                                + ((u32::from(code) - 0xD800) << 10)
+                                + (u32::from(low) - 0xDC00);
                             let ch = char::from_u32(combined).ok_or(())?;
                             out.push(ch);
                         } else if (0xDC00..=0xDFFF).contains(&code) {
@@ -1149,7 +1149,10 @@ mod tests {
         assert_eq!(snap.filtered_panes("CARGO").len(), 1);
         assert!(snap.filtered_machines("missing").is_empty());
 
-        assert_eq!(CockpitSection::parse("machines"), Ok(CockpitSection::Machines));
+        assert_eq!(
+            CockpitSection::parse("machines"),
+            Ok(CockpitSection::Machines)
+        );
         assert_eq!(CockpitSection::Machines.next(), CockpitSection::Claims);
         assert_eq!(CockpitSection::Egglog.next(), CockpitSection::Machines);
         assert!(CockpitSection::parse("invalid").is_err());

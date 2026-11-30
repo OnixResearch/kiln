@@ -1,6 +1,6 @@
 ## Phase 1: Shared Foundation & Domain Crate Extraction
 
-- [ ] [serial] Consolidate shared identifiers, `Diagnostic`, `CoreResult`, and deterministic BLAKE3 helpers in `crates/kiln-types` (`#![no_std]` + `alloc`). r[kiln.arch.core_split.no_std] r[kiln.arch.core_split.dag]
+- [x] [serial] Consolidate shared identifiers, `Diagnostic`, `CoreResult`, and deterministic bounded/framing helpers in `crates/kiln-types` (`#![no_std]` + `alloc`, preserving zero extra dependencies in `Cargo.lock`). r[kiln.arch.core_split.no_std] r[kiln.arch.core_split.dag]
 - [ ] [parallel] Extract `crates/kiln-ci-core` from `crates/kiln-core` (`build`, `gating`, `convergence`, `fair_admission`, `discovery`, `domain`, `interchange`, `inventory*`, `monorepo`, `operations`, `paths`, `preview`, `provider`, `remote`, `repository_catalog`, `source*`, `task_ops`, `trigger*`, `untrusted`, `workflow`). r[kiln.arch.core_split.no_std] r[kiln.arch.core_split.zero_providers]
 - [ ] [parallel] Extract `crates/kiln-review-core` from `crates/kiln-core` (`change_review*`, `review`, `semantic_merge`, `cob`, `hosting`, `projection`). r[kiln.arch.core_split.no_std] r[kiln.arch.core_split.zero_providers]
 - [ ] [parallel] Extract `crates/kiln-impl-core` from `crates/kiln-core` (`implementation::*`). r[kiln.arch.core_split.no_std] r[kiln.arch.core_split.zero_providers]
@@ -13,4 +13,4 @@
 
 ## Phase 3: Architectural Conformance Verification
 
-- [ ] [serial] Add positive and negative dependency-graph conformance checks over `cargo metadata` verifying acyclicity, allowed domain edges, zero provider imports, and `#![no_std]` compilation for all split domain crates. r[kiln.arch.core_split.dag] r[kiln.arch.core_split.zero_providers] r[kiln.arch.core_split.dag.forbidden_edge]
+- [x] [serial] Add positive and negative dependency-graph conformance checks over `cargo metadata` (`crates/kiln-conformance/src/lib.rs` + `crates/kiln-conformance/tests/architecture_dag.rs`) verifying acyclicity, allowed domain edges, zero provider imports, and zero async runtime reachability across `--no-deps` and `--locked --offline` graphs (per-split-crate `#![no_std]` compilation checks attach once Phase 1/2 domain crates are extracted). r[kiln.arch.core_split.dag] r[kiln.arch.core_split.zero_providers] r[kiln.arch.core_split.dag.forbidden_edge]

@@ -1,12 +1,21 @@
-//! Shared, zero-unsafe, bounded HTTP/1.1 protocol shell with keep-alive support.
+//! Shared, zero-unsafe, bounded HTTP/1.1 and async HTTP/1.1 + HTTP/2 protocol shell.
 //!
-//! Consolidates the bounded HTTP/1.1 request parser, response serializer, and
-//! connection-limited listener loop previously duplicated across `kiln-fleet`
-//! and Kiln's webhook/observation adapters.
+//! Consolidates the bounded HTTP/1.1 request parser, response serializer,
+//! connection-limited sync listener loop, async `tokio` + `hyper` transport,
+//! broadcast watch fanout hub, and bounded blocking execution pool.
+
+#![forbid(unsafe_code)]
 
 use std::io::{Read, Write};
 
 use serde_json::Value;
+
+#[cfg(feature = "async-server")]
+pub mod async_server;
+#[cfg(feature = "async-server")]
+pub mod blocking_pool;
+#[cfg(feature = "async-server")]
+pub mod watch_hub;
 
 /// Default maximum accepted request body bytes (`64 KiB`).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1_024;
@@ -152,9 +161,11 @@ impl HttpError {
     pub fn response(self) -> HttpResponse {
         match self {
             Self::Malformed(message) => HttpResponse::error(400, "http_malformed", message),
-            Self::HeadersTooLarge => {
-                HttpResponse::error(431, "http_headers_too_large", "request headers exceed bound")
-            }
+            Self::HeadersTooLarge => HttpResponse::error(
+                431,
+                "http_headers_too_large",
+                "request headers exceed bound",
+            ),
             Self::LengthRequired => HttpResponse::error(
                 411,
                 "http_length_required",
@@ -173,10 +184,7 @@ impl HttpError {
 ///
 /// # Errors
 /// Returns [`HttpError`] when framing, limits, or transport read fails.
-pub fn read_request(
-    reader: &mut impl Read,
-    limits: HttpLimits,
-) -> Result<HttpRequest, HttpError> {
+pub fn read_request(reader: &mut impl Read, limits: HttpLimits) -> Result<HttpRequest, HttpError> {
     let mut leftover = Vec::new();
     let request = read_request_buffered(reader, &mut leftover, limits)?;
     if !leftover.is_empty() {
@@ -434,6 +442,7 @@ pub const fn reason_phrase(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         410 => "Gone",
         411 => "Length Required",
@@ -441,6 +450,7 @@ pub const fn reason_phrase(status: u16) -> &'static str {
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Internal Server Error",
     }
 }
@@ -516,7 +526,9 @@ mod tests {
                 ),
                 limits
             ),
-            Err(HttpError::Unsupported("transfer encodings are not accepted"))
+            Err(HttpError::Unsupported(
+                "transfer encodings are not accepted"
+            ))
         );
         assert_eq!(
             read_request(
@@ -530,8 +542,11 @@ mod tests {
         assert_eq!(
             read_request(
                 &mut Cursor::new(
-                    format!("POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n", DEFAULT_MAX_BODY_BYTES + 1)
-                        .into_bytes()
+                    format!(
+                        "POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                        DEFAULT_MAX_BODY_BYTES + 1
+                    )
+                    .into_bytes()
                 ),
                 limits
             ),

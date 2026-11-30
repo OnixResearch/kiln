@@ -6,8 +6,8 @@
 
 ## Phase 2: Deterministic Runtime & Cross-Surface Tiling
 
-- [ ] [serial] Integrate `weft` Elm-style runtime with typed `UiEffect` plans and immutable replay graphs beneath `crates/kiln-ui-core` (`#![no_std]` + `alloc`) and verify replay determinism tests. r[kiln.eco.ui.weft_runtime] r[kiln.eco.ui.weft_runtime.replay_determinism]
-- [ ] [parallel] Adopt `docking-layout` as the framework-neutral panel tiling/docking engine shared by `kiln-cockpit-gui`, `kiln cockpit` TUI, and `rats` WASM with responsive viewport tier tests. r[kiln.eco.ui.docking_layout] r[kiln.eco.ui.docking_layout.responsive_tiers]
+- [x] [serial] Integrate `weft` Elm-style runtime with typed `UiEffect` plans and immutable replay graphs beneath `crates/kiln-ui-core` (`#![no_std]` + `alloc`) and verify replay determinism tests. r[kiln.eco.ui.weft_runtime] r[kiln.eco.ui.weft_runtime.replay_determinism]
+- [x] [parallel] Adopt `docking-layout` as the framework-neutral panel tiling/docking engine shared by `kiln-cockpit-gui`, `kiln cockpit` TUI, and `rats` WASM with responsive viewport tier tests. r[kiln.eco.ui.docking_layout] r[kiln.eco.ui.docking_layout.responsive_tiers]
 
 ## Phase 3: `#67`/`#68` Rats/Meteorite Migration & JS Retirement
 

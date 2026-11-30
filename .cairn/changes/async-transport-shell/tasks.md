@@ -1,8 +1,8 @@
 ## Phase 1: Async Transport & Bounded Pool in `kiln-http-shell`
 
-- [ ] [serial] Add `tokio` + `hyper` async HTTP/1.1 + HTTP/2 server runtime to `crates/kiln-http-shell` with `HttpLimits`, header/idle deadlines, graceful shutdown drain, and `#![forbid(unsafe_code)]`. r[kiln.transport.async.hyper_shell] r[kiln.transport.async.bounds]
-- [ ] [parallel] Implement `WatchHub` over `tokio::sync::broadcast` with `MAX_CONCURRENT_WATCH_STREAMS` admission, replay-then-tail handoff, and lagged-client `resync_required` eviction. r[kiln.transport.async.watch_fanout] r[kiln.transport.async.watch_lagged]
-- [ ] [parallel] Implement bounded `spawn_blocking` `SqlitePool` (`MAX_SQLITE_WRITERS = 1`, `SQLITE_POOL_SIZE` readers, `SQLITE_ACQUIRE_TIMEOUT_MS`) inside `kiln-http-shell` (or shared shell crate) so reactor threads never block on SQLite I/O. r[kiln.transport.async.sqlite_pool]
+- [x] [serial] Add `tokio` + `hyper` async HTTP/1.1 + HTTP/2 server runtime to `crates/kiln-http-shell` with `HttpLimits`, header/idle deadlines, graceful shutdown drain, and `#![forbid(unsafe_code)]`. r[kiln.transport.async.hyper_shell] r[kiln.transport.async.bounds]
+- [x] [parallel] Implement `WatchHub` over `tokio::sync::broadcast` with `MAX_CONCURRENT_WATCH_STREAMS` admission, replay-then-tail handoff, and lagged-client `resync_required` eviction. r[kiln.transport.async.watch_fanout] r[kiln.transport.async.watch_lagged]
+- [x] [parallel] Implement bounded `spawn_blocking` `SqlitePool` (`MAX_SQLITE_WRITERS = 1`, `SQLITE_POOL_SIZE` readers, `SQLITE_ACQUIRE_TIMEOUT_MS`) inside `kiln-http-shell` (or shared shell crate) so reactor threads never block on SQLite I/O. r[kiln.transport.async.sqlite_pool]
 
 ## Phase 2: Migrate the Five HTTP Server Loops
 
@@ -12,5 +12,5 @@
 
 ## Phase 3: Scale, Slowloris, and Boundary Verification
 
-- [ ] [serial] Add positive and negative integration tests covering 10,000+ concurrent SSE/watch subscribers, HTTP/2 stream multiplexing, slowloris `408` timeout, oversized header/body `431`/`413`, lagged subscriber eviction, and SQLite pool saturation `503`. r[kiln.transport.async.watch_fanout] r[kiln.transport.async.bounds] r[kiln.transport.async.sqlite_pool]
+- [x] [serial] Add positive and negative integration tests covering 10,000+ concurrent SSE/watch subscribers, HTTP/2 stream multiplexing, slowloris `408` timeout, oversized header/body `431`/`413`, lagged subscriber eviction, and SQLite pool saturation `503`. r[kiln.transport.async.watch_fanout] r[kiln.transport.async.bounds] r[kiln.transport.async.sqlite_pool]
 - [ ] [serial] Verify `cargo check -p onix-kiln-core --no-default-features` and `cargo test --workspace` pass with zero async runtime symbols in `kiln-core` and zero edits to `crates/kiln-web-service/src/*.js`. r[kiln.transport.async.core_sync]

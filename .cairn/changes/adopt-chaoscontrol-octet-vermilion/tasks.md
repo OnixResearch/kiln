@@ -2,7 +2,7 @@
 
 - [ ] [serial] Define `chaoscontrol` x86_64 KVM VMM guest image/runner configuration for real `kiln-fleet` + SQLite WAL + `onix-deploy` + microVM worker scenarios paired with `kiln-sim` invariants. r[kiln.eco.assurance.chaoscontrol] r[kiln.eco.assurance.chaoscontrol.replay]
 - [ ] [parallel] Implement `chaoscontrol` crash/power-loss, clock-skew, and partition fault schedules with post-recovery invariant checks. r[kiln.eco.assurance.chaoscontrol.crash]
-- [x] [parallel] Build `differential-execution-harness` driver for `kiln-sim` pairwise parity (`crates/kiln-sim/src/diff.rs` comparing primary `SimWorld` against independent JSON-roundtripped shadow re-execution via `differential-execution-core`); SQLite WAL parity in `crates/kiln-implementer` remains open. r[kiln.eco.assurance.differential] r[kiln.eco.assurance.differential.sqlite]
+- [x] [parallel] Build `differential-execution-harness` driver for `kiln-sim` pairwise parity (`crates/kiln-sim/src/diff.rs` comparing primary execution against independent JSON-roundtripped shadow re-execution via `differential-execution-core` for `SimWorld` plus `kiln_core::fleet::{workload_identity, tokens, remediation}` and `kiln_core::nix_ci`); SQLite WAL parity in `crates/kiln-implementer` remains open. r[kiln.eco.assurance.differential] r[kiln.eco.assurance.differential.sqlite]
 - [ ] [parallel] Build `differential-execution-harness` driver for Lattice (`kiln-adapter-lattice`) vs `kiln-hosted` vs local `kiln-nix-build` candidate execution parity. r[kiln.eco.assurance.differential] r[kiln.eco.assurance.differential.build]
 
 ## Phase 2: Octet Checked-Rust Gate & Vermilion Formal Proofs
@@ -13,5 +13,5 @@
 
 ## Phase 3: Negative Fault Injection & Gate Integration
 
-- [ ] [serial] Add negative verification tests confirming deliberate SQLite/build divergence, `octet` check violation, `chaoscontrol` invariant breach, and unaligned `kiln-core` spec drift fail closed (note: `kiln-sim::diff::detect_synthetic_divergence` and `differential_harness_detects_synthetic_backend_divergence` in `crates/kiln-sim/src/lib.rs` cover synthetic backend divergence). r[kiln.eco.assurance.chaoscontrol.replay] r[kiln.eco.assurance.differential.build] r[kiln.eco.assurance.octet.gate] r[kiln.eco.assurance.vermilion.drift]
+- [ ] [serial] Add negative verification tests confirming deliberate SQLite/build divergence, `octet` check violation, `chaoscontrol` invariant breach, and unaligned `kiln-core` spec drift fail closed (note: `kiln-sim::diff` now covers synthetic backend divergence for `SimWorld`, `workload_identity`, `tokens`, `remediation`, and `nix_ci`). r[kiln.eco.assurance.chaoscontrol.replay] r[kiln.eco.assurance.differential.build] r[kiln.eco.assurance.octet.gate] r[kiln.eco.assurance.vermilion.drift]
 - [ ] [serial] Execute `cargo test -p kiln-sim`, `cargo test -p kiln-conformance`, `cargo octet check --workspace`, `differential-execution-harness` parity suites, `chaoscontrol` seed sweeps, and `vermilion` proof verification. r[kiln.eco.assurance.chaoscontrol] r[kiln.eco.assurance.vermilion]

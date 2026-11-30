@@ -10,25 +10,36 @@
 
 extern crate alloc;
 
+pub mod control_plane;
 pub mod fleet_snapshot;
 pub mod identity;
 pub mod keymap;
 pub mod layout;
+pub mod runtime;
 pub mod safety;
 pub mod selection;
 pub mod terminal_protocol;
 pub mod uri;
+
+pub use crate::control_plane::{
+    ApiTokenSummary, ControlPlaneProjection, PrApprovalSummary, RemediationSummary,
+    WorkloadIdentitySummary,
+};
+pub use crate::layout::{DockLayoutPlan, DockPanelId, DockTile, DockViewportTier, TileRect};
+pub use crate::runtime::{
+    NoticeSeverity, ReplayDeterminismError, ReplayLog, RuntimeAction, RuntimeState, UiEffect,
+    UiReplayEntry, reduce_with_effects, verify_replay_determinism, verify_replay_logs_equal,
+};
 
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use serde::{Deserialize, Serialize};
 
 use crate::keymap::{
-    GraphTarget, Key, KeyCommand, KeyEvent, Mode, PendingChord, SemanticJump, WindowAction,
-    decode_normal_key, modeline_hints, which_key_entries,
+    Key, KeyCommand, KeyEvent, Mode, PendingChord, WindowAction, decode_normal_key, modeline_hints,
+    which_key_entries,
 };
 use crate::layout::{
     Axis, Layer1Dock, Layer2Overlay, MODELINE_PX, PANE_HEADER_PX, PaneId, SplitTree, SteeringMode,
@@ -77,46 +88,6 @@ pub enum UiEvent {
     },
     RestoreFromQuery {
         query: String,
-    },
-}
-
-/// Requested side effects returned by pure [`WorkspaceState::reduce`] for the shell to execute.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "effect", rename_all = "snake_case")]
-pub enum UiEffect {
-    SyncUrl {
-        query: String,
-    },
-    MoveCursor {
-        delta: i8,
-    },
-    InspectTarget {
-        target: TypedRef,
-        new_split: bool,
-    },
-    GraphCrossJump {
-        from: Option<TypedRef>,
-        target: GraphTarget,
-    },
-    SemanticNavigate {
-        direction: i8,
-        target: SemanticJump,
-    },
-    YankToClipboard {
-        verb: Verb,
-        targets: Vec<TypedRef>,
-    },
-    DispatchMutation {
-        request_id: String,
-        verb: Verb,
-        targets: Vec<TypedRef>,
-        payload: Option<String>,
-    },
-    ShowBlockedNotice {
-        reason: MutationBlockReason,
-    },
-    AdvanceCursorAfterSuccess {
-        target_id: String,
     },
 }
 
@@ -1032,6 +1003,7 @@ impl WorkspaceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keymap::GraphTarget;
     use crate::uri::UriError;
 
     fn sample_blake3(ch: char) -> String {

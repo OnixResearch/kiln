@@ -7,12 +7,14 @@
 extern crate alloc;
 
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 pub const CONTRACT_VERSION_V1: u16 = 1;
 pub const BLAKE3_HEX_BYTES: usize = 64;
 pub const DEFAULT_MAX_ID_BYTES: usize = 128;
 pub const DEFAULT_MAX_ALIAS_BYTES: usize = 256;
+pub const DEFAULT_MAX_REPOSITORY_BYTES: usize = 256;
 pub const DEFAULT_MAX_DIAGNOSTIC_BYTES: usize = 512;
 pub const DEFAULT_MAX_COLLECTION_ITEMS: usize = 256;
 pub const DEFAULT_MAX_TRANSITION_ITEMS: usize = 32;
@@ -65,9 +67,186 @@ impl BoundedText {
         &self.0
     }
 
+    /// Return `true` when the text is non-empty, within `max_bytes`, and free of control characters.
+    #[must_use]
+    pub fn is_valid(&self, max_bytes: usize) -> bool {
+        self.bounded(max_bytes)
+    }
+
     fn bounded(&self, max_bytes: usize) -> bool {
         !self.0.is_empty() && self.0.len() <= max_bytes && !self.0.chars().any(char::is_control)
     }
+}
+
+/// Return `true` when `value` is non-empty, within `max_bytes`, trimmed of leading
+/// and trailing whitespace, and free of control characters.
+#[must_use]
+pub fn bounded_line(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+/// Validate that `value` satisfies [`bounded_line`], returning a structured [`Diagnostic`] on failure.
+pub fn validate_bounded_line(value: &str, max_bytes: usize, field: &'static str) -> CoreResult<()> {
+    if value.is_empty() {
+        return Err(Diagnostic::new("empty", field, "value must not be empty"));
+    }
+    if value.len() > max_bytes {
+        return Err(Diagnostic::new(
+            "bound_exceeded",
+            field,
+            "value exceeds its named byte bound",
+        ));
+    }
+    if value.trim() != value || value.chars().any(char::is_control) {
+        return Err(Diagnostic::new(
+            "invalid_line",
+            field,
+            "value must not contain control characters or surrounding whitespace",
+        ));
+    }
+    Ok(())
+}
+
+/// Return `true` when `value` is non-empty, within `max_bytes`, and composed solely
+/// of ASCII graphic characters (no whitespace, control characters, or non-ASCII bytes).
+#[must_use]
+pub fn bounded_ascii_token(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// Validate that `value` satisfies [`bounded_ascii_token`], returning a structured [`Diagnostic`] on failure.
+pub fn validate_bounded_ascii_token(
+    value: &str,
+    max_bytes: usize,
+    field: &'static str,
+) -> CoreResult<()> {
+    if value.is_empty() {
+        return Err(Diagnostic::new("empty", field, "value must not be empty"));
+    }
+    if value.len() > max_bytes {
+        return Err(Diagnostic::new(
+            "bound_exceeded",
+            field,
+            "value exceeds its named byte bound",
+        ));
+    }
+    if !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(Diagnostic::new(
+            "invalid_ascii_token",
+            field,
+            "value must contain only printable non-whitespace ASCII characters",
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_repo_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// Return `true` when `value` is a bounded `owner/repo` slug free of path traversal.
+#[must_use]
+pub fn is_valid_repository_slug(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value.split_once('/').is_some_and(|(owner, repo)| {
+            is_valid_repo_segment(owner) && is_valid_repo_segment(repo) && !repo.contains('/')
+        })
+}
+
+/// Validate that `value` satisfies [`is_valid_repository_slug`].
+pub fn validate_repository_slug(
+    value: &str,
+    max_bytes: usize,
+    field: &'static str,
+) -> CoreResult<()> {
+    if value.is_empty() {
+        return Err(Diagnostic::new("empty", field, "value must not be empty"));
+    }
+    if value.len() > max_bytes {
+        return Err(Diagnostic::new(
+            "bound_exceeded",
+            field,
+            "value exceeds its named byte bound",
+        ));
+    }
+    if !is_valid_repository_slug(value, max_bytes) {
+        return Err(Diagnostic::new(
+            "invalid_repository_slug",
+            field,
+            "repository must be a valid `owner/repo` ASCII slug",
+        ));
+    }
+    Ok(())
+}
+
+/// Return `true` when `value` is a 64-character hexadecimal BLAKE3 digest string.
+#[must_use]
+pub fn is_valid_blake3_hex(value: &str) -> bool {
+    value.len() == BLAKE3_HEX_BYTES && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Return at most the first `max_chars` Unicode scalar values of `value` without panicking.
+#[must_use]
+pub fn short_id(value: &str, max_chars: usize) -> &str {
+    match value.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => value.get(..byte_idx).unwrap_or(value),
+        None => value,
+    }
+}
+
+/// Append one length-prefixed (`u32` big-endian) byte slice for collision-free hashing.
+pub fn push_framed_bytes(
+    buffer: &mut Vec<u8>,
+    value: &[u8],
+    field: &'static str,
+) -> CoreResult<()> {
+    let length = u32::try_from(value.len()).map_err(|_| {
+        Diagnostic::new(
+            "encoding_bound_exceeded",
+            field,
+            "framed input exceeds u32 byte length bound",
+        )
+    })?;
+    buffer.extend_from_slice(&length.to_be_bytes());
+    buffer.extend_from_slice(value);
+    Ok(())
+}
+
+/// Encode a domain-separated, length-prefixed byte buffer ready for deterministic BLAKE3 hashing.
+///
+/// Rejects an empty `domain` so callers cannot accidentally produce unseparated digests.
+pub fn encode_framed_parts(domain: &[u8], parts: &[&[u8]]) -> CoreResult<Vec<u8>> {
+    if domain.is_empty() {
+        return Err(Diagnostic::new(
+            "empty_domain",
+            "domain",
+            "framing domain tag must not be empty",
+        ));
+    }
+    let total_capacity =
+        domain
+            .len()
+            .saturating_add(4)
+            .saturating_add(parts.iter().fold(0_usize, |acc, part| {
+                acc.saturating_add(part.len().saturating_add(4))
+            }));
+    let mut buffer = Vec::with_capacity(total_capacity);
+    push_framed_bytes(&mut buffer, domain, "domain")?;
+    for part in parts {
+        push_framed_bytes(&mut buffer, part, "part")?;
+    }
+    Ok(buffer)
 }
 
 macro_rules! id_type {
@@ -272,5 +451,85 @@ mod tests {
     fn rejects_oversized_identifier() {
         let invalid = ProjectId::new("x".repeat(TOO_LONG_ID_BYTES));
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn bounded_line_and_ascii_token_validate_positive_and_negative_inputs() {
+        assert!(bounded_line("kiln fleet control", 64));
+        assert!(validate_bounded_line("kiln fleet control", 64, "label").is_ok());
+        assert!(!bounded_line("", 64));
+        assert!(!bounded_line(" padded", 64));
+        assert!(!bounded_line("line1\nline2", 64));
+        assert!(!bounded_line("too-long", 4));
+        assert_eq!(
+            validate_bounded_line(" padded", 64, "label").map_err(|d| d.code),
+            Err(String::from("invalid_line"))
+        );
+        assert_eq!(
+            validate_bounded_line("too-long", 4, "label").map_err(|d| d.code),
+            Err(String::from("bound_exceeded"))
+        );
+
+        assert!(bounded_ascii_token("kiln_tok-01.v1", 64));
+        assert!(validate_bounded_ascii_token("kiln_tok-01.v1", 64, "token").is_ok());
+        assert!(!bounded_ascii_token("", 64));
+        assert!(!bounded_ascii_token("has space", 64));
+        assert!(!bounded_ascii_token("non-ascii-é", 64));
+        assert_eq!(
+            validate_bounded_ascii_token("has space", 64, "token").map_err(|d| d.code),
+            Err(String::from("invalid_ascii_token"))
+        );
+    }
+
+    #[test]
+    fn repository_slug_and_blake3_helpers_enforce_bounds() {
+        assert!(is_valid_repository_slug(
+            "OnixResearch/kiln",
+            DEFAULT_MAX_REPOSITORY_BYTES
+        ));
+        assert!(
+            validate_repository_slug("OnixResearch/kiln", DEFAULT_MAX_REPOSITORY_BYTES, "repo")
+                .is_ok()
+        );
+        assert!(!is_valid_repository_slug(
+            "../kiln",
+            DEFAULT_MAX_REPOSITORY_BYTES
+        ));
+        assert!(!is_valid_repository_slug(
+            "a/b/c",
+            DEFAULT_MAX_REPOSITORY_BYTES
+        ));
+        assert!(!is_valid_repository_slug(
+            "owner/..",
+            DEFAULT_MAX_REPOSITORY_BYTES
+        ));
+        assert!(!is_valid_repository_slug(
+            "owner/",
+            DEFAULT_MAX_REPOSITORY_BYTES
+        ));
+        assert!(
+            validate_repository_slug("owner/..", DEFAULT_MAX_REPOSITORY_BYTES, "repo").is_err()
+        );
+
+        assert!(is_valid_blake3_hex(&"a".repeat(BLAKE3_HEX_BYTES)));
+        assert!(!is_valid_blake3_hex(&"z".repeat(BLAKE3_HEX_BYTES)));
+        assert!(!is_valid_blake3_hex("abcd"));
+        assert_eq!(short_id("abcdef1234", 6), "abcdef");
+        assert_eq!(short_id("short", 12), "short");
+        assert_eq!(short_id("αβγδ", 2), "αβ");
+    }
+
+    #[test]
+    fn encode_framed_parts_is_injective_and_rejects_empty_domain() -> CoreResult<()> {
+        let left = encode_framed_parts(b"kiln.test.v1", &[b"ab", b"c"])?;
+        let right = encode_framed_parts(b"kiln.test.v1", &[b"a", b"bc"])?;
+        assert_ne!(left, right);
+
+        let empty_domain = encode_framed_parts(b"", &[b"a"]);
+        assert_eq!(
+            empty_domain.map_err(|d| d.code),
+            Err(String::from("empty_domain"))
+        );
+        Ok(())
     }
 }
