@@ -686,14 +686,44 @@ fn post_fleet_action(
     Ok(resp.into_json::<Value>().unwrap_or(Value::Null))
 }
 
+fn format_machine_badges(m: &MachineRow) -> String {
+    let mut badges = Vec::new();
+    if let Some(drift) = m.drift_state.as_deref()
+        && !drift.is_empty()
+    {
+        badges.push(format!("[{}]", drift.to_ascii_uppercase()));
+    }
+    if m.cordon_reason.is_some() {
+        badges.push("[CORDONED]".to_owned());
+    }
+    if m.taint_count > 0 {
+        badges.push(format!("[taints={}]", m.taint_count));
+    }
+    if m.overloaded {
+        badges.push("[OVERLOADED]".to_owned());
+    }
+    if badges.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", badges.join(" "))
+    }
+}
+
 fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
     let mut out = String::new();
+    let active_finalizers = snap
+        .finalizers
+        .iter()
+        .filter(|f| f.phase != "terminal")
+        .count();
     out.push_str(&format!(
-        "KILN STEERING COCKPIT ({url}) · dispatch: {} · claims: {} · work: {} · panes: {}\n",
+        "KILN STEERING COCKPIT ({url}) · dispatch: {} · rv: {} · claims: {} · work: {} · panes: {} · finalizers: {}\n",
         snap.dispatch_state,
+        snap.head_rv,
         snap.claims.len(),
         snap.work.len(),
-        snap.panes.len()
+        snap.panes.len(),
+        active_finalizers
     ));
     if let Some(err) = &snap.error {
         out.push_str(&format!("ERROR: {err}\n"));
@@ -726,11 +756,30 @@ fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
             ),
             _ => "no pressure sample".to_owned(),
         };
-        let flag = if m.overloaded { " [OVERLOADED]" } else { "" };
+        let badges = format_machine_badges(m);
         out.push_str(&format!(
             "  - {:<18} {:<11} {}{}\n",
-            m.name, state, pressure, flag
+            m.name, state, pressure, badges
         ));
+    }
+    let stuck_or_active: Vec<_> = snap
+        .finalizers
+        .iter()
+        .filter(|f| f.phase != "terminal")
+        .collect();
+    if !stuck_or_active.is_empty() {
+        out.push_str("FINALIZERS:\n");
+        for fin in stuck_or_active.iter().take(8) {
+            let detail = fin
+                .stuck_key
+                .as_deref()
+                .map(|k| format!(" stuck={k}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  - {} [{}] pending={}{}\n",
+                fin.attempt, fin.phase, fin.pending_count, detail
+            ));
+        }
     }
     if !snap.claims.is_empty() {
         out.push_str("CLAIMS:\n");
@@ -1323,24 +1372,25 @@ fn draw_screen(
                     ),
                     _ => "no pressure sample".to_owned(),
                 };
-                let color = if m.overloaded {
+                let color = if m.overloaded || m.drift_state.as_deref() == Some("degraded") {
                     Color::Red
-                } else if m.draining || m.health != "available" {
+                } else if m.draining
+                    || m.cordon_reason.is_some()
+                    || m.drift_state.as_deref() == Some("drifted")
+                    || m.health != "available"
+                {
                     Color::Yellow
                 } else {
                     Color::Green
                 };
+                let badges = format_machine_badges(m);
                 execute!(
                     stdout,
                     Print(format!("{marker} {:<18}  ", m.name)),
                     SetForegroundColor(color),
                     Print(format!("{:<10}  {pressure}", st)),
                     ResetColor,
-                    Print(if m.overloaded {
-                        "  [OVERLOADED]\r\n"
-                    } else {
-                        "\r\n"
-                    })
+                    Print(format!("{badges}\r\n"))
                 )?;
             }
             if list.is_empty() {
@@ -1496,14 +1546,14 @@ fn draw_screen(
         execute!(
             stdout,
             Print(
-                "KEYS: 1-5/Tab views | / filter | j/k move | d drain | p pause | R renew | x release | Enter capture | e/E egglog | q quit\r\n"
+                "KEYS: 1-5/Tab views | / filter | j/k move | d drain | c cordon | p pause | R renew | x release | Enter capture | e/E egglog | q quit\r\n"
             )
         )?;
     } else {
         execute!(
             stdout,
             Print(
-                "1-5 views · / filter · j/k move · d drain · p pause · R/x claim · e/E egglog · ? help · q quit\r\n"
+                "1-5 views · / filter · j/k move · d drain · c cordon · p pause · R/x claim · e/E egglog · ? help · q quit\r\n"
             )
         )?;
     }
@@ -1675,5 +1725,44 @@ mod tests {
     fn local_egglog_self_check_verifies_both_modes() {
         let out = run_local_egglog_self_check();
         assert!(out.contains("Verified"));
+    }
+
+    #[test]
+    fn plain_snapshot_renders_rv_drift_cordon_taints_and_finalizers() {
+        let snap = CockpitSnapshot {
+            machines: vec![MachineRow {
+                name: "aspen3".into(),
+                health: "available".into(),
+                draining: false,
+                cpu_pct: Some(20),
+                mem_pct: Some(30),
+                gpu_pct: None,
+                overloaded: false,
+                drift_state: Some("drifted".into()),
+                cordon_reason: Some("kernel upgrade".into()),
+                taint_count: 2,
+            }],
+            finalizers: vec![kiln_ui_core::fleet_snapshot::FinalizerSnapshot {
+                attempt: "att-1".into(),
+                phase: "stuck".into(),
+                pending_count: 1,
+                stuck_key: Some("worktree_pruned".into()),
+                last_error: Some("ssh timeout".into()),
+            }],
+            head_rv: 42,
+            dispatch_state: "running".into(),
+            ..CockpitSnapshot::default()
+        };
+        let rendered = format_plain_snapshot("https://kiln.blr.dev", &snap);
+        assert!(rendered.contains("rv: 42"), "{rendered}");
+        assert!(rendered.contains("finalizers: 1"), "{rendered}");
+        assert!(
+            rendered.contains("[DRIFTED] [CORDONED] [taints=2]"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("att-1 [stuck] pending=1 stuck=worktree_pruned"),
+            "{rendered}"
+        );
     }
 }

@@ -274,6 +274,24 @@ impl Client {
                 std::thread::sleep(Duration::from_millis(EVENT_POLL_MS.min(wait_ms)));
             }
         }
+        // Fast path: fetch consistent snapshot in one round-trip when available.
+        if let Ok(reply) = self.call("GET", "/v1/snapshot", None)
+            && (200..300).contains(&reply.status)
+            && let Ok(val) = serde_json::from_slice::<Value>(&reply.body)
+            && let Some(version) = val
+                .get("version")
+                .and_then(Value::as_str)
+                .filter(|v| {
+                    v.len() == 64
+                        && v.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+        {
+            return Ok(EventFrame::Snapshot {
+                version: version.to_owned(),
+                data: reply.body,
+            });
+        }
         let health = self.json("/v1/health")?;
         let claims = self.json("/v1/claims")?;
         let work = self.json("/v1/work")?;
@@ -324,7 +342,31 @@ pub fn upstream_path(method: &str, target: &str) -> Option<String> {
     };
     match (method, segments.as_slice()) {
         ("GET", ["health"]) if query.is_none() => Some("/v1/health".into()),
+        ("GET", ["snapshot"]) if query.is_none() => Some("/v1/snapshot".into()),
+        ("GET", ["watch"]) => {
+            let suffix = match query {
+                None => String::new(),
+                Some(raw) => format!("?{}", validated_watch_query(raw)?),
+            };
+            Some(format!("/v1/watch{suffix}"))
+        }
         ("GET", ["machines"]) if query.is_none() => Some("/v1/machines".into()),
+        ("GET", ["machines", "drift"]) if query.is_none() => Some("/v1/machines/drift".into()),
+        (
+            "POST",
+            ["machines", name, action @ ("spec" | "status" | "cordon" | "uncordon" | "taints")],
+        ) if query.is_none() && machine_label(name) => {
+            Some(format!("/v1/machines/{name}/{action}"))
+        }
+        ("GET" | "POST", ["disruption-budgets"]) if query.is_none() => {
+            Some("/v1/disruption-budgets".into())
+        }
+        ("GET", ["finalizers"]) if query.is_none() => Some("/v1/finalizers".into()),
+        ("POST", ["finalizers", id, action @ ("confirm" | "force-clear")])
+            if query.is_none() && finalizer_attempt_id(id) =>
+        {
+            Some(format!("/v1/finalizers/{id}/{action}"))
+        }
         // r[impl kiln.sdlc.herdr_windows]
         ("GET", ["machines", host, "windows"]) if query.is_none() && machine_label(host) => {
             Some(format!("/v1/machines/{host}/windows"))
@@ -422,6 +464,42 @@ pub fn upstream_path(method: &str, target: &str) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn validated_watch_query(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 128 {
+        return None;
+    }
+    let mut since: Option<u64> = None;
+    let mut format: Option<&str> = None;
+    for pair in raw.split('&') {
+        let (key, val) = pair.split_once('=')?;
+        match key {
+            "since" if since.is_none() => {
+                since = Some(val.parse::<u64>().ok()?);
+            }
+            "format" if format.is_none() && matches!(val, "json" | "sse") => {
+                format = Some(val);
+            }
+            _ => return None,
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(rv) = since {
+        parts.push(format!("since={rv}"));
+    }
+    if let Some(fmt) = format {
+        parts.push(format!("format={fmt}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("&"))
+}
+
+fn finalizer_attempt_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn machine_label(value: &str) -> bool {
@@ -1057,7 +1135,10 @@ mod tests {
         }
     }
 
-    fn event_server(expected: usize) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    fn event_server(
+        expected: usize,
+        support_snapshot: bool,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
         let listener =
             TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| unreachable!("listener"));
         let address = listener
@@ -1082,19 +1163,25 @@ mod tests {
                     }
                 }
                 let path = request.split_whitespace().nth(1).unwrap_or("/");
-                let body = match path {
-                    "/v1/version" => {
-                        r#"{"version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
-                    }
-                    "/v1/health" => r#"{"machine":"m","version":"0","api":"v1"}"#,
-                    "/v1/claims" => r#"{"claims":[]}"#,
-                    "/v1/work" => r#"{"ready_unclaimed":0,"ranked":[],"blocked":[]}"#,
-                    "/v1/attempts" => r#"{"attempts":[]}"#,
-                    "/v1/decisions" => r#"{"decisions":[]}"#,
-                    _ => r#"{}"#,
+                let (status, body) = match path {
+                    "/v1/snapshot" if support_snapshot => (
+                        "200 OK",
+                        r#"{"version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","health":{"machine":"m","version":"0","api":"v1"},"claims":{"claims":[]},"work":{"ready_unclaimed":0,"ranked":[],"blocked":[]},"attempts":{"attempts":[]},"decisions":{"decisions":[]}}"#,
+                    ),
+                    "/v1/snapshot" => ("404 Not Found", r#"{"error":"not_found"}"#),
+                    "/v1/version" => (
+                        "200 OK",
+                        r#"{"version":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+                    ),
+                    "/v1/health" => ("200 OK", r#"{"machine":"m","version":"0","api":"v1"}"#),
+                    "/v1/claims" => ("200 OK", r#"{"claims":[]}"#),
+                    "/v1/work" => ("200 OK", r#"{"ready_unclaimed":0,"ranked":[],"blocked":[]}"#),
+                    "/v1/attempts" => ("200 OK", r#"{"attempts":[]}"#),
+                    "/v1/decisions" => ("200 OK", r#"{"decisions":[]}"#),
+                    _ => ("200 OK", r#"{}"#),
                 };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 stream
@@ -1109,7 +1196,7 @@ mod tests {
 
     #[test]
     fn events_wait_for_a_change_then_return_one_consistent_snapshot() {
-        let (address, server) = event_server(1);
+        let (address, server) = event_server(1, true);
         let client = Client::new(&profile(address)).unwrap_or_else(|_| unreachable!("client"));
         assert!(matches!(
             client.events_with_wait(Some("a".repeat(64)), 0),
@@ -1117,10 +1204,24 @@ mod tests {
         ));
         server.join().unwrap_or_else(|_| unreachable!("server"));
 
-        let (address, server) = event_server(6);
+        // Fast path: 1 request against /v1/snapshot.
+        let (address, server) = event_server(1, true);
         let client = Client::new(&profile(address)).unwrap_or_else(|_| unreachable!("client"));
         let Ok(EventFrame::Snapshot { version, data }) = client.events_with_wait(None, 0) else {
-            unreachable!("snapshot")
+            unreachable!("fast-path snapshot")
+        };
+        assert_eq!(version, "a".repeat(64));
+        let value: Value = serde_json::from_slice(&data).unwrap_or_else(|_| unreachable!("json"));
+        assert_eq!(value.pointer("/version"), Some(&json!("a".repeat(64))));
+        assert_eq!(value.pointer("/claims/claims"), Some(&json!([])));
+        assert_eq!(value.pointer("/work/ready_unclaimed"), Some(&json!(0)));
+        server.join().unwrap_or_else(|_| unreachable!("server"));
+
+        // Legacy fallback: 404 on /v1/snapshot falls back to the 6 legacy calls.
+        let (address, server) = event_server(7, false);
+        let client = Client::new(&profile(address)).unwrap_or_else(|_| unreachable!("client"));
+        let Ok(EventFrame::Snapshot { version, data }) = client.events_with_wait(None, 0) else {
+            unreachable!("fallback snapshot")
         };
         assert_eq!(version, "a".repeat(64));
         let value: Value = serde_json::from_slice(&data).unwrap_or_else(|_| unreachable!("json"));
@@ -1254,6 +1355,96 @@ mod tests {
             } else {
                 assert!(res.is_err(), "non-canonical claim scope must fail closed");
             }
+        }
+    }
+
+    #[test]
+    fn control_plane_proxy_routes_allow_valid_and_reject_malformed() {
+        for (method, path, expected) in [
+            ("GET", "/api/fleet/snapshot", "/v1/snapshot"),
+            ("GET", "/api/fleet/watch", "/v1/watch"),
+            (
+                "GET",
+                "/api/fleet/watch?since=007&format=sse",
+                "/v1/watch?since=7&format=sse",
+            ),
+            (
+                "GET",
+                "/api/fleet/watch?format=json&since=12",
+                "/v1/watch?since=12&format=json",
+            ),
+            ("GET", "/api/fleet/machines/drift", "/v1/machines/drift"),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/spec",
+                "/v1/machines/aspen3/spec",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/status",
+                "/v1/machines/aspen3/status",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/cordon",
+                "/v1/machines/aspen3/cordon",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/uncordon",
+                "/v1/machines/aspen3/uncordon",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/taints",
+                "/v1/machines/aspen3/taints",
+            ),
+            (
+                "GET",
+                "/api/fleet/disruption-budgets",
+                "/v1/disruption-budgets",
+            ),
+            (
+                "POST",
+                "/api/fleet/disruption-budgets",
+                "/v1/disruption-budgets",
+            ),
+            ("GET", "/api/fleet/finalizers", "/v1/finalizers"),
+            (
+                "POST",
+                "/api/fleet/finalizers/att-1/confirm",
+                "/v1/finalizers/att-1/confirm",
+            ),
+            (
+                "POST",
+                "/api/fleet/finalizers/att-1/force-clear",
+                "/v1/finalizers/att-1/force-clear",
+            ),
+        ] {
+            assert_eq!(
+                upstream_path(method, path).as_deref(),
+                Some(expected),
+                "{method} {path}"
+            );
+        }
+
+        for (method, path) in [
+            ("POST", "/api/fleet/snapshot"),
+            ("POST", "/api/fleet/watch"),
+            ("GET", "/api/fleet/watch?since=abc"),
+            ("GET", "/api/fleet/watch?format=xml"),
+            ("GET", "/api/fleet/watch?since=1&since=2"),
+            ("GET", "/api/fleet/machines/aspen3/cordon"),
+            ("POST", "/api/fleet/machines/../cordon"),
+            ("POST", "/api/fleet/machines/ASPEN3/cordon"),
+            ("GET", "/api/fleet/finalizers/att-1/force-clear"),
+            ("POST", "/api/fleet/finalizers/bad%20id/force-clear"),
+        ] {
+            assert_eq!(
+                upstream_path(method, path),
+                None,
+                "expected rejection for {method} {path}"
+            );
         }
     }
 }

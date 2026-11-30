@@ -8,18 +8,60 @@
 //! across a child process.
 
 use std::collections::BTreeSet;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use kiln_core::implementation::Enrollment;
 use kiln_core::implementation::authority::{ENTRY_POINTS, FLEET_API, entry_point_roles};
 use kiln_core::implementation::grant::GrantRole;
-use kiln_implementer::Implementer;
 use kiln_implementer::authority_config::ImplementationAuthorityConfig;
+use kiln_implementer::{Implementer, PooledConnection};
 
 use crate::config::read_bounded;
 
 /// Largest enrollment document read.
 pub const MAX_ENROLLMENT_BYTES: u64 = 256 * 1_024;
+/// Bounded number of already-initialized SQLite connections kept warm per `Store`.
+pub const MAX_POOLED_CONNECTIONS: usize = 8;
+
+/// RAII wrapper around an [`Implementer`] that returns its initialized SQLite
+/// connection to [`Store`]'s bounded pool on drop (eliminating per-request
+/// `Connection::open` + schema setup overhead).
+#[derive(Debug)]
+pub struct PooledImplementer {
+    inner: Option<Implementer>,
+    pool: Arc<Mutex<Vec<PooledConnection>>>,
+}
+
+impl Deref for PooledImplementer {
+    type Target = Implementer;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("PooledImplementer always holds inner until Drop"))
+    }
+}
+
+impl DerefMut for PooledImplementer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner
+            .as_mut()
+            .unwrap_or_else(|| unreachable!("PooledImplementer always holds inner until Drop"))
+    }
+}
+
+impl Drop for PooledImplementer {
+    fn drop(&mut self) {
+        if let Some(implementer) = self.inner.take()
+            && let Ok(mut pool) = self.pool.lock()
+            && pool.len() < MAX_POOLED_CONNECTIONS
+        {
+            pool.push(implementer.into_pooled());
+        }
+    }
+}
 
 /// How to open the store.
 #[derive(Clone, Debug)]
@@ -28,6 +70,7 @@ pub struct Store {
     pub enrollment: Enrollment,
     /// Authority profile selected for protected effects.
     pub authority: ImplementationAuthorityConfig,
+    pool: Arc<Mutex<Vec<PooledConnection>>>,
 }
 
 impl Store {
@@ -53,33 +96,57 @@ impl Store {
                 authority_operator,
                 authority_config,
             )?,
+            pool: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
-    /// Open one connection that loads the holder seeds of `roles` and no
-    /// other.
+    /// Checkout a pooled [`Implementer`] (reusing a warm SQLite connection when
+    /// available) and load only the holder seeds of `roles`.
     ///
-    /// Roles are chosen where the operation is known: each API route passes
-    /// the roles of its reviewed `ENTRY_POINTS` row ([`Self::open_route`]),
-    /// so an observation route loads no seed and works without one; the
-    /// dispatch thread, which claims, reserves, places and cancels, loads the
-    /// coordinator seed ([`Self::open_coordinator`]).
+    /// # Errors
+    /// Returns the store diagnostic.
+    pub fn open_pooled(&self, roles: &BTreeSet<GrantRole>) -> Result<PooledImplementer, String> {
+        let mut implementer = match self.pool.lock().ok().and_then(|mut guard| guard.pop()) {
+            Some(pooled) => {
+                Implementer::from_pooled(pooled, &self.database, self.enrollment.clone())
+            }
+            None => Implementer::open(&self.database, self.enrollment.clone())?,
+        };
+        if !roles.is_empty() {
+            implementer.select_authority(&self.authority, roles)?;
+        }
+        Ok(PooledImplementer {
+            inner: Some(implementer),
+            pool: Arc::clone(&self.pool),
+        })
+    }
+
+    /// Open one unpooled connection that loads the holder seeds of `roles` and no
+    /// other.
     ///
     /// # Errors
     /// Returns the store diagnostic.
     pub fn open(&self, roles: &BTreeSet<GrantRole>) -> Result<Implementer, String> {
         let mut implementer = Implementer::open(&self.database, self.enrollment.clone())?;
-        implementer.select_authority(&self.authority, roles)?;
+        if !roles.is_empty() {
+            implementer.select_authority(&self.authority, roles)?;
+        }
         Ok(implementer)
     }
 
-    /// Open one connection for the fleet API route `route` (`METHOD /v1/...`),
+    /// Open one pooled connection for the fleet API route `route` (`METHOD /v1/...`),
     /// loading the holder seeds of the operations its reviewed row checks.
     ///
     /// # Errors
     /// Returns the store diagnostic.
-    pub fn open_route(&self, route: &str) -> Result<Implementer, String> {
-        self.open(&entry_point_roles(ENTRY_POINTS, FLEET_API, route))
+    pub fn open_route(&self, route: &str) -> Result<PooledImplementer, String> {
+        self.open_pooled(&entry_point_roles(ENTRY_POINTS, FLEET_API, route))
+    }
+
+    /// Number of warm SQLite connections currently parked in the pool.
+    #[must_use]
+    pub fn pooled_count(&self) -> usize {
+        self.pool.lock().map_or(0, |guard| guard.len())
     }
 
     /// Open the dispatch thread's connection: the fleet tick claims,

@@ -415,3 +415,62 @@ fn finalizers_and_watch_stream_json_and_sse_work() {
     );
     assert_eq!(ahead.status, 400, "{}", ahead.body);
 }
+
+#[test]
+fn store_pools_sqlite_connections_and_seeds_static_fdb_and_taints() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    write_enrollment(dir.path()).unwrap_or_else(|e| unreachable!("enrollment failed: {e}"));
+    let mut document = config(dir.path(), &FAKE_TAILSCALE);
+    document["disruption_budgets"] = json!([
+        {
+            "name": "core-pool",
+            "hosts": ["aspen3", "aspen1"],
+            "max_unavailable": 1
+        }
+    ]);
+    document["taints"] = json!({
+        "aspen3": [
+            { "key": "hardware/gpu", "value": "rtx", "effect": "PreferNoSchedule" }
+        ]
+    });
+    let bytes = serde_json::to_vec(&document).unwrap_or_else(|_| unreachable!());
+    let fleet_config =
+        FleetConfig::from_json(&bytes).unwrap_or_else(|e| unreachable!("config failed: {e}"));
+    let service =
+        Service::new(fleet_config).unwrap_or_else(|e| unreachable!("service init failed: {e}"));
+
+    // Startup seeding returned its pooled connection to the idle pool.
+    assert!(service.store.pooled_count() >= 1);
+
+    let now = 1_700_000_000_000;
+    let budgets = service.route(
+        COORDINATOR,
+        &req("GET", "/v1/disruption-budgets", None, None),
+        now,
+    );
+    assert_eq!(budgets.status, 200, "{}", budgets.body);
+    assert_eq!(
+        budgets.body["disruption_budgets"][0]["name"],
+        json!("core-pool")
+    );
+
+    let snap = service.route(COORDINATOR, &req("GET", "/v1/snapshot", None, None), now + 1);
+    assert_eq!(snap.status, 200, "{}", snap.body);
+    let aspen3 = snap.body["machines"]["machines"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|m| m["machine"] == "aspen3"))
+        .unwrap_or_else(|| unreachable!("aspen3 missing in {}", snap.body));
+    assert_eq!(aspen3["taints"].as_array().map(Vec::len), Some(1));
+
+    // Sequential route calls reuse the pooled SQLite connection without leaking.
+    let before = service.store.pooled_count();
+    for step in 0..8_u64 {
+        let resp = service.route(
+            COORDINATOR,
+            &req("GET", "/v1/disruption-budgets", None, None),
+            now + 10 + step,
+        );
+        assert_eq!(resp.status, 200);
+    }
+    assert_eq!(service.store.pooled_count(), before);
+}

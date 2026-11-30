@@ -166,6 +166,19 @@ let Capture = {
   preserve_git_ai_notes | Bool | default = false,
 }
 in
+let TaintEffect = [| 'NoSchedule, 'PreferNoSchedule, 'NoExecute |] in
+let MachineTaint = {
+  key | String | NonEmptyString,
+  value | String | default = "",
+  effect | TaintEffect,
+}
+in
+let FleetDisruptionBudget = {
+  name | String | NonEmptyString,
+  hosts | Array MachineLabel,
+  max_unavailable | Number | Count,
+}
+in
 let Policy = {
   tick_ms | Number | Positive | default = 15000,
   attempt_lease_ms | Number | Positive | default = 3600000,
@@ -227,6 +240,10 @@ in
   decision_group | String | GroupName | default = "bots.general",
   capture | Nullable Capture | default = null,
   policy | Policy | default = {},
+  # Optional static Fleet Disruption Budgets seeded at coordinator startup.
+  disruption_budgets | Array FleetDisruptionBudget | optional,
+  # Optional static per-machine scheduling taints seeded at coordinator startup.
+  taints | { _ : Array MachineTaint } | optional,
   dispatch
     | {
       enabled | Bool,

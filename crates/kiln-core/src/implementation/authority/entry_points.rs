@@ -90,6 +90,8 @@ const fn operator(path: &'static str, item: &'static str) -> EntryPoint {
 pub const ENTRY_POINTS: &[EntryPoint] = &[
     // ── Implementer: composition (lib.rs, authority_config.rs) ──
     operator(LIB, "open"),
+    operator(LIB, "from_pooled"),
+    observe(LIB, "into_pooled"),
     operator(LIB, "set_authority"),
     operator(LIB, "select_local_operator"),
     operator(LIB, "open_with_local_operator"),
@@ -398,6 +400,8 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     operator(FLEET_API, "POST /v1/claims"),
     operator(FLEET_API, "POST /v1/claims/{id}/renew"),
     operator(FLEET_API, "POST /v1/claims/{id}/release"),
+    operator(FLEET_API, "POST /v1/claims/{id}/widen"),
+    operator(FLEET_API, "POST /v1/claims/{id}/narrow"),
     observe(FLEET_API, "GET /v1/work"),
     observe(FLEET_API, "GET /v1/attempts"),
     observe(FLEET_API, "GET /v1/attempts/{id}/pane"),

@@ -37,7 +37,7 @@ const NON_CLAIMS: [&str; 3] = [
 ];
 
 /// A closed operator profile. Paths and credentials never come from an HTTP request.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecoveryProfile {
     schema: String,
@@ -53,6 +53,7 @@ struct RecoveryProfile {
 }
 
 /// Startup-validated, operator-retained exact request and route.
+#[derive(Debug)]
 pub struct RecoveryConfig {
     profile: RecoveryProfile,
     request: WorkflowRequest,

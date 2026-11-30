@@ -5,7 +5,7 @@
 
 ## Phase 2: Fleet Shell & Typed Nickel Config
 
-- [ ] [serial] Add `disruption_budgets` and static machine `taints` schema to `config/fleet.ncl` and `crates/kiln-fleet` loader. r[kiln.fleet.fdb.admit] r[kiln.fleet.taints.match]
+- [x] [serial] Add `disruption_budgets` and static machine `taints` schema to `config/fleet.ncl` and `crates/kiln-fleet` loader. r[kiln.fleet.fdb.admit] r[kiln.fleet.taints.match]
 - [x] [serial] Expose `POST /v1/machines/{host}/{cordon,uncordon,taints}` and enforce FDB checks on whole-machine claims and cordons in `crates/kiln-fleet/src/api.rs`. r[kiln.fleet.cordon.no_schedule] r[kiln.fleet.fdb.reject]
 
 ## Phase 3: Deployer Integration & Verification

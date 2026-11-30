@@ -92,6 +92,7 @@ struct Listing {
     revisions: Vec<Revision>,
 }
 
+#[derive(Debug)]
 pub struct SourceCatalog {
     listing: Vec<u8>,
     files: BTreeMap<String, Vec<Vec<u8>>>,

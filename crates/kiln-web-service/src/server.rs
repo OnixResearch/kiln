@@ -1205,6 +1205,55 @@ fn route(
                     ),
                 }
             }
+            Ok(crate::cockpit::CockpitAction::CordonMachine { machine, cordon }) => {
+                let (path, payload) = if cordon {
+                    (
+                        format!("/v1/machines/{machine}/cordon"),
+                        serde_json::json!({ "reason": "cockpit operator cordon" }).to_string(),
+                    )
+                } else {
+                    (format!("/v1/machines/{machine}/uncordon"), "{}".to_owned())
+                };
+                match context
+                    .fleet
+                    .map(|client| client.call("POST", &path, Some(payload.as_bytes())))
+                {
+                    Some(Ok(reply)) if (200..300).contains(&reply.status) => {
+                        crate::cockpit::redirect_to_cockpit()
+                    }
+                    Some(Ok(reply)) if reply.status == 409 => render_cockpit_page(
+                        context,
+                        Some("Cordon/uncordon refused (409 disruption budget or degraded host)"),
+                        None,
+                    ),
+                    _ => render_cockpit_page(
+                        context,
+                        Some("Fleet coordinator rejected cordon update"),
+                        None,
+                    ),
+                }
+            }
+            Ok(crate::cockpit::CockpitAction::FinalizerForceClear {
+                attempt,
+                key,
+                reason,
+            }) => {
+                let path = format!("/v1/finalizers/{attempt}/force-clear");
+                let payload = serde_json::json!({ "key": key, "reason": reason }).to_string();
+                match context
+                    .fleet
+                    .map(|client| client.call("POST", &path, Some(payload.as_bytes())))
+                {
+                    Some(Ok(reply)) if (200..300).contains(&reply.status) => {
+                        crate::cockpit::redirect_to_cockpit()
+                    }
+                    _ => render_cockpit_page(
+                        context,
+                        Some("Fleet coordinator rejected finalizer force-clear"),
+                        None,
+                    ),
+                }
+            }
             Ok(crate::cockpit::CockpitAction::DispatchPause) => {
                 let payload = br#"{"reason":"cockpit operator pause"}"#;
                 match context
@@ -3765,20 +3814,43 @@ fn render_cockpit_page(
     notice: Option<&str>,
     egglog_result: Option<&str>,
 ) -> ApiResponse {
-    let machines = context.fleet.and_then(|client| {
+    // Fast path: fetch the unified `/v1/snapshot` in ONE round-trip.
+    let snapshot: Option<serde_json::Value> = context.fleet.and_then(|client| {
         client
-            .call("GET", "/v1/machines", None)
+            .call("GET", "/v1/snapshot", None)
             .ok()
             .filter(|reply| (200..300).contains(&reply.status))
             .and_then(|reply| serde_json::from_slice(&reply.body).ok())
     });
-    let claims = context.fleet.and_then(|client| {
-        client
-            .call("GET", "/v1/claims", None)
-            .ok()
-            .filter(|reply| (200..300).contains(&reply.status))
-            .and_then(|reply| serde_json::from_slice(&reply.body).ok())
-    });
+    let (machines, claims, drift, finalizers, head_rv) = if let Some(snap) = snapshot {
+        let head_rv = snap
+            .get("head_rv")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        (
+            snap.get("machines").cloned(),
+            snap.get("claims").cloned(),
+            snap.get("drift").cloned(),
+            snap.get("finalizers").cloned(),
+            head_rv,
+        )
+    } else {
+        let machines = context.fleet.and_then(|client| {
+            client
+                .call("GET", "/v1/machines", None)
+                .ok()
+                .filter(|reply| (200..300).contains(&reply.status))
+                .and_then(|reply| serde_json::from_slice(&reply.body).ok())
+        });
+        let claims = context.fleet.and_then(|client| {
+            client
+                .call("GET", "/v1/claims", None)
+                .ok()
+                .filter(|reply| (200..300).contains(&reply.status))
+                .and_then(|reply| serde_json::from_slice(&reply.body).ok())
+        });
+        (machines, claims, None, None, 0)
+    };
     let dispatch = context.fleet.and_then(|client| {
         client
             .call("GET", "/v1/dispatch/status", None)
@@ -3791,11 +3863,14 @@ fn render_cockpit_page(
         .lock()
         .ok()
         .map_or(0, |engine| engine.code_review_ci().len());
-    crate::cockpit::render_html(
+    crate::cockpit::render_html_with_control_plane(
         &context.profile.origin,
         machines.as_ref(),
         claims.as_ref(),
         dispatch.as_ref(),
+        drift.as_ref(),
+        finalizers.as_ref(),
+        head_rv,
         run_count,
         notice,
         egglog_result,

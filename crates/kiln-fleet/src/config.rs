@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use kiln_adapter_herdr::AgentKind;
 use kiln_adapter_swarm::SwarmConfig;
+use kiln_core::fleet::scheduling::{FleetDisruptionBudget, MachineTaint};
 use kiln_core::fleet::{
     DEFAULT_ATTEMPT_LEASE_MS, DEFAULT_BLOCKED_DECISION_AFTER_MS, DEFAULT_CLAIM_LEASE_MS,
     DEFAULT_MAX_NUDGES, DEFAULT_NUDGE_AFTER_MS, DEFAULT_RENEW_BEFORE_MS,
@@ -38,6 +39,9 @@ pub const MAX_ARG_BYTES: usize = 4_096;
 pub const MAX_GROUP_BYTES: usize = 64;
 pub const MAX_CONSOLE_URL_BYTES: usize = 2_048;
 pub const MAX_REPOSITORY_SCAN_ROOTS: usize = 32;
+pub const MAX_DISRUPTION_BUDGETS: usize = 32;
+pub const MAX_TAINTS_PER_MACHINE: usize = 32;
+pub const MAX_SCHEDULING_NAME_BYTES: usize = 128;
 /// Environment variable naming the unified `kiln-web-service` Factory Control Plane base URL.
 pub const CONSOLE_URL_ENVIRONMENT: &str = "KILN_CONSOLE_URL";
 /// Placeholders substituted as whole arguments in `verify_argv`/`publish_argv`.
@@ -94,6 +98,12 @@ pub struct FleetConfig {
     /// Optional local directory roots scanned shallowly (`1..=2`) for checkout discovery.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repository_scan_roots: Vec<PathBuf>,
+    /// Optional static Fleet Disruption Budgets seeded on startup when store has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disruption_budgets: Vec<FleetDisruptionBudget>,
+    /// Optional static machine taints seeded on startup for enrolled machines.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub taints: BTreeMap<String, Vec<MachineTaint>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +404,57 @@ impl FleetConfig {
         }
         for root in &self.repository_scan_roots {
             absolute(root, "repository_scan_roots")?;
+        }
+        if self.disruption_budgets.len() > MAX_DISRUPTION_BUDGETS {
+            return Err(format!(
+                "disruption_budgets must name at most {MAX_DISRUPTION_BUDGETS} entries"
+            ));
+        }
+        let mut budget_names = BTreeSet::new();
+        for budget in &self.disruption_budgets {
+            if budget.name.is_empty()
+                || budget.name.len() > MAX_SCHEDULING_NAME_BYTES
+                || budget.name.chars().any(char::is_control)
+            {
+                return Err(format!("disruption budget name {:?} is invalid", budget.name));
+            }
+            if !budget_names.insert(budget.name.as_str()) {
+                return Err(format!("disruption budget {:?} is duplicated", budget.name));
+            }
+            if budget.hosts.is_empty() {
+                return Err(format!(
+                    "disruption budget {:?} must name at least one host",
+                    budget.name
+                ));
+            }
+            for host in &budget.hosts {
+                if !machines.contains(host.as_str()) {
+                    return Err(format!(
+                        "disruption budget {:?} names unknown host {host:?}",
+                        budget.name
+                    ));
+                }
+            }
+        }
+        for (host, taints) in &self.taints {
+            if !machines.contains(host.as_str()) {
+                return Err(format!("taints names unknown host {host:?}"));
+            }
+            if taints.len() > MAX_TAINTS_PER_MACHINE {
+                return Err(format!(
+                    "host {host:?} defines more than {MAX_TAINTS_PER_MACHINE} taints"
+                ));
+            }
+            for taint in taints {
+                if taint.key.is_empty()
+                    || taint.key.len() > MAX_SCHEDULING_NAME_BYTES
+                    || taint.key.chars().any(char::is_control)
+                    || taint.value.len() > MAX_SCHEDULING_NAME_BYTES
+                    || taint.value.chars().any(char::is_control)
+                {
+                    return Err(format!("taint on host {host:?} has invalid key or value"));
+                }
+            }
         }
         self.validate_policy()?;
         self.validate_dispatch()
@@ -1003,6 +1064,78 @@ mod tests {
             value,
             "/repository_scan_roots",
             json!(too_many)
+        )));
+    }
+
+    #[test]
+    fn static_disruption_budgets_and_taints_validate_cleanly() {
+        let mut positive = document();
+        set(
+            &mut positive,
+            "/disruption_budgets",
+            json!([
+                {
+                    "name": "gpu-fleet",
+                    "hosts": ["aspen3"],
+                    "max_unavailable": 1
+                }
+            ]),
+        );
+        set(
+            &mut positive,
+            "/taints",
+            json!({
+                "aspen3": [
+                    {
+                        "key": "gpu",
+                        "value": "nvidia",
+                        "effect": "NoSchedule"
+                    }
+                ]
+            }),
+        );
+        let parsed = parse(&positive).unwrap_or_else(|error| unreachable!("{error}"));
+        assert_eq!(parsed.disruption_budgets.len(), 1);
+        assert_eq!(parsed.taints.get("aspen3").map(Vec::len), Some(1));
+
+        // Negative: unknown host in budget
+        assert!(refused(|value| set(
+            value,
+            "/disruption_budgets",
+            json!([
+                {
+                    "name": "bad-host",
+                    "hosts": ["unknown-box"],
+                    "max_unavailable": 1
+                }
+            ])
+        )));
+        // Negative: duplicate budget name
+        assert!(refused(|value| set(
+            value,
+            "/disruption_budgets",
+            json!([
+                { "name": "dup", "hosts": ["aspen3"], "max_unavailable": 1 },
+                { "name": "dup", "hosts": ["aspen3"], "max_unavailable": 1 }
+            ])
+        )));
+        // Negative: empty hosts
+        assert!(refused(|value| set(
+            value,
+            "/disruption_budgets",
+            json!([{ "name": "empty", "hosts": [], "max_unavailable": 1 }])
+        )));
+        // Negative: unknown host in taints
+        assert!(refused(|value| set(
+            value,
+            "/taints",
+            json!({ "ghost": [{ "key": "gpu", "effect": "NoSchedule" }] })
+        )));
+        // Negative: empty taint key
+        assert!(refused(|value| set(
+            value,
+            "/taints",
+            json!({ "aspen3": [{ "key": "", "effect": "NoSchedule" }] })
         )));
     }
 }

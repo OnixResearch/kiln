@@ -38,6 +38,12 @@ const DEFAULT_EGGLOG_SAMPLE: &str = r#"{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CockpitAction {
     DrainMachine { machine: String, draining: bool },
+    CordonMachine { machine: String, cordon: bool },
+    FinalizerForceClear {
+        attempt: String,
+        key: String,
+        reason: String,
+    },
     DispatchPause,
     DispatchResume,
     EgglogVerify { payload: String },
@@ -102,6 +108,55 @@ pub fn parse_action(body: &[u8]) -> Result<CockpitAction, &'static str> {
             Ok(CockpitAction::DrainMachine {
                 machine: machine.to_owned(),
                 draining,
+            })
+        }
+        "cordon" => {
+            let machine = fields.get("machine").map(String::as_str).unwrap_or("");
+            if !valid_machine_label(machine) {
+                return Err("invalid_machine");
+            }
+            let cordon = match fields.get("cordon").map(String::as_str) {
+                Some("true") => true,
+                Some("false") => false,
+                _ => return Err("invalid_cordon_flag"),
+            };
+            Ok(CockpitAction::CordonMachine {
+                machine: machine.to_owned(),
+                cordon,
+            })
+        }
+        "finalizer_force_clear" => {
+            let attempt = fields.get("attempt").map(String::as_str).unwrap_or("");
+            if attempt.is_empty()
+                || attempt.len() > 128
+                || !attempt
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err("invalid_attempt");
+            }
+            let key = fields.get("key").map(String::as_str).unwrap_or("");
+            if !matches!(
+                key,
+                "worktree_pruned"
+                    | "claim_released"
+                    | "herdr_pane_closed"
+                    | "guest_stopped"
+                    | "artifact_flushed"
+            ) {
+                return Err("invalid_finalizer_key");
+            }
+            let reason = fields
+                .get("reason")
+                .map(|r| r.trim())
+                .unwrap_or("");
+            if reason.is_empty() || reason.len() > 256 || reason.chars().any(char::is_control) {
+                return Err("invalid_force_clear_reason");
+            }
+            Ok(CockpitAction::FinalizerForceClear {
+                attempt: attempt.to_owned(),
+                key: key.to_owned(),
+                reason: reason.to_owned(),
             })
         }
         "dispatch_pause" => Ok(CockpitAction::DispatchPause),
@@ -206,11 +261,42 @@ pub fn evaluate_response(method: &str, body: &[u8]) -> ApiResponse {
 /// (pure Rust SSR, zero inline scripts, strict CSP compliant, interactive
 /// HTML5 `<form>` operator controls).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn render_html(
     service_label: &str,
     machines_json: Option<&Value>,
     claims_json: Option<&Value>,
     dispatch_json: Option<&Value>,
+    run_count: usize,
+    notice: Option<&str>,
+    egglog_result: Option<&str>,
+) -> ApiResponse {
+    render_html_with_control_plane(
+        service_label,
+        machines_json,
+        claims_json,
+        dispatch_json,
+        None,
+        None,
+        0,
+        run_count,
+        notice,
+        egglog_result,
+    )
+}
+
+/// Full Steering Cockpit SSR including live machine drift, cordons/taints,
+/// watch `head_rv`, and lifecycle finalizers with operator force-clear forms.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn render_html_with_control_plane(
+    service_label: &str,
+    machines_json: Option<&Value>,
+    claims_json: Option<&Value>,
+    dispatch_json: Option<&Value>,
+    drift_json: Option<&Value>,
+    finalizers_json: Option<&Value>,
+    head_rv: u64,
     run_count: usize,
     notice: Option<&str>,
     egglog_result: Option<&str>,
@@ -280,11 +366,43 @@ pub fn render_html(
                 "pill ok"
             };
             let state_txt = if draining { "draining" } else { health };
+            let drift_state = m
+                .pointer("/drift/state")
+                .or_else(|| {
+                    drift_json
+                        .and_then(|d| d.get(name))
+                        .and_then(|entry| entry.pointer("/drift/state"))
+                })
+                .and_then(Value::as_str);
+            let drift_badge = match drift_state {
+                Some("in_sync") => " <span class=\"pill ok\">IN_SYNC</span>".to_owned(),
+                Some("drifted") => " <span class=\"pill warn\">DRIFTED</span>".to_owned(),
+                Some("degraded") => " <span class=\"pill danger\">DEGRADED</span>".to_owned(),
+                Some(other) => format!(" <span class=\"pill\">{}</span>", escape_html(other)),
+                None => String::new(),
+            };
+            let cordoned = m.pointer("/cordon/Cordoned").is_some();
+            let cordon_badge = if cordoned {
+                " <span class=\"pill warn\">CORDONED</span>"
+            } else {
+                ""
+            };
+            let taint_count = m
+                .get("taints")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let taint_badge = if taint_count > 0 {
+                format!(" <span class=\"pill\">TAINTS:{taint_count}</span>")
+            } else {
+                String::new()
+            };
             let next_drain = if draining { "false" } else { "true" };
             let drain_label = if draining { "Undrain" } else { "Drain" };
+            let next_cordon = if cordoned { "false" } else { "true" };
+            let cordon_label = if cordoned { "Uncordon" } else { "Cordon" };
             let escaped_name = escape_html(name);
             machines_html.push_str(&format!(
-                "<div class=\"row\"><div><strong>{escaped_name}</strong> <span class=\"{state_cls}\">{}</span></div><div class=\"actions\">{pressure_badge}<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\"><button class=\"btn\" type=\"submit\">{drain_label}</button></form></div></div>",
+                "<div class=\"row\"><div><strong>{escaped_name}</strong> <span class=\"{state_cls}\">{}</span>{drift_badge}{cordon_badge}{taint_badge}</div><div class=\"actions\">{pressure_badge}<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"cordon\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"cordon\" value=\"{next_cordon}\"><button class=\"btn\" type=\"submit\">{cordon_label}</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\"><button class=\"btn\" type=\"submit\">{drain_label}</button></form></div></div>",
                 escape_html(state_txt),
             ));
         }
@@ -325,6 +443,54 @@ pub fn render_html(
         claims_html.push_str("<div class=\"muted\">No active claims reported.</div>");
     }
 
+    let mut finalizers_html = String::new();
+    let mut active_finalizer_count = 0usize;
+    if let Some(map) = finalizers_json.and_then(Value::as_object) {
+        for (attempt_id, state) in map {
+            let phase = state
+                .pointer("/phase/phase")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if phase == "terminal" {
+                continue;
+            }
+            active_finalizer_count += 1;
+            let phase_cls = if phase == "finalizer_stuck" {
+                "pill danger"
+            } else {
+                "pill warn"
+            };
+            let pending_keys: Vec<&str> = state
+                .get("pending")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let err_note = state
+                .pointer("/phase/last_error")
+                .and_then(Value::as_str)
+                .map(|e| format!(" · {}", escape_html(e)))
+                .unwrap_or_default();
+            let escaped_attempt = escape_html(attempt_id);
+            let force_form = pending_keys
+                .first()
+                .map(|first_key| {
+                    let ek = escape_html(first_key);
+                    format!(
+                        "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"finalizer_force_clear\"><input type=\"hidden\" name=\"attempt\" value=\"{escaped_attempt}\"><input type=\"hidden\" name=\"key\" value=\"{ek}\"><input type=\"text\" name=\"reason\" placeholder=\"operator reason\" style=\"padding:4px 6px;font:12px var(--mono)\" required><button class=\"btn\" type=\"submit\">Force Clear {ek}</button></form>"
+                    )
+                })
+                .unwrap_or_default();
+            finalizers_html.push_str(&format!(
+                "<div class=\"row\"><div><strong class=\"mono\">{escaped_attempt}</strong> <span class=\"{phase_cls}\">{}</span><div class=\"muted mono\">pending: {}{err_note}</div></div><div class=\"actions\">{force_form}</div></div>",
+                escape_html(phase),
+                escape_html(&pending_keys.join(", ")),
+            ));
+        }
+    }
+    if finalizers_html.is_empty() {
+        finalizers_html.push_str("<div class=\"muted\">No pending or stuck lifecycle finalizers.</div>");
+    }
+
     let notice_html = notice
         .map(|msg| {
             format!(
@@ -339,8 +505,9 @@ pub fn render_html(
         .unwrap_or_default();
 
     let html = format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Kiln Factory Steering Cockpit</title>\n<style>\n{IDENTITY_CSS}\nbody{{margin:0;padding:18px;background:var(--background);color:var(--foreground);font-family:var(--sans);}}\n.shell{{max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:14px;}}\n.bar{{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid var(--foreground);padding-bottom:10px;flex-wrap:wrap;}}\n.card{{border:1px solid var(--frame);background:var(--secondary);padding:12px;display:flex;flex-direction:column;gap:8px;}}\n.row{{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--border);flex-wrap:wrap;}}\n.row:first-child{{border-top:none;}}\n.actions{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}}\n.pill{{display:inline-block;padding:2px 6px;border:1px solid var(--border-emphasis);background:var(--muted);font:600 11px/1.3 var(--mono);text-transform:uppercase;}}\n.pill.ok{{color:var(--success);background:var(--success-background);}}\n.pill.warn{{color:var(--warning);background:var(--warning-background);}}\n.pill.danger{{color:var(--danger);background:var(--danger-background);}}\n.mono{{font-family:var(--mono);font-size:12px;}}\n.muted{{color:var(--muted-foreground);font-size:12.5px;}}\na.btn,button.btn{{display:inline-block;padding:6px 10px;border:1px solid var(--frame);background:var(--secondary);color:var(--foreground);text-decoration:none;font:600 12px/1 var(--mono);text-transform:uppercase;cursor:pointer;}}\na.btn:hover,button.btn:hover{{background:var(--muted);}}\ntextarea.proof-in{{width:100%;min-height:105px;box-sizing:border-box;padding:8px;border:1px solid var(--frame);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono);}}\npre.proof-out{{margin:0;padding:10px;border:1px solid var(--border-emphasis);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono);overflow:auto;}}\n</style>\n</head>\n<body>\n<main class=\"shell\">\n<header class=\"bar\">\n<div><h1 style=\"margin:0;font-size:20px\">Kiln Factory Steering Cockpit</h1><div class=\"muted mono\">{} · kiln-ui-core 4-tier safety · freshness &le; {}ms · {} runs · {} claims</div></div>\n<div class=\"actions\"><span class=\"{dispatch_pill_cls}\">DISPATCH: {}</span>{dispatch_form}<a class=\"btn\" href=\"/\">Legacy Console</a><a class=\"btn\" href=\"/api/fleet/machines\">Machines JSON</a></div>\n</header>\n{notice_html}\n<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">ENROLLED MACHINES &amp; LIVE RESOURCE PRESSURE</div>{machines_html}</section>\n<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">EGGLOG FORMAL PROOF RUNNER (WORKFLOW EQUIVALENCE &amp; 4-VERSION MERGE)</div><form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:flex;flex-direction:column;gap:8px\"><input type=\"hidden\" name=\"action\" value=\"egglog_verify\"><textarea class=\"proof-in\" name=\"payload\">{}</textarea><div><button class=\"btn\" type=\"submit\">Run Formal Proof</button></div></form>{egglog_output_html}</section>\n<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">ACTIVE FLEET CLAIMS ({claim_count})</div>{claims_html}</section>\n<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIVE CONTROL &amp; FORMAL VERIFICATION APIS</div><div class=\"muted mono\">POST /cockpit/action (operator drain/pause/egglog) · POST /api/cockpit/evaluate (kiln-ui-core safety ladder) · POST /api/verify/egglog</div></section>\n</main>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Kiln Factory Steering Cockpit</title>\n<style>\n{IDENTITY_CSS}\nbody{{margin:0;padding:18px;background:var(--background);color:var(--foreground);font-family:var(--sans);}}\n.shell{{max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:14px;}}\n.bar{{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid var(--foreground);padding-bottom:10px;flex-wrap:wrap;}}\n.card{{border:1px solid var(--frame);background:var(--secondary);padding:12px;display:flex;flex-direction:column;gap:8px;}}\n.row{{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--border);flex-wrap:wrap;}}\n.row:first-child{{border-top:none;}}\n.actions{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}}\n.pill{{display:inline-block;padding:2px 6px;border:1px solid var(--border-emphasis);background:var(--muted);font:600 11px/1.3 var(--mono);text-transform:uppercase;}}\n.pill.ok{{color:var(--success);background:var(--success-background);}}\n.pill.warn{{color:var(--warning);background:var(--warning-background);}}\n.pill.danger{{color:var(--danger);background:var(--danger-background);}}\n.mono{{font-family:var(--mono);font-size:12px;}}\n.muted{{color:var(--muted-foreground);font-size:12.5px;}}\na.btn,button.btn{{display:inline-block;padding:6px 10px;border:1px solid var(--frame);background:var(--secondary);color:var(--foreground);text-decoration:none;font:600 12px/1 var(--mono);text-transform:uppercase;cursor:pointer;}}\na.btn:hover,button.btn:hover{{background:var(--muted);}}\ntextarea.proof-in{{width:100%;min-height:105px;box-sizing:border-box;padding:8px;border:1px solid var(--frame);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono);}}\npre.proof-out{{margin:0;padding:10px;border:1px solid var(--border-emphasis);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono);overflow:auto;}}\n</style>\n</head>\n<body>\n<main class=\"shell\">\n<header class=\"bar\">\n<div><h1 style=\"margin:0;font-size:20px\">Kiln Factory Steering Cockpit</h1><div class=\"muted mono\">{} · RV:{} · kiln-ui-core 4-tier safety · freshness &le; {}ms · {} runs · {} claims</div></div>\n<div class=\"actions\"><span class=\"{dispatch_pill_cls}\">DISPATCH: {}</span>{dispatch_form}<a class=\"btn\" href=\"/\">Legacy Console</a><a class=\"btn\" href=\"/api/fleet/snapshot\">Snapshot JSON</a></div>\n</header>\n{notice_html}\n<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">ENROLLED MACHINES, DRIFT &amp; LIVE RESOURCE PRESSURE</div>{machines_html}</section>\n<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIFECYCLE FINALIZERS ({active_finalizer_count} ACTIVE)</div>{finalizers_html}</section>\n<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">EGGLOG FORMAL PROOF RUNNER (WORKFLOW EQUIVALENCE &amp; 4-VERSION MERGE)</div><form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:flex;flex-direction:column;gap:8px\"><input type=\"hidden\" name=\"action\" value=\"egglog_verify\"><textarea class=\"proof-in\" name=\"payload\">{}</textarea><div><button class=\"btn\" type=\"submit\">Run Formal Proof</button></div></form>{egglog_output_html}</section>\n<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">ACTIVE FLEET CLAIMS ({claim_count})</div>{claims_html}</section>\n<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIVE CONTROL &amp; FORMAL VERIFICATION APIS</div><div class=\"muted mono\">POST /cockpit/action (cordon/drain/pause/finalizer/egglog) · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>\n</main>\n</body>\n</html>\n",
         escape_html(service_label),
+        head_rv,
         CONTROL_FRESHNESS_MS,
         run_count,
         claim_count,
@@ -532,5 +699,70 @@ mod tests {
         assert!(text.contains("Run Formal Proof"));
         assert!(!text.contains("<script>alert(1)</script>"));
         assert!(text.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn cockpit_renders_drift_cordon_finalizers_and_parses_control_plane_actions() {
+        assert_eq!(
+            parse_action(b"action=cordon&machine=aspen3&cordon=true"),
+            Ok(CockpitAction::CordonMachine {
+                machine: "aspen3".to_owned(),
+                cordon: true,
+            })
+        );
+        assert_eq!(
+            parse_action(
+                b"action=finalizer_force_clear&attempt=att-1&key=worktree_pruned&reason=verified+clean"
+            ),
+            Ok(CockpitAction::FinalizerForceClear {
+                attempt: "att-1".to_owned(),
+                key: "worktree_pruned".to_owned(),
+                reason: "verified clean".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_action(b"action=finalizer_force_clear&attempt=att-1&key=bogus&reason=ok"),
+            Err("invalid_finalizer_key")
+        );
+
+        let machines = serde_json::json!({
+            "machines": [{
+                "machine": "aspen3",
+                "health": "available",
+                "draining": true,
+                "cordon": { "Cordoned": { "reason": "deploy", "since_ms": 1, "drain_deadline_ms": 2 } },
+                "taints": [{ "key": "gpu", "value": "rocm", "effect": "NoSchedule" }]
+            }]
+        });
+        let drift = serde_json::json!({
+            "aspen3": { "drift": { "state": "drifted" } }
+        });
+        let finalizers = serde_json::json!({
+            "att-1": {
+                "phase": { "phase": "finalizer_stuck", "stuck_key": "worktree_pruned", "last_error": "dirty tree" },
+                "pending": ["worktree_pruned"]
+            }
+        });
+        let page = render_html_with_control_plane(
+            "kiln-desktop",
+            Some(&machines),
+            None,
+            None,
+            Some(&drift),
+            Some(&finalizers),
+            42,
+            3,
+            None,
+            None,
+        );
+        assert_eq!(page.status, 200);
+        let text = String::from_utf8(page.body).unwrap_or_default();
+        assert!(text.contains("RV:42"), "{text}");
+        assert!(text.contains("DRIFTED"), "{text}");
+        assert!(text.contains("CORDONED"), "{text}");
+        assert!(text.contains("TAINTS:1"), "{text}");
+        assert!(text.contains("Uncordon"), "{text}");
+        assert!(text.contains("finalizer_stuck"), "{text}");
+        assert!(text.contains("Force Clear worktree_pruned"), "{text}");
     }
 }

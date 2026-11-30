@@ -415,6 +415,35 @@ impl Service {
             None => None,
         };
         let controls = ControlStore::load(&config.implementer.database)?;
+        // Seed static disruption_budgets and taints from config on first startup
+        // without clobbering any runtime operator updates already persisted.
+        if (!config.disruption_budgets.is_empty() || !config.taints.is_empty())
+            && let Ok(mut implementer) = store.open_route("GET /v1/disruption-budgets")
+            && let Ok(existing) = implementer.fleet_scheduling_state()
+        {
+            let now_ms = log::now_ms();
+            if existing.disruption_budgets.is_empty() && !config.disruption_budgets.is_empty() {
+                let _ = implementer.fleet_set_disruption_budgets(
+                    config.disruption_budgets.clone(),
+                    None,
+                    &config.machine,
+                    true,
+                    now_ms,
+                );
+            }
+            for (host, taints) in &config.taints {
+                if !existing.taints.contains_key(host) && !taints.is_empty() {
+                    let _ = implementer.fleet_set_machine_taints(
+                        host,
+                        taints.clone(),
+                        None,
+                        &config.machine,
+                        true,
+                        now_ms,
+                    );
+                }
+            }
+        }
         Ok(Self {
             identity: PeerIdentity::new(&config),
             config: Arc::new(config),
@@ -975,7 +1004,7 @@ impl Service {
     }
 
     /// Open only the holder seeds admitted for this route.
-    fn open(&self, route: &str) -> Result<kiln_implementer::Implementer, Response> {
+    fn open(&self, route: &str) -> Result<crate::store::PooledImplementer, Response> {
         self.store
             .open_route(route)
             .map_err(|error| store_error(&error))
@@ -2868,39 +2897,27 @@ impl Service {
     fn placement_preview(&self, machine: &str, request: &Request, now_ms: u64) -> Handled {
         self.placement_admission(machine, request)?;
         let body = parse_body(&request.body)?;
-        let plan = crate::dispatch::placement::preview(
-            self,
-            &mut self.open("POST /v1/placement/split/plan")?,
-            body,
-            now_ms,
-        )
-        .map_err(|error| store_error(&error))?;
+        let mut store = self.open("POST /v1/placement/split/plan")?;
+        let plan = crate::dispatch::placement::preview(self, &mut store, body, now_ms)
+            .map_err(|error| store_error(&error))?;
         Ok(Response::new(200, json!({"plan": plan})))
     }
 
     fn placement_submit(&self, machine: &str, request: &Request, now_ms: u64) -> Handled {
         self.placement_admission(machine, request)?;
         let body = parse_body(&request.body)?;
-        let placement = crate::dispatch::placement::submit(
-            self,
-            &mut self.open("POST /v1/placement/split")?,
-            body,
-            now_ms,
-        )
-        .map_err(|error| store_error(&error))?;
+        let mut store = self.open("POST /v1/placement/split")?;
+        let placement = crate::dispatch::placement::submit(self, &mut store, body, now_ms)
+            .map_err(|error| store_error(&error))?;
         Ok(Response::new(202, json!({"placement": placement})))
     }
 
     fn placement_status(&self, machine: &str, request: &Request, id: &str, now_ms: u64) -> Handled {
         self.placement_admission(machine, request)?;
         let identity = path_identity(id)?;
-        let placement = crate::dispatch::placement::status(
-            self,
-            &mut self.open("GET /v1/placement/split/{id}")?,
-            &identity,
-            now_ms,
-        )
-        .map_err(|error| store_error(&error))?;
+        let mut store = self.open("GET /v1/placement/split/{id}")?;
+        let placement = crate::dispatch::placement::status(self, &mut store, &identity, now_ms)
+            .map_err(|error| store_error(&error))?;
         Ok(Response::new(200, json!({"placement": placement})))
     }
 
@@ -2908,38 +2925,27 @@ impl Service {
     fn move_preview(&self, machine: &str, request: &Request, now_ms: u64) -> Handled {
         self.placement_admission(machine, request)?;
         let body = parse_body(&request.body)?;
-        let plan = crate::dispatch::placement::preview_move(
-            self,
-            &mut self.open("POST /v1/placement/move/plan")?,
-            body,
-            now_ms,
-        )
-        .map_err(|error| store_error(&error))?;
+        let mut store = self.open("POST /v1/placement/move/plan")?;
+        let plan = crate::dispatch::placement::preview_move(self, &mut store, body, now_ms)
+            .map_err(|error| store_error(&error))?;
         Ok(Response::new(200, json!({"plan": plan})))
     }
 
     fn move_submit(&self, machine: &str, request: &Request, now_ms: u64) -> Handled {
         self.placement_admission(machine, request)?;
         let body = parse_body(&request.body)?;
-        let placement = crate::dispatch::placement::submit_move(
-            self,
-            &mut self.open("POST /v1/placement/move")?,
-            body,
-            now_ms,
-        )
-        .map_err(|error| store_error(&error))?;
+        let mut store = self.open("POST /v1/placement/move")?;
+        let placement = crate::dispatch::placement::submit_move(self, &mut store, body, now_ms)
+            .map_err(|error| store_error(&error))?;
         Ok(Response::new(202, json!({"placement": placement})))
     }
 
     fn move_status(&self, machine: &str, request: &Request, id: &str, now_ms: u64) -> Handled {
         self.placement_admission(machine, request)?;
         let id = path_identity(id)?;
-        let placement = crate::dispatch::placement::status_move(
-            &mut self.open("GET /v1/placement/move/{id}")?,
-            &id,
-            now_ms,
-        )
-        .map_err(|error| store_error(&error))?;
+        let mut store = self.open("GET /v1/placement/move/{id}")?;
+        let placement = crate::dispatch::placement::status_move(&mut store, &id, now_ms)
+            .map_err(|error| store_error(&error))?;
         Ok(Response::new(200, json!({"placement": placement})))
     }
 
@@ -2955,26 +2961,18 @@ impl Service {
     fn guest_move_preview(&self, machine: &str, request: &Request, now_ms: u64) -> Handled {
         self.placement_admission(machine, request)?;
         let body = parse_body(&request.body)?;
-        let plan = crate::guest_move::preview_guest_move(
-            self,
-            &mut self.open("POST /v1/placement/guest-move/plan")?,
-            body,
-            now_ms,
-        )
-        .map_err(|error| store_error(&error))?;
+        let mut store = self.open("POST /v1/placement/guest-move/plan")?;
+        let plan = crate::guest_move::preview_guest_move(self, &mut store, body, now_ms)
+            .map_err(|error| store_error(&error))?;
         Ok(Response::new(200, json!({ "plan": plan })))
     }
 
     fn guest_move_submit(&self, machine: &str, request: &Request, now_ms: u64) -> Handled {
         self.placement_admission(machine, request)?;
         let body = parse_body(&request.body)?;
-        let guest_move = crate::guest_move::submit_guest_move(
-            self,
-            &mut self.open("POST /v1/placement/guest-move")?,
-            body,
-            now_ms,
-        )
-        .map_err(|error| store_error(&error))?;
+        let mut store = self.open("POST /v1/placement/guest-move")?;
+        let guest_move = crate::guest_move::submit_guest_move(self, &mut store, body, now_ms)
+            .map_err(|error| store_error(&error))?;
         Ok(Response::new(202, json!({ "guest_move": guest_move })))
     }
 

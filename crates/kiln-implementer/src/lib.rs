@@ -91,6 +91,18 @@ pub struct Recovery {
     pub active: Vec<ContentId>,
 }
 
+/// Opaque, `Send`-safe SQLite connection extracted from an [`Implementer`] so
+/// multi-threaded shells (such as `kiln-fleet`) can pool already-initialized
+/// connections across requests without leaking `rusqlite` types or repeating
+/// `Connection::open` / `CREATE TABLE` setup on every HTTP call.
+pub struct PooledConnection(Connection);
+
+impl std::fmt::Debug for PooledConnection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PooledConnection(..)")
+    }
+}
+
 pub struct Implementer {
     connection: Connection,
     database: PathBuf,
@@ -163,6 +175,20 @@ impl Implementer {
             .map_err(text)?;
         connection.execute_batch(SCHEMA).map_err(text)?;
         Ok(Self::with_connection(connection, path, enrollment))
+    }
+
+    /// Construct an [`Implementer`] around a previously initialized [`PooledConnection`],
+    /// skipping redundant SQLite open, `busy_timeout`, and schema initialization.
+    #[must_use]
+    pub fn from_pooled(pooled: PooledConnection, path: &Path, enrollment: Enrollment) -> Self {
+        Self::with_connection(pooled.0, path, enrollment)
+    }
+
+    /// Reclaim the underlying initialized SQLite connection for reuse in a caller pool.
+    /// Drops any request-scoped authority session or observer state.
+    #[must_use]
+    pub fn into_pooled(self) -> PooledConnection {
+        PooledConnection(self.connection)
     }
 
     /// Open an existing ledger only to read it. [`Self::open`] creates a
