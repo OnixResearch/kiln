@@ -1,5 +1,6 @@
 use crate::{Request, Response, SCHEMA};
 use fs2::FileExt;
+use kiln_http_shell::blocking_pool::{BlockingPool, PoolError};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -246,6 +247,56 @@ impl Service {
             cancellations: Arc::clone(&self.cancellations),
             native_effects: Arc::clone(&self.native_effects),
         })
+    }
+
+    /// Whether `action` is a pure read-only query that does not write to
+    /// `hosted_requests` or `hosted_audit`.
+    #[must_use]
+    pub fn is_read_only_action(action: &str) -> bool {
+        matches!(
+            action,
+            "secrets.discovery" | "secrets.jwks" | "execution.lattice_get"
+        )
+    }
+
+    /// Dispatch one hosted [`Request`] off Tokio reactor threads through a
+    /// bounded [`BlockingPool`].
+    ///
+    /// Read-only metadata queries acquire a concurrent reader slot, while
+    /// audited/mutating requests serialize through the single writer slot.
+    ///
+    /// # Errors
+    /// Returns [`PoolError`] when the blocking pool is saturated (`503`),
+    /// closed (`503`), or the blocking worker task fails (`500`).
+    // r[impl kiln.transport.async.sqlite_pool]
+    pub async fn handle_async(
+        service: Arc<Mutex<Self>>,
+        pool: &BlockingPool,
+        peer: String,
+        request: Request,
+    ) -> Result<Response, PoolError> {
+        let is_read = Self::is_read_only_action(&request.action);
+        let work = move || {
+            let request_id = request.request_id.clone();
+            let forked = service
+                .lock()
+                .map_err(|_| "service lock unavailable".to_owned())
+                .and_then(|guard| guard.fork());
+            match forked {
+                Ok(mut session) => session.handle(&peer, request),
+                Err(error) => Response {
+                    schema: SCHEMA.into(),
+                    request_id,
+                    result: None,
+                    error: Some(error),
+                },
+            }
+        };
+        if is_read {
+            pool.read(work).await
+        } else {
+            pool.write(work).await
+        }
     }
     fn tick_connection(
         &mut self,

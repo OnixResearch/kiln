@@ -25,8 +25,7 @@ use kiln_adapter_swarm::Article;
 use kiln_core::fleet::finalizers::{FinalizerCommand, FinalizerKey, TargetOutcome};
 use kiln_core::fleet::placement::MoveRequest;
 use kiln_core::fleet::reconciler::{
-    FinalizerBackoffPolicy, HostReconcileInput, RolloutPolicy, plan_drift_reconcile,
-    plan_finalizer_reconcile,
+    HostReconcileInput, plan_drift_reconcile, plan_finalizer_reconcile,
 };
 use kiln_core::fleet::scheduling::{
     CordonState, DEFAULT_CPU_SHED_PCT, DEFAULT_MEMORY_SHED_PCT, SchedulingMatch,
@@ -53,6 +52,7 @@ use crate::capture::{Capturer, HandoffSource, Placeholders};
 use crate::config::read_bounded;
 use crate::controls::{DeferredItem, filter_draining_occupancy, summarize_tick};
 use crate::log;
+use crate::reconcile_exec::{DeployDriver, ReconcileExecutor};
 use crate::swarm::{learned_message_ids, mirror_status};
 use crate::telemetry::PressureSampler;
 
@@ -99,6 +99,7 @@ pub struct Dispatcher {
     capturer: Option<Capturer>,
     pressure_sampler: PressureSampler,
     last_deferred: Vec<(String, String)>,
+    reconciler: ReconcileExecutor,
 }
 
 impl Dispatcher {
@@ -152,6 +153,7 @@ impl Dispatcher {
         if let Some(client) = &herdr {
             service.set_herdr(client.clone());
         }
+        let reconciler = ReconcileExecutor::new_dry_run(&config.machine);
         Ok(Self {
             store,
             service,
@@ -159,7 +161,13 @@ impl Dispatcher {
             capturer,
             pressure_sampler: PressureSampler::default(),
             last_deferred: Vec::new(),
+            reconciler,
         })
+    }
+
+    /// Replace the reconciliation [`DeployDriver`] (defaults to dry-run).
+    pub fn set_reconcile_driver(&mut self, driver: Arc<dyn DeployDriver>) {
+        self.reconciler.set_driver(driver);
     }
 
     /// Enable or disable live host `/proc` and SSH resource pressure sampling.
@@ -235,7 +243,7 @@ impl Dispatcher {
         }
         self.mirror(window.as_deref())?;
         if live_policy.autonomous_reconcile {
-            self.autonomous_reconcile_step(now_ms);
+            self.autonomous_reconcile_step(now_ms, foreign.as_deref().unwrap_or_default());
         }
         let Some(herdr) = self.herdr.clone() else {
             self.service
@@ -401,11 +409,21 @@ impl Dispatcher {
         })
     }
 
-    /// Compute the bounded fleet drift and finalizer reconciliation plans and
-    /// emit structured telemetry when `autonomous_reconcile` is enabled.
-    fn autonomous_reconcile_step(&mut self, now_ms: u64) {
+    /// Compute and execute the bounded fleet drift and finalizer reconciliation
+    /// plans via [`ReconcileExecutor`] when `autonomous_reconcile` is enabled.
+    fn autonomous_reconcile_step(&mut self, now_ms: u64, foreign_claims: &[ForeignClaim]) {
         let state = match self.store.fleet_state() {
             Ok(state) => state,
+            Err(error) => {
+                log::warn(
+                    "dispatch.autonomous_reconcile_failed",
+                    json!({ "observed_ms": now_ms, "error": error }),
+                );
+                return;
+            }
+        };
+        let head_rv = match self.store.fleet_head_rv() {
+            Ok(rv) => rv,
             Err(error) => {
                 log::warn(
                     "dispatch.autonomous_reconcile_failed",
@@ -451,15 +469,26 @@ impl Dispatcher {
         let drift_plan = plan_drift_reconcile(
             &inputs,
             &state.disruption_budgets,
-            &RolloutPolicy::default(),
+            self.reconciler.rollout_policy(),
             now_ms,
         );
         let finalizer_plan = plan_finalizer_reconcile(
             &state.finalizers,
-            &BTreeMap::new(),
-            &FinalizerBackoffPolicy::default(),
+            self.reconciler.finalizer_attempt_counts(),
+            self.reconciler.finalizer_policy(),
             now_ms,
         );
+        let exec_report = self.reconciler.execute_plans(
+            &mut self.store,
+            head_rv,
+            &drift_plan,
+            &finalizer_plan,
+            foreign_claims,
+            now_ms,
+        );
+        if exec_report.performed_mutation() {
+            self.service.notify_watch();
+        }
         let drift_actions: Vec<_> = drift_plan
             .actions
             .iter()
@@ -470,20 +499,35 @@ impl Dispatcher {
             .iter()
             .take(MAX_RECONCILE_LOG_ACTIONS)
             .collect();
+        let drift_results: Vec<_> = exec_report
+            .drift_results
+            .iter()
+            .take(MAX_RECONCILE_LOG_ACTIONS)
+            .collect();
+        let finalizer_results: Vec<_> = exec_report
+            .finalizer_results
+            .iter()
+            .take(MAX_RECONCILE_LOG_ACTIONS)
+            .collect();
         log::info(
             "dispatch.autonomous_reconcile",
             json!({
                 "observed_ms": now_ms,
+                "expected_rv": exec_report.expected_rv,
+                "final_rv": exec_report.final_rv,
+                "aborted_on_conflict": exec_report.aborted_on_conflict,
                 "in_sync_hosts": drift_plan.in_sync_hosts.len(),
                 "drifted_hosts": drift_plan.drifted_hosts.len(),
                 "degraded_hosts": drift_plan.degraded_hosts.len(),
                 "unknown_hosts": drift_plan.unknown_hosts.len(),
                 "drift_action_count": drift_plan.actions.len(),
                 "drift_actions": drift_actions,
+                "drift_results": drift_results,
                 "terminating_attempts": finalizer_plan.terminating_attempts,
                 "stuck_attempts": finalizer_plan.stuck_attempts,
                 "finalizer_action_count": finalizer_plan.actions.len(),
                 "finalizer_actions": finalizer_actions,
+                "finalizer_results": finalizer_results,
             }),
         );
     }

@@ -305,14 +305,11 @@ impl Client {
         if let Ok(reply) = self.call("GET", "/v1/snapshot", None)
             && (200..300).contains(&reply.status)
             && let Ok(val) = serde_json::from_slice::<Value>(&reply.body)
-            && let Some(version) = val
-                .get("version")
-                .and_then(Value::as_str)
-                .filter(|v| {
-                    v.len() == 64
-                        && v.bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                })
+            && let Some(version) = val.get("version").and_then(Value::as_str).filter(|v| {
+                v.len() == 64
+                    && v.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
         {
             return Ok(EventFrame::Snapshot {
                 version: version.to_owned(),
@@ -340,14 +337,19 @@ impl Client {
 
 /// Map one console route to the fleet coordinator's coordinator API.
 ///
-/// The mapping is an explicit allowlist: no caller-controlled suffix, fragment
-/// or unvalidated query reaches the fleet service. Swarm routes are strictly
-/// read-only (`GET`).
+/// The mapping delegates route admission to `kiln_core::fleet::rpc_registry`
+/// (`FLEET_RPC_REGISTRY`): denied routes are rejected before forwarding,
+/// parameterized path segments must satisfy their typed validators, and only
+/// explicitly allowlisted query parameters pass through. Swarm routes remain
+/// strictly read-only (`GET`).
 // r[impl kiln.fleet.swarm.console]
 // r[impl kiln.fleet.unified_console_surface]
 // r[impl kiln.fleet.live_pane_and_machine_census]
 // r[impl kiln.fleet.local_copy_census]
+// r[impl kiln.fleet.rpc_registry.proxy_parity]
 pub fn upstream_path(method: &str, target: &str) -> Option<String> {
+    use kiln_core::fleet::rpc_registry::{HttpMethod, WebProxyPolicy, lookup_rpc};
+
     let rest = target.strip_prefix("/api/fleet/")?;
     if rest.contains('#')
         || rest
@@ -360,161 +362,98 @@ pub fn upstream_path(method: &str, target: &str) -> Option<String> {
         Some((p, q)) => (p, Some(q)),
         None => (rest, None),
     };
-    let segments: Vec<&str> = path.split('/').collect();
-    let identity = |value: &str| {
-        value.len() == 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    let http_method = match method {
+        "GET" => HttpMethod::Get,
+        "POST" => HttpMethod::Post,
+        _ => return None,
     };
-    match (method, segments.as_slice()) {
-        ("GET", ["health"]) if query.is_none() => Some("/v1/health".into()),
-        ("GET", ["snapshot"]) if query.is_none() => Some("/v1/snapshot".into()),
-        ("GET", ["watch"]) => {
-            let suffix = match query {
-                None => String::new(),
-                Some(raw) => format!("?{}", validated_watch_query(raw)?),
-            };
-            Some(format!("/v1/watch{suffix}"))
+    let v1_path = format!("/v1/{path}");
+    let spec = lookup_rpc(http_method, &v1_path)?;
+    match spec.web_proxy {
+        WebProxyPolicy::Denied => return None,
+        WebProxyPolicy::ExactPath => {}
+        WebProxyPolicy::Parameterized => {
+            if !validate_rpc_path_params(spec.id, spec.path, &v1_path) {
+                return None;
+            }
         }
-        ("GET", ["machines"]) if query.is_none() => Some("/v1/machines".into()),
-        ("GET", ["machines", "drift"]) if query.is_none() => Some("/v1/machines/drift".into()),
-        (
-            "POST",
-            ["machines", name, action @ ("spec" | "status" | "cordon" | "uncordon" | "taints")],
-        ) if query.is_none() && machine_label(name) => {
-            Some(format!("/v1/machines/{name}/{action}"))
-        }
-        ("GET" | "POST", ["disruption-budgets"]) if query.is_none() => {
-            Some("/v1/disruption-budgets".into())
-        }
-        ("GET", ["finalizers"]) if query.is_none() => Some("/v1/finalizers".into()),
-        ("GET", ["reconcile", "plan"]) if query.is_none() => Some("/v1/reconcile/plan".to_owned()),
-        ("POST", ["finalizers", id, action @ ("confirm" | "force-clear")])
-            if query.is_none() && finalizer_attempt_id(id) =>
-        {
-            Some(format!("/v1/finalizers/{id}/{action}"))
-        }
-        // r[impl kiln.sdlc.herdr_windows]
-        ("GET", ["machines", host, "windows"]) if query.is_none() && machine_label(host) => {
-            Some(format!("/v1/machines/{host}/windows"))
-        }
-        // Keep capture POST: fleet_response applies the authenticated operator gate.
-        ("POST", ["machines", host, "windows", pane, "capture"])
-            if machine_label(host) && pane_handle(pane) =>
-        {
-            let suffix = match query {
-                None => String::new(),
-                Some(raw) => format!("?{}", validated_window_capture_query(raw)?),
-            };
-            Some(format!(
-                "/v1/machines/{host}/windows/{pane}/capture{suffix}"
-            ))
-        }
-        ("GET", ["repositories"]) if query.is_none() => Some("/v1/repositories".into()),
-        ("POST", ["machines", name, "drain"]) if query.is_none() && machine_label(name) => {
-            Some(format!("/v1/machines/{name}/drain"))
-        }
-        ("GET", ["claims"]) => {
-            let suffix = match query {
-                None => String::new(),
-                Some(raw) => format!("?{}", validated_claims_query(raw)?),
-            };
-            Some(format!("/v1/claims{suffix}"))
-        }
-        ("GET", ["work"]) if query.is_none() => Some("/v1/work".into()),
-        ("GET", ["attempts"]) if query.is_none() => Some("/v1/attempts".into()),
-        ("GET", ["attempts", id, "pane"]) if identity(id) => {
-            let suffix = match query {
-                None => String::new(),
-                Some(raw) => format!("?{}", validated_pane_query(raw)?),
-            };
-            Some(format!("/v1/attempts/{id}/pane{suffix}"))
-        }
-        ("GET", ["decisions"]) if query.is_none() => Some("/v1/decisions".into()),
-        ("GET", ["metrics"]) if query.is_none() => Some("/v1/metrics".into()),
-        ("GET", ["version"]) if query.is_none() => Some("/v1/version".into()),
-        ("GET", ["dispatch", "status"]) if query.is_none() => Some("/v1/dispatch/status".into()),
-        ("POST", ["dispatch", action @ ("pause" | "resume")]) if query.is_none() => {
-            Some(format!("/v1/dispatch/{action}"))
-        }
-        ("GET", ["placement", "capabilities"]) if query.is_none() => {
-            Some("/v1/placement/capabilities".into())
-        }
-        ("POST", ["placement", "split", "plan"]) if query.is_none() => {
-            Some("/v1/placement/split/plan".into())
-        }
-        ("POST", ["placement", "split"]) if query.is_none() => Some("/v1/placement/split".into()),
-        ("GET", ["placement", "split", id]) if query.is_none() && identity(id) => {
-            Some(format!("/v1/placement/split/{id}"))
-        }
-        ("POST", ["placement", "move", "plan"]) if query.is_none() => {
-            Some("/v1/placement/move/plan".into())
-        }
-        ("POST", ["placement", "move"]) if query.is_none() => Some("/v1/placement/move".into()),
-        ("GET", ["placement", "move", id]) if query.is_none() && identity(id) => {
-            Some(format!("/v1/placement/move/{id}"))
-        }
-        ("GET" | "POST", ["placement", "guest-move", ..]) => {
-            crate::guest_move::upstream_path(method, target)
-        }
-        ("GET", ["swarms"]) if query.is_none() => Some("/v1/swarms".into()),
-        ("GET", ["swarms", id]) if query.is_none() && identity(id) => {
-            Some(format!("/v1/swarms/{id}"))
-        }
-        ("GET", ["swarms", id, "board"]) if identity(id) => {
-            let suffix = match query {
-                None => String::new(),
-                Some(raw) => format!("?{}", validated_board_query(raw)?),
-            };
-            Some(format!("/v1/swarms/{id}/board{suffix}"))
-        }
-        ("GET", ["swarms", id, "graph"]) if identity(id) => {
-            let suffix = match query {
-                None => String::new(),
-                Some(raw) => format!("?{}", validated_graph_query(raw)?),
-            };
-            Some(format!("/v1/swarms/{id}/graph{suffix}"))
-        }
-        ("POST", ["claims"]) if query.is_none() => Some("/v1/claims".into()),
-        ("POST", ["claims", id, action @ ("renew" | "release")])
-            if query.is_none() && identity(id) =>
-        {
-            Some(format!("/v1/claims/{id}/{action}"))
-        }
-        ("POST", ["attempts", id, action @ ("cancel" | "prompt" | "interrupt")])
-            if query.is_none() && identity(id) =>
-        {
-            Some(format!("/v1/attempts/{id}/{action}"))
-        }
-        ("POST", ["decisions", id, "answer"]) if query.is_none() && identity(id) => {
-            Some(format!("/v1/decisions/{id}/answer"))
-        }
-        ("GET", ["tokens"]) if query.is_none() => Some("/v1/tokens".to_owned()),
-        ("POST", ["tokens"]) if query.is_none() => Some("/v1/tokens".to_owned()),
-        ("POST", ["tokens", id, "revoke"]) if query.is_none() && finalizer_attempt_id(id) => {
-            Some(format!("/v1/tokens/{id}/revoke"))
-        }
-        ("GET", ["approvals"]) if query.is_none() => Some("/v1/approvals".to_owned()),
-        ("POST", ["approvals", id, "approve"]) if query.is_none() && finalizer_attempt_id(id) => {
-            Some(format!("/v1/approvals/{id}/approve"))
-        }
-        ("POST", ["config", "reload"]) if query.is_none() => Some("/v1/config/reload".to_owned()),
-        ("POST", ["remediate", "plan"]) if query.is_none() => Some("/v1/remediate/plan".to_owned()),
-        ("POST", ["remediate", "apply"]) if query.is_none() => {
-            Some("/v1/remediate/apply".to_owned())
-        }
-        ("POST", ["compute", "scale", "plan"]) if query.is_none() => {
-            Some("/v1/compute/scale/plan".to_owned())
-        }
-        ("POST", ["compute", "scale", "apply"]) if query.is_none() => {
-            Some("/v1/compute/scale/apply".to_owned())
-        }
-        ("POST", ["workload-identity", "token"]) if query.is_none() => {
-            Some("/v1/workload-identity/token".to_owned())
-        }
-        _ => None,
     }
+    if spec.id.starts_with("fleet.placement.guest_move.") {
+        return crate::guest_move::upstream_path(method, target);
+    }
+    let query_suffix = validate_rpc_query(spec.id, query)?;
+    Some(format!("{v1_path}{query_suffix}"))
+}
+
+fn is_hex_identity(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn validate_rpc_path_params(spec_id: &str, template_path: &str, concrete_path: &str) -> bool {
+    let mut template_segs = template_path.split('/');
+    let mut concrete_segs = concrete_path.split('/');
+    loop {
+        match (template_segs.next(), concrete_segs.next()) {
+            (Some(template_seg), Some(concrete_seg)) => {
+                if let Some(param_name) = template_seg
+                    .strip_prefix('{')
+                    .and_then(|rest| rest.strip_suffix('}'))
+                {
+                    let valid = match param_name {
+                        "name" => machine_label(concrete_seg),
+                        "pane" => pane_handle(concrete_seg),
+                        "id" => match spec_id {
+                            "fleet.finalizers.confirm"
+                            | "fleet.finalizers.force_clear"
+                            | "fleet.tokens.revoke"
+                            | "fleet.approvals.approve" => finalizer_attempt_id(concrete_seg),
+                            "fleet.claims.renew"
+                            | "fleet.claims.release"
+                            | "fleet.attempts.pane"
+                            | "fleet.attempts.prompt"
+                            | "fleet.attempts.interrupt"
+                            | "fleet.attempts.cancel"
+                            | "fleet.decisions.answer"
+                            | "fleet.placement.split.status"
+                            | "fleet.placement.move.status"
+                            | "fleet.placement.guest_move.status"
+                            | "fleet.swarms.get"
+                            | "fleet.swarms.board.read"
+                            | "fleet.swarms.graph" => is_hex_identity(concrete_seg),
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if !valid {
+                        return false;
+                    }
+                } else if template_seg != concrete_seg {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn validate_rpc_query(spec_id: &str, query: Option<&str>) -> Option<String> {
+    let Some(raw) = query else {
+        return Some(String::new());
+    };
+    let validated = match spec_id {
+        "fleet.watch" => validated_watch_query(raw)?,
+        "fleet.machines.windows.capture" => validated_window_capture_query(raw)?,
+        "fleet.claims.list" => validated_claims_query(raw)?,
+        "fleet.attempts.pane" => validated_pane_query(raw)?,
+        "fleet.swarms.board.read" => validated_board_query(raw)?,
+        "fleet.swarms.graph" => validated_graph_query(raw)?,
+        _ => return None,
+    };
+    Some(format!("?{validated}"))
 }
 
 fn validated_watch_query(raw: &str) -> Option<String> {
@@ -1237,7 +1176,10 @@ mod tests {
                     ),
                     "/v1/health" => ("200 OK", r#"{"machine":"m","version":"0","api":"v1"}"#),
                     "/v1/claims" => ("200 OK", r#"{"claims":[]}"#),
-                    "/v1/work" => ("200 OK", r#"{"ready_unclaimed":0,"ranked":[],"blocked":[]}"#),
+                    "/v1/work" => (
+                        "200 OK",
+                        r#"{"ready_unclaimed":0,"ranked":[],"blocked":[]}"#,
+                    ),
                     "/v1/attempts" => ("200 OK", r#"{"attempts":[]}"#),
                     "/v1/decisions" => ("200 OK", r#"{"decisions":[]}"#),
                     _ => ("200 OK", r#"{}"#),
@@ -1565,6 +1507,72 @@ mod tests {
                 None,
                 "expected rejection for {method} {path}"
             );
+        }
+    }
+
+    #[test]
+    // r[verify kiln.fleet.rpc_registry.proxy_parity]
+    fn upstream_path_delegates_to_fleet_rpc_registry_with_exact_parity() {
+        use kiln_core::fleet::rpc_registry::{FLEET_RPC_REGISTRY, WebProxyPolicy};
+
+        for spec in FLEET_RPC_REGISTRY {
+            let id_sample = match spec.id {
+                "fleet.finalizers.confirm"
+                | "fleet.finalizers.force_clear"
+                | "fleet.tokens.revoke"
+                | "fleet.approvals.approve" => "att-1",
+                _ => ID,
+            };
+            let concrete_v1 = spec
+                .path
+                .replace("{name}", "aspen3")
+                .replace("{pane}", "w1:p1")
+                .replace("{id}", id_sample);
+            let suffix = concrete_v1
+                .strip_prefix("/v1/")
+                .unwrap_or_else(|| unreachable!("registry path must start with /v1/"));
+            let api_target = format!("/api/fleet/{suffix}");
+            match spec.web_proxy {
+                WebProxyPolicy::Denied => {
+                    assert_eq!(
+                        upstream_path(spec.method.as_str(), &api_target),
+                        None,
+                        "denied registry rpc `{}` must not be proxied",
+                        spec.id
+                    );
+                }
+                WebProxyPolicy::ExactPath => {
+                    assert_eq!(
+                        upstream_path(spec.method.as_str(), &api_target).as_deref(),
+                        Some(concrete_v1.as_str()),
+                        "exact registry rpc `{}` must be proxied",
+                        spec.id
+                    );
+                }
+                WebProxyPolicy::Parameterized => {
+                    assert_eq!(
+                        upstream_path(spec.method.as_str(), &api_target).as_deref(),
+                        Some(concrete_v1.as_str()),
+                        "parameterized registry rpc `{}` must be proxied",
+                        spec.id
+                    );
+                    let invalid_v1 = spec
+                        .path
+                        .replace("{name}", "INVALID_HOST")
+                        .replace("{pane}", "--bad")
+                        .replace("{id}", "bad!id");
+                    let invalid_suffix = invalid_v1
+                        .strip_prefix("/v1/")
+                        .unwrap_or_else(|| unreachable!("registry path must start with /v1/"));
+                    let invalid_target = format!("/api/fleet/{invalid_suffix}");
+                    assert_eq!(
+                        upstream_path(spec.method.as_str(), &invalid_target),
+                        None,
+                        "parameterized registry rpc `{}` must reject invalid parameters",
+                        spec.id
+                    );
+                }
+            }
         }
     }
 }

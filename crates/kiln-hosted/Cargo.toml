@@ -29,6 +29,7 @@ kiln-adapter-github = { path = "../kiln-adapter-github" }
 kiln-adapter-git = { path = "../kiln-adapter-git" }
 kiln-codec.workspace = true
 kiln-core.workspace = true
+kiln-http-shell.workspace = true
 kiln-microvm = { path = "../kiln-microvm" }
 kiln-provider-api.workspace = true
 kiln-web-service = { path = "../kiln-web-service" }

@@ -32,6 +32,7 @@ use kiln_core::fleet::remediation::{
     FailureSource, MAX_ERROR_SUMMARY_BYTES, MAX_REVISION_BYTES, RemediationAttemptRecord,
     RemediationFailureReport, RemediationPolicy, compute_failure_fingerprint, plan_remediation,
 };
+use kiln_core::fleet::rpc_registry::{AccessTier, FleetRpcSpec, HttpMethod, lookup_rpc};
 use kiln_core::fleet::scheduling::{
     CordonState, DEFAULT_DRAIN_TIMEOUT_MS, FleetDisruptionBudget, MachineTaint,
 };
@@ -987,6 +988,16 @@ impl Service {
         };
         let segments: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
         let method = request.method.as_str();
+        if let Some(spec) = lookup_rpc_route(method, &request.path)
+            && let Err(response) = self.enforce_rpc_access_tier(spec, machine)
+        {
+            return response;
+        }
+        if let Err((status, code, message)) =
+            match_rpc_endpoint(method, &request.path, request.query.as_deref())
+        {
+            return Response::error(status, code, message);
+        }
         let outcome = match (method, segments.as_slice()) {
             ("GET", ["health"]) => Ok(Response::new(
                 200,
@@ -4331,6 +4342,60 @@ impl Service {
         }
     }
 
+    // r[impl kiln.fleet.rpc_registry.surface_parity]
+    fn enforce_rpc_access_tier(&self, spec: &FleetRpcSpec, machine: &str) -> Result<(), Response> {
+        match spec.access {
+            AccessTier::PublicRead | AccessTier::PeerWrite => Ok(()),
+            AccessTier::OperatorWrite => {
+                let token_admitted = matches!(
+                    spec.id,
+                    "fleet.tokens.create"
+                        | "fleet.tokens.revoke"
+                        | "fleet.approvals.approve"
+                        | "fleet.config.reload"
+                        | "fleet.remediate.apply"
+                        | "fleet.compute.scale_apply"
+                );
+                let allowed = if token_admitted {
+                    self.config.is_operator(machine) || machine.starts_with("token:")
+                } else {
+                    self.config.is_operator(machine)
+                };
+                if allowed {
+                    Ok(())
+                } else {
+                    log::warn(
+                        "api.rpc_access_denied",
+                        json!({
+                            "rpc_id": spec.id,
+                            "route": spec.authority_route,
+                            "actor": machine,
+                        }),
+                    );
+                    if spec.id == "fleet.approvals.approve" {
+                        Err(Response::error(
+                            403,
+                            "fleet_pr_approval_forbidden",
+                            "approver role must be admin or repo_writer",
+                        ))
+                    } else if token_admitted {
+                        Err(Response::error(
+                            403,
+                            "fleet_operator",
+                            "only an operator machine or authorized admin token may use this route",
+                        ))
+                    } else {
+                        Err(Response::error(
+                            403,
+                            "fleet_operator",
+                            "only an operator machine may use this route",
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
     fn reload_config(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
         let trimmed = body.trim_ascii();
@@ -4836,4 +4901,308 @@ fn redirect_html(target: &str) -> String {
 
 fn unconfigured_pointer_html() -> String {
     "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Kiln Fleet Console</title></head>\n<body>\n<h1>Kiln Fleet</h1>\n<p>The standalone Fleet UI has been combined into the unified <code>kiln-web-service</code> Factory Control Plane (<code>/?page=fleet</code>).</p>\n<p>Configure <code>console_url</code> (or <code>KILN_CONSOLE_URL</code> / <code>--console-url</code>) on <code>kiln-fleet</code> to redirect <code>/</code> and <code>/ui</code> to your Factory Control Plane, or use the <code>kiln-fleet</code> CLI (<code>kiln-fleet status</code>, <code>kiln-fleet watch</code>, <code>kiln-fleet claims</code>) and <code>/v1/*</code> API endpoints.</p>\n</body>\n</html>\n".to_owned()
+}
+
+/// Maximum line count accepted by pane/capture query parameters.
+pub const MAX_PANE_QUERY_LINES: u64 = 1_000;
+/// Maximum byte length for free-text query parameter values (e.g. `member`).
+pub const MAX_QUERY_PARAM_TEXT_BYTES: usize = 256;
+
+/// Declarative validation bound for one Fleet `/v1/*` query parameter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QueryParamBound {
+    UnsignedRange { min: u64, max: u64 },
+    Enum(&'static [&'static str]),
+    Hex64,
+    CommaSet(&'static [&'static str]),
+    CommaU64List,
+    NonEmptyText { max_bytes: usize },
+}
+
+/// Named query parameter bound attached to a registered Fleet RPC endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueryParamSpec {
+    pub key: &'static str,
+    pub bound: QueryParamBound,
+}
+
+const WATCH_QUERY_BOUNDS: &[QueryParamSpec] = &[
+    QueryParamSpec {
+        key: "since",
+        bound: QueryParamBound::UnsignedRange {
+            min: 0,
+            max: u64::MAX,
+        },
+    },
+    QueryParamSpec {
+        key: "format",
+        bound: QueryParamBound::Enum(&["json", "sse"]),
+    },
+    QueryParamSpec {
+        key: "wait_ms",
+        bound: QueryParamBound::UnsignedRange {
+            min: 0,
+            max: MAX_WATCH_WAIT_MS,
+        },
+    },
+];
+
+const VERSION_QUERY_BOUNDS: &[QueryParamSpec] = &[
+    QueryParamSpec {
+        key: "after",
+        bound: QueryParamBound::Hex64,
+    },
+    QueryParamSpec {
+        key: "wait_ms",
+        bound: QueryParamBound::UnsignedRange {
+            min: 0,
+            max: MAX_WATCH_WAIT_MS,
+        },
+    },
+];
+
+const CLAIMS_QUERY_BOUNDS: &[QueryParamSpec] = &[QueryParamSpec {
+    key: "include",
+    bound: QueryParamBound::CommaSet(&["foreign", "expired"]),
+}];
+
+const PANE_QUERY_BOUNDS: &[QueryParamSpec] = &[QueryParamSpec {
+    key: "lines",
+    bound: QueryParamBound::UnsignedRange {
+        min: 1,
+        max: MAX_PANE_QUERY_LINES,
+    },
+}];
+
+const WINDOW_CAPTURE_QUERY_BOUNDS: &[QueryParamSpec] = &[
+    QueryParamSpec {
+        key: "lines",
+        bound: QueryParamBound::UnsignedRange {
+            min: 1,
+            max: MAX_PANE_QUERY_LINES,
+        },
+    },
+    QueryParamSpec {
+        key: "format",
+        bound: QueryParamBound::Enum(&["text", "ansi"]),
+    },
+    QueryParamSpec {
+        key: "source",
+        bound: QueryParamBound::Enum(&["visible"]),
+    },
+];
+
+const SWARM_BOARD_QUERY_BOUNDS: &[QueryParamSpec] = &[
+    QueryParamSpec {
+        key: "since",
+        bound: QueryParamBound::UnsignedRange {
+            min: 0,
+            max: u64::MAX,
+        },
+    },
+    QueryParamSpec {
+        key: "limit",
+        bound: QueryParamBound::UnsignedRange {
+            min: 0,
+            max: usize::MAX as u64,
+        },
+    },
+    QueryParamSpec {
+        key: "seqs",
+        bound: QueryParamBound::CommaU64List,
+    },
+    QueryParamSpec {
+        key: "member",
+        bound: QueryParamBound::NonEmptyText {
+            max_bytes: MAX_QUERY_PARAM_TEXT_BYTES,
+        },
+    },
+];
+
+const SWARM_GRAPH_QUERY_BOUNDS: &[QueryParamSpec] = &[QueryParamSpec {
+    key: "up_to_seq",
+    bound: QueryParamBound::UnsignedRange {
+        min: 0,
+        max: u64::MAX,
+    },
+}];
+
+/// Declarative query parameter bounds for one registered Fleet RPC identifier.
+#[must_use]
+pub fn rpc_query_bounds(rpc_id: &str) -> &'static [QueryParamSpec] {
+    match rpc_id {
+        "fleet.watch" => WATCH_QUERY_BOUNDS,
+        "fleet.version" => VERSION_QUERY_BOUNDS,
+        "fleet.claims.list" => CLAIMS_QUERY_BOUNDS,
+        "fleet.attempts.pane" => PANE_QUERY_BOUNDS,
+        "fleet.machines.windows.capture" => WINDOW_CAPTURE_QUERY_BOUNDS,
+        "fleet.swarms.board.read" => SWARM_BOARD_QUERY_BOUNDS,
+        "fleet.swarms.graph" => SWARM_GRAPH_QUERY_BOUNDS,
+        _ => &[],
+    }
+}
+
+/// Resolve a concrete `(method, path)` against `FLEET_RPC_REGISTRY`, preserving
+/// exact trailing-slash and `placement/*/plan` route boundaries.
+#[must_use]
+pub fn lookup_rpc_route(method: &str, path: &str) -> Option<&'static FleetRpcSpec> {
+    let http_method = match method {
+        "GET" => HttpMethod::Get,
+        "POST" => HttpMethod::Post,
+        _ => return None,
+    };
+    let rest = path.strip_prefix("/v1/")?;
+    let trimmed = rest.trim_end_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if rest.ends_with('/')
+        && matches!(
+            segments.as_slice(),
+            ["machines", _, "windows"] | ["machines", _, "windows", _, "capture"]
+        )
+    {
+        return None;
+    }
+    if http_method == HttpMethod::Get
+        && matches!(
+            segments.as_slice(),
+            ["placement", "split" | "move" | "guest-move", "plan"]
+        )
+    {
+        return None;
+    }
+    let normalized = format!("/v1/{trimmed}");
+    lookup_rpc(http_method, &normalized)
+}
+
+/// Validate one query string against the declarative [`QueryParamBound`] list
+/// for `spec`.
+///
+/// # Errors
+/// Returns a bounded diagnostic when unknown keys or out-of-range values appear.
+pub fn validate_rpc_query(spec: &FleetRpcSpec, query: Option<&str>) -> Result<(), String> {
+    let bounds = rpc_query_bounds(spec.id);
+    let Some(raw) = query else {
+        return Ok(());
+    };
+    if bounds.is_empty() {
+        return Err(format!(
+            "{} does not accept query parameters",
+            spec.authority_route
+        ));
+    }
+    let allow_empty = matches!(
+        spec.id,
+        "fleet.watch" | "fleet.version" | "fleet.swarms.board.read" | "fleet.swarms.graph"
+    );
+    if raw.is_empty() {
+        if allow_empty {
+            return Ok(());
+        }
+        return Err("query must not be empty".to_owned());
+    }
+    let skip_empty_pairs = matches!(spec.id, "fleet.watch" | "fleet.version");
+    for pair in raw.split('&') {
+        if pair.is_empty() && skip_empty_pairs {
+            continue;
+        }
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err("malformed query parameter".to_owned());
+        };
+        let Some(param) = bounds.iter().find(|entry| entry.key == key) else {
+            return Err(format!(
+                "unknown query parameter `{key}` for {}",
+                spec.authority_route
+            ));
+        };
+        validate_query_bound(key, value, param.bound)?;
+    }
+    Ok(())
+}
+
+fn validate_query_bound(key: &str, value: &str, bound: QueryParamBound) -> Result<(), String> {
+    match bound {
+        QueryParamBound::UnsignedRange { min, max } => {
+            let parsed = value
+                .parse::<u64>()
+                .map_err(|_| format!("{key} must be an unsigned integer"))?;
+            if !(min..=max).contains(&parsed) {
+                return Err(format!("{key} must be within {min}..={max}"));
+            }
+            Ok(())
+        }
+        QueryParamBound::Enum(allowed) => {
+            if allowed.contains(&value) {
+                Ok(())
+            } else {
+                Err(format!("{key} must be one of {}", allowed.join(", ")))
+            }
+        }
+        QueryParamBound::Hex64 => {
+            let valid = value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+            if valid {
+                Ok(())
+            } else {
+                Err(format!("{key} must be a 64-character lowercase hex value"))
+            }
+        }
+        QueryParamBound::CommaSet(allowed) => {
+            if value.is_empty() {
+                return Err(format!("{key} must not be empty"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for token in value.split(',') {
+                if !allowed.contains(&token) {
+                    return Err(format!(
+                        "{key} accepts only values in {}",
+                        allowed.join(", ")
+                    ));
+                }
+                if !seen.insert(token) {
+                    return Err(format!("duplicate {key} token: {token}"));
+                }
+            }
+            Ok(())
+        }
+        QueryParamBound::CommaU64List => {
+            for token in value.split(',').filter(|part| !part.is_empty()) {
+                token
+                    .parse::<u64>()
+                    .map_err(|_| format!("{key} must be comma-separated integers"))?;
+            }
+            Ok(())
+        }
+        QueryParamBound::NonEmptyText { max_bytes } => {
+            if value.is_empty()
+                || value.len() > max_bytes
+                || value.bytes().any(|byte| byte.is_ascii_control())
+            {
+                return Err(format!(
+                    "{key} must be non-empty single-line text within {max_bytes} bytes"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+// r[impl kiln.fleet.rpc_registry.query_bounds]
+// r[impl kiln.fleet.rpc_registry.query_bounds.rejected]
+/// Match a Fleet `/v1/*` request against `FLEET_RPC_REGISTRY` and enforce
+/// declarative query parameter bounds before handler dispatch.
+///
+/// # Errors
+/// Returns `(400, "fleet_query", diagnostic)` when query validation fails.
+pub fn match_rpc_endpoint(
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+) -> Result<Option<&'static FleetRpcSpec>, (u16, &'static str, String)> {
+    let Some(spec) = lookup_rpc_route(method, path) else {
+        return Ok(None);
+    };
+    validate_rpc_query(spec, query).map_err(|message| (400, "fleet_query", message))?;
+    Ok(Some(spec))
 }

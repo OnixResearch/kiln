@@ -396,13 +396,48 @@ pub fn render_html_with_control_plane(
             } else {
                 String::new()
             };
+            let conditions_badges = m
+                .pointer("/status/conditions")
+                .or_else(|| m.get("conditions"))
+                .or_else(|| {
+                    drift_json
+                        .and_then(|d| d.get(name))
+                        .and_then(|entry| entry.pointer("/status/conditions"))
+                })
+                .and_then(Value::as_array)
+                .map(|conds| {
+                    let mut out = String::new();
+                    for cond in conds.iter().take(6) {
+                        let kind = cond
+                            .get("kind")
+                            .or_else(|| cond.get("type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("condition");
+                        let status = cond
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        let cls = match status.to_ascii_lowercase().as_str() {
+                            "true" | "ok" => "pill ok",
+                            "false" | "degraded" | "failed" => "pill danger",
+                            _ => "pill warn",
+                        };
+                        out.push_str(&format!(
+                            " <span class=\"{cls}\">{}:{}</span>",
+                            escape_html(kind),
+                            escape_html(status),
+                        ));
+                    }
+                    out
+                })
+                .unwrap_or_default();
             let next_drain = if draining { "false" } else { "true" };
             let drain_label = if draining { "Undrain" } else { "Drain" };
             let next_cordon = if cordoned { "false" } else { "true" };
             let cordon_label = if cordoned { "Uncordon" } else { "Cordon" };
             let escaped_name = escape_html(name);
             machines_html.push_str(&format!(
-                "<div class=\"row\"><div><strong>{escaped_name}</strong> <span class=\"{state_cls}\">{}</span>{drift_badge}{cordon_badge}{taint_badge}</div><div class=\"actions\">{pressure_badge}<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"cordon\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"cordon\" value=\"{next_cordon}\"><button class=\"btn\" type=\"submit\">{cordon_label}</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\"><button class=\"btn\" type=\"submit\">{drain_label}</button></form></div></div>",
+                "<div class=\"row\"><div><strong>{escaped_name}</strong> <span class=\"{state_cls}\">{}</span>{drift_badge}{cordon_badge}{taint_badge}{conditions_badges}</div><div class=\"actions\">{pressure_badge}<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"cordon\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"cordon\" value=\"{next_cordon}\"><button class=\"btn\" type=\"submit\">{cordon_label}</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\"><button class=\"btn\" type=\"submit\">{drain_label}</button></form></div></div>",
                 escape_html(state_txt),
             ));
         }
@@ -735,7 +770,15 @@ mod tests {
             }]
         });
         let drift = serde_json::json!({
-            "aspen3": { "drift": { "state": "drifted" } }
+            "aspen3": {
+                "drift": { "state": "drifted" },
+                "status": {
+                    "conditions": [
+                        { "kind": "Ready", "status": "true" },
+                        { "kind": "SmokePassed", "status": "false" }
+                    ]
+                }
+            }
         });
         let finalizers = serde_json::json!({
             "att-1": {
@@ -759,6 +802,8 @@ mod tests {
         let text = String::from_utf8(page.body).unwrap_or_default();
         assert!(text.contains("RV:42"), "{text}");
         assert!(text.contains("DRIFTED"), "{text}");
+        assert!(text.contains("Ready:true"), "{text}");
+        assert!(text.contains("SmokePassed:false"), "{text}");
         assert!(text.contains("CORDONED"), "{text}");
         assert!(text.contains("TAINTS:1"), "{text}");
         assert!(text.contains("Uncordon"), "{text}");

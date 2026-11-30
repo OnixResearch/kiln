@@ -1,9 +1,14 @@
-use crate::{EXCHANGE_TIMEOUT_MS, MAX_CONNECTIONS, MAX_FRAME_BYTES, Request};
+use crate::{EXCHANGE_TIMEOUT_MS, MAX_CONNECTIONS, MAX_FRAME_BYTES, Request, Response};
 use base64::Engine;
 use iroh::{Endpoint, EndpointAddr};
+use kiln_http_shell::async_server::{
+    AsyncHttpLimits, AsyncServerHandle, serve_async as shell_serve_async,
+};
+use kiln_http_shell::blocking_pool::{BlockingPool, BlockingPoolConfig, PoolError};
+use kiln_http_shell::{HttpRequest, HttpResponse};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -343,4 +348,403 @@ pub async fn serve(
     while tasks.join_next().await.is_some() {}
     endpoint.close().await;
     Ok(())
+}
+
+/// Default [`AsyncHttpLimits`] aligned with hosted bridge framing and exchange
+/// bounds (`MAX_HEADERS`, `MAX_FRAME_BYTES`, `MAX_CONNECTIONS`, `EXCHANGE_TIMEOUT_MS`).
+#[must_use]
+pub fn default_async_limits() -> AsyncHttpLimits {
+    AsyncHttpLimits {
+        max_header_bytes: MAX_HEADERS,
+        max_body_bytes: MAX_FRAME_BYTES,
+        max_connections: MAX_CONNECTIONS,
+        request_timeout: Duration::from_millis(EXCHANGE_TIMEOUT_MS.saturating_add(1_000)),
+        ..AsyncHttpLimits::default()
+    }
+}
+
+/// Running async HTTP/1.1 + HTTP/2 hosted bridge backed by `kiln-http-shell`
+/// (`tokio` + `hyper`) and a bounded [`BlockingPool`].
+pub struct AsyncHostedBridge {
+    local_addr: SocketAddr,
+    handle: Option<AsyncServerHandle>,
+    pool: BlockingPool,
+    endpoint: Option<Endpoint>,
+}
+
+impl std::fmt::Debug for AsyncHostedBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsyncHostedBridge")
+            .field("local_addr", &self.local_addr)
+            .field("active_connections", &self.active_connections())
+            .field("has_endpoint", &self.endpoint.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncHostedBridge {
+    /// Bound socket address of the async HTTP listener.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Number of currently admitted live TCP connections.
+    #[must_use]
+    pub fn active_connections(&self) -> usize {
+        self.handle
+            .as_ref()
+            .map_or(0, AsyncServerHandle::active_connections)
+    }
+
+    /// Bounded blocking execution pool associated with this bridge.
+    #[must_use]
+    pub const fn blocking_pool(&self) -> &BlockingPool {
+        &self.pool
+    }
+
+    /// Signal graceful shutdown without waiting for active connections to drain.
+    pub fn trigger_shutdown(&self) {
+        if let Some(handle) = &self.handle {
+            handle.trigger_shutdown();
+        }
+    }
+
+    /// Stop accepting new HTTP connections, gracefully drain in-flight requests
+    /// up to `AsyncHttpLimits::graceful_shutdown_timeout`, close the blocking
+    /// pool, and close the attached `iroh` endpoint if present.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if graceful drain times out or the accept task fails.
+    pub async fn shutdown(mut self) -> Result<(), String> {
+        let result = match self.handle.take() {
+            Some(handle) => handle
+                .shutdown()
+                .await
+                .map_err(|error| format!("async hosted bridge shutdown failed: {error}")),
+            None => Ok(()),
+        };
+        self.pool.close();
+        if let Some(endpoint) = self.endpoint.take() {
+            endpoint.close().await;
+        }
+        result
+    }
+}
+
+impl Drop for AsyncHostedBridge {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.handle {
+            handle.trigger_shutdown();
+        }
+        self.pool.close();
+    }
+}
+
+#[derive(Clone)]
+enum BridgeBackend {
+    Iroh {
+        endpoint: Endpoint,
+        remote: EndpointAddr,
+    },
+    LocalService {
+        service: Arc<Mutex<crate::service::Service>>,
+        peer: String,
+    },
+}
+
+enum BackendError {
+    Transport,
+    Pool(PoolError),
+}
+
+impl BridgeBackend {
+    fn peer_label(&self) -> String {
+        match self {
+            Self::Iroh { endpoint, .. } => endpoint.id().to_string(),
+            Self::LocalService { peer, .. } => peer.clone(),
+        }
+    }
+
+    fn session_json(&self, organization: &str) -> serde_json::Value {
+        match self {
+            Self::Iroh { endpoint, remote } => serde_json::json!({
+                "organization": organization,
+                "peer": endpoint.id().to_string(),
+                "server": remote.id.to_string(),
+                "transport": "iroh",
+            }),
+            Self::LocalService { peer, .. } => serde_json::json!({
+                "organization": organization,
+                "peer": peer,
+                "transport": "local-service",
+            }),
+        }
+    }
+
+    async fn call(&self, pool: &BlockingPool, request: Request) -> Result<Response, BackendError> {
+        match self {
+            Self::Iroh { endpoint, remote } => crate::transport::call(endpoint, remote, &request)
+                .await
+                .map_err(|_| BackendError::Transport),
+            Self::LocalService { service, peer } => crate::service::Service::handle_async(
+                Arc::clone(service),
+                pool,
+                peer.clone(),
+                request,
+            )
+            .await
+            .map_err(BackendError::Pool),
+        }
+    }
+}
+
+/// Start serving the hosted HTTP/1.1 + HTTP/2 bridge asynchronously on
+/// `profile.listen_address` (loopback only), forwarding customer RPCs over
+/// the existing `iroh` QUIC [`crate::transport::call`] channel.
+///
+/// Enforces `kiln-http-shell` [`AsyncHttpLimits`] (slowloris `408`, oversized
+/// headers `431`, oversized bodies `413`, connection cap `503`, and graceful
+/// shutdown drain) alongside a default bounded [`BlockingPool`].
+///
+/// # Errors
+/// Returns a diagnostic if `profile.listen_address` is non-loopback or if
+/// binding/starting the async HTTP listener fails.
+// r[impl kiln.hosted.iroh]
+// r[impl kiln.transport.async.hyper_shell]
+pub async fn serve_bridge_async(
+    profile: Profile,
+    endpoint: Endpoint,
+    limits: AsyncHttpLimits,
+) -> Result<AsyncHostedBridge, String> {
+    serve_bridge_async_with_pool(profile, endpoint, limits, BlockingPoolConfig::default()).await
+}
+
+/// Start serving the hosted HTTP/1.1 + HTTP/2 bridge asynchronously with an
+/// explicit [`BlockingPoolConfig`].
+///
+/// # Errors
+/// Returns a diagnostic if `profile.listen_address` is non-loopback or if
+/// binding/starting the async HTTP listener fails.
+// r[impl kiln.hosted.iroh]
+// r[impl kiln.transport.async.hyper_shell]
+// r[impl kiln.transport.async.sqlite_pool]
+pub async fn serve_bridge_async_with_pool(
+    profile: Profile,
+    endpoint: Endpoint,
+    limits: AsyncHttpLimits,
+    pool_config: BlockingPoolConfig,
+) -> Result<AsyncHostedBridge, String> {
+    let endpoint_to_close = endpoint.clone();
+    let backend = BridgeBackend::Iroh {
+        endpoint,
+        remote: profile.remote,
+    };
+    start_async_bridge(
+        profile.listen_address,
+        profile.organization,
+        profile.webhook.is_some(),
+        backend,
+        Some(endpoint_to_close),
+        limits,
+        pool_config,
+    )
+    .await
+}
+
+/// Start serving a local hosted [`crate::service::Service`] over loopback
+/// async HTTP/1.1 + HTTP/2, dispatching synchronous SQLite work off Tokio
+/// reactor threads through a bounded [`BlockingPool`].
+///
+/// # Errors
+/// Returns a diagnostic if `listen_address` is non-loopback, `organization` is
+/// invalid, or binding/starting the async HTTP listener fails.
+// r[impl kiln.transport.async.hyper_shell]
+// r[impl kiln.transport.async.sqlite_pool]
+pub async fn serve_service_async(
+    listen_address: SocketAddr,
+    organization: String,
+    peer: String,
+    service: Arc<Mutex<crate::service::Service>>,
+    limits: AsyncHttpLimits,
+    pool_config: BlockingPoolConfig,
+) -> Result<AsyncHostedBridge, String> {
+    let backend = BridgeBackend::LocalService { service, peer };
+    start_async_bridge(
+        listen_address,
+        organization,
+        false,
+        backend,
+        None,
+        limits,
+        pool_config,
+    )
+    .await
+}
+
+async fn start_async_bridge(
+    listen_address: SocketAddr,
+    organization: String,
+    webhook_configured: bool,
+    backend: BridgeBackend,
+    endpoint_to_close: Option<Endpoint>,
+    limits: AsyncHttpLimits,
+    pool_config: BlockingPoolConfig,
+) -> Result<AsyncHostedBridge, String> {
+    if !listen_address.ip().is_loopback() {
+        return Err("browser bridge requires loopback".into());
+    }
+    if !crate::identifier(&organization) {
+        return Err("bridge organization rejected".into());
+    }
+    let listener = TcpListener::bind(listen_address)
+        .await
+        .map_err(|_| "browser bridge bind failed")?;
+    let pool = BlockingPool::with_config(pool_config);
+    let pool_for_handler = pool.clone();
+    let org = Arc::new(organization);
+
+    let handle = shell_serve_async(
+        listener,
+        limits,
+        move |req: HttpRequest, peer: SocketAddr| {
+            let backend = backend.clone();
+            let pool = pool_for_handler.clone();
+            let org = Arc::clone(&org);
+            async move {
+                dispatch_async_request(req, peer, backend, pool, &org, webhook_configured).await
+            }
+        },
+    )
+    .await
+    .map_err(|_| "async browser bridge start failed")?;
+
+    Ok(AsyncHostedBridge {
+        local_addr: handle.local_addr(),
+        handle: Some(handle),
+        pool,
+        endpoint: endpoint_to_close,
+    })
+}
+
+async fn dispatch_async_request(
+    req: HttpRequest,
+    peer: SocketAddr,
+    backend: BridgeBackend,
+    pool: BlockingPool,
+    organization: &str,
+    webhook_configured: bool,
+) -> HttpResponse {
+    if !peer.ip().is_loopback() {
+        return HttpResponse::error(403, "loopback_required", "Loopback peer required");
+    }
+
+    if req.method == "GET" {
+        if !req.body.is_empty() {
+            return HttpResponse::error(400, "get_body_rejected", "GET body rejected");
+        }
+        return match req.path.as_str() {
+            "/" => HttpResponse::html(200, include_str!("web.html").to_owned()),
+            "/app.js" => HttpResponse::text(200, include_str!("web.js").to_owned()),
+            // r[impl kiln.identity.shared] The shared identity leads the page stylesheet in one same-origin response.
+            "/app.css" => HttpResponse::text(
+                200,
+                concat!(
+                    include_str!("../../kiln-dashboard/src/render/identity.css"),
+                    include_str!("web.css")
+                )
+                .to_owned(),
+            ),
+            "/.well-known/openid-configuration" | "/jwks.json" => {
+                let peer_label = backend.peer_label();
+                let Ok(now) = crate::now_ms() else {
+                    return HttpResponse::error(503, "clock_unavailable", "host clock unavailable");
+                };
+                let Ok(request_id) = crate::identity(&(peer_label, now, req.path.as_str())) else {
+                    return HttpResponse::error(
+                        500,
+                        "identity_failed",
+                        "request identity exceeds bound",
+                    );
+                };
+                let request = Request {
+                    schema: crate::SCHEMA.into(),
+                    organization: organization.to_owned(),
+                    request_id,
+                    action: if req.path == "/jwks.json" {
+                        "secrets.jwks"
+                    } else {
+                        "secrets.discovery"
+                    }
+                    .into(),
+                    input: serde_json::json!({}),
+                };
+                match backend.call(&pool, request).await {
+                    Ok(reply) if reply.error.is_none() => {
+                        HttpResponse::json(200, reply.result.unwrap_or(serde_json::Value::Null))
+                    }
+                    Ok(_) | Err(BackendError::Transport) => HttpResponse::error(
+                        503,
+                        "issuer_unavailable",
+                        "admitted issuer unavailable",
+                    ),
+                    Err(BackendError::Pool(err)) => err.into_http_response(),
+                }
+            }
+            "/session" => HttpResponse::json(200, backend.session_json(organization)),
+            _ => HttpResponse::error(404, "not_found", "Not found"),
+        };
+    }
+
+    if req.method != "POST" {
+        return HttpResponse::error(404, "not_found", "Not found");
+    }
+
+    if req.path == "/github/webhook" && webhook_configured {
+        return HttpResponse::error(
+            403,
+            "webhook_headers_required",
+            "JSON client or signed source delivery required",
+        );
+    }
+
+    if req.path != "/rpc" {
+        return HttpResponse::error(404, "not_found", "Not found");
+    }
+
+    if req.body.is_empty() {
+        return HttpResponse::error(400, "empty_body", "Request body required");
+    }
+    if req.body.len() > MAX_FRAME_BYTES {
+        return HttpResponse::error(413, "http_payload_too_large", "Request body exceeds bound");
+    }
+
+    let body = req.body;
+    let request = match pool
+        .read(move || serde_json::from_slice::<Request>(&body))
+        .await
+    {
+        Ok(Ok(request)) => request,
+        Ok(Err(_)) => {
+            return HttpResponse::error(400, "invalid_rpc_json", "RPC JSON rejected");
+        }
+        Err(pool_err) => return pool_err.into_http_response(),
+    };
+
+    if request.organization != organization {
+        return HttpResponse::error(403, "organization_mismatch", "Bridge organization mismatch");
+    }
+
+    match backend.call(&pool, request).await {
+        Ok(result) => match serde_json::to_value(&result) {
+            Ok(value) => HttpResponse::json(200, value),
+            Err(_) => HttpResponse::error(500, "rpc_encoding_failed", "RPC encoding failed"),
+        },
+        Err(BackendError::Transport) => HttpResponse::error(
+            503,
+            "iroh_exchange_unavailable",
+            "Iroh exchange unavailable; inspect the same request identity before retry",
+        ),
+        Err(BackendError::Pool(pool_err)) => pool_err.into_http_response(),
+    }
 }

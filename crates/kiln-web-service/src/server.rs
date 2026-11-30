@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
@@ -574,7 +574,8 @@ pub fn run_with_options(path: &Path, options: &Options) -> Result<(), String> {
                     if std::thread::Builder::new()
                         .spawn_scoped(scope, move || {
                             // Malformed/closed/expired client connections have no application effect.
-                            let _ = connection(stream, tls, context, repo_catalog, permit, sse_counter);
+                            let _ =
+                                connection(stream, tls, context, repo_catalog, permit, sse_counter);
                         })
                         .is_err()
                     {
@@ -704,6 +705,802 @@ struct Context<'a> {
     delivery_observations: Option<&'a Path>,
     events: Option<&'a EventHub>,
     stop: &'a AtomicBool,
+}
+
+/// Bounded per-client SSE frame buffer for async `/api/events` and
+/// `/api/fleet/watch` streams.
+pub const ASYNC_SSE_STREAM_CHANNEL_CAPACITY: usize = 64;
+
+/// Owned, `Send + Sync` web-service runtime context backing [`serve_async_http`].
+///
+/// Mirrors the exact validated subsystems initialized by [`run_with_options`] so
+/// asynchronous HTTP/1.1 + HTTP/2 requests reuse the same authentication,
+/// authorization, denial-audit, and application routing logic without sharing
+/// mutable state across Tokio reactor threads.
+pub struct ServiceContext {
+    profile: ServiceProfile,
+    credentials: Credentials,
+    engine: Mutex<Engine>,
+    cobs: crate::cobs::Browser,
+    sources: crate::sources::Browser,
+    reviews: crate::reviews::Browser,
+    work: crate::work::Workspace,
+    code_review: crate::code_review::Workspace,
+    repository_catalog: crate::repository_catalog::CatalogService,
+    inventory: Option<PathBuf>,
+    implementation_work: Option<PathBuf>,
+    campaign_controls: Option<crate::campaign_controls::Controls>,
+    dispatch_recovery: Option<crate::dispatch_recovery::RecoveryConfig>,
+    native_runtime_evidence: Option<crate::runtime_evidence::RuntimeEvidenceProfile>,
+    execution_artifacts: Option<crate::execution_artifacts::ExecutionArtifactsProfile>,
+    fleet: Option<crate::fleet::Client>,
+    lattice_sources: Option<crate::lattice_authoring::SourceCatalog>,
+    lattice_drafts: Option<crate::lattice_drafts::DraftOwner>,
+    cairn_authoring: Option<crate::cairn_authoring::Authoring>,
+    delivery_observations: Option<PathBuf>,
+    events: EventHub,
+    stop: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for ServiceContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServiceContext")
+            .field("origin", &self.profile.origin)
+            .field("restricted_projection", &self.profile.restricted_projection)
+            .field("fleet_configured", &self.fleet.is_some())
+            .field("project_count", &self.profile.projects.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServiceContext {
+    /// Load and admit a [`ServiceProfile`] from `path` together with runtime `options`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if the profile, credentials, optional runtime
+    /// profiles, or SQLite engine fail admission or initialization.
+    pub fn load(path: &Path, options: &Options) -> Result<Self, String> {
+        let profile = ServiceProfile::load(path)?;
+        Self::from_profile(profile, options)
+    }
+
+    /// Initialize a [`ServiceContext`] from an already-constructed [`ServiceProfile`]
+    /// and runtime `options`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if profile admission, credentials, optional runtime
+    /// profiles, or the canonical engine fail initialization.
+    pub fn from_profile(profile: ServiceProfile, options: &Options) -> Result<Self, String> {
+        profile.admit()?;
+        options.observation_inputs()?;
+        let campaign_controls = options.campaign_controls()?;
+        let dispatch_recovery = options.recovery_config()?;
+        let native_runtime = options.native_runtime_config()?;
+        let execution_artifacts = options.execution_artifacts_config()?;
+        let lattice_sources = options.lattice_sources()?;
+        let lattice_drafts = options.lattice_draft_owner()?;
+        let cairn_authoring = options.cairn_authoring()?;
+        let access = options.access_profile()?;
+        let access_identity = access.identity()?;
+        let access_agents = access.agent_bindings();
+        let credentials = Credentials::load(&profile, access)?;
+        let automation = options.automation_profile()?;
+        if let Some(runbooks_path) = options.runbooks.as_deref() {
+            let runbooks = crate::runbooks::RunbookRegistry::load(runbooks_path)?;
+            runbooks.admit_for_service(&profile)?;
+            if let Some(runbooks_dir) = options.runbooks_dir.as_deref() {
+                crate::runbooks::bundle::verify_registry_bundles(runbooks_dir, &runbooks)?;
+            }
+        }
+        let cache = options
+            .cache
+            .as_deref()
+            .map(crate::cache::CacheProfile::load)
+            .transpose()?;
+        let workers = options
+            .workers
+            .as_deref()
+            .map(crate::engine::WorkerStatusProfile::load)
+            .transpose()?;
+        let cobs = crate::cobs::Browser::new(
+            options
+                .cobs
+                .as_deref()
+                .map(crate::cobs::Profile::load)
+                .transpose()?,
+        )?;
+        let sources_profile = options
+            .sources
+            .as_deref()
+            .map(crate::sources::Profile::load)
+            .transpose()?;
+        let configured_sources = sources_profile
+            .as_ref()
+            .map(|loaded| {
+                loaded
+                    .sources
+                    .iter()
+                    .map(|source| crate::repository_catalog::ConfiguredSource {
+                        id: source.id.clone(),
+                        label: source.label.clone(),
+                        kind: source.kind.clone(),
+                        path: source.path.clone(),
+                        executable: source.executable.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let sources = if profile.restricted_projection {
+            crate::sources::Browser::restricted(sources_profile)?
+        } else {
+            crate::sources::Browser::new(sources_profile)?
+        };
+        let repository_catalog = crate::repository_catalog::CatalogService::new(
+            &profile,
+            configured_sources,
+            options.repository_roots.clone(),
+        );
+        let reviews = crate::reviews::Browser::new(
+            options
+                .reviews
+                .as_deref()
+                .map(crate::reviews::Profile::load)
+                .transpose()?,
+        )?;
+        let work = crate::work::Workspace::new(
+            options
+                .work
+                .as_deref()
+                .map(crate::work::Profile::load)
+                .transpose()?,
+        )?;
+        let review_profile = load_review_profile(options, access_agents)?;
+        let mut code_review = crate::code_review::Workspace::for_service(review_profile, &profile)?;
+        code_review.configure_previews(options.artifact_previews.as_deref())?;
+        code_review.configure_preview_observations(options.preview_observations.as_deref())?;
+        let mut engine = Engine::open(profile.clone())?;
+        engine.configure_access_identity(&access_identity)?;
+        if let Some(automation) = automation {
+            engine.configure_automation(automation)?;
+        }
+        if let Some(runbooks_path) = options.runbooks.as_deref() {
+            engine.configure_runbooks_path(runbooks_path)?;
+        }
+        if let Some(runbooks_dir) = options.runbooks_dir.as_deref() {
+            engine.configure_runbooks_dir(runbooks_dir)?;
+        }
+        if let Some(cache) = cache {
+            engine.install_cache(cache)?;
+        }
+        if let Some(workers) = workers {
+            engine.configure_worker_status(workers)?;
+        }
+        let fleet_profile = options
+            .fleet
+            .as_deref()
+            .map(crate::fleet::FleetProfile::load)
+            .transpose()?;
+        let fleet = fleet_profile
+            .as_ref()
+            .map(crate::fleet::Client::new)
+            .transpose()?;
+        Ok(Self {
+            profile,
+            credentials,
+            engine: Mutex::new(engine),
+            cobs,
+            sources,
+            reviews,
+            work,
+            code_review,
+            repository_catalog,
+            inventory: options.inventory.clone(),
+            implementation_work: options.implementation_work.clone(),
+            campaign_controls,
+            dispatch_recovery,
+            native_runtime_evidence: native_runtime,
+            execution_artifacts,
+            fleet,
+            lattice_sources,
+            lattice_drafts,
+            cairn_authoring,
+            delivery_observations: options.delivery_observations.clone(),
+            events: EventHub::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// The admitted [`ServiceProfile`] governing this context.
+    #[must_use]
+    pub const fn profile(&self) -> &ServiceProfile {
+        &self.profile
+    }
+
+    /// Shared shutdown flag for cooperative cancellation.
+    #[must_use]
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    fn as_context(&self) -> Context<'_> {
+        Context {
+            profile: &self.profile,
+            credentials: &self.credentials,
+            engine: &self.engine,
+            cobs: &self.cobs,
+            sources: &self.sources,
+            reviews: &self.reviews,
+            work: &self.work,
+            code_review: &self.code_review,
+            inventory: self.inventory.as_deref(),
+            implementation_work: self.implementation_work.as_deref(),
+            campaign_controls: self.campaign_controls.as_ref(),
+            dispatch_recovery: self.dispatch_recovery.as_ref(),
+            native_runtime_evidence: self.native_runtime_evidence.as_ref(),
+            execution_artifacts: self.execution_artifacts.as_ref(),
+            fleet: self.fleet.as_ref(),
+            lattice_sources: self.lattice_sources.as_ref(),
+            lattice_drafts: self.lattice_drafts.as_ref(),
+            cairn_authoring: self.cairn_authoring.as_ref(),
+            delivery_observations: self.delivery_observations.as_deref(),
+            events: Some(&self.events),
+            stop: &self.stop,
+        }
+    }
+
+    fn expected_host(&self) -> &str {
+        self.profile
+            .origin
+            .strip_prefix("https://")
+            .or_else(|| self.profile.origin.strip_prefix("http://"))
+            .unwrap_or("localhost")
+    }
+}
+
+/// Running async HTTP/1.1 + HTTP/2 web service backed by `kiln-http-shell`,
+/// a bounded [`kiln_http_shell::blocking_pool::BlockingPool`] for off-reactor
+/// SQLite/disk work, and a [`kiln_http_shell::watch_hub::WatchHub`] for
+/// lock-free SSE fanout (removing the sync `ACCEPT_INTERVAL` polling loop and
+/// the 64-stream `MAX_SSE_CONNECTIONS` ceiling).
+#[derive(Debug)]
+pub struct AsyncWebServer {
+    local_addr: SocketAddr,
+    handle: Option<kiln_http_shell::async_server::AsyncServerHandle>,
+    pool: kiln_http_shell::blocking_pool::BlockingPool,
+    watch_hub: kiln_http_shell::watch_hub::WatchHub<String>,
+    sse_shutdown_tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl AsyncWebServer {
+    /// Bound socket address of the async HTTP listener.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Number of currently admitted live TCP connections.
+    #[must_use]
+    pub fn active_connections(&self) -> usize {
+        self.handle.as_ref().map_or(
+            0,
+            kiln_http_shell::async_server::AsyncServerHandle::active_connections,
+        )
+    }
+
+    /// Broadcast watch / SSE fanout hub shared across live `/api/events` and
+    /// `/api/fleet/watch` subscribers.
+    #[must_use]
+    pub const fn watch_hub(&self) -> &kiln_http_shell::watch_hub::WatchHub<String> {
+        &self.watch_hub
+    }
+
+    /// Bounded blocking pool isolating synchronous engine and repository I/O
+    /// from Tokio reactor threads.
+    #[must_use]
+    pub const fn blocking_pool(&self) -> &kiln_http_shell::blocking_pool::BlockingPool {
+        &self.pool
+    }
+
+    /// Signal graceful shutdown without waiting for active connections to drain.
+    pub fn trigger_shutdown(&self) {
+        self.watch_hub.close();
+        let _ = self.sse_shutdown_tx.send(true);
+        if let Some(handle) = &self.handle {
+            handle.trigger_shutdown();
+        }
+    }
+
+    /// Stop accepting new connections, close live SSE streams, and gracefully
+    /// drain active HTTP requests up to `AsyncHttpLimits::graceful_shutdown_timeout`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if graceful drain times out or the accept task fails.
+    pub async fn shutdown(mut self) -> Result<(), String> {
+        self.watch_hub.close();
+        let _ = self.sse_shutdown_tx.send(true);
+        let result = match self.handle.take() {
+            Some(handle) => handle
+                .shutdown()
+                .await
+                .map_err(|error| format!("async web server shutdown failed: {error}")),
+            None => Ok(()),
+        };
+        self.pool.close();
+        result
+    }
+}
+
+impl Drop for AsyncWebServer {
+    fn drop(&mut self) {
+        self.watch_hub.close();
+        let _ = self.sse_shutdown_tx.send(true);
+        if let Some(handle) = &self.handle {
+            handle.trigger_shutdown();
+        }
+        self.pool.close();
+    }
+}
+
+/// Start serving `kiln-web-service` asynchronously over HTTP/1.1 + HTTP/2 on
+/// `address` using default `BlockingPoolConfig` and `WatchHubConfig` bounds.
+///
+/// # Errors
+/// Returns a diagnostic if binding `address` or starting the async listener fails.
+// r[impl kiln.transport.async.hyper_shell]
+// r[impl kiln.transport.async.watch_fanout]
+pub async fn serve_async_http(
+    address: SocketAddr,
+    context: Arc<ServiceContext>,
+    limits: kiln_http_shell::async_server::AsyncHttpLimits,
+) -> Result<AsyncWebServer, String> {
+    serve_async_http_with_config(
+        address,
+        context,
+        limits,
+        kiln_http_shell::blocking_pool::BlockingPoolConfig::default(),
+        kiln_http_shell::watch_hub::WatchHubConfig::default(),
+    )
+    .await
+}
+
+/// Start serving `kiln-web-service` asynchronously over HTTP/1.1 + HTTP/2 on
+/// `address` with explicit blocking-pool and watch-hub bounds.
+///
+/// # Errors
+/// Returns a diagnostic if binding `address` or starting the async listener fails.
+// r[impl kiln.transport.async.hyper_shell]
+// r[impl kiln.transport.async.watch_fanout]
+pub async fn serve_async_http_with_config(
+    address: SocketAddr,
+    context: Arc<ServiceContext>,
+    limits: kiln_http_shell::async_server::AsyncHttpLimits,
+    pool_config: kiln_http_shell::blocking_pool::BlockingPoolConfig,
+    watch_config: kiln_http_shell::watch_hub::WatchHubConfig,
+) -> Result<AsyncWebServer, String> {
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|error| format!("cannot listen on {address}: {error}"))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|error| format!("cannot inspect bound address for {address}: {error}"))?;
+
+    let pool = kiln_http_shell::blocking_pool::BlockingPool::with_config(pool_config);
+    let watch_hub = kiln_http_shell::watch_hub::WatchHub::with_config(watch_config);
+    let (sse_shutdown_tx, sse_shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let pool_for_handler = pool.clone();
+    let hub_for_handler = watch_hub.clone();
+
+    let handle = kiln_http_shell::async_server::serve_async(
+        listener,
+        limits,
+        move |http_req: kiln_http_shell::HttpRequest, _peer: SocketAddr| {
+            let context = Arc::clone(&context);
+            let pool = pool_for_handler.clone();
+            let watch_hub = hub_for_handler.clone();
+            let sse_shutdown = sse_shutdown_rx.clone();
+            async move {
+                dispatch_async_web_request(context, pool, watch_hub, sse_shutdown, http_req).await
+            }
+        },
+    )
+    .await
+    .map_err(|error| format!("cannot start async web server on {bound}: {error}"))?;
+
+    Ok(AsyncWebServer {
+        local_addr: handle.local_addr(),
+        handle: Some(handle),
+        pool,
+        watch_hub,
+        sse_shutdown_tx,
+    })
+}
+
+enum AsyncSseRoute {
+    Events,
+    FleetEvents,
+    FleetWatch,
+}
+
+fn classify_async_sse_route(
+    http_req: &kiln_http_shell::HttpRequest,
+    fleet_configured: bool,
+) -> Option<AsyncSseRoute> {
+    if http_req.method != "GET" {
+        return None;
+    }
+    match http_req.path.as_str() {
+        "/api/events" => Some(AsyncSseRoute::Events),
+        "/api/fleet/events" => Some(AsyncSseRoute::FleetEvents),
+        "/api/fleet/watch" => {
+            let wants_sse = http_req.query.as_deref().is_some_and(|raw| {
+                raw.split('&')
+                    .any(|pair| pair.split_once('=') == Some(("format", "sse")))
+            });
+            let wants_json = http_req.query.as_deref().is_some_and(|raw| {
+                raw.split('&')
+                    .any(|pair| pair.split_once('=') == Some(("format", "json")))
+            });
+            if wants_sse || (!wants_json && !fleet_configured) {
+                Some(AsyncSseRoute::FleetWatch)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn shell_request_to_internal(
+    http_req: kiln_http_shell::HttpRequest,
+    context: &ServiceContext,
+) -> Request {
+    let target = match http_req.query {
+        Some(query) => format!("{}?{query}", http_req.path),
+        None => http_req.path,
+    };
+    let mut headers = BTreeMap::new();
+    headers.insert("host".to_owned(), context.expected_host().to_owned());
+    if let Some(auth) = http_req.authorization {
+        headers.insert("authorization".to_owned(), auth);
+    }
+    if http_req.method == "POST" {
+        headers.insert("origin".to_owned(), context.profile.origin.clone());
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+    }
+    Request {
+        method: http_req.method,
+        target,
+        body: http_req.body,
+        headers,
+    }
+}
+
+fn api_response_to_shell(response: ApiResponse) -> kiln_http_shell::HttpResponse {
+    let location = response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+        .map(|(_, value)| value.clone());
+    if response.content_type.starts_with("application/json")
+        && let Ok(value) = serde_json::from_slice(&response.body)
+    {
+        return kiln_http_shell::HttpResponse {
+            status: response.status,
+            body: value,
+            html: None,
+            text: None,
+            sse: None,
+            location,
+        };
+    }
+    let body_text = String::from_utf8_lossy(&response.body).into_owned();
+    if response.content_type.starts_with("text/html") {
+        return kiln_http_shell::HttpResponse {
+            status: response.status,
+            body: serde_json::Value::Null,
+            html: Some(body_text),
+            text: None,
+            sse: None,
+            location,
+        };
+    }
+    if response.content_type.starts_with("text/event-stream") {
+        return kiln_http_shell::HttpResponse {
+            status: response.status,
+            body: serde_json::Value::Null,
+            html: None,
+            text: None,
+            sse: Some(body_text),
+            location,
+        };
+    }
+    kiln_http_shell::HttpResponse {
+        status: response.status,
+        body: serde_json::Value::Null,
+        html: None,
+        text: Some(body_text),
+        sse: None,
+        location,
+    }
+}
+
+async fn dispatch_async_web_request(
+    context: Arc<ServiceContext>,
+    pool: kiln_http_shell::blocking_pool::BlockingPool,
+    watch_hub: kiln_http_shell::watch_hub::WatchHub<String>,
+    sse_shutdown: tokio::sync::watch::Receiver<bool>,
+    http_req: kiln_http_shell::HttpRequest,
+) -> kiln_http_shell::async_server::AsyncHttpResponse {
+    if let Some(sse_route) = classify_async_sse_route(&http_req, context.fleet.is_some()) {
+        return handle_async_sse_route(context, pool, watch_hub, sse_shutdown, http_req, sse_route)
+            .await;
+    }
+
+    let is_read = matches!(http_req.method.as_str(), "GET" | "HEAD");
+    let method_label = http_req.method.clone();
+    let path_label = http_req.path.clone();
+    let is_repo_mutation = !is_read
+        && (path_label == "/api/repositories" || path_label.starts_with("/api/repositories/"));
+    let request = shell_request_to_internal(http_req, &context);
+    let ctx_for_work = Arc::clone(&context);
+
+    let outcome = if is_read {
+        pool.read(move || {
+            route(
+                request,
+                &ctx_for_work.as_context(),
+                &ctx_for_work.repository_catalog,
+            )
+        })
+        .await
+    } else {
+        pool.write(move || {
+            let response = route(
+                request,
+                &ctx_for_work.as_context(),
+                &ctx_for_work.repository_catalog,
+            );
+            if (200..300).contains(&response.status) {
+                if is_repo_mutation {
+                    let version = ctx_for_work.repository_catalog.catalog_digest();
+                    let payload = serde_json::json!({
+                        "invalidated": true,
+                        "version": version,
+                    })
+                    .to_string()
+                    .into_bytes();
+                    ctx_for_work.events.publish_repositories(version, payload);
+                }
+                ctx_for_work.events.wake_watcher();
+            }
+            response
+        })
+        .await
+    };
+
+    match outcome {
+        Ok(response) => {
+            if !is_read
+                && (200..300).contains(&response.status)
+                && watch_hub.active_subscribers() > 0
+            {
+                let payload = serde_json::json!({
+                    "method": method_label,
+                    "path": path_label,
+                    "status": response.status,
+                })
+                .to_string();
+                let _ = watch_hub.publish(payload);
+            }
+            kiln_http_shell::async_server::AsyncHttpResponse::Buffered(api_response_to_shell(
+                response,
+            ))
+        }
+        Err(pool_error) => kiln_http_shell::async_server::AsyncHttpResponse::Buffered(
+            pool_error.into_http_response(),
+        ),
+    }
+}
+
+struct AsyncSseReady {
+    ready_payload: String,
+    event_name: &'static str,
+}
+
+async fn handle_async_sse_route(
+    context: Arc<ServiceContext>,
+    pool: kiln_http_shell::blocking_pool::BlockingPool,
+    watch_hub: kiln_http_shell::watch_hub::WatchHub<String>,
+    sse_shutdown: tokio::sync::watch::Receiver<bool>,
+    http_req: kiln_http_shell::HttpRequest,
+    sse_route: AsyncSseRoute,
+) -> kiln_http_shell::async_server::AsyncHttpResponse {
+    let request = shell_request_to_internal(http_req, &context);
+    let ctx_for_auth = Arc::clone(&context);
+
+    let admitted = match pool
+        .read(move || admit_async_sse(&request, &ctx_for_auth, sse_route))
+        .await
+    {
+        Ok(result) => result,
+        Err(pool_error) => {
+            return kiln_http_shell::async_server::AsyncHttpResponse::Buffered(
+                pool_error.into_http_response(),
+            );
+        }
+    };
+
+    let ready = match admitted {
+        Ok(ready) => ready,
+        Err(response) => {
+            return kiln_http_shell::async_server::AsyncHttpResponse::Buffered(
+                api_response_to_shell(response),
+            );
+        }
+    };
+
+    let mut subscription = match watch_hub.subscribe() {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            return kiln_http_shell::async_server::AsyncHttpResponse::Buffered(
+                error.into_http_response(),
+            );
+        }
+    };
+
+    let (sender, stream_handle) =
+        kiln_http_shell::async_server::SseStreamHandle::channel(ASYNC_SSE_STREAM_CHANNEL_CAPACITY);
+    tokio::spawn(async move {
+        if sender
+            .send_event(Some("ready"), &ready.ready_payload)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut shutdown = sse_shutdown;
+        let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let _ = keepalive.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = async {
+                    let _ = shutdown.wait_for(|shutting_down| *shutting_down).await;
+                } => break,
+                item = subscription.recv() => {
+                    match item {
+                        Some(kiln_http_shell::watch_hub::WatchItem::Event(payload)) => {
+                            if sender
+                                .send_event(Some(ready.event_name), &payload)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Some(kiln_http_shell::watch_hub::WatchItem::ResyncRequired { lagged_count }) => {
+                            let resync = serde_json::json!({
+                                "code": "resync_required",
+                                "lagged_count": lagged_count,
+                            })
+                            .to_string();
+                            let _ = sender.send_event(Some("resync_required"), &resync).await;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if sender.send_event(Some("keepalive"), "{}").await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    kiln_http_shell::async_server::AsyncHttpResponse::SseStream(stream_handle)
+}
+
+fn admit_async_sse(
+    request: &Request,
+    context: &ServiceContext,
+    sse_route: AsyncSseRoute,
+) -> Result<AsyncSseReady, ApiResponse> {
+    let ctx = context.as_context();
+    let principal = match authenticate_http(request, &ctx) {
+        Ok(Some(principal)) => principal,
+        Ok(None) => return Err(error_response(401, "unauthorized")),
+        Err(response) => return Err(response),
+    };
+    if principal.role == crate::engine::Role::Worker {
+        let code = match sse_route {
+            AsyncSseRoute::Events => "events_forbidden",
+            AsyncSseRoute::FleetEvents | AsyncSseRoute::FleetWatch => "fleet_read_only",
+        };
+        return Err(denied(request, &ctx, Some(&principal), 403, code));
+    }
+    if let Err((status, code)) = api_admission(request, &ctx.profile.origin, Some(&principal)) {
+        return Err(denied(request, &ctx, Some(&principal), status, code));
+    }
+    let (ci_version, fleet_version) =
+        context
+            .events
+            .state
+            .lock()
+            .ok()
+            .map_or((0_u64, None), |state| {
+                (
+                    state.ci_version,
+                    state.fleet.as_ref().and_then(|fleet| fleet.version.clone()),
+                )
+            });
+    match sse_route {
+        AsyncSseRoute::Events => {
+            let Ok([ci, fleet, cairn, attention]) = parse_channels(&request.target) else {
+                return Err(error_response(400, "events_query_invalid"));
+            };
+            let channel_names: Vec<&'static str> = [
+                ci.then_some("ci"),
+                fleet.then_some("fleet"),
+                cairn.then_some("cairn"),
+                attention.then_some("attention"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let ready_payload = serde_json::json!({
+                "schema": EVENT_HUB_SCHEMA,
+                "channels": channel_names,
+                "fleet_configured": context.fleet.is_some(),
+                "cairn_configured": context.implementation_work.is_some(),
+                "ci_version": ci_version,
+                "fleet_version": fleet_version,
+            })
+            .to_string();
+            Ok(AsyncSseReady {
+                ready_payload,
+                event_name: "event",
+            })
+        }
+        AsyncSseRoute::FleetEvents => {
+            let Ok(after) = event_after(&request.target) else {
+                return Err(error_response(400, "fleet_after_invalid"));
+            };
+            let ready_payload = serde_json::json!({
+                "schema": EVENT_HUB_SCHEMA,
+                "channels": ["fleet"],
+                "after": after,
+                "fleet_configured": context.fleet.is_some(),
+                "fleet_version": fleet_version,
+            })
+            .to_string();
+            Ok(AsyncSseReady {
+                ready_payload,
+                event_name: "snapshot",
+            })
+        }
+        AsyncSseRoute::FleetWatch => {
+            let Some(upstream) = crate::fleet::upstream_path(&request.method, &request.target)
+            else {
+                return Err(error_response(404, "fleet_route_denied"));
+            };
+            let ready_payload = serde_json::json!({
+                "schema": EVENT_HUB_SCHEMA,
+                "route": upstream,
+                "fleet_configured": context.fleet.is_some(),
+                "fleet_version": fleet_version,
+            })
+            .to_string();
+            Ok(AsyncSseReady {
+                ready_payload,
+                event_name: "watch",
+            })
+        }
+    }
 }
 
 type ExactRuntimeQuery = (

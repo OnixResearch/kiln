@@ -665,7 +665,7 @@ pub const FLEET_RPC_REGISTRY: &[FleetRpcSpec] = &[
         "fleet.swarms.watchdog",
         HttpMethod::Post,
         "/v1/swarms/{id}/watchdog",
-        AccessTier::OperatorWrite,
+        AccessTier::PeerWrite,
         Some("swarm watchdog"),
         Some("kiln_swarm_watchdog"),
         WebProxyPolicy::Denied,

@@ -7,8 +7,8 @@
 ## Phase 2: SSE Watch Endpoint & Client Consumers
 
 - [x] [serial] Expose `GET /v1/watch?since=<rv>` in `kiln-fleet` and proxy through `kiln-web-service` `/api/events` with periodic `Bookmark` frames and HTTP `410` handling. r[kiln.fleet.watch.resume] r[kiln.fleet.watch.too_old]
-- [ ] [parallel] Update `kiln-cockpit-gui` and `kiln cockpit` TUI to apply incremental deltas and reconnect from the last `Bookmark` `rv` (falling back to full list on `410`). r[kiln.fleet.watch.monotonic]
+- [x] [parallel] Update `kiln-cockpit-gui` and `kiln cockpit` TUI to apply incremental deltas and reconnect from the last `Bookmark` `rv` (falling back to full list on `410`). r[kiln.fleet.watch.monotonic]
 
 ## Phase 3: Verification
 
-- [ ] [serial] Run `cargo test -p onix-kiln-core --lib fleet::`, `cargo test -p kiln-fleet`, `cargo test -p kiln-web-service`, and `kiln-cockpit-gui` unit tests. r[kiln.fleet.admission.pipeline]
+- [x] [serial] Run `cargo test -p onix-kiln-core --lib fleet::`, `cargo test -p kiln-fleet`, `cargo test -p kiln-web-service`, and `kiln-cockpit-gui` unit tests. r[kiln.fleet.admission.pipeline]

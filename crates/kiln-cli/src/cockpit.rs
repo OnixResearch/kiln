@@ -12,7 +12,7 @@
 //! Pure core state transitions and frame/protocol builders live separately from
 //! the thin imperative HTTP + `crossterm` shell.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -30,9 +30,9 @@ use crossterm::terminal::{
 };
 pub use kiln_ui_core::fleet_snapshot::{
     ClaimSnapshot as ClaimRow, CockpitSection as CockpitView, CockpitSnapshot,
-    MachineSnapshot as MachineRow, PaneSnapshot as PaneRow, WorkSnapshot as WorkRow,
-    parse_claims_json, parse_dispatch_state_json, parse_machines_json,
-    parse_unified_snapshot_json, parse_watch_json, parse_windows_json, parse_work_json,
+    FinalizerSnapshot as FinalizerRow, MachineSnapshot as MachineRow, PaneSnapshot as PaneRow,
+    WorkSnapshot as WorkRow, parse_claims_json, parse_dispatch_state_json, parse_machines_json,
+    parse_unified_snapshot_json, parse_windows_json, parse_work_json,
 };
 use kiln_ui_core::safety::CONTROL_FRESHNESS_MS;
 use kiln_ui_core::terminal_protocol::{
@@ -48,6 +48,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const CLAIM_RENEW_MINUTES: u64 = 30;
 const GAUGE_WIDTH: usize = 10;
+const MAX_CONDITIONS_SUMMARY: usize = 8;
+const MAX_WATCH_EVENTS_PER_BATCH: usize = 512;
+const SHORT_REV_CHARS: usize = 8;
 
 pub const USAGE: &str = "\
 usage: kiln cockpit [options]
@@ -157,6 +160,57 @@ enum PendingConfirm {
     },
 }
 
+/// One typed machine condition extracted from `/v1/snapshot` or `/v1/machines/drift`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MachineConditionSummary {
+    pub kind: String,
+    pub status: String,
+    pub reason: String,
+}
+
+/// Per-machine drift detail and condition summary displayed in `kiln cockpit`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MachineDriftSummary {
+    pub drift_state: Option<String>,
+    pub detail: Option<String>,
+    pub conditions: Vec<MachineConditionSummary>,
+}
+
+/// One typed watch frame parsed from `GET /v1/watch?since=<rv>`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WatchEventFrame {
+    pub rv: u64,
+    pub kind: String,
+    pub resource: String,
+    pub key: String,
+    pub payload_json: Option<String>,
+}
+
+/// Parsed response from `GET /v1/watch?since=<rv>`, preserving `Bookmark` `rv`
+/// and `410 Gone` (`resync_required`) responses.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WatchPollBatch {
+    pub head_rv: u64,
+    pub bookmark_rv: u64,
+    pub events: Vec<WatchEventFrame>,
+    pub resync_required: bool,
+}
+
+/// Outcome of applying a [`WatchPollBatch`] incrementally to the local cockpit snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeltaApplyOutcome {
+    /// Every event (and any `Bookmark` cursor update) was applied incrementally;
+    /// callers should reconnect from `cursor_rv` without a full snapshot refetch.
+    Applied {
+        cursor_rv: u64,
+        deltas_applied: usize,
+        bookmark_updated: bool,
+    },
+    /// Watch cursor was evicted (`410 Gone`), regressed, or an event requires a
+    /// full `/v1/snapshot` reload.
+    FullResyncRequired { reason: String },
+}
+
 /// Pure UI state for the native terminal cockpit.
 #[derive(Clone, Debug)]
 struct CockpitUiState {
@@ -172,6 +226,8 @@ struct CockpitUiState {
     pane_preview: Option<String>,
     pane_osc_summary: Option<String>,
     snapshot: CockpitSnapshot,
+    machine_drift: BTreeMap<String, MachineDriftSummary>,
+    last_bookmark_rv: u64,
     active_alert_ids: BTreeSet<String>,
 }
 
@@ -193,6 +249,8 @@ impl CockpitUiState {
                 dispatch_state: "connecting".to_owned(),
                 ..CockpitSnapshot::default()
             },
+            machine_drift: BTreeMap::new(),
+            last_bookmark_rv: 0,
             active_alert_ids: BTreeSet::new(),
         }
     }
@@ -494,6 +552,524 @@ pub fn run_repo_egglog_check(root: &Path) -> String {
         .to_owned()
 }
 
+fn clean_inline_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn short_rev(rev: &str) -> String {
+    rev.chars()
+        .filter(|ch| !ch.is_control())
+        .take(SHORT_REV_CHARS)
+        .collect()
+}
+
+/// Pure parser extracting per-machine drift detail and typed conditions from one
+/// `/v1/snapshot` `drift.<host>` entry or `/v1/machines/drift` report entry.
+#[must_use]
+pub fn parse_machine_drift_entry(entry: &Value) -> Option<MachineDriftSummary> {
+    if !entry.is_object() {
+        return None;
+    }
+    let drift_obj = entry.get("drift").and_then(Value::as_object);
+    let drift_state = drift_obj
+        .and_then(|d| d.get("state"))
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty());
+
+    let detail = match (drift_state.as_deref(), drift_obj) {
+        (Some("in_sync"), Some(d)) => {
+            let rev = d.get("rev").and_then(Value::as_str).map(short_rev);
+            let generation = d.get("generation").and_then(Value::as_u64);
+            match (rev, generation) {
+                (Some(r), Some(g)) if !r.is_empty() => Some(format!("rev {r} gen {g}")),
+                (Some(r), None) if !r.is_empty() => Some(format!("rev {r}")),
+                _ => None,
+            }
+        }
+        (Some("drifted"), Some(d)) => {
+            let exp_rev = d
+                .get("expected_rev")
+                .and_then(Value::as_str)
+                .map(short_rev)
+                .filter(|s| !s.is_empty());
+            let obs_rev = d
+                .get("observed_rev")
+                .and_then(Value::as_str)
+                .map(short_rev)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "none".to_owned());
+            let exp_gen = d.get("expected_generation").and_then(Value::as_u64);
+            let obs_gen = d.get("observed_generation").and_then(Value::as_u64);
+            match (exp_rev, obs_gen, exp_gen) {
+                (Some(exp), Some(og), Some(eg)) => {
+                    Some(format!("rev {obs_rev}->{exp} gen {og}/{eg}"))
+                }
+                (Some(exp), _, _) => Some(format!("rev {obs_rev}->{exp}")),
+                (None, Some(og), Some(eg)) => Some(format!("gen {og}/{eg}")),
+                _ => None,
+            }
+        }
+        (Some("degraded" | "unknown"), Some(d)) => d
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(clean_inline_text)
+            .filter(|s| !s.is_empty()),
+        _ => None,
+    };
+
+    let conditions: Vec<MachineConditionSummary> = entry
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .take(MAX_CONDITIONS_SUMMARY)
+                .filter_map(|cond| {
+                    let obj = cond.as_object()?;
+                    let kind = obj
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(clean_inline_text)
+                        .filter(|s| !s.is_empty())?;
+                    let status = obj
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(clean_inline_text)
+                        .filter(|s| !s.is_empty())?;
+                    let reason = obj
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(clean_inline_text)
+                        .unwrap_or_default();
+                    Some(MachineConditionSummary {
+                        kind,
+                        status,
+                        reason,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if drift_state.is_none() && detail.is_none() && conditions.is_empty() {
+        return None;
+    }
+
+    Some(MachineDriftSummary {
+        drift_state,
+        detail,
+        conditions,
+    })
+}
+
+/// Pure parser extracting all per-machine drift & condition summaries from either
+/// `/v1/snapshot` (`{"drift": {...}}`) or `/v1/machines/drift` (`{"machines": {...}}`).
+#[must_use]
+pub fn parse_drift_summaries_json(raw: &str) -> BTreeMap<String, MachineDriftSummary> {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return BTreeMap::new();
+    };
+    let map = value
+        .get("drift")
+        .and_then(Value::as_object)
+        .or_else(|| value.get("machines").and_then(Value::as_object));
+    let Some(entries) = map else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for (machine, entry) in entries {
+        if let Some(summary) = parse_machine_drift_entry(entry) {
+            out.insert(machine.clone(), summary);
+        }
+    }
+    out
+}
+
+/// Pure formatter rendering compact single-line condition flags for a machine row
+/// (e.g., `ready=T synced=F`).
+#[must_use]
+pub fn format_machine_conditions_compact(summary: &MachineDriftSummary) -> String {
+    if summary.conditions.is_empty() {
+        return String::new();
+    }
+    summary
+        .conditions
+        .iter()
+        .map(|cond| {
+            let short_status = match cond.status.as_str() {
+                "true" => "T",
+                "false" => "F",
+                "unknown" => "?",
+                other => other,
+            };
+            format!("{}={short_status}", cond.kind)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Pure formatter rendering a human-readable machine drift and condition summary.
+#[must_use]
+pub fn format_machine_conditions_summary(summary: &MachineDriftSummary) -> String {
+    let mut parts = Vec::new();
+    if !summary.conditions.is_empty() {
+        let cond_text = summary
+            .conditions
+            .iter()
+            .map(|cond| {
+                let show_reason =
+                    !cond.reason.is_empty() && (cond.status != "true" || cond.kind == "degraded");
+                if show_reason {
+                    format!("{}={}({})", cond.kind, cond.status, cond.reason)
+                } else {
+                    format!("{}={}", cond.kind, cond.status)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("cond: {cond_text}"));
+    }
+    if let Some(detail) = summary.detail.as_deref()
+        && !detail.is_empty()
+    {
+        parts.push(detail.to_owned());
+    }
+    parts.join(" · ")
+}
+
+/// Pure parser for `GET /v1/watch?since=<rv>` JSON responses, capturing typed
+/// delta frames (with `payload_json`), `Bookmark` `rv` cursors, and `410` `resync_required`.
+#[must_use]
+pub fn parse_watch_poll_batch(raw: &str) -> Option<WatchPollBatch> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    if value.get("code").and_then(Value::as_str) == Some("resync_required") {
+        let head_rv = value
+            .get("current_head_rv")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        return Some(WatchPollBatch {
+            head_rv,
+            bookmark_rv: 0,
+            events: Vec::new(),
+            resync_required: true,
+        });
+    }
+    let head_rv = value.get("head_rv").and_then(Value::as_u64)?;
+    let mut bookmark_rv = value
+        .pointer("/bookmark/rv")
+        .and_then(Value::as_u64)
+        .unwrap_or(head_rv);
+    let mut events = Vec::new();
+    if let Some(raw_events) = value.get("events") {
+        let arr = raw_events.as_array()?;
+        if arr.len() > MAX_WATCH_EVENTS_PER_BATCH {
+            return None;
+        }
+        for item in arr {
+            let rv = item.get("rv").and_then(Value::as_u64)?;
+            let kind = item.get("kind").and_then(Value::as_str)?.to_owned();
+            let resource = item.get("resource").and_then(Value::as_str)?.to_owned();
+            let key = item.get("key").and_then(Value::as_str)?.to_owned();
+            let payload_json = match item.get("payload_json") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return None,
+            };
+            if kind == "bookmark" || resource == "bookmark" {
+                bookmark_rv = bookmark_rv.max(rv);
+            }
+            events.push(WatchEventFrame {
+                rv,
+                kind,
+                resource,
+                key,
+                payload_json,
+            });
+        }
+    }
+    Some(WatchPollBatch {
+        head_rv,
+        bookmark_rv,
+        events,
+        resync_required: false,
+    })
+}
+
+fn parse_claim_row_from_value(value: &Value, fallback_key: &str) -> Option<ClaimRow> {
+    if !value.is_object() {
+        return None;
+    }
+    let identity = value
+        .get("identity")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_key)
+        .to_owned();
+    if identity.is_empty() {
+        return None;
+    }
+    let scope = value
+        .pointer("/scope/target/repository")
+        .or_else(|| value.pointer("/scope/target/machine"))
+        .and_then(Value::as_str)
+        .unwrap_or("scope")
+        .to_owned();
+    let tool = value
+        .pointer("/holder/tool")
+        .and_then(Value::as_str)
+        .unwrap_or("agent");
+    let host = value
+        .pointer("/holder/host")
+        .and_then(Value::as_str)
+        .unwrap_or("host");
+    let fence = value.get("fence").and_then(Value::as_u64).unwrap_or(0);
+    let purpose = value
+        .get("purpose")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Some(ClaimRow {
+        identity,
+        scope,
+        holder: format!("{tool}@{host}"),
+        fence,
+        purpose,
+    })
+}
+
+fn parse_finalizer_row_from_value(attempt: &str, value: &Value) -> Option<FinalizerRow> {
+    let phase_obj = value.get("phase")?;
+    let phase = phase_obj
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let pending_count = value
+        .get("pending")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let stuck_key = phase_obj
+        .get("stuck_key")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let last_error = phase_obj
+        .get("last_error")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Some(FinalizerRow {
+        attempt: attempt.to_owned(),
+        phase,
+        pending_count,
+        stuck_key,
+        last_error,
+    })
+}
+
+fn apply_claim_delta(snapshot: &mut CockpitSnapshot, ev: &WatchEventFrame) -> Result<(), String> {
+    match ev.kind.as_str() {
+        "deleted" => {
+            snapshot.claims.retain(|c| c.identity != ev.key);
+            Ok(())
+        }
+        "added" | "modified" => {
+            let raw = ev
+                .payload_json
+                .as_deref()
+                .ok_or_else(|| "claim delta missing payload_json".to_owned())?;
+            let val: Value = serde_json::from_str(raw)
+                .map_err(|_| "claim delta invalid payload_json".to_owned())?;
+            let row = parse_claim_row_from_value(&val, &ev.key)
+                .ok_or_else(|| "claim delta malformed".to_owned())?;
+            if let Some(existing) = snapshot
+                .claims
+                .iter_mut()
+                .find(|c| c.identity == row.identity)
+            {
+                *existing = row;
+            } else {
+                snapshot.claims.push(row);
+            }
+            Ok(())
+        }
+        other => Err(format!("unsupported claim watch kind '{other}'")),
+    }
+}
+
+fn apply_machine_drift_delta(
+    snapshot: &mut CockpitSnapshot,
+    drift_map: &mut BTreeMap<String, MachineDriftSummary>,
+    ev: &WatchEventFrame,
+) -> Result<(), String> {
+    let raw = ev
+        .payload_json
+        .as_deref()
+        .ok_or_else(|| "machine_drift delta missing payload_json".to_owned())?;
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|_| "machine_drift delta invalid payload_json".to_owned())?;
+    if val.get("drift").is_none() {
+        return Err(
+            "machine spec changed; full resync required for drift classification".to_owned(),
+        );
+    }
+    let summary = parse_machine_drift_entry(&val)
+        .ok_or_else(|| "machine_drift delta malformed".to_owned())?;
+    let machine = snapshot
+        .machines
+        .iter_mut()
+        .find(|m| m.name == ev.key)
+        .ok_or_else(|| format!("unknown machine '{}' in drift delta", ev.key))?;
+    machine.drift_state.clone_from(&summary.drift_state);
+    drift_map.insert(ev.key.clone(), summary);
+    Ok(())
+}
+
+fn apply_machine_scheduling_delta(
+    snapshot: &mut CockpitSnapshot,
+    ev: &WatchEventFrame,
+) -> Result<(), String> {
+    let raw = ev
+        .payload_json
+        .as_deref()
+        .ok_or_else(|| "machine_scheduling delta missing payload_json".to_owned())?;
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|_| "machine_scheduling delta invalid payload_json".to_owned())?;
+    let machine = snapshot
+        .machines
+        .iter_mut()
+        .find(|m| m.name == ev.key)
+        .ok_or_else(|| format!("unknown machine '{}' in scheduling delta", ev.key))?;
+    if val.as_str() == Some("Active") {
+        machine.cordon_reason = None;
+        return Ok(());
+    }
+    if let Some(reason) = val.pointer("/Cordoned/reason").and_then(Value::as_str) {
+        machine.cordon_reason = Some(clean_inline_text(reason));
+        return Ok(());
+    }
+    if let Some(taints) = val.as_array() {
+        machine.taint_count = taints.len();
+        return Ok(());
+    }
+    Err("unrecognized machine_scheduling payload".to_owned())
+}
+
+fn apply_finalizer_delta(
+    snapshot: &mut CockpitSnapshot,
+    ev: &WatchEventFrame,
+) -> Result<(), String> {
+    match ev.kind.as_str() {
+        "deleted" => {
+            snapshot.finalizers.retain(|f| f.attempt != ev.key);
+            Ok(())
+        }
+        "added" | "modified" => {
+            let raw = ev
+                .payload_json
+                .as_deref()
+                .ok_or_else(|| "finalizer delta missing payload_json".to_owned())?;
+            let val: Value = serde_json::from_str(raw)
+                .map_err(|_| "finalizer delta invalid payload_json".to_owned())?;
+            let row = parse_finalizer_row_from_value(&ev.key, &val)
+                .ok_or_else(|| "finalizer delta malformed".to_owned())?;
+            if let Some(existing) = snapshot
+                .finalizers
+                .iter_mut()
+                .find(|f| f.attempt == row.attempt)
+            {
+                *existing = row;
+            } else {
+                snapshot.finalizers.push(row);
+            }
+            Ok(())
+        }
+        other => Err(format!("unsupported finalizer watch kind '{other}'")),
+    }
+}
+
+/// Pure, atomic incremental watch-delta applier for `kiln cockpit`.
+///
+/// Applies supported deltas (`claim`, `machine_drift`, `machine_scheduling`,
+/// `finalizer`, `disruption_budget`) and advances the `Bookmark` `rv` cursor
+/// without re-fetching `/v1/snapshot`. Leaves `snapshot` and `drift_map`
+/// untouched and returns [`DeltaApplyOutcome::FullResyncRequired`] on `410`
+/// `resync_required`, RV regression/reordering, or events requiring full resync.
+#[must_use]
+pub fn apply_watch_batch(
+    snapshot: &mut CockpitSnapshot,
+    drift_map: &mut BTreeMap<String, MachineDriftSummary>,
+    last_bookmark_rv: u64,
+    batch: &WatchPollBatch,
+    observed_at_ms: u64,
+) -> DeltaApplyOutcome {
+    if batch.resync_required {
+        return DeltaApplyOutcome::FullResyncRequired {
+            reason: "410 resync_required".to_owned(),
+        };
+    }
+    if batch.head_rv < last_bookmark_rv {
+        return DeltaApplyOutcome::FullResyncRequired {
+            reason: format!(
+                "watch head_rv {} regressed below bookmark rv {}",
+                batch.head_rv, last_bookmark_rv
+            ),
+        };
+    }
+
+    let mut next_snapshot = snapshot.clone();
+    let mut next_drift = drift_map.clone();
+    let mut cursor_rv = last_bookmark_rv;
+    let mut deltas_applied = 0usize;
+    let mut bookmark_updated = false;
+
+    for ev in &batch.events {
+        if ev.rv < cursor_rv {
+            return DeltaApplyOutcome::FullResyncRequired {
+                reason: format!("non-monotonic watch event rv {} < {}", ev.rv, cursor_rv),
+            };
+        }
+        if ev.kind == "bookmark" || ev.resource == "bookmark" {
+            if ev.rv > cursor_rv {
+                cursor_rv = ev.rv;
+                bookmark_updated = true;
+            }
+            continue;
+        }
+        let step = match ev.resource.as_str() {
+            "claim" => apply_claim_delta(&mut next_snapshot, ev),
+            "machine_drift" => apply_machine_drift_delta(&mut next_snapshot, &mut next_drift, ev),
+            "machine_scheduling" => apply_machine_scheduling_delta(&mut next_snapshot, ev),
+            "finalizer" => apply_finalizer_delta(&mut next_snapshot, ev),
+            "disruption_budget" => Ok(()),
+            other => Err(format!("watch resource '{other}' requires full resync")),
+        };
+        if let Err(reason) = step {
+            return DeltaApplyOutcome::FullResyncRequired { reason };
+        }
+        cursor_rv = cursor_rv.max(ev.rv);
+        deltas_applied = deltas_applied.saturating_add(1);
+    }
+
+    let next_bookmark_rv = cursor_rv.max(batch.bookmark_rv).max(batch.head_rv);
+    if next_bookmark_rv > last_bookmark_rv {
+        bookmark_updated = true;
+    }
+    next_snapshot.head_rv = next_bookmark_rv;
+    next_snapshot.observed_at_ms = observed_at_ms;
+    next_snapshot.error = None;
+    *snapshot = next_snapshot;
+    *drift_map = next_drift;
+
+    DeltaApplyOutcome::Applied {
+        cursor_rv: next_bookmark_rv,
+        deltas_applied,
+        bookmark_updated,
+    }
+}
+
 /// Entrypoint for `kiln cockpit`.
 pub fn run(arguments: impl Iterator<Item = String>) -> i32 {
     let options = match parse_options(arguments) {
@@ -519,8 +1095,11 @@ pub fn run(arguments: impl Iterator<Item = String>) -> i32 {
     let url = options.url.unwrap_or_else(|| resolve_default_url(&client));
 
     if options.once || !io::stdout().is_terminal() {
-        let snap = fetch_snapshot(&client, &url);
-        print!("{}", format_plain_snapshot(&url, &snap));
+        let (snap, drift_map) = fetch_snapshot_bundle(&client, &url);
+        print!(
+            "{}",
+            format_plain_snapshot_with_drift(&url, &snap, &drift_map)
+        );
         return i32::from(snap.error.is_some());
     }
 
@@ -565,13 +1144,24 @@ fn fetch_text(client: &ureq::Agent, url: &str) -> Result<String, String> {
         .map_err(|err| format!("decode {url}: {err}"))
 }
 
-fn fetch_snapshot(client: &ureq::Agent, base_url: &str) -> CockpitSnapshot {
+fn fetch_snapshot_bundle(
+    client: &ureq::Agent,
+    base_url: &str,
+) -> (CockpitSnapshot, BTreeMap<String, MachineDriftSummary>) {
     let prefix = api_prefix(base_url);
     let now_ms = unix_now_ms();
     // Fast path: fetch the unified `/v1/snapshot` in ONE HTTP round-trip.
     if let Ok(snap_raw) = fetch_text(client, &format!("{base_url}{prefix}/snapshot"))
         && let Some(mut snap) = parse_unified_snapshot_json(&snap_raw, now_ms)
     {
+        let drift_map = parse_drift_summaries_json(&snap_raw);
+        for m in &mut snap.machines {
+            if m.drift_state.is_none()
+                && let Some(summary) = drift_map.get(&m.name)
+            {
+                m.drift_state.clone_from(&summary.drift_state);
+            }
+        }
         for m in &snap.machines {
             if m.health == "available"
                 && let Ok(win_raw) = fetch_text(
@@ -587,25 +1177,33 @@ fn fetch_snapshot(client: &ureq::Agent, base_url: &str) -> CockpitSnapshot {
         {
             snap.dispatch_state = ds;
         }
-        return snap;
+        return (snap, drift_map);
     }
 
     let machines_res = fetch_text(client, &format!("{base_url}{prefix}/machines"));
     let claims_res = fetch_text(client, &format!("{base_url}{prefix}/claims"));
     let work_res = fetch_text(client, &format!("{base_url}{prefix}/work"));
     let dispatch_res = fetch_text(client, &format!("{base_url}{prefix}/dispatch/status"));
+    let drift_map = fetch_text(client, &format!("{base_url}{prefix}/machines/drift"))
+        .ok()
+        .map(|raw| parse_drift_summaries_json(&raw))
+        .unwrap_or_default();
 
     match machines_res {
         Ok(machines_raw) => {
-            let machines = parse_machines_json(&machines_raw);
+            let mut machines = parse_machines_json(&machines_raw);
+            for m in &mut machines {
+                if m.drift_state.is_none()
+                    && let Some(summary) = drift_map.get(&m.name)
+                {
+                    m.drift_state.clone_from(&summary.drift_state);
+                }
+            }
             let claims = claims_res
                 .as_deref()
                 .map(parse_claims_json)
                 .unwrap_or_default();
-            let work = work_res
-                .as_deref()
-                .map(parse_work_json)
-                .unwrap_or_default();
+            let work = work_res.as_deref().map(parse_work_json).unwrap_or_default();
             let mut panes = Vec::new();
             for m in &machines {
                 if m.health == "available"
@@ -621,50 +1219,59 @@ fn fetch_snapshot(client: &ureq::Agent, base_url: &str) -> CockpitSnapshot {
                 .ok()
                 .and_then(|raw| parse_dispatch_state_json(&raw))
                 .unwrap_or_else(|| "unknown".to_owned());
+            (
+                CockpitSnapshot {
+                    machines,
+                    claims,
+                    work,
+                    panes,
+                    dispatch_state,
+                    error: None,
+                    observed_at_ms: now_ms,
+                    head_rv: 0,
+                    finalizers: Vec::new(),
+                },
+                drift_map,
+            )
+        }
+        Err(err) => (
             CockpitSnapshot {
-                machines,
-                claims,
-                work,
-                panes,
-                dispatch_state,
-                error: None,
-                observed_at_ms: now_ms,
+                machines: Vec::new(),
+                claims: Vec::new(),
+                work: Vec::new(),
+                panes: Vec::new(),
+                dispatch_state: "unreachable".to_owned(),
+                error: Some(err),
+                observed_at_ms: 0,
                 head_rv: 0,
                 finalizers: Vec::new(),
-            }
-        }
-        Err(err) => CockpitSnapshot {
-            machines: Vec::new(),
-            claims: Vec::new(),
-            work: Vec::new(),
-            panes: Vec::new(),
-            dispatch_state: "unreachable".to_owned(),
-            error: Some(err),
-            observed_at_ms: 0,
-            head_rv: 0,
-            finalizers: Vec::new(),
-        },
+            },
+            BTreeMap::new(),
+        ),
     }
 }
 
-/// Probe `/v1/watch?since=<rv>` so idle ticks avoid full snapshot reloads.
-/// Returns `true` when a full refresh is needed (events arrived, `410` resync, or watch unsupported).
-fn watch_needs_refresh(client: &ureq::Agent, base_url: &str, current_rv: u64) -> bool {
-    if current_rv == 0 {
-        return true;
-    }
+enum WatchHttpOutcome {
+    Batch(WatchPollBatch),
+    GoneResync,
+    Error,
+}
+
+/// Poll `GET {prefix}/watch?since=<rv>`, preserving incremental delta frames,
+/// `Bookmark` `rv` cursors, and `410 Gone` full-resync responses.
+fn poll_watch_batch(client: &ureq::Agent, base_url: &str, since_rv: u64) -> WatchHttpOutcome {
     let prefix = api_prefix(base_url);
-    let url = format!("{base_url}{prefix}/watch?since={current_rv}");
+    let url = format!("{base_url}{prefix}/watch?since={since_rv}");
     match client.get(&url).call() {
         Ok(resp) => match resp.into_string() {
-            Ok(raw) => match parse_watch_json(&raw) {
-                Some(batch) => batch.resync_required || !batch.events.is_empty(),
-                None => true,
+            Ok(raw) => match parse_watch_poll_batch(&raw) {
+                Some(batch) => WatchHttpOutcome::Batch(batch),
+                None => WatchHttpOutcome::Error,
             },
-            Err(_) => true,
+            Err(_) => WatchHttpOutcome::Error,
         },
-        Err(ureq::Error::Status(410, _)) => true,
-        Err(_) => true,
+        Err(ureq::Error::Status(410 | 400, _)) => WatchHttpOutcome::GoneResync,
+        Err(_) => WatchHttpOutcome::Error,
     }
 }
 
@@ -709,7 +1316,16 @@ fn format_machine_badges(m: &MachineRow) -> String {
     }
 }
 
+#[cfg(test)]
 fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
+    format_plain_snapshot_with_drift(url, snap, &BTreeMap::new())
+}
+
+fn format_plain_snapshot_with_drift(
+    url: &str,
+    snap: &CockpitSnapshot,
+    drift_map: &BTreeMap<String, MachineDriftSummary>,
+) -> String {
     let mut out = String::new();
     let active_finalizers = snap
         .finalizers
@@ -761,6 +1377,12 @@ fn format_plain_snapshot(url: &str, snap: &CockpitSnapshot) -> String {
             "  - {:<18} {:<11} {}{}\n",
             m.name, state, pressure, badges
         ));
+        if let Some(summary) = drift_map.get(&m.name) {
+            let cond_summary = format_machine_conditions_summary(summary);
+            if !cond_summary.is_empty() {
+                out.push_str(&format!("      drift: {cond_summary}\n"));
+            }
+        }
     }
     let stuck_or_active: Vec<_> = snap
         .finalizers
@@ -852,6 +1474,7 @@ fn run_interactive(
     let mut last_poll = Instant::now()
         .checked_sub(POLL_INTERVAL)
         .unwrap_or_else(Instant::now);
+    let mut force_full_refresh = true;
     let mut user_quit = false;
 
     loop {
@@ -860,13 +1483,52 @@ fn run_interactive(
         }
 
         if last_poll.elapsed() >= POLL_INTERVAL {
-            if state.snapshot.observed_at_ms == 0
-                || watch_needs_refresh(client, &state.url, state.snapshot.head_rv)
+            let needs_full_resync = if !force_full_refresh
+                && state.snapshot.observed_at_ms > 0
+                && state.last_bookmark_rv > 0
             {
-                state.snapshot = fetch_snapshot(client, &state.url);
-                state.clamp_selection();
+                match poll_watch_batch(client, &state.url, state.last_bookmark_rv) {
+                    WatchHttpOutcome::Batch(batch) => match apply_watch_batch(
+                        &mut state.snapshot,
+                        &mut state.machine_drift,
+                        state.last_bookmark_rv,
+                        &batch,
+                        unix_now_ms(),
+                    ) {
+                        DeltaApplyOutcome::Applied {
+                            cursor_rv,
+                            deltas_applied,
+                            ..
+                        } => {
+                            state.last_bookmark_rv = cursor_rv;
+                            if deltas_applied > 0 {
+                                state.clamp_selection();
+                            }
+                            false
+                        }
+                        DeltaApplyOutcome::FullResyncRequired { .. } => true,
+                    },
+                    WatchHttpOutcome::GoneResync => {
+                        if state.pending.is_none() {
+                            state.notice = Some(
+                                "Watch cursor expired (410); resynced full snapshot.".to_owned(),
+                            );
+                        }
+                        true
+                    }
+                    WatchHttpOutcome::Error => true,
+                }
             } else {
-                state.snapshot.observed_at_ms = unix_now_ms();
+                true
+            };
+
+            if needs_full_resync {
+                force_full_refresh = false;
+                let (snap, drift_map) = fetch_snapshot_bundle(client, &state.url);
+                state.last_bookmark_rv = snap.head_rv;
+                state.snapshot = snap;
+                state.machine_drift = drift_map;
+                state.clamp_selection();
             }
             if osc_enabled {
                 let (reports, next_alerts) =
@@ -893,6 +1555,7 @@ fn run_interactive(
                     break;
                 }
                 LoopControl::RefreshNow => {
+                    force_full_refresh = true;
                     last_poll = Instant::now()
                         .checked_sub(POLL_INTERVAL)
                         .unwrap_or_else(Instant::now);
@@ -1312,7 +1975,12 @@ fn draw_screen(
             state.snapshot.claims.len(),
             state.snapshot.work.len(),
             state.snapshot.panes.len(),
-            state.snapshot.finalizers.iter().filter(|f| f.phase != "terminal").count(),
+            state
+                .snapshot
+                .finalizers
+                .iter()
+                .filter(|f| f.phase != "terminal")
+                .count(),
             state.view.as_str().to_uppercase()
         ))
     )?;
@@ -1384,17 +2052,44 @@ fn draw_screen(
                     Color::Green
                 };
                 let badges = format_machine_badges(m);
+                let cond_inline = state
+                    .machine_drift
+                    .get(&m.name)
+                    .map(format_machine_conditions_compact)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" [{s}]"))
+                    .unwrap_or_default();
                 execute!(
                     stdout,
                     Print(format!("{marker} {:<18}  ", m.name)),
                     SetForegroundColor(color),
                     Print(format!("{:<10}  {pressure}", st)),
                     ResetColor,
-                    Print(format!("{badges}\r\n"))
+                    Print(format!("{badges}{cond_inline}\r\n"))
                 )?;
             }
             if list.is_empty() {
                 execute!(stdout, Print("  (no matching enrolled machines)\r\n"))?;
+            } else if let Some(selected_machine) = list.get(state.selected)
+                && let Some(summary) = state.machine_drift.get(&selected_machine.name)
+            {
+                let detail = format_machine_conditions_summary(summary);
+                if !detail.is_empty() {
+                    let detail_color = match summary.drift_state.as_deref() {
+                        Some("degraded") => Color::Red,
+                        Some("drifted" | "unknown") => Color::Yellow,
+                        _ => Color::Cyan,
+                    };
+                    execute!(
+                        stdout,
+                        SetForegroundColor(detail_color),
+                        Print(format!(
+                            "\r\n  DRIFT ({}) : {detail}\r\n",
+                            selected_machine.name
+                        )),
+                        ResetColor
+                    )?;
+                }
             }
         }
         CockpitView::Claims => {
@@ -1763,6 +2458,387 @@ mod tests {
         assert!(
             rendered.contains("att-1 [stuck] pending=1 stuck=worktree_pruned"),
             "{rendered}"
+        );
+    }
+
+    #[test]
+    fn machine_drift_and_conditions_parse_and_format_positive_and_negative() {
+        let snapshot_raw = r#"{
+            "drift": {
+                "aspen3": {
+                    "machine": "aspen3",
+                    "status": {
+                        "conditions": [
+                            { "kind": "ready", "status": "true", "reason": "ok" },
+                            { "kind": "synced", "status": "false", "reason": "rev mismatch" }
+                        ]
+                    },
+                    "drift": {
+                        "state": "drifted",
+                        "expected_rev": "abcdef1234567890",
+                        "observed_rev": "1122334455667788",
+                        "expected_generation": 4,
+                        "observed_generation": 3
+                    }
+                },
+                "aspen1": {
+                    "machine": "aspen1",
+                    "status": {
+                        "conditions": [
+                            { "kind": "degraded", "status": "true", "reason": "smoke\nfailed" }
+                        ]
+                    },
+                    "drift": {
+                        "state": "degraded",
+                        "reason": "smoke check failed"
+                    }
+                },
+                "empty": {}
+            }
+        }"#;
+        let summaries = parse_drift_summaries_json(snapshot_raw);
+        assert_eq!(summaries.len(), 2);
+        let Some(aspen3) = summaries.get("aspen3") else {
+            assert!(summaries.contains_key("aspen3"));
+            return;
+        };
+        assert_eq!(aspen3.drift_state.as_deref(), Some("drifted"));
+        assert_eq!(
+            format_machine_conditions_compact(aspen3),
+            "ready=T synced=F"
+        );
+        let aspen3_summary = format_machine_conditions_summary(aspen3);
+        assert!(
+            aspen3_summary.contains("ready=true, synced=false(rev mismatch)"),
+            "{aspen3_summary}"
+        );
+        assert!(
+            aspen3_summary.contains("rev 11223344->abcdef12 gen 3/4"),
+            "{aspen3_summary}"
+        );
+
+        let Some(aspen1) = summaries.get("aspen1") else {
+            assert!(summaries.contains_key("aspen1"));
+            return;
+        };
+        let aspen1_summary = format_machine_conditions_summary(aspen1);
+        assert!(
+            aspen1_summary.contains("degraded=true(smokefailed)"),
+            "{aspen1_summary}"
+        );
+        assert!(
+            aspen1_summary.contains("smoke check failed"),
+            "{aspen1_summary}"
+        );
+
+        let snap = CockpitSnapshot {
+            machines: vec![MachineRow {
+                name: "aspen3".into(),
+                health: "available".into(),
+                drift_state: Some("drifted".into()),
+                ..MachineRow::default()
+            }],
+            dispatch_state: "running".into(),
+            head_rv: 10,
+            ..CockpitSnapshot::default()
+        };
+        let plain = format_plain_snapshot_with_drift("http://127.0.0.1:8095", &snap, &summaries);
+        assert!(plain.contains("[DRIFTED]"), "{plain}");
+        assert!(
+            plain.contains("drift: cond: ready=true, synced=false(rev mismatch)"),
+            "{plain}"
+        );
+
+        // Also accepts `/v1/machines/drift` shape (`{"machines": {...}}`)
+        let drift_endpoint_raw = r#"{
+            "observed_ms": 1000,
+            "machines": {
+                "desktop": {
+                    "drift": { "state": "in_sync", "rev": "deadbeef9999", "generation": 7 }
+                }
+            }
+        }"#;
+        let desktop_map = parse_drift_summaries_json(drift_endpoint_raw);
+        let Some(desktop) = desktop_map.get("desktop") else {
+            assert!(desktop_map.contains_key("desktop"));
+            return;
+        };
+        assert_eq!(desktop.drift_state.as_deref(), Some("in_sync"));
+        assert_eq!(desktop.detail.as_deref(), Some("rev deadbeef gen 7"));
+
+        // Negative: malformed JSON and non-object inputs fail closed.
+        assert!(parse_drift_summaries_json("not json").is_empty());
+        assert!(parse_drift_summaries_json(r#"{"drift": "bad"}"#).is_empty());
+        assert!(parse_machine_drift_entry(&serde_json::json!("bad")).is_none());
+    }
+
+    #[test]
+    fn watch_deltas_and_bookmark_cursor_update_incrementally_without_resync() {
+        let mut snap = CockpitSnapshot {
+            machines: vec![MachineRow {
+                name: "aspen3".into(),
+                health: "available".into(),
+                drift_state: Some("in_sync".into()),
+                ..MachineRow::default()
+            }],
+            claims: Vec::new(),
+            finalizers: Vec::new(),
+            head_rv: 10,
+            observed_at_ms: 1_000,
+            dispatch_state: "running".into(),
+            ..CockpitSnapshot::default()
+        };
+        let mut drift_map = BTreeMap::new();
+
+        // 1. Bookmark-only advancement updates cursor_rv and head_rv with zero deltas.
+        let bm_raw = r#"{
+            "head_rv": 14,
+            "since_rv": 10,
+            "events": [
+                { "rv": 14, "kind": "bookmark", "resource": "bookmark", "key": "bookmark" }
+            ],
+            "bookmark": { "rv": 14, "kind": "bookmark", "resource": "bookmark", "key": "bookmark" }
+        }"#;
+        let Some(bm_batch) = parse_watch_poll_batch(bm_raw) else {
+            assert!(parse_watch_poll_batch(bm_raw).is_some());
+            return;
+        };
+        assert_eq!(bm_batch.bookmark_rv, 14);
+        assert_eq!(
+            apply_watch_batch(&mut snap, &mut drift_map, 10, &bm_batch, 2_000),
+            DeltaApplyOutcome::Applied {
+                cursor_rv: 14,
+                deltas_applied: 0,
+                bookmark_updated: true,
+            }
+        );
+        assert_eq!(snap.head_rv, 14);
+        assert_eq!(snap.observed_at_ms, 2_000);
+
+        // 2. Multi-resource incremental delta batch: claim add + cordon + drift + finalizer.
+        let claim_payload = serde_json::json!({
+            "identity": "clm-1",
+            "scope": { "target": { "repository": "onixresearch/kiln" } },
+            "holder": { "tool": "antigravity", "host": "aspen3" },
+            "fence": 77,
+            "purpose": "verify watch"
+        })
+        .to_string();
+        let cordon_payload = serde_json::json!({
+            "Cordoned": { "reason": "kernel deploy", "since_ms": 1, "drain_deadline_ms": 2 }
+        })
+        .to_string();
+        let drift_payload = serde_json::json!({
+            "machine": "aspen3",
+            "status": {
+                "conditions": [{ "kind": "ready", "status": "false", "reason": "rebooting" }]
+            },
+            "drift": {
+                "state": "degraded",
+                "reason": "rebooting"
+            }
+        })
+        .to_string();
+        let fin_payload = serde_json::json!({
+            "phase": {
+                "phase": "finalizer_stuck",
+                "stuck_key": "worktree_pruned",
+                "last_error": "permission denied"
+            },
+            "pending": ["worktree_pruned"]
+        })
+        .to_string();
+        let batch_json = serde_json::json!({
+            "head_rv": 18,
+            "events": [
+                { "rv": 15, "kind": "added", "resource": "claim", "key": "clm-1", "payload_json": claim_payload },
+                { "rv": 16, "kind": "modified", "resource": "machine_scheduling", "key": "aspen3", "payload_json": cordon_payload },
+                { "rv": 17, "kind": "modified", "resource": "machine_drift", "key": "aspen3", "payload_json": drift_payload },
+                { "rv": 18, "kind": "added", "resource": "finalizer", "key": "att-9", "payload_json": fin_payload }
+            ],
+            "bookmark": { "rv": 19, "kind": "bookmark", "resource": "bookmark", "key": "bookmark" }
+        })
+        .to_string();
+
+        let Some(delta_batch) = parse_watch_poll_batch(&batch_json) else {
+            assert!(parse_watch_poll_batch(&batch_json).is_some());
+            return;
+        };
+        assert_eq!(
+            apply_watch_batch(&mut snap, &mut drift_map, 14, &delta_batch, 3_000),
+            DeltaApplyOutcome::Applied {
+                cursor_rv: 19,
+                deltas_applied: 4,
+                bookmark_updated: true,
+            }
+        );
+        assert_eq!(snap.head_rv, 19);
+        assert_eq!(snap.claims.len(), 1);
+        assert_eq!(
+            snap.claims.first().map(|c| c.scope.as_str()),
+            Some("onixresearch/kiln")
+        );
+        assert_eq!(
+            snap.machines
+                .first()
+                .and_then(|m| m.cordon_reason.as_deref()),
+            Some("kernel deploy")
+        );
+        assert_eq!(
+            snap.machines.first().and_then(|m| m.drift_state.as_deref()),
+            Some("degraded")
+        );
+        assert_eq!(
+            drift_map
+                .get("aspen3")
+                .map(format_machine_conditions_compact)
+                .as_deref(),
+            Some("ready=F")
+        );
+        assert_eq!(snap.finalizers.len(), 1);
+        assert_eq!(
+            snap.finalizers.first().and_then(|f| f.stuck_key.as_deref()),
+            Some("worktree_pruned")
+        );
+
+        // 3. Claim deletion (even without payload_json, e.g. sweep) + uncordon + taints.
+        let cleanup_json = serde_json::json!({
+            "head_rv": 22,
+            "events": [
+                { "rv": 20, "kind": "deleted", "resource": "claim", "key": "clm-1" },
+                { "rv": 21, "kind": "modified", "resource": "machine_scheduling", "key": "aspen3", "payload_json": "\"Active\"" },
+                { "rv": 22, "kind": "modified", "resource": "machine_scheduling", "key": "aspen3", "payload_json": "[{\"key\":\"gpu\"}]" }
+            ],
+            "bookmark": { "rv": 22, "kind": "bookmark", "resource": "bookmark", "key": "bookmark" }
+        })
+        .to_string();
+        let Some(cleanup_batch) = parse_watch_poll_batch(&cleanup_json) else {
+            assert!(parse_watch_poll_batch(&cleanup_json).is_some());
+            return;
+        };
+        assert_eq!(
+            apply_watch_batch(&mut snap, &mut drift_map, 19, &cleanup_batch, 4_000),
+            DeltaApplyOutcome::Applied {
+                cursor_rv: 22,
+                deltas_applied: 3,
+                bookmark_updated: true,
+            }
+        );
+        assert!(snap.claims.is_empty());
+        assert_eq!(
+            snap.machines
+                .first()
+                .and_then(|m| m.cordon_reason.as_deref()),
+            None
+        );
+        assert_eq!(snap.machines.first().map(|m| m.taint_count), Some(1));
+    }
+
+    #[test]
+    fn watch_410_resync_regression_and_malformed_deltas_fail_closed_atomically() {
+        let mut snap = CockpitSnapshot {
+            machines: vec![MachineRow {
+                name: "aspen3".into(),
+                health: "available".into(),
+                drift_state: Some("in_sync".into()),
+                ..MachineRow::default()
+            }],
+            claims: vec![ClaimRow {
+                identity: "clm-1".into(),
+                scope: "onixresearch/kiln".into(),
+                holder: "omp@aspen3".into(),
+                fence: 5,
+                purpose: "keep intact".into(),
+            }],
+            head_rv: 50,
+            observed_at_ms: 1_000,
+            dispatch_state: "running".into(),
+            ..CockpitSnapshot::default()
+        };
+        let mut drift_map = BTreeMap::new();
+
+        // 1. 410 Gone resync_required payload triggers FullResyncRequired without mutation.
+        let gone_raw = r#"{"code":"resync_required","current_head_rv":200}"#;
+        let Some(gone_batch) = parse_watch_poll_batch(gone_raw) else {
+            assert!(parse_watch_poll_batch(gone_raw).is_some());
+            return;
+        };
+        assert!(gone_batch.resync_required);
+        assert!(matches!(
+            apply_watch_batch(&mut snap, &mut drift_map, 50, &gone_batch, 2_000),
+            DeltaApplyOutcome::FullResyncRequired { .. }
+        ));
+        assert_eq!(snap.head_rv, 50);
+        assert_eq!(snap.claims.len(), 1);
+
+        // 2. Regressed head_rv (< last_bookmark_rv) forces full resync.
+        let regressed = WatchPollBatch {
+            head_rv: 12,
+            bookmark_rv: 12,
+            events: Vec::new(),
+            resync_required: false,
+        };
+        assert!(matches!(
+            apply_watch_batch(&mut snap, &mut drift_map, 50, &regressed, 2_000),
+            DeltaApplyOutcome::FullResyncRequired { .. }
+        ));
+        assert_eq!(snap.head_rv, 50);
+
+        // 3. Atomic rollback: valid delete followed by unsupported `work` event leaves claim intact!
+        let partial_batch = WatchPollBatch {
+            head_rv: 52,
+            bookmark_rv: 52,
+            events: vec![
+                WatchEventFrame {
+                    rv: 51,
+                    kind: "deleted".into(),
+                    resource: "claim".into(),
+                    key: "clm-1".into(),
+                    payload_json: None,
+                },
+                WatchEventFrame {
+                    rv: 52,
+                    kind: "added".into(),
+                    resource: "work".into(),
+                    key: "wk-1".into(),
+                    payload_json: None,
+                },
+            ],
+            resync_required: false,
+        };
+        assert!(matches!(
+            apply_watch_batch(&mut snap, &mut drift_map, 50, &partial_batch, 2_000),
+            DeltaApplyOutcome::FullResyncRequired { .. }
+        ));
+        assert_eq!(snap.claims.len(), 1);
+        assert_eq!(snap.head_rv, 50);
+
+        // 4. Non-monotonic event RV fails closed atomically.
+        let unordered = WatchPollBatch {
+            head_rv: 55,
+            bookmark_rv: 55,
+            events: vec![WatchEventFrame {
+                rv: 49,
+                kind: "deleted".into(),
+                resource: "claim".into(),
+                key: "clm-1".into(),
+                payload_json: None,
+            }],
+            resync_required: false,
+        };
+        assert!(matches!(
+            apply_watch_batch(&mut snap, &mut drift_map, 50, &unordered, 2_000),
+            DeltaApplyOutcome::FullResyncRequired { .. }
+        ));
+        assert_eq!(snap.claims.len(), 1);
+
+        // 5. Malformed JSON and non-string payload_json fail closed at parse time.
+        assert!(parse_watch_poll_batch("not-json").is_none());
+        assert!(
+            parse_watch_poll_batch(
+                r#"{"head_rv":5,"events":[{"rv":5,"kind":"added","resource":"claim","key":"x","payload_json":123}]}"#
+            )
+            .is_none()
         );
     }
 }

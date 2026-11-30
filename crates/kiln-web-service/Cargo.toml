@@ -40,6 +40,7 @@ kiln-codec.workspace = true
 kiln-core.workspace = true
 kiln-dashboard.workspace = true
 kiln-highlight.workspace = true
+kiln-http-shell.workspace = true
 kiln-implementer.workspace = true
 kiln-observe-core.workspace = true
 kiln-provider-api.workspace = true
@@ -61,6 +62,7 @@ serde_ignored = "0.1.14"
 sha2 = "0.10.9"
 signal-hook = "0.3.18"
 tempfile = "3.27.0"
+tokio = { version = "1.53.3", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
 zeroize.workspace = true
 
 [features]

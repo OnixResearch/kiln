@@ -10,13 +10,18 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_HTTP_REQUEST: usize = 8192;
 const MAX_HTTP_CONNECTIONS: usize = 2048;
+const MAX_BROWSER_STARTS: usize = 2;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn validate_catalog_path(path: &Path) -> Result<PathBuf, String> {
@@ -164,25 +169,28 @@ pub fn now() -> Result<u64, String> {
 enum Payload {
     Admitted(Box<PreviewDescriptor>),
     Cohort(Box<super::cohort::EngineCohort>),
+    StaticAssets { expires_at: u64 },
 }
 impl Payload {
     fn expires_at(&self) -> u64 {
         match self {
             Self::Admitted(d) => d.limits.expires_at,
             Self::Cohort(d) => d.limits.expires_at,
+            Self::StaticAssets { expires_at } => *expires_at,
         }
     }
     fn closure(&self) -> &[kiln_core::preview::RuntimeMember] {
         match self {
             Self::Admitted(d) => &d.closure,
             Self::Cohort(d) => &d.closure,
+            Self::StaticAssets { .. } => &[],
         }
     }
 }
 
 pub struct PreviewServer {
     listener: TcpListener,
-    engine: EngineBundle,
+    engine: Option<EngineBundle>,
     payload: Payload,
     identity: String,
     token: String,
@@ -190,7 +198,7 @@ pub struct PreviewServer {
     nars: Vec<PathBuf>,
     started: Instant,
     seconds: u64,
-    browser_starts: std::cell::Cell<usize>,
+    browser_starts: AtomicUsize,
     /// Operator-owned record store; absent means reports are refused.
     observations: Option<PathBuf>,
 }
@@ -200,13 +208,45 @@ impl std::fmt::Debug for PreviewServer {
         formatter
             .debug_struct("PreviewServer")
             .field("identity", &self.identity)
-            .field("engine_identity", &self.engine.identity)
+            .field(
+                "engine_identity",
+                &self.engine.as_ref().map(|engine| engine.identity.as_str()),
+            )
             .field("seconds", &self.seconds)
-            .field("browser_starts", &self.browser_starts.get())
+            .field(
+                "browser_starts",
+                &self.browser_starts.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
 impl PreviewServer {
+    /// Construct a bounded loopback preview server serving embedded preview shell
+    /// assets and descriptor metadata without requiring a local Nix export.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if `identity` is not a 64-character hex digest,
+    /// `ttl_seconds` is outside `1..=3600`, or binding loopback fails.
+    pub fn static_loopback(identity: String, ttl_seconds: u64) -> Result<Self, String> {
+        if identity.len() != 64 || !identity.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("preview_identity_invalid".into());
+        }
+        if ttl_seconds == 0 || ttl_seconds > 3600 {
+            return Err("preview_ttl_out_of_bounds".into());
+        }
+        let at = now()?;
+        let export = tempfile::tempdir().map_err(|e| e.to_string())?;
+        Self::from_payload(
+            Payload::StaticAssets {
+                expires_at: at.saturating_add(ttl_seconds),
+            },
+            None,
+            identity,
+            export,
+            Vec::new(),
+            at,
+        )
+    }
     /// Export only after exact admission and complete native verification. The
     /// scratch parent must be operator-owned (recommended /run/user/<uid>).
     pub(crate) fn prepare(
@@ -230,7 +270,7 @@ impl PreviewServer {
             .map_err(|e| format!("{}: {}", e.code, e.message))?;
         Self::from_payload(
             Payload::Admitted(Box::new(request.descriptor)),
-            engine,
+            Some(engine),
             identity,
             export,
             nars,
@@ -256,7 +296,7 @@ impl PreviewServer {
         )?;
         Self::from_payload(
             Payload::Cohort(Box::new(cohort)),
-            engine,
+            Some(engine),
             identity,
             export,
             nars,
@@ -265,7 +305,7 @@ impl PreviewServer {
     }
     fn from_payload(
         payload: Payload,
-        engine: EngineBundle,
+        engine: Option<EngineBundle>,
         identity: String,
         export: tempfile::TempDir,
         nars: Vec<PathBuf>,
@@ -288,7 +328,7 @@ impl PreviewServer {
             nars,
             started: Instant::now(),
             seconds,
-            browser_starts: std::cell::Cell::new(0),
+            browser_starts: AtomicUsize::new(0),
             observations: None,
         })
     }
@@ -304,14 +344,14 @@ impl PreviewServer {
         Ok(self)
     }
     pub fn entry(&self) -> Result<ReviewPreview, String> {
-        let Payload::Admitted(descriptor) = &self.payload else {
+        let (Payload::Admitted(descriptor), Some(engine)) = (&self.payload, &self.engine) else {
             return Err("engine qualification has no canonical CI binding and cannot enter a review catalog".into());
         };
         Ok(ReviewPreview {
             descriptor_identity: self.identity.clone(),
             binding: descriptor.binding.clone(),
             review_run_id: String::new(),
-            engine_identity: self.engine.identity.clone(),
+            engine_identity: engine.identity.clone(),
             executable: descriptor.executable.clone(),
             expires_at: descriptor.limits.expires_at,
             launch_url: self.launch_url()?,
@@ -327,6 +367,18 @@ impl PreviewServer {
             "http://127.0.0.1:{port}/{}/{}/index.html",
             self.token, self.identity
         ))
+    }
+    /// Serve this preview consumer asynchronously over `kiln-http-shell` +
+    /// [`kiln_http_shell::blocking_pool::BlockingPool`], eliminating the sync
+    /// polling loop while preserving capability URLs, expiration, and cleanup.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if adopting the loopback listener fails.
+    pub async fn serve_async(
+        self,
+        limits: kiln_http_shell::async_server::AsyncHttpLimits,
+    ) -> Result<AsyncPreviewServer, String> {
+        serve_preview_async(self, limits).await
     }
     pub fn serve(self) -> Result<(), String> {
         self.serve_until(&std::sync::atomic::AtomicBool::new(false))
@@ -465,8 +517,13 @@ impl PreviewServer {
         let (mime, data) = match path {
             "index.html" => ("text/html", include_bytes!("../preview.html").to_vec()),
             "engine/frame.html" => {
-                const MAX_BROWSER_STARTS: usize = 2;
-                if self.browser_starts.get() >= MAX_BROWSER_STARTS {
+                if self
+                    .browser_starts
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        (count < MAX_BROWSER_STARTS).then_some(count + 1)
+                    })
+                    .is_err()
+                {
                     return response(
                         stream,
                         429,
@@ -474,7 +531,6 @@ impl PreviewServer {
                         b"preview browser-session budget exhausted",
                     );
                 }
-                self.browser_starts.set(self.browser_starts.get() + 1);
                 (
                     "text/html",
                     include_bytes!("../preview-frame.html").to_vec(),
@@ -490,7 +546,18 @@ impl PreviewServer {
             ),
             "preview.css" => ("text/css", include_bytes!("../preview.css").to_vec()),
             "descriptor.json" => {
-                let manifest = serde_json::json!({"identity":self.identity,"descriptor":self.payload,"engine_manifest":self.engine.manifest,"guest_files":self.engine.guest_files()});
+                let engine_manifest = self.engine.as_ref().map(|engine| &engine.manifest);
+                let guest_files = self
+                    .engine
+                    .as_ref()
+                    .map(EngineBundle::guest_files)
+                    .unwrap_or_default();
+                let manifest = serde_json::json!({
+                    "identity": self.identity,
+                    "descriptor": self.payload,
+                    "engine_manifest": engine_manifest,
+                    "guest_files": guest_files,
+                });
                 (
                     "application/json",
                     serde_json::to_vec(&manifest).map_err(|e| e.to_string())?,
@@ -498,16 +565,21 @@ impl PreviewServer {
             }
             // The pinned terminal resolves its WASM relative to the frame,
             // while the immutable engine manifest stores it under vendor/.
-            "engine/ghostty-vt.wasm" => (
-                "application/wasm",
-                self.engine.read("vendor/ghostty-vt.wasm")?,
-            ),
+            "engine/ghostty-vt.wasm" => {
+                let engine = self.engine.as_ref().ok_or("preview_member_unavailable")?;
+                ("application/wasm", engine.read("vendor/ghostty-vt.wasm")?)
+            }
             p if p.starts_with("engine/") => {
-                let name = &p[7..];
-                (mime_type(name), self.engine.read(name)?)
+                let name = p
+                    .strip_prefix("engine/")
+                    .ok_or("preview_member_unavailable")?;
+                let engine = self.engine.as_ref().ok_or("preview_member_unavailable")?;
+                (mime_type(name), engine.read(name)?)
             }
             p if p.starts_with("nar/") => {
-                let index = p[4..]
+                let index = p
+                    .strip_prefix("nar/")
+                    .ok_or("preview_member_unavailable")?
                     .parse::<usize>()
                     .map_err(|_| "preview_member_unavailable")?;
                 let file = self.nars.get(index).ok_or("preview_member_unavailable")?;
@@ -577,6 +649,436 @@ impl PreviewServer {
             }
             Err(error) => response(stream, 503, "text/plain", error.as_bytes()),
         }
+    }
+}
+
+struct PreviewAsyncState {
+    engine: Option<EngineBundle>,
+    payload: Payload,
+    identity: String,
+    token: String,
+    _export: tempfile::TempDir,
+    nars: Vec<PathBuf>,
+    started: Instant,
+    seconds: u64,
+    browser_starts: AtomicUsize,
+    observations: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for PreviewAsyncState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreviewAsyncState")
+            .field("identity", &self.identity)
+            .field("seconds", &self.seconds)
+            .field(
+                "browser_starts",
+                &self.browser_starts.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// Running async loopback preview consumer backed by `kiln-http-shell` and a
+/// bounded [`kiln_http_shell::blocking_pool::BlockingPool`].
+#[derive(Debug)]
+pub struct AsyncPreviewServer {
+    local_addr: SocketAddr,
+    launch_url: String,
+    handle: Option<kiln_http_shell::async_server::AsyncServerHandle>,
+    pool: kiln_http_shell::blocking_pool::BlockingPool,
+    state: Option<Arc<PreviewAsyncState>>,
+}
+
+impl AsyncPreviewServer {
+    /// Bound loopback socket address of this preview server.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Capability-bearing loopback launch URL (`http://127.0.0.1:<port>/<token>/<identity>/index.html`).
+    #[must_use]
+    pub fn launch_url(&self) -> &str {
+        &self.launch_url
+    }
+
+    /// Number of currently admitted live TCP connections.
+    #[must_use]
+    pub fn active_connections(&self) -> usize {
+        self.handle.as_ref().map_or(
+            0,
+            kiln_http_shell::async_server::AsyncServerHandle::active_connections,
+        )
+    }
+
+    /// Bounded blocking pool isolating synchronous NAR verification and file I/O
+    /// from Tokio reactor threads.
+    #[must_use]
+    pub const fn blocking_pool(&self) -> &kiln_http_shell::blocking_pool::BlockingPool {
+        &self.pool
+    }
+
+    /// Signal graceful shutdown without waiting for active connections to drain.
+    pub fn trigger_shutdown(&self) {
+        if let Some(handle) = &self.handle {
+            handle.trigger_shutdown();
+        }
+    }
+
+    /// Stop accepting new connections, drain in-flight preview requests, and
+    /// drop the owned transient export directory.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if graceful drain times out or the accept task fails.
+    pub async fn shutdown(mut self) -> Result<(), String> {
+        let result = match self.handle.take() {
+            Some(handle) => handle
+                .shutdown()
+                .await
+                .map_err(|error| format!("async preview server shutdown failed: {error}")),
+            None => Ok(()),
+        };
+        self.pool.close();
+        let _ = self.state.take();
+        result
+    }
+}
+
+impl Drop for AsyncPreviewServer {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.handle {
+            handle.trigger_shutdown();
+        }
+        self.pool.close();
+        let _ = self.state.take();
+    }
+}
+
+/// Serve a prepared loopback [`PreviewServer`] asynchronously over
+/// `kiln-http-shell` (`tokio` + `hyper`) and [`kiln_http_shell::blocking_pool::BlockingPool`].
+///
+/// Replaces the 20 ms `WouldBlock` accept polling loop while preserving
+/// loopback-only peer enforcement, capability URL isolation, browser-session
+/// budgets, expiration (`410`), and owned `TempDir` cleanup on shutdown.
+///
+/// # Errors
+/// Returns a diagnostic if converting the loopback listener or starting the
+/// async server fails.
+// r[impl kiln.transport.async.hyper_shell]
+pub async fn serve_preview_async(
+    server: PreviewServer,
+    limits: kiln_http_shell::async_server::AsyncHttpLimits,
+) -> Result<AsyncPreviewServer, String> {
+    serve_preview_async_with_pool(
+        server,
+        limits,
+        kiln_http_shell::blocking_pool::BlockingPoolConfig::default(),
+    )
+    .await
+}
+
+/// Serve a prepared loopback [`PreviewServer`] asynchronously with explicit
+/// [`kiln_http_shell::blocking_pool::BlockingPoolConfig`] bounds.
+///
+/// # Errors
+/// Returns a diagnostic if converting the loopback listener or starting the
+/// async server fails.
+// r[impl kiln.transport.async.hyper_shell]
+pub async fn serve_preview_async_with_pool(
+    server: PreviewServer,
+    limits: kiln_http_shell::async_server::AsyncHttpLimits,
+    pool_config: kiln_http_shell::blocking_pool::BlockingPoolConfig,
+) -> Result<AsyncPreviewServer, String> {
+    let launch_url = server.launch_url()?;
+    let listener = tokio::net::TcpListener::from_std(server.listener)
+        .map_err(|error| format!("cannot adopt preview listener: {error}"))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|error| format!("cannot inspect preview listener address: {error}"))?;
+
+    let state = Arc::new(PreviewAsyncState {
+        engine: server.engine,
+        payload: server.payload,
+        identity: server.identity,
+        token: server.token,
+        _export: server.export,
+        nars: server.nars,
+        started: server.started,
+        seconds: server.seconds,
+        browser_starts: server.browser_starts,
+        observations: server.observations,
+    });
+    let pool = kiln_http_shell::blocking_pool::BlockingPool::with_config(pool_config);
+    let pool_for_handler = pool.clone();
+    let state_for_handler = Arc::clone(&state);
+
+    let handle = kiln_http_shell::async_server::serve_async(
+        listener,
+        limits,
+        move |http_req: kiln_http_shell::HttpRequest, peer: SocketAddr| {
+            let state = Arc::clone(&state_for_handler);
+            let pool = pool_for_handler.clone();
+            async move { dispatch_preview_async(state, pool, http_req, peer).await }
+        },
+    )
+    .await
+    .map_err(|error| format!("cannot start async preview server on {local_addr}: {error}"))?;
+
+    Ok(AsyncPreviewServer {
+        local_addr: handle.local_addr(),
+        launch_url,
+        handle: Some(handle),
+        pool,
+        state: Some(state),
+    })
+}
+
+async fn dispatch_preview_async(
+    state: Arc<PreviewAsyncState>,
+    pool: kiln_http_shell::blocking_pool::BlockingPool,
+    http_req: kiln_http_shell::HttpRequest,
+    peer: SocketAddr,
+) -> kiln_http_shell::async_server::AsyncHttpResponse {
+    if !peer.ip().is_loopback() {
+        return kiln_http_shell::HttpResponse::error(
+            403,
+            "preview_loopback_only",
+            "preview listener only serves loopback peers",
+        )
+        .into();
+    }
+    if http_req.method != "GET" && http_req.method != "POST" {
+        return kiln_http_shell::HttpResponse::error(
+            405,
+            "preview_method_denied",
+            "preview is read only",
+        )
+        .into();
+    }
+    let current = match now() {
+        Ok(ts) => ts,
+        Err(error) => {
+            return kiln_http_shell::HttpResponse::error(503, "preview_clock_unavailable", error)
+                .into();
+        }
+    };
+    if state.started.elapsed().as_secs() >= state.seconds || current >= state.payload.expires_at() {
+        return kiln_http_shell::HttpResponse::error(410, "preview_expired", "preview expired")
+            .into();
+    }
+    if http_req.query.is_some() {
+        return kiln_http_shell::HttpResponse::error(404, "preview_not_found", "preview not found")
+            .into();
+    }
+    let prefix = format!("/{}/{}/", state.token, state.identity);
+    let Some(subpath) = http_req.path.strip_prefix(&prefix).map(str::to_owned) else {
+        return kiln_http_shell::HttpResponse::error(404, "preview_not_found", "preview not found")
+            .into();
+    };
+
+    if http_req.method == "POST" {
+        let body = http_req.body;
+        let outcome = pool
+            .write(move || handle_preview_observation_async(&state, &subpath, &body, current))
+            .await;
+        return match outcome {
+            Ok(response) => response.into(),
+            Err(pool_error) => pool_error.into_http_response().into(),
+        };
+    }
+
+    let outcome = pool
+        .read(move || handle_preview_get_async(&state, &subpath))
+        .await;
+    match outcome {
+        Ok(response) => response.into(),
+        Err(pool_error) => pool_error.into_http_response().into(),
+    }
+}
+
+fn handle_preview_get_async(
+    state: &PreviewAsyncState,
+    path: &str,
+) -> kiln_http_shell::HttpResponse {
+    match path {
+        "index.html" => kiln_http_shell::HttpResponse::html(
+            200,
+            String::from_utf8_lossy(include_bytes!("../preview.html")).into_owned(),
+        ),
+        "engine/frame.html" => {
+            if state
+                .browser_starts
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    (count < MAX_BROWSER_STARTS).then_some(count + 1)
+                })
+                .is_err()
+            {
+                return kiln_http_shell::HttpResponse::error(
+                    429,
+                    "preview_browser_budget_exhausted",
+                    "preview browser-session budget exhausted",
+                );
+            }
+            kiln_http_shell::HttpResponse::html(
+                200,
+                String::from_utf8_lossy(include_bytes!("../preview-frame.html")).into_owned(),
+            )
+        }
+        "preview-runtime.js" => kiln_http_shell::HttpResponse::text(
+            200,
+            String::from_utf8_lossy(include_bytes!("../preview-runtime.js")).into_owned(),
+        ),
+        "preview-shell.js" => kiln_http_shell::HttpResponse::text(
+            200,
+            String::from_utf8_lossy(include_bytes!("../preview-shell.js")).into_owned(),
+        ),
+        "preview.css" => kiln_http_shell::HttpResponse::text(
+            200,
+            String::from_utf8_lossy(include_bytes!("../preview.css")).into_owned(),
+        ),
+        "descriptor.json" => {
+            let engine_manifest = state.engine.as_ref().map(|engine| &engine.manifest);
+            let guest_files = state
+                .engine
+                .as_ref()
+                .map(EngineBundle::guest_files)
+                .unwrap_or_default();
+            kiln_http_shell::HttpResponse::json(
+                200,
+                serde_json::json!({
+                    "identity": state.identity,
+                    "descriptor": state.payload,
+                    "engine_manifest": engine_manifest,
+                    "guest_files": guest_files,
+                }),
+            )
+        }
+        "engine/ghostty-vt.wasm" => {
+            let Some(engine) = state.engine.as_ref() else {
+                return kiln_http_shell::HttpResponse::error(
+                    404,
+                    "preview_member_unavailable",
+                    "preview member unavailable",
+                );
+            };
+            match engine.read("vendor/ghostty-vt.wasm") {
+                Ok(bytes) => kiln_http_shell::HttpResponse::text(
+                    200,
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ),
+                Err(error) => {
+                    kiln_http_shell::HttpResponse::error(422, "preview_member_unavailable", error)
+                }
+            }
+        }
+        p if p.starts_with("engine/") => {
+            let Some(name) = p.strip_prefix("engine/") else {
+                return kiln_http_shell::HttpResponse::error(
+                    404,
+                    "preview_member_unavailable",
+                    "preview member unavailable",
+                );
+            };
+            let Some(engine) = state.engine.as_ref() else {
+                return kiln_http_shell::HttpResponse::error(
+                    404,
+                    "preview_member_unavailable",
+                    "preview member unavailable",
+                );
+            };
+            match engine.read(name) {
+                Ok(bytes) => kiln_http_shell::HttpResponse::text(
+                    200,
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ),
+                Err(error) => {
+                    kiln_http_shell::HttpResponse::error(422, "preview_member_unavailable", error)
+                }
+            }
+        }
+        p if p.starts_with("nar/") => {
+            let Some(index) = p
+                .strip_prefix("nar/")
+                .and_then(|raw| raw.parse::<usize>().ok())
+            else {
+                return kiln_http_shell::HttpResponse::error(
+                    404,
+                    "preview_member_unavailable",
+                    "preview member unavailable",
+                );
+            };
+            let (Some(file), Some(member)) =
+                (state.nars.get(index), state.payload.closure().get(index))
+            else {
+                return kiln_http_shell::HttpResponse::error(
+                    404,
+                    "preview_member_unavailable",
+                    "preview member unavailable",
+                );
+            };
+            if let Err(error) = verify_nar(file, member) {
+                return kiln_http_shell::HttpResponse::error(422, "preview_nar_invalid", error);
+            }
+            match fs::read(file) {
+                Ok(bytes) => kiln_http_shell::HttpResponse::text(
+                    200,
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ),
+                Err(_) => kiln_http_shell::HttpResponse::error(
+                    422,
+                    "preview_member_unavailable",
+                    "preview member unavailable",
+                ),
+            }
+        }
+        _ => kiln_http_shell::HttpResponse::error(
+            404,
+            "preview_member_unavailable",
+            "preview member unavailable",
+        ),
+    }
+}
+
+fn handle_preview_observation_async(
+    state: &PreviewAsyncState,
+    path: &str,
+    body: &[u8],
+    at: u64,
+) -> kiln_http_shell::HttpResponse {
+    if path != "observation" {
+        return kiln_http_shell::HttpResponse::error(404, "preview_not_found", "preview not found");
+    }
+    let (Payload::Admitted(descriptor), Some(directory)) = (&state.payload, &state.observations)
+    else {
+        return kiln_http_shell::HttpResponse::error(
+            409,
+            "preview_observations_disabled",
+            "observations are not retained for this preview",
+        );
+    };
+    if body.len() > super::observation::MAX_REPORT_BYTES {
+        return kiln_http_shell::HttpResponse::error(
+            413,
+            "observation_too_large",
+            "observation exceeds its bound",
+        );
+    }
+    let record = match super::observation::compose(body, &state.identity, descriptor, at) {
+        Ok(record) => record,
+        Err(error) => {
+            return kiln_http_shell::HttpResponse::error(422, "observation_invalid", error);
+        }
+    };
+    match super::observation::retain(directory, &record) {
+        Ok(()) => kiln_http_shell::HttpResponse::json(
+            201,
+            serde_json::json!({ "identity": record.identity }),
+        ),
+        Err(error) if error == "preview_observations_full" => {
+            kiln_http_shell::HttpResponse::error(507, "preview_observations_full", error)
+        }
+        Err(error) => kiln_http_shell::HttpResponse::error(503, "observation_store_failed", error),
     }
 }
 

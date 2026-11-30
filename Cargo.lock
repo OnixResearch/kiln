@@ -3628,6 +3628,7 @@ dependencies = [
  "kiln-adapter-git",
  "kiln-adapter-github",
  "kiln-codec",
+ "kiln-http-shell",
  "kiln-microvm",
  "kiln-provider-api",
  "kiln-web-service",
@@ -3887,6 +3888,7 @@ dependencies = [
  "kiln-codec",
  "kiln-dashboard",
  "kiln-highlight",
+ "kiln-http-shell",
  "kiln-implementer",
  "kiln-observe-core",
  "kiln-provider-api",
@@ -3914,6 +3916,7 @@ dependencies = [
  "sha2 0.10.9",
  "signal-hook",
  "tempfile",
+ "tokio",
  "zeroize",
 ]
 

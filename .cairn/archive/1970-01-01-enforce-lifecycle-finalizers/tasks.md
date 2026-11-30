@@ -6,7 +6,7 @@
 ## Phase 2: Shell Finalizer Executors
 
 - [x] [serial] Wire `kiln.claim/released`, `kiln.worktree/pruned`, `kiln.herdr/pane-closed`, and `kiln.guest/stopped` executors into `kiln-fleet` and `kiln-implementer`. r[kiln.fleet.finalizers.gate]
-- [ ] [parallel] Surface pending and stuck finalizers in `/cockpit` and `kiln-cockpit-gui` with an explicit operator force-clear action. r[kiln.fleet.finalizers.stuck]
+- [x] [parallel] Surface pending and stuck finalizers in `/cockpit` and `kiln-cockpit-gui` with an explicit operator force-clear action. r[kiln.fleet.finalizers.stuck]
 
 ## Phase 3: Verification
 

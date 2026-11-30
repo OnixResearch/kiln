@@ -10,5 +10,5 @@
 
 ## Phase 3: Cockpit Projection & Verification
 
-- [ ] [parallel] Surface machine drift badges and condition summaries in `kiln-web-service` `/cockpit` (zero JS edits), `kiln cockpit` TUI, and `kiln-cockpit-gui`. r[kiln.fleet.machine_drift.classify]
+- [x] [parallel] Surface machine drift badges and condition summaries in `kiln-web-service` `/cockpit` (zero JS edits), `kiln cockpit` TUI, and `kiln-cockpit-gui`. r[kiln.fleet.machine_drift.classify]
 - [x] [serial] Run `cargo test -p onix-kiln-core --lib fleet::`, `cargo test -p kiln-fleet`, and WASM check for `kiln-ui-core`. r[kiln.fleet.machine_drift.cas]
