@@ -404,6 +404,7 @@ pub fn run_with_options(path: &Path, options: &Options) -> Result<(), String> {
         .set_nonblocking(true)
         .map_err(|_| "listener mode failed".to_owned())?;
     let active = AtomicUsize::new(0);
+    let sse_active = AtomicUsize::new(0);
     let poll_failed = AtomicBool::new(false);
     let fleet_profile = options
         .fleet
@@ -566,14 +567,14 @@ pub fn run_with_options(path: &Path, options: &Options) -> Result<(), String> {
                         continue;
                     }
                     let permit = Permit(&active);
+                    let sse_counter = &sse_active;
                     let tls = Arc::clone(&tls);
                     let context = &context;
                     let repo_catalog = &repository_catalog;
                     if std::thread::Builder::new()
                         .spawn_scoped(scope, move || {
-                            let _permit = permit;
                             // Malformed/closed/expired client connections have no application effect.
-                            let _ = connection(stream, tls, context, repo_catalog);
+                            let _ = connection(stream, tls, context, repo_catalog, permit, sse_counter);
                         })
                         .is_err()
                     {
@@ -830,11 +831,17 @@ fn tls_config(profile: &ServiceProfile) -> Result<Arc<ServerConfig>, String> {
     Ok(Arc::new(config))
 }
 
+/// Dedicated bounded budget for long-lived SSE streams so open browser tabs
+/// never starve short-lived HTTP API requests.
+const MAX_SSE_CONNECTIONS: usize = 64;
+
 fn connection(
     stream: TcpStream,
     tls: Arc<ServerConfig>,
     context: &Context<'_>,
     repository_catalog: &crate::repository_catalog::CatalogService,
+    http_permit: Permit<'_>,
+    sse_active: &AtomicUsize,
 ) -> std::io::Result<()> {
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(context.profile.bounds.timeout_seconds))
@@ -859,6 +866,17 @@ fn connection(
     if request.method == "GET"
         && (request_path == "/api/fleet/events" || request_path == "/api/events")
     {
+        // Release the short-lived HTTP slot immediately and move onto the dedicated SSE budget.
+        drop(http_permit);
+        if sse_active
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_SSE_CONNECTIONS).then_some(count + 1)
+            })
+            .is_err()
+        {
+            return write_response(&mut stream, error_response(503, "sse_capacity_exceeded"));
+        }
+        let _sse_permit = Permit(sse_active);
         stream.get_mut().deadline = Instant::now()
             .checked_add(SSE_STREAM_LIFETIME)
             .ok_or_else(|| std::io::Error::other("stream deadline invalid"))?;
@@ -872,6 +890,7 @@ fn connection(
             fleet_stream(&mut stream, &request, context, &mut disconnect_check)
         };
     }
+    let _http_permit = http_permit;
     let is_post = request.method == "POST";
     let is_repo_mutation = is_post
         && (request_path == "/api/repositories" || request_path.starts_with("/api/repositories/"));
@@ -2740,6 +2759,36 @@ fn poll_fleet_once(client: &crate::fleet::Client, last_version: Option<&str>) ->
     if last_version == Some(version.as_str()) {
         return FleetPoll::Unchanged;
     }
+    // Fast path: fetch the entire consistent snapshot in ONE HTTP round-trip
+    // and ONE SQLite read transaction via `GET /v1/snapshot`.
+    if let Ok(snap_reply) = client.call("GET", "/v1/snapshot", None)
+        && (200..300).contains(&snap_reply.status)
+        && let Ok(snap_val) = serde_json::from_slice::<serde_json::Value>(&snap_reply.body)
+        && let (Some(claims), Some(decisions), Some(attempts)) = (
+            snap_val.get("claims"),
+            snap_val.get("decisions"),
+            snap_val.get("attempts"),
+        )
+        && let (Ok(claims_bytes), Ok(decisions_bytes), Ok(attempts_bytes)) = (
+            serde_json::to_vec(claims),
+            serde_json::to_vec(decisions),
+            serde_json::to_vec(attempts),
+        )
+    {
+        let snap_version = snap_val
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .map_or(version, str::to_owned);
+        return FleetPoll::Updated(CachedFleetData {
+            available: true,
+            version: Some(snap_version),
+            snapshot_bytes: Some(Arc::new(snap_reply.body)),
+            claims_bytes: Some(Arc::new(claims_bytes)),
+            decisions_bytes: Some(Arc::new(decisions_bytes)),
+            attempts_bytes: Some(Arc::new(attempts_bytes)),
+        });
+    }
+    // Backwards-compatible fallback for older `kiln-fleet` servers without `/v1/snapshot`.
     let fetch_reply = |path: &str| -> Option<Vec<u8>> {
         let reply = client.call("GET", path, None).ok()?;
         (200..300).contains(&reply.status).then_some(reply.body)

@@ -8,6 +8,22 @@
 //! transaction; this module never writes them. Read-only methods use a
 //! deferred transaction and save nothing.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use kiln_core::fleet::admission::{
+    AdmissionContext, AdmissionMutationKind, AdmissionRejection, AdmissionRequest, admit_mutation,
+};
+use kiln_core::fleet::drift::{
+    DEFAULT_STATUS_STALE_AFTER_MS, MachineDriftState, MachineObservedStatus, MachineSpec,
+    SpecUpdateError, SpecUpdateRequest, apply_spec_update, classify_machine_drift,
+};
+use kiln_core::fleet::finalizers::{
+    FinalizerCommand, FinalizerEffect, FinalizerError, FinalizerState, step_finalizers,
+};
+use kiln_core::fleet::scheduling::{CordonState, FleetDisruptionBudget, MachineTaint};
+use kiln_core::fleet::watch::{
+    WatchError, WatchEvent, WatchEventKind, WatchResourceKind, WatchRing,
+};
 use kiln_core::fleet::{
     self, AttemptScope, AttemptView, AttemptViewState, BoardPost, BoardPostKind, BoardReadResult,
     ClaimCommand, ClaimContext, ClaimEffect, ClaimOutcome, Decision, DecisionLedger,
@@ -26,7 +42,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::authority_bridge::{self, DispatchGate};
 use crate::{
-    ATTEMPT_KIND, Implementer, TRANSPORT_LAUNCH_KIND, WORK_KIND, diagnostic, load, save, text,
+    ATTEMPT_KIND, Implementer, TRANSPORT_LAUNCH_KIND, WORK_KIND, diagnostic, load, load_version,
+    save, text,
 };
 
 /// `implementation_state` row holding the fleet state.
@@ -36,7 +53,8 @@ pub const FLEET_STATE_SCHEMA: &str = "kiln.fleet-state.v1";
 /// probe runs on a scratch copy of the attempt ledger; nothing is claimed.
 const READINESS_PROBE_LEASE_MS: u64 = DEFAULT_LEASE_MS;
 
-/// Fleet claims, sessions, decisions and swarm runs, persisted as one versioned blob.
+/// Fleet claims, sessions, decisions, swarm runs, drift, scheduling, finalizers and watch ring,
+/// persisted as one versioned blob.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FleetState {
@@ -46,6 +64,20 @@ pub struct FleetState {
     pub decisions: DecisionLedger,
     #[serde(default)]
     pub swarms: SwarmLedger,
+    #[serde(default)]
+    pub machine_specs: BTreeMap<String, MachineSpec>,
+    #[serde(default)]
+    pub machine_statuses: BTreeMap<String, MachineObservedStatus>,
+    #[serde(default)]
+    pub machine_cordons: BTreeMap<String, CordonState>,
+    #[serde(default)]
+    pub machine_taints: BTreeMap<String, Vec<MachineTaint>>,
+    #[serde(default)]
+    pub disruption_budgets: Vec<FleetDisruptionBudget>,
+    #[serde(default)]
+    pub finalizers: BTreeMap<String, FinalizerState>,
+    #[serde(default)]
+    pub watch: WatchRing,
 }
 
 impl Default for FleetState {
@@ -56,8 +88,44 @@ impl Default for FleetState {
             sessions: SessionLedger::default(),
             decisions: DecisionLedger::default(),
             swarms: SwarmLedger::default(),
+            machine_specs: BTreeMap::new(),
+            machine_statuses: BTreeMap::new(),
+            machine_cordons: BTreeMap::new(),
+            machine_taints: BTreeMap::new(),
+            disruption_budgets: Vec::new(),
+            finalizers: BTreeMap::new(),
+            watch: WatchRing::default(),
         }
     }
+}
+
+/// Consistent single-transaction read snapshot of fleet, work, and attempt state.
+#[derive(Clone, Debug)]
+pub struct FleetSnapshot {
+    pub observation_version: String,
+    pub head_rv: u64,
+    pub fleet: FleetState,
+    pub work: WorkLedger,
+    pub attempts: AttemptLedger,
+    pub ready_work: u32,
+    pub attempt_views: Vec<AttemptView>,
+}
+
+/// Combined spec, observed status, and deterministic drift classification for one machine.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MachineDriftReport {
+    pub machine: String,
+    pub spec: Option<MachineSpec>,
+    pub status: Option<MachineObservedStatus>,
+    pub drift: MachineDriftState,
+}
+
+/// Persisted scheduling controls snapshot (cordons, static taints, disruption budgets).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FleetSchedulingState {
+    pub cordons: BTreeMap<String, CordonState>,
+    pub taints: BTreeMap<String, Vec<MachineTaint>>,
+    pub disruption_budgets: Vec<FleetDisruptionBudget>,
 }
 
 /// Work and attempt ledgers read beside the fleet state.
@@ -83,35 +151,472 @@ impl Implementer {
     }
 
     /// Monotonic version of the persisted fleet state row. Readers use it to
-    /// observe changes without copying the whole registry.
+    /// observe changes without copying or deserializing the registry blob.
     ///
     /// # Errors
-    /// Returns the store diagnostic, or `fleet_state_schema` for a row written
-    /// under another schema.
+    /// Returns the store diagnostic.
     pub fn fleet_version(&mut self) -> Result<u64, String> {
         let transaction = begin(&mut self.connection, Access::Read)?;
-        let (_, version) = load_fleet(&transaction)?;
+        let version = load_version(&transaction, FLEET_STATE_KIND)?;
         transaction.commit().map_err(text)?;
         Ok(version)
     }
 
     /// BLAKE3 identity of the fleet, work and attempt row versions. A change in
     /// any projection the console reads changes this value, even when the
-    /// fleet claim registry itself is untouched.
+    /// fleet claim registry itself is untouched. Reads only the integer version
+    /// columns without deserializing any ledger blobs.
     ///
     /// # Errors
     /// Returns the store diagnostic.
     pub fn fleet_observation_version(&mut self) -> Result<String, String> {
         let transaction = begin(&mut self.connection, Access::Read)?;
-        let (_, fleet) = load_fleet(&transaction)?;
-        let (_, work) = load::<WorkLedger>(&transaction, WORK_KIND)?;
-        let (_, attempts) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
+        let fleet = load_version(&transaction, FLEET_STATE_KIND)?;
+        let work = load_version(&transaction, WORK_KIND)?;
+        let attempts = load_version(&transaction, ATTEMPT_KIND)?;
         transaction.commit().map_err(text)?;
         Ok(
             blake3::hash(format!("{fleet}:{work}:{attempts}").as_bytes())
                 .to_hex()
                 .to_string(),
         )
+    }
+
+    /// Single-transaction consistent snapshot of fleet, work, and attempt ledgers
+    /// plus derived observation version, ready count, and attempt views.
+    ///
+    /// # Errors
+    /// Returns the store diagnostic.
+    pub fn fleet_snapshot(&mut self, now_ms: u64) -> Result<FleetSnapshot, String> {
+        let transaction = begin(&mut self.connection, Access::Read)?;
+        let (fleet, fleet_ver) = load_fleet(&transaction)?;
+        let (work, work_ver) = load::<WorkLedger>(&transaction, WORK_KIND)?;
+        let (attempts, attempts_ver) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
+        transaction.commit().map_err(text)?;
+        let observation_version = blake3::hash(
+            format!("{fleet_ver}:{work_ver}:{attempts_ver}").as_bytes(),
+        )
+        .to_hex()
+        .to_string();
+        let ready = ready_work(&work, &attempts, now_ms);
+        let views = attempt_views(&attempts, &fleet.sessions, now_ms);
+        let head_rv = fleet.watch.head_rv();
+        Ok(FleetSnapshot {
+            observation_version,
+            head_rv,
+            fleet,
+            work,
+            attempts,
+            ready_work: ready,
+            attempt_views: views,
+        })
+    }
+
+    /// Current monotonic `resourceVersion` head of the fleet watch ring.
+    ///
+    /// # Errors
+    /// Returns the store diagnostic.
+    pub fn fleet_head_rv(&mut self) -> Result<u64, String> {
+        self.with_fleet(Access::Read, |fleet| Ok(fleet.watch.head_rv()))
+    }
+
+    /// Return all watch events strictly after `cursor_rv`, or a [`WatchError`]
+    /// if the cursor has been evicted (`TooOld`) or is ahead of `head_rv`.
+    ///
+    /// # Errors
+    /// Returns the store diagnostic on SQLite/decoding failure.
+    pub fn fleet_watch_since(
+        &mut self,
+        cursor_rv: u64,
+    ) -> Result<Result<(u64, Vec<WatchEvent>), WatchError>, String> {
+        self.with_fleet(Access::Read, |fleet| {
+            let head_rv = fleet.watch.head_rv();
+            Ok(fleet
+                .watch
+                .watch_since(cursor_rv)
+                .map(|events| (head_rv, events)))
+        })
+    }
+
+    /// Update one machine's desired `MachineSpec` with optimistic generation CAS
+    /// and validating admission.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string (`fleet_drift_generation_stale`, `fleet_resource_version_conflict`,
+    /// `fleet_operator_required`, `fleet_drift_invalid`, or store error).
+    pub fn fleet_set_machine_spec(
+        &mut self,
+        request: &SpecUpdateRequest,
+        expected_resource_version: Option<u64>,
+        actor: &str,
+        actor_is_operator: bool,
+        now_ms: u64,
+    ) -> Result<(MachineSpec, u64), String> {
+        self.with_fleet(Access::Write, |fleet| {
+            let admission_req = AdmissionRequest {
+                kind: AdmissionMutationKind::MachineSpecUpdate,
+                actor: actor.to_owned(),
+                expected_resource_version,
+                require_operator: true,
+                actor_is_operator,
+                disruption_candidate: None,
+                target_machine_degraded: false,
+            };
+            let ctx = admission_context(fleet);
+            admit_mutation(&admission_req, &ctx).map_err(admission_error)?;
+            let current = fleet.machine_specs.get(&request.machine);
+            let next = apply_spec_update(current, request, now_ms).map_err(spec_error)?;
+            let kind = if current.is_some() {
+                WatchEventKind::Modified
+            } else {
+                WatchEventKind::Added
+            };
+            fleet
+                .machine_specs
+                .insert(request.machine.clone(), next.clone());
+            let payload = serde_json::to_string(&next).ok();
+            let event = fleet
+                .watch
+                .record(
+                    kind,
+                    WatchResourceKind::MachineDrift,
+                    request.machine.clone(),
+                    now_ms,
+                    payload,
+                )
+                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            Ok((next, event.rv))
+        })
+    }
+
+    /// Record a machine's observed NixOS status and conditions.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string on invalid input or store error.
+    pub fn fleet_report_machine_status(
+        &mut self,
+        status: MachineObservedStatus,
+        now_ms: u64,
+    ) -> Result<(MachineDriftReport, u64), String> {
+        self.with_fleet(Access::Write, |fleet| {
+            let machine = status.machine.clone();
+            let existed = fleet.machine_statuses.contains_key(&machine);
+            fleet.machine_statuses.insert(machine.clone(), status.clone());
+            let spec = fleet.machine_specs.get(&machine).cloned();
+            let drift = classify_machine_drift(
+                spec.as_ref(),
+                Some(&status),
+                DEFAULT_STATUS_STALE_AFTER_MS,
+                now_ms,
+            );
+            let report = MachineDriftReport {
+                machine: machine.clone(),
+                spec,
+                status: Some(status),
+                drift,
+            };
+            let payload = serde_json::to_string(&report).ok();
+            let event = fleet
+                .watch
+                .record(
+                    if existed {
+                        WatchEventKind::Modified
+                    } else {
+                        WatchEventKind::Added
+                    },
+                    WatchResourceKind::MachineDrift,
+                    machine,
+                    now_ms,
+                    payload,
+                )
+                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            Ok((report, event.rv))
+        })
+    }
+
+    /// Compute deterministic drift classifications across all known machines.
+    ///
+    /// # Errors
+    /// Returns the store diagnostic.
+    pub fn fleet_machine_drift(
+        &mut self,
+        machines: &[String],
+        stale_after_ms: u64,
+        now_ms: u64,
+    ) -> Result<BTreeMap<String, MachineDriftReport>, String> {
+        self.with_fleet(Access::Read, |fleet| {
+            let mut names: BTreeSet<String> = machines.iter().cloned().collect();
+            names.extend(fleet.machine_specs.keys().cloned());
+            names.extend(fleet.machine_statuses.keys().cloned());
+            let mut reports = BTreeMap::new();
+            for machine in names {
+                let spec = fleet.machine_specs.get(&machine).cloned();
+                let status = fleet.machine_statuses.get(&machine).cloned();
+                let drift = classify_machine_drift(
+                    spec.as_ref(),
+                    status.as_ref(),
+                    stale_after_ms,
+                    now_ms,
+                );
+                reports.insert(
+                    machine.clone(),
+                    MachineDriftReport {
+                        machine,
+                        spec,
+                        status,
+                        drift,
+                    },
+                );
+            }
+            Ok(reports)
+        })
+    }
+
+    /// Cordon a machine for maintenance/deploy after checking validating admission
+    /// and every applicable [`FleetDisruptionBudget`].
+    ///
+    /// # Errors
+    /// Returns `fleet_disruption_budget_exceeded`, `fleet_operator_required`,
+    /// `fleet_resource_version_conflict`, or a store error.
+    pub fn fleet_cordon_machine(
+        &mut self,
+        machine: &str,
+        reason: String,
+        drain_deadline_ms: u64,
+        expected_resource_version: Option<u64>,
+        actor: &str,
+        actor_is_operator: bool,
+        now_ms: u64,
+    ) -> Result<(CordonState, u64), String> {
+        self.with_fleet(Access::Write, |fleet| {
+            let admission_req = AdmissionRequest {
+                kind: AdmissionMutationKind::MachineCordon,
+                actor: actor.to_owned(),
+                expected_resource_version,
+                require_operator: true,
+                actor_is_operator,
+                disruption_candidate: Some(machine.to_owned()),
+                target_machine_degraded: false,
+            };
+            let ctx = admission_context(fleet);
+            admit_mutation(&admission_req, &ctx).map_err(admission_error)?;
+            let state = CordonState::Cordoned {
+                reason,
+                since_ms: now_ms,
+                drain_deadline_ms,
+            };
+            fleet
+                .machine_cordons
+                .insert(machine.to_owned(), state.clone());
+            let payload = serde_json::to_string(&state).ok();
+            let event = fleet
+                .watch
+                .record(
+                    WatchEventKind::Modified,
+                    WatchResourceKind::MachineScheduling,
+                    machine.to_owned(),
+                    now_ms,
+                    payload,
+                )
+                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            Ok((state, event.rv))
+        })
+    }
+
+    /// Uncordon a machine back into active scheduling, refusing degraded machines.
+    ///
+    /// # Errors
+    /// Returns `fleet_machine_degraded`, `fleet_operator_required`,
+    /// `fleet_resource_version_conflict`, or a store error.
+    pub fn fleet_uncordon_machine(
+        &mut self,
+        machine: &str,
+        expected_resource_version: Option<u64>,
+        actor: &str,
+        actor_is_operator: bool,
+        now_ms: u64,
+    ) -> Result<(CordonState, u64), String> {
+        self.with_fleet(Access::Write, |fleet| {
+            let drift = classify_machine_drift(
+                fleet.machine_specs.get(machine),
+                fleet.machine_statuses.get(machine),
+                DEFAULT_STATUS_STALE_AFTER_MS,
+                now_ms,
+            );
+            let is_degraded = matches!(drift, MachineDriftState::Degraded { .. });
+            let admission_req = AdmissionRequest {
+                kind: AdmissionMutationKind::MachineUncordon,
+                actor: actor.to_owned(),
+                expected_resource_version,
+                require_operator: true,
+                actor_is_operator,
+                disruption_candidate: None,
+                target_machine_degraded: is_degraded,
+            };
+            let ctx = admission_context(fleet);
+            admit_mutation(&admission_req, &ctx).map_err(admission_error)?;
+            fleet
+                .machine_cordons
+                .insert(machine.to_owned(), CordonState::Active);
+            let payload = serde_json::to_string(&CordonState::Active).ok();
+            let event = fleet
+                .watch
+                .record(
+                    WatchEventKind::Modified,
+                    WatchResourceKind::MachineScheduling,
+                    machine.to_owned(),
+                    now_ms,
+                    payload,
+                )
+                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            Ok((CordonState::Active, event.rv))
+        })
+    }
+
+    /// Replace static scheduling taints on one machine.
+    ///
+    /// # Errors
+    /// Returns admission or store diagnostics.
+    pub fn fleet_set_machine_taints(
+        &mut self,
+        machine: &str,
+        taints: Vec<MachineTaint>,
+        expected_resource_version: Option<u64>,
+        actor: &str,
+        actor_is_operator: bool,
+        now_ms: u64,
+    ) -> Result<(Vec<MachineTaint>, u64), String> {
+        self.with_fleet(Access::Write, |fleet| {
+            let admission_req = AdmissionRequest {
+                kind: AdmissionMutationKind::MachineTaintUpdate,
+                actor: actor.to_owned(),
+                expected_resource_version,
+                require_operator: true,
+                actor_is_operator,
+                disruption_candidate: None,
+                target_machine_degraded: false,
+            };
+            let ctx = admission_context(fleet);
+            admit_mutation(&admission_req, &ctx).map_err(admission_error)?;
+            fleet
+                .machine_taints
+                .insert(machine.to_owned(), taints.clone());
+            let payload = serde_json::to_string(&taints).ok();
+            let event = fleet
+                .watch
+                .record(
+                    WatchEventKind::Modified,
+                    WatchResourceKind::MachineScheduling,
+                    machine.to_owned(),
+                    now_ms,
+                    payload,
+                )
+                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            Ok((taints, event.rv))
+        })
+    }
+
+    /// Replace active [`FleetDisruptionBudget`] policies.
+    ///
+    /// # Errors
+    /// Returns admission or store diagnostics.
+    pub fn fleet_set_disruption_budgets(
+        &mut self,
+        budgets: Vec<FleetDisruptionBudget>,
+        expected_resource_version: Option<u64>,
+        actor: &str,
+        actor_is_operator: bool,
+        now_ms: u64,
+    ) -> Result<(Vec<FleetDisruptionBudget>, u64), String> {
+        self.with_fleet(Access::Write, |fleet| {
+            let admission_req = AdmissionRequest {
+                kind: AdmissionMutationKind::DisruptionBudgetUpdate,
+                actor: actor.to_owned(),
+                expected_resource_version,
+                require_operator: true,
+                actor_is_operator,
+                disruption_candidate: None,
+                target_machine_degraded: false,
+            };
+            let ctx = admission_context(fleet);
+            admit_mutation(&admission_req, &ctx).map_err(admission_error)?;
+            fleet.disruption_budgets = budgets.clone();
+            let payload = serde_json::to_string(&budgets).ok();
+            let event = fleet
+                .watch
+                .record(
+                    WatchEventKind::Modified,
+                    WatchResourceKind::DisruptionBudget,
+                    "disruption_budgets".to_owned(),
+                    now_ms,
+                    payload,
+                )
+                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            Ok((budgets, event.rv))
+        })
+    }
+
+    /// Read persisted scheduling controls (cordons, taints, disruption budgets).
+    ///
+    /// # Errors
+    /// Returns the store diagnostic.
+    pub fn fleet_scheduling_state(&mut self) -> Result<FleetSchedulingState, String> {
+        self.with_fleet(Access::Read, |fleet| {
+            Ok(FleetSchedulingState {
+                cordons: fleet.machine_cordons.clone(),
+                taints: fleet.machine_taints.clone(),
+                disruption_budgets: fleet.disruption_budgets.clone(),
+            })
+        })
+    }
+
+    /// Apply one pure [`FinalizerCommand`] to `attempt_id`'s lifecycle finalizer state
+    /// and record the resulting watch event.
+    ///
+    /// # Errors
+    /// Returns a formatted `fleet_finalizer_*` diagnostic or store error.
+    pub fn fleet_step_finalizer(
+        &mut self,
+        attempt_id: &str,
+        command: FinalizerCommand,
+        now_ms: u64,
+    ) -> Result<(FinalizerState, Vec<FinalizerEffect>, u64), String> {
+        self.with_fleet(Access::Write, |fleet| {
+            let current = fleet
+                .finalizers
+                .get(attempt_id)
+                .cloned()
+                .unwrap_or_default();
+            let existed = fleet.finalizers.contains_key(attempt_id);
+            let (next, effects) = step_finalizers(&current, command).map_err(finalizer_error)?;
+            fleet
+                .finalizers
+                .insert(attempt_id.to_owned(), next.clone());
+            let payload = serde_json::to_string(&next).ok();
+            let event = fleet
+                .watch
+                .record(
+                    if existed {
+                        WatchEventKind::Modified
+                    } else {
+                        WatchEventKind::Added
+                    },
+                    WatchResourceKind::Finalizer,
+                    attempt_id.to_owned(),
+                    now_ms,
+                    payload,
+                )
+                .map_err(|error| format!("fleet_watch_record: {error}"))?;
+            Ok((next, effects, event.rv))
+        })
+    }
+
+    /// Read all tracked attempt finalizer states.
+    ///
+    /// # Errors
+    /// Returns the store diagnostic.
+    pub fn fleet_finalizers(&mut self) -> Result<BTreeMap<String, FinalizerState>, String> {
+        self.with_fleet(Access::Read, |fleet| Ok(fleet.finalizers.clone()))
     }
 
     /// The repository and permitted paths of every current, unexpired attempt
@@ -141,6 +646,30 @@ impl Implementer {
         foreign: &[ForeignClaim],
     ) -> Result<(ClaimOutcome, Vec<ClaimEffect>), String> {
         self.with_fleet_ledgers(Access::Write, |ledgers, fleet| {
+            // Enforce Fleet Disruption Budgets on whole-machine (`<host> system`) claims.
+            if let ClaimCommand::Acquire { ref scope, .. } = command
+                && scope.is_whole_machine()
+            {
+                let host = scope.target_text();
+                let mut unavailable = unavailable_hosts(fleet, now_ms);
+                // Re-claiming a host already cordoned/unavailable is idempotent;
+                // only reject if adding `host` exceeds a budget.
+                let ctx = AdmissionContext {
+                    head_rv: fleet.watch.head_rv(),
+                    budgets: fleet.disruption_budgets.clone(),
+                    unavailable_hosts: std::mem::take(&mut unavailable),
+                };
+                let req = AdmissionRequest {
+                    kind: AdmissionMutationKind::ClaimAcquire,
+                    actor: coordinator.to_owned(),
+                    expected_resource_version: None,
+                    require_operator: false,
+                    actor_is_operator: true,
+                    disruption_candidate: Some(host.to_owned()),
+                    target_machine_degraded: false,
+                };
+                admit_mutation(&req, &ctx).map_err(admission_error)?;
+            }
             let attempts = attempt_scopes(&ledgers.work, &ledgers.attempts, now_ms);
             let context = ClaimContext {
                 now_ms,
@@ -151,6 +680,49 @@ impl Implementer {
             let (claims, outcome, effects) =
                 fleet::decide(&fleet.claims, command, &context).map_err(diagnostic)?;
             fleet.claims = claims;
+            match &outcome {
+                ClaimOutcome::Granted(claim) => {
+                    let _ = fleet.watch.record(
+                        WatchEventKind::Added,
+                        WatchResourceKind::Claim,
+                        claim.identity.as_str().to_owned(),
+                        now_ms,
+                        serde_json::to_string(claim).ok(),
+                    );
+                }
+                ClaimOutcome::Renewed(claim)
+                | ClaimOutcome::Widened(claim)
+                | ClaimOutcome::Narrowed(claim) => {
+                    let _ = fleet.watch.record(
+                        WatchEventKind::Modified,
+                        WatchResourceKind::Claim,
+                        claim.identity.as_str().to_owned(),
+                        now_ms,
+                        serde_json::to_string(claim).ok(),
+                    );
+                }
+                ClaimOutcome::Released(claim) => {
+                    let _ = fleet.watch.record(
+                        WatchEventKind::Deleted,
+                        WatchResourceKind::Claim,
+                        claim.identity.as_str().to_owned(),
+                        now_ms,
+                        serde_json::to_string(claim).ok(),
+                    );
+                }
+                ClaimOutcome::Swept(swept) => {
+                    for claim_id in swept {
+                        let _ = fleet.watch.record(
+                            WatchEventKind::Deleted,
+                            WatchResourceKind::Claim,
+                            claim_id.as_str().to_owned(),
+                            now_ms,
+                            None,
+                        );
+                    }
+                }
+                _ => {}
+            }
             Ok((outcome, effects))
         })
     }
@@ -964,4 +1536,69 @@ fn ready_work(work: &WorkLedger, attempts: &AttemptLedger, now_ms: u64) -> u32 {
         }
     }
     ready
+}
+
+fn unavailable_hosts(fleet: &FleetState, now_ms: u64) -> BTreeSet<String> {
+    let mut unavailable = BTreeSet::new();
+    for (host, cordon) in &fleet.machine_cordons {
+        if matches!(cordon, CordonState::Cordoned { .. }) {
+            unavailable.insert(host.clone());
+        }
+    }
+    for claim in fleet.claims.live(now_ms) {
+        if claim.scope.is_whole_machine() {
+            unavailable.insert(claim.scope.target_text().to_owned());
+        }
+    }
+    unavailable
+}
+
+fn admission_context(fleet: &FleetState) -> AdmissionContext {
+    let mut unavailable = BTreeSet::new();
+    for (host, cordon) in &fleet.machine_cordons {
+        if matches!(cordon, CordonState::Cordoned { .. }) {
+            unavailable.insert(host.clone());
+        }
+    }
+    AdmissionContext {
+        head_rv: fleet.watch.head_rv(),
+        budgets: fleet.disruption_budgets.clone(),
+        unavailable_hosts: unavailable,
+    }
+}
+
+fn admission_error(rejection: AdmissionRejection) -> String {
+    format!("{}: {}", rejection.code, rejection.message)
+}
+
+fn spec_error(error: SpecUpdateError) -> String {
+    match error {
+        SpecUpdateError::GenerationConflict { expected, actual } => {
+            format!(
+                "fleet_drift_generation_stale: spec generation conflict: expected {expected}, actual {actual}"
+            )
+        }
+        SpecUpdateError::InvalidInput { field, message } => {
+            format!("fleet_drift_invalid: {field}: {message}")
+        }
+    }
+}
+
+fn finalizer_error(error: FinalizerError) -> String {
+    match error {
+        FinalizerError::InvalidPhaseForAttach
+        | FinalizerError::InvalidPhaseForComplete
+        | FinalizerError::InvalidPhaseForFailAttempt
+        | FinalizerError::InvalidPhaseForForceClear => {
+            format!("fleet_finalizer_phase: {error}")
+        }
+        FinalizerError::FinalizerNotPending { .. } => {
+            format!("fleet_finalizer_not_pending: {error}")
+        }
+        FinalizerError::InvalidErrorMessage
+        | FinalizerError::InvalidForceClearOperator
+        | FinalizerError::InvalidForceClearReason => {
+            format!("fleet_finalizer_invalid: {error}")
+        }
+    }
 }

@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use kiln_adapter_herdr::{HerdrInventory, HerdrMachine, HostPressure, parse_linux_proc_pressure};
 
@@ -19,6 +21,10 @@ pub const PRESSURE_PROBE_INTERVAL_MS: u64 = 15_000;
 pub const PRESSURE_PROBE_TIMEOUT_MS: u64 = 2_000;
 /// Maximum stdout bytes accepted from a single host resource probe (`8 KiB`).
 pub const MAX_PRESSURE_PROBE_BYTES: usize = 8_192;
+/// Maximum age (`90s`) before a cached host pressure reading is evicted as stale.
+pub const PRESSURE_STALE_TTL_MS: u64 = 90_000;
+/// Maximum concurrent remote SSH probes spawned in one refresh cycle.
+pub const MAX_PARALLEL_PROBES: usize = 16;
 /// Optional environment variable pointing to an immutable read-only remote
 /// pressure probe helper (`<helper> <ssh_target>`).
 pub const PRESSURE_HELPER_ENV: &str = "KILN_FLEET_PRESSURE_HELPER";
@@ -30,12 +36,18 @@ grep -E '^(MemTotal|MemAvailable):' /proc/meminfo 2>/dev/null; \
 printf 'GPU\\n'; \
 command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null || true";
 
-/// Throttled sampler holding the most recent pressure reading per machine.
+/// Throttled, non-blocking sampler holding the most recent pressure reading per machine.
+///
+/// Local `/proc` readings are sampled synchronously (sub-millisecond); remote
+/// SSH probes run in parallel on a bounded background worker so an unreachable
+/// peer never stalls the fleet dispatch loop.
 #[derive(Debug)]
 pub struct PressureSampler {
     enabled: bool,
     last_probe_ms: Option<u64>,
-    cached: BTreeMap<String, HostPressure>,
+    cached: Arc<Mutex<BTreeMap<String, HostPressure>>>,
+    remote_in_flight: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Default for PressureSampler {
@@ -43,8 +55,16 @@ impl Default for PressureSampler {
         Self {
             enabled: true,
             last_probe_ms: None,
-            cached: BTreeMap::new(),
+            cached: Arc::new(Mutex::new(BTreeMap::new())),
+            remote_in_flight: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
+    }
+}
+
+impl Drop for PressureSampler {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -53,13 +73,18 @@ impl PressureSampler {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
-            self.cached.clear();
+            self.cancelled.store(true, Ordering::Release);
+            if let Ok(mut cached) = self.cached.lock() {
+                cached.clear();
+            }
             self.last_probe_ms = None;
+        } else {
+            self.cancelled.store(false, Ordering::Release);
         }
     }
 
     /// Sample enrolled machines if the probe cadence elapsed, returning the
-    /// latest observed pressure map. Probe failures never stall dispatch.
+    /// latest observed pressure map without blocking on remote SSH peers.
     pub fn sample(
         &mut self,
         coordinator: &str,
@@ -69,30 +94,112 @@ impl PressureSampler {
         if !self.enabled {
             return BTreeMap::new();
         }
-        if let Some(last) = self.last_probe_ms
-            && now_ms.saturating_sub(last) < PRESSURE_PROBE_INTERVAL_MS
-        {
-            return self.cached.clone();
-        }
-        self.last_probe_ms = Some(now_ms);
-        let environment: Vec<(OsString, OsString)> = inventory
-            .environment
-            .entries()
-            .into_iter()
-            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
-            .collect();
-        for machine in &inventory.machines {
-            let observed = if machine.label == coordinator {
-                probe_local(&inventory.environment.path, &environment, now_ms)
-            } else {
-                probe_remote(machine, &inventory.environment.path, &environment, now_ms)
-            };
-            if let Ok(pressure) = observed {
-                self.cached.insert(machine.label.clone(), pressure);
+        let due = self
+            .last_probe_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= PRESSURE_PROBE_INTERVAL_MS);
+        if due {
+            self.last_probe_ms = Some(now_ms);
+            let environment: Vec<(OsString, OsString)> = inventory
+                .environment
+                .entries()
+                .into_iter()
+                .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+                .collect();
+            let path_env = inventory.environment.path.clone();
+
+            // Sample coordinator locally (fast /proc read) and collect remote targets.
+            let mut remotes = Vec::new();
+            for machine in &inventory.machines {
+                if machine.label == coordinator {
+                    if let Ok(pressure) = probe_local(&path_env, &environment, now_ms)
+                        && let Ok(mut cached) = self.cached.lock()
+                    {
+                        cached.insert(machine.label.clone(), pressure);
+                    }
+                } else if remotes.len() < MAX_PARALLEL_PROBES {
+                    remotes.push(machine.clone());
+                }
+            }
+
+            // Launch at most one background parallel fan-out for remote SSH peers.
+            if !remotes.is_empty()
+                && self
+                    .remote_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let cached = Arc::clone(&self.cached);
+                let in_flight = Arc::clone(&self.remote_in_flight);
+                let cancelled = Arc::clone(&self.cancelled);
+                let spawned = std::thread::Builder::new()
+                    .name("kiln-fleet-pressure".into())
+                    .spawn(move || {
+                        probe_remotes_parallel(
+                            &remotes,
+                            &path_env,
+                            &environment,
+                            now_ms,
+                            &cached,
+                            &cancelled,
+                        );
+                        in_flight.store(false, Ordering::Release);
+                    });
+                if spawned.is_err() {
+                    self.remote_in_flight.store(false, Ordering::Release);
+                }
             }
         }
-        self.cached.clone()
+
+        // Evict stale readings and return a consistent snapshot.
+        match self.cached.lock() {
+            Ok(mut cached) => {
+                cached.retain(|_, reading| {
+                    now_ms.saturating_sub(reading.observed_at_ms) <= PRESSURE_STALE_TTL_MS
+                });
+                cached.clone()
+            }
+            Err(_) => BTreeMap::new(),
+        }
     }
+}
+
+fn probe_remotes_parallel(
+    remotes: &[HerdrMachine],
+    path_env: &str,
+    environment: &[(OsString, OsString)],
+    now_ms: u64,
+    cached: &Mutex<BTreeMap<String, HostPressure>>,
+    cancelled: &AtomicBool,
+) {
+    if cancelled.load(Ordering::Acquire) {
+        return;
+    }
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(remotes.len());
+        for machine in remotes {
+            handles.push(scope.spawn(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return None;
+                }
+                probe_remote(machine, path_env, environment, now_ms)
+                    .ok()
+                    .map(|pressure| (machine.label.clone(), pressure))
+            }));
+        }
+        let mut updates = Vec::new();
+        for handle in handles {
+            if let Ok(Some(entry)) = handle.join() {
+                updates.push(entry);
+            }
+        }
+        if !cancelled.load(Ordering::Acquire)
+            && let Ok(mut map) = cached.lock()
+        {
+            for (label, pressure) in updates {
+                map.insert(label, pressure);
+            }
+        }
+    });
 }
 
 fn resolve_in_path(binary: &str, path_env: &str) -> PathBuf {

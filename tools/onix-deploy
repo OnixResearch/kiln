@@ -490,6 +490,86 @@ class ClaimsClient:
                 f"claim release failed for {handle.identity} (HTTP {status}): {data}"
             )
 
+    def cordon(self, host: str, reason: str) -> bool:
+        """Cordon `host` before deploy; raises ClaimConflictError on 409 FDB breach.
+        Returns False gracefully if an older coordinator returns 404."""
+        clean_reason = sanitize_single_line(reason, MAX_PURPOSE_BYTES) or "onix-deploy"
+        status, data = self._post_json(
+            f"/v1/machines/{host}/cordon",
+            {"reason": clean_reason},
+        )
+        if status == 404:
+            return False
+        if status == 409:
+            raise ClaimConflictError(
+                f"disruption budget / cordon conflict for {host} (HTTP 409): {data.get('error') or data}"
+            )
+        if not (200 <= status < 300):
+            raise DeployError(f"cordon failed for {host} (HTTP {status}): {data}")
+        return True
+
+    def uncordon(self, host: str) -> bool:
+        """Uncordon `host` after healthy deploy; returns False on 404."""
+        status, data = self._post_json(f"/v1/machines/{host}/uncordon", {})
+        if status == 404:
+            return False
+        if not (200 <= status < 300):
+            raise DeployError(f"uncordon failed for {host} (HTTP {status}): {data}")
+        return True
+
+    def report_status(
+        self,
+        host: str,
+        *,
+        observed_rev: str | None,
+        system_path: str | None,
+        smoke_passed: bool,
+        ready: bool,
+        degraded_reason: str | None = None,
+    ) -> bool:
+        """Report post-switch observed status and conditions; returns False on 404."""
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        conditions: list[dict[str, object]] = [
+            {
+                "kind": "ready",
+                "status": "true" if ready else "false",
+                "observed_generation": 0,
+                "reason": "onix-deploy ready" if ready else "onix-deploy not ready",
+                "updated_ms": now_ms,
+            },
+            {
+                "kind": "smoke_passed",
+                "status": "true" if smoke_passed else "false",
+                "observed_generation": 0,
+                "reason": "smoke passed" if smoke_passed else (degraded_reason or "smoke failed"),
+                "updated_ms": now_ms,
+            },
+        ]
+        if degraded_reason:
+            conditions.append(
+                {
+                    "kind": "degraded",
+                    "status": "true",
+                    "observed_generation": 0,
+                    "reason": sanitize_single_line(degraded_reason, MAX_PURPOSE_BYTES) or "degraded",
+                    "updated_ms": now_ms,
+                }
+            )
+        status, data = self._post_json(
+            f"/v1/machines/{host}/status",
+            {
+                "observed_rev": observed_rev,
+                "observed_generation": 0,
+                "system_path": system_path,
+                "conditions": conditions,
+            },
+        )
+        if status == 404:
+            return False
+        if not (200 <= status < 300):
+            raise DeployError(f"status report failed for {host} (HTTP {status}): {data}")
+        return True
+
 
 def run_preflight(repo: str, *, allow_dirty: bool, allow_branch: bool, runner: Runner) -> dict[str, str]:
     if not os.path.isdir(repo):
@@ -666,6 +746,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-claim",
         action="store_true",
         help="Skip acquiring and releasing a Kiln claim",
+    )
+    parser.add_argument(
+        "--no-cordon",
+        action="store_true",
+        help="Skip cordoning/uncordoning the host in Kiln Fleet during deploy",
     )
     parser.add_argument(
         "--skip-smoke",
@@ -856,6 +941,8 @@ def main(
     claims_client = ClaimsClient(args.claims_url)
     claim_handle: ClaimHandle | None = None
     claim_released = False
+    cordoned_by_deploy = False
+    deployed_target_path: str | None = None
     release_note = f"deploy finished for {host}"
 
     prev_sigint: object = None
@@ -876,6 +963,11 @@ def main(
                 f"CLAIMED {host} system (identity={claim_handle.identity}, fence={claim_handle.fence})\n"
             )
             out.flush()
+            if not args.no_cordon:
+                if claims_client.cordon(host, f"onix-deploy {host}"):
+                    cordoned_by_deploy = True
+                    out.write(f"CORDONED {host}\n")
+                    out.flush()
 
         def _capture_prev_gen() -> tuple[str, tuple[str, ...]]:
             prev_res = _run_ssh_script(runner, ssh_dest, build_prev_gen_script())
@@ -944,6 +1036,7 @@ def main(
                     f"nix build did not return a /nix/store path: {build_res.stdout!r}"
                 )
             target_path = out_lines[-1]
+            deployed_target_path = target_path
             out.write(f"BUILT {target_path}\n")
             out.flush()
 
@@ -985,6 +1078,18 @@ def main(
                 stream_to=(out, err),
             )
             if smoke_res.returncode != 0:
+                if claim_handle is not None and not args.no_cordon:
+                    try:
+                        claims_client.report_status(
+                            host,
+                            observed_rev=None,
+                            system_path=prev_gen,
+                            smoke_passed=False,
+                            ready=False,
+                            degraded_reason=f"smoke failed (exit {smoke_res.returncode}); rolled back",
+                        )
+                    except DeployError:
+                        pass
                 err.write(
                     f"SMOKE FAILED on {host} (exit {smoke_res.returncode}); rolling back to {prev_gen}\n"
                 )
@@ -1001,6 +1106,25 @@ def main(
                     f"smoke failed on {host}; rolled back to {prev_gen}",
                     exit_code=smoke_res.returncode or 1,
                 )
+
+        if claim_handle is not None and not args.no_cordon:
+            try:
+                rev_res = runner(["git", "-C", args.repo, "rev-parse", "HEAD"])
+                observed_rev = rev_res.stdout.strip() if rev_res.returncode == 0 and rev_res.stdout.strip() else None
+                claims_client.report_status(
+                    host,
+                    observed_rev=observed_rev,
+                    system_path=deployed_target_path,
+                    smoke_passed=not args.skip_smoke,
+                    ready=True,
+                )
+                if cordoned_by_deploy and claims_client.uncordon(host):
+                    cordoned_by_deploy = False
+                    out.write(f"UNCORDONED {host}\n")
+                    out.flush()
+            except DeployError as status_exc:
+                err.write(f"WARNING: post-deploy fleet status/uncordon update failed: {status_exc}\n")
+                err.flush()
 
         release_note = f"deploy succeeded for {host}"
         _emit_osc(err, osc_enabled, "done", f"deployed {host}")

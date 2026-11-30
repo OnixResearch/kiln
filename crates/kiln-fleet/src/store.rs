@@ -156,9 +156,16 @@ const CONFLICT: &[&str] = &[
     "fleet_placement_overlap",
     "fleet_placement_unavailable",
     "fleet_placement_changed",
+    "fleet_drift_generation_stale",
+    "fleet_resource_version_conflict",
+    "fleet_disruption_budget_exceeded",
+    "fleet_machine_degraded",
+    "fleet_finalizer_phase",
+    "fleet_finalizer_not_pending",
 ];
-const FORBIDDEN: [&str; 7] = [
+const FORBIDDEN: [&str; 8] = [
     "fleet_decision_operator",
+    "fleet_operator_required",
     "fleet_swarm_scope_widening",
     "fleet_swarm_verifier_scope",
     "fleet_swarm_verifier_only",

@@ -2,7 +2,7 @@ use preserves::PackedWriter;
 use serde::Serialize;
 use std::fmt::{Display, Formatter};
 
-use kiln_core::ContentId;
+use kiln_types::ContentId;
 
 pub const PACKED_PRESERVES_PROFILE: &str = "kiln.packed-preserves.v1";
 pub const DEFAULT_MAX_CANONICAL_BYTES: usize = 4 * 1024 * 1024;

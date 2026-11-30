@@ -3064,6 +3064,7 @@ dependencies = [
  "kiln-adapter-git",
  "kiln-adapter-lattice",
  "kiln-codec",
+ "kiln-forge-shell",
  "kiln-provider-api",
  "lattice-workflow-contract",
  "lattice-workflow-transport",
@@ -3093,6 +3094,7 @@ dependencies = [
  "kiln-adapter-lattice",
  "kiln-adapter-swarm",
  "kiln-codec",
+ "kiln-forge-shell",
  "kiln-implementer",
  "kiln-provider-api",
  "lattice-workflow-contract",
@@ -3446,7 +3448,7 @@ name = "kiln-codec"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "onix-kiln-core",
+ "kiln-types",
  "preserves 5.0.0-rc.7",
  "serde",
  "serde_json",
@@ -3496,6 +3498,7 @@ dependencies = [
  "kiln-adapter-basalt",
  "kiln-adapter-herdr",
  "kiln-adapter-swarm",
+ "kiln-http-shell",
  "kiln-implementer",
  "nix 0.30.1",
  "onix-kiln-core",
@@ -3504,6 +3507,19 @@ dependencies = [
  "signal-hook",
  "socket2",
  "tempfile",
+]
+
+[[package]]
+name = "kiln-forge-shell"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bounded-exec",
+ "kiln-provider-api",
+ "kiln-types",
+ "serde",
+ "tempfile",
+ "zeroize",
 ]
 
 [[package]]
@@ -3561,6 +3577,13 @@ dependencies = [
  "tempfile",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "kiln-http-shell"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -3731,6 +3754,14 @@ dependencies = [
  "kiln-codec",
  "kiln-provider-api",
  "onix-kiln-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kiln-types"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
 ]
@@ -4880,6 +4911,7 @@ name = "onix-kiln-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "kiln-types",
  "serde",
  "serde_json",
 ]

@@ -12,6 +12,15 @@ use std::sync::{Arc, Mutex};
 
 use kiln_adapter_herdr::client::{MAX_PROMPT_BYTES, codes, pane_handle};
 use kiln_adapter_herdr::{FailureClass, HerdrClient, HerdrFailure, HerdrInventory, MachineLoad};
+use kiln_core::fleet::drift::{
+    DEFAULT_STATUS_STALE_AFTER_MS, MachineCondition, MachineObservedStatus, SpecUpdateRequest,
+    classify_machine_drift,
+};
+use kiln_core::fleet::finalizers::{FinalizerCommand, FinalizerKey};
+use kiln_core::fleet::scheduling::{
+    CordonState, DEFAULT_DRAIN_TIMEOUT_MS, FleetDisruptionBudget, MachineTaint,
+};
+use kiln_core::fleet::watch::{WatchError, WatchEvent};
 use kiln_core::fleet::{
     BoardPostKind, ClaimCommand, ClaimOutcome, DEFAULT_STALE_AFTER_MS, FleetAgent, FleetScope,
     FleetSession, ForeignClaim, MentionTarget, Observation, QuotaFailoverRequest, SessionState,
@@ -457,7 +466,36 @@ impl Service {
                 200,
                 json!({ "machine": self.config.machine, "version": env!("CARGO_PKG_VERSION"), "api": API_VERSION, "peer": machine }),
             )),
+            ("GET", ["snapshot"]) => self.snapshot(machine, now_ms),
+            ("GET", ["watch"]) => self.watch(request.query.as_deref(), now_ms),
             ("GET", ["machines"]) => self.machines(now_ms),
+            ("GET", ["machines", "drift"]) => self.machines_drift(now_ms),
+            ("POST", ["machines", name, "spec"]) => {
+                self.set_machine_spec(machine, name, &request.body, now_ms)
+            }
+            ("POST", ["machines", name, "status"]) => {
+                self.report_machine_status(machine, name, &request.body, now_ms)
+            }
+            ("POST", ["machines", name, "cordon"]) => {
+                self.cordon_machine(machine, name, &request.body, now_ms)
+            }
+            ("POST", ["machines", name, "uncordon"]) => {
+                self.uncordon_machine(machine, name, &request.body, now_ms)
+            }
+            ("POST", ["machines", name, "taints"]) => {
+                self.set_machine_taints(machine, name, &request.body, now_ms)
+            }
+            ("GET", ["disruption-budgets"]) => self.get_disruption_budgets(),
+            ("POST", ["disruption-budgets"]) => {
+                self.set_disruption_budgets(machine, &request.body, now_ms)
+            }
+            ("GET", ["finalizers"]) => self.list_finalizers(),
+            ("POST", ["finalizers", id, "confirm"]) => {
+                self.confirm_finalizer(machine, id, &request.body, now_ms)
+            }
+            ("POST", ["finalizers", id, "force-clear"]) => {
+                self.force_clear_finalizer(machine, id, &request.body, now_ms)
+            }
             ("GET", ["machines", name, "windows"]) if !rest.ends_with('/') => {
                 self.herdr_windows(name, request)
             }
@@ -544,12 +582,15 @@ impl Service {
             (
                 _,
                 [
-                    "health" | "machines" | "repositories" | "version" | "claims" | "work"
-                    | "attempts" | "decisions" | "metrics" | "swarms",
+                    "health" | "snapshot" | "watch" | "machines" | "repositories" | "version"
+                    | "claims" | "work" | "attempts" | "decisions" | "metrics" | "swarms"
+                    | "disruption-budgets" | "finalizers",
                 ]
-                | ["machines", _, "drain"]
+                | ["machines", "drift"]
+                | ["machines", _, "drain" | "spec" | "status" | "cordon" | "uncordon" | "taints"]
                 | ["machines", _, "windows"]
                 | ["machines", _, "windows", _, "capture"]
+                | ["finalizers", _, "confirm" | "force-clear"]
                 | ["dispatch", "status" | "pause" | "resume"]
                 | [
                     "placement",
@@ -705,12 +746,12 @@ impl Service {
         let views = implementer
             .fleet_attempt_views(now_ms)
             .map_err(|error| store_error(&error))?;
-        let state = implementer
+        let fleet_state = implementer
             .fleet_state()
             .map_err(|error| store_error(&error))?;
         let mut active_by_machine: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for view in &views {
-            let session = state
+            let session = fleet_state
                 .sessions
                 .sessions
                 .values()
@@ -768,6 +809,18 @@ impl Service {
                     project_machine_slots(state, inventory_machine, load, herdr.is_some());
                 let drain = controls.drain_record(machine);
                 let active_attempts = active_by_machine.get(machine).cloned().unwrap_or_default();
+                let cordon = fleet_state
+                    .machine_cordons
+                    .get(machine)
+                    .cloned()
+                    .unwrap_or(CordonState::Active);
+                let taints = fleet_state
+                    .machine_taints
+                    .get(machine)
+                    .cloned()
+                    .unwrap_or_default();
+                let spec = fleet_state.machine_specs.get(machine);
+                let status = fleet_state.machine_statuses.get(machine);
                 let mut entry = json!({
                     "machine": machine,
                     "placement_configured": observation.is_some(),
@@ -782,11 +835,28 @@ impl Service {
                     "error": error,
                     "slots": slots,
                     "active_attempts": active_attempts,
-                    "draining": drain.is_some(),
+                    "draining": drain.is_some() || matches!(cordon, CordonState::Cordoned { .. }),
                     "drain_reason": drain.and_then(|record| record.reason.clone()),
                     "drained_at_ms": drain.map(|record| record.updated_at_ms),
                     "inventory": inventory_machine.map(project_inventory_machine),
                 });
+                if let Some(obj) = entry.as_object_mut() {
+                    if matches!(cordon, CordonState::Cordoned { .. }) {
+                        obj.insert("cordon".to_owned(), json!(cordon));
+                    }
+                    if !taints.is_empty() {
+                        obj.insert("taints".to_owned(), json!(taints));
+                    }
+                    if spec.is_some() || status.is_some() {
+                        let drift = classify_machine_drift(
+                            spec,
+                            status,
+                            DEFAULT_STATUS_STALE_AFTER_MS,
+                            now_ms,
+                        );
+                        obj.insert("drift".to_owned(), json!(drift));
+                    }
+                }
                 if let (Some(reading), Some(obj)) = (pressure, entry.as_object_mut()) {
                     let pressure_policy = kiln_adapter_herdr::PressurePolicy::default();
                     let fresh = reading.is_fresh(now_ms, pressure_policy.stale_after_ms);
@@ -955,6 +1025,639 @@ impl Service {
                 "version": version,
                 "observed_ms": now_ms,
             }),
+        ))
+    }
+
+    /// Single-transaction consistent snapshot replacing 7 sequential HTTP polls.
+    fn snapshot(&self, machine: &str, now_ms: u64) -> Handled {
+        let mut implementer = self.open("GET /v1/snapshot")?;
+        let snap = implementer
+            .fleet_snapshot(now_ms)
+            .map_err(|error| store_error(&error))?;
+        let state = &snap.fleet;
+        let ledger = &snap.work;
+        let attempts_ledger = &snap.attempts;
+
+        // Health
+        let health = json!({
+            "machine": self.config.machine,
+            "version": env!("CARGO_PKG_VERSION"),
+            "api": API_VERSION,
+            "peer": machine,
+        });
+
+        // Claims (matching `/v1/claims?include=foreign,expired`)
+        let live_claims: Vec<_> = state.claims.live(now_ms).cloned().collect();
+        let (foreign_claims, foreign_mirror) = match &self.swarm {
+            Some(swarm) => match swarm.foreign(now_ms) {
+                Ok(rows) => (
+                    rows.iter()
+                        .map(|claim| project_foreign_claim(claim, now_ms))
+                        .collect::<Vec<_>>(),
+                    json!({ "configured": true, "status": "ok", "error": null }),
+                ),
+                Err(error) => (
+                    Vec::new(),
+                    json!({ "configured": true, "status": "unavailable", "error": error }),
+                ),
+            },
+            None => (
+                Vec::new(),
+                json!({ "configured": false, "status": "unconfigured", "error": null }),
+            ),
+        };
+        let (expired_claims, expired_truncated) =
+            select_expired_claims(&state.claims.claims, now_ms, MAX_EXPIRED_CLAIMS);
+        let claims_payload = json!({
+            "claims": live_claims,
+            "foreign_claims": foreign_claims,
+            "foreign_mirror": foreign_mirror,
+            "expired_claims": expired_claims,
+            "expired_truncated": expired_truncated,
+        });
+
+        // Work (matching `/v1/work`)
+        let ready = ledger.ranked();
+        let ranked: Vec<Value> = ready
+            .iter()
+            .take(MAX_LISTED_WORK)
+            .filter_map(|row| {
+                let work = ledger.get(&row.canonical_key)?;
+                Some(json!({
+                    "identity": row.identity,
+                    "priority": row.priority,
+                    "repository": work.repository,
+                    "title": work.title,
+                    "permitted_paths": work.permitted_paths,
+                    "sources": work.aliases,
+                    "interactive": work.permitted_effects.contains(kiln_core::implementation::INTERACTIVE_AGENT_EFFECT),
+                }))
+            })
+            .collect();
+        let mut blocked = ledger.current().filter_map(|work| {
+            let key = work.canonical_key().ok()?;
+            match ledger.eligibility_of(&key)? {
+                Eligibility::Blocked { reasons } => Some((work.identity().ok()?, work, reasons)),
+                Eligibility::Ready => None,
+            }
+        });
+        let blocked_rows: Vec<Value> = blocked
+            .by_ref()
+            .take(MAX_LISTED_WORK)
+            .map(|(identity, work, reasons)| {
+                json!({
+                    "identity": identity,
+                    "repository": work.repository,
+                    "title": work.title,
+                    "sources": work.aliases,
+                    "reasons": reasons,
+                })
+            })
+            .collect();
+        let work_truncated = ready.len() > MAX_LISTED_WORK || blocked.next().is_some();
+        let work_payload = json!({
+            "ready_unclaimed": snap.ready_work,
+            "ranked": ranked,
+            "blocked": blocked_rows,
+            "truncated": work_truncated,
+        });
+
+        // Attempts (matching `/v1/attempts`)
+        let policy = self.config.policy.fleet();
+        let listed_attempts: Vec<Value> = snap
+            .attempt_views
+            .iter()
+            .take(MAX_LISTED_ATTEMPTS)
+            .map(|view| {
+                let attempt = attempts_ledger.get(&view.attempt);
+                let work = attempt.and_then(|attempt| {
+                    ledger
+                        .current()
+                        .chain(ledger.superseded())
+                        .find(|work| work.identity().is_ok_and(|id| id == attempt.work_identity))
+                });
+                let session = state
+                    .sessions
+                    .sessions
+                    .values()
+                    .filter(|session| {
+                        session.attempt == view.attempt && session.fence == view.fence
+                    })
+                    .max_by_key(|session| session.created_ms);
+                let observation_age_ms = session.map(|session| session.observation_age_ms(now_ms));
+                let observation_stale =
+                    session.is_some_and(|session| session.is_observation_stale(now_ms, &policy));
+                let reservation = attempt
+                    .and_then(|attempt| attempt.dispatch.as_ref())
+                    .filter(|reserved| {
+                        reserved.provider_profile.as_str()
+                            == kiln_core::implementation::INTERACTIVE_PROVIDER_PROFILE
+                    });
+                let queued_move_eligible = reservation.is_some()
+                    && session.is_none()
+                    && implementer
+                        .fleet_queued_move_eligible(&view.attempt, view.fence, now_ms)
+                        .unwrap_or(false);
+                json!({
+                    "attempt": view.attempt,
+                    "fence": view.fence,
+                    "state": view.state,
+                    "lease_expires_ms": view.lease_expires_ms,
+                    "held_by_fleet": view.held_by_fleet,
+                    "phase": attempt.map(|attempt| attempt.phase),
+                    "reservation": reservation.map(|reserved| &reserved.effect_id),
+                    "queued_move_eligible": queued_move_eligible,
+                    "work": attempt.map(|attempt| &attempt.work_identity),
+                    "repository": work.map(|work| &work.repository),
+                    "title": work.map(|work| &work.title),
+                    "observation_age_ms": observation_age_ms,
+                    "observation_stale": observation_stale,
+                    "sources": work.map(|work| &work.aliases),
+                    "session": session,
+                    "finalizers": state.finalizers.get(view.attempt.as_str()),
+                })
+            })
+            .collect();
+        let attempts_payload = json!({
+            "attempts": listed_attempts,
+            "truncated": snap.attempt_views.len() > MAX_LISTED_ATTEMPTS,
+        });
+
+        // Decisions (matching `/v1/decisions`)
+        let mut decisions: Vec<_> = state.decisions.decisions.values().collect();
+        decisions.sort_by_key(|decision| std::cmp::Reverse(decision.raised_ms));
+        decisions.truncate(MAX_LISTED_DECISIONS);
+        let decisions_payload = json!({ "decisions": decisions });
+
+        // Machines + Drift + Scheduling
+        let machines_resp = self.machines(now_ms)?;
+        let drift: BTreeMap<String, Value> = self
+            .config
+            .machines()
+            .into_iter()
+            .map(|name| {
+                let spec = state.machine_specs.get(name);
+                let status = state.machine_statuses.get(name);
+                let classification =
+                    classify_machine_drift(spec, status, DEFAULT_STATUS_STALE_AFTER_MS, now_ms);
+                (
+                    name.to_owned(),
+                    json!({
+                        "machine": name,
+                        "spec": spec,
+                        "status": status,
+                        "drift": classification,
+                    }),
+                )
+            })
+            .collect();
+
+        Ok(Response::new(
+            200,
+            json!({
+                "version": snap.observation_version,
+                "head_rv": snap.head_rv,
+                "observed_ms": now_ms,
+                "health": health,
+                "claims": claims_payload,
+                "work": work_payload,
+                "attempts": attempts_payload,
+                "decisions": decisions_payload,
+                "machines": machines_resp.body,
+                "drift": drift,
+                "scheduling": {
+                    "cordons": state.machine_cordons,
+                    "taints": state.machine_taints,
+                    "disruption_budgets": state.disruption_budgets,
+                },
+                "finalizers": state.finalizers,
+            }),
+        ))
+    }
+
+    // r[impl kiln.fleet.watch.monotonic]
+    // r[impl kiln.fleet.watch.resume]
+    // r[impl kiln.fleet.watch.too_old]
+    fn watch(&self, query: Option<&str>, now_ms: u64) -> Handled {
+        let mut since_rv: u64 = 0;
+        let mut sse_format = false;
+        if let Some(raw) = query {
+            for pair in raw.split('&').filter(|part| !part.is_empty()) {
+                let (key, val) = pair.split_once('=').ok_or_else(|| {
+                    Response::error(400, "fleet_query", "watch query must be key=value pairs")
+                })?;
+                match key {
+                    "since" => {
+                        since_rv = val.parse::<u64>().map_err(|_| {
+                            Response::error(400, "fleet_query", "since must be an unsigned integer")
+                        })?;
+                    }
+                    "format" => match val {
+                        "sse" => sse_format = true,
+                        "json" => sse_format = false,
+                        _ => {
+                            return Err(Response::error(
+                                400,
+                                "fleet_query",
+                                "format must be json or sse",
+                            ));
+                        }
+                    },
+                    _ => {
+                        return Err(Response::error(
+                            400,
+                            "fleet_query",
+                            "watch accepts only since and format parameters",
+                        ));
+                    }
+                }
+            }
+        }
+        let outcome = self
+            .open("GET /v1/watch")?
+            .fleet_watch_since(since_rv)
+            .map_err(|error| store_error(&error))?;
+        match outcome {
+            Ok((head_rv, events)) => {
+                let bookmark = WatchEvent {
+                    rv: head_rv,
+                    kind: kiln_core::fleet::watch::WatchEventKind::Bookmark,
+                    resource: kiln_core::fleet::watch::WatchResourceKind::Bookmark,
+                    key: "bookmark".to_owned(),
+                    observed_ms: now_ms,
+                    payload_json: None,
+                };
+                if sse_format {
+                    use std::fmt::Write as _;
+                    let mut out = String::new();
+                    for event in &events {
+                        let data = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
+                        let _ = writeln!(out, "id: {}\nevent: watch\ndata: {data}\n", event.rv);
+                    }
+                    let bm_data =
+                        serde_json::to_string(&bookmark).unwrap_or_else(|_| "{}".to_owned());
+                    let _ = writeln!(out, "id: {}\nevent: bookmark\ndata: {bm_data}\n", bookmark.rv);
+                    Ok(Response::sse(out))
+                } else {
+                    Ok(Response::new(
+                        200,
+                        json!({
+                            "head_rv": head_rv,
+                            "since_rv": since_rv,
+                            "events": events,
+                            "bookmark": bookmark,
+                        }),
+                    ))
+                }
+            }
+            Err(WatchError::TooOld {
+                cursor_rv,
+                oldest_rv,
+                current_head_rv,
+            }) => Ok(Response::new(
+                410,
+                json!({
+                    "code": "resync_required",
+                    "error": format!(
+                        "watch cursor rv {cursor_rv} was evicted (oldest retained rv {oldest_rv})"
+                    ),
+                    "cursor_rv": cursor_rv,
+                    "oldest_rv": oldest_rv,
+                    "current_head_rv": current_head_rv,
+                }),
+            )),
+            Err(WatchError::CursorAhead {
+                cursor_rv,
+                current_head_rv,
+            }) => Err(Response::error(
+                400,
+                "fleet_watch_cursor_ahead",
+                format!("cursor rv {cursor_rv} exceeds current head rv {current_head_rv}"),
+            )),
+            Err(WatchError::InvalidEvent { field, message }) => Err(Response::error(
+                400,
+                "fleet_watch_invalid",
+                format!("{field}: {message}"),
+            )),
+        }
+    }
+
+    // r[impl kiln.fleet.machine_drift.classify]
+    fn machines_drift(&self, now_ms: u64) -> Handled {
+        let names: Vec<String> = self
+            .config
+            .machines()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let reports = self
+            .open("GET /v1/machines/drift")?
+            .fleet_machine_drift(&names, DEFAULT_STATUS_STALE_AFTER_MS, now_ms)
+            .map_err(|error| store_error(&error))?;
+        Ok(Response::new(
+            200,
+            json!({ "observed_ms": now_ms, "machines": reports }),
+        ))
+    }
+
+    // r[impl kiln.fleet.machine_drift.cas]
+    // r[impl kiln.fleet.machine_drift.cas.conflict]
+    fn set_machine_spec(
+        &self,
+        machine: &str,
+        name: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
+        self.operator(machine)?;
+        if !machine_label(name) {
+            return Err(Response::error(
+                400,
+                "fleet_machine_invalid",
+                "machine name must be a lowercase label",
+            ));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Body {
+            target_rev: String,
+            target_flake_ref: String,
+            #[serde(default)]
+            expected_generation: Option<u64>,
+            #[serde(default)]
+            expected_resource_version: Option<u64>,
+        }
+        let body: Body = parse_body(body)?;
+        let req = SpecUpdateRequest {
+            machine: name.to_owned(),
+            target_rev: body.target_rev,
+            target_flake_ref: body.target_flake_ref,
+            expected_generation: body.expected_generation,
+        };
+        let (spec, rv) = self
+            .open("POST /v1/machines/{name}/spec")?
+            .fleet_set_machine_spec(
+                &req,
+                body.expected_resource_version,
+                machine,
+                self.config.is_operator(machine),
+                now_ms,
+            )
+            .map_err(|error| store_error(&error))?;
+        Ok(Response::new(200, json!({ "spec": spec, "rv": rv })))
+    }
+
+    fn report_machine_status(
+        &self,
+        machine: &str,
+        name: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
+        if machine != name && !self.config.is_operator(machine) {
+            return Err(Response::error(
+                403,
+                "fleet_operator_required",
+                "only the host itself or an operator may report machine status",
+            ));
+        }
+        if !machine_label(name) {
+            return Err(Response::error(
+                400,
+                "fleet_machine_invalid",
+                "machine name must be a lowercase label",
+            ));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Body {
+            #[serde(default)]
+            observed_rev: Option<String>,
+            #[serde(default)]
+            observed_generation: u64,
+            #[serde(default)]
+            system_path: Option<String>,
+            #[serde(default)]
+            conditions: Vec<MachineCondition>,
+        }
+        let body: Body = parse_body(body)?;
+        let status = MachineObservedStatus {
+            machine: name.to_owned(),
+            observed_rev: body.observed_rev,
+            observed_generation: body.observed_generation,
+            system_path: body.system_path,
+            conditions: body.conditions,
+            reported_ms: now_ms,
+        };
+        let (report, rv) = self
+            .open("POST /v1/machines/{name}/status")?
+            .fleet_report_machine_status(status, now_ms)
+            .map_err(|error| store_error(&error))?;
+        Ok(Response::new(200, json!({ "report": report, "rv": rv })))
+    }
+
+    // r[impl kiln.fleet.cordon.no_schedule]
+    // r[impl kiln.fleet.fdb.admit]
+    fn cordon_machine(&self, machine: &str, name: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator(machine)?;
+        if !machine_label(name) {
+            return Err(Response::error(
+                400,
+                "fleet_machine_invalid",
+                "machine name must be a lowercase label",
+            ));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Body {
+            reason: String,
+            #[serde(default)]
+            drain_timeout_ms: Option<u64>,
+            #[serde(default)]
+            expected_resource_version: Option<u64>,
+        }
+        let body: Body = parse_body(body)?;
+        let reason = validate_reason(Some(&body.reason))
+            .map_err(|msg| Response::error(400, "fleet_body", msg))?
+            .ok_or_else(|| Response::error(400, "fleet_body", "cordon reason is required"))?;
+        let deadline = now_ms.saturating_add(body.drain_timeout_ms.unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS));
+        let (cordon, rv) = self
+            .open("POST /v1/machines/{name}/cordon")?
+            .fleet_cordon_machine(
+                name,
+                reason,
+                deadline,
+                body.expected_resource_version,
+                machine,
+                true,
+                now_ms,
+            )
+            .map_err(|error| store_error(&error))?;
+        Ok(Response::new(
+            200,
+            json!({ "machine": name, "cordon": cordon, "rv": rv }),
+        ))
+    }
+
+    fn uncordon_machine(&self, machine: &str, name: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator(machine)?;
+        if !machine_label(name) {
+            return Err(Response::error(
+                400,
+                "fleet_machine_invalid",
+                "machine name must be a lowercase label",
+            ));
+        }
+        #[derive(Deserialize, Default)]
+        #[serde(deny_unknown_fields)]
+        struct Body {
+            #[serde(default)]
+            expected_resource_version: Option<u64>,
+        }
+        let body: Body = if body.is_empty() {
+            Body::default()
+        } else {
+            parse_body(body)?
+        };
+        let (cordon, rv) = self
+            .open("POST /v1/machines/{name}/uncordon")?
+            .fleet_uncordon_machine(name, body.expected_resource_version, machine, true, now_ms)
+            .map_err(|error| store_error(&error))?;
+        Ok(Response::new(
+            200,
+            json!({ "machine": name, "cordon": cordon, "rv": rv }),
+        ))
+    }
+
+    fn set_machine_taints(&self, machine: &str, name: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator(machine)?;
+        if !machine_label(name) {
+            return Err(Response::error(
+                400,
+                "fleet_machine_invalid",
+                "machine name must be a lowercase label",
+            ));
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Body {
+            taints: Vec<MachineTaint>,
+            #[serde(default)]
+            expected_resource_version: Option<u64>,
+        }
+        let body: Body = parse_body(body)?;
+        let (taints, rv) = self
+            .open("POST /v1/machines/{name}/taints")?
+            .fleet_set_machine_taints(
+                name,
+                body.taints,
+                body.expected_resource_version,
+                machine,
+                true,
+                now_ms,
+            )
+            .map_err(|error| store_error(&error))?;
+        Ok(Response::new(
+            200,
+            json!({ "machine": name, "taints": taints, "rv": rv }),
+        ))
+    }
+
+    fn get_disruption_budgets(&self) -> Handled {
+        let scheduling = self
+            .open("GET /v1/disruption-budgets")?
+            .fleet_scheduling_state()
+            .map_err(|error| store_error(&error))?;
+        Ok(Response::new(
+            200,
+            json!({ "disruption_budgets": scheduling.disruption_budgets }),
+        ))
+    }
+
+    fn set_disruption_budgets(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator(machine)?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Body {
+            disruption_budgets: Vec<FleetDisruptionBudget>,
+            #[serde(default)]
+            expected_resource_version: Option<u64>,
+        }
+        let body: Body = parse_body(body)?;
+        let (budgets, rv) = self
+            .open("POST /v1/disruption-budgets")?
+            .fleet_set_disruption_budgets(
+                body.disruption_budgets,
+                body.expected_resource_version,
+                machine,
+                true,
+                now_ms,
+            )
+            .map_err(|error| store_error(&error))?;
+        Ok(Response::new(
+            200,
+            json!({ "disruption_budgets": budgets, "rv": rv }),
+        ))
+    }
+
+    fn list_finalizers(&self) -> Handled {
+        let finalizers = self
+            .open("GET /v1/finalizers")?
+            .fleet_finalizers()
+            .map_err(|error| store_error(&error))?;
+        Ok(Response::new(200, json!({ "finalizers": finalizers })))
+    }
+
+    fn confirm_finalizer(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator(machine)?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Body {
+            key: FinalizerKey,
+        }
+        let body: Body = parse_body(body)?;
+        let (state, effects, rv) = self
+            .open("POST /v1/finalizers/{id}/confirm")?
+            .fleet_step_finalizer(
+                id,
+                FinalizerCommand::Complete {
+                    key: body.key,
+                    now_ms,
+                },
+                now_ms,
+            )
+            .map_err(|error| store_error(&error))?;
+        Ok(Response::new(
+            200,
+            json!({ "attempt": id, "finalizer": state, "effects": effects, "rv": rv }),
+        ))
+    }
+
+    fn force_clear_finalizer(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator(machine)?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Body {
+            key: FinalizerKey,
+            reason: String,
+        }
+        let body: Body = parse_body(body)?;
+        let (state, effects, rv) = self
+            .open("POST /v1/finalizers/{id}/force-clear")?
+            .fleet_step_finalizer(
+                id,
+                FinalizerCommand::OperatorForceClear {
+                    key: body.key,
+                    operator: machine.to_owned(),
+                    reason: body.reason,
+                    now_ms,
+                },
+                now_ms,
+            )
+            .map_err(|error| store_error(&error))?;
+        Ok(Response::new(
+            200,
+            json!({ "attempt": id, "finalizer": state, "effects": effects, "rv": rv }),
         ))
     }
 

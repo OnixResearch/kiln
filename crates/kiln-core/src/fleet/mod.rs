@@ -6,6 +6,7 @@
 //! a pure decision over recorded state and observations; shells own the
 //! store, the herdr transport, the swarm mirror and clocks.
 
+pub mod admission;
 pub mod claims;
 pub mod decision;
 pub mod drift;
@@ -18,6 +19,7 @@ pub mod scheduling;
 pub mod scope;
 pub mod session;
 pub mod swarm;
+pub mod watch;
 
 pub use claims::*;
 pub use decision::*;

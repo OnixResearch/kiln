@@ -22,7 +22,12 @@ use kiln_adapter_herdr::{
     attempt_short, evaluate_queued_rebalance, place, place_with_policy,
 };
 use kiln_adapter_swarm::Article;
+use kiln_core::fleet::finalizers::{FinalizerCommand, FinalizerKey, TargetOutcome};
 use kiln_core::fleet::placement::MoveRequest;
+use kiln_core::fleet::scheduling::{
+    CordonState, DEFAULT_CPU_SHED_PCT, DEFAULT_MEMORY_SHED_PCT, SchedulingMatch,
+    evaluate_machine_placement, synthesize_pressure_taints,
+};
 use kiln_core::fleet::{
     AgentStatus, ClaimCommand, ClaimEffect, ClaimOutcome, FleetAgent, FleetEffect, FleetScope,
     FleetSession, ForeignClaim, HandoffInstructions, Observation, Placement, SessionState,
@@ -239,7 +244,48 @@ impl Dispatcher {
         }
         let controls = self.service.controls_snapshot();
         let dispatch_paused = controls.dispatch_pause.paused;
-        let dispatch_occupancy = filter_draining_occupancy(&occupancy, &controls);
+        let mut dispatch_occupancy = filter_draining_occupancy(&occupancy, &controls);
+        if let Ok(scheduling) = self.store.fleet_scheduling_state() {
+            let mut rejected = BTreeSet::new();
+            for machine in dispatch_occupancy.machines.keys() {
+                let cordon = scheduling
+                    .cordons
+                    .get(machine)
+                    .cloned()
+                    .unwrap_or(CordonState::Active);
+                let mut taints = scheduling
+                    .taints
+                    .get(machine)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(pressure) = sampled_pressure.get(machine) {
+                    let policy = PressurePolicy::default();
+                    let cpu_pct = u8::try_from((pressure.cpu_permille / 10).min(100)).ok();
+                    let mem_pct = u8::try_from((pressure.memory_permille / 10).min(100)).ok();
+                    let cpu_shed = u8::try_from((policy.max_cpu_permille / 10).min(100))
+                        .unwrap_or(DEFAULT_CPU_SHED_PCT);
+                    let mem_shed = u8::try_from((policy.max_memory_permille / 10).min(100))
+                        .unwrap_or(DEFAULT_MEMORY_SHED_PCT);
+                    taints.extend(synthesize_pressure_taints(
+                        cpu_pct, mem_pct, cpu_shed, mem_shed,
+                    ));
+                }
+                if matches!(
+                    evaluate_machine_placement(&cordon, &taints, &[]),
+                    SchedulingMatch::RejectHard { .. }
+                ) {
+                    rejected.insert(machine.clone());
+                }
+            }
+            if !rejected.is_empty() {
+                dispatch_occupancy
+                    .machines
+                    .retain(|label, _| !rejected.contains(label));
+                dispatch_occupancy
+                    .pressure
+                    .retain(|label, _| !rejected.contains(label));
+            }
+        }
         let raw_free_slots = free_slots(
             herdr.inventory(),
             &dispatch_occupancy,
@@ -616,6 +662,19 @@ impl Dispatcher {
                 now_ms,
             );
             return Ok(true);
+        }
+        // Attach canonical cleanup finalizers so the attempt cannot finish without
+        // confirmed worktree, pane, and claim cleanup.
+        for key in [
+            FinalizerKey::WorktreePruned,
+            FinalizerKey::HerdrPaneClosed,
+            FinalizerKey::ClaimReleased,
+        ] {
+            let _ = self.store.fleet_step_finalizer(
+                attempt.identity.as_str(),
+                FinalizerCommand::Attach { key },
+                now_ms,
+            );
         }
         let short = short_identity(&attempt.identity);
         let scope = work_scopes(&work)
@@ -1382,28 +1441,85 @@ impl Dispatcher {
             Err(failure) if failure.class == FailureClass::Rejected => Ok(()),
             Err(failure) => Err(failure.to_string()),
         };
+        let attempt_key = session.attempt.as_str().to_owned();
+        let target_outcome = if matches!(session.state, SessionState::Cancelled { .. }) {
+            TargetOutcome::Cancelled
+        } else if matches!(session.state, SessionState::Captured { .. }) {
+            TargetOutcome::Succeeded
+        } else {
+            TargetOutcome::Failed
+        };
+        let _ = self.store.fleet_step_finalizer(
+            &attempt_key,
+            FinalizerCommand::RequestFinish {
+                target: target_outcome,
+                now_ms,
+            },
+            now_ms,
+        );
         if let Some(agent) = &session.agent_name {
-            tolerated(herdr.interrupt(&session.machine, agent))?;
-        }
-        if let Some(workspace) = &session.workspace {
-            let closure = herdr.close_workspace(&session.machine, &workspace.herdr_workspace);
-            if explicit_unknown {
-                closure.map_err(|failure| failure.to_string())?;
-                let agents = herdr
-                    .list_agents(&session.machine)
-                    .map_err(|failure| failure.to_string())?;
-                if agents
-                    .iter()
-                    .any(|agent| agent.name.as_deref() == session.agent_name.as_deref())
-                {
-                    return Err(
-                        "agent from explicit placement still listed after workspace closure".into(),
-                    );
-                }
-            } else {
-                tolerated(closure)?;
+            if let Err(error) = tolerated(herdr.interrupt(&session.machine, agent)) {
+                let _ = self.store.fleet_step_finalizer(
+                    &attempt_key,
+                    FinalizerCommand::FailAttempt {
+                        key: FinalizerKey::HerdrPaneClosed,
+                        error: error.clone(),
+                        now_ms,
+                    },
+                    now_ms,
+                );
+                return Err(error);
             }
         }
+        let _ = self.store.fleet_step_finalizer(
+            &attempt_key,
+            FinalizerCommand::Complete {
+                key: FinalizerKey::HerdrPaneClosed,
+                now_ms,
+            },
+            now_ms,
+        );
+        if let Some(workspace) = &session.workspace {
+            let closure = herdr.close_workspace(&session.machine, &workspace.herdr_workspace);
+            let close_result = if explicit_unknown {
+                closure.map_err(|failure| failure.to_string()).and_then(|()| {
+                    let agents = herdr
+                        .list_agents(&session.machine)
+                        .map_err(|failure| failure.to_string())?;
+                    if agents
+                        .iter()
+                        .any(|agent| agent.name.as_deref() == session.agent_name.as_deref())
+                    {
+                        Err("agent from explicit placement still listed after workspace closure"
+                            .into())
+                    } else {
+                        Ok(())
+                    }
+                })
+            } else {
+                tolerated(closure)
+            };
+            if let Err(error) = close_result {
+                let _ = self.store.fleet_step_finalizer(
+                    &attempt_key,
+                    FinalizerCommand::FailAttempt {
+                        key: FinalizerKey::WorktreePruned,
+                        error: error.clone(),
+                        now_ms,
+                    },
+                    now_ms,
+                );
+                return Err(error);
+            }
+        }
+        let _ = self.store.fleet_step_finalizer(
+            &attempt_key,
+            FinalizerCommand::Complete {
+                key: FinalizerKey::WorktreePruned,
+                now_ms,
+            },
+            now_ms,
+        );
         let config = Arc::clone(&self.service.config);
         let state = self.store.fleet_state()?;
         let claims: Vec<_> = state
@@ -1417,7 +1533,7 @@ impl Dispatcher {
             .map(|claim| (claim.identity.clone(), claim.fence))
             .collect();
         for (identity, fence) in claims {
-            self.store.fleet_claim(
+            if let Err(error) = self.store.fleet_claim(
                 ClaimCommand::Release {
                     identity,
                     fence,
@@ -1426,8 +1542,27 @@ impl Dispatcher {
                 now_ms,
                 &config.machine,
                 &[],
-            )?;
+            ) {
+                let _ = self.store.fleet_step_finalizer(
+                    &attempt_key,
+                    FinalizerCommand::FailAttempt {
+                        key: FinalizerKey::ClaimReleased,
+                        error: error.clone(),
+                        now_ms,
+                    },
+                    now_ms,
+                );
+                return Err(error);
+            }
         }
+        let _ = self.store.fleet_step_finalizer(
+            &attempt_key,
+            FinalizerCommand::Complete {
+                key: FinalizerKey::ClaimReleased,
+                now_ms,
+            },
+            now_ms,
+        );
         if let Some(attempt) = attempt
             && attempt.fence == session.fence
             && attempt.failure == Some(AttemptFailure::Unknown)

@@ -27,7 +27,10 @@ pub mod runbook_routing;
 pub mod stack_publication;
 pub mod verification;
 
-pub use fleet::{FLEET_STATE_KIND, FLEET_STATE_SCHEMA, FleetState};
+pub use fleet::{
+    FLEET_STATE_KIND, FLEET_STATE_SCHEMA, FleetSchedulingState, FleetSnapshot, FleetState,
+    MachineDriftReport,
+};
 pub use queue::{DeliveryQueue, DeliveryQueueError, QueuedDelivery};
 pub use runbook_routing::{RunbookRoutingLock, RunbookRoutingStore};
 
@@ -1729,6 +1732,19 @@ impl Implementer {
         )?;
         transaction.commit().map_err(text)?;
         Ok(result)
+    }
+}
+
+fn load_version(transaction: &Transaction<'_>, kind: &str) -> Result<u64, String> {
+    let row = transaction.query_row(
+        "SELECT version FROM implementation_state WHERE kind = ?1",
+        params![kind],
+        |row| row.get::<_, i64>(0),
+    );
+    match row {
+        Ok(version) => u64::try_from(version).map_err(text),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(0),
+        Err(error) => Err(text(error)),
     }
 }
 

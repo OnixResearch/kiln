@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::api::Service;
-use crate::http::{Response, read_request, write_response};
+use crate::http::{Response, serve_stream, write_response};
 use crate::log;
 
 /// Concurrent connections served; more are answered 503 at once.
@@ -91,9 +91,7 @@ fn connection(mut stream: TcpStream, service: &Service) {
     let Ok(peer) = stream.peer_addr() else {
         return;
     };
-    let response = match read_request(&mut stream) {
-        Ok(request) => service.handle(peer.ip(), &request),
-        Err(error) => error.response(),
-    };
-    let _ = write_response(&mut stream, &response);
+    serve_stream(&mut stream, true, |request| {
+        service.handle(peer.ip(), request)
+    });
 }

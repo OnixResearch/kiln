@@ -80,14 +80,55 @@ pub struct MachineSnapshot {
     pub mem_pct: Option<u64>,
     pub gpu_pct: Option<u64>,
     pub overloaded: bool,
+    /// Optional drift state (`in_sync`, `drifted`, `degraded`, `unknown`).
+    #[serde(default)]
+    pub drift_state: Option<String>,
+    /// Optional cordon reason when explicitly cordoned.
+    #[serde(default)]
+    pub cordon_reason: Option<String>,
+    /// Number of active static taints on this machine.
+    #[serde(default)]
+    pub taint_count: usize,
 }
 
 impl MachineSnapshot {
-    /// Returns `true` when `filter` matches this machine's name or health.
+    /// Returns `true` when `filter` matches this machine's name, health, or drift state.
     #[must_use]
     pub fn matches(&self, filter: &str) -> bool {
-        matches_filter(&self.name, filter) || matches_filter(&self.health, filter)
+        matches_filter(&self.name, filter)
+            || matches_filter(&self.health, filter)
+            || self
+                .drift_state
+                .as_deref()
+                .is_some_and(|drift| matches_filter(drift, filter))
     }
+}
+
+/// Normalized attempt finalizer row parsed from `/v1/finalizers` or `/v1/snapshot`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FinalizerSnapshot {
+    pub attempt: String,
+    pub phase: String,
+    pub pending_count: usize,
+    pub stuck_key: Option<String>,
+    pub last_error: Option<String>,
+}
+
+/// One typed watch delta frame parsed from `/v1/watch`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WatchDelta {
+    pub rv: u64,
+    pub kind: String,
+    pub resource: String,
+    pub key: String,
+}
+
+/// Parsed response from `/v1/watch?since=<rv>`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WatchBatch {
+    pub head_rv: u64,
+    pub events: Vec<WatchDelta>,
+    pub resync_required: bool,
 }
 
 /// Normalized lease/claim row parsed from `/v1/claims` or `/api/fleet/claims`.
@@ -158,6 +199,10 @@ pub struct CockpitSnapshot {
     pub dispatch_state: String,
     pub error: Option<String>,
     pub observed_at_ms: u64,
+    #[serde(default)]
+    pub head_rv: u64,
+    #[serde(default)]
+    pub finalizers: Vec<FinalizerSnapshot>,
 }
 
 impl CockpitSnapshot {
@@ -211,12 +256,7 @@ fn clamp_permille_pct(pressure: Option<&JsonValue>, key: &str) -> Option<u64> {
         .map(|v| (v / PERMILLE_DIVISOR).min(MAX_PRESSURE_PCT))
 }
 
-/// Parse `/v1/machines` or `/api/fleet/machines` JSON into typed [`MachineSnapshot`]s.
-#[must_use]
-pub fn parse_machines_json(raw: &str) -> Vec<MachineSnapshot> {
-    let Ok(value) = parse_json(raw) else {
-        return Vec::new();
-    };
+fn parse_machines_from_value(value: &JsonValue) -> Vec<MachineSnapshot> {
     let Some(rows) = value.get("machines").and_then(JsonValue::as_array) else {
         return Vec::new();
     };
@@ -245,6 +285,21 @@ pub fn parse_machines_json(raw: &str) -> Vec<MachineSnapshot> {
                 .and_then(|p| p.get("overloaded"))
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false);
+            let drift_state = m
+                .get("drift")
+                .and_then(|d| d.get("state"))
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let cordon_reason = m
+                .get("cordon")
+                .and_then(|c| c.get("Cordoned"))
+                .and_then(|c| c.get("reason"))
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let taint_count = m
+                .get("taints")
+                .and_then(JsonValue::as_array)
+                .map_or(0, |arr| arr.len());
             MachineSnapshot {
                 name,
                 health,
@@ -253,17 +308,153 @@ pub fn parse_machines_json(raw: &str) -> Vec<MachineSnapshot> {
                 mem_pct,
                 gpu_pct,
                 overloaded,
+                drift_state,
+                cordon_reason,
+                taint_count,
             }
         })
         .collect()
 }
 
-/// Parse `/v1/claims` or `/api/fleet/claims` JSON into typed [`ClaimSnapshot`]s.
+/// Parse `/v1/machines` or `/api/fleet/machines` JSON into typed [`MachineSnapshot`]s.
 #[must_use]
-pub fn parse_claims_json(raw: &str) -> Vec<ClaimSnapshot> {
+pub fn parse_machines_json(raw: &str) -> Vec<MachineSnapshot> {
     let Ok(value) = parse_json(raw) else {
         return Vec::new();
     };
+    parse_machines_from_value(&value)
+}
+
+fn parse_finalizers_from_value(value: &JsonValue) -> Vec<FinalizerSnapshot> {
+    let Some(map) = value.get("finalizers").and_then(JsonValue::as_object) else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(attempt, state)| {
+            let phase_obj = state.get("phase")?;
+            let phase = phase_obj
+                .get("phase")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("unknown")
+                .to_string();
+            let pending_count = state
+                .get("pending")
+                .and_then(JsonValue::as_array)
+                .map_or(0, |arr| arr.len());
+            let stuck_key = phase_obj
+                .get("stuck_key")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let last_error = phase_obj
+                .get("last_error")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            Some(FinalizerSnapshot {
+                attempt: attempt.clone(),
+                phase,
+                pending_count,
+                stuck_key,
+                last_error,
+            })
+        })
+        .collect()
+}
+
+/// Parse `/v1/finalizers` JSON into typed [`FinalizerSnapshot`] rows.
+#[must_use]
+pub fn parse_finalizers_json(raw: &str) -> Vec<FinalizerSnapshot> {
+    let Ok(value) = parse_json(raw) else {
+        return Vec::new();
+    };
+    parse_finalizers_from_value(&value)
+}
+
+/// Parse `/v1/watch?since=<rv>` JSON (including `410` `resync_required` payloads).
+#[must_use]
+pub fn parse_watch_json(raw: &str) -> Option<WatchBatch> {
+    let value = parse_json(raw).ok()?;
+    if value.get("code").and_then(JsonValue::as_str) == Some("resync_required") {
+        let head_rv = value
+            .get("current_head_rv")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        return Some(WatchBatch {
+            head_rv,
+            events: Vec::new(),
+            resync_required: true,
+        });
+    }
+    let head_rv = value.get("head_rv").and_then(JsonValue::as_u64)?;
+    let events = value
+        .get("events")
+        .and_then(JsonValue::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| {
+                    Some(WatchDelta {
+                        rv: e.get("rv").and_then(JsonValue::as_u64)?,
+                        kind: e.get("kind").and_then(JsonValue::as_str)?.to_string(),
+                        resource: e.get("resource").and_then(JsonValue::as_str)?.to_string(),
+                        key: e.get("key").and_then(JsonValue::as_str)?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(WatchBatch {
+        head_rv,
+        events,
+        resync_required: false,
+    })
+}
+
+/// Parse a unified `/v1/snapshot` response into a complete [`CockpitSnapshot`] in one pass.
+#[must_use]
+pub fn parse_unified_snapshot_json(raw: &str, observed_at_ms: u64) -> Option<CockpitSnapshot> {
+    let value = parse_json(raw).ok()?;
+    let machines_val = value.get("machines")?;
+    let mut machines = parse_machines_from_value(machines_val);
+    // Enrich drift state from top-level `drift` map if not already inline on each machine.
+    if let Some(drift_map) = value.get("drift").and_then(JsonValue::as_object) {
+        for machine in &mut machines {
+            if machine.drift_state.is_none()
+                && let Some(entry) = drift_map.get(&machine.name)
+                && let Some(state) = entry
+                    .get("drift")
+                    .and_then(|d| d.get("state"))
+                    .and_then(JsonValue::as_str)
+            {
+                machine.drift_state = Some(state.to_string());
+            }
+        }
+    }
+    let claims = value
+        .get("claims")
+        .map(parse_claims_from_value)
+        .unwrap_or_default();
+    let work = value
+        .get("work")
+        .map(parse_work_from_value)
+        .unwrap_or_default();
+    let finalizers = parse_finalizers_from_value(&value);
+    let head_rv = value
+        .get("head_rv")
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(0);
+    Some(CockpitSnapshot {
+        machines,
+        claims,
+        work,
+        panes: Vec::new(),
+        dispatch_state: "running".to_string(),
+        error: None,
+        observed_at_ms,
+        head_rv,
+        finalizers,
+    })
+}
+
+fn parse_claims_from_value(value: &JsonValue) -> Vec<ClaimSnapshot> {
     let Some(rows) = value.get("claims").and_then(JsonValue::as_array) else {
         return Vec::new();
     };
@@ -306,12 +497,16 @@ pub fn parse_claims_json(raw: &str) -> Vec<ClaimSnapshot> {
         .collect()
 }
 
-/// Parse `/v1/work` or `/api/fleet/work` JSON into typed [`WorkSnapshot`]s.
+/// Parse `/v1/claims` or `/api/fleet/claims` JSON into typed [`ClaimSnapshot`]s.
 #[must_use]
-pub fn parse_work_json(raw: &str) -> Vec<WorkSnapshot> {
+pub fn parse_claims_json(raw: &str) -> Vec<ClaimSnapshot> {
     let Ok(value) = parse_json(raw) else {
         return Vec::new();
     };
+    parse_claims_from_value(&value)
+}
+
+fn parse_work_from_value(value: &JsonValue) -> Vec<WorkSnapshot> {
     let mut out = Vec::new();
     for (key, blocked) in [("ranked", false), ("blocked", true)] {
         if let Some(rows) = value.get(key).and_then(JsonValue::as_array) {
@@ -345,6 +540,15 @@ pub fn parse_work_json(raw: &str) -> Vec<WorkSnapshot> {
         }
     }
     out
+}
+
+/// Parse `/v1/work` or `/api/fleet/work` JSON into typed [`WorkSnapshot`]s.
+#[must_use]
+pub fn parse_work_json(raw: &str) -> Vec<WorkSnapshot> {
+    let Ok(value) = parse_json(raw) else {
+        return Vec::new();
+    };
+    parse_work_from_value(&value)
 }
 
 /// Parse `/v1/machines/<host>/windows` JSON into typed [`PaneSnapshot`]s.
@@ -757,6 +961,9 @@ mod tests {
                     mem_pct: Some(100),
                     gpu_pct: Some(100),
                     overloaded: true,
+                    drift_state: None,
+                    cordon_reason: None,
+                    taint_count: 0,
                 },
                 MachineSnapshot {
                     name: "britton-desktop".into(),
@@ -766,6 +973,9 @@ mod tests {
                     mem_pct: None,
                     gpu_pct: None,
                     overloaded: false,
+                    drift_state: None,
+                    cordon_reason: None,
+                    taint_count: 0,
                 },
             ]
         );
@@ -888,6 +1098,9 @@ mod tests {
                 mem_pct: None,
                 gpu_pct: None,
                 overloaded: false,
+                drift_state: None,
+                cordon_reason: None,
+                taint_count: 0,
             }]
         );
     }
@@ -926,6 +1139,8 @@ mod tests {
             dispatch_state: "running".into(),
             error: None,
             observed_at_ms: 100,
+            head_rv: 0,
+            finalizers: Vec::new(),
         };
 
         assert_eq!(snap.filtered_machines("ASPEN").len(), 1);
@@ -938,5 +1153,56 @@ mod tests {
         assert_eq!(CockpitSection::Machines.next(), CockpitSection::Claims);
         assert_eq!(CockpitSection::Egglog.next(), CockpitSection::Machines);
         assert!(CockpitSection::parse("invalid").is_err());
+    }
+
+    #[test]
+    fn parses_unified_snapshot_drift_cordon_finalizers_and_watch_batches() {
+        let unified = r#"{
+            "head_rv": 17,
+            "machines": {
+                "machines": [{
+                    "machine": "aspen3",
+                    "health": "available",
+                    "draining": true,
+                    "cordon": { "Cordoned": { "reason": "deploy", "since_ms": 1, "drain_deadline_ms": 2 } },
+                    "taints": [{ "key": "gpu", "value": "rocm", "effect": "NoSchedule" }]
+                }]
+            },
+            "drift": {
+                "aspen3": { "drift": { "state": "drifted" } }
+            },
+            "claims": { "claims": [] },
+            "work": { "ranked": [], "blocked": [] },
+            "finalizers": {
+                "attempt-1": {
+                    "phase": { "phase": "finalizer_stuck", "stuck_key": "worktree_pruned", "last_error": "dirty tree" },
+                    "pending": ["worktree_pruned"]
+                }
+            }
+        }"#;
+        let snap = parse_unified_snapshot_json(unified, 555)
+            .unwrap_or_else(|| unreachable!("unified snapshot should parse"));
+        assert_eq!(snap.head_rv, 17);
+        assert_eq!(snap.machines.len(), 1);
+        let m = snap.machines.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(m.drift_state.as_deref(), Some("drifted"));
+        assert_eq!(m.cordon_reason.as_deref(), Some("deploy"));
+        assert_eq!(m.taint_count, 1);
+        assert!(m.matches("DRIFT"));
+        assert_eq!(snap.finalizers.len(), 1);
+        let fin = snap.finalizers.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(fin.phase, "finalizer_stuck");
+        assert_eq!(fin.stuck_key.as_deref(), Some("worktree_pruned"));
+
+        let watch_ok = r#"{"head_rv":18,"events":[{"rv":18,"kind":"modified","resource":"machine_drift","key":"aspen3"}]}"#;
+        let batch = parse_watch_json(watch_ok).unwrap_or_else(|| unreachable!());
+        assert!(!batch.resync_required);
+        assert_eq!(batch.head_rv, 18);
+        assert_eq!(batch.events.len(), 1);
+
+        let watch_410 = r#"{"code":"resync_required","current_head_rv":99}"#;
+        let stale = parse_watch_json(watch_410).unwrap_or_else(|| unreachable!());
+        assert!(stale.resync_required);
+        assert_eq!(stale.head_rv, 99);
     }
 }

@@ -15,12 +15,13 @@ use serde_json::Value;
 use crate::dispatch::resolve_sibling_candidates;
 
 pub const DOCTOR_USAGE: &str = "\
-usage: kiln doctor [--config PATH] [--json]
+usage: kiln doctor [--config PATH] [--fleet-url URL] [--json]
 
 options:
-  --config PATH   path to kiln.json (kiln.factory-workspace.v1) to validate
-  --json          emit machine-readable JSON report on stdout
-  --help, -h      print this text";
+  --config PATH     path to kiln.json (kiln.factory-workspace.v1) to validate
+  --fleet-url URL   optional live kiln-fleet URL to check drift, cordons & finalizers
+  --json            emit machine-readable JSON report on stdout
+  --help, -h        print this text";
 
 pub const WORKSPACE_SCHEMA_V1: &str = "kiln.factory-workspace.v1";
 pub const DOCTOR_REPORT_SCHEMA_V1: &str = "kiln.doctor-report.v1";
@@ -39,7 +40,11 @@ const NESTED_PATH_SECTIONS: [&str; 4] = ["ci", "review", "cairn", "observations"
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DoctorAction {
     Help,
-    Run { config: Option<PathBuf>, json: bool },
+    Run {
+        config: Option<PathBuf>,
+        fleet_url: Option<String>,
+        json: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -95,6 +100,7 @@ pub fn parse_doctor_args(
     }
 
     let mut config: Option<PathBuf> = None;
+    let mut fleet_url: Option<String> = None;
     let mut json = false;
     let mut iter = args.drain(..);
     while let Some(flag) = iter.next() {
@@ -109,6 +115,20 @@ pub fn parse_doctor_args(
                     .ok_or_else(|| DoctorError::Usage(DOCTOR_USAGE.to_owned()))?;
                 config = Some(PathBuf::from(value));
             }
+            "--fleet-url" => {
+                if fleet_url.is_some() {
+                    return Err(DoctorError::Usage(DOCTOR_USAGE.to_owned()));
+                }
+                let value = iter
+                    .next()
+                    .filter(|value| {
+                        !value.is_empty()
+                            && !value.starts_with("--")
+                            && (value.starts_with("http://") || value.starts_with("https://"))
+                    })
+                    .ok_or_else(|| DoctorError::Usage(DOCTOR_USAGE.to_owned()))?;
+                fleet_url = Some(value.trim_end_matches('/').to_owned());
+            }
             "--json" => {
                 if json {
                     return Err(DoctorError::Usage(DOCTOR_USAGE.to_owned()));
@@ -120,7 +140,11 @@ pub fn parse_doctor_args(
         }
     }
 
-    Ok(DoctorAction::Run { config, json })
+    Ok(DoctorAction::Run {
+        config,
+        fleet_url,
+        json,
+    })
 }
 
 /// Purely validate a `kiln.json` (`kiln.factory-workspace.v1`) payload and
@@ -313,7 +337,12 @@ pub fn run(arguments: impl Iterator<Item = String>) -> i32 {
             return EXIT_USAGE;
         }
     };
-    let DoctorAction::Run { config, json } = action else {
+    let DoctorAction::Run {
+        config,
+        fleet_url,
+        json,
+    } = action
+    else {
         println!("{DOCTOR_USAGE}");
         return EXIT_OK;
     };
@@ -321,6 +350,9 @@ pub fn run(arguments: impl Iterator<Item = String>) -> i32 {
     let mut checks = Vec::new();
     if let Some(config_path) = config.as_deref() {
         checks.extend(check_workspace_config(config_path));
+    }
+    if let Some(url) = fleet_url.as_deref() {
+        checks.extend(check_live_fleet(url));
     }
     checks.extend(check_tool_availability());
 
@@ -339,6 +371,111 @@ pub fn run(arguments: impl Iterator<Item = String>) -> i32 {
     println!("{rendered}");
 
     if report.ok { EXIT_OK } else { EXIT_FAILURE }
+}
+
+/// Purely evaluate a live [`kiln_ui_core::fleet_snapshot::CockpitSnapshot`]
+/// into structured Fleet health, drift, cordon, and finalizer diagnostic checks.
+#[must_use]
+pub fn evaluate_fleet_snapshot_checks(
+    snap: &kiln_ui_core::fleet_snapshot::CockpitSnapshot,
+) -> Vec<DoctorCheck> {
+    let mut checks = vec![DoctorCheck {
+        name: "fleet.snapshot".to_owned(),
+        severity: CheckSeverity::Ok,
+        detail: format!(
+            "rv={} machines={} claims={} work={}",
+            snap.head_rv,
+            snap.machines.len(),
+            snap.claims.len(),
+            snap.work.len()
+        ),
+    }];
+    for m in &snap.machines {
+        match m.drift_state.as_deref() {
+            Some("degraded") => checks.push(DoctorCheck {
+                name: format!("fleet.drift.{}", m.name),
+                severity: CheckSeverity::Error,
+                detail: "machine is classified DEGRADED".to_owned(),
+            }),
+            Some("drifted") => checks.push(DoctorCheck {
+                name: format!("fleet.drift.{}", m.name),
+                severity: CheckSeverity::Warning,
+                detail: "machine revision/generation is DRIFTED from desired spec".to_owned(),
+            }),
+            Some("in_sync") => checks.push(DoctorCheck {
+                name: format!("fleet.drift.{}", m.name),
+                severity: CheckSeverity::Ok,
+                detail: "in_sync".to_owned(),
+            }),
+            _ => {}
+        }
+        if let Some(reason) = &m.cordon_reason {
+            checks.push(DoctorCheck {
+                name: format!("fleet.cordon.{}", m.name),
+                severity: CheckSeverity::Warning,
+                detail: format!("cordoned ({reason})"),
+            });
+        }
+    }
+    let stuck: Vec<&kiln_ui_core::fleet_snapshot::FinalizerSnapshot> = snap
+        .finalizers
+        .iter()
+        .filter(|f| f.phase == "finalizer_stuck")
+        .collect();
+    if !stuck.is_empty() {
+        checks.push(DoctorCheck {
+            name: "fleet.finalizers".to_owned(),
+            severity: CheckSeverity::Error,
+            detail: format!("{} stuck finalizer(s) require operator attention", stuck.len()),
+        });
+    } else {
+        let terminating = snap
+            .finalizers
+            .iter()
+            .filter(|f| f.phase == "terminating")
+            .count();
+        if terminating > 0 {
+            checks.push(DoctorCheck {
+                name: "fleet.finalizers".to_owned(),
+                severity: CheckSeverity::Warning,
+                detail: format!("{terminating} attempt(s) still terminating"),
+            });
+        }
+    }
+    checks
+}
+
+fn check_live_fleet(base_url: &str) -> Vec<DoctorCheck> {
+    let client = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(3))
+        .timeout_read(std::time::Duration::from_secs(3))
+        .build();
+    let url = format!("{base_url}/v1/snapshot");
+    let raw = match client.get(&url).call().and_then(|r| Ok(r.into_string())) {
+        Ok(Ok(text)) => text,
+        Ok(Err(err)) => {
+            return vec![DoctorCheck {
+                name: "fleet.snapshot".to_owned(),
+                severity: CheckSeverity::Error,
+                detail: format!("failed to read {url}: {err}"),
+            }];
+        }
+        Err(err) => {
+            return vec![DoctorCheck {
+                name: "fleet.snapshot".to_owned(),
+                severity: CheckSeverity::Error,
+                detail: format!("cannot reach {url}: {err}"),
+            }];
+        }
+    };
+    let Some(snap) = kiln_ui_core::fleet_snapshot::parse_unified_snapshot_json(&raw, 0) else {
+        return vec![DoctorCheck {
+            name: "fleet.snapshot".to_owned(),
+            severity: CheckSeverity::Error,
+            detail: format!("malformed snapshot payload from {url}"),
+        }];
+    };
+    evaluate_fleet_snapshot_checks(&snap)
 }
 
 fn check_workspace_config(config_path: &Path) -> Vec<DoctorCheck> {
@@ -494,6 +631,7 @@ mod tests {
             parse_doctor_args(std::iter::empty()),
             Ok(DoctorAction::Run {
                 config: None,
+                fleet_url: None,
                 json: false,
             })
         );
@@ -507,12 +645,19 @@ mod tests {
         );
         assert_eq!(
             parse_doctor_args(
-                ["--config", "/tmp/ws/kiln.json", "--json"]
-                    .into_iter()
-                    .map(str::to_owned)
+                [
+                    "--config",
+                    "/tmp/ws/kiln.json",
+                    "--fleet-url",
+                    "http://127.0.0.1:8095/",
+                    "--json"
+                ]
+                .into_iter()
+                .map(str::to_owned)
             ),
             Ok(DoctorAction::Run {
                 config: Some(PathBuf::from("/tmp/ws/kiln.json")),
+                fleet_url: Some("http://127.0.0.1:8095".to_owned()),
                 json: true,
             })
         );
@@ -667,5 +812,47 @@ mod tests {
             parsed.get("schema").and_then(Value::as_str),
             Some(DOCTOR_REPORT_SCHEMA_V1)
         );
+    }
+
+    #[test]
+    fn evaluate_fleet_snapshot_checks_flags_degraded_drifted_and_stuck_finalizers() {
+        use kiln_ui_core::fleet_snapshot::{CockpitSnapshot, FinalizerSnapshot, MachineSnapshot};
+
+        let healthy = CockpitSnapshot {
+            head_rv: 5,
+            machines: vec![MachineSnapshot {
+                name: "aspen3".into(),
+                health: "available".into(),
+                drift_state: Some("in_sync".into()),
+                ..MachineSnapshot::default()
+            }],
+            ..CockpitSnapshot::default()
+        };
+        let ok_report = evaluate_report(evaluate_fleet_snapshot_checks(&healthy));
+        assert!(ok_report.ok);
+
+        let unhealthy = CockpitSnapshot {
+            head_rv: 9,
+            machines: vec![MachineSnapshot {
+                name: "aspen1".into(),
+                health: "available".into(),
+                drift_state: Some("degraded".into()),
+                cordon_reason: Some("deploy".into()),
+                ..MachineSnapshot::default()
+            }],
+            finalizers: vec![FinalizerSnapshot {
+                attempt: "att-1".into(),
+                phase: "finalizer_stuck".into(),
+                pending_count: 1,
+                stuck_key: Some("worktree_pruned".into()),
+                last_error: Some("dirty".into()),
+            }],
+            ..CockpitSnapshot::default()
+        };
+        let bad_report = evaluate_report(evaluate_fleet_snapshot_checks(&unhealthy));
+        assert!(!bad_report.ok);
+        assert!(bad_report.checks.iter().any(|c| c.name == "fleet.drift.aspen1" && c.severity == CheckSeverity::Error));
+        assert!(bad_report.checks.iter().any(|c| c.name == "fleet.cordon.aspen1" && c.severity == CheckSeverity::Warning));
+        assert!(bad_report.checks.iter().any(|c| c.name == "fleet.finalizers" && c.severity == CheckSeverity::Error));
     }
 }

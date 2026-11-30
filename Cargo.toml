@@ -1,5 +1,8 @@
 [workspace]
 members = [
+  "crates/kiln-types",
+  "crates/kiln-http-shell",
+  "crates/kiln-forge-shell",
   "crates/kiln-core",
   "crates/kiln-implementer",
   "crates/kiln-build-graph",
@@ -60,6 +63,9 @@ members = [
 # `kiln-adapter-gitea`), which remain in `members` for explicit `-p` and
 # `--workspace` builds/tests.
 default-members = [
+  "crates/kiln-types",
+  "crates/kiln-http-shell",
+  "crates/kiln-forge-shell",
   "crates/kiln-core",
   "crates/kiln-implementer",
   "crates/kiln-build-graph",
@@ -198,6 +204,9 @@ cairn-core = { path = "vendor/cairn-verifier/crates/cairn-core" }
 bounded-exec = { path = "vendor/bounded-exec/crates/bounded-exec" }
 bounded-exec-core = { path = "vendor/bounded-exec/crates/bounded-exec-core" }
 # Package `onix-kiln-core`; the key and the library name stay `kiln-core`/`kiln_core`.
+kiln-types = { path = "crates/kiln-types" }
+kiln-http-shell = { path = "crates/kiln-http-shell" }
+kiln-forge-shell = { path = "crates/kiln-forge-shell" }
 kiln-core = { package = "onix-kiln-core", path = "crates/kiln-core" }
 kiln-build-graph = { path = "crates/kiln-build-graph" }
 kiln-provider-api = { path = "crates/kiln-provider-api" }

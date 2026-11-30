@@ -31,8 +31,8 @@ use crossterm::terminal::{
 pub use kiln_ui_core::fleet_snapshot::{
     ClaimSnapshot as ClaimRow, CockpitSection as CockpitView, CockpitSnapshot,
     MachineSnapshot as MachineRow, PaneSnapshot as PaneRow, WorkSnapshot as WorkRow,
-    parse_claims_json, parse_dispatch_state_json, parse_machines_json, parse_windows_json,
-    parse_work_json,
+    parse_claims_json, parse_dispatch_state_json, parse_machines_json,
+    parse_unified_snapshot_json, parse_watch_json, parse_windows_json, parse_work_json,
 };
 use kiln_ui_core::safety::CONTROL_FRESHNESS_MS;
 use kiln_ui_core::terminal_protocol::{
@@ -67,6 +67,7 @@ Keys (interactive):
   j / k / Up / Down  Move selection
   /                  Live filter (Enter applies, Esc clears)
   d                  Drain or undrain selected machine (inline y/n confirm)
+  c                  Cordon or uncordon selected machine (inline y/n confirm)
   p                  Pause or resume fleet dispatch (inline y/n confirm)
   R / x              Renew (+30m) or release selected claim (inline y/n confirm)
   Enter              Capture selected Herdr pane & parse agent OSC 7501 status
@@ -136,6 +137,10 @@ enum PendingConfirm {
     Drain {
         machine: String,
         draining: bool,
+    },
+    Cordon {
+        machine: String,
+        cordon: bool,
     },
     DispatchPause {
         pause: bool,
@@ -563,6 +568,28 @@ fn fetch_text(client: &ureq::Agent, url: &str) -> Result<String, String> {
 fn fetch_snapshot(client: &ureq::Agent, base_url: &str) -> CockpitSnapshot {
     let prefix = api_prefix(base_url);
     let now_ms = unix_now_ms();
+    // Fast path: fetch the unified `/v1/snapshot` in ONE HTTP round-trip.
+    if let Ok(snap_raw) = fetch_text(client, &format!("{base_url}{prefix}/snapshot"))
+        && let Some(mut snap) = parse_unified_snapshot_json(&snap_raw, now_ms)
+    {
+        for m in &snap.machines {
+            if m.health == "available"
+                && let Ok(win_raw) = fetch_text(
+                    client,
+                    &format!("{base_url}{prefix}/machines/{}/windows", m.name),
+                )
+            {
+                snap.panes.extend(parse_windows_json(&m.name, &win_raw));
+            }
+        }
+        if let Ok(dispatch_raw) = fetch_text(client, &format!("{base_url}{prefix}/dispatch/status"))
+            && let Some(ds) = parse_dispatch_state_json(&dispatch_raw)
+        {
+            snap.dispatch_state = ds;
+        }
+        return snap;
+    }
+
     let machines_res = fetch_text(client, &format!("{base_url}{prefix}/machines"));
     let claims_res = fetch_text(client, &format!("{base_url}{prefix}/claims"));
     let work_res = fetch_text(client, &format!("{base_url}{prefix}/work"));
@@ -602,6 +629,8 @@ fn fetch_snapshot(client: &ureq::Agent, base_url: &str) -> CockpitSnapshot {
                 dispatch_state,
                 error: None,
                 observed_at_ms: now_ms,
+                head_rv: 0,
+                finalizers: Vec::new(),
             }
         }
         Err(err) => CockpitSnapshot {
@@ -612,7 +641,30 @@ fn fetch_snapshot(client: &ureq::Agent, base_url: &str) -> CockpitSnapshot {
             dispatch_state: "unreachable".to_owned(),
             error: Some(err),
             observed_at_ms: 0,
+            head_rv: 0,
+            finalizers: Vec::new(),
         },
+    }
+}
+
+/// Probe `/v1/watch?since=<rv>` so idle ticks avoid full snapshot reloads.
+/// Returns `true` when a full refresh is needed (events arrived, `410` resync, or watch unsupported).
+fn watch_needs_refresh(client: &ureq::Agent, base_url: &str, current_rv: u64) -> bool {
+    if current_rv == 0 {
+        return true;
+    }
+    let prefix = api_prefix(base_url);
+    let url = format!("{base_url}{prefix}/watch?since={current_rv}");
+    match client.get(&url).call() {
+        Ok(resp) => match resp.into_string() {
+            Ok(raw) => match parse_watch_json(&raw) {
+                Some(batch) => batch.resync_required || !batch.events.is_empty(),
+                None => true,
+            },
+            Err(_) => true,
+        },
+        Err(ureq::Error::Status(410, _)) => true,
+        Err(_) => true,
     }
 }
 
@@ -759,8 +811,14 @@ fn run_interactive(
         }
 
         if last_poll.elapsed() >= POLL_INTERVAL {
-            state.snapshot = fetch_snapshot(client, &state.url);
-            state.clamp_selection();
+            if state.snapshot.observed_at_ms == 0
+                || watch_needs_refresh(client, &state.url, state.snapshot.head_rv)
+            {
+                state.snapshot = fetch_snapshot(client, &state.url);
+                state.clamp_selection();
+            } else {
+                state.snapshot.observed_at_ms = unix_now_ms();
+            }
             if osc_enabled {
                 let (reports, next_alerts) =
                     compute_osc7501_reports(&state.snapshot, &state.active_alert_ids);
@@ -891,6 +949,19 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
                             "reason": "kiln cockpit operator action"
                         }),
                     ),
+                    PendingConfirm::Cordon { machine, cordon } => post_fleet_action(
+                        client,
+                        &state.url,
+                        &format!(
+                            "/machines/{machine}/{}",
+                            if cordon { "cordon" } else { "uncordon" }
+                        ),
+                        &if cordon {
+                            serde_json::json!({ "reason": "kiln cockpit operator cordon" })
+                        } else {
+                            serde_json::json!({})
+                        },
+                    ),
                     PendingConfirm::DispatchPause { pause } => post_fleet_action(
                         client,
                         &state.url,
@@ -1016,6 +1087,26 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
                     state.notice = Some(format!(
                         "Confirm {} {}? [y/n]",
                         if next { "DRAIN" } else { "UNDRAIN" },
+                        machine
+                    ));
+                }
+            }
+            LoopControl::Continue
+        }
+        KeyCode::Char('c') => {
+            if state.view == CockpitView::Machines {
+                let target = state
+                    .filtered_machines()
+                    .get(state.selected)
+                    .map(|m| (m.name.clone(), m.cordon_reason.is_none()));
+                if let Some((machine, next_cordon)) = target {
+                    state.pending = Some(PendingConfirm::Cordon {
+                        machine: machine.clone(),
+                        cordon: next_cordon,
+                    });
+                    state.notice = Some(format!(
+                        "Confirm {} {}? [y/n]",
+                        if next_cordon { "CORDON" } else { "UNCORDON" },
                         machine
                     ));
                 }
@@ -1159,18 +1250,20 @@ fn draw_screen(
         Print("KILN FACTORY STEERING COCKPIT"),
         ResetColor,
         Print(format!(
-            "  {}  |  DISPATCH: {}  |  {}  |  OSC7501:ON  OSC7577:{}\r\n",
+            "  {}  |  DISPATCH: {}  |  RV:{}  |  {}  |  OSC7501:ON  OSC7577:{}\r\n",
             state.url,
             state.snapshot.dispatch_state.to_uppercase(),
+            state.snapshot.head_rv,
             fresh_tag,
             if osc7577_active { "SIGNED" } else { "STANDBY" }
         )),
         Print(format!(
-            "[1] Machines ({})  [2] Claims ({})  [3] Work ({})  [4] Panes ({})  [5] Egglog  Active: {}\r\n",
+            "[1] Machines ({})  [2] Claims ({})  [3] Work ({})  [4] Panes ({})  [5] Egglog  Finalizers:{}  Active: {}\r\n",
             state.snapshot.machines.len(),
             state.snapshot.claims.len(),
             state.snapshot.work.len(),
             state.snapshot.panes.len(),
+            state.snapshot.finalizers.iter().filter(|f| f.phase != "terminal").count(),
             state.view.as_str().to_uppercase()
         ))
     )?;
@@ -1482,6 +1575,7 @@ mod tests {
                 mem_pct: Some(82),
                 gpu_pct: None,
                 overloaded: true,
+                ..MachineRow::default()
             }],
             claims: vec![],
             work: vec![],
@@ -1489,6 +1583,7 @@ mod tests {
             dispatch_state: "running".into(),
             error: None,
             observed_at_ms: 1_000,
+            ..CockpitSnapshot::default()
         };
         let (reports, alerts) = compute_osc7501_reports(&overloaded, &BTreeSet::new());
         assert!(alerts.contains("machine/aspen3"));
@@ -1511,6 +1606,7 @@ mod tests {
                 mem_pct: Some(40),
                 gpu_pct: None,
                 overloaded: false,
+                ..MachineRow::default()
             }],
             claims: vec![],
             work: vec![],
@@ -1518,6 +1614,7 @@ mod tests {
             dispatch_state: "running".into(),
             error: None,
             observed_at_ms: 2_000,
+            ..CockpitSnapshot::default()
         };
         let (reports2, alerts2) = compute_osc7501_reports(&recovered, &alerts);
         assert!(alerts2.is_empty());

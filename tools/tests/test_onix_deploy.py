@@ -50,10 +50,21 @@ def parse_osc7501_sequences(stream: str) -> list[dict[str, str]]:
 
 
 class MockKilnState:
-    def __init__(self, *, conflict_payload: dict | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        conflict_payload: dict | None = None,
+        enable_control_plane: bool = False,
+        cordon_conflict_payload: dict | None = None,
+    ) -> None:
         self.conflict_payload = conflict_payload
+        self.enable_control_plane = enable_control_plane
+        self.cordon_conflict_payload = cordon_conflict_payload
         self.acquire_requests: list[dict] = []
         self.release_requests: list[tuple[str, dict]] = []
+        self.cordon_requests: list[tuple[str, dict]] = []
+        self.uncordon_requests: list[str] = []
+        self.status_reports: list[tuple[str, dict]] = []
         self.identity = "a" * 64
         self.fence = 42
 
@@ -103,6 +114,29 @@ class MockKilnServer:
                         },
                     )
                     return
+
+                if state.enable_control_plane:
+                    m_cordon = re.fullmatch(r"/v1/machines/([^/]+)/cordon", self.path)
+                    if m_cordon:
+                        host = m_cordon.group(1)
+                        state.cordon_requests.append((host, body))
+                        if state.cordon_conflict_payload is not None:
+                            self._send(409, state.cordon_conflict_payload)
+                            return
+                        self._send(200, {"machine": host, "cordon": "Cordoned", "rv": 1})
+                        return
+                    m_uncordon = re.fullmatch(r"/v1/machines/([^/]+)/uncordon", self.path)
+                    if m_uncordon:
+                        host = m_uncordon.group(1)
+                        state.uncordon_requests.append(host)
+                        self._send(200, {"machine": host, "cordon": "Active", "rv": 3})
+                        return
+                    m_status = re.fullmatch(r"/v1/machines/([^/]+)/status", self.path)
+                    if m_status:
+                        host = m_status.group(1)
+                        state.status_reports.append((host, body))
+                        self._send(200, {"report": {"machine": host}, "rv": 2})
+                        return
 
                 self._send(404, {"error": f"not found: {self.path}"})
 
@@ -703,6 +737,76 @@ class OnixDeployTests(unittest.TestCase):
             )
             self.assertEqual(rc, 2)
             self.assertIn("was not found on PATH", err.getvalue())
+
+    def test_cordon_status_report_and_uncordon_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_temp_git_repo(tmp)
+            state = MockKilnState(enable_control_plane=True)
+            with MockKilnServer(state) as srv:
+                runner = FakeRunner()
+                out, err = io.StringIO(), io.StringIO()
+                rc = onix_deploy.main(
+                    [
+                        "britton-desktop",
+                        "--repo",
+                        repo,
+                        "--backend",
+                        "raw",
+                        "--claims-url",
+                        srv.url,
+                        "--session",
+                        "test-cordon",
+                    ],
+                    runner=runner,
+                    stdout=out,
+                    stderr=err,
+                    local_hostname="britton-desktop",
+                    install_signals=False,
+                )
+                self.assertEqual(rc, 0, err.getvalue())
+                self.assertEqual(len(state.cordon_requests), 1)
+                self.assertEqual(state.cordon_requests[0][0], "britton-desktop")
+                self.assertEqual(len(state.status_reports), 1)
+                self.assertEqual(state.status_reports[0][0], "britton-desktop")
+                self.assertEqual(state.uncordon_requests, ["britton-desktop"])
+                self.assertEqual(len(state.release_requests), 1)
+
+    def test_fdb_409_cordon_conflict_aborts_before_build_and_releases_claim(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_temp_git_repo(tmp)
+            state = MockKilnState(
+                enable_control_plane=True,
+                cordon_conflict_payload={
+                    "code": "fleet_disruption_budget_exceeded",
+                    "error": "budget aspen-pool max_unavailable=1 exceeded",
+                },
+            )
+            with MockKilnServer(state) as srv:
+                runner = FakeRunner()
+                out, err = io.StringIO(), io.StringIO()
+                rc = onix_deploy.main(
+                    [
+                        "aspen3",
+                        "--repo",
+                        repo,
+                        "--backend",
+                        "raw",
+                        "--claims-url",
+                        srv.url,
+                        "--session",
+                        "test-fdb",
+                    ],
+                    runner=runner,
+                    stdout=out,
+                    stderr=err,
+                    local_hostname="britton-desktop",
+                    install_signals=False,
+                )
+                self.assertEqual(rc, 1)
+                self.assertIn("disruption budget / cordon conflict", err.getvalue())
+                # Must not have run nix build or switch, and MUST still release claim!
+                self.assertFalse(any(cmd[0] == "nix" for cmd, _ in runner.calls))
+                self.assertEqual(len(state.release_requests), 1)
 
 
 if __name__ == "__main__":

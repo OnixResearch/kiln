@@ -1,0 +1,529 @@
+//! Shared, zero-unsafe, bounded HTTP/1.1 protocol shell with keep-alive support.
+//!
+//! Consolidates the bounded HTTP/1.1 request parser, response serializer, and
+//! connection-limited listener loop previously duplicated across `kiln-fleet`
+//! and Kiln's webhook/observation adapters.
+
+use std::io::{Read, Write};
+
+use serde_json::Value;
+
+/// Default maximum accepted request body bytes (`64 KiB`).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1_024;
+/// Default maximum request line + headers bytes (`16 KiB`).
+pub const DEFAULT_MAX_HEADER_BYTES: usize = 16 * 1_024;
+/// Default maximum number of HTTP headers accepted per request.
+pub const DEFAULT_MAX_HEADERS: usize = 64;
+/// Default maximum keep-alive requests served on a single TCP connection.
+pub const DEFAULT_MAX_KEEPALIVE_REQUESTS: usize = 64;
+
+const READ_CHUNK_BYTES: usize = 4_096;
+const HEADER_END: &[u8] = b"\r\n\r\n";
+
+/// Named bounds controlling HTTP request admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpLimits {
+    pub max_header_bytes: usize,
+    pub max_headers: usize,
+    pub max_body_bytes: usize,
+    pub max_keepalive_requests: usize,
+}
+
+impl Default for HttpLimits {
+    fn default() -> Self {
+        Self {
+            max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+            max_headers: DEFAULT_MAX_HEADERS,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_keepalive_requests: DEFAULT_MAX_KEEPALIVE_REQUESTS,
+        }
+    }
+}
+
+/// One parsed bounded HTTP/1.x request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: String,
+    /// Origin path without query string.
+    pub path: String,
+    /// Optional raw query string (after `?`).
+    pub query: Option<String>,
+    pub body: Vec<u8>,
+    /// Whether the client requested or defaults to HTTP/1.1 keep-alive.
+    pub keep_alive: bool,
+}
+
+/// One HTTP response payload (JSON, HTML, Prometheus/plain text, or SSE).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Value,
+    pub html: Option<String>,
+    pub text: Option<String>,
+    pub sse: Option<String>,
+    pub location: Option<String>,
+}
+
+impl HttpResponse {
+    #[must_use]
+    pub const fn json(status: u16, body: Value) -> Self {
+        Self {
+            status,
+            body,
+            html: None,
+            text: None,
+            sse: None,
+            location: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn html(status: u16, document: String) -> Self {
+        Self {
+            status,
+            body: Value::Null,
+            html: Some(document),
+            text: None,
+            sse: None,
+            location: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn redirect(location: String, document: String) -> Self {
+        Self {
+            status: 303,
+            body: Value::Null,
+            html: Some(document),
+            text: None,
+            sse: None,
+            location: Some(location),
+        }
+    }
+
+    #[must_use]
+    pub const fn text(status: u16, body: String) -> Self {
+        Self {
+            status,
+            body: Value::Null,
+            html: None,
+            text: Some(body),
+            sse: None,
+            location: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn sse(body: String) -> Self {
+        Self {
+            status: 200,
+            body: Value::Null,
+            html: None,
+            text: None,
+            sse: Some(body),
+            location: None,
+        }
+    }
+
+    #[must_use]
+    pub fn error(status: u16, code: &str, message: impl Into<String>) -> Self {
+        Self::json(
+            status,
+            serde_json::json!({ "error": message.into(), "code": code }),
+        )
+    }
+}
+
+/// Request framing error refused before application routing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpError {
+    Malformed(&'static str),
+    HeadersTooLarge,
+    LengthRequired,
+    PayloadTooLarge,
+    Unsupported(&'static str),
+    Closed,
+}
+
+impl HttpError {
+    #[must_use]
+    pub fn response(self) -> HttpResponse {
+        match self {
+            Self::Malformed(message) => HttpResponse::error(400, "http_malformed", message),
+            Self::HeadersTooLarge => {
+                HttpResponse::error(431, "http_headers_too_large", "request headers exceed bound")
+            }
+            Self::LengthRequired => HttpResponse::error(
+                411,
+                "http_length_required",
+                "POST requests require Content-Length",
+            ),
+            Self::PayloadTooLarge => {
+                HttpResponse::error(413, "http_payload_too_large", "request body exceeds bound")
+            }
+            Self::Unsupported(message) => HttpResponse::error(501, "http_unsupported", message),
+            Self::Closed => HttpResponse::error(400, "http_closed", "connection closed early"),
+        }
+    }
+}
+
+/// Read one bounded HTTP/1.x request from `reader` (one-shot, no leftover buffer).
+///
+/// # Errors
+/// Returns [`HttpError`] when framing, limits, or transport read fails.
+pub fn read_request(
+    reader: &mut impl Read,
+    limits: HttpLimits,
+) -> Result<HttpRequest, HttpError> {
+    let mut leftover = Vec::new();
+    let request = read_request_buffered(reader, &mut leftover, limits)?;
+    if !leftover.is_empty() {
+        return Err(HttpError::Malformed("body exceeds Content-Length"));
+    }
+    Ok(request)
+}
+
+/// Read one bounded HTTP/1.x request from `reader`, preserving any pipelined
+/// trailing bytes in `buffer` for HTTP/1.1 keep-alive connections.
+///
+/// # Errors
+/// Returns [`HttpError`] on EOF (`Closed`), malformed syntax, or bound violations.
+pub fn read_request_buffered(
+    reader: &mut impl Read,
+    buffer: &mut Vec<u8>,
+    limits: HttpLimits,
+) -> Result<HttpRequest, HttpError> {
+    let header_end = loop {
+        if let Some(position) = find(buffer, HEADER_END) {
+            break position;
+        }
+        if buffer.len() > limits.max_header_bytes {
+            return Err(HttpError::HeadersTooLarge);
+        }
+        let mut chunk = [0_u8; READ_CHUNK_BYTES];
+        let read = reader.read(&mut chunk).map_err(|_| HttpError::Closed)?;
+        if read == 0 {
+            return Err(HttpError::Closed);
+        }
+        buffer.extend_from_slice(chunk.get(..read).ok_or(HttpError::Closed)?);
+    };
+    if header_end > limits.max_header_bytes {
+        return Err(HttpError::HeadersTooLarge);
+    }
+    let head = std::str::from_utf8(buffer.get(..header_end).ok_or(HttpError::Closed)?)
+        .map_err(|_| HttpError::Malformed("request head is not UTF-8"))?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or(HttpError::Malformed("missing request line"))?;
+    let mut parts = request_line.split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(HttpError::Malformed("malformed request line"));
+    };
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(HttpError::Unsupported(
+            "only HTTP/1.0 and HTTP/1.1 are served",
+        ));
+    }
+    if method.is_empty() || !method.bytes().all(|byte| byte.is_ascii_uppercase()) {
+        return Err(HttpError::Malformed("malformed method"));
+    }
+    if !target.starts_with('/') || target.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(HttpError::Malformed(
+            "request target must be an origin path",
+        ));
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+        None => (target.to_owned(), None),
+    };
+    let mut content_length: Option<usize> = None;
+    let mut keep_alive = version == "HTTP/1.1";
+    let mut count = 0_usize;
+    for line in lines {
+        count = count.saturating_add(1);
+        if count > limits.max_headers {
+            return Err(HttpError::HeadersTooLarge);
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or(HttpError::Malformed("malformed header"))?;
+        if name.is_empty() || name.bytes().any(|byte| !byte.is_ascii_graphic()) {
+            return Err(HttpError::Malformed("malformed header name"));
+        }
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(HttpError::Unsupported(
+                "transfer encodings are not accepted",
+            ));
+        }
+        if name.eq_ignore_ascii_case("connection") {
+            if value.eq_ignore_ascii_case("close") {
+                keep_alive = false;
+            } else if value.eq_ignore_ascii_case("keep-alive") {
+                keep_alive = true;
+            }
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let length = value
+                .parse::<usize>()
+                .map_err(|_| HttpError::Malformed("Content-Length is not a number"))?;
+            if content_length.is_some_and(|previous| previous != length) {
+                return Err(HttpError::Malformed("conflicting Content-Length headers"));
+            }
+            content_length = Some(length);
+        }
+    }
+
+    let length = match content_length {
+        Some(length) => length,
+        None if method == "POST" || method == "PUT" || method == "PATCH" => {
+            return Err(HttpError::LengthRequired);
+        }
+        None => 0,
+    };
+    if length > limits.max_body_bytes {
+        return Err(HttpError::PayloadTooLarge);
+    }
+
+    let method_owned = method.to_owned();
+    let body_start = header_end.saturating_add(HEADER_END.len());
+    let mut remaining_buf = buffer.split_off(body_start);
+    buffer.clear();
+
+    while remaining_buf.len() < length {
+        let needed = length.saturating_sub(remaining_buf.len());
+        let to_read = needed.min(READ_CHUNK_BYTES);
+        let mut chunk = [0_u8; READ_CHUNK_BYTES];
+        let slice = chunk.get_mut(..to_read).ok_or(HttpError::Closed)?;
+        let read = reader.read(slice).map_err(|_| HttpError::Closed)?;
+        if read == 0 {
+            return Err(HttpError::Closed);
+        }
+        remaining_buf.extend_from_slice(slice.get(..read).ok_or(HttpError::Closed)?);
+    }
+
+    let trailing = remaining_buf.split_off(length);
+    *buffer = trailing;
+
+    Ok(HttpRequest {
+        method: method_owned,
+        path,
+        query,
+        body: remaining_buf,
+        keep_alive,
+    })
+}
+
+/// Write one HTTP/1.1 response with explicit `Connection` semantics (`close` or `keep-alive`).
+///
+/// # Errors
+/// Returns an I/O error if writing or flushing fails, or if `Location` contains
+/// illegal control/whitespace bytes.
+pub fn write_response(
+    writer: &mut impl Write,
+    response: &HttpResponse,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let (content_type, body, policy) = match (&response.html, &response.text, &response.sse) {
+        (Some(document), _, _) => (
+            "text/html; charset=utf-8",
+            document.as_bytes().to_vec(),
+            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'\r\n",
+        ),
+        (None, Some(text), _) => (
+            "text/plain; version=0.0.4; charset=utf-8",
+            text.as_bytes().to_vec(),
+            "",
+        ),
+        (None, None, Some(sse)) => (
+            "text/event-stream; charset=utf-8",
+            sse.as_bytes().to_vec(),
+            "",
+        ),
+        (None, None, None) => (
+            "application/json",
+            serde_json::to_vec(&response.body).unwrap_or_else(|_| b"{}".to_vec()),
+            "",
+        ),
+    };
+    let location_header = match &response.location {
+        Some(location) => {
+            if location
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "response Location header contains control characters or whitespace",
+                ));
+            }
+            format!("Location: {location}\r\n")
+        }
+        None => String::new(),
+    };
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    write!(
+        writer,
+        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\n{location_header}{policy}X-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: {connection}\r\nCache-Control: no-store\r\n\r\n",
+        response.status,
+        reason_phrase(response.status),
+        body.len()
+    )?;
+    writer.write_all(&body)?;
+    writer.flush()
+}
+
+/// Serve up to `limits.max_keepalive_requests` requests on one bidirectional stream
+/// when the client requests HTTP/1.1 keep-alive, closing cleanly on `Connection: close`,
+/// EOF, or framing error.
+pub fn serve_connection<S: Read + Write>(
+    stream: &mut S,
+    limits: HttpLimits,
+    allow_keepalive: bool,
+    mut handler: impl FnMut(&HttpRequest) -> HttpResponse,
+) {
+    let mut buffer = Vec::new();
+    let max_requests = if allow_keepalive {
+        limits.max_keepalive_requests.max(1)
+    } else {
+        1
+    };
+    for served in 0..max_requests {
+        match read_request_buffered(stream, &mut buffer, limits) {
+            Ok(request) => {
+                let keep = allow_keepalive && request.keep_alive && served + 1 < max_requests;
+                let response = handler(&request);
+                if write_response(stream, &response, keep).is_err() || !keep {
+                    break;
+                }
+            }
+            Err(HttpError::Closed) if served > 0 && buffer.is_empty() => break,
+            Err(error) => {
+                let _ = write_response(stream, &error.response(), false);
+                break;
+            }
+        }
+    }
+}
+
+#[must_use]
+pub const fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        302 => "Found",
+        303 => "See Other",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    struct Duplex {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for Duplex {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for Duplex {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn keepalive_serves_multiple_requests_on_single_connection() {
+        let wire = concat!(
+            "GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /v1/claims HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+        );
+        let mut duplex = Duplex {
+            input: Cursor::new(wire.as_bytes().to_vec()),
+            output: Vec::new(),
+        };
+        let mut paths = Vec::new();
+        serve_connection(&mut duplex, HttpLimits::default(), true, |req| {
+            paths.push(req.path.clone());
+            HttpResponse::json(200, serde_json::json!({ "path": req.path }))
+        });
+        assert_eq!(paths, vec!["/v1/health", "/v1/claims"]);
+        let out = String::from_utf8(duplex.output).unwrap_or_else(|_| unreachable!());
+        assert!(out.contains("Connection: keep-alive\r\n"), "{out}");
+        assert!(out.contains("Connection: close\r\n"), "{out}");
+    }
+
+    #[test]
+    fn rejects_oversized_chunked_and_conflicting_requests() {
+        let limits = HttpLimits::default();
+        assert_eq!(
+            read_request(
+                &mut Cursor::new(b"POST /x HTTP/1.1\r\nHost: a\r\n\r\n".to_vec()),
+                limits
+            ),
+            Err(HttpError::LengthRequired)
+        );
+        assert_eq!(
+            read_request(
+                &mut Cursor::new(
+                    b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec()
+                ),
+                limits
+            ),
+            Err(HttpError::Unsupported("transfer encodings are not accepted"))
+        );
+        assert_eq!(
+            read_request(
+                &mut Cursor::new(
+                    b"POST /x HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na".to_vec()
+                ),
+                limits
+            ),
+            Err(HttpError::Malformed("conflicting Content-Length headers"))
+        );
+        assert_eq!(
+            read_request(
+                &mut Cursor::new(
+                    format!("POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n", DEFAULT_MAX_BODY_BYTES + 1)
+                        .into_bytes()
+                ),
+                limits
+            ),
+            Err(HttpError::PayloadTooLarge)
+        );
+        assert_eq!(reason_phrase(410), "Gone");
+    }
+}

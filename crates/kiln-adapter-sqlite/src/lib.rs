@@ -583,7 +583,12 @@ impl SqliteEventStore {
             .map_err(infrastructure)?;
         let stream_key = encode_external_ref(&request.stream)?;
         let current_revision = current_revision(&transaction, &stream_key)?;
-        let existing = existing_event_identities(&transaction, &stream_key)?;
+        let existing = existing_event_identities_for_batch(
+            &transaction,
+            &self.profile,
+            &stream_key,
+            &request.records,
+        )?;
         let plan = admit_append_batch(&self.profile, current_revision, &existing, request)
             .map_err(PortFailure::Domain)?;
         for record in &request.records {
@@ -1162,19 +1167,31 @@ fn records_before(
     database_u64(value, "sqlite.retention.delete_count")
 }
 
-fn existing_event_identities(
+fn existing_event_identities_for_batch(
     transaction: &Transaction<'_>,
+    profile: &SqliteProfile,
     stream_key: &str,
+    candidates: &[JournalRecord],
 ) -> Result<BTreeSet<ExternalRef>, PortFailure> {
+    if candidates.is_empty() || candidates.len() > profile.max_events_per_append {
+        return Ok(BTreeSet::new());
+    }
     let mut statement = transaction
-        .prepare("SELECT event_identity_json FROM events WHERE stream_key = ?1")
-        .map_err(infrastructure)?;
-    let rows = statement
-        .query_map([stream_key], |row| row.get::<_, String>(0))
+        .prepare(
+            "SELECT 1 FROM events WHERE event_identity_json = ?1 AND stream_key = ?2 LIMIT 1",
+        )
         .map_err(infrastructure)?;
     let mut identities = BTreeSet::new();
-    for row in rows {
-        identities.insert(decode_external_ref(&row.map_err(infrastructure)?)?);
+    for record in candidates {
+        let encoded = encode_external_ref(&record.event_identity)?;
+        let exists = statement
+            .query_row(params![encoded, stream_key], |_| Ok(()))
+            .optional()
+            .map_err(infrastructure)?
+            .is_some();
+        if exists {
+            identities.insert(record.event_identity.clone());
+        }
     }
     Ok(identities)
 }
@@ -1821,5 +1838,45 @@ mod tests {
         profile.backup_required = false;
         assert!(admit_profile(&profile).is_err());
         assert_eq!(rusqlite::version(), SQLITE_RUNTIME_VERSION);
+    }
+
+    #[test]
+    fn indexed_duplicate_check_scales_and_rejects_replayed_identities() {
+        let (_directory, _path, mut store) = temp_store();
+        let mut expected_revision = 0u64;
+        for index in 0..64u64 {
+            let mut req = append_request(&format!("cmd-{index}"), &format!("eff-{index}"));
+            req.expected_revision = expected_revision;
+            req.records = vec![hold_event(
+                &format!("cmd-{index}"),
+                expected_revision,
+                index % 2 == 0,
+            )];
+            req.outbox.clear();
+            expected_revision = store.append(&req).unwrap_or_else(|_| unreachable!());
+        }
+        assert_eq!(expected_revision, 64);
+
+        // Negative: replaying an already-committed event identity must be rejected
+        // with `sqlite_duplicate_event` even though we only probe candidate identities.
+        let mut duplicate = append_request("cmd-0", "eff-dup");
+        duplicate.expected_revision = expected_revision;
+        let mut dup_record = hold_event("cmd-0", expected_revision, true);
+        let original = store
+            .load_stream_records(&stream(), 64)
+            .unwrap_or_else(|_| unreachable!());
+        if let Some(first) = original.first() {
+            dup_record.event_identity = first.event_identity.clone();
+        }
+        duplicate.records = vec![dup_record];
+        duplicate.outbox.clear();
+        let err = store.append(&duplicate);
+        assert!(
+            matches!(
+                err,
+                Err(PortFailure::Domain(ref d)) if d.code == "sqlite_duplicate_event"
+            ),
+            "expected sqlite_duplicate_event, got {err:?}"
+        );
     }
 }
