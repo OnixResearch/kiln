@@ -1,6 +1,8 @@
 use super::*;
+use hmac::{Hmac, Mac};
 use kiln_provider_api::PortFailure;
 use serde_json::{Value, json};
+use sha2::Sha256;
 
 const SECRET: &[u8] = b"fixture webhook secret";
 const SHA: &str = "1234567890abcdef1234567890abcdef12345678";

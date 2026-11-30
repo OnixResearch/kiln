@@ -71,6 +71,7 @@ impl FleetProfile {
 pub(crate) struct Client {
     address: std::net::SocketAddr,
     http: reqwest::blocking::Client,
+    timeout_ms: u64,
     max_response_bytes: usize,
 }
 
@@ -151,6 +152,7 @@ impl Client {
         Ok(Self {
             address,
             http,
+            timeout_ms: profile.timeout_ms,
             max_response_bytes: profile.max_response_bytes,
         })
     }
@@ -231,8 +233,23 @@ impl Client {
     }
 
     fn version(&self) -> Result<String, ()> {
+        self.version_path("/v1/version")
+    }
+
+    fn version_after(&self, after: &str, wait_ms: u64) -> Result<String, ()> {
+        let clamped_wait = wait_ms.min(self.timeout_ms.saturating_sub(250));
+        if clamped_wait > 0 {
+            let path = format!("/v1/version?after={after}&wait_ms={clamped_wait}");
+            if let Ok(version) = self.version_path(&path) {
+                return Ok(version);
+            }
+        }
+        self.version()
+    }
+
+    fn version_path(&self, path: &str) -> Result<String, ()> {
         let value = self
-            .json("/v1/version")?
+            .json(path)?
             .get("version")
             .and_then(Value::as_str)
             .ok_or(())?
@@ -250,11 +267,9 @@ impl Client {
 
     /// Wait for a change after `after`, then return one snapshot.
     ///
-    /// The version is read after the five bounded reads. A continuously
-    /// active coordinator can advance while the snapshot is assembled, so the
-    /// version names the state observed no earlier than the data; the next
-    /// long-poll covers any write that landed during assembly. The reads are
-    /// independent observations, not one cross-endpoint transaction.
+    /// Uses coordinator-side Condvar long-polling on `/v1/version?after=...&wait_ms=...`
+    /// for sub-millisecond wakeup and zero idle SQLite polling, then fetches one
+    /// consistent snapshot via `/v1/snapshot` (falling back to legacy routes if needed).
     pub(crate) fn events(&self, after: Option<String>) -> Result<EventFrame, ()> {
         self.events_with_wait(after, EVENT_WAIT_MS)
     }
@@ -265,13 +280,25 @@ impl Client {
                 .checked_add(Duration::from_millis(wait_ms))
                 .ok_or(())?;
             loop {
-                if self.version()? != after {
+                let remaining_ms = deadline
+                    .checked_duration_since(Instant::now())
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                let before = Instant::now();
+                if self.version_after(&after, remaining_ms)? != after {
                     break;
                 }
                 if Instant::now() >= deadline {
                     return Ok(EventFrame::Heartbeat);
                 }
-                std::thread::sleep(Duration::from_millis(EVENT_POLL_MS.min(wait_ms)));
+                // If an older server returned immediately without long-polling,
+                // sleep EVENT_POLL_MS so we do not busy-spin.
+                let elapsed_ms = u64::try_from(before.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if elapsed_ms < EVENT_POLL_MS {
+                    let sleep_ms = (EVENT_POLL_MS - elapsed_ms).min(wait_ms);
+                    if sleep_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(sleep_ms));
+                    }
+                }
             }
         }
         // Fast path: fetch consistent snapshot in one round-trip when available.
@@ -472,6 +499,7 @@ fn validated_watch_query(raw: &str) -> Option<String> {
     }
     let mut since: Option<u64> = None;
     let mut format: Option<&str> = None;
+    let mut wait_ms: Option<u64> = None;
     for pair in raw.split('&') {
         let (key, val) = pair.split_once('=')?;
         match key {
@@ -480,6 +508,13 @@ fn validated_watch_query(raw: &str) -> Option<String> {
             }
             "format" if format.is_none() && matches!(val, "json" | "sse") => {
                 format = Some(val);
+            }
+            "wait_ms" if wait_ms.is_none() => {
+                let parsed = val.parse::<u64>().ok()?;
+                if parsed > 30_000 {
+                    return None;
+                }
+                wait_ms = Some(parsed);
             }
             _ => return None,
         }
@@ -490,6 +525,9 @@ fn validated_watch_query(raw: &str) -> Option<String> {
     }
     if let Some(fmt) = format {
         parts.push(format!("format={fmt}"));
+    }
+    if let Some(wait) = wait_ms {
+        parts.push(format!("wait_ms={wait}"));
     }
     (!parts.is_empty()).then(|| parts.join("&"))
 }
@@ -1365,8 +1403,8 @@ mod tests {
             ("GET", "/api/fleet/watch", "/v1/watch"),
             (
                 "GET",
-                "/api/fleet/watch?since=007&format=sse",
-                "/v1/watch?since=7&format=sse",
+                "/api/fleet/watch?since=007&format=sse&wait_ms=5000",
+                "/v1/watch?since=7&format=sse&wait_ms=5000",
             ),
             (
                 "GET",
@@ -1434,6 +1472,8 @@ mod tests {
             ("GET", "/api/fleet/watch?since=abc"),
             ("GET", "/api/fleet/watch?format=xml"),
             ("GET", "/api/fleet/watch?since=1&since=2"),
+            ("GET", "/api/fleet/watch?wait_ms=99999"),
+            ("GET", "/api/fleet/watch?wait_ms=abc"),
             ("GET", "/api/fleet/machines/aspen3/cordon"),
             ("POST", "/api/fleet/machines/../cordon"),
             ("POST", "/api/fleet/machines/ASPEN3/cordon"),

@@ -168,10 +168,13 @@ impl Dispatcher {
         loop {
             let now_ms = (self.service.clock)();
             match self.tick(now_ms) {
-                Ok(report) if !report.performed.is_empty() => log::info(
-                    "dispatch.tick",
-                    json!({ "free_slots": report.free_slots, "performed": report.performed }),
-                ),
+                Ok(report) if !report.performed.is_empty() => {
+                    self.service.notify_watch();
+                    log::info(
+                        "dispatch.tick",
+                        json!({ "free_slots": report.free_slots, "performed": report.performed }),
+                    );
+                }
                 Ok(_) => {}
                 Err(error) => log::warn("dispatch.tick_failed", json!({ "error": error })),
             }

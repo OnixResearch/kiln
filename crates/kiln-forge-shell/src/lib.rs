@@ -268,9 +268,196 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+/// Shared webhook HMAC-SHA256 verification and Git/forge identifier validators.
+pub mod webhook {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    /// Maximum webhook header value bytes (`64`).
+    pub const MAX_HEADER_BYTES: usize = 64;
+    /// Maximum webhook signing secret bytes (`64 KiB`).
+    pub const MAX_WEBHOOK_SECRET_BYTES: usize = 65_536;
+    /// Maximum Git reference length in bytes (`1 KiB`).
+    pub const MAX_REFERENCE_BYTES: usize = 1024;
+
+    /// Decode one lowercase ASCII hexadecimal digit (`0-9`, `a-f`).
+    #[must_use]
+    pub const fn hex_digit(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        }
+    }
+
+    /// Verify a webhook HMAC-SHA256 hex digest in constant time.
+    ///
+    /// When `require_sha256_prefix` is `true` (GitHub), `signature` must start
+    /// with `sha256=` followed by 64 lowercase hex characters. When `false`
+    /// (Gitea), `sha256=` is optional while `sha1=` and malformed values fail.
+    #[must_use]
+    pub fn verify_hmac_sha256_hex(
+        signature: &str,
+        body: &[u8],
+        secret: &[u8],
+        require_sha256_prefix: bool,
+    ) -> bool {
+        if secret.is_empty() || secret.len() > MAX_WEBHOOK_SECRET_BYTES {
+            return false;
+        }
+        let encoded = if require_sha256_prefix {
+            let Some(rest) = signature.strip_prefix("sha256=") else {
+                return false;
+            };
+            rest
+        } else {
+            if signature.starts_with("sha1=") {
+                return false;
+            }
+            signature.strip_prefix("sha256=").unwrap_or(signature)
+        };
+        if encoded.len() != 64 {
+            return false;
+        }
+        let mut expected = [0_u8; 32];
+        for (pair, output) in encoded.as_bytes().chunks_exact(2).zip(&mut expected) {
+            let [high, low] = pair else {
+                return false;
+            };
+            let (Some(high), Some(low)) = (hex_digit(*high), hex_digit(*low)) else {
+                return false;
+            };
+            *output = high * 16 + low;
+        }
+        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
+            return false;
+        };
+        mac.update(body);
+        mac.verify_slice(&expected).is_ok()
+    }
+
+    /// Validate a 36-byte hyphenated UUID webhook delivery header.
+    #[must_use]
+    pub fn valid_delivery_uuid(value: &str) -> bool {
+        value.len() == 36
+            && value.bytes().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+    }
+
+    /// Validate a lowercase ASCII webhook event name (`[a-z][a-z0-9_]*`, <= 64 bytes).
+    #[must_use]
+    pub fn valid_event_name(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= MAX_HEADER_BYTES
+            && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    }
+
+    /// Validate a forge repository name (1..=100 bytes, not `.` or `..`).
+    #[must_use]
+    pub fn valid_repository_name(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 100
+            && !matches!(value, "." | "..")
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    }
+
+    /// Validate a 40-character lowercase SHA-1 hex string.
+    #[must_use]
+    pub fn valid_sha(value: &str) -> bool {
+        value.len() == 40 && value.bytes().all(|byte| hex_digit(byte).is_some())
+    }
+
+    /// Validate a non-all-zero 40-character lowercase SHA-1 hex string.
+    #[must_use]
+    pub fn nonzero_sha(value: &str) -> bool {
+        valid_sha(value) && value.bytes().any(|byte| byte != b'0')
+    }
+
+    /// Validate a Git push reference (`refs/heads/...` or `refs/tags/...`).
+    #[must_use]
+    pub fn valid_push_reference(value: &str) -> bool {
+        (value.starts_with("refs/heads/") || value.starts_with("refs/tags/"))
+            && valid_branch_reference(value)
+    }
+
+    /// Validate a Git branch or tag reference per `git check-ref-format`.
+    #[must_use]
+    pub fn valid_branch_reference(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= MAX_REFERENCE_BYTES
+            && !value.ends_with('.')
+            && !value.contains("..")
+            && !value.contains("@{")
+            && !value.bytes().any(|byte| {
+                byte <= b' '
+                    || byte == 127
+                    || matches!(byte, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+            })
+            && value
+                .split('/')
+                .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webhook_hmac_and_validators_accept_valid_and_reject_forged() {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        let secret = b"top-secret-webhook-key";
+        let body = br#"{"zen":"keep it pure"}"#;
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret).unwrap_or_else(|_| unreachable!());
+        mac.update(body);
+        let digest: String = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let prefixed = format!("sha256={digest}");
+
+        assert!(webhook::verify_hmac_sha256_hex(&prefixed, body, secret, true));
+        assert!(!webhook::verify_hmac_sha256_hex(&digest, body, secret, true));
+        assert!(webhook::verify_hmac_sha256_hex(&prefixed, body, secret, false));
+        assert!(webhook::verify_hmac_sha256_hex(&digest, body, secret, false));
+        assert!(!webhook::verify_hmac_sha256_hex(
+            &format!("sha1={digest}"),
+            body,
+            secret,
+            false
+        ));
+        assert!(!webhook::verify_hmac_sha256_hex(&prefixed, b"tampered", secret, true));
+        assert!(!webhook::verify_hmac_sha256_hex(&prefixed, body, b"", true));
+        assert!(!webhook::verify_hmac_sha256_hex(
+            &prefixed.to_ascii_uppercase(),
+            body,
+            secret,
+            true
+        ));
+
+        assert!(webhook::valid_delivery_uuid("12345678-1234-1234-1234-1234567890ab"));
+        assert!(!webhook::valid_delivery_uuid("not-a-uuid"));
+        assert!(webhook::valid_event_name("pull_request"));
+        assert!(!webhook::valid_event_name("Pull-Request"));
+        assert!(webhook::valid_push_reference("refs/heads/main"));
+        assert!(!webhook::valid_push_reference("refs/heads/bad..ref"));
+        assert!(webhook::nonzero_sha("0123456789abcdef0123456789abcdef01234567"));
+        assert!(!webhook::nonzero_sha(&"0".repeat(40)));
+    }
 
     #[test]
     fn constant_time_eq_distinguishes_equal_different_and_length_mismatch() {

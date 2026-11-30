@@ -9,9 +9,11 @@ publish = false
 [dependencies]
 blake3.workspace = true
 bounded-exec.workspace = true
+hmac = "0.12.1"
 kiln-types.workspace = true
 kiln-provider-api.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["std"] }
+sha2 = "0.10.9"
 zeroize.workspace = true
 
 [dev-dependencies]

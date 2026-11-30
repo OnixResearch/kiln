@@ -809,6 +809,11 @@ fn mcp_tools_call_the_api() -> TestResult {
             "kiln_swarm_watchdog",
             "kiln_swarm_failover",
             "kiln_swarm_status",
+            "kiln_drift",
+            "kiln_disruption_budgets",
+            "kiln_finalizers",
+            "kiln_cordon",
+            "kiln_uncordon",
         ]
     );
     assert!(
@@ -830,6 +835,8 @@ fn mcp_tools_call_the_api() -> TestResult {
             "kiln-fleet://attempts",
             "kiln-fleet://decisions",
             "kiln-fleet://swarms",
+            "kiln-fleet://drift",
+            "kiln-fleet://finalizers",
         ]
     );
     let claims_resource = mcp_call(

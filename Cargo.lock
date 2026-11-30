@@ -3515,9 +3515,11 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bounded-exec",
+ "hmac 0.12.1",
  "kiln-provider-api",
  "kiln-types",
  "serde",
+ "sha2 0.10.9",
  "tempfile",
  "zeroize",
 ]

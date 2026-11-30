@@ -27,9 +27,13 @@ pub const USAGE: &str = "usage:
   kiln-fleet hold --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N] [--server URL] -- <command> [args...]
   kiln-fleet renew --claim ID --fence N [--lease-minutes N]
   kiln-fleet release --claim ID --fence N [--note TEXT]
-  kiln-fleet claims | work | attempts | decisions
+  kiln-fleet claims | work | attempts | decisions | snapshot | drift | budgets | finalizers
   kiln-fleet status [--format json|waybar|tmux] [--server URL]
   kiln-fleet watch [--interval SECONDS] [--iterations N] [--server URL]
+  kiln-fleet events [--since RV] [--wait-ms MS] [--server URL]
+  kiln-fleet cordon --machine HOST --reason TEXT [--force true|false] [--server URL]
+  kiln-fleet uncordon --machine HOST [--force true|false] [--server URL]
+  kiln-fleet force-clear --attempt ID --key KEY --reason TEXT [--server URL]
   kiln-fleet handoff --attempt ID --fence N --commit SHA
   kiln-fleet answer --decision ID --text TEXT
   kiln-fleet cancel --attempt ID --reason TEXT
@@ -83,9 +87,68 @@ pub fn main_with(arguments: &[String]) -> i32 {
             let path = format!("/v1/claims/{}/release", identity(&flags, "--claim")?);
             call(&flags, "POST", path, Some(body))
         }),
-        "claims" | "work" | "attempts" | "decisions" => {
+        "claims" | "work" | "attempts" | "decisions" | "snapshot" | "finalizers" => {
             flags(rest, &[], &["--server"]).and_then(|flags| call(&flags, "GET", format!("/v1/{command}"), None))
         }
+        "drift" => flags(rest, &[], &["--server"])
+            .and_then(|flags| call(&flags, "GET", "/v1/machines/drift".to_owned(), None)),
+        "budgets" => flags(rest, &[], &["--server"])
+            .and_then(|flags| call(&flags, "GET", "/v1/disruption-budgets".to_owned(), None)),
+        "events" => flags(rest, &[], &["--since", "--wait-ms", "--server"]).and_then(|flags| {
+            let mut query_parts = Vec::new();
+            if flags.contains_key("--since") {
+                query_parts.push(format!("since={}", number(&flags, "--since")?));
+            }
+            if flags.contains_key("--wait-ms") {
+                query_parts.push(format!("wait_ms={}", number(&flags, "--wait-ms")?));
+            }
+            let path = if query_parts.is_empty() {
+                "/v1/watch".to_owned()
+            } else {
+                format!("/v1/watch?{}", query_parts.join("&"))
+            };
+            call(&flags, "GET", path, None)
+        }),
+        "cordon" => flags(
+            rest,
+            &["--machine", "--reason"],
+            &["--force", "--server"],
+        )
+        .and_then(|flags| {
+            let host = machine_flag(&flags, "--machine")?;
+            let force = optional_bool(&flags, "--force")?;
+            let mut body = json!({ "reason": required(&flags, "--reason")? });
+            if force
+                && let Some(object) = body.as_object_mut()
+            {
+                object.insert("force".into(), json!(true));
+            }
+            call(&flags, "POST", format!("/v1/machines/{host}/cordon"), Some(body))
+        }),
+        "uncordon" => flags(rest, &["--machine"], &["--force", "--server"]).and_then(|flags| {
+            let host = machine_flag(&flags, "--machine")?;
+            let force = optional_bool(&flags, "--force")?;
+            let body = if force { json!({ "force": true }) } else { json!({}) };
+            call(&flags, "POST", format!("/v1/machines/{host}/uncordon"), Some(body))
+        }),
+        "force-clear" => flags(
+            rest,
+            &["--attempt", "--key", "--reason"],
+            &["--server"],
+        )
+        .and_then(|flags| {
+            let attempt = attempt_id_flag(&flags, "--attempt")?;
+            let body = json!({
+                "key": required(&flags, "--key")?,
+                "reason": required(&flags, "--reason")?,
+            });
+            call(
+                &flags,
+                "POST",
+                format!("/v1/finalizers/{attempt}/force-clear"),
+                Some(body),
+            )
+        }),
         "status" => flags(rest, &[], &["--format", "--server"]).and_then(|flags| status(&flags)),
         "watch" => flags(rest, &[], &["--interval", "--iterations", "--server"])
             .and_then(|flags| watch(&flags)),
@@ -547,6 +610,37 @@ fn identity(flags: &Flags, name: &str) -> Result<String, Usage> {
         Err(Usage(format!(
             "{name} must be a 64-character lowercase hex id"
         )))
+    }
+}
+
+fn machine_flag(flags: &Flags, name: &str) -> Result<String, Usage> {
+    let value = required(flags, name)?;
+    if crate::config::machine_label(&value) {
+        Ok(value)
+    } else {
+        Err(Usage(format!("{name} must be a valid machine label")))
+    }
+}
+
+fn attempt_id_flag(flags: &Flags, name: &str) -> Result<String, Usage> {
+    let value = required(flags, name)?;
+    if !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        Ok(value)
+    } else {
+        Err(Usage(format!("{name} must be a valid attempt id")))
+    }
+}
+
+fn optional_bool(flags: &Flags, name: &str) -> Result<bool, Usage> {
+    match flags.get(name).map(String::as_str) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(Usage(format!("{name} must be true or false"))),
     }
 }
 

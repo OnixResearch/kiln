@@ -385,6 +385,25 @@ impl McpServer {
                     ("GET", "/v1/swarms".to_owned(), None)
                 }
             }
+            "kiln_drift" => ("GET", "/v1/machines/drift".to_owned(), None),
+            "kiln_disruption_budgets" => ("GET", "/v1/disruption-budgets".to_owned(), None),
+            "kiln_finalizers" => ("GET", "/v1/finalizers".to_owned(), None),
+            "kiln_cordon" => {
+                let host = valid_machine_label(&text("machine")?)?;
+                let mut body = json!({ "reason": text("reason")? });
+                if arguments.get("force").and_then(Value::as_bool) == Some(true)
+                    && let Some(object) = body.as_object_mut()
+                {
+                    object.insert("force".into(), json!(true));
+                }
+                ("POST", format!("/v1/machines/{host}/cordon"), Some(body))
+            }
+            "kiln_uncordon" => {
+                let host = valid_machine_label(&text("machine")?)?;
+                let force = arguments.get("force").and_then(Value::as_bool) == Some(true);
+                let body = if force { json!({ "force": true }) } else { json!({}) };
+                ("POST", format!("/v1/machines/{host}/uncordon"), Some(body))
+            }
             _ => return Err(format!("unknown tool {name}")),
         };
         let (is_error, text) = match self.client.request(method, &path, body.as_ref()) {
@@ -467,6 +486,14 @@ pub fn tool_for_client(name: &str) -> String {
     }
 }
 
+fn valid_machine_label(value: &str) -> Result<String, String> {
+    if crate::config::machine_label(value) {
+        Ok(value.to_owned())
+    } else {
+        Err("machine must be a lowercase machine label [a-z0-9][a-z0-9-]*".to_owned())
+    }
+}
+
 fn resource_entry(uri: &str) -> Option<&'static str> {
     match uri {
         "kiln-fleet://claims" => Some("/v1/claims"),
@@ -474,6 +501,8 @@ fn resource_entry(uri: &str) -> Option<&'static str> {
         "kiln-fleet://attempts" => Some("/v1/attempts"),
         "kiln-fleet://decisions" => Some("/v1/decisions"),
         "kiln-fleet://swarms" => Some("/v1/swarms"),
+        "kiln-fleet://drift" => Some("/v1/machines/drift"),
+        "kiln-fleet://finalizers" => Some("/v1/finalizers"),
         _ => None,
     }
 }
@@ -504,6 +533,16 @@ fn resources() -> Value {
             "kiln-fleet://swarms",
             "Swarm runs",
             "Kiln-governed swarm runs with rosters, boards, verdicts, and budgets.",
+        ),
+        (
+            "kiln-fleet://drift",
+            "Machine drift report",
+            "Desired machine specs, observed statuses, conditions, and drift classifications.",
+        ),
+        (
+            "kiln-fleet://finalizers",
+            "Attempt lifecycle finalizers",
+            "Cleanup finalizer state machines for terminating and stuck attempts.",
         ),
     ]
     .into_iter()
@@ -719,6 +758,48 @@ fn tools() -> Value {
                 "properties": {
                     "swarm": identity,
                 },
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "kiln_drift",
+            "description": format!("Inspect desired vs observed NixOS machine specs, conditions, and drift classification across the fleet (GET /v1/machines/drift). {UNTRUSTED}"),
+            "inputSchema": empty,
+        },
+        {
+            "name": "kiln_disruption_budgets",
+            "description": format!("List active Fleet Disruption Budgets protecting host pools (GET /v1/disruption-budgets). {UNTRUSTED}"),
+            "inputSchema": empty,
+        },
+        {
+            "name": "kiln_finalizers",
+            "description": format!("List attempt lifecycle cleanup finalizers, including stuck cleanup states (GET /v1/finalizers). {UNTRUSTED}"),
+            "inputSchema": empty,
+        },
+        {
+            "name": "kiln_cordon",
+            "description": format!("Cordon a machine to block new work placement while honoring Fleet Disruption Budgets (POST /v1/machines/{{host}}/cordon). {UNTRUSTED}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "Machine label" },
+                    "reason": { "type": "string", "description": "Why the machine is cordoned" },
+                    "force": { "type": "boolean" },
+                },
+                "required": ["machine", "reason"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "kiln_uncordon",
+            "description": format!("Clear a machine cordon and resume scheduling (POST /v1/machines/{{host}}/uncordon). Refuses degraded machines unless force=true. {UNTRUSTED}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "Machine label" },
+                    "force": { "type": "boolean" },
+                },
+                "required": ["machine"],
                 "additionalProperties": false,
             },
         },

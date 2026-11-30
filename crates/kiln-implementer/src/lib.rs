@@ -173,6 +173,9 @@ impl Implementer {
         connection
             .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(text)?;
+        connection
+            .pragma_update(None, "temp_store", "MEMORY")
+            .map_err(text)?;
         connection.execute_batch(SCHEMA).map_err(text)?;
         Ok(Self::with_connection(connection, path, enrollment))
     }

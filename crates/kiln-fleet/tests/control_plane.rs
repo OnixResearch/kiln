@@ -474,3 +474,64 @@ fn store_pools_sqlite_connections_and_seeds_static_fdb_and_taints() {
     }
     assert_eq!(service.store.pooled_count(), before);
 }
+
+#[test]
+fn watch_and_version_long_poll_wake_immediately_on_mutation() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let (_dir, service) = test_service();
+    let service = Arc::new(service);
+    let now = 1_700_000_000_000;
+
+    // Negative: wait_ms exceeding MAX_WATCH_WAIT_MS is refused with 400.
+    let bad_wait = service.route(
+        COORDINATOR,
+        &req("GET", "/v1/watch", Some("since=0&wait_ms=99999"), None),
+        now,
+    );
+    assert_eq!(bad_wait.status, 400, "{}", bad_wait.body);
+    let bad_after = service.route(
+        COORDINATOR,
+        &req("GET", "/v1/version", Some("after=not-hex&wait_ms=100"), None),
+        now,
+    );
+    assert_eq!(bad_after.status, 400, "{}", bad_after.body);
+
+    // Spawn a thread that performs a cordon mutation 40ms later.
+    let writer = Arc::clone(&service);
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        let resp = writer.route(
+            COORDINATOR,
+            &req(
+                "POST",
+                "/v1/machines/aspen3/cordon",
+                None,
+                Some(json!({ "reason": "wakeup test" })),
+            ),
+            now + 50,
+        );
+        assert_eq!(resp.status, 200, "{}", resp.body);
+    });
+
+    let started = Instant::now();
+    let watched = service.route(
+        COORDINATOR,
+        &req("GET", "/v1/watch", Some("since=0&wait_ms=5000"), None),
+        now + 1,
+    );
+    let elapsed = started.elapsed();
+    handle.join().unwrap_or_else(|_| unreachable!());
+
+    assert_eq!(watched.status, 200, "{}", watched.body);
+    assert!(
+        watched.body["head_rv"].as_u64().unwrap_or(0) >= 1,
+        "{}",
+        watched.body
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "long-poll should wake immediately on mutation, took {elapsed:?}"
+    );
+}

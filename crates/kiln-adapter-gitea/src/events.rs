@@ -4,17 +4,15 @@
 //! functions build one, every field is private, and the type is neither
 //! serializable nor deserializable.
 //!
-use hmac::{Hmac, Mac};
 use kiln_core::types::ContentId;
+use kiln_forge_shell::webhook::{
+    self, nonzero_sha, valid_branch_reference, valid_push_reference, valid_repository_name,
+    valid_sha,
+};
 use kiln_provider_api::PortResult;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 
 use crate::domain;
-
-const MAX_HEADER_BYTES: usize = 64;
-const MAX_SECRET_BYTES: usize = 65_536;
-const MAX_REFERENCE_BYTES: usize = 1024;
 
 /// Repository names are matched case-insensitively, as on Gitea. Durable
 /// repository/candidate keys use ASCII lowercase; native spelling is retained.
@@ -438,61 +436,23 @@ pub fn admit_event_with(
 }
 
 fn authenticate(signature: &str, body: &[u8], secret: &[u8]) -> PortResult<()> {
-    let failure = || {
-        domain(
+    if webhook::verify_hmac_sha256_hex(signature, body, secret, false) {
+        Ok(())
+    } else {
+        Err(domain(
             "gitea_authentication",
             "signature",
             "Gitea event authentication failed",
-        )
-    };
-    if secret.is_empty() || secret.len() > MAX_SECRET_BYTES {
-        return Err(failure());
-    }
-    let encoded = signature.strip_prefix("sha256=").unwrap_or(signature);
-    if encoded.len() != 64 || encoded.starts_with("sha1=") {
-        return Err(failure());
-    }
-    let mut expected = [0_u8; 32];
-    for (pair, output) in encoded.as_bytes().chunks_exact(2).zip(&mut expected) {
-        let [high, low] = pair else {
-            return Err(failure());
-        };
-        let high = hex_digit(*high).ok_or_else(failure)?;
-        let low = hex_digit(*low).ok_or_else(failure)?;
-        *output = high * 16 + low;
-    }
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret).map_err(|_| failure())?;
-    mac.update(body);
-    // Mac::verify_slice performs the MAC comparison in constant time.
-    mac.verify_slice(&expected).map_err(|_| failure())
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
+        ))
     }
 }
 
 fn valid_delivery(value: &str) -> bool {
-    value.len() == 36
-        && value.bytes().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        })
+    webhook::valid_delivery_uuid(value)
 }
 
 fn valid_event_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_HEADER_BYTES
-        && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    webhook::valid_event_name(value)
 }
 
 fn valid_owner(value: &str) -> bool {
@@ -510,44 +470,6 @@ fn valid_owner(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-}
-
-fn valid_repository_name(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 100
-        && !matches!(value, "." | "..")
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-}
-
-fn valid_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| hex_digit(byte).is_some())
-}
-
-fn nonzero_sha(value: &str) -> bool {
-    valid_sha(value) && value.bytes().any(|byte| byte != b'0')
-}
-
-fn valid_push_reference(value: &str) -> bool {
-    (value.starts_with("refs/heads/") || value.starts_with("refs/tags/"))
-        && valid_branch_reference(value)
-}
-
-fn valid_branch_reference(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_REFERENCE_BYTES
-        && !value.ends_with('.')
-        && !value.contains("..")
-        && !value.contains("@{")
-        && !value.bytes().any(|byte| {
-            byte <= b' '
-                || byte == 127
-                || matches!(byte, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
-        })
-        && value
-            .split('/')
-            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 fn validate_repository(repository: &Repository) -> PortResult<()> {

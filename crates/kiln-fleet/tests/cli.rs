@@ -1257,3 +1257,71 @@ fn hold_sigterm_kills_term_ignoring_grandchild_when_direct_child_exits() -> Test
     ));
     Ok(())
 }
+
+#[test]
+fn control_plane_cli_subcommands_round_trip() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    write_enrollment(directory.path())?;
+    let document = config(directory.path(), Path::new("/nonexistent/tailscale"));
+    let service = Arc::new(Service::new(FleetConfig::from_json(&serde_json::to_vec(
+        &document,
+    )?)?)?);
+    let listeners = kiln_fleet::server::bind(&["127.0.0.1:0".parse()?])?;
+    let address = listeners.first().ok_or("no listener")?.local_addr()?;
+    kiln_fleet::server::spawn(listeners, &service)?;
+    let server = format!("http://{address}");
+
+    // Read endpoints: drift, budgets, finalizers, snapshot, events.
+    for cmd in ["drift", "budgets", "finalizers", "snapshot", "events"] {
+        let out = kiln_fleet(&[cmd, "--server", &server])?;
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{cmd} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Cordon and uncordon aspen3 via CLI.
+    let cordoned = kiln_fleet(&[
+        "cordon",
+        "--machine",
+        "aspen3",
+        "--reason",
+        "cli maintenance",
+        "--server",
+        &server,
+    ])?;
+    assert_eq!(
+        cordoned.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&cordoned.stderr)
+    );
+    let uncordoned = kiln_fleet(&["uncordon", "--machine", "aspen3", "--server", &server])?;
+    assert_eq!(
+        uncordoned.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&uncordoned.stderr)
+    );
+
+    // Watch events since 0 returns the cordon + uncordon watch entries.
+    let events = kiln_fleet(&["events", "--since", "0", "--wait-ms", "0", "--server", &server])?;
+    assert_eq!(events.status.code(), Some(0));
+    let events_json = json(&events.stdout)?;
+    assert!(events_json["head_rv"].as_u64().unwrap_or(0) >= 2);
+
+    // Negative: invalid machine label exits with usage code 2.
+    let bad_machine = kiln_fleet(&[
+        "cordon",
+        "--machine",
+        "../etc",
+        "--reason",
+        "bad",
+        "--server",
+        &server,
+    ])?;
+    assert_eq!(bad_machine.status.code(), Some(2));
+    Ok(())
+}

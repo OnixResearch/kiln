@@ -8,7 +8,8 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use kiln_adapter_herdr::client::{MAX_PROMPT_BYTES, codes, pane_handle};
 use kiln_adapter_herdr::{FailureClass, HerdrClient, HerdrFailure, HerdrInventory, MachineLoad};
@@ -58,6 +59,8 @@ pub const HANDOFF_COMMIT_HEX: usize = 40;
 const MACHINE_STALE_TICKS: u64 = 3;
 // Core sends heartbeats every fifteen seconds; missing two expires the view.
 const CORE_STALE_MS: u64 = 30_000;
+/// Maximum long-poll wait accepted by `/v1/watch` and `/v1/version`.
+pub const MAX_WATCH_WAIT_MS: u64 = 30_000;
 /// Keep the escaped JSON transcript below the smallest Web bridge response cap.
 const MAX_WINDOW_TEXT_BYTES: usize = 24 * 1_024;
 /// Raw bound for a visible-screen ANSI snapshot sent to the browser viewer.
@@ -166,6 +169,7 @@ pub struct Service {
     controls: ControlStore,
     herdr: Mutex<Option<HerdrClient>>,
     last_tick: Mutex<Option<TickSummary>>,
+    watch_notifier: Arc<(Mutex<u64>, Condvar)>,
 }
 
 #[derive(Deserialize)]
@@ -455,7 +459,41 @@ impl Service {
             controls,
             herdr: Mutex::default(),
             last_tick: Mutex::default(),
+            watch_notifier: Arc::new((Mutex::new(0), Condvar::new())),
         })
+    }
+
+    /// Wake all threads long-polling `/v1/watch` or `/v1/version`.
+    pub fn notify_watch(&self) {
+        let (lock, cvar) = &*self.watch_notifier;
+        if let Ok(mut epoch) = lock.lock() {
+            *epoch = epoch.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    fn watch_epoch(&self) -> u64 {
+        let (lock, _) = &*self.watch_notifier;
+        lock.lock().map_or(0, |guard| *guard)
+    }
+
+    /// Wait on the in-process notifier until the epoch advances past `seen` or
+    /// `deadline` elapses. Returns `Some(new_epoch)` if woken by a mutation, or
+    /// `None` on timeout.
+    fn wait_watch_change(&self, seen: u64, deadline: Instant) -> Option<u64> {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let (lock, cvar) = &*self.watch_notifier;
+        let Ok(guard) = lock.lock() else {
+            return None;
+        };
+        let Ok((guard, _)) = cvar.wait_timeout_while(guard, remaining, |epoch| *epoch == seen)
+        else {
+            return None;
+        };
+        (*guard != seen).then_some(*guard)
     }
 
     // r[impl kiln.fleet.api]
@@ -535,7 +573,7 @@ impl Service {
             ("POST", ["machines", name, "drain"]) => {
                 self.drain_machine(machine, name, &request.body, now_ms)
             }
-            ("GET", ["version"]) => self.state_version(machine, now_ms),
+            ("GET", ["version"]) => self.state_version(machine, request.query.as_deref(), now_ms),
             ("GET", ["claims"]) => self.list_claims(request.query.as_deref(), now_ms),
             ("POST", ["claims"]) => self.acquire(machine, &request.body, now_ms),
             ("POST", ["claims", id, "renew"]) => self.renew(machine, id, &request.body, now_ms),
@@ -646,7 +684,11 @@ impl Service {
             )),
             _ => Err(Response::error(404, "fleet_route", "no such route")),
         };
-        outcome.unwrap_or_else(|response| response)
+        let response = outcome.unwrap_or_else(|response| response);
+        if method != "GET" && (200..300).contains(&response.status) {
+            self.notify_watch();
+        }
+        response
     }
 
     /// Attach the live `HerdrClient` and initialize machine observation slots.
@@ -1041,11 +1083,73 @@ impl Service {
             })
     }
 
-    fn state_version(&self, machine: &str, now_ms: u64) -> Handled {
-        let version = self
-            .open("GET /v1/version")?
-            .fleet_observation_version()
-            .map_err(|error| store_error(&error))?;
+    fn state_version(&self, machine: &str, query: Option<&str>, now_ms: u64) -> Handled {
+        let mut after: Option<&str> = None;
+        let mut wait_ms: u64 = 0;
+        if let Some(raw) = query {
+            for pair in raw.split('&').filter(|part| !part.is_empty()) {
+                let (key, val) = pair.split_once('=').ok_or_else(|| {
+                    Response::error(400, "fleet_query", "version query must be key=value pairs")
+                })?;
+                match key {
+                    "after" => {
+                        if val.len() != 64
+                            || !val
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        {
+                            return Err(Response::error(
+                                400,
+                                "fleet_query",
+                                "after must be a 64-character lowercase hex version",
+                            ));
+                        }
+                        after = Some(val);
+                    }
+                    "wait_ms" => {
+                        let parsed = val.parse::<u64>().map_err(|_| {
+                            Response::error(
+                                400,
+                                "fleet_query",
+                                "wait_ms must be an unsigned integer",
+                            )
+                        })?;
+                        if parsed > MAX_WATCH_WAIT_MS {
+                            return Err(Response::error(
+                                400,
+                                "fleet_query",
+                                format!("wait_ms must be at most {MAX_WATCH_WAIT_MS}"),
+                            ));
+                        }
+                        wait_ms = parsed;
+                    }
+                    _ => {
+                        return Err(Response::error(
+                            400,
+                            "fleet_query",
+                            "version accepts only after and wait_ms parameters",
+                        ));
+                    }
+                }
+            }
+        }
+        let deadline = (wait_ms > 0)
+            .then(|| Instant::now().checked_add(Duration::from_millis(wait_ms)))
+            .flatten();
+        let version = loop {
+            let epoch = self.watch_epoch();
+            let current = self
+                .open("GET /v1/version")?
+                .fleet_observation_version()
+                .map_err(|error| store_error(&error))?;
+            if let (Some(expected), Some(deadline)) = (after, deadline)
+                && current == expected
+                && self.wait_watch_change(epoch, deadline).is_some()
+            {
+                continue;
+            }
+            break current;
+        };
         Ok(Response::new(
             200,
             json!({
@@ -1270,6 +1374,7 @@ impl Service {
     fn watch(&self, query: Option<&str>, now_ms: u64) -> Handled {
         let mut since_rv: u64 = 0;
         let mut sse_format = false;
+        let mut wait_ms: u64 = 0;
         if let Some(raw) = query {
             for pair in raw.split('&').filter(|part| !part.is_empty()) {
                 let (key, val) = pair.split_once('=').ok_or_else(|| {
@@ -1292,20 +1397,51 @@ impl Service {
                             ));
                         }
                     },
+                    "wait_ms" => {
+                        let parsed = val.parse::<u64>().map_err(|_| {
+                            Response::error(
+                                400,
+                                "fleet_query",
+                                "wait_ms must be an unsigned integer",
+                            )
+                        })?;
+                        if parsed > MAX_WATCH_WAIT_MS {
+                            return Err(Response::error(
+                                400,
+                                "fleet_query",
+                                format!("wait_ms must be at most {MAX_WATCH_WAIT_MS}"),
+                            ));
+                        }
+                        wait_ms = parsed;
+                    }
                     _ => {
                         return Err(Response::error(
                             400,
                             "fleet_query",
-                            "watch accepts only since and format parameters",
+                            "watch accepts only since, format, and wait_ms parameters",
                         ));
                     }
                 }
             }
         }
-        let outcome = self
-            .open("GET /v1/watch")?
-            .fleet_watch_since(since_rv)
-            .map_err(|error| store_error(&error))?;
+        let deadline = (wait_ms > 0)
+            .then(|| Instant::now().checked_add(Duration::from_millis(wait_ms)))
+            .flatten();
+        let outcome = loop {
+            let epoch = self.watch_epoch();
+            let outcome = self
+                .open("GET /v1/watch")?
+                .fleet_watch_since(since_rv)
+                .map_err(|error| store_error(&error))?;
+            if let Ok((_, ref events)) = outcome
+                && events.is_empty()
+                && let Some(deadline) = deadline
+                && self.wait_watch_change(epoch, deadline).is_some()
+            {
+                continue;
+            }
+            break outcome;
+        };
         match outcome {
             Ok((head_rv, events)) => {
                 let bookmark = WatchEvent {
