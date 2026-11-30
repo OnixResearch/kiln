@@ -104,15 +104,28 @@ fn run() -> Result<(), ()> {
         Ok(report) => report,
         Err(error) => return fail(&error),
     };
-    println!(
-        "{{\"outcome\":\"{}\",\"selected\":{},\"admitted\":{},\"duplicate\":{},\"superseded\":{},\"retired\":{}}}",
-        admission.outcome,
-        admission.works.len(),
-        report.admitted,
-        report.duplicate,
-        report.superseded,
-        report.retired,
-    );
+    if report.compacted_removed > 0 {
+        println!(
+            "{{\"outcome\":\"{}\",\"selected\":{},\"admitted\":{},\"duplicate\":{},\"superseded\":{},\"retired\":{},\"compacted\":{}}}",
+            admission.outcome,
+            admission.works.len(),
+            report.admitted,
+            report.duplicate,
+            report.superseded,
+            report.retired,
+            report.compacted_removed,
+        );
+    } else {
+        println!(
+            "{{\"outcome\":\"{}\",\"selected\":{},\"admitted\":{},\"duplicate\":{},\"superseded\":{},\"retired\":{}}}",
+            admission.outcome,
+            admission.works.len(),
+            report.admitted,
+            report.duplicate,
+            report.superseded,
+            report.retired,
+        );
+    }
     Ok(())
 }
 

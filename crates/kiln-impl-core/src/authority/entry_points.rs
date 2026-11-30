@@ -474,6 +474,12 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     operator(FLEET_API, "POST /v1/remediate/apply"),
     observe(FLEET_API, "POST /v1/compute/scale/plan"),
     operator(FLEET_API, "POST /v1/compute/scale/apply"),
+    observe(FLEET_API, "GET /v1/merge-train/status"),
+    operator(FLEET_API, "POST /v1/merge-train/enqueue"),
+    operator(FLEET_API, "POST /v1/merge-train/dequeue"),
+    operator(FLEET_API, "POST /v1/merge-train/pause"),
+    operator(FLEET_API, "POST /v1/merge-train/resume"),
+    operator(FLEET_API, "POST /v1/merge-train/reorder"),
     // ── Web campaign controls ──
     observe(CONTROLS, "GET /api/implementation/campaign-definitions"),
     observe(CONTROLS, "GET /api/implementation/campaigns/inbox"),

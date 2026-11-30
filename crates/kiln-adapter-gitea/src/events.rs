@@ -14,6 +14,47 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain;
 
+/// Maximum number of labels admitted on a single pull-request webhook payload.
+pub const MAX_PULL_REQUEST_LABELS: usize = 64;
+/// Maximum UTF-8 byte length admitted for a single pull-request label name.
+pub const MAX_LABEL_NAME_BYTES: usize = 128;
+
+/// Pull-request label actions admitted when [`EventAdmission::pull_request_labels`]
+/// is enabled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestLabelAction {
+    /// `X-Gitea-Event: pull_request_label` with `"action": "label_updated"`.
+    LabelUpdated,
+    /// `X-Gitea-Event: pull_request_label` with `"action": "label_cleared"`.
+    LabelCleared,
+    /// `X-Gitea-Event: pull_request` with `"action": "labeled"`.
+    Labeled,
+    /// `X-Gitea-Event: pull_request` with `"action": "unlabeled"`.
+    Unlabeled,
+}
+
+impl PullRequestLabelAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LabelUpdated => "label_updated",
+            Self::LabelCleared => "label_cleared",
+            Self::Labeled => "labeled",
+            Self::Unlabeled => "unlabeled",
+        }
+    }
+}
+
+/// Structured view of an admitted pull-request label webhook event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PullRequestLabelEvent<'a> {
+    pub pr_number: u64,
+    pub head_sha: &'a str,
+    pub base_ref: &'a str,
+    pub action: PullRequestLabelAction,
+    pub labels: &'a [String],
+}
+
 /// Repository names are matched case-insensitively, as on Gitea. Durable
 /// repository/candidate keys use ASCII lowercase; native spelling is retained.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -119,6 +160,11 @@ pub struct VerifiedEvent {
     /// The pull request action; absent for pushes. Closed and merged pull
     /// requests appear only through [`admit_event_with`] when requested.
     pull_request_action: Option<kiln_core::trigger_filter::PullRequestType>,
+    /// The pull request label action; present only for label events admitted via
+    /// [`EventAdmission::pull_request_labels`].
+    pull_request_label_action: Option<PullRequestLabelAction>,
+    /// Current validated pull request labels (empty for pushes or unlabeled PRs).
+    pull_request_labels: Vec<String>,
 }
 
 impl VerifiedEvent {
@@ -158,9 +204,36 @@ impl VerifiedEvent {
     pub fn untrusted(&self) -> Option<kiln_core::untrusted::UntrustedReason> {
         self.untrusted
     }
-    /// The pull request action; absent for pushes.
+    /// The pull request action; absent for pushes and label-only events.
     pub fn pull_request_action(&self) -> Option<kiln_core::trigger_filter::PullRequestType> {
         self.pull_request_action
+    }
+    /// The pull request label action; present only when admitted via
+    /// [`EventAdmission::pull_request_labels`].
+    pub fn pull_request_label_action(&self) -> Option<PullRequestLabelAction> {
+        self.pull_request_label_action
+    }
+    /// Current validated pull request labels carried by the webhook payload.
+    pub fn pull_request_labels(&self) -> &[String] {
+        &self.pull_request_labels
+    }
+    /// Structured label-event view when this verified event is a PR label event.
+    pub fn pull_request_label_event(&self) -> Option<PullRequestLabelEvent<'_>> {
+        let action = self.pull_request_label_action?;
+        match &self.selector {
+            EventSelector::PullRequest {
+                number,
+                base_reference,
+                ..
+            } => Some(PullRequestLabelEvent {
+                pr_number: *number,
+                head_sha: &self.revision,
+                base_ref: base_reference,
+                action,
+                labels: &self.pull_request_labels,
+            }),
+            EventSelector::Push { .. } => None,
+        }
     }
 }
 
@@ -204,6 +277,11 @@ struct PullRequestEvent {
 }
 
 #[derive(Deserialize)]
+struct WireLabel {
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct PullRequest {
     number: u64,
     state: String,
@@ -215,6 +293,9 @@ struct PullRequest {
     /// Whether a closed pull request was merged.
     #[serde(default)]
     merged: bool,
+    /// Current labels on the pull request (may be omitted or null when cleared).
+    #[serde(default)]
+    labels: Option<Vec<WireLabel>>,
 }
 
 #[derive(Deserialize)]
@@ -250,6 +331,9 @@ pub fn admit_event_policy(policy: &EventPolicy) -> PortResult<()> {
 pub struct EventAdmission {
     /// Admit `closed` pull requests as `closed` or `merged` actions.
     pub closed_pull_requests: bool,
+    /// Admit Gitea PR label events (`pull_request_label` with `label_updated` /
+    /// `label_cleared`, and `pull_request` with `labeled` / `unlabeled`).
+    pub pull_request_labels: bool,
 }
 
 // r[impl kiln.gitea.authentication]
@@ -302,6 +386,8 @@ pub fn admit_event_with(
 
     let mut untrusted = None;
     let mut pull_request_action = None;
+    let mut pull_request_label_action = None;
+    let mut pull_request_labels = Vec::new();
     let (repository, revision, selector) = match headers.event.as_str() {
         "push" => {
             let push: Push = decode(body)?;
@@ -327,21 +413,47 @@ pub fn admit_event_with(
                 },
             )
         }
-        "pull_request" | "pull_request_sync" => {
+        "pull_request" | "pull_request_sync" | "pull_request_label" => {
             let envelope: PullRequestEnvelope = decode(body)?;
             admit_repository(policy, &envelope.repository)?;
             use kiln_core::trigger_filter::PullRequestType;
-            let action = match (headers.event.as_str(), envelope.action.as_str()) {
+            enum PrAdmissionKind {
+                Lifecycle(PullRequestType),
+                Label(PullRequestLabelAction),
+            }
+            let kind = match (headers.event.as_str(), envelope.action.as_str()) {
                 ("pull_request_sync", "" | "synchronized" | "synchronize") => {
-                    PullRequestType::Synchronize
+                    PrAdmissionKind::Lifecycle(PullRequestType::Synchronize)
                 }
-                (_, "opened") => PullRequestType::Opened,
-                (_, "reopened") => PullRequestType::Reopened,
-                (_, "synchronized" | "synchronize") => PullRequestType::Synchronize,
-                (_, "closed") if admission.closed_pull_requests => PullRequestType::Closed,
+                ("pull_request" | "pull_request_sync", "opened") => {
+                    PrAdmissionKind::Lifecycle(PullRequestType::Opened)
+                }
+                ("pull_request" | "pull_request_sync", "reopened") => {
+                    PrAdmissionKind::Lifecycle(PullRequestType::Reopened)
+                }
+                ("pull_request", "synchronized" | "synchronize") => {
+                    PrAdmissionKind::Lifecycle(PullRequestType::Synchronize)
+                }
+                ("pull_request" | "pull_request_sync", "closed")
+                    if admission.closed_pull_requests =>
+                {
+                    PrAdmissionKind::Lifecycle(PullRequestType::Closed)
+                }
+                ("pull_request_label", "label_updated") if admission.pull_request_labels => {
+                    PrAdmissionKind::Label(PullRequestLabelAction::LabelUpdated)
+                }
+                ("pull_request_label", "label_cleared") if admission.pull_request_labels => {
+                    PrAdmissionKind::Label(PullRequestLabelAction::LabelCleared)
+                }
+                ("pull_request", "labeled") if admission.pull_request_labels => {
+                    PrAdmissionKind::Label(PullRequestLabelAction::Labeled)
+                }
+                ("pull_request", "unlabeled") if admission.pull_request_labels => {
+                    PrAdmissionKind::Label(PullRequestLabelAction::Unlabeled)
+                }
                 _ => return Ok(None),
             };
-            let closing = action == PullRequestType::Closed;
+            let closing = matches!(kind, PrAdmissionKind::Lifecycle(PullRequestType::Closed));
             let event: PullRequestEvent = decode(body)?;
             let pr = event.pull_request;
             if event.number == 0 || event.number != pr.number {
@@ -352,11 +464,18 @@ pub fn admit_event_with(
             if pr.state == "closed" && !closing {
                 return Ok(None);
             }
-            pull_request_action = Some(if closing && pr.merged {
-                PullRequestType::Merged
-            } else {
-                action
-            });
+            match kind {
+                PrAdmissionKind::Lifecycle(action) => {
+                    pull_request_action = Some(if closing && pr.merged {
+                        PullRequestType::Merged
+                    } else {
+                        action
+                    });
+                }
+                PrAdmissionKind::Label(label_action) => {
+                    pull_request_label_action = Some(label_action);
+                }
+            }
             if pr.state != if closing { "closed" } else { "open" }
                 || !valid_branch_reference(&pr.head.reference)
                 || !valid_branch_reference(&pr.base.reference)
@@ -365,6 +484,7 @@ pub fn admit_event_with(
             {
                 return Err(invalid_payload());
             }
+            pull_request_labels = admit_pull_request_labels(pr.labels)?;
             let head_repo = pr.head.repo.as_ref().ok_or_else(invalid_payload)?;
             validate_repository(head_repo)?;
             let same_id = head_repo.id == policy.repository_id
@@ -420,6 +540,8 @@ pub fn admit_event_with(
         &revision,
         &selector,
         pull_request_action,
+        pull_request_label_action,
+        &pull_request_labels,
     )?;
     Ok(Some(VerifiedEvent {
         delivery_id: headers.delivery.to_ascii_lowercase(),
@@ -432,6 +554,8 @@ pub fn admit_event_with(
         selector,
         untrusted,
         pull_request_action,
+        pull_request_label_action,
+        pull_request_labels,
     }))
 }
 
@@ -537,6 +661,38 @@ fn content_identity(hash: blake3::Hash) -> PortResult<ContentId> {
     })
 }
 
+fn admit_pull_request_labels(raw: Option<Vec<WireLabel>>) -> PortResult<Vec<String>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    if raw.len() > MAX_PULL_REQUEST_LABELS {
+        return Err(domain(
+            "gitea_event_labels_bound",
+            "pull_request.labels",
+            "Gitea pull request label count exceeds its admitted bound",
+        ));
+    }
+    let mut labels = Vec::with_capacity(raw.len());
+    for entry in raw {
+        if !valid_label_name(&entry.name) {
+            return Err(domain(
+                "gitea_event_label_invalid",
+                "pull_request.labels",
+                "Gitea pull request label name is malformed or exceeds its bound",
+            ));
+        }
+        labels.push(entry.name);
+    }
+    Ok(labels)
+}
+
+pub(crate) fn valid_label_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_LABEL_NAME_BYTES
+        && value.trim() == value
+        && !value.bytes().any(|byte| byte.is_ascii_control())
+}
+
 // r[impl kiln.gitea.replay]
 fn candidate_identity(
     repository: &str,
@@ -544,6 +700,8 @@ fn candidate_identity(
     revision: &str,
     selector: &EventSelector,
     action: Option<kiln_core::trigger_filter::PullRequestType>,
+    label_action: Option<PullRequestLabelAction>,
+    labels: &[String],
 ) -> PortResult<ContentId> {
     let mut hash = blake3::Hasher::new();
     let mut field = |bytes: &[u8]| {
@@ -580,6 +738,18 @@ fn candidate_identity(
             ) = action
             {
                 field(action_name(action));
+            }
+            // Label mutations carry their own distinct candidate identity so
+            // they never collide with lifecycle CI runs on the same head SHA.
+            if let Some(label_action) = label_action {
+                field(b"pull_request_label");
+                field(label_action.as_str().as_bytes());
+                let mut sorted_labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                sorted_labels.sort_unstable();
+                field(&(sorted_labels.len() as u64).to_le_bytes());
+                for label in sorted_labels {
+                    field(label.as_bytes());
+                }
             }
         }
     }

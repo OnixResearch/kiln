@@ -83,7 +83,7 @@ pub fn run_dns_child(parent_pid: u32, destination: &str) -> i32 {
     }
 }
 
-struct BoundedGiteaResolver {
+pub(crate) struct BoundedGiteaResolver {
     program: PathBuf,
     args: Vec<OsString>,
     destination: String,
@@ -92,7 +92,11 @@ struct BoundedGiteaResolver {
 }
 
 impl BoundedGiteaResolver {
-    fn current_executable(timeout_ms: u64, destination: &str, port: u16) -> PortResult<Self> {
+    pub(crate) fn current_executable(
+        timeout_ms: u64,
+        destination: &str,
+        port: u16,
+    ) -> PortResult<Self> {
         let program = std::env::current_exe().map_err(|_| {
             infrastructure(
                 "gitea_status_dns_executable",
@@ -112,7 +116,7 @@ impl BoundedGiteaResolver {
         })
     }
 
-    fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
+    pub(crate) fn resolve(&self, netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
         use std::io::{Error, ErrorKind};
         if netloc != self.destination {
             return Err(Error::new(
@@ -643,7 +647,7 @@ fn failure(code: &str, message: &str) -> InfrastructureFailure {
 fn unknown(code: &str, message: &str) -> PortFailure {
     PortFailure::Unknown(failure(code, message))
 }
-fn error_chain_timeout(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn error_chain_timeout(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut next = Some(error);
     while let Some(error) = next {
         if error.downcast_ref::<std::io::Error>().is_some_and(|error| {

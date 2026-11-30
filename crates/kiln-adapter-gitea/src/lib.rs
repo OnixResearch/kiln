@@ -1,6 +1,8 @@
 pub mod events;
 pub mod export;
 pub mod job;
+pub mod merge_train;
+pub mod merge_train_driver;
 pub mod profile;
 pub mod replay;
 pub mod secret;

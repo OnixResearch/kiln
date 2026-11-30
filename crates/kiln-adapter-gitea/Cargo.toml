@@ -9,6 +9,7 @@ publish = false
 [features]
 default = []
 protocol-fixtures = []
+jj-fixtures = ["kiln-adapter-jj/jj-fixtures"]
 
 [[bin]]
 name = "kiln-adapter-gitea"
@@ -18,6 +19,10 @@ path = "src/main.rs"
 name = "kiln-gitea-job"
 path = "src/bin/gitea-job.rs"
 
+[[test]]
+name = "merge_train_e2e"
+required-features = ["jj-fixtures"]
+
 [dev-dependencies]
 lattice-workflow-contract.workspace = true
 
@@ -25,8 +30,10 @@ lattice-workflow-contract.workspace = true
 kiln-core.workspace = true
 kiln-forge-shell.workspace = true
 kiln-provider-api.workspace = true
+kiln-review-core.workspace = true
 kiln-codec.workspace = true
 kiln-adapter-git.workspace = true
+kiln-adapter-jj.workspace = true
 kiln-adapter-lattice.workspace = true
 lattice-workflow-transport.workspace = true
 bounded-exec.workspace = true

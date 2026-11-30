@@ -5,7 +5,9 @@ use kiln_core::implementation::{
     WorkerTerminalState,
 };
 use kiln_core::types::{ContentId, ExternalRef, ProviderProfileId};
-use kiln_implementer::Implementer;
+use kiln_implementer::{
+    AUTO_COMPACT_SUPERSEDED_THRESHOLD, AUTO_VACUUM_REMOVED_THRESHOLD, Implementer,
+};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -2516,4 +2518,147 @@ fn compact_work_ledger_removes_redundant_superseded_copies_and_preserves_attempt
     assert_eq!(second.removed, 0);
     assert!(second.vacuumed);
     assert_eq!(state_versions(&path), before_second);
+}
+
+fn inject_superseded_copies(path: &Path, template: &ImplementationWork, count: usize) {
+    let connection = rusqlite::Connection::open(path).unwrap_or_else(|_| unreachable!());
+    let bytes: Vec<u8> = connection
+        .query_row(
+            "SELECT bytes FROM implementation_state WHERE kind = 'work'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|_| unreachable!());
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| unreachable!());
+    let mut copies = Vec::with_capacity(count);
+    for rev in 1..=count {
+        let mut copy = template.clone();
+        copy.revision = u64::try_from(rev).unwrap_or_else(|_| unreachable!());
+        copies.push(serde_json::to_value(&copy).unwrap_or_else(|_| unreachable!()));
+    }
+    value
+        .as_object_mut()
+        .unwrap_or_else(|| unreachable!())
+        .insert("superseded".to_string(), serde_json::Value::Array(copies));
+    let updated = serde_json::to_vec(&value).unwrap_or_else(|_| unreachable!());
+    connection
+        .execute(
+            "UPDATE implementation_state SET bytes = ?1 WHERE kind = 'work'",
+            rusqlite::params![updated],
+        )
+        .unwrap_or_else(|_| unreachable!());
+}
+
+#[test]
+fn cairn_snapshot_batch_auto_compacts_and_vacuums_bloated_ledger_while_preserving_attempt_refs() {
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let path = directory.path().join("implementation.db");
+    let mut implementer = open(path.as_path());
+    let c1 = cairn_work("autocompact/task:1", '1', 1);
+    implementer
+        .admit(&c1, None)
+        .unwrap_or_else(|_| unreachable!());
+    let attempt = implementer
+        .claim_next(100, LEASE)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    drop(implementer);
+
+    // Inject bloated superseded history exceeding AUTO_COMPACT_SUPERSEDED_THRESHOLD.
+    let bloated_count = AUTO_COMPACT_SUPERSEDED_THRESHOLD + 20;
+    inject_superseded_copies(&path, &c1, bloated_count);
+    let size_before = std::fs::metadata(&path)
+        .unwrap_or_else(|_| unreachable!())
+        .len();
+    let versions_before = state_versions(&path);
+
+    let mut implementer = open(path.as_path());
+    let c1_dup = cairn_work("autocompact/task:1", '1', 500);
+    let report = implementer
+        .admit_cairn_snapshot_batch("onix/kiln", "ready", true, &[c1_dup.clone()], 2_000)
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(report.admitted, 0);
+    assert_eq!(report.duplicate, 1);
+    assert_eq!(report.superseded, 0);
+    assert_eq!(report.retired, 0);
+    assert_eq!(report.compacted_removed, bloated_count - 1);
+    assert!(report.compacted_removed >= AUTO_VACUUM_REMOVED_THRESHOLD);
+
+    // Work version bumped exactly once for the auto-compaction save.
+    let versions_after = state_versions(&path);
+    assert_ne!(versions_after, versions_before);
+
+    // Attempt-referenced superseded revision (rev 1) is preserved and unambiguous.
+    let ledger = implementer.work().unwrap_or_else(|_| unreachable!());
+    assert_eq!(ledger.superseded().len(), 1);
+    assert_eq!(
+        ledger.superseded().first().map(|w| w.revision),
+        Some(attempt.work_revision)
+    );
+    let active = implementer
+        .active_work(&attempt.identity, attempt.fence, 200)
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(active.revision, attempt.work_revision);
+    drop(implementer);
+
+    // VACUUM reclaimed disk space and left zero freelist pages.
+    let size_after = std::fs::metadata(&path)
+        .unwrap_or_else(|_| unreachable!())
+        .len();
+    assert!(
+        size_after < size_before,
+        "expected VACUUM to shrink db from {size_before} bytes, got {size_after}"
+    );
+    let connection = rusqlite::Connection::open(&path).unwrap_or_else(|_| unreachable!());
+    let freelist: i64 = connection
+        .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(freelist, 0);
+
+    // Subsequent duplicate batch intake does zero compaction and zero writes.
+    let mut implementer = open(path.as_path());
+    let c1_dup2 = cairn_work("autocompact/task:1", '1', 501);
+    let noop = implementer
+        .admit_cairn_snapshot_batch("onix/kiln", "ready", true, &[c1_dup2], 3_000)
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(noop.duplicate, 1);
+    assert_eq!(noop.compacted_removed, 0);
+    assert_eq!(state_versions(&path), versions_after);
+}
+
+#[test]
+fn cairn_snapshot_batch_at_or_below_threshold_does_zero_compaction_and_zero_writes() {
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let path = directory.path().join("implementation.db");
+    let mut implementer = open(path.as_path());
+    let c1 = cairn_work("clean/task:1", '1', 1);
+    implementer
+        .admit(&c1, None)
+        .unwrap_or_else(|_| unreachable!());
+    drop(implementer);
+
+    // Inject superseded history at the exact threshold (NOT strictly greater).
+    inject_superseded_copies(&path, &c1, AUTO_COMPACT_SUPERSEDED_THRESHOLD);
+    let versions_before = state_versions(&path);
+
+    let mut implementer = open(path.as_path());
+    let c1_dup = cairn_work("clean/task:1", '1', 500);
+    let report = implementer
+        .admit_cairn_snapshot_batch("onix/kiln", "ready", true, &[c1_dup], 2_000)
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(report.admitted, 0);
+    assert_eq!(report.duplicate, 1);
+    assert_eq!(report.superseded, 0);
+    assert_eq!(report.retired, 0);
+    assert_eq!(report.compacted_removed, 0);
+    assert_eq!(state_versions(&path), versions_before);
+    assert_eq!(
+        implementer
+            .work()
+            .unwrap_or_else(|_| unreachable!())
+            .superseded()
+            .len(),
+        AUTO_COMPACT_SUPERSEDED_THRESHOLD
+    );
 }

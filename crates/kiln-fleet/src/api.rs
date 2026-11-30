@@ -51,6 +51,10 @@ use kiln_fleet_core::{
     SwarmRunConfig, VerdictDecision, max_lease_for, parse_scope_text,
 };
 use kiln_impl_core::{AttemptLedger, Eligibility, WorkLedger};
+use kiln_review_core::merge_train::{
+    DEFAULT_TARGET_BRANCH, MAX_IDENT_BYTES as MAX_MERGE_TRAIN_IDENT_BYTES, MergeTrainCommand,
+    MergeTrainError,
+};
 use kiln_types::{ContentId, Diagnostic};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -68,6 +72,7 @@ use crate::controls::{
 use crate::http::{Request, Response};
 use crate::identity::PeerIdentity;
 use crate::log;
+use crate::merge_train::{MergeTrainStore, MergeTrainStoreError};
 use crate::store::{Store, classify, error_code};
 use crate::swarm::SwarmLink;
 use crate::workload_identity::{DEFAULT_WORKLOAD_AUDIENCES, WorkloadIdentityIssuer};
@@ -223,6 +228,7 @@ pub struct Service {
     workload_issuer: Mutex<WorkloadIdentityIssuer>,
     workload_identity_key_path: Option<PathBuf>,
     live_policy: RwLock<LivePolicyState>,
+    merge_train: MergeTrainStore,
 }
 
 #[derive(Deserialize)]
@@ -587,6 +593,62 @@ struct ComputeScaleBody {
     observation: AutoscaleObservationBody,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeTrainEnqueueBody {
+    pr_number: u64,
+    repository: String,
+    #[serde(default)]
+    target_branch: Option<String>,
+    head_sha: String,
+    #[serde(default)]
+    change_id: Option<String>,
+    author: String,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    reviewed: bool,
+    #[serde(default)]
+    last_green_ms: Option<u64>,
+    #[serde(default)]
+    enqueued_at_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeTrainDequeueBody {
+    pr_number: u64,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeTrainPauseBody {
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeTrainResumeBody {
+    #[serde(default)]
+    actor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MergeTrainReorderBody {
+    pr_number: u64,
+    new_position: usize,
+    #[serde(default)]
+    actor: Option<String>,
+}
+
 type Handled = Result<Response, Response>;
 
 impl Service {
@@ -621,6 +683,7 @@ impl Service {
             None => None,
         };
         let controls = ControlStore::load(&config.implementer.database)?;
+        let merge_train = MergeTrainStore::open(&config.implementer.database)?;
         // Seed static disruption_budgets and taints from config on first startup
         // without clobbering any runtime operator updates already persisted.
         if (!config.disruption_budgets.is_empty() || !config.taints.is_empty())
@@ -705,6 +768,7 @@ impl Service {
             workload_issuer: Mutex::new(workload_issuer),
             workload_identity_key_path,
             live_policy: RwLock::new(initial_live_policy),
+            merge_train,
         })
     }
 
@@ -1138,6 +1202,22 @@ impl Service {
             ("POST", ["compute", "scale", "apply"]) => {
                 self.compute_scale_apply(machine, &request.body, now_ms)
             }
+            ("GET", ["merge-train", "status"]) => self.merge_train_status(),
+            ("POST", ["merge-train", "enqueue"]) => {
+                self.merge_train_enqueue(machine, &request.body, now_ms)
+            }
+            ("POST", ["merge-train", "dequeue"]) => {
+                self.merge_train_dequeue(machine, &request.body, now_ms)
+            }
+            ("POST", ["merge-train", "pause"]) => {
+                self.merge_train_pause(machine, &request.body, now_ms)
+            }
+            ("POST", ["merge-train", "resume"]) => {
+                self.merge_train_resume(machine, &request.body, now_ms)
+            }
+            ("POST", ["merge-train", "reorder"]) => {
+                self.merge_train_reorder(machine, &request.body, now_ms)
+            }
             (
                 _,
                 [
@@ -1151,6 +1231,10 @@ impl Service {
                 | ["remediate", "plan" | "apply"]
                 | ["config", "reload"]
                 | ["compute", "scale", "plan" | "apply"]
+                | [
+                    "merge-train",
+                    "status" | "enqueue" | "dequeue" | "pause" | "resume" | "reorder",
+                ]
                 | ["tokens", _, "revoke"]
                 | ["approvals", _, "approve"]
                 | [
@@ -4382,6 +4466,11 @@ impl Service {
                         | "fleet.config.reload"
                         | "fleet.remediate.apply"
                         | "fleet.compute.scale_apply"
+                        | "fleet.merge_train.enqueue"
+                        | "fleet.merge_train.dequeue"
+                        | "fleet.merge_train.pause"
+                        | "fleet.merge_train.resume"
+                        | "fleet.merge_train.reorder"
                 );
                 let allowed = if token_admitted {
                     self.config.is_operator(machine) || machine.starts_with("token:")
@@ -4559,6 +4648,244 @@ impl Service {
             }),
         );
         Ok(Response::new(200, json!({ "report": report })))
+    }
+
+    fn merge_train_status(&self) -> Handled {
+        let status = self
+            .merge_train
+            .status()
+            .map_err(|error| Response::error(500, "fleet_merge_train_store", error))?;
+        Ok(Response::new(200, json!(status)))
+    }
+
+    fn merge_train_enqueue(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: MergeTrainEnqueueBody = parse_body(body)?;
+        let actor = validate_merge_train_actor(parsed.actor.as_deref())?;
+        let target_branch = parsed
+            .target_branch
+            .unwrap_or_else(|| DEFAULT_TARGET_BRANCH.to_owned());
+        let enqueued_at_ms = parsed.enqueued_at_ms.unwrap_or(now_ms);
+        let command = MergeTrainCommand::Enqueue {
+            pr_number: parsed.pr_number,
+            repository: parsed.repository,
+            target_branch,
+            head_sha: parsed.head_sha,
+            change_id: parsed.change_id,
+            author: parsed.author,
+            reviewed: parsed.reviewed,
+            last_green_ms: parsed.last_green_ms,
+            enqueued_at_ms,
+        };
+        let (status, outcome) = self
+            .merge_train
+            .apply(command, now_ms)
+            .map_err(merge_train_error_response)?;
+        log::info(
+            "api.merge_train_enqueued",
+            json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "pr_number": parsed.pr_number,
+                "position": outcome.queue_position,
+            }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "status": status,
+                "outcome": outcome,
+            }),
+        ))
+    }
+
+    fn merge_train_dequeue(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: MergeTrainDequeueBody = parse_body(body)?;
+        let actor = validate_merge_train_actor(parsed.actor.as_deref())?;
+        let reason = parsed
+            .reason
+            .map(|raw| raw.trim().to_owned())
+            .filter(|trimmed| !trimmed.is_empty())
+            .unwrap_or_else(|| "operator dequeue".to_owned());
+        let command = MergeTrainCommand::Dequeue {
+            pr_number: parsed.pr_number,
+            actor: actor.clone(),
+            reason: reason.clone(),
+        };
+        let (status, outcome) = self
+            .merge_train
+            .apply(command, now_ms)
+            .map_err(merge_train_error_response)?;
+        log::info(
+            "api.merge_train_dequeued",
+            json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "pr_number": parsed.pr_number,
+                "reason": reason,
+            }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "status": status,
+                "outcome": outcome,
+            }),
+        ))
+    }
+
+    fn merge_train_pause(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: MergeTrainPauseBody = parse_body(body)?;
+        let actor = validate_merge_train_actor(parsed.actor.as_deref())?;
+        let reason = parsed
+            .reason
+            .map(|raw| raw.trim().to_owned())
+            .unwrap_or_default();
+        let command = MergeTrainCommand::Pause {
+            actor: actor.clone(),
+            reason: reason.clone(),
+            at_ms: now_ms,
+        };
+        let (status, outcome) = self
+            .merge_train
+            .apply(command, now_ms)
+            .map_err(merge_train_error_response)?;
+        log::info(
+            "api.merge_train_paused",
+            json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "reason": reason,
+            }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "status": status,
+                "outcome": outcome,
+            }),
+        ))
+    }
+
+    fn merge_train_resume(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: MergeTrainResumeBody = parse_body(body)?;
+        let actor = validate_merge_train_actor(parsed.actor.as_deref())?;
+        let command = MergeTrainCommand::Resume {
+            actor: actor.clone(),
+            at_ms: now_ms,
+        };
+        let (status, outcome) = self
+            .merge_train
+            .apply(command, now_ms)
+            .map_err(merge_train_error_response)?;
+        log::info(
+            "api.merge_train_resumed",
+            json!({
+                "actor": actor,
+                "authenticated_as": machine,
+            }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "status": status,
+                "outcome": outcome,
+            }),
+        ))
+    }
+
+    fn merge_train_reorder(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: MergeTrainReorderBody = parse_body(body)?;
+        let actor = validate_merge_train_actor(parsed.actor.as_deref())?;
+        let command = MergeTrainCommand::Reorder {
+            pr_number: parsed.pr_number,
+            new_position: parsed.new_position,
+            actor: actor.clone(),
+            at_ms: now_ms,
+        };
+        let (status, outcome) = self
+            .merge_train
+            .apply(command, now_ms)
+            .map_err(merge_train_error_response)?;
+        log::info(
+            "api.merge_train_reordered",
+            json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "pr_number": parsed.pr_number,
+                "new_position": parsed.new_position,
+            }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "status": status,
+                "outcome": outcome,
+            }),
+        ))
+    }
+}
+
+fn validate_merge_train_actor(raw: Option<&str>) -> Result<String, Response> {
+    let Some(raw) = raw else {
+        return Err(Response::error(
+            400,
+            "merge_train_empty_actor",
+            "caller actor identity is required for merge train mutations",
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("anonymous")
+        || trimmed.eq_ignore_ascii_case("anon")
+        || trimmed.eq_ignore_ascii_case("unknown")
+    {
+        return Err(Response::error(
+            400,
+            "merge_train_empty_actor",
+            "caller actor identity must be a non-empty non-anonymous identity",
+        ));
+    }
+    if trimmed.len() > MAX_MERGE_TRAIN_IDENT_BYTES || trimmed.chars().any(char::is_control) {
+        return Err(Response::error(
+            400,
+            "merge_train_invalid_actor",
+            "caller actor identity exceeds bounds or contains control characters",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn merge_train_error_response(error: MergeTrainStoreError) -> Response {
+    match error {
+        MergeTrainStoreError::Domain(domain_err) => {
+            let status = match domain_err {
+                MergeTrainError::EntryNotFound { .. } | MergeTrainError::BatchNotFound { .. } => {
+                    404
+                }
+                ref other if other.is_conflict() => 409,
+                _ => 400,
+            };
+            let code = format!("merge_train_{}", domain_err.code());
+            Response::error(status, &code, domain_err.to_string())
+        }
+        MergeTrainStoreError::Storage(message) => {
+            Response::error(500, "fleet_merge_train_store", message)
+        }
     }
 }
 

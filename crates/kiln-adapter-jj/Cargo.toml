@@ -25,3 +25,7 @@ workspace = true
 [[test]]
 name = "jj_fixtures"
 required-features = ["jj-fixtures"]
+
+[[test]]
+name = "jj_merge_train"
+required-features = ["jj-fixtures"]

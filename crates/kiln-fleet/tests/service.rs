@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use common::{COORDINATOR, PEER, TestResult, config, executable, write_enrollment};
-use kiln_impl_core::{SourceRef, WorkSourceKind};
-use kiln_types::ExternalRef;
 use kiln_fleet::api::Service;
 use kiln_fleet::client::ApiClient;
 use kiln_fleet::config::FleetConfig;
 use kiln_fleet::http::{Request, Response};
 use kiln_fleet::identity::PeerIdentity;
 use kiln_fleet::mcp::McpServer;
+use kiln_impl_core::{SourceRef, WorkSourceKind};
+use kiln_types::ExternalRef;
 use serde_json::{Value, json};
 
 const TAILSCALE: &str = r#"#!/bin/sh
@@ -1962,8 +1962,8 @@ fn assert_pid_dead(raw_pid: i32) -> TestResult {
 
 #[test]
 fn hold_fake_clock_renews_within_one_third_lease_and_tracks_fence() -> TestResult {
-    use kiln_fleet_core::{ClaimEffect, ClaimState, MirrorStatus};
     use kiln_fleet::hold::{HoldSpec, run_with};
+    use kiln_fleet_core::{ClaimEffect, ClaimState, MirrorStatus};
 
     // Part A: real loopback Service + FakeHoldClock with 3-minute lease (renew <= 60_000 ms).
     let fixture = fixture()?;
@@ -2234,8 +2234,8 @@ fn hold_fake_clock_renews_within_one_third_lease_and_tracks_fence() -> TestResul
 
 #[test]
 fn hold_stale_fence_or_expired_renew_kills_child_and_exits_one_without_release() -> TestResult {
-    use kiln_fleet_core::ClaimState;
     use kiln_fleet::hold::{HoldSpec, run_with};
+    use kiln_fleet_core::ClaimState;
 
     // Case A: claim externally released before renew -> 409 stale -> kills child, exits 1, sends NO release.
     {
@@ -2388,6 +2388,8 @@ fn hold_stale_fence_or_expired_renew_kills_child_and_exits_one_without_release()
 
 #[test]
 fn hold_and_dispatched_attempt_claims_remain_independent() -> TestResult {
+    use kiln_fleet::dispatch::Dispatcher;
+    use kiln_fleet::hold::{HoldSpec, run_with};
     use kiln_fleet_core::{
         AgentStatus, ClaimCommand, ClaimState, FleetAgent, Observation, Placement,
         SessionWorkspace, parse_scope_text,
@@ -2397,8 +2399,6 @@ fn hold_and_dispatched_attempt_claims_remain_independent() -> TestResult {
         ImplementationWork, SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind,
     };
     use kiln_types::{ContentId, ExternalRef};
-    use kiln_fleet::dispatch::Dispatcher;
-    use kiln_fleet::hold::{HoldSpec, run_with};
     use std::collections::BTreeSet;
 
     let directory = tempfile::tempdir()?;
@@ -2710,8 +2710,8 @@ esac
 
 #[test]
 fn hold_unreachable_coordinator_keeps_running_and_warns_until_lease_expires() -> TestResult {
-    use kiln_fleet_core::ClaimState;
     use kiln_fleet::hold::{HoldSpec, run_with};
+    use kiln_fleet_core::ClaimState;
 
     // Subcase A: transient outage (DropConnection + 503) keeps child running and recovers before expires_ms.
     {
@@ -2895,8 +2895,8 @@ fn hold_unreachable_coordinator_keeps_running_and_warns_until_lease_expires() ->
 
 #[test]
 fn hold_refuses_existing_same_holder_claim_without_collision_or_release() -> TestResult {
-    use kiln_fleet_core::ClaimState;
     use kiln_fleet::hold::{HoldSpec, run_with};
+    use kiln_fleet_core::ClaimState;
 
     let fixture = fixture()?;
     let directory = tempfile::tempdir()?;
@@ -3042,8 +3042,8 @@ fn hold_refuses_existing_same_holder_claim_without_collision_or_release() -> Tes
 
 #[test]
 fn hold_slow_renew_crossing_deadline_stops_child_without_second_renew() -> TestResult {
-    use kiln_fleet_core::ClaimState;
     use kiln_fleet::hold::{HoldSpec, run_with};
+    use kiln_fleet_core::ClaimState;
 
     for (label, renew_mode) in [
         (
@@ -3178,9 +3178,8 @@ exit 1
     let cfg = FleetConfig::from_json(&serde_json::to_vec(&document)?)?;
     let service = Arc::new(Service::new(cfg)?);
 
-    let base_ms =
-        kiln_impl_core::swarm::parse_rfc2822_ms("Thu, 26 Nov 2026 03:55:00 +0000")
-            .ok_or("bad rfc2822 date")?;
+    let base_ms = kiln_impl_core::swarm::parse_rfc2822_ms("Thu, 26 Nov 2026 03:55:00 +0000")
+        .ok_or("bad rfc2822 date")?;
 
     // Acquire one short-lived (1m) claim and one longer (10m) claim.
     let short_claim = service.route(
@@ -3860,8 +3859,7 @@ fn work_and_snapshot_endpoints_expose_exhausted_lattice_and_totals() -> TestResu
     lattice.permitted_effects.clear();
     lattice.aliases = vec![SourceRef {
         kind: WorkSourceKind::CairnTask,
-        source: ExternalRef::new("cairn", "task", "docs/task-1")
-            .map_err(|error| error.message)?,
+        source: ExternalRef::new("cairn", "task", "docs/task-1").map_err(|error| error.message)?,
         native_id: "docs/task-1".into(),
         version: common::content('3'),
     }];
@@ -3872,8 +3870,7 @@ fn work_and_snapshot_endpoints_expose_exhausted_lattice_and_totals() -> TestResu
     blocked.dependencies = vec![common::content('c')];
     blocked.aliases = vec![SourceRef {
         kind: WorkSourceKind::CairnTask,
-        source: ExternalRef::new("cairn", "task", "tests/task-2")
-            .map_err(|error| error.message)?,
+        source: ExternalRef::new("cairn", "task", "tests/task-2").map_err(|error| error.message)?,
         native_id: "tests/task-2".into(),
         version: common::content('4'),
     }];
@@ -3906,14 +3903,8 @@ fn work_and_snapshot_endpoints_expose_exhausted_lattice_and_totals() -> TestResu
             work_obj.pointer("/ranked/0/title"),
             Some(&json!("greet-by-name"))
         );
-        assert_eq!(
-            work_obj.pointer("/ranked/0/exhausted"),
-            Some(&json!(true))
-        );
-        assert_eq!(
-            work_obj.pointer("/ranked/0/attempt_count"),
-            Some(&json!(2))
-        );
+        assert_eq!(work_obj.pointer("/ranked/0/exhausted"), Some(&json!(true)));
+        assert_eq!(work_obj.pointer("/ranked/0/attempt_count"), Some(&json!(2)));
         assert_eq!(
             work_obj.pointer("/ranked/0/dispatch_target"),
             Some(&json!("fleet"))
@@ -3926,10 +3917,7 @@ fn work_and_snapshot_endpoints_expose_exhausted_lattice_and_totals() -> TestResu
             work_obj.pointer("/ranked/1/title"),
             Some(&json!("docs-lattice"))
         );
-        assert_eq!(
-            work_obj.pointer("/ranked/1/exhausted"),
-            Some(&json!(false))
-        );
+        assert_eq!(work_obj.pointer("/ranked/1/exhausted"), Some(&json!(false)));
         assert_eq!(
             work_obj.pointer("/ranked/1/dispatch_target"),
             Some(&json!("lattice"))
@@ -3941,6 +3929,565 @@ fn work_and_snapshot_endpoints_expose_exhausted_lattice_and_totals() -> TestResu
             ))
         );
     }
+
+    Ok(())
+}
+
+fn authed_request(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    authorization: Option<&str>,
+) -> Request {
+    let mut req = request(method, path, body);
+    req.authorization = authorization.map(str::to_owned);
+    req
+}
+
+fn mint_token(service: &Service, label: &str, owner: &str, role: &str) -> TestResult<String> {
+    let loopback: IpAddr = "127.0.0.1".parse()?;
+    let created = service.handle(
+        loopback,
+        &authed_request(
+            "POST",
+            "/v1/tokens",
+            Some(json!({
+                "label": label,
+                "owner": owner,
+                "role": role,
+                "allowed_repos": ["OnixResearch/*"],
+                "ttl_secs": 3600
+            })),
+            None,
+        ),
+    );
+    assert_eq!(created.status, 201, "mint {role} token: {}", created.body);
+    let plaintext = created
+        .body
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or("missing plaintext bearer token")?
+        .to_owned();
+    Ok(format!("Bearer {plaintext}"))
+}
+
+#[test]
+fn merge_train_authenticated_lifecycle_and_persistence_across_reopen() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    write_enrollment(directory.path())?;
+    let document = config(directory.path(), &FAKE_TAILSCALE);
+    let cfg = FleetConfig::from_json(&serde_json::to_vec(&document)?)?;
+    let mut service = Service::new(cfg)?;
+    service.clock = || 100_000;
+
+    let remote_ip: IpAddr = "203.0.113.42".parse()?;
+    let admin_auth = mint_token(&service, "herdr-zulip", "herdr-zulip", "admin")?;
+    let ro_auth = mint_token(&service, "observer", "observer", "read_only")?;
+
+    // Read-only token can query initial status.
+    let initial = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/merge-train/status", None, Some(&ro_auth)),
+    );
+    assert_eq!(initial.status, 200, "{}", initial.body);
+    assert_eq!(initial.body.get("paused"), Some(&json!(false)));
+    assert_eq!(initial.body.get("target_branch"), Some(&json!("dev")));
+    assert_eq!(initial.body.get("queue"), Some(&json!([])));
+    assert_eq!(
+        initial.body.pointer("/metrics/enqueued_total"),
+        Some(&json!(0))
+    );
+
+    // Enqueue PR #101 and PR #102 with admin bearer token + caller identity.
+    let enq1 = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/enqueue",
+            Some(json!({
+                "pr_number": 101,
+                "repository": "OnixResearch/kiln",
+                "target_branch": "dev",
+                "head_sha": "1111111111111111111111111111111111111111",
+                "change_id": "kzvqplma",
+                "author": "alice",
+                "actor": "zulip:britton",
+                "reviewed": true,
+                "last_green_ms": 95_000
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(enq1.status, 200, "{}", enq1.body);
+    assert_eq!(enq1.body.get("actor"), Some(&json!("zulip:britton")));
+    assert_eq!(
+        enq1.body.get("authenticated_as"),
+        Some(&json!("token:herdr-zulip"))
+    );
+    assert_eq!(
+        enq1.body.pointer("/outcome/queue_position"),
+        Some(&json!(1))
+    );
+
+    let enq2 = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/enqueue",
+            Some(json!({
+                "pr_number": 102,
+                "repository": "OnixResearch/kiln",
+                "target_branch": "dev",
+                "head_sha": "2222222222222222222222222222222222222222",
+                "author": "bob",
+                "actor": "zulip:britton",
+                "reviewed": true,
+                "last_green_ms": 96_000
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(enq2.status, 200, "{}", enq2.body);
+    assert_eq!(
+        enq2.body.pointer("/outcome/queue_position"),
+        Some(&json!(2))
+    );
+
+    // Status reflects 1-based FIFO queue positions and metrics.
+    let status = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/merge-train/status", None, Some(&ro_auth)),
+    );
+    assert_eq!(status.status, 200, "{}", status.body);
+    assert_eq!(status.body.pointer("/queue/0/position"), Some(&json!(1)));
+    assert_eq!(
+        status.body.pointer("/queue/0/entry/pr_number"),
+        Some(&json!(101))
+    );
+    assert_eq!(status.body.pointer("/queue/1/position"), Some(&json!(2)));
+    assert_eq!(
+        status.body.pointer("/queue/1/entry/pr_number"),
+        Some(&json!(102))
+    );
+    assert_eq!(
+        status.body.pointer("/metrics/enqueued_total"),
+        Some(&json!(2))
+    );
+
+    // Pause with actor + reason.
+    let paused = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/pause",
+            Some(json!({
+                "actor": "zulip:britton",
+                "reason": "investigating ci flake"
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(paused.status, 200, "{}", paused.body);
+    assert_eq!(paused.body.pointer("/status/paused"), Some(&json!(true)));
+    assert_eq!(
+        paused.body.pointer("/status/paused_by"),
+        Some(&json!("zulip:britton"))
+    );
+    assert_eq!(
+        paused.body.pointer("/status/paused_reason"),
+        Some(&json!("investigating ci flake"))
+    );
+
+    // Resume with actor.
+    let resumed = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/resume",
+            Some(json!({ "actor": "zulip:britton" })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    assert_eq!(resumed.body.pointer("/status/paused"), Some(&json!(false)));
+    assert_eq!(
+        resumed.body.pointer("/status/paused_by"),
+        Some(&Value::Null)
+    );
+
+    // Reorder PR #102 to position 1.
+    let reordered = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/reorder",
+            Some(json!({
+                "pr_number": 102,
+                "new_position": 1,
+                "actor": "zulip:britton"
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(reordered.status, 200, "{}", reordered.body);
+    assert_eq!(
+        reordered.body.pointer("/status/queue/0/entry/pr_number"),
+        Some(&json!(102))
+    );
+    assert_eq!(
+        reordered.body.pointer("/status/queue/1/entry/pr_number"),
+        Some(&json!(101))
+    );
+
+    // Dequeue PR #101.
+    let dequeued = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/dequeue",
+            Some(json!({
+                "pr_number": 101,
+                "actor": "zulip:britton",
+                "reason": "author requested changes"
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(dequeued.status, 200, "{}", dequeued.body);
+    assert_eq!(
+        dequeued
+            .body
+            .pointer("/status/queue")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        dequeued.body.pointer("/status/queue/0/entry/pr_number"),
+        Some(&json!(102))
+    );
+
+    // Pause before restart to verify full SQLite persistence across Service reopen.
+    let pre_restart_pause = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/pause",
+            Some(json!({
+                "actor": "zulip:alice",
+                "reason": "persist across restart"
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(pre_restart_pause.status, 200, "{}", pre_restart_pause.body);
+    drop(service);
+
+    let cfg_reopen = FleetConfig::from_json(&serde_json::to_vec(&document)?)?;
+    let mut reopened = Service::new(cfg_reopen)?;
+    reopened.clock = || 105_000;
+    let after_reopen = reopened.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/merge-train/status", None, Some(&ro_auth)),
+    );
+    assert_eq!(after_reopen.status, 200, "{}", after_reopen.body);
+    assert_eq!(after_reopen.body.get("paused"), Some(&json!(true)));
+    assert_eq!(
+        after_reopen.body.get("paused_by"),
+        Some(&json!("zulip:alice"))
+    );
+    assert_eq!(
+        after_reopen.body.get("paused_reason"),
+        Some(&json!("persist across restart"))
+    );
+    assert_eq!(
+        after_reopen.body.pointer("/queue/0/position"),
+        Some(&json!(1))
+    );
+    assert_eq!(
+        after_reopen.body.pointer("/queue/0/entry/pr_number"),
+        Some(&json!(102))
+    );
+    assert_eq!(
+        after_reopen.body.pointer("/metrics/enqueued_total"),
+        Some(&json!(2))
+    );
+
+    Ok(())
+}
+
+#[test]
+fn merge_train_refuses_unauth_readonly_main_target_missing_actor_and_bad_reorder() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    write_enrollment(directory.path())?;
+    let document = config(directory.path(), &FAKE_TAILSCALE);
+    let cfg = FleetConfig::from_json(&serde_json::to_vec(&document)?)?;
+    let mut service = Service::new(cfg)?;
+    service.clock = || 200_000;
+
+    let remote_ip: IpAddr = "203.0.113.99".parse()?;
+    let admin_auth = mint_token(&service, "herdr-zulip", "herdr-zulip", "admin")?;
+    let ro_auth = mint_token(&service, "observer", "observer", "read_only")?;
+
+    let valid_enqueue = json!({
+        "pr_number": 201,
+        "repository": "OnixResearch/kiln",
+        "target_branch": "dev",
+        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "author": "alice",
+        "actor": "zulip:britton",
+        "reviewed": true,
+        "last_green_ms": 195_000
+    });
+
+    // 1. Unauthenticated remote requests are refused (403 fleet_peer) across all routes.
+    for (method, path, body) in [
+        ("GET", "/v1/merge-train/status", None),
+        (
+            "POST",
+            "/v1/merge-train/enqueue",
+            Some(valid_enqueue.clone()),
+        ),
+        (
+            "POST",
+            "/v1/merge-train/dequeue",
+            Some(json!({ "pr_number": 201, "actor": "zulip:britton" })),
+        ),
+        (
+            "POST",
+            "/v1/merge-train/pause",
+            Some(json!({ "actor": "zulip:britton", "reason": "hold" })),
+        ),
+        (
+            "POST",
+            "/v1/merge-train/resume",
+            Some(json!({ "actor": "zulip:britton" })),
+        ),
+        (
+            "POST",
+            "/v1/merge-train/reorder",
+            Some(json!({ "pr_number": 201, "new_position": 1, "actor": "zulip:britton" })),
+        ),
+    ] {
+        let resp = service.handle(remote_ip, &authed_request(method, path, body, None));
+        assert_eq!(resp.status, 403, "unauth {method} {path}: {}", resp.body);
+        assert_eq!(resp.body.get("code"), Some(&json!("fleet_peer")));
+    }
+
+    // 2. Read-only bearer token is refused (403 fleet_token) on all mutating routes.
+    for (path, body) in [
+        ("/v1/merge-train/enqueue", valid_enqueue.clone()),
+        (
+            "/v1/merge-train/dequeue",
+            json!({ "pr_number": 201, "actor": "zulip:britton" }),
+        ),
+        (
+            "/v1/merge-train/pause",
+            json!({ "actor": "zulip:britton", "reason": "hold" }),
+        ),
+        (
+            "/v1/merge-train/resume",
+            json!({ "actor": "zulip:britton" }),
+        ),
+        (
+            "/v1/merge-train/reorder",
+            json!({ "pr_number": 201, "new_position": 1, "actor": "zulip:britton" }),
+        ),
+    ] {
+        let resp = service.handle(
+            remote_ip,
+            &authed_request("POST", path, Some(body), Some(&ro_auth)),
+        );
+        assert_eq!(resp.status, 403, "read_only POST {path}: {}", resp.body);
+        assert_eq!(resp.body.get("code"), Some(&json!("fleet_token")));
+    }
+
+    // 3. Non-operator peer machine is refused (403 fleet_operator) on mutating routes.
+    let peer_pause = service.route(
+        PEER,
+        &request(
+            "POST",
+            "/v1/merge-train/pause",
+            Some(json!({ "actor": "zulip:britton", "reason": "hold" })),
+        ),
+        200_000,
+    );
+    assert_eq!(peer_pause.status, 403, "{}", peer_pause.body);
+    assert_eq!(peer_pause.body.get("code"), Some(&json!("fleet_operator")));
+
+    // 4. Wrong HTTP method returns 405 fleet_method.
+    assert_eq!(
+        service
+            .handle(
+                remote_ip,
+                &authed_request(
+                    "POST",
+                    "/v1/merge-train/status",
+                    Some(json!({})),
+                    Some(&admin_auth)
+                ),
+            )
+            .status,
+        405
+    );
+    assert_eq!(
+        service
+            .handle(
+                remote_ip,
+                &authed_request("GET", "/v1/merge-train/pause", None, Some(&admin_auth)),
+            )
+            .status,
+        405
+    );
+
+    // 5. Targeting `main` or `master` is refused (400 merge_train_target_branch_forbidden).
+    for forbidden_target in ["main", "master"] {
+        let resp = service.handle(
+            remote_ip,
+            &authed_request(
+                "POST",
+                "/v1/merge-train/enqueue",
+                Some(json!({
+                    "pr_number": 202,
+                    "repository": "OnixResearch/kiln",
+                    "target_branch": forbidden_target,
+                    "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "author": "alice",
+                    "actor": "zulip:britton",
+                    "reviewed": true,
+                    "last_green_ms": 195_000
+                })),
+                Some(&admin_auth),
+            ),
+        );
+        assert_eq!(resp.status, 400, "target {forbidden_target}: {}", resp.body);
+        assert_eq!(
+            resp.body.get("code"),
+            Some(&json!("merge_train_target_branch_forbidden"))
+        );
+    }
+
+    // 6. Missing, empty, or anonymous caller actor identity is refused (400 merge_train_empty_actor).
+    for bad_actor in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("anonymous"),
+        Some("Unknown"),
+    ] {
+        let mut pause_body = json!({ "reason": "hold" });
+        if let (Some(actor), Some(obj)) = (bad_actor, pause_body.as_object_mut()) {
+            obj.insert("actor".to_owned(), json!(actor));
+        }
+        let resp = service.handle(
+            remote_ip,
+            &authed_request(
+                "POST",
+                "/v1/merge-train/pause",
+                Some(pause_body),
+                Some(&admin_auth),
+            ),
+        );
+        assert_eq!(resp.status, 400, "pause actor={bad_actor:?}: {}", resp.body);
+        assert_eq!(
+            resp.body.get("code"),
+            Some(&json!("merge_train_empty_actor"))
+        );
+    }
+    let enqueue_missing_actor = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/enqueue",
+            Some(json!({
+                "pr_number": 201,
+                "repository": "OnixResearch/kiln",
+                "target_branch": "dev",
+                "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "author": "alice",
+                "reviewed": true,
+                "last_green_ms": 195_000
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(
+        enqueue_missing_actor.status, 400,
+        "{}",
+        enqueue_missing_actor.body
+    );
+    assert_eq!(
+        enqueue_missing_actor.body.get("code"),
+        Some(&json!("merge_train_empty_actor"))
+    );
+
+    // 7. Admit one valid PR, then test out-of-range reorder (0 and 2), duplicate enqueue (409),
+    //    and dequeue of unknown PR (404).
+    let admitted = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/enqueue",
+            Some(valid_enqueue.clone()),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(admitted.status, 200, "{}", admitted.body);
+
+    for bad_pos in [0usize, 2usize] {
+        let resp = service.handle(
+            remote_ip,
+            &authed_request(
+                "POST",
+                "/v1/merge-train/reorder",
+                Some(json!({
+                    "pr_number": 201,
+                    "new_position": bad_pos,
+                    "actor": "zulip:britton"
+                })),
+                Some(&admin_auth),
+            ),
+        );
+        assert_eq!(resp.status, 400, "pos={bad_pos}: {}", resp.body);
+        assert_eq!(
+            resp.body.get("code"),
+            Some(&json!("merge_train_position_out_of_range"))
+        );
+    }
+
+    let duplicate = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/enqueue",
+            Some(valid_enqueue),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(duplicate.status, 409, "{}", duplicate.body);
+    assert_eq!(
+        duplicate.body.get("code"),
+        Some(&json!("merge_train_duplicate_entry"))
+    );
+
+    let unknown_dequeue = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/dequeue",
+            Some(json!({
+                "pr_number": 999,
+                "actor": "zulip:britton",
+                "reason": "missing"
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(unknown_dequeue.status, 404, "{}", unknown_dequeue.body);
+    assert_eq!(
+        unknown_dequeue.body.get("code"),
+        Some(&json!("merge_train_entry_not_found"))
+    );
 
     Ok(())
 }

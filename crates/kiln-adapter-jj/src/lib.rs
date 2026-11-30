@@ -1,6 +1,7 @@
 pub mod cli;
 #[cfg(feature = "jj-fixtures")]
 pub mod fixtures;
+pub mod staging;
 
 use kiln_codec::identity_from_bytes;
 use kiln_core::source::{

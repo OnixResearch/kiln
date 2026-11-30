@@ -24,6 +24,7 @@ pub mod http;
 pub mod identity;
 pub mod log;
 pub mod mcp;
+pub mod merge_train;
 pub mod reconcile_exec;
 pub mod repositories;
 pub mod server;

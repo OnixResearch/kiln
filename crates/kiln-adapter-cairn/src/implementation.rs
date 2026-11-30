@@ -17,6 +17,13 @@ use serde_json::Value;
 pub const CAIRN_IMPLEMENTATION_SCHEMA: &str = "cairn.implementation-ready.v1";
 const MAXIMUM_SNAPSHOT_BYTES: usize = 4_194_304;
 const MAXIMUM_SELECTION: usize = 1_000;
+/// Maximum UTF-8 bytes allowed for a Cairn `SourceRef.native_id` (`{change}/{unit}`),
+/// matching `kiln-core`'s implementation-work alias bound.
+const MAXIMUM_NATIVE_ID_BYTES: usize = 256;
+/// Prefix for deterministic BLAKE3 external-reference identities when a valid
+/// Cairn `{change}/{unit}` exceeds `DEFAULT_MAX_ID_BYTES`. Contains no `/`, so
+/// it is disjoint from all literal `{change}/{unit}` external IDs.
+const EXTERNAL_UNIT_HASH_PREFIX: &str = "blake3:";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,7 +168,8 @@ pub fn admit_cairn_snapshot(
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid_selection("Cairn change name is missing"))?;
-        if !identifier(name, DEFAULT_MAX_ID_BYTES) || change_index.insert(name, change).is_some() {
+        if !valid_segment(name, DEFAULT_MAX_ID_BYTES) || change_index.insert(name, change).is_some()
+        {
             return Err(invalid_selection(
                 "Cairn change name is malformed or duplicated",
             ));
@@ -185,8 +193,16 @@ pub fn admit_cairn_snapshot(
         }
     }
     let mut works = Vec::with_capacity(selection.len());
+    let mut selected_units = BTreeSet::new();
     for selected in selection {
-        works.push(selected_work(policy, sequence, selected, &change_index)?);
+        let work = selected_work(policy, sequence, selected, &change_index)?;
+        let Some(alias) = work.aliases.first() else {
+            return Err(invalid_selection("selected unit alias is missing"));
+        };
+        if !selected_units.insert(alias.native_id.clone()) {
+            return Err(invalid_selection("selected unit is duplicated"));
+        }
+        works.push(work);
     }
     Ok(CairnSnapshotAdmission {
         outcome: outcome.to_string(),
@@ -283,11 +299,12 @@ fn selected_work(
     let source_version = ContentId::from_blake3_hex(digest)
         .map_err(|_| invalid_selection("selected snapshot digest is not a BLAKE3 identity"))?;
     let native_id = format!("{change}/{unit}");
+    let external_id = bounded_external_unit_id(&native_id)?;
     let alias = SourceRef {
         kind: WorkSourceKind::CairnTask,
-        source: ExternalRef::new("cairn", "task", &native_id)
+        source: ExternalRef::new("cairn", "task", &external_id)
             .map_err(|_| invalid_selection("selected unit identity is invalid"))?,
-        native_id: native_id.clone(),
+        native_id,
         version: source_version,
     };
     Ok(ImplementationWork {
@@ -374,11 +391,31 @@ fn identifier(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }
 
+fn valid_segment(value: &str, max: usize) -> bool {
+    identifier(value, max)
+        && !value.trim().is_empty()
+        && !value.contains('/')
+        && !value.contains('\\')
+        && value != "."
+        && !value.contains("..")
+}
+
 fn valid_unit(value: &str) -> bool {
     value
         .strip_prefix("task:")
         .or_else(|| value.strip_prefix("change:"))
-        .is_some_and(|name| identifier(name, DEFAULT_MAX_ID_BYTES))
+        .is_some_and(|name| valid_segment(name, DEFAULT_MAX_ID_BYTES))
+}
+
+fn bounded_external_unit_id(native_id: &str) -> PortResult<String> {
+    if !identifier(native_id, MAXIMUM_NATIVE_ID_BYTES) {
+        return Err(invalid_selection("selected unit identity is invalid"));
+    }
+    if native_id.len() <= DEFAULT_MAX_ID_BYTES {
+        return Ok(native_id.to_owned());
+    }
+    let digest = blake3::hash(native_id.as_bytes()).to_hex();
+    Ok(format!("{EXTERNAL_UNIT_HASH_PREFIX}{digest}"))
 }
 
 fn invalid_selection(message: &str) -> PortFailure {
@@ -613,5 +650,204 @@ mod tests {
         policy.permitted_paths = vec!["/etc".to_string()];
         let bytes = snapshot("empty", json!([]), json!([]));
         assert!(admit_cairn_snapshot(&policy, 1, &bytes).is_err());
+    }
+
+    #[test]
+    fn long_valid_cairn_change_and_task_units_admit_deterministically() {
+        let digest = digest();
+        let long_change = "repair-canonical-identity-preserves-replay-and-dataspace-determinism";
+        let long_change_unit = format!("change:{long_change}");
+        assert!(format!("{long_change}/{long_change_unit}").len() > DEFAULT_MAX_ID_BYTES);
+
+        let long_task_change = "a".repeat(80);
+        let long_task_unit = format!("task:{}", "t".repeat(60));
+        assert!(format!("{long_task_change}/{long_task_unit}").len() > DEFAULT_MAX_ID_BYTES);
+
+        // Exact DEFAULT_MAX_ID_BYTES boundary keeps literal ExternalRef native_id.
+        let boundary_change = "b".repeat(60);
+        let boundary_unit = format!("change:{}", "b".repeat(60));
+        let boundary_native = format!("{boundary_change}/{boundary_unit}");
+        assert_eq!(boundary_native.len(), DEFAULT_MAX_ID_BYTES);
+
+        let bytes = snapshot(
+            "ready",
+            json!([
+                {
+                    "change": long_change,
+                    "unit": long_change_unit,
+                    "requirement_references": ["molten.runtime_spine.canonical_preserves_identity_and_embedded_scan"],
+                    "snapshot_digest": digest,
+                    "archive_ready": false
+                },
+                {
+                    "change": long_task_change,
+                    "unit": long_task_unit,
+                    "requirement_references": ["demo.long_task"],
+                    "snapshot_digest": digest,
+                    "archive_ready": false
+                },
+                {
+                    "change": boundary_change,
+                    "unit": boundary_unit,
+                    "requirement_references": ["demo.boundary"],
+                    "snapshot_digest": digest,
+                    "archive_ready": false
+                }
+            ]),
+            json!([
+                change(
+                    long_change,
+                    &digest,
+                    &long_change_unit,
+                    "molten.runtime_spine.canonical_preserves_identity_and_embedded_scan",
+                ),
+                change(
+                    &long_task_change,
+                    &digest,
+                    &long_task_unit,
+                    "demo.long_task"
+                ),
+                change(&boundary_change, &digest, &boundary_unit, "demo.boundary")
+            ]),
+        );
+
+        let first = admit_cairn_snapshot(&policy(), 1, &bytes)
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
+        let replay = admit_cairn_snapshot(&policy(), 2, &bytes)
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
+        assert_eq!(first.works.len(), 3);
+
+        let enrollment = kiln_core::implementation::Enrollment {
+            repositories: BTreeSet::from(["onix/cairn".to_string()]),
+            actors: BTreeSet::from(["operator".to_string()]),
+        };
+        let mut ledger = kiln_core::implementation::WorkLedger::default();
+        for (work_a, work_b) in first.works.iter().zip(replay.works.iter()) {
+            assert_eq!(
+                work_a.canonical_key().unwrap_or_else(|_| unreachable!()),
+                work_b.canonical_key().unwrap_or_else(|_| unreachable!())
+            );
+            assert_eq!(
+                work_a.identity().unwrap_or_else(|_| unreachable!()),
+                work_b.identity().unwrap_or_else(|_| unreachable!())
+            );
+            assert!(matches!(
+                ledger
+                    .admit(work_a, None, &enrollment)
+                    .unwrap_or_else(|error| unreachable!("{error:?}")),
+                kiln_core::implementation::AdmissionDecision::Admitted { .. }
+            ));
+            assert!(matches!(
+                ledger
+                    .admit(work_b, None, &enrollment)
+                    .unwrap_or_else(|error| unreachable!("{error:?}")),
+                kiln_core::implementation::AdmissionDecision::Duplicate { .. }
+            ));
+        }
+
+        let long_alias = first.works[0]
+            .aliases
+            .first()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            long_alias.native_id,
+            format!("{long_change}/{long_change_unit}")
+        );
+        assert!(
+            long_alias
+                .source
+                .native_id
+                .as_str()
+                .starts_with(EXTERNAL_UNIT_HASH_PREFIX)
+        );
+        assert!(!long_alias.source.native_id.as_str().contains('/'));
+        assert!(long_alias.source.native_id.as_str().len() <= DEFAULT_MAX_ID_BYTES);
+
+        let boundary_alias = first.works[2]
+            .aliases
+            .first()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(boundary_alias.native_id, boundary_native);
+        assert_eq!(boundary_alias.source.native_id.as_str(), boundary_native);
+    }
+
+    #[test]
+    fn traversal_control_duplicate_and_oversized_unit_identities_fail_closed() {
+        let digest = digest();
+        let bad_cases = [
+            ("", "task:build"),
+            ("   ", "task:build"),
+            ("demo", "task:"),
+            ("demo", "change:"),
+            ("demo", "task:   "),
+            ("demo\nline", "task:build"),
+            ("demo", "task:build\0"),
+            ("../escape", "task:build"),
+            ("a/b", "task:build"),
+            ("a\\b", "task:build"),
+            (".", "task:build"),
+            ("demo", "task:../escape"),
+            ("demo", "task:a/b"),
+            ("demo", "task:a\\b"),
+            ("demo", "change:."),
+            ("demo", "change:a..b"),
+        ];
+        for (bad_change, bad_unit) in bad_cases {
+            let bytes = snapshot(
+                "ready",
+                json!([{
+                    "change": bad_change,
+                    "unit": bad_unit,
+                    "requirement_references": ["demo.behavior"],
+                    "snapshot_digest": digest,
+                    "archive_ready": false
+                }]),
+                json!([change(bad_change, &digest, bad_unit, "demo.behavior")]),
+            );
+            assert!(
+                admit_cairn_snapshot(&policy(), 1, &bytes).is_err(),
+                "expected failure for change={bad_change:?} unit={bad_unit:?}"
+            );
+        }
+
+        // Duplicate selection entries for the same unit must fail closed.
+        let duplicate_selection = snapshot(
+            "ready",
+            json!([
+                {
+                    "change": "demo",
+                    "unit": "task:build",
+                    "requirement_references": ["demo.behavior"],
+                    "snapshot_digest": digest,
+                    "archive_ready": false
+                },
+                {
+                    "change": "demo",
+                    "unit": "task:build",
+                    "requirement_references": ["demo.behavior"],
+                    "snapshot_digest": digest,
+                    "archive_ready": false
+                }
+            ]),
+            json!([change("demo", &digest, "task:build", "demo.behavior")]),
+        );
+        assert!(admit_cairn_snapshot(&policy(), 1, &duplicate_selection).is_err());
+
+        // Combined `{change}/{unit}` exceeding MAXIMUM_NATIVE_ID_BYTES (256) must fail closed.
+        let max_change = "x".repeat(DEFAULT_MAX_ID_BYTES);
+        let max_unit = format!("change:{max_change}");
+        assert!(format!("{max_change}/{max_unit}").len() > MAXIMUM_NATIVE_ID_BYTES);
+        let oversized_native = snapshot(
+            "ready",
+            json!([{
+                "change": max_change,
+                "unit": max_unit,
+                "requirement_references": ["demo.behavior"],
+                "snapshot_digest": digest,
+                "archive_ready": false
+            }]),
+            json!([change(&max_change, &digest, &max_unit, "demo.behavior")]),
+        );
+        assert!(admit_cairn_snapshot(&policy(), 1, &oversized_native).is_err());
     }
 }

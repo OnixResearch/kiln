@@ -11,15 +11,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use kiln_fleet::api::{lookup_rpc_route, match_rpc_endpoint};
+use kiln_fleet::cli::USAGE;
+use kiln_fleet::client::ApiClient;
+use kiln_fleet::mcp::McpServer;
 use kiln_fleet_core::rpc_registry::{
     AccessTier, FLEET_RPC_REGISTRY, FleetRpcSpec, HttpMethod, WebProxyPolicy,
     is_web_proxy_admitted, lookup_mcp_tool, lookup_rpc, validate_rpc_registry,
 };
 use kiln_impl_core::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
-use kiln_fleet::api::{lookup_rpc_route, match_rpc_endpoint};
-use kiln_fleet::cli::USAGE;
-use kiln_fleet::client::ApiClient;
-use kiln_fleet::mcp::McpServer;
 use serde_json::Value;
 
 const API_SOURCE: &str = include_str!("../src/api.rs");
@@ -632,7 +632,7 @@ fn authority_fleet_map() -> BTreeMap<String, EntryClass> {
 #[test]
 fn registry_has_exact_bidirectional_parity_with_authority_entry_points() -> TestResult {
     validate_rpc_registry(FLEET_RPC_REGISTRY)?;
-    assert_eq!(FLEET_RPC_REGISTRY.len(), 72);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 78);
     let authority = authority_fleet_map();
     assert_eq!(authority.len(), FLEET_RPC_REGISTRY.len());
     check_authority_parity(FLEET_RPC_REGISTRY, &authority)

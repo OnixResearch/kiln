@@ -7,7 +7,7 @@ use crate::implementation::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
 #[test]
 fn registry_validates_cleanly() {
     assert_eq!(validate_rpc_registry(FLEET_RPC_REGISTRY), Ok(()));
-    assert_eq!(FLEET_RPC_REGISTRY.len(), 72);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 78);
 }
 
 #[test]
@@ -87,6 +87,30 @@ fn lookup_rpc_matches_exact_and_parameterized_routes() {
     assert_eq!(
         lookup_rpc(HttpMethod::Post, "/v1/compute/scale/apply").map(|spec| spec.id),
         Some("fleet.compute.scale_apply")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/merge-train/status").map(|spec| spec.id),
+        Some("fleet.merge_train.status")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/merge-train/enqueue").map(|spec| spec.id),
+        Some("fleet.merge_train.enqueue")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/merge-train/dequeue").map(|spec| spec.id),
+        Some("fleet.merge_train.dequeue")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/merge-train/pause").map(|spec| spec.id),
+        Some("fleet.merge_train.pause")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/merge-train/resume").map(|spec| spec.id),
+        Some("fleet.merge_train.resume")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/merge-train/reorder").map(|spec| spec.id),
+        Some("fleet.merge_train.reorder")
     );
 }
 
@@ -225,6 +249,30 @@ fn web_proxy_admission_matches_policy() {
     assert!(is_web_proxy_admitted(
         HttpMethod::Post,
         "/v1/compute/scale/apply"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/merge-train/status"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/merge-train/enqueue"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/merge-train/dequeue"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/merge-train/pause"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/merge-train/resume"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/merge-train/reorder"
     ));
     assert!(!is_web_proxy_admitted(
         HttpMethod::Get,

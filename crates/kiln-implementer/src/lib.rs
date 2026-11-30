@@ -91,6 +91,12 @@ const MAX_REMEDIATION_ATTEMPT_ROWS: usize = 10_000;
 const MAX_REMEDIATION_FINGERPRINT_BYTES: usize = 128;
 /// Maximum UTF-8 bytes accepted for an optional remediation `work_identity`.
 const MAX_REMEDIATION_WORK_IDENTITY_BYTES: usize = 128;
+/// Superseded-history length above which [`Implementer::admit_cairn_snapshot_batch`]
+/// automatically compacts redundant historical work entries in the same transaction.
+pub const AUTO_COMPACT_SUPERSEDED_THRESHOLD: usize = 256;
+/// Minimum removed superseded entries required for [`Implementer::admit_cairn_snapshot_batch`]
+/// to run SQLite `VACUUM` after commit.
+pub const AUTO_VACUUM_REMOVED_THRESHOLD: usize = 128;
 
 /// Whether a database header names WAL mode in either version byte. A file
 /// too short to hold the header has no journal mode.
@@ -335,6 +341,8 @@ pub struct CairnBatchIntakeReport {
     pub duplicate: usize,
     pub superseded: usize,
     pub retired: usize,
+    #[serde(default)]
+    pub compacted_removed: usize,
 }
 
 /// Summary of a work-ledger superseded-history compaction and SQLite `VACUUM`.
@@ -747,7 +755,11 @@ impl Implementer {
     ///
     /// Never reconciles or retires on incomplete or non-final outcomes. Performs
     /// zero SQLite writes and zero ledger re-serialization when no work item
-    /// is admitted, superseded, or retired.
+    /// is admitted, superseded, retired, or auto-compacted. When retained
+    /// `superseded` history exceeds [`AUTO_COMPACT_SUPERSEDED_THRESHOLD`],
+    /// automatically compacts redundant entries in the same transaction and runs
+    /// `VACUUM` after commit when at least [`AUTO_VACUUM_REMOVED_THRESHOLD`]
+    /// entries are removed.
     ///
     /// # Errors
     /// Returns a diagnostic when the snapshot outcome is incomplete/unsupported,
@@ -848,6 +860,13 @@ impl Implementer {
         if !retired.is_empty() {
             work_mutated = true;
         }
+        if ledger.superseded().len() > AUTO_COMPACT_SUPERSEDED_THRESHOLD {
+            let removed = ledger.compact_superseded(&referenced_work);
+            report.compacted_removed = removed;
+            if removed > 0 {
+                work_mutated = true;
+            }
+        }
 
         if work_mutated {
             save(&transaction, WORK_KIND, work_version, &ledger)?;
@@ -864,6 +883,9 @@ impl Implementer {
                 is_unknown,
                 now_ms,
             )?;
+        }
+        if report.compacted_removed >= AUTO_VACUUM_REMOVED_THRESHOLD {
+            self.connection.execute_batch("VACUUM").map_err(text)?;
         }
         Ok(report)
     }
