@@ -18,9 +18,10 @@ use kiln_provider_api::workspace_branch::{
     PijulDeltaPort, PijulRecordedChange, SplitViewPolicy,
 };
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
-use libpijul::change::{Change, ChangeHeader};
+use libpijul::change::{Atom, Change, ChangeHeader, Hunk, NewVertex};
 use libpijul::changestore::ChangeStore;
-use libpijul::record::{Algorithm, Builder};
+use libpijul::pristine::{ChangeId, ChangePosition, EdgeFlags, Inode, Position};
+use libpijul::record::{Algorithm, Builder, InodeUpdate};
 use libpijul::{Base32, Hash, MutTxnT, MutTxnTExt, TxnT, TxnTExt};
 use pijul_repository::Repository;
 
@@ -60,8 +61,13 @@ impl PijulDeltaBridge {
         })
     }
 
-    /// Initialize a fresh native Pijul repository with a `main` channel without
-    /// shelling out to an external `pijul` binary.
+    /// Initialize a fresh native Pijul repository with a `main` channel and a
+    /// pure zero-file `Hunk::AddRoot` genesis change without shelling out to
+    /// an external `pijul` binary.
+    ///
+    /// Recording a pure `AddRoot` genesis change ensures every subsequently
+    /// imported top-level repository directory has a mathematically disjoint
+    /// Pijul dependency cone for split-view Git projections.
     ///
     /// # Errors
     /// Returns [`PortFailure::Infrastructure`] if repository initialization
@@ -70,14 +76,79 @@ impl PijulDeltaBridge {
         fs::create_dir_all(path).map_err(io_failure)?;
         let repo = Repository::init(Some(path), None, None)
             .map_err(|error| pijul_infra("pijul_init_failed", &error.to_string()))?;
-        let mut txn = repo
+        let transaction = repo
             .pristine
-            .mut_txn_begin()
+            .arc_txn_begin()
             .map_err(|error| pijul_infra("pijul_txn_failed", &error.to_string()))?;
-        let _ = txn
+        let channel = transaction
+            .write()
             .open_or_create_channel("main")
             .map_err(|error| pijul_infra("pijul_channel_create_failed", &error.to_string()))?;
-        txn.commit()
+
+        // Record a zero-file pure AddRoot genesis change so subsequent
+        // split-view imports depend only on `/` and never on each other.
+        let contents = vec![0u8, 0u8, 0u8];
+        let pos = ChangePosition(1u64.into());
+        let pos2 = ChangePosition(2u64.into());
+        let v_root = Position {
+            change: Some(ChangeId::ROOT),
+            pos: ChangePosition(0u64.into()),
+        };
+        let add_root = Hunk::AddRoot {
+            name: Atom::NewVertex(NewVertex {
+                up_context: vec![v_root],
+                down_context: Vec::new(),
+                start: pos,
+                end: pos,
+                flag: EdgeFlags::FOLDER | EdgeFlags::BLOCK,
+                inode: v_root,
+            }),
+            inode: Atom::NewVertex(NewVertex {
+                up_context: vec![Position { change: None, pos }],
+                down_context: Vec::new(),
+                start: pos2,
+                end: pos2,
+                flag: EdgeFlags::FOLDER | EdgeFlags::BLOCK,
+                inode: v_root,
+            }),
+        };
+        let mut updatables = std::collections::HashMap::new();
+        updatables.insert(
+            1usize,
+            InodeUpdate::Add {
+                inode: Inode::ROOT,
+                pos: pos2,
+            },
+        );
+        let add_root = add_root
+            .globalize(&*transaction.read())
+            .map_err(|error| pijul_infra("pijul_genesis_globalize_failed", &error.to_string()))?;
+        let mut genesis = Change::make_change(
+            &*transaction.read(),
+            &channel,
+            vec![add_root],
+            contents,
+            ChangeHeader {
+                message: "kiln monorepo genesis root".to_string(),
+                ..ChangeHeader::default()
+            },
+            Vec::new(),
+        )
+        .map_err(|error| pijul_infra("pijul_genesis_make_failed", &error.to_string()))?;
+        let hash = repo
+            .changes
+            .save_change(&mut genesis, |_, _| Ok::<_, SaveChangeError>(()))
+            .map_err(|error| pijul_infra("pijul_genesis_save_failed", &error.to_string()))?;
+        libpijul::apply::apply_local_change(
+            &mut *transaction.write(),
+            &channel,
+            &genesis,
+            &hash,
+            &updatables,
+        )
+        .map_err(|error| pijul_infra("pijul_genesis_apply_failed", &error.to_string()))?;
+        transaction
+            .commit()
             .map_err(|error| pijul_infra("pijul_txn_commit_failed", &error.to_string()))?;
         Ok(())
     }
@@ -542,7 +613,9 @@ impl PijulDeltaPort for PijulDeltaBridge {
                 view_roots.push_back(*hash);
             }
             change_paths.insert(*hash, paths);
-            change_deps.insert(*hash, change.dependencies.clone());
+            let mut deps = change.dependencies.clone();
+            deps.extend(change.extra_known.iter().copied());
+            change_deps.insert(*hash, deps);
         }
 
         // Compute the reflexive transitive dependency cone of all view-touching

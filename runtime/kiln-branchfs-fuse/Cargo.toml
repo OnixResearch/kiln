@@ -1,0 +1,18 @@
+[package]
+name = "kiln-branchfs-fuse"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+fuser = "0.18.0"
+kiln-adapter-pijul = { path = "../../crates/kiln-adapter-pijul" }
+kiln-core = { package = "onix-kiln-core", path = "../../crates/kiln-core" }
+kiln-provider-api = { path = "../../crates/kiln-provider-api" }
+kiln-workspace-branchfs = { path = "../../crates/kiln-workspace-branchfs" }
+libc = "0.2"
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"

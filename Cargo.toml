@@ -135,6 +135,7 @@ exclude = [
   "vendor/cap-root",
   "vendor/ucan",
   "runtime/kiln-aspen-host",
+  "runtime/kiln-branchfs-fuse",
   "runtime/kiln-radicle-nix-provider",
   "web/dashboard-index",
   "vendor/subwayrat",

@@ -197,11 +197,10 @@ impl Implementer {
         let (work, work_ver) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (attempts, attempts_ver) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         transaction.commit().map_err(text)?;
-        let observation_version = blake3::hash(
-            format!("{fleet_ver}:{work_ver}:{attempts_ver}").as_bytes(),
-        )
-        .to_hex()
-        .to_string();
+        let observation_version =
+            blake3::hash(format!("{fleet_ver}:{work_ver}:{attempts_ver}").as_bytes())
+                .to_hex()
+                .to_string();
         let ready = ready_work(&work, &attempts, now_ms);
         let views = attempt_views(&attempts, &fleet.sessions, now_ms);
         let head_rv = fleet.watch.head_rv();
@@ -338,7 +337,9 @@ impl Implementer {
         self.with_fleet_tx(Access::Write, |transaction, fleet| {
             let machine = status.machine.clone();
             let existed = fleet.machine_statuses.contains_key(&machine);
-            fleet.machine_statuses.insert(machine.clone(), status.clone());
+            fleet
+                .machine_statuses
+                .insert(machine.clone(), status.clone());
             let spec = fleet.machine_specs.get(&machine).cloned();
             let drift = classify_machine_drift(
                 spec.as_ref(),
@@ -388,12 +389,8 @@ impl Implementer {
             for machine in names {
                 let spec = fleet.machine_specs.get(&machine).cloned();
                 let status = fleet.machine_statuses.get(&machine).cloned();
-                let drift = classify_machine_drift(
-                    spec.as_ref(),
-                    status.as_ref(),
-                    stale_after_ms,
-                    now_ms,
-                );
+                let drift =
+                    classify_machine_drift(spec.as_ref(), status.as_ref(), stale_after_ms, now_ms);
                 reports.insert(
                     machine.clone(),
                     MachineDriftReport {
@@ -621,9 +618,7 @@ impl Implementer {
                 .unwrap_or_default();
             let existed = fleet.finalizers.contains_key(attempt_id);
             let (next, effects) = step_finalizers(&current, command).map_err(finalizer_error)?;
-            fleet
-                .finalizers
-                .insert(attempt_id.to_owned(), next.clone());
+            fleet.finalizers.insert(attempt_id.to_owned(), next.clone());
             let payload = serde_json::to_string(&next).ok();
             let event = record_watch_event(
                 transaction,
@@ -1720,10 +1715,9 @@ fn record_claim_watch_outcome(
         _ => None,
     };
     if let Some((kind, key, payload)) = single
-        && let Ok(event) =
-            fleet
-                .watch
-                .record(kind, WatchResourceKind::Claim, key, now_ms, payload)
+        && let Ok(event) = fleet
+            .watch
+            .record(kind, WatchResourceKind::Claim, key, now_ms, payload)
     {
         append_watch_log_row(transaction, &event)?;
     }
@@ -1747,11 +1741,9 @@ fn watch_log_bounds(transaction: &Transaction<'_>) -> Result<Option<(u64, u64)>,
         return Ok(None);
     }
     let (oldest, head): (Option<i64>, Option<i64>) = transaction
-        .query_row(
-            "SELECT MIN(rv), MAX(rv) FROM fleet_watch_log",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+        .query_row("SELECT MIN(rv), MAX(rv) FROM fleet_watch_log", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
         .map_err(text)?;
     match (oldest, head) {
         (Some(oldest), Some(head)) => Ok(Some((
