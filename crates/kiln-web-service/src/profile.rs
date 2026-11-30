@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use kiln_adapter_github::profile::WorkflowConfig;
 use kiln_adapter_http_observe::TlsProfile;
@@ -145,18 +145,44 @@ pub struct ServiceProfile {
     pub restricted_projection: bool,
 }
 
-pub(crate) fn absolute(path: &Path) -> bool {
-    path.is_absolute()
-        && path
-            .components()
-            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+pub(crate) use kiln_review_service::support::{absolute, canonical_repository, identifier};
+
+impl kiln_review_service::support::ReviewProjectView for ProjectProfile {
+    fn project_id(&self) -> &str {
+        &self.id
+    }
+    fn project_label(&self) -> &str {
+        &self.label
+    }
+    fn repository_path(&self) -> &Path {
+        &self.repository_path
+    }
+    fn reference(&self) -> &str {
+        &self.reference
+    }
+    fn admitted_references(&self) -> &[String] {
+        &self.admitted_references
+    }
+    fn repository_key(&self) -> String {
+        self.repository_key()
+    }
+    fn has_scope(&self) -> bool {
+        self.scope.is_some()
+    }
+    fn admitted_scope(&self) -> Result<Option<AdmittedScope>, String> {
+        self.admitted_scope()
+    }
+    fn untrusted_capable(&self) -> bool {
+        self.untrusted_capable
+    }
 }
-pub(crate) fn identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+
+impl kiln_review_service::support::ReviewServiceView for ServiceProfile {
+    type Project = ProjectProfile;
+
+    fn projects(&self) -> &[Self::Project] {
+        &self.projects
+    }
 }
 
 /// Identify a reviewed workflow target before installing heartbeat authority.
@@ -226,21 +252,7 @@ pub(crate) fn read_token(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Lexically canonical repository path text shared by every project on one
-/// repository. `absolute` already rejects `.`/`..`, so components suffice.
-pub(crate) fn canonical_repository(path: &Path) -> String {
-    let mut text = String::new();
-    for part in path.components() {
-        if let Component::Normal(part) = part {
-            text.push('/');
-            text.push_str(&part.to_string_lossy());
-        }
-    }
-    if text.is_empty() {
-        text.push('/');
-    }
-    text
-}
+/// Identify a reviewed workflow target before installing heartbeat authority.
 
 impl ProjectProfile {
     /// BLAKE3 over the canonical repository path; equal for projects that share it.

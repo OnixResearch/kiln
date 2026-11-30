@@ -36,6 +36,7 @@ kiln-adapter-swarm = { path = "../kiln-adapter-swarm" }
 kiln-adapter-webhook.workspace = true
 kiln-adapter-nix.workspace = true
 kiln-build-graph.workspace = true
+kiln-cairn-service.workspace = true
 kiln-codec.workspace = true
 kiln-core.workspace = true
 kiln-dashboard.workspace = true
@@ -44,6 +45,7 @@ kiln-http-shell.workspace = true
 kiln-implementer.workspace = true
 kiln-observe-core.workspace = true
 kiln-provider-api.workspace = true
+kiln-review-service.workspace = true
 kiln-ui-core.workspace = true
 lattice-workflow-contract.workspace = true
 lattice-workflow-transport.workspace = true

@@ -16,6 +16,9 @@ members = [
   "crates/kiln-dashboard",
   "crates/kiln-ui-core",
   "crates/kiln-highlight",
+  "crates/kiln-review-service",
+  "crates/kiln-cairn-service",
+  "crates/kiln-console-bff",
   "crates/kiln-web-service",
   "crates/kiln-hosted",
   "crates/kiln-microvm",
@@ -85,6 +88,9 @@ default-members = [
   "crates/kiln-dashboard",
   "crates/kiln-ui-core",
   "crates/kiln-highlight",
+  "crates/kiln-review-service",
+  "crates/kiln-cairn-service",
+  "crates/kiln-console-bff",
   "crates/kiln-web-service",
   "crates/kiln-hosted",
   "crates/kiln-microvm",
@@ -254,6 +260,9 @@ kiln-observe-core = { path = "crates/kiln-observe-core" }
 kiln-dashboard = { path = "crates/kiln-dashboard" }
 kiln-ui-core = { path = "crates/kiln-ui-core" }
 kiln-highlight = { path = "crates/kiln-highlight" }
+kiln-review-service = { path = "crates/kiln-review-service" }
+kiln-cairn-service = { path = "crates/kiln-cairn-service" }
+kiln-console-bff = { path = "crates/kiln-console-bff" }
 kiln-adapter-http-observe = { path = "crates/kiln-adapter-http-observe" }
 kiln-adapter-iroh-observe = { path = "crates/kiln-adapter-iroh-observe" }
 kiln-adapter-basalt = { path = "crates/kiln-adapter-basalt" }

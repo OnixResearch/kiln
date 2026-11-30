@@ -42,7 +42,7 @@ pub struct AgentDeclaration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
-pub const MAX_AGENT_TEXT_BYTES: usize = 128;
+pub use kiln_review_service::support::MAX_AGENT_TEXT_BYTES;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

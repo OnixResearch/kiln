@@ -9,21 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub(crate) fn json_response(status: u16, value: impl Serialize) -> Result<ApiResponse, String> {
-    Ok(ApiResponse {
-        status,
-        content_type: "application/json",
-        body: serde_json::to_vec(&value).map_err(|_| "response encoding failed")?,
-        download_name: None,
-        headers: Vec::new(),
-    })
-}
-pub(crate) fn error(status: u16, code: &str) -> Result<ApiResponse, String> {
-    json_response(
-        status,
-        json!({"code":code,"message":match status {400=>"Request does not match the bounded API contract",403=>"Role is not authorized for this operation",404=>"Requested resource was not found",409=>"Request conflicts with current identity or retained state",_=>"Provider operation is unavailable or ambiguous"}}),
-    )
-}
+pub(crate) use kiln_review_service::support::{decoded, error, json_response, query};
 /// Project JSON: monorepo `scope` (null when unscoped) and the BLAKE3
 /// `repository_key` shared by projects on one canonical repository.
 pub(crate) fn project_view(
@@ -96,39 +82,6 @@ pub(super) fn deserialize_execution<'de, D: serde::Deserializer<'de>>(
         ));
     }
     Ok(value)
-}
-pub(crate) fn query(target: &str) -> Result<(&str, BTreeMap<&str, &str>), ()> {
-    if target.len() > 8192 || target.bytes().any(|b| b.is_ascii_control()) {
-        return Err(());
-    }
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let mut values = BTreeMap::new();
-    if !query.is_empty() {
-        for item in query.split('&') {
-            let (k, v) = item.split_once('=').ok_or(())?;
-            if values.insert(k, v).is_some() {
-                return Err(());
-            }
-        }
-    }
-    Ok((path, values))
-}
-pub(crate) fn decoded(value: &str) -> Result<String, ()> {
-    let mut bytes = Vec::new();
-    let mut chars = value.bytes();
-    while let Some(b) = chars.next() {
-        if b == b'%' {
-            let a = chars.next().ok_or(())?;
-            let c = chars.next().ok_or(())?;
-            let digit = |v: u8| (v as char).to_digit(16).map(|d| d as u8).ok_or(());
-            bytes.push(digit(a)? * 16 + digit(c)?);
-        } else if b == b'+' {
-            bytes.push(b' ');
-        } else {
-            bytes.push(b);
-        }
-    }
-    String::from_utf8(bytes).map_err(|_| ())
 }
 impl Engine {
     pub fn workflow_request(&self, id: &str) -> Result<Value, String> {

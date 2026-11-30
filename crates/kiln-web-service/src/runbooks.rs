@@ -38,12 +38,7 @@ pub const MAX_NODES: usize = 32;
 pub const MAX_EDGES: usize = 64;
 pub const MAX_PARAM_ENV_VALUE_BYTES: usize = 256;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunbookMode {
-    ReadOnly,
-    Mutating,
-}
+pub use kiln_review_service::rollups::RunbookMode;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

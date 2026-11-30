@@ -464,7 +464,7 @@ pub fn run_with_options(path: &Path, options: &Options) -> Result<(), String> {
                             engine.set_fleet_claims_snapshot(snapshot);
                         }
                         let notifications = engine.poll().map_err(|_| ())?;
-                        review_ref.advance_queue(&mut engine, now).map_err(|_| ())?;
+                        review_ref.advance_queue(&mut *engine, now).map_err(|_| ())?;
                         notifications
                     };
                     hub_ref.wake_watcher();

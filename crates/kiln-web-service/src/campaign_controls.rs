@@ -610,18 +610,7 @@ fn required_reviews<'a>(state: &'a CampaignState, member: &str) -> &'a [String] 
         .map_or(&[], |binding| binding.required_reviews.as_slice())
 }
 
-pub(crate) fn decision_scope(
-    state: &CampaignState,
-    request: &HumanDecisionRequest,
-) -> &'static str {
-    if state.decision_in_current_scope(request) {
-        "current"
-    } else if state.observations.contains_key(&request.member) {
-        "changed"
-    } else {
-        "member_unobserved"
-    }
-}
+pub(crate) use kiln_cairn_service::cairn_workspace::decision_scope;
 
 /// The operations the caller may submit now; the owner still decides.
 fn open_operations(grant: Option<&Grant>, state: &CampaignState) -> Vec<OperatorCommandKind> {

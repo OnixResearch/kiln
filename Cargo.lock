@@ -3931,6 +3931,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-cairn-service"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "bounded-exec",
+ "bounded-exec-core",
+ "fs2",
+ "git2",
+ "kiln-adapter-animus",
+ "kiln-adapter-basalt",
+ "kiln-adapter-cairn",
+ "kiln-adapter-git",
+ "kiln-adapter-github",
+ "kiln-adapter-lattice",
+ "kiln-adapter-swarm",
+ "kiln-implementer",
+ "kiln-provider-api",
+ "kiln-review-service",
+ "libc",
+ "nix 0.30.1",
+ "nonempty",
+ "onix-kiln-core",
+ "onix-radicle-cob-git-store",
+ "radicle-cob",
+ "radicle-crypto",
+ "radicle-oid",
+ "rustix 1.1.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "kiln-ci-core"
 version = "0.1.0"
 dependencies = [
@@ -3963,6 +3998,19 @@ dependencies = [
  "kiln-provider-api",
  "kiln-standalone",
  "onix-kiln-core",
+]
+
+[[package]]
+name = "kiln-console-bff"
+version = "0.1.0"
+dependencies = [
+ "kiln-cairn-service",
+ "kiln-http-shell",
+ "kiln-review-service",
+ "kiln-ui-core",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -4320,6 +4368,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-review-service"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "ed25519-dalek 2.2.0",
+ "fs2",
+ "getrandom 0.3.4",
+ "git2",
+ "jiff",
+ "kiln-adapter-git",
+ "kiln-adapter-jj",
+ "kiln-adapter-webhook",
+ "kiln-build-graph",
+ "kiln-codec",
+ "kiln-highlight",
+ "kiln-http-shell",
+ "kiln-implementer",
+ "kiln-observe-core",
+ "kiln-provider-api",
+ "libc",
+ "nix 0.30.1",
+ "onix-kiln-core",
+ "reqwest 0.12.28",
+ "roxmltree",
+ "rusqlite",
+ "rustix 1.1.4",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "kiln-sim"
 version = "0.1.0"
 dependencies = [
@@ -4388,6 +4473,7 @@ dependencies = [
  "kiln-adapter-swarm",
  "kiln-adapter-webhook",
  "kiln-build-graph",
+ "kiln-cairn-service",
  "kiln-codec",
  "kiln-dashboard",
  "kiln-highlight",
@@ -4395,6 +4481,7 @@ dependencies = [
  "kiln-implementer",
  "kiln-observe-core",
  "kiln-provider-api",
+ "kiln-review-service",
  "kiln-ui-core",
  "lattice-workflow-contract",
  "lattice-workflow-transport",

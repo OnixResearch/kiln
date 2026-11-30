@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kiln_adapter_lattice::{LatticeAdapter, UnixWorkflowExchange};
-use kiln_codec::encode_and_identify;
-use kiln_core::types::ContentId;
 use kiln_provider_api::WorkflowPort;
-use serde::Serialize;
 
-use crate::profile::{MAX_PROFILE_BYTES, ServiceProfile};
+pub use kiln_review_service::support::{ApiResponse, PreviewBuildEvidence, Role};
+pub(crate) use kiln_review_service::support::identity;
+
+use crate::profile::ServiceProfile;
 mod admission;
 pub(crate) mod api;
 mod artifacts;
@@ -35,32 +35,28 @@ pub(crate) mod untrusted;
 mod verification;
 mod workers;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    Viewer,
-    Operator,
-    Worker,
-}
-#[derive(Clone, Debug)]
-pub struct ApiResponse {
-    pub status: u16,
-    pub content_type: &'static str,
-    pub body: Vec<u8>,
-    pub download_name: Option<String>,
-    pub headers: Vec<(&'static str, String)>,
-}
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PreviewBuildEvidence {
-    pub(crate) source_run_id: String,
-    pub(crate) request_id: String,
-    pub(crate) profile_identity: ContentId,
-    pub(crate) node_id: kiln_core::Alias,
-    pub(crate) plan: kiln_core::build::BuildEffectPlan,
-    pub(crate) product_paths: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) observation: Option<kiln_core::build::BuildEvaluationObservation>,
+impl kiln_review_service::code_review::queue::ReviewQueueEngine for Engine {
+    fn code_review_ci(&self) -> Vec<kiln_core::change_review::CiFact> {
+        self.code_review_ci()
+    }
+
+    fn review_ci_outcome(&self, run_id: &str) -> Option<(bool, bool)> {
+        self.review_ci_outcome(run_id)
+    }
+
+    fn start_review_candidate(
+        &mut self,
+        project_id: &str,
+        candidate: &str,
+        request_id: &str,
+        affected: Option<crate::monorepo::RunAffected>,
+    ) -> Result<ApiResponse, String> {
+        self.start_review_candidate(project_id, candidate, request_id, affected)
+    }
+
+    fn cancel_review_candidate(&mut self, run_id: &str) -> Result<(), String> {
+        Engine::cancel_review_candidate(self, run_id).map(|_| ())
+    }
 }
 
 pub struct Engine {
@@ -95,12 +91,6 @@ impl std::fmt::Debug for Engine {
             .field("runs", &self.state.runs.len())
             .finish_non_exhaustive()
     }
-}
-
-pub(crate) fn identity<T: Serialize>(value: &T) -> Result<ContentId, String> {
-    encode_and_identify(value, MAX_PROFILE_BYTES)
-        .map(|(_, id)| id)
-        .map_err(|_| "canonical identity exceeds its bound".into())
 }
 
 pub(crate) fn read_only_code_review_ci(
