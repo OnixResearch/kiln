@@ -70,6 +70,7 @@ pub struct Store {
     pub enrollment: Enrollment,
     /// Authority profile selected for protected effects.
     pub authority: ImplementationAuthorityConfig,
+    wal_mode: bool,
     pool: Arc<Mutex<Vec<PooledConnection>>>,
 }
 
@@ -96,8 +97,37 @@ impl Store {
                 authority_operator,
                 authority_config,
             )?,
+            wal_mode: false,
             pool: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Configure whether fresh SQLite connections open in WAL mode
+    /// ([`Implementer::open_wal`]) or rollback-journal mode ([`Implementer::open`]).
+    ///
+    /// Changing the mode creates a fresh warm pool so pooled connections always
+    /// match the configured journal mode.
+    #[must_use]
+    pub fn with_wal(mut self, enabled: bool) -> Self {
+        if self.wal_mode != enabled {
+            self.wal_mode = enabled;
+            self.pool = Arc::new(Mutex::new(Vec::new()));
+        }
+        self
+    }
+
+    /// Whether fresh SQLite connections open in WAL mode.
+    #[must_use]
+    pub const fn wal_mode(&self) -> bool {
+        self.wal_mode
+    }
+
+    fn open_fresh(&self) -> Result<Implementer, String> {
+        if self.wal_mode {
+            Implementer::open_wal(&self.database, self.enrollment.clone())
+        } else {
+            Implementer::open(&self.database, self.enrollment.clone())
+        }
     }
 
     /// Checkout a pooled [`Implementer`] (reusing a warm SQLite connection when
@@ -105,12 +135,13 @@ impl Store {
     ///
     /// # Errors
     /// Returns the store diagnostic.
+    // r[impl kiln.storage.wal_writer]
     pub fn open_pooled(&self, roles: &BTreeSet<GrantRole>) -> Result<PooledImplementer, String> {
         let mut implementer = match self.pool.lock().ok().and_then(|mut guard| guard.pop()) {
             Some(pooled) => {
                 Implementer::from_pooled(pooled, &self.database, self.enrollment.clone())
             }
-            None => Implementer::open(&self.database, self.enrollment.clone())?,
+            None => self.open_fresh()?,
         };
         if !roles.is_empty() {
             implementer.select_authority(&self.authority, roles)?;
@@ -126,12 +157,25 @@ impl Store {
     ///
     /// # Errors
     /// Returns the store diagnostic.
+    // r[impl kiln.storage.wal_writer]
     pub fn open(&self, roles: &BTreeSet<GrantRole>) -> Result<Implementer, String> {
-        let mut implementer = Implementer::open(&self.database, self.enrollment.clone())?;
+        let mut implementer = self.open_fresh()?;
         if !roles.is_empty() {
             implementer.select_authority(&self.authority, roles)?;
         }
         Ok(implementer)
+    }
+
+    /// Open a consistent point-in-time read-only snapshot of the database
+    /// (supporting both WAL-mode and rollback-journal databases without mutating
+    /// or creating sidecar files).
+    ///
+    /// # Errors
+    /// Returns the store diagnostic when the database is missing or snapshot
+    /// creation fails.
+    // r[impl kiln.storage.read_only_snapshot]
+    pub fn open_read_only_snapshot(&self) -> Result<Implementer, String> {
+        Implementer::open_read_only_snapshot(&self.database, self.enrollment.clone())
     }
 
     /// Open one pooled connection for the fleet API route `route` (`METHOD /v1/...`),
@@ -270,6 +314,8 @@ pub fn classify(error: &str) -> ErrorClass {
 
 #[cfg(test)]
 mod tests {
+    use kiln_core::fleet::scheduling::CordonState;
+
     use super::*;
 
     #[test]
@@ -287,5 +333,99 @@ mod tests {
         ] {
             assert_eq!(classify(error).status(), status, "{error}");
         }
+    }
+
+    #[test]
+    // r[verify kiln.storage.wal_writer]
+    // r[verify kiln.storage.read_only_snapshot]
+    // r[verify kiln.storage.read_only_snapshot.refusal]
+    fn wal_store_opens_wal_mode_pools_connections_and_snapshot_reads_cleanly() {
+        let dir = tempfile::tempdir().unwrap_or_else(|error| unreachable!("{error}"));
+        let db = dir.path().join("fleet-wal.sqlite");
+        let enrollment_path = dir.path().join("enrollment.json");
+        let enrollment = Enrollment {
+            repositories: BTreeSet::from(["onix/kiln".to_owned()]),
+            actors: BTreeSet::from(["operator".to_owned()]),
+        };
+        let encoded =
+            serde_json::to_vec(&enrollment).unwrap_or_else(|error| unreachable!("{error}"));
+        std::fs::write(&enrollment_path, encoded).unwrap_or_else(|error| unreachable!("{error}"));
+
+        let default_store = Store::load(&db, &enrollment_path, None, None)
+            .unwrap_or_else(|error| unreachable!("{error}"));
+        assert!(!default_store.wal_mode());
+        // Missing database is refused cleanly without creating a file.
+        assert!(default_store.open_read_only_snapshot().is_err());
+        assert!(!db.exists());
+
+        let wal_store = default_store.with_wal(true);
+        assert!(wal_store.wal_mode());
+        assert_eq!(wal_store.pooled_count(), 0);
+
+        let empty_roles = BTreeSet::new();
+        {
+            let mut writer = wal_store
+                .open_pooled(&empty_roles)
+                .unwrap_or_else(|error| unreachable!("{error}"));
+            let _ = writer
+                .fleet_cordon_machine(
+                    "aspen3",
+                    "wal pool verification".to_owned(),
+                    60_000,
+                    None,
+                    "operator",
+                    true,
+                    1_000,
+                )
+                .unwrap_or_else(|error| unreachable!("{error}"));
+
+            // In-place open_read_only refuses WAL databases to avoid sidecar mutation.
+            let refused = Implementer::open_read_only(&db, wal_store.enrollment.clone());
+            assert!(
+                refused
+                    .as_ref()
+                    .err()
+                    .is_some_and(|message| message.contains("WAL")),
+                "expected WAL refusal, got {refused:?}"
+            );
+
+            // Snapshot observer reads the committed WAL state while writer stays active.
+            let mut snapshot = wal_store
+                .open_read_only_snapshot()
+                .unwrap_or_else(|error| unreachable!("{error}"));
+            let state = snapshot
+                .fleet_state()
+                .unwrap_or_else(|error| unreachable!("{error}"));
+            assert!(matches!(
+                state.machine_cordons.get("aspen3"),
+                Some(CordonState::Cordoned { .. })
+            ));
+            let head_rv = snapshot
+                .fleet_head_rv()
+                .unwrap_or_else(|error| unreachable!("{error}"));
+            assert!(head_rv >= 1);
+        }
+
+        // Dropping the pooled WAL writer returns its connection to the pool.
+        assert_eq!(wal_store.pooled_count(), 1);
+        {
+            let mut reused = wal_store
+                .open_pooled(&empty_roles)
+                .unwrap_or_else(|error| unreachable!("{error}"));
+            assert_eq!(wal_store.pooled_count(), 0);
+            let state = reused
+                .fleet_state()
+                .unwrap_or_else(|error| unreachable!("{error}"));
+            assert!(matches!(
+                state.machine_cordons.get("aspen3"),
+                Some(CordonState::Cordoned { .. })
+            ));
+        }
+        assert_eq!(wal_store.pooled_count(), 1);
+
+        // Switching journal mode resets the warm connection pool.
+        let rollback_store = wal_store.with_wal(false);
+        assert!(!rollback_store.wal_mode());
+        assert_eq!(rollback_store.pooled_count(), 0);
     }
 }

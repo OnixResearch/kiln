@@ -12,13 +12,16 @@ use core::fmt;
 
 use replay_ledger_core::{
     ActorDigest, AttemptIdentity, AuthorityGeneration, CompareAndSwapCommand, ConsumptionDecision,
-    LedgerNamespaceDigest, NonceDigest, OperationProfileDigest, OutcomeDigest, ReplayScope,
-    ReplayScopeInput, RequestDigest, SlotObservation, TenantDigest, plan_consumption,
+    EffectObservation, LedgerNamespaceDigest, NonceDigest, OperationProfileDigest, OutcomeDigest,
+    ReplayRecord, ReplayScope, ReplayScopeInput, RequestDigest, SlotObservation, TenantDigest,
+    TransitionError, plan_consumption, plan_recovery,
 };
 use revocation_view_core::{
-    AuthenticityObservation, CompletenessObservation, CurrentnessDecision, CurrentnessRequirement,
-    EntryLimit, LookupDecision, RevocationEntryDigest, RevocationSnapshot, SnapshotInput,
-    SourceDigest, SourceGeneration, UnixTime, lookup as lookup_revocation,
+    AuthenticityObservation, CompareAndSwapCommand as RevocationCasCommand,
+    CompletenessObservation, CurrentnessDecision, CurrentnessRequirement, EntryLimit,
+    LookupDecision, RevocationEntryDigest, RevocationSnapshot, SnapshotInput, SnapshotObservation,
+    SourceDigest, SourceGeneration, UnixTime, UpdateDecision, lookup as lookup_revocation,
+    plan_update as plan_revocation_update,
 };
 use serde::{Deserialize, Serialize};
 
@@ -95,7 +98,11 @@ pub struct AdmissionRejection {
 
 impl fmt::Display for AdmissionRejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} (HTTP {}): {}", self.code, self.http_status, self.message)
+        write!(
+            f,
+            "{} (HTTP {}): {}",
+            self.code, self.http_status, self.message
+        )
     }
 }
 
@@ -154,11 +161,8 @@ pub fn admit_mutation(
     }
 
     if let Some(candidate_host) = request.disruption_candidate.as_deref()
-        && let Err(violation) = admit_disruption(
-            &context.budgets,
-            &context.unavailable_hosts,
-            candidate_host,
-        )
+        && let Err(violation) =
+            admit_disruption(&context.budgets, &context.unavailable_hosts, candidate_host)
     {
         return Err(AdmissionRejection {
             code: "fleet_disruption_budget_exceeded".to_string(),
@@ -185,12 +189,15 @@ pub fn admit_mutation(
         });
     }
 
-    let next_rv = context.head_rv.checked_add(1).ok_or_else(|| AdmissionRejection {
-        code: "fleet_resource_version_overflow".to_string(),
-        http_status: 409,
-        message: "fleet resourceVersion exhausted".to_string(),
-        current_resource_version: context.head_rv,
-    })?;
+    let next_rv = context
+        .head_rv
+        .checked_add(1)
+        .ok_or_else(|| AdmissionRejection {
+            code: "fleet_resource_version_overflow".to_string(),
+            http_status: 409,
+            message: "fleet resourceVersion exhausted".to_string(),
+            current_resource_version: context.head_rv,
+        })?;
 
     Ok(AdmissionVerdict {
         admitted_at_rv: context.head_rv,
@@ -522,7 +529,11 @@ pub fn derive_revocation_source(
     if !bounded_line(source_id, MAX_REPLAY_FIELD_BYTES) {
         return Err(reject_bad_input("source_id", current_rv));
     }
-    let bytes = framed_blake3_digest(REVOCATION_SOURCE_DOMAIN, &[source_id.as_bytes()], current_rv)?;
+    let bytes = framed_blake3_digest(
+        REVOCATION_SOURCE_DOMAIN,
+        &[source_id.as_bytes()],
+        current_rv,
+    )?;
     SourceDigest::new(bytes).map_err(|err| map_revocation_admission_error(err, current_rv))
 }
 
@@ -569,8 +580,8 @@ pub fn admit_revocation_snapshot(
     let source = derive_revocation_source(source_id, current_rv)?;
     let source_generation = SourceGeneration::new(generation)
         .map_err(|err| map_revocation_admission_error(err, current_rv))?;
-    let entry_limit =
-        EntryLimit::new(max_entries).map_err(|err| map_revocation_admission_error(err, current_rv))?;
+    let entry_limit = EntryLimit::new(max_entries)
+        .map_err(|err| map_revocation_admission_error(err, current_rv))?;
     let mut entries = Vec::with_capacity(revoked_actors.len());
     for actor in revoked_actors {
         entries.push(derive_revocation_entry(actor, current_rv)?);
@@ -620,7 +631,10 @@ pub fn evaluate_operator_revocation(
         return Err(AdmissionRejection {
             code: "fleet_revocation_unavailable".to_string(),
             http_status: 503,
-            message: format!("no revocation snapshot available for source {}", input.source_id),
+            message: format!(
+                "no revocation snapshot available for source {}",
+                input.source_id
+            ),
             current_resource_version: current_rv,
         });
     };
@@ -663,6 +677,474 @@ pub fn evaluate_operator_revocation(
     }
 }
 
+/// Pure monotonic revocation watermark update decision returned by
+/// [`plan_revocation_watermark_update`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RevocationWatermarkDecision {
+    /// No snapshot existed for this source yet; install via CAS.
+    Install(RevocationCasCommand),
+    /// Candidate carries a strictly newer generation; advance stored view via CAS.
+    Advance(RevocationCasCommand),
+    /// Candidate is byte-identical to the currently stored canonical snapshot.
+    ExactDuplicate,
+}
+
+// r[impl kiln.eco.core.authority.revocation]
+/// Enforce monotonic `revocation_generation` watermark advancement for a source-bound
+/// [`RevocationSnapshot`] via `revocation_view_core::plan_update`.
+///
+/// Rejects stale generations (`409`), same-generation content conflicts (`409`),
+/// exhausted snapshot versions (`409`), and unavailable storage (`503`) without
+/// mutating stored state.
+///
+/// # Errors
+/// Returns [`AdmissionRejection`] when the watermark cannot advance cleanly.
+pub fn plan_revocation_watermark_update(
+    candidate: RevocationSnapshot,
+    observation: SnapshotObservation,
+    current_rv: u64,
+) -> Result<RevocationWatermarkDecision, AdmissionRejection> {
+    match plan_revocation_update(candidate, observation) {
+        UpdateDecision::Install(cmd) => Ok(RevocationWatermarkDecision::Install(cmd)),
+        UpdateDecision::Advance(cmd) => Ok(RevocationWatermarkDecision::Advance(cmd)),
+        UpdateDecision::ExactDuplicate => Ok(RevocationWatermarkDecision::ExactDuplicate),
+        UpdateDecision::StaleGeneration => Err(AdmissionRejection {
+            code: "fleet_revocation_watermark_stale".to_string(),
+            http_status: 409,
+            message: "candidate revocation generation regresses behind stored watermark"
+                .to_string(),
+            current_resource_version: current_rv,
+        }),
+        UpdateDecision::GenerationConflict => Err(AdmissionRejection {
+            code: "fleet_revocation_generation_conflict".to_string(),
+            http_status: 409,
+            message:
+                "candidate revocation snapshot conflicts with stored snapshot at equal generation"
+                    .to_string(),
+            current_resource_version: current_rv,
+        }),
+        UpdateDecision::StateUnavailable => Err(AdmissionRejection {
+            code: "fleet_revocation_state_unavailable".to_string(),
+            http_status: 503,
+            message: "revocation snapshot storage observation unavailable".to_string(),
+            current_resource_version: current_rv,
+        }),
+        UpdateDecision::VersionExhausted => Err(AdmissionRejection {
+            code: "fleet_revocation_version_exhausted".to_string(),
+            http_status: 409,
+            message: "revocation snapshot version counter exhausted".to_string(),
+            current_resource_version: current_rv,
+        }),
+    }
+}
+
+/// Restart recovery evidence for an in-flight replay reservation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MutationRecoveryOutcome {
+    /// Shell proved the protected mutation never started.
+    NotStarted,
+    /// Shell observed the exact terminal outcome bytes.
+    Completed { outcome_bytes: Vec<u8> },
+    /// Shell cannot prove whether the mutation ran or completed.
+    Unknown,
+}
+
+// r[impl kiln.eco.core.authority.replay]
+/// Convert explicit restart evidence for a reserved replay slot into a terminal
+/// compare-and-swap transition command via `replay_ledger_core::plan_recovery`.
+///
+/// # Errors
+/// Returns [`AdmissionRejection`] if `attempt_id` is invalid (`400`), does not own
+/// the reservation (`403`), the record is no longer reserved (`409`), or the version
+/// counter is exhausted (`409`).
+pub fn plan_mutation_replay_recovery(
+    record: ReplayRecord,
+    attempt_id: &str,
+    outcome: &MutationRecoveryOutcome,
+    current_rv: u64,
+) -> Result<CompareAndSwapCommand, AdmissionRejection> {
+    if !bounded_line(attempt_id, MAX_REPLAY_FIELD_BYTES) {
+        return Err(reject_bad_input("attempt_id", current_rv));
+    }
+    let attempt = AttemptIdentity::new(framed_blake3_digest(
+        REPLAY_ATTEMPT_DOMAIN,
+        &[attempt_id.as_bytes()],
+        current_rv,
+    )?)
+    .map_err(|err| map_replay_admission_error(err, current_rv))?;
+
+    let effect_obs = match outcome {
+        MutationRecoveryOutcome::NotStarted => EffectObservation::NotStarted,
+        MutationRecoveryOutcome::Completed { outcome_bytes } => {
+            let digest = derive_mutation_outcome_digest(outcome_bytes, current_rv)?;
+            EffectObservation::Completed(digest)
+        }
+        MutationRecoveryOutcome::Unknown => EffectObservation::Unknown,
+    };
+
+    plan_recovery(record, attempt, effect_obs).map_err(|err| match err {
+        TransitionError::ForeignAttempt => AdmissionRejection {
+            code: "fleet_replay_foreign_attempt".to_string(),
+            http_status: 403,
+            message: format!("attempt {attempt_id} does not own the replay reservation"),
+            current_resource_version: current_rv,
+        },
+        TransitionError::NotReserved => AdmissionRejection {
+            code: "fleet_replay_not_reserved".to_string(),
+            http_status: 409,
+            message: "replay record is no longer in Reserved state".to_string(),
+            current_resource_version: current_rv,
+        },
+        TransitionError::VersionExhausted => AdmissionRejection {
+            code: "fleet_replay_version_exhausted".to_string(),
+            http_status: 409,
+            message: "replay record version counter exhausted".to_string(),
+            current_resource_version: current_rv,
+        },
+    })
+}
+
+/// Combined input for unified synchronous protected Fleet mutation admission.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProtectedAdmissionInput {
+    pub request: AdmissionRequest,
+    pub revocation: Option<OperatorRevocationInput>,
+    pub replay: MutationReplayInput,
+}
+
+/// Combined pure verdict returned by [`admit_protected_mutation`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProtectedAdmissionVerdict {
+    pub verdict: AdmissionVerdict,
+    pub replay: MutationReplayDecision,
+}
+
+// r[impl kiln.eco.core.admission_lifecycle.admit]
+/// Synchronously enforce validating admission, optional operator revocation
+/// currentness, and consume-once replay evaluation in one deterministic pass
+/// with zero side effects on rejection.
+///
+/// # Errors
+/// Returns [`AdmissionRejection`] on the first failed guardrail before any
+/// lock acquisition or external effect is permitted.
+pub fn admit_protected_mutation(
+    input: &ProtectedAdmissionInput,
+    context: &AdmissionContext,
+) -> Result<ProtectedAdmissionVerdict, AdmissionRejection> {
+    let verdict = admit_mutation(&input.request, context)?;
+    if let Some(revocation) = input.revocation.as_ref() {
+        evaluate_operator_revocation(revocation, context.head_rv)?;
+    }
+    let replay = evaluate_mutation_replay(&input.replay, context.head_rv)?;
+    Ok(ProtectedAdmissionVerdict { verdict, replay })
+}
+
 #[cfg(test)]
 #[path = "admission_tests.rs"]
 mod admission_tests;
+
+#[cfg(test)]
+mod phase2_tests {
+    use alloc::collections::BTreeSet;
+    use alloc::string::String;
+    use alloc::vec;
+
+    use super::*;
+
+    fn test_snapshot(
+        generation: u64,
+        revoked: &[&str],
+    ) -> Result<RevocationSnapshot, AdmissionRejection> {
+        admit_revocation_snapshot(
+            "primary",
+            generation,
+            1_700_000_100,
+            1_700_000_000,
+            1_700_003_600,
+            CompletenessObservation::Complete,
+            AuthenticityObservation::Verified,
+            revoked,
+            64,
+            42,
+        )
+    }
+
+    // r[verify kiln.eco.core.authority.revocation]
+    #[test]
+    fn revocation_watermark_rejects_regression_and_conflicts_and_advances_monotonically()
+    -> Result<(), AdmissionRejection> {
+        let gen9 = test_snapshot(9, &["revoked-op"])?;
+        let installed =
+            plan_revocation_watermark_update(gen9.clone(), SnapshotObservation::Empty, 42)?;
+        let stored_gen9 = match installed {
+            RevocationWatermarkDecision::Install(cmd) => {
+                assert_eq!(cmd.expected_version(), None);
+                cmd.replacement().clone()
+            }
+            other => {
+                assert_eq!(format!("{other:?}"), "Install");
+                return Err(reject_bad_input("install", 42));
+            }
+        };
+
+        // Exact duplicate is idempotent.
+        assert_eq!(
+            plan_revocation_watermark_update(
+                gen9,
+                SnapshotObservation::Present(stored_gen9.clone()),
+                42
+            )?,
+            RevocationWatermarkDecision::ExactDuplicate
+        );
+
+        // Stale watermark (generation = 7 < 9) fails closed 409, preserving generation 9.
+        let gen7 = test_snapshot(7, &[])?;
+        let stale_err = plan_revocation_watermark_update(
+            gen7,
+            SnapshotObservation::Present(stored_gen9.clone()),
+            42,
+        );
+        assert!(matches!(
+            stale_err,
+            Err(AdmissionRejection {
+                ref code,
+                http_status: 409,
+                ..
+            }) if code == "fleet_revocation_watermark_stale"
+        ));
+
+        // Equal generation (9) with conflicting entries fails closed 409.
+        let gen9_conflict = test_snapshot(9, &["other-op"])?;
+        let conflict_err = plan_revocation_watermark_update(
+            gen9_conflict,
+            SnapshotObservation::Present(stored_gen9.clone()),
+            42,
+        );
+        assert!(matches!(
+            conflict_err,
+            Err(AdmissionRejection {
+                ref code,
+                http_status: 409,
+                ..
+            }) if code == "fleet_revocation_generation_conflict"
+        ));
+
+        // Unavailable observation fails closed 503.
+        let gen10 = test_snapshot(10, &["revoked-op", "second-op"])?;
+        let unavail_err =
+            plan_revocation_watermark_update(gen10.clone(), SnapshotObservation::Unavailable, 42);
+        assert!(matches!(
+            unavail_err,
+            Err(AdmissionRejection {
+                ref code,
+                http_status: 503,
+                ..
+            }) if code == "fleet_revocation_state_unavailable"
+        ));
+
+        // Strictly newer generation (10 > 9) emits CAS Advance command.
+        let advanced = plan_revocation_watermark_update(
+            gen10,
+            SnapshotObservation::Present(stored_gen9.clone()),
+            42,
+        )?;
+        match advanced {
+            RevocationWatermarkDecision::Advance(cmd) => {
+                assert_eq!(cmd.expected_version(), Some(stored_gen9.version()));
+                assert_eq!(
+                    cmd.replacement().snapshot().generation(),
+                    SourceGeneration::new(10).map_err(|e| map_revocation_admission_error(e, 42))?
+                );
+            }
+            other => {
+                assert_eq!(format!("{other:?}"), "Advance");
+                return Err(reject_bad_input("advance", 42));
+            }
+        }
+        Ok(())
+    }
+
+    // r[verify kiln.eco.core.authority.replay]
+    #[test]
+    fn replay_recovery_plans_cancel_commit_uncertain_and_rejects_foreign_owner()
+    -> Result<(), AdmissionRejection> {
+        let first_req = MutationReplayInput {
+            tenant: String::from("onix-prod"),
+            actor: String::from("britton-desktop"),
+            kind: AdmissionMutationKind::MachineCordon,
+            payload_canonical: br#"{"machine":"aspen1"}"#.to_vec(),
+            nonce: String::from("nonce-recovery-1"),
+            authority_generation: 3,
+            ledger_namespace: String::from("fleet.mutations"),
+            attempt_id: String::from("att-owner"),
+            slot_observation: SlotObservation::Empty,
+        };
+        let reserved = match evaluate_mutation_replay(&first_req, 42)? {
+            MutationReplayDecision::FirstSeen {
+                reserve_command, ..
+            } => reserve_command.replacement(),
+            MutationReplayDecision::ExactReplay { .. } => {
+                return Err(reject_bad_input("first_seen", 42));
+            }
+        };
+
+        // Foreign owner is denied 403.
+        let foreign_err = plan_mutation_replay_recovery(
+            reserved,
+            "att-intruder",
+            &MutationRecoveryOutcome::NotStarted,
+            42,
+        );
+        assert!(matches!(
+            foreign_err,
+            Err(AdmissionRejection {
+                ref code,
+                http_status: 403,
+                ..
+            }) if code == "fleet_replay_foreign_attempt"
+        ));
+
+        // NotStarted -> Cancelled.
+        let cancel_cmd = plan_mutation_replay_recovery(
+            reserved,
+            "att-owner",
+            &MutationRecoveryOutcome::NotStarted,
+            42,
+        )?;
+        assert!(matches!(
+            cancel_cmd.replacement().state(),
+            replay_ledger_core::ReplayState::Cancelled { .. }
+        ));
+
+        // Unknown -> Uncertain.
+        let uncertain_cmd = plan_mutation_replay_recovery(
+            reserved,
+            "att-owner",
+            &MutationRecoveryOutcome::Unknown,
+            42,
+        )?;
+        assert!(matches!(
+            uncertain_cmd.replacement().state(),
+            replay_ledger_core::ReplayState::Uncertain { .. }
+        ));
+
+        // Completed -> Committed, and re-recovering committed record fails closed 409.
+        let commit_cmd = plan_mutation_replay_recovery(
+            reserved,
+            "att-owner",
+            &MutationRecoveryOutcome::Completed {
+                outcome_bytes: br#"{"rv":43}"#.to_vec(),
+            },
+            42,
+        )?;
+        let committed = commit_cmd.replacement();
+        assert!(matches!(
+            committed.state(),
+            replay_ledger_core::ReplayState::Committed { .. }
+        ));
+        let not_reserved_err = plan_mutation_replay_recovery(
+            committed,
+            "att-owner",
+            &MutationRecoveryOutcome::NotStarted,
+            43,
+        );
+        assert!(matches!(
+            not_reserved_err,
+            Err(AdmissionRejection {
+                ref code,
+                http_status: 409,
+                ..
+            }) if code == "fleet_replay_not_reserved"
+        ));
+        Ok(())
+    }
+
+    // r[verify kiln.eco.core.admission_lifecycle.admit]
+    #[test]
+    fn protected_admission_enforces_cas_revocation_and_replay_synchronously()
+    -> Result<(), AdmissionRejection> {
+        let context = AdmissionContext {
+            head_rv: 14,
+            budgets: vec![FleetDisruptionBudget {
+                name: String::from("aspen-pool"),
+                hosts: vec![String::from("aspen1"), String::from("aspen3")],
+                max_unavailable: 1,
+            }],
+            unavailable_hosts: BTreeSet::new(),
+        };
+        let snapshot = test_snapshot(9, &["revoked-operator"])?;
+
+        let valid_input = ProtectedAdmissionInput {
+            request: AdmissionRequest {
+                kind: AdmissionMutationKind::MachineCordon,
+                actor: String::from("britton-desktop"),
+                expected_resource_version: Some(14),
+                require_operator: true,
+                actor_is_operator: true,
+                disruption_candidate: Some(String::from("aspen1")),
+                target_machine_degraded: false,
+            },
+            revocation: Some(OperatorRevocationInput {
+                actor: String::from("britton-desktop"),
+                source_id: String::from("primary"),
+                minimum_generation: 9,
+                current_time_secs: 1_700_001_000,
+                snapshot: Some(snapshot.clone()),
+            }),
+            replay: MutationReplayInput {
+                tenant: String::from("onix-prod"),
+                actor: String::from("britton-desktop"),
+                kind: AdmissionMutationKind::MachineCordon,
+                payload_canonical: br#"{"machine":"aspen1"}"#.to_vec(),
+                nonce: String::from("nonce-protected-1"),
+                authority_generation: 9,
+                ledger_namespace: String::from("fleet.mutations"),
+                attempt_id: String::from("att-1"),
+                slot_observation: SlotObservation::Empty,
+            },
+        };
+
+        let admitted = admit_protected_mutation(&valid_input, &context)?;
+        assert_eq!(admitted.verdict.admitted_at_rv, 14);
+        assert_eq!(admitted.verdict.next_rv, 15);
+        assert!(matches!(
+            admitted.replay,
+            MutationReplayDecision::FirstSeen { .. }
+        ));
+
+        // Stale resource version (expected 12 against head 14) fails before effects.
+        let mut stale_rv = valid_input.clone();
+        stale_rv.request.expected_resource_version = Some(12);
+        let rv_err = admit_protected_mutation(&stale_rv, &context);
+        assert!(matches!(
+            rv_err,
+            Err(AdmissionRejection {
+                ref code,
+                http_status: 409,
+                current_resource_version: 14,
+                ..
+            }) if code == "fleet_resource_version_conflict"
+        ));
+
+        // Revoked operator fails 403 before replay reservation.
+        let mut revoked_op = valid_input;
+        revoked_op.request.actor = String::from("revoked-operator");
+        revoked_op.revocation = Some(OperatorRevocationInput {
+            actor: String::from("revoked-operator"),
+            source_id: String::from("primary"),
+            minimum_generation: 9,
+            current_time_secs: 1_700_001_000,
+            snapshot: Some(snapshot),
+        });
+        let rev_err = admit_protected_mutation(&revoked_op, &context);
+        assert!(matches!(
+            rev_err,
+            Err(AdmissionRejection {
+                ref code,
+                http_status: 403,
+                ..
+            }) if code == "fleet_operator_revoked"
+        ));
+        Ok(())
+    }
+}

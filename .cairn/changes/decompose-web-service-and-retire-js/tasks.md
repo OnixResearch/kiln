@@ -11,5 +11,5 @@
 
 ## Phase 3: Unify Forge Adapter Shells & Final Verification
 
-- [ ] [parallel] Unify `kiln-adapter-github`, `kiln-adapter-gitea`, `kiln-adapter-radicle`, and `kiln-adapter-tangled` onto shared `crates/kiln-forge-shell` secret/HMAC/bounded-HTTP helpers without adding forge imports to `kiln-core`. r[kiln.console.retire_js.forge_shell]
+- [x] [parallel] Unify `kiln-adapter-github`, `kiln-adapter-gitea`, `kiln-adapter-radicle`, and `kiln-adapter-tangled` onto shared `crates/kiln-forge-shell` secret/HMAC/bounded-HTTP helpers without adding forge imports to `kiln-core`. r[kiln.console.retire_js.forge_shell]
 - [ ] [serial] Verify zero `*.js` console files remain under `crates/kiln-web-service/src/` (or `crates/kiln-console-bff`), `kiln-ui-core` builds for `wasm32-unknown-unknown` `#![no_std]`, and `cargo test --workspace` plus `-p kiln-adapter-tangled` pass. r[kiln.console.retire_js.zero_js] r[kiln.console.retire_js.forge_shell]

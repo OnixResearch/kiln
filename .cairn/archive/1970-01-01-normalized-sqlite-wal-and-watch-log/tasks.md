@@ -10,6 +10,6 @@
 
 ## Phase 3: WAL Writer & Safe Snapshot Observer
 
-- [ ] [serial] Add `Implementer::open_wal` (with `journal_mode=WAL`, `synchronous=NORMAL`, bounded `wal_autocheckpoint`) in `crates/kiln-implementer/src/lib.rs` and wire `kiln-fleet` `store.rs` to use pooled WAL writers. (`Implementer::open_wal` implemented and verified; `kiln-fleet/src/store.rs` wiring pending follow-up.) r[kiln.storage.wal_writer]
+- [x] [serial] Add `Implementer::open_wal` (with `journal_mode=WAL`, `synchronous=NORMAL`, bounded `wal_autocheckpoint`) in `crates/kiln-implementer/src/lib.rs` and wire `kiln-fleet` `store.rs` to use pooled WAL writers. r[kiln.storage.wal_writer]
 - [x] [parallel] Implement `Implementer::open_read_only_snapshot` for consistent read-only observation of WAL-mode databases while preserving `Implementer::open_read_only` in-place WAL refusal (`sqlite_header_names_wal`). r[kiln.storage.read_only_snapshot]
 - [x] [serial] Run positive and negative SQLite tests covering concurrent WAL writes, `TooOld` watch pruning, dual-write parity, migration idempotency, and `open_read_only` WAL refusal vs snapshot observer success. r[kiln.storage.read_only_snapshot.refusal] r[kiln.storage.watch_log.too_old]

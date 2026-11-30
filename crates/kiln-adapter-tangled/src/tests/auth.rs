@@ -157,6 +157,20 @@ fn malformed_tokens_and_algorithms_are_refused() {
     }
     assert_eq!(err(bearer(None)).code, "tangled_auth_missing");
     assert_eq!(err(bearer(Some("Basic abc"))).code, "tangled_auth_missing");
+    assert_eq!(err(bearer(Some("Bearer "))).code, "tangled_auth_missing");
+    assert_eq!(
+        err(bearer(Some("Bearer bad token"))).code,
+        "tangled_auth_missing"
+    );
+    assert_eq!(
+        err(bearer(Some("Bearer bad\r\nX: 1"))).code,
+        "tangled_auth_missing"
+    );
+    let oversized_bearer = format!("Bearer {}", "a".repeat(MAXIMUM_TOKEN_BYTES + 1));
+    assert_eq!(
+        err(bearer(Some(&oversized_bearer))).code,
+        "tangled_auth_missing"
+    );
     assert_eq!(ok(bearer(Some("Bearer abc"))), "abc");
 }
 
@@ -220,6 +234,10 @@ fn webhook_signatures_verify_in_constant_time_form() {
     assert!(verify_webhook_signature(&header.to_uppercase(), body, b"secret").is_err());
     assert!(verify_webhook_signature("sha1=00", body, b"secret").is_err());
     assert!(verify_webhook_signature(&header, body, b"").is_err());
+    assert!(webhook_signature(body, b"").is_none());
+    let oversized_secret = vec![b's'; kiln_forge_shell::webhook::MAX_WEBHOOK_SECRET_BYTES + 1];
+    assert!(webhook_signature(body, &oversized_secret).is_none());
+    assert!(verify_webhook_signature(&header, body, &oversized_secret).is_err());
 }
 
 #[test]

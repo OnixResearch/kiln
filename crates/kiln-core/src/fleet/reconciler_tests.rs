@@ -211,11 +211,7 @@ fn multiple_drifted_hosts_respect_max_concurrent_rollouts_in_alphabetical_order(
     let plan = plan_drift_reconcile(&hosts, &[], &policy, NOW_MS);
     assert_eq!(
         plan.drifted_hosts,
-        vec![
-            "alpha".to_string(),
-            "beta".to_string(),
-            "zeta".to_string()
-        ]
+        vec!["alpha".to_string(), "beta".to_string(), "zeta".to_string()]
     );
     assert_eq!(
         plan.actions,
@@ -305,7 +301,12 @@ fn fdb_quorum_violation_blocks_cordon_with_fdb_blocked() {
     let mut aspen1 = drifted_host("aspen1", "rev-2", 2);
     aspen1.system_claim_held = true;
 
-    let plan = plan_drift_reconcile(&[aspen1, aspen3], &budgets, &RolloutPolicy::default(), NOW_MS);
+    let plan = plan_drift_reconcile(
+        &[aspen1, aspen3],
+        &budgets,
+        &RolloutPolicy::default(),
+        NOW_MS,
+    );
     assert_eq!(
         plan.actions,
         vec![DriftReconcileAction::HaltRollout {
@@ -389,7 +390,10 @@ fn finalizer_reconciler_schedules_backoff_escalates_and_never_auto_clears_stuck(
         },
     );
     // WorktreePruned: 0 prior attempts -> immediate ExecuteCleanup (attempt 1).
-    attempt_counts.insert(("att-1".to_string(), FinalizerKey::WorktreePruned), (0, NOW_MS));
+    attempt_counts.insert(
+        ("att-1".to_string(), FinalizerKey::WorktreePruned),
+        (0, NOW_MS),
+    );
     // ClaimReleased: 2 prior failures at NOW_MS - 6_000 -> backoff is 5_000 * 2^1 = 10_000 -> WaitBackoff until NOW_MS + 4_000.
     attempt_counts.insert(
         ("att-1".to_string(), FinalizerKey::ClaimReleased),
@@ -460,11 +464,15 @@ fn finalizer_reconciler_schedules_backoff_escalates_and_never_auto_clears_stuck(
     // Once clock advances to NOW_MS + 4_000, ClaimReleased becomes eligible for ExecuteCleanup (attempt 3).
     let plan_later =
         plan_finalizer_reconcile(&finalizers, &attempt_counts, &policy, NOW_MS + 4_000);
-    assert!(plan_later.actions.contains(&FinalizerReconcileAction::ExecuteCleanup {
-        attempt_id: "att-1".to_string(),
-        key: FinalizerKey::ClaimReleased,
-        attempt_number: 3,
-    }));
+    assert!(
+        plan_later
+            .actions
+            .contains(&FinalizerReconcileAction::ExecuteCleanup {
+                attempt_id: "att-1".to_string(),
+                key: FinalizerKey::ClaimReleased,
+                attempt_number: 3,
+            })
+    );
 }
 
 #[test]
@@ -503,7 +511,10 @@ fn reserve_input(
 fn reserve_before_deploy_plans_reservation_then_admits_exact_durable_dispatch() {
     let missing = plan_reserve_before_deploy(&reserve_input(10, RolloutReservationState::Missing))
         .unwrap_or_else(|err| unreachable!("{err:?}"));
-    assert_eq!(missing.dispatch_gate, RolloutDispatchGate::ReserveBeforeEffect);
+    assert_eq!(
+        missing.dispatch_gate,
+        RolloutDispatchGate::ReserveBeforeEffect
+    );
     assert_eq!(
         missing.publication_intent.expected_revision(),
         transactional_reconciliation_core::Revision::observed(10)
@@ -513,9 +524,11 @@ fn reserve_before_deploy_plans_reservation_then_admits_exact_durable_dispatch() 
         transactional_reconciliation_core::Revision::observed(11)
     );
 
-    let admitted =
-        plan_reserve_before_deploy(&reserve_input(10, RolloutReservationState::ConfirmedCurrent))
-            .unwrap_or_else(|err| unreachable!("{err:?}"));
+    let admitted = plan_reserve_before_deploy(&reserve_input(
+        10,
+        RolloutReservationState::ConfirmedCurrent,
+    ))
+    .unwrap_or_else(|err| unreachable!("{err:?}"));
     match admitted.dispatch_gate {
         RolloutDispatchGate::Admitted(intent) => {
             assert_eq!(intent.plan_identity(), admitted.plan.identity());
@@ -534,10 +547,12 @@ fn reserve_before_deploy_plans_reservation_then_admits_exact_durable_dispatch() 
 
 #[test]
 fn reserve_before_deploy_rejects_stale_revision_foreign_reservation_and_invalid_input() {
-    let stale_err =
-        plan_reserve_before_deploy(&reserve_input(11, RolloutReservationState::ConfirmedCurrent))
-            .err()
-            .unwrap_or_else(|| unreachable!("expected stale plan error"));
+    let stale_err = plan_reserve_before_deploy(&reserve_input(
+        11,
+        RolloutReservationState::ConfirmedCurrent,
+    ))
+    .err()
+    .unwrap_or_else(|| unreachable!("expected stale plan error"));
     assert_eq!(
         stale_err,
         RolloutReconcileError::Core(transactional_reconciliation_core::CoreError::StalePlan)
@@ -624,9 +639,11 @@ fn classify_rollout_publication_distinguishes_published_stale_uncertain_and_inva
 // r[verify kiln.eco.core.reconciliation.recover]
 #[test]
 fn uncertain_commit_and_uncertain_deploy_enter_reconcile_only_and_require_explicit_acks() {
-    let planned =
-        plan_reserve_before_deploy(&reserve_input(10, RolloutReservationState::ConfirmedCurrent))
-            .unwrap_or_else(|err| unreachable!("{err:?}"));
+    let planned = plan_reserve_before_deploy(&reserve_input(
+        10,
+        RolloutReservationState::ConfirmedCurrent,
+    ))
+    .unwrap_or_else(|err| unreachable!("{err:?}"));
 
     // 1. Uncertain commit without read-back quarantines and emits ReconcileOnly with ReopenIntent.
     let mut input = RolloutRecoveryInput {
@@ -641,12 +658,13 @@ fn uncertain_commit_and_uncertain_deploy_enter_reconcile_only_and_require_explic
         read_back_observation: None,
         terminal_observation: None,
         retry_attempt_key: None,
-        duplicate_risk_ack: transactional_reconciliation_core::DuplicateRiskAcknowledgement::Missing,
+        duplicate_risk_ack:
+            transactional_reconciliation_core::DuplicateRiskAcknowledgement::Missing,
         unknown_outcome_ack:
             transactional_reconciliation_core::UnknownOutcomeAcknowledgement::Missing,
     };
-    let quarantined = classify_rollout_cas_and_recovery(&input)
-        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    let quarantined =
+        classify_rollout_cas_and_recovery(&input).unwrap_or_else(|err| unreachable!("{err:?}"));
     match quarantined {
         RolloutRecoveryAction::ReconcileOnly {
             persistence,
@@ -670,20 +688,19 @@ fn uncertain_commit_and_uncertain_deploy_enter_reconcile_only_and_require_explic
             content_identity: planned.binding.predecessor_content_identity(),
         },
     );
-    let republish = classify_rollout_cas_and_recovery(&input)
-        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    let republish =
+        classify_rollout_cas_and_recovery(&input).unwrap_or_else(|err| unreachable!("{err:?}"));
     assert!(matches!(
         republish,
         RolloutRecoveryAction::RepublishRequired { .. }
     ));
 
     // 3. Read-back confirming reservation + Unknown effect ack enters ReconcileOnly without retry.
-    input.read_back_observation = Some(
-        transactional_reconciliation_core::ReadBackObservation::Reservation(planned.binding),
-    );
+    input.read_back_observation =
+        Some(transactional_reconciliation_core::ReadBackObservation::Reservation(planned.binding));
     input.terminal_observation = Some(RolloutEffectAck::Unknown);
-    let uncertain_effect = classify_rollout_cas_and_recovery(&input)
-        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    let uncertain_effect =
+        classify_rollout_cas_and_recovery(&input).unwrap_or_else(|err| unreachable!("{err:?}"));
     assert!(matches!(
         uncertain_effect,
         RolloutRecoveryAction::ReconcileOnly {
@@ -720,8 +737,8 @@ fn uncertain_commit_and_uncertain_deploy_enter_reconcile_only_and_require_explic
 
     // 6. Retry with distinct attempt_key and explicit duplicate-risk ack reserves retry.
     input.retry_attempt_key = Some("attempt-2".to_string());
-    let retried = classify_rollout_cas_and_recovery(&input)
-        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    let retried =
+        classify_rollout_cas_and_recovery(&input).unwrap_or_else(|err| unreachable!("{err:?}"));
     match retried {
         RolloutRecoveryAction::RetryReserved {
             next_reservation, ..
@@ -738,8 +755,8 @@ fn uncertain_commit_and_uncertain_deploy_enter_reconcile_only_and_require_explic
     input.retry_attempt_key = None;
     input.unknown_outcome_ack =
         transactional_reconciliation_core::UnknownOutcomeAcknowledgement::Accepted;
-    let abandoned = classify_rollout_cas_and_recovery(&input)
-        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    let abandoned =
+        classify_rollout_cas_and_recovery(&input).unwrap_or_else(|err| unreachable!("{err:?}"));
     assert_eq!(
         abandoned,
         RolloutRecoveryAction::AbandonedUnknown {
@@ -764,8 +781,8 @@ fn uncertain_commit_and_uncertain_deploy_enter_reconcile_only_and_require_explic
     input.terminal_observation = Some(RolloutEffectAck::Succeeded {
         receipt: "/nix/store/11111111111111111111111111111111-nixos-system-aspen1".to_string(),
     });
-    let settled = classify_rollout_cas_and_recovery(&input)
-        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    let settled =
+        classify_rollout_cas_and_recovery(&input).unwrap_or_else(|err| unreachable!("{err:?}"));
     assert!(matches!(
         settled,
         RolloutRecoveryAction::Settled {

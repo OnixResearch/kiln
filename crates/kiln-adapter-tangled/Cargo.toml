@@ -14,6 +14,7 @@ git-fixtures = []
 
 [dependencies]
 kiln-core.workspace = true
+kiln-forge-shell.workspace = true
 kiln-provider-api.workspace = true
 kiln-codec.workspace = true
 bounded-exec.workspace = true
@@ -23,8 +24,6 @@ base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9"
-hmac = "0.12.1"
-sha2 = "0.10.9"
 bs58 = "0.5.1"
 k256 = { version = "0.13.4", default-features = false, features = ["ecdsa", "std"] }
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }

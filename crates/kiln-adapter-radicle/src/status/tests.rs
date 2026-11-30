@@ -282,6 +282,8 @@ fn empty_resolution_reason_fails_before_executable_access() {
     );
     let error = port_error(resolver.resolve(" "));
     assert_eq!(domain_code(error), "radicle_status_signer_reason");
+    let control_error = port_error(resolver.resolve("publish\r\nstatus"));
+    assert_eq!(domain_code(control_error), "radicle_status_signer_reason");
 }
 
 #[test]

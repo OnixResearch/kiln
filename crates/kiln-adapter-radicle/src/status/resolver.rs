@@ -1,36 +1,25 @@
-use std::ffi::OsString;
 use std::path::PathBuf;
 
-use bounded_exec::{
-    CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, OutcomePolicy, RunRequest,
-    TerminationScope, run,
-};
 use kiln_core::types::Diagnostic;
+use kiln_forge_shell::{SecretReference, resolve_secret};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
-use zeroize::Zeroize as _;
 
 use super::profile::SecretSpecDeclaration;
 use super::secret::ResolvedSigner;
 
-const SUCCESS_EXIT_CODE: i32 = 0;
-const MAX_STDIN_BYTES: usize = 1;
-const MAX_STDOUT_BYTES: usize = 4_096;
-const MAX_STDERR_BYTES: usize = 4_096;
-const RESOLVE_TIMEOUT_MS: u64 = 10_000;
-const POLL_INTERVAL_MS: u64 = 20;
-const TEARDOWN_TIMEOUT_MS: u64 = 2_000;
+const SECRET_PREFIX: &str = "radicle_status";
 
 /// Resolves the declared SecretSpec secret into signer material.
 ///
-/// The resolver runs the pinned `secretspec` executable through Bounded Exec
-/// with a cleared environment and bounded output. It is fail-closed: identity
-/// drift, provider failure, or a malformed value denies the effect before
-/// signing. Resolved values live only in memory.
+/// The resolver runs the pinned `secretspec` executable through
+/// [`kiln_forge_shell::resolve_secret`] (backed by Bounded Exec with a cleared
+/// environment and zeroized output buffers). It is fail-closed: identity drift,
+/// provider failure, or a malformed value denies the effect before signing.
+/// Resolved values live only in memory.
 pub struct SignerResolver {
     declaration: SecretSpecDeclaration,
     executable: PathBuf,
     expected_blake3: String,
-    limits: ExecutionLimits,
 }
 
 impl std::fmt::Debug for SignerResolver {
@@ -54,14 +43,6 @@ impl SignerResolver {
             declaration,
             executable,
             expected_blake3,
-            limits: ExecutionLimits {
-                timeout_ms: RESOLVE_TIMEOUT_MS,
-                stdin_max_bytes: MAX_STDIN_BYTES,
-                stdout_max_bytes: MAX_STDOUT_BYTES,
-                stderr_max_bytes: MAX_STDERR_BYTES,
-                poll_interval_ms: POLL_INTERVAL_MS,
-                teardown_timeout_ms: TEARDOWN_TIMEOUT_MS,
-            },
         }
     }
 
@@ -75,119 +56,72 @@ impl SignerResolver {
     /// Resolve the declared secret through the pinned SecretSpec executable.
     /// `reason` is passed to `--reason` for provider audit trails.
     pub fn resolve(&self, reason: &str) -> PortResult<ResolvedSigner> {
-        if reason.trim().is_empty() {
-            return Err(PortFailure::Domain(Diagnostic::new(
-                "radicle_status_signer_reason",
-                "radicle_status.signer",
-                "SecretSpec access requires a non-empty reason",
-            )));
-        }
-        self.verify_executable_identity()?;
-        let mut value = self.run_get(reason)?;
-        let signer = ResolvedSigner::from_resolved_secret(&value).map_err(PortFailure::Domain);
-        value.zeroize();
-        signer
-    }
-
-    fn verify_executable_identity(&self) -> PortResult<()> {
-        let observed = hash_file(&self.executable)?;
-        if observed != self.expected_blake3 {
-            return Err(PortFailure::Domain(Diagnostic::new(
-                "radicle_status_executable_drift",
-                "radicle_status.executable",
-                "SecretSpec executable identity differs from the pinned BLAKE3",
-            )));
-        }
-        Ok(())
-    }
-
-    fn run_get(&self, reason: &str) -> PortResult<String> {
-        let mut args = vec![
-            OsString::from("get"),
-            OsString::from(&self.declaration.secret_key),
-            OsString::from("--profile"),
-            OsString::from(&self.declaration.profile),
-        ];
-        if let Some(provider) = &self.declaration.provider {
-            args.push(OsString::from("--provider"));
-            args.push(OsString::from(provider));
-        }
-        args.push(OsString::from("--reason"));
-        args.push(OsString::from(reason));
-        let request = RunRequest {
-            command: CommandSpec {
-                program: self.executable.clone(),
-                args,
-                current_dir: self.declaration.project_root.clone(),
-                environment_mode: EnvironmentMode::Clear,
-                environment: Vec::new(),
-                input: Input::Null,
-            },
-            limits: self.limits,
-            termination_scope: TerminationScope::ProcessGroup,
-            outcome_policy: OutcomePolicy::new(vec![SUCCESS_EXIT_CODE], true, true).map_err(
-                |_| {
-                    PortFailure::Domain(Diagnostic::new(
-                        "radicle_status_process_policy",
-                        "radicle_status.signer",
-                        "SecretSpec resolution outcome policy was invalid",
-                    ))
-                },
-            )?,
+        let reference = SecretReference {
+            program_path: self.executable.clone(),
+            program_blake3: self.expected_blake3.clone(),
+            project_root: self.declaration.project_root.clone(),
+            profile: self.declaration.profile.clone(),
+            provider: self.declaration.provider.clone(),
+            secret_key: self.declaration.secret_key.clone(),
         };
-        let output = run(request).map_err(|error| {
-            PortFailure::Infrastructure(InfrastructureFailure {
-                code: "radicle_status_process_start".to_string(),
-                message: format!("SecretSpec resolution could not start: {error}"),
-            })
-        })?;
-        match output.disposition {
-            Disposition::Succeeded => {
-                let value = String::from_utf8(output.stdout.bytes).map_err(|_| {
-                    PortFailure::Domain(Diagnostic::new(
-                        "radicle_status_secret_encoding",
-                        "radicle_status.signer",
-                        "SecretSpec output was not valid UTF-8",
-                    ))
-                })?;
-                Ok(value.trim().to_string())
-            }
-            Disposition::ExitFailed => Err(PortFailure::Domain(Diagnostic::new(
-                "radicle_status_signer_unresolved",
-                "radicle_status.signer",
-                "SecretSpec did not resolve the declared signer secret",
-            ))),
-            Disposition::TimedOut => Err(PortFailure::Domain(Diagnostic::new(
-                "radicle_status_signer_timeout",
-                "radicle_status.signer",
-                "SecretSpec resolution exceeded its named deadline",
-            ))),
-            Disposition::Cancelled | Disposition::OutputLimitExceeded(_) => {
-                Err(PortFailure::Domain(Diagnostic::new(
-                    "radicle_status_signer_bounded",
-                    "radicle_status.signer",
-                    "SecretSpec resolution exceeded its bounded output or was cancelled",
-                )))
-            }
-        }
+        let resolved =
+            resolve_secret(SECRET_PREFIX, &reference, reason).map_err(map_forge_secret_failure)?;
+        let secret = resolved
+            .as_str_for(SECRET_PREFIX)
+            .map_err(map_forge_secret_failure)?;
+        ResolvedSigner::from_resolved_secret(secret).map_err(PortFailure::Domain)
     }
 }
 
-fn hash_file(path: &PathBuf) -> PortResult<String> {
-    let mut hasher = blake3::Hasher::new();
-    let mut file = std::fs::File::open(path).map_err(|_| {
-        PortFailure::Domain(Diagnostic::new(
-            "radicle_status_executable_missing",
-            "radicle_status.executable",
-            "The pinned SecretSpec executable could not be opened",
-        ))
-    })?;
-    std::io::copy(&mut file, &mut hasher).map_err(|_| {
-        PortFailure::Domain(Diagnostic::new(
-            "radicle_status_executable_unreadable",
-            "radicle_status.executable",
-            "The pinned SecretSpec executable could not be read",
-        ))
-    })?;
-    Ok(hasher.finalize().to_string())
+fn map_forge_secret_failure(failure: PortFailure) -> PortFailure {
+    match failure {
+        PortFailure::Domain(diagnostic) => match diagnostic.code.as_str() {
+            "radicle_status_secret_reason" => PortFailure::Domain(Diagnostic::new(
+                "radicle_status_signer_reason",
+                "radicle_status.signer",
+                "SecretSpec access requires a bounded non-empty reason",
+            )),
+            "radicle_status_secret_drift" => PortFailure::Domain(Diagnostic::new(
+                "radicle_status_executable_drift",
+                "radicle_status.executable",
+                "SecretSpec executable identity differs from the pinned BLAKE3",
+            )),
+            "radicle_status_secret_unresolved"
+            | "radicle_status_secret_value"
+            | "radicle_status_secret_reference" => PortFailure::Domain(Diagnostic::new(
+                "radicle_status_signer_unresolved",
+                "radicle_status.signer",
+                "SecretSpec did not resolve the declared signer secret",
+            )),
+            "radicle_status_secret_encoding" => PortFailure::Domain(Diagnostic::new(
+                "radicle_status_secret_encoding",
+                "radicle_status.signer",
+                "SecretSpec output was not valid UTF-8",
+            )),
+            _ => PortFailure::Domain(diagnostic),
+        },
+        PortFailure::TimedOut(_) => PortFailure::Domain(Diagnostic::new(
+            "radicle_status_signer_timeout",
+            "radicle_status.signer",
+            "SecretSpec resolution exceeded its named deadline",
+        )),
+        PortFailure::Infrastructure(infrastructure) => match infrastructure.code.as_str() {
+            "radicle_status_secret_executable" => PortFailure::Domain(Diagnostic::new(
+                "radicle_status_executable_missing",
+                "radicle_status.executable",
+                "The pinned SecretSpec executable could not be opened or read",
+            )),
+            "radicle_status_secret_policy" => PortFailure::Domain(Diagnostic::new(
+                "radicle_status_process_policy",
+                "radicle_status.signer",
+                "SecretSpec resolution outcome policy was invalid",
+            )),
+            "radicle_status_secret_process" => PortFailure::Infrastructure(InfrastructureFailure {
+                code: "radicle_status_process_start".to_string(),
+                message: infrastructure.message,
+            }),
+            _ => PortFailure::Infrastructure(infrastructure),
+        },
+        other => other,
+    }
 }

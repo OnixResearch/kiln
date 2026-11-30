@@ -291,6 +291,11 @@ fn read_request(stream: &mut TcpStream, limits: ServerLimits) -> Result<Parsed, 
             .split_once(':')
             .ok_or((400, "Malformed header field"))?;
         let value = value.trim();
+        if !value.is_empty()
+            && !kiln_forge_shell::webhook::valid_header_value(value, limits.maximum_header_bytes)
+        {
+            return Err((400, "Malformed header value"));
+        }
         match name.to_ascii_lowercase().as_str() {
             "content-length" => {
                 let parsed = value

@@ -14,13 +14,13 @@ use serde::{Deserialize, Serialize};
 use transactional_reconciliation_core::{
     AbandonDecision, AttemptReservation, AttemptState, Blake3IdentityDeriver, Bound,
     CommitObservation, CoreError, CurrentFacts, DispatchIntent, DuplicateRiskAcknowledgement,
-    EffectTerminal, Generation, Identity, ImmutablePlan, Limits, OperationDraft,
+    EffectTerminal, FreshnessError, Generation, Identity, ImmutablePlan, Limits, OperationDraft,
     PersistenceBinding, PersistenceDecision, PersistenceState, PlanningInput,
     PublicationClassification, PublicationIntent, PublicationObservation, PublishedReservation,
     QuarantineStatus, ReadBackObservation, RecoveryDecision, ReopenIntent, ReservationObservation,
     Revision, TerminalObservation, UnknownOutcomeAcknowledgement, abandon_attempt, admit_dispatch,
-    admit_published, build_plan, classify_commit, classify_publication, plan_publication,
-    plan_retry, reconcile_read_back, recover_attempt, reserve_attempt,
+    admit_published, build_plan, check_freshness, classify_commit, classify_publication,
+    plan_publication, plan_retry, reconcile_read_back, recover_attempt, reserve_attempt,
 };
 
 use super::bounded_line;
@@ -523,7 +523,10 @@ impl Blake3IdentityDeriver for KilnBlake3Deriver {
     }
 }
 
-fn derive_rollout_identity(domain: &[u8], parts: &[&[u8]]) -> Result<Identity, RolloutReconcileError> {
+fn derive_rollout_identity(
+    domain: &[u8],
+    parts: &[&[u8]],
+) -> Result<Identity, RolloutReconcileError> {
     let mut hasher = blake3::Hasher::new();
     let domain_len = u64::try_from(domain.len())
         .map_err(|_| RolloutReconcileError::Core(CoreError::FramingOverflow))?
@@ -753,14 +756,12 @@ pub fn plan_reserve_before_deploy(
         policy_identity,
         Vec::new(),
     );
-    let publication_intent =
-        plan_publication(&plan, &current_facts, successor_content_identity)?;
+    let publication_intent = plan_publication(&plan, &current_facts, successor_content_identity)?;
     let operation = plan
         .operations()
         .first()
         .ok_or(RolloutReconcileError::Core(CoreError::EmptyPlan))?;
-    let reservation =
-        reserve_attempt(&plan, operation.idempotency_identity(), attempt_identity)?;
+    let reservation = reserve_attempt(&plan, operation.idempotency_identity(), attempt_identity)?;
     let binding = PersistenceBinding::new(
         publication_intent,
         reservation,
@@ -898,9 +899,10 @@ pub fn classify_rollout_cas_and_recovery(
     };
 
     match recover_attempt(input.reservation, terminal_observation) {
-        RecoveryDecision::Terminal(terminal) => {
-            Ok(RolloutRecoveryAction::Settled { published, terminal })
-        }
+        RecoveryDecision::Terminal(terminal) => Ok(RolloutRecoveryAction::Settled {
+            published,
+            terminal,
+        }),
         RecoveryDecision::PendingUnobserved => {
             if input.unknown_outcome_ack == UnknownOutcomeAcknowledgement::Accepted {
                 let decision = abandon_attempt(
@@ -946,6 +948,960 @@ pub fn classify_rollout_cas_and_recovery(
     }
 }
 
+const FINALIZER_DESIRED_DOMAIN: &[u8] = b"kiln.fleet.finalizer.desired.v1";
+const FINALIZER_POLICY_DOMAIN: &[u8] = b"kiln.fleet.finalizer.policy.v1";
+const FINALIZER_SCOPE_DOMAIN: &[u8] = b"kiln.fleet.finalizer.scope.v1";
+const FINALIZER_ATTEMPT_DOMAIN: &[u8] = b"kiln.fleet.finalizer.attempt.v1";
+const FINALIZER_CONTENT_DOMAIN: &[u8] = b"kiln.fleet.finalizer.content.v1";
+const FINALIZER_RECEIPT_DOMAIN: &[u8] = b"kiln.fleet.finalizer.receipt.v1";
+
+/// Maximum number of hosts accepted in one dependency-ordered rollout wave graph.
+pub const MAX_ROLLOUT_WAVE_HOSTS: usize = 256;
+/// Maximum number of explicit ordering dependencies accepted for one host.
+pub const MAX_ROLLOUT_HOST_DEPS: usize = 32;
+
+/// Compare current control facts against every precondition of an immutable rollout plan.
+///
+/// # Errors
+/// Returns [`FreshnessError`] identifying the exact stale precondition (`Revision`,
+/// `DesiredState`, `Policy`, or `Prerequisites`).
+pub fn check_rollout_freshness(
+    plan: &ImmutablePlan,
+    current_revision: u64,
+    desired_state_identity: Identity,
+    policy_identity: Identity,
+) -> Result<(), FreshnessError> {
+    let current_facts = CurrentFacts::new(
+        Revision::observed(current_revision),
+        desired_state_identity,
+        policy_identity,
+        Vec::new(),
+    );
+    check_freshness(plan, &current_facts)
+}
+
+/// Pure input snapshot for [`plan_finalizer_cleanup_transition`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FinalizerCleanupInput {
+    pub attempt_id: String,
+    pub key: FinalizerKey,
+    pub failed_attempts: u32,
+    pub last_attempt_ms: u64,
+    pub now_ms: u64,
+    pub observed_revision: u64,
+    pub current_revision: u64,
+    pub cleanup_attempt_key: String,
+    pub reservation_state: RolloutReservationState,
+    pub commit_observation: Option<CommitObservation>,
+    pub read_back_observation: Option<ReadBackObservation>,
+    pub terminal_observation: Option<RolloutEffectAck>,
+}
+
+/// Deterministic transactional transition for one finalizer cleanup obligation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FinalizerCleanupDecision {
+    /// Failed cleanup attempts reached `policy.max_attempts`; escalate to stuck without auto-clear.
+    EscalateStuck {
+        attempt_id: String,
+        key: FinalizerKey,
+        attempts: u32,
+        reason: String,
+    },
+    /// Exponential backoff delay (capped by `policy.max_backoff_ms`) has not elapsed yet.
+    WaitBackoff {
+        attempt_id: String,
+        key: FinalizerKey,
+        delay_ms: u64,
+        retry_at_ms: u64,
+    },
+    /// Durable reservation must be persisted via CAS before running the cleanup effect.
+    ReserveBeforeCleanup {
+        plan: ImmutablePlan,
+        publication_intent: PublicationIntent,
+        reservation: AttemptReservation,
+        binding: PersistenceBinding,
+        attempt_number: u32,
+    },
+    /// Exact durable reservation confirmed; cleanup effect dispatch is admitted.
+    ExecuteCleanup {
+        plan: ImmutablePlan,
+        reservation: AttemptReservation,
+        binding: PersistenceBinding,
+        dispatch: DispatchIntent,
+        attempt_number: u32,
+    },
+    /// Uncertain commit or cleanup acknowledgement: probe read-only without duplicate mutation.
+    ReconcileOnly {
+        persistence: PersistenceDecision,
+        reopen_intent: Option<ReopenIntent>,
+    },
+    /// CAS commit was not applied and prior state remains current; safe to re-plan CAS.
+    RepublishRequired { persistence: PersistenceDecision },
+    /// Exact durable terminal outcome settled the cleanup attempt.
+    Settled {
+        published: PublishedReservation,
+        terminal: EffectTerminal,
+    },
+}
+
+// r[impl kiln.eco.core.reconciliation]
+// r[impl kiln.eco.core.reconciliation.backoff]
+/// Purely evaluate one finalizer cleanup obligation using bounded exponential backoff,
+/// terminal stuck escalation, and `transactional_reconciliation_core` reserve-before-effect
+/// and uncertain-outcome recovery.
+///
+/// # Errors
+/// Returns [`RolloutReconcileError`] when bounded text validation fails, control facts are
+/// stale, or a foreign reservation mismatches the active cleanup attempt.
+pub fn plan_finalizer_cleanup_transition(
+    input: &FinalizerCleanupInput,
+    policy: &FinalizerBackoffPolicy,
+) -> Result<FinalizerCleanupDecision, RolloutReconcileError> {
+    if !bounded_line(&input.attempt_id, MAX_ROLLOUT_TEXT_BYTES) {
+        return Err(RolloutReconcileError::InvalidInput("attempt_id"));
+    }
+    if !bounded_line(&input.cleanup_attempt_key, MAX_ROLLOUT_TEXT_BYTES) {
+        return Err(RolloutReconcileError::InvalidInput("cleanup_attempt_key"));
+    }
+
+    if input.failed_attempts >= policy.max_attempts {
+        return Ok(FinalizerCleanupDecision::EscalateStuck {
+            attempt_id: input.attempt_id.clone(),
+            key: input.key,
+            attempts: input.failed_attempts,
+            reason: format!(
+                "exhausted {}/{} cleanup attempts for {}",
+                input.failed_attempts,
+                policy.max_attempts,
+                input.key.as_str()
+            ),
+        });
+    }
+
+    let delay_ms = finalizer_backoff_ms(policy, input.failed_attempts);
+    let retry_at_ms = input.last_attempt_ms.saturating_add(delay_ms);
+    if input.now_ms < retry_at_ms
+        && input.commit_observation.is_none()
+        && input.terminal_observation.is_none()
+    {
+        return Ok(FinalizerCleanupDecision::WaitBackoff {
+            attempt_id: input.attempt_id.clone(),
+            key: input.key,
+            delay_ms,
+            retry_at_ms,
+        });
+    }
+
+    let key_bytes = input.key.as_str().as_bytes();
+    let failed_bytes = input.failed_attempts.to_le_bytes();
+    let max_attempts_bytes = policy.max_attempts.to_le_bytes();
+    let max_backoff_bytes = policy.max_backoff_ms.to_le_bytes();
+
+    let desired_state_identity = derive_rollout_identity(
+        FINALIZER_DESIRED_DOMAIN,
+        &[input.attempt_id.as_bytes(), key_bytes],
+    )?;
+    let policy_identity = derive_rollout_identity(
+        FINALIZER_POLICY_DOMAIN,
+        &[&max_attempts_bytes, &max_backoff_bytes],
+    )?;
+    let subject = derive_rollout_identity(
+        FINALIZER_SCOPE_DOMAIN,
+        &[b"attempt", input.attempt_id.as_bytes()],
+    )?;
+    let op_input = derive_rollout_identity(FINALIZER_SCOPE_DOMAIN, &[key_bytes, &failed_bytes])?;
+    let effect_scope = derive_rollout_identity(
+        FINALIZER_SCOPE_DOMAIN,
+        &[b"finalizer", input.attempt_id.as_bytes(), key_bytes],
+    )?;
+    let attempt_identity = derive_rollout_identity(
+        FINALIZER_ATTEMPT_DOMAIN,
+        &[
+            input.attempt_id.as_bytes(),
+            key_bytes,
+            input.cleanup_attempt_key.as_bytes(),
+        ],
+    )?;
+    let predecessor_content_identity = derive_rollout_identity(
+        FINALIZER_CONTENT_DOMAIN,
+        &[
+            b"pending",
+            input.attempt_id.as_bytes(),
+            key_bytes,
+            &failed_bytes,
+        ],
+    )?;
+    let successor_content_identity = derive_rollout_identity(
+        FINALIZER_CONTENT_DOMAIN,
+        &[
+            b"reserved",
+            input.attempt_id.as_bytes(),
+            key_bytes,
+            input.cleanup_attempt_key.as_bytes(),
+        ],
+    )?;
+
+    let one = Bound::new(1)?;
+    let limits = Limits::new(one, one);
+    let draft = OperationDraft::new(
+        subject,
+        op_input,
+        Generation::observed(u64::from(input.failed_attempts).saturating_add(1)),
+        effect_scope,
+    );
+    let planning_input = PlanningInput::new(
+        Revision::observed(input.observed_revision),
+        desired_state_identity,
+        policy_identity,
+        Vec::new(),
+        alloc::vec![draft],
+    );
+    let plan = build_plan(&KilnBlake3Deriver, limits, planning_input)?;
+    let current_facts = CurrentFacts::new(
+        Revision::observed(input.current_revision),
+        desired_state_identity,
+        policy_identity,
+        Vec::new(),
+    );
+    let publication_intent = plan_publication(&plan, &current_facts, successor_content_identity)?;
+    let operation = plan
+        .operations()
+        .first()
+        .ok_or(RolloutReconcileError::Core(CoreError::EmptyPlan))?;
+    let reservation = reserve_attempt(&plan, operation.idempotency_identity(), attempt_identity)?;
+    let binding = PersistenceBinding::new(
+        publication_intent,
+        reservation,
+        predecessor_content_identity,
+    )?;
+
+    if let Some(commit_obs) = input.commit_observation {
+        let mut persistence = classify_commit(binding, commit_obs);
+        if persistence.quarantine() != QuarantineStatus::Clear
+            && let Some(read_back) = input.read_back_observation
+        {
+            persistence = reconcile_read_back(persistence, read_back)?;
+        }
+        if persistence.quarantine() != QuarantineStatus::Clear {
+            return Ok(FinalizerCleanupDecision::ReconcileOnly {
+                persistence,
+                reopen_intent: persistence.reopen_intent(),
+            });
+        }
+        if persistence.state() == PersistenceState::NotPublished {
+            return Ok(FinalizerCleanupDecision::RepublishRequired { persistence });
+        }
+        let published = admit_published(persistence, reservation)?;
+        let terminal_obs = match input.terminal_observation.as_ref() {
+            Some(RolloutEffectAck::Succeeded { receipt }) => {
+                if !bounded_line(receipt, MAX_ROLLOUT_TEXT_BYTES) {
+                    return Err(RolloutReconcileError::InvalidInput("receipt"));
+                }
+                let receipt_id = derive_rollout_identity(
+                    FINALIZER_RECEIPT_DOMAIN,
+                    &[input.attempt_id.as_bytes(), key_bytes, receipt.as_bytes()],
+                )?;
+                Some(TerminalObservation::new(
+                    reservation.plan_identity(),
+                    reservation.operation_identity(),
+                    reservation.attempt_identity(),
+                    EffectTerminal::Succeeded(receipt_id),
+                ))
+            }
+            Some(RolloutEffectAck::Failed { receipt }) => {
+                if !bounded_line(receipt, MAX_ROLLOUT_TEXT_BYTES) {
+                    return Err(RolloutReconcileError::InvalidInput("receipt"));
+                }
+                let receipt_id = derive_rollout_identity(
+                    FINALIZER_RECEIPT_DOMAIN,
+                    &[input.attempt_id.as_bytes(), key_bytes, receipt.as_bytes()],
+                )?;
+                Some(TerminalObservation::new(
+                    reservation.plan_identity(),
+                    reservation.operation_identity(),
+                    reservation.attempt_identity(),
+                    EffectTerminal::Failed(receipt_id),
+                ))
+            }
+            Some(RolloutEffectAck::Unknown) | None => None,
+        };
+        return match recover_attempt(reservation, terminal_obs) {
+            RecoveryDecision::Terminal(terminal) => Ok(FinalizerCleanupDecision::Settled {
+                published,
+                terminal,
+            }),
+            RecoveryDecision::PendingUnobserved => Ok(FinalizerCleanupDecision::ReconcileOnly {
+                persistence,
+                reopen_intent: None,
+            }),
+        };
+    }
+
+    let attempt_number = input.failed_attempts.saturating_add(1);
+    match &input.reservation_state {
+        RolloutReservationState::Missing => {
+            let _ = admit_dispatch(
+                &plan,
+                &current_facts,
+                reservation,
+                ReservationObservation::Missing,
+            );
+            Ok(FinalizerCleanupDecision::ReserveBeforeCleanup {
+                plan,
+                publication_intent,
+                reservation,
+                binding,
+                attempt_number,
+            })
+        }
+        RolloutReservationState::ConfirmedCurrent => {
+            let dispatch = admit_dispatch(
+                &plan,
+                &current_facts,
+                reservation,
+                ReservationObservation::Durable(reservation),
+            )?;
+            Ok(FinalizerCleanupDecision::ExecuteCleanup {
+                plan,
+                reservation,
+                binding,
+                dispatch,
+                attempt_number,
+            })
+        }
+        RolloutReservationState::ForeignAttempt {
+            foreign_attempt_key,
+        } => {
+            if !bounded_line(foreign_attempt_key, MAX_ROLLOUT_TEXT_BYTES) {
+                return Err(RolloutReconcileError::InvalidInput("foreign_attempt_key"));
+            }
+            let foreign_id = derive_rollout_identity(
+                FINALIZER_ATTEMPT_DOMAIN,
+                &[
+                    input.attempt_id.as_bytes(),
+                    key_bytes,
+                    foreign_attempt_key.as_bytes(),
+                ],
+            )?;
+            let foreign_res = reserve_attempt(&plan, operation.idempotency_identity(), foreign_id)?;
+            let dispatch = admit_dispatch(
+                &plan,
+                &current_facts,
+                reservation,
+                ReservationObservation::Foreign(foreign_res),
+            )?;
+            Ok(FinalizerCleanupDecision::ExecuteCleanup {
+                plan,
+                reservation,
+                binding,
+                dispatch,
+                attempt_number,
+            })
+        }
+    }
+}
+
+/// Host node with explicit prerequisite rollout ordering edges.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RolloutWaveNode {
+    pub machine: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+/// Deterministic validation failure for dependency-ordered rollout waves.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutWaveError {
+    GraphTooLarge,
+    TooManyDependencies { machine: String },
+    InvalidHost { machine: String },
+    DuplicateHost { machine: String },
+    UnknownDependency { machine: String, dependency: String },
+    CyclicDependency { hosts: Vec<String> },
+}
+
+impl fmt::Display for RolloutWaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GraphTooLarge => write!(
+                f,
+                "rollout wave graph exceeds {MAX_ROLLOUT_WAVE_HOSTS} hosts"
+            ),
+            Self::TooManyDependencies { machine } => write!(
+                f,
+                "rollout host {machine} exceeds {MAX_ROLLOUT_HOST_DEPS} dependencies"
+            ),
+            Self::InvalidHost { machine } => write!(f, "invalid rollout host label: {machine:?}"),
+            Self::DuplicateHost { machine } => write!(f, "duplicate rollout host: {machine}"),
+            Self::UnknownDependency {
+                machine,
+                dependency,
+            } => write!(
+                f,
+                "rollout host {machine} depends on unknown host {dependency}"
+            ),
+            Self::CyclicDependency { hosts } => {
+                write!(f, "cyclic rollout dependency across hosts: {hosts:?}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for RolloutWaveError {}
+
+/// Ordered rollout waves plus the next bounded [`DriftReconcilePlan`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OrderedRolloutWavePlan {
+    pub waves: Vec<Vec<String>>,
+    pub blocked_hosts: Vec<String>,
+    pub next_plan: DriftReconcilePlan,
+}
+
+// r[impl kiln.eco.core.execution_graph.cycle]
+/// Compute deterministic topological rollout waves from host ordering edges,
+/// failing closed on cycles, duplicates, unknown dependencies, or graph bounds
+/// without emitting partial waves.
+///
+/// # Errors
+/// Returns [`RolloutWaveError`] if validation or cycle detection fails.
+pub fn compute_rollout_waves(
+    nodes: &[RolloutWaveNode],
+) -> Result<Vec<Vec<String>>, RolloutWaveError> {
+    if nodes.len() > MAX_ROLLOUT_WAVE_HOSTS {
+        return Err(RolloutWaveError::GraphTooLarge);
+    }
+
+    let mut deps_by_host: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for node in nodes {
+        if !bounded_line(&node.machine, MAX_ROLLOUT_TEXT_BYTES) {
+            return Err(RolloutWaveError::InvalidHost {
+                machine: node.machine.clone(),
+            });
+        }
+        if node.depends_on.len() > MAX_ROLLOUT_HOST_DEPS {
+            return Err(RolloutWaveError::TooManyDependencies {
+                machine: node.machine.clone(),
+            });
+        }
+        if deps_by_host.contains_key(&node.machine) {
+            return Err(RolloutWaveError::DuplicateHost {
+                machine: node.machine.clone(),
+            });
+        }
+        let mut dep_set = BTreeSet::new();
+        for dep in &node.depends_on {
+            if !bounded_line(dep, MAX_ROLLOUT_TEXT_BYTES) {
+                return Err(RolloutWaveError::InvalidHost {
+                    machine: dep.clone(),
+                });
+            }
+            dep_set.insert(dep.clone());
+        }
+        deps_by_host.insert(node.machine.clone(), dep_set);
+    }
+
+    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
+    for (host, deps) in &deps_by_host {
+        in_degree.insert(host.clone(), deps.len());
+        for dep in deps {
+            if !deps_by_host.contains_key(dep) {
+                return Err(RolloutWaveError::UnknownDependency {
+                    machine: host.clone(),
+                    dependency: dep.clone(),
+                });
+            }
+            if dep == host {
+                return Err(RolloutWaveError::CyclicDependency {
+                    hosts: alloc::vec![host.clone()],
+                });
+            }
+            dependents
+                .entry(dep.clone())
+                .or_default()
+                .push(host.clone());
+        }
+    }
+
+    let mut waves: Vec<Vec<String>> = Vec::new();
+    let mut scheduled: usize = 0;
+
+    loop {
+        let ready: Vec<String> = in_degree
+            .iter()
+            .filter(|&(_, deg)| *deg == 0)
+            .map(|(host, _)| host.clone())
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        for host in &ready {
+            in_degree.remove(host);
+            if let Some(children) = dependents.get(host) {
+                for child in children {
+                    if let Some(deg) = in_degree.get_mut(child) {
+                        *deg = deg.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        scheduled = scheduled.saturating_add(ready.len());
+        waves.push(ready);
+    }
+
+    if scheduled != deps_by_host.len() {
+        let cycle_hosts: Vec<String> = in_degree.keys().cloned().collect();
+        return Err(RolloutWaveError::CyclicDependency { hosts: cycle_hosts });
+    }
+
+    Ok(waves)
+}
+
+// r[impl kiln.eco.core.execution_graph.waves]
+/// Plan the next bounded rolling deployment wave while enforcing host ordering
+/// edges, concurrency caps, `FleetDisruptionBudget` quorum, and halt-on-degraded gates.
+///
+/// A drifted host is held in `blocked_hosts` until every host in its `depends_on`
+/// list is classified `InSync`.
+///
+/// # Errors
+/// Returns [`RolloutWaveError`] if the dependency topology is invalid or cyclic.
+pub fn plan_ordered_rollout_waves(
+    nodes: &[RolloutWaveNode],
+    hosts: &[HostReconcileInput],
+    budgets: &[FleetDisruptionBudget],
+    policy: &RolloutPolicy,
+    now_ms: u64,
+) -> Result<OrderedRolloutWavePlan, RolloutWaveError> {
+    let waves = compute_rollout_waves(nodes)?;
+    let dep_map: BTreeMap<&str, Vec<&str>> = nodes
+        .iter()
+        .map(|node| {
+            (
+                node.machine.as_str(),
+                node.depends_on.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+
+    let baseline = plan_drift_reconcile(hosts, budgets, policy, now_ms);
+    if policy.halt_on_any_degraded && !baseline.degraded_hosts.is_empty() {
+        return Ok(OrderedRolloutWavePlan {
+            waves,
+            blocked_hosts: Vec::new(),
+            next_plan: baseline,
+        });
+    }
+
+    let in_sync_set: BTreeSet<&str> = baseline.in_sync_hosts.iter().map(String::as_str).collect();
+    let drifted_set: BTreeSet<&str> = baseline.drifted_hosts.iter().map(String::as_str).collect();
+
+    let mut blocked_set: BTreeSet<String> = BTreeSet::new();
+    for host in &baseline.drifted_hosts {
+        if let Some(deps) = dep_map.get(host.as_str())
+            && deps.iter().any(|dep| !in_sync_set.contains(dep))
+        {
+            blocked_set.insert(host.clone());
+        }
+    }
+
+    let gated_hosts: Vec<HostReconcileInput> = hosts
+        .iter()
+        .map(|host| {
+            if blocked_set.contains(&host.machine) && drifted_set.contains(host.machine.as_str()) {
+                let mut masked = host.clone();
+                masked.spec = None;
+                masked
+            } else {
+                host.clone()
+            }
+        })
+        .collect();
+
+    let mut next_plan = plan_drift_reconcile(&gated_hosts, budgets, policy, now_ms);
+    next_plan.in_sync_hosts = baseline.in_sync_hosts;
+    next_plan.drifted_hosts = baseline.drifted_hosts;
+    next_plan.degraded_hosts = baseline.degraded_hosts;
+    next_plan.unknown_hosts = baseline.unknown_hosts;
+
+    Ok(OrderedRolloutWavePlan {
+        waves,
+        blocked_hosts: blocked_set.into_iter().collect(),
+        next_plan,
+    })
+}
+
 #[cfg(test)]
 #[path = "reconciler_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod phase2_tests {
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    use super::*;
+    use crate::fleet::drift::{ConditionStatus, MachineCondition, MachineConditionKind};
+
+    const TEST_NOW_MS: u64 = 1_800_000_000_000;
+
+    fn make_drifted(machine: &str) -> HostReconcileInput {
+        HostReconcileInput {
+            machine: machine.to_string(),
+            spec: Some(MachineSpec {
+                machine: machine.to_string(),
+                target_rev: "rev-2".to_string(),
+                target_flake_ref: alloc::format!("github:OnixResearch/onix-core#{machine}"),
+                spec_generation: 2,
+                updated_ms: TEST_NOW_MS.saturating_sub(5_000),
+            }),
+            status: Some(MachineObservedStatus {
+                machine: machine.to_string(),
+                observed_rev: Some("rev-1".to_string()),
+                observed_generation: 1,
+                system_path: None,
+                conditions: vec![MachineCondition {
+                    kind: MachineConditionKind::Ready,
+                    status: ConditionStatus::True,
+                    observed_generation: 1,
+                    reason: "ready".to_string(),
+                    updated_ms: TEST_NOW_MS.saturating_sub(1_000),
+                }],
+                reported_ms: TEST_NOW_MS,
+            }),
+            cordon: None,
+            active_attempts: 0,
+            system_claim_held: false,
+        }
+    }
+
+    fn make_in_sync(machine: &str) -> HostReconcileInput {
+        HostReconcileInput {
+            machine: machine.to_string(),
+            spec: Some(MachineSpec {
+                machine: machine.to_string(),
+                target_rev: "rev-2".to_string(),
+                target_flake_ref: alloc::format!("github:OnixResearch/onix-core#{machine}"),
+                spec_generation: 2,
+                updated_ms: TEST_NOW_MS.saturating_sub(5_000),
+            }),
+            status: Some(MachineObservedStatus {
+                machine: machine.to_string(),
+                observed_rev: Some("rev-2".to_string()),
+                observed_generation: 2,
+                system_path: None,
+                conditions: vec![MachineCondition {
+                    kind: MachineConditionKind::Ready,
+                    status: ConditionStatus::True,
+                    observed_generation: 2,
+                    reason: "ready".to_string(),
+                    updated_ms: TEST_NOW_MS.saturating_sub(1_000),
+                }],
+                reported_ms: TEST_NOW_MS,
+            }),
+            cordon: None,
+            active_attempts: 0,
+            system_claim_held: false,
+        }
+    }
+
+    #[test]
+    fn check_rollout_freshness_detects_revision_desired_and_policy_drift()
+    -> Result<(), RolloutReconcileError> {
+        let planned = plan_reserve_before_deploy(&RolloutReserveInput {
+            machine: "aspen1".to_string(),
+            target_rev: "rev-new".to_string(),
+            target_flake_ref: "github:OnixResearch/onix-core#aspen1".to_string(),
+            spec_generation: 5,
+            observed_revision: 10,
+            current_revision: 10,
+            prior_rev: "rev-old".to_string(),
+            attempt_key: "attempt-1".to_string(),
+            reservation_state: RolloutReservationState::Missing,
+        })?;
+
+        assert_eq!(
+            check_rollout_freshness(
+                &planned.plan,
+                10,
+                planned.desired_state_identity,
+                planned.policy_identity,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_rollout_freshness(
+                &planned.plan,
+                11,
+                planned.desired_state_identity,
+                planned.policy_identity,
+            ),
+            Err(FreshnessError::Revision)
+        );
+        assert_eq!(
+            check_rollout_freshness(
+                &planned.plan,
+                10,
+                planned.policy_identity,
+                planned.policy_identity,
+            ),
+            Err(FreshnessError::DesiredState)
+        );
+        assert_eq!(
+            check_rollout_freshness(
+                &planned.plan,
+                10,
+                planned.desired_state_identity,
+                planned.desired_state_identity,
+            ),
+            Err(FreshnessError::Policy)
+        );
+        Ok(())
+    }
+
+    // r[verify kiln.eco.core.reconciliation.backoff]
+    #[test]
+    fn finalizer_cleanup_transition_bounds_backoff_handles_uncertain_and_escalates()
+    -> Result<(), RolloutReconcileError> {
+        let policy = FinalizerBackoffPolicy::default();
+
+        // 1. After 2 failures, delay is 10_000ms (capped <= DEFAULT_CLEANUP_MAX_BACKOFF_MS).
+        let wait_input = FinalizerCleanupInput {
+            attempt_id: "att-42".to_string(),
+            key: FinalizerKey::ClaimReleased,
+            failed_attempts: 2,
+            last_attempt_ms: TEST_NOW_MS.saturating_sub(4_000),
+            now_ms: TEST_NOW_MS,
+            observed_revision: 7,
+            current_revision: 7,
+            cleanup_attempt_key: "cleanup-3".to_string(),
+            reservation_state: RolloutReservationState::Missing,
+            commit_observation: None,
+            read_back_observation: None,
+            terminal_observation: None,
+        };
+        let wait_decision = plan_finalizer_cleanup_transition(&wait_input, &policy)?;
+        assert_eq!(
+            wait_decision,
+            FinalizerCleanupDecision::WaitBackoff {
+                attempt_id: "att-42".to_string(),
+                key: FinalizerKey::ClaimReleased,
+                delay_ms: 10_000,
+                retry_at_ms: TEST_NOW_MS.saturating_add(6_000),
+            }
+        );
+
+        // 2. Once backoff elapses, missing reservation requires ReserveBeforeCleanup, then ConfirmedCurrent executes.
+        let mut ready_input = wait_input.clone();
+        ready_input.now_ms = TEST_NOW_MS.saturating_add(6_000);
+        let reserved = plan_finalizer_cleanup_transition(&ready_input, &policy)?;
+        let binding = match reserved {
+            FinalizerCleanupDecision::ReserveBeforeCleanup {
+                binding,
+                attempt_number,
+                ..
+            } => {
+                assert_eq!(attempt_number, 3);
+                binding
+            }
+            other => {
+                assert_eq!(format!("{other:?}"), "ReserveBeforeCleanup");
+                return Err(RolloutReconcileError::InvalidInput("unexpected"));
+            }
+        };
+
+        ready_input.reservation_state = RolloutReservationState::ConfirmedCurrent;
+        let exec = plan_finalizer_cleanup_transition(&ready_input, &policy)?;
+        assert!(matches!(
+            exec,
+            FinalizerCleanupDecision::ExecuteCleanup {
+                attempt_number: 3,
+                ..
+            }
+        ));
+
+        // 3. Uncertain commit enters ReconcileOnly without issuing duplicate cleanup.
+        ready_input.commit_observation = Some(CommitObservation::OutcomeUnknown);
+        let uncertain = plan_finalizer_cleanup_transition(&ready_input, &policy)?;
+        assert!(matches!(
+            uncertain,
+            FinalizerCleanupDecision::ReconcileOnly {
+                reopen_intent: Some(_),
+                ..
+            }
+        ));
+
+        // 4. Applied commit + Succeeded receipt settles cleanly.
+        ready_input.commit_observation = Some(CommitObservation::Applied(binding));
+        ready_input.terminal_observation = Some(RolloutEffectAck::Succeeded {
+            receipt: "claim-released-ok".to_string(),
+        });
+        let settled = plan_finalizer_cleanup_transition(&ready_input, &policy)?;
+        assert!(matches!(
+            settled,
+            FinalizerCleanupDecision::Settled {
+                terminal: EffectTerminal::Succeeded(_),
+                ..
+            }
+        ));
+
+        // 5. High failure count still caps delay at DEFAULT_CLEANUP_MAX_BACKOFF_MS (300_000 ms).
+        let high_cap_policy = FinalizerBackoffPolicy {
+            max_attempts: 20,
+            ..FinalizerBackoffPolicy::default()
+        };
+        assert_eq!(
+            finalizer_backoff_ms(&high_cap_policy, 12),
+            DEFAULT_CLEANUP_MAX_BACKOFF_MS
+        );
+
+        // 6. Reaching DEFAULT_MAX_CLEANUP_ATTEMPTS escalates to stuck immediately.
+        let mut cap_input = wait_input;
+        cap_input.failed_attempts = DEFAULT_MAX_CLEANUP_ATTEMPTS;
+        let escalated = plan_finalizer_cleanup_transition(&cap_input, &policy)?;
+        assert!(matches!(
+            escalated,
+            FinalizerCleanupDecision::EscalateStuck {
+                attempts,
+                ..
+            } if attempts == DEFAULT_MAX_CLEANUP_ATTEMPTS
+        ));
+        Ok(())
+    }
+
+    // r[verify kiln.eco.core.execution_graph.cycle]
+    // r[verify kiln.eco.core.execution_graph.waves]
+    #[test]
+    fn ordered_rollout_waves_reject_cycles_and_enforce_edges_concurrency_and_degraded_halt()
+    -> Result<(), RolloutWaveError> {
+        // Negative: cycle A -> B -> A fails closed with zero partial waves.
+        let cyclic = vec![
+            RolloutWaveNode {
+                machine: "aspen1".to_string(),
+                depends_on: vec!["aspen3".to_string()],
+            },
+            RolloutWaveNode {
+                machine: "aspen3".to_string(),
+                depends_on: vec!["aspen1".to_string()],
+            },
+        ];
+        assert_eq!(
+            compute_rollout_waves(&cyclic),
+            Err(RolloutWaveError::CyclicDependency {
+                hosts: vec!["aspen1".to_string(), "aspen3".to_string()],
+            })
+        );
+
+        // Negative: unknown dependency fails closed.
+        let unknown_dep = vec![RolloutWaveNode {
+            machine: "aspen1".to_string(),
+            depends_on: vec!["ghost-host".to_string()],
+        }];
+        assert_eq!(
+            compute_rollout_waves(&unknown_dep),
+            Err(RolloutWaveError::UnknownDependency {
+                machine: "aspen1".to_string(),
+                dependency: "ghost-host".to_string(),
+            })
+        );
+
+        // Positive: 4 drifted hosts with ordering edges + max_concurrent_rollouts = 1.
+        let dag = vec![
+            RolloutWaveNode {
+                machine: "canary".to_string(),
+                depends_on: vec![],
+            },
+            RolloutWaveNode {
+                machine: "aspen1".to_string(),
+                depends_on: vec!["canary".to_string()],
+            },
+            RolloutWaveNode {
+                machine: "aspen3".to_string(),
+                depends_on: vec!["canary".to_string()],
+            },
+            RolloutWaveNode {
+                machine: "desktop".to_string(),
+                depends_on: vec!["aspen1".to_string(), "aspen3".to_string()],
+            },
+        ];
+        let hosts = vec![
+            make_drifted("desktop"),
+            make_drifted("aspen3"),
+            make_drifted("aspen1"),
+            make_drifted("canary"),
+        ];
+        let policy = RolloutPolicy::default();
+        let wave1 = plan_ordered_rollout_waves(&dag, &hosts, &[], &policy, TEST_NOW_MS)?;
+        assert_eq!(
+            wave1.waves,
+            vec![
+                vec!["canary".to_string()],
+                vec!["aspen1".to_string(), "aspen3".to_string()],
+                vec!["desktop".to_string()],
+            ]
+        );
+        assert_eq!(
+            wave1.blocked_hosts,
+            vec![
+                "aspen1".to_string(),
+                "aspen3".to_string(),
+                "desktop".to_string(),
+            ]
+        );
+        assert_eq!(
+            wave1.next_plan.actions,
+            vec![DriftReconcileAction::AcquireDeployClaim {
+                machine: "canary".to_string(),
+                target_rev: "rev-2".to_string(),
+                spec_generation: 2,
+            }]
+        );
+
+        // Once canary is InSync, aspen1 and aspen3 unblock, and max_concurrent_rollouts=1 schedules only aspen1.
+        let hosts_wave2 = vec![
+            make_drifted("desktop"),
+            make_drifted("aspen3"),
+            make_drifted("aspen1"),
+            make_in_sync("canary"),
+        ];
+        let wave2 = plan_ordered_rollout_waves(&dag, &hosts_wave2, &[], &policy, TEST_NOW_MS)?;
+        assert_eq!(wave2.blocked_hosts, vec!["desktop".to_string()]);
+        assert_eq!(
+            wave2.next_plan.actions,
+            vec![DriftReconcileAction::AcquireDeployClaim {
+                machine: "aspen1".to_string(),
+                target_rev: "rev-2".to_string(),
+                spec_generation: 2,
+            }]
+        );
+
+        // Any degraded host halts subsequent waves immediately.
+        let mut degraded_canary = make_in_sync("canary");
+        if let Some(status) = degraded_canary.status.as_mut() {
+            status.conditions.push(MachineCondition {
+                kind: MachineConditionKind::Degraded,
+                status: ConditionStatus::True,
+                observed_generation: 2,
+                reason: "deploy-guard-failed".to_string(),
+                updated_ms: TEST_NOW_MS,
+            });
+        }
+        let hosts_degraded = vec![
+            make_drifted("desktop"),
+            make_drifted("aspen3"),
+            make_drifted("aspen1"),
+            degraded_canary,
+        ];
+        let halted = plan_ordered_rollout_waves(&dag, &hosts_degraded, &[], &policy, TEST_NOW_MS)?;
+        assert_eq!(
+            halted.next_plan.actions,
+            vec![DriftReconcileAction::HaltRollout {
+                reason: RolloutHaltReason::DegradedHosts {
+                    hosts: vec!["canary".to_string()],
+                },
+            }]
+        );
+        Ok(())
+    }
+}

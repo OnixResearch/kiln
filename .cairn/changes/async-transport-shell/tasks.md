@@ -6,7 +6,7 @@
 
 ## Phase 2: Migrate the Five HTTP Server Loops
 
-- [ ] [serial] Migrate `crates/kiln-fleet/src/server.rs` onto `kiln-http-shell` async mode and wire `/v1/watch` SSE to `WatchHub` without changing `kiln-core` (`no_std + alloc`). r[kiln.transport.async.hyper_shell] r[kiln.transport.async.core_sync]
+- [x] [serial] Migrate `crates/kiln-fleet/src/server.rs` onto `kiln-http-shell` async mode and wire `/v1/watch` SSE to `WatchHub` without changing `kiln-core` (`no_std + alloc`). r[kiln.transport.async.hyper_shell] r[kiln.transport.async.core_sync]
 - [ ] [serial] Migrate `crates/kiln-web-service/src/server.rs` (removing `ACCEPT_INTERVAL` polling and 64-stream `MAX_SSE_CONNECTIONS`) and `crates/kiln-web-service/src/preview/service.rs` onto `kiln-http-shell` async mode. r[kiln.transport.async.hyper_shell] r[kiln.transport.async.watch_fanout]
 - [ ] [parallel] Migrate `crates/kiln-hosted` HTTP bridge/service listener onto `kiln-http-shell` async mode while preserving existing `iroh` QUIC `transport.rs` invariants. r[kiln.transport.async.hyper_shell]
 

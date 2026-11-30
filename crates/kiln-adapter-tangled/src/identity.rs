@@ -1,11 +1,12 @@
 //! Tangled and AT Protocol identifier syntax. Pure; no resolution.
 
+use kiln_forge_shell::webhook;
 use serde::{Deserialize, Serialize};
 
 /// AT Protocol DIDs are at most 2 KiB.
 pub const MAX_DID_BYTES: usize = 2048;
 /// Kiln accepts at most this many bytes of a Git reference name.
-pub const MAX_REFERENCE_BYTES: usize = 1024;
+pub const MAX_REFERENCE_BYTES: usize = webhook::MAX_REFERENCE_BYTES;
 /// AT Protocol record keys are at most 512 bytes.
 pub const MAX_RECORD_KEY_BYTES: usize = 512;
 /// Knots accept pipeline ids up to 256 bytes (`knot-atproto` `MAX_PIPELINE_ID_LEN`).
@@ -119,11 +120,8 @@ impl ObjectId {
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         let length_ok = matches!(value.len(), SHA1_HEX_CHARS | SHA256_HEX_CHARS);
-        (length_ok
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-        .then(|| Self(value.to_string()))
+        (length_ok && value.bytes().all(|byte| webhook::hex_digit(byte).is_some()))
+            .then(|| Self(value.to_string()))
     }
 
     #[must_use]
@@ -162,20 +160,7 @@ impl From<ObjectId> for String {
 /// A Git reference name accepted by `git check-ref-format`, bounded.
 #[must_use]
 pub fn valid_reference(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_REFERENCE_BYTES
-        && !value.ends_with('.')
-        && !value.ends_with('/')
-        && !value.contains("..")
-        && !value.contains("@{")
-        && !value.bytes().any(|byte| {
-            byte <= b' '
-                || byte == 127
-                || matches!(byte, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
-        })
-        && value
-            .split('/')
-            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+    webhook::valid_branch_reference(value)
 }
 
 /// Branch name of a full `refs/heads/` reference.

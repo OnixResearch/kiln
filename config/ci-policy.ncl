@@ -10,6 +10,19 @@ let MaxEffectTimeoutSecs = 14400 in
 let MaxAttrPathBytes = 256 in
 let MaxLockNameBytes = 64 in
 
+let make_quantity_record = fun meaning dimension unit character raw =>
+  {
+    specification = {
+      meaning = meaning,
+      dimension = dimension,
+      unit = unit,
+      character = character,
+    },
+    value = raw,
+    non_negative = true,
+  }
+in
+
 let QuantityInteger = fun meaning dimension unit character allow_zero =>
   std.contract.custom (fun label value =>
     if !std.is_number value || !std.number.is_integer value then
@@ -21,18 +34,7 @@ let QuantityInteger = fun meaning dimension unit character allow_zero =>
       |> std.contract.label.with_message "%{meaning}: expected a %{if allow_zero then "non-negative" else "positive"} integer %{unit}"
       |> std.contract.blame
     else
-      let raw = value in
-      let quantity_record = {
-        specification = {
-          meaning = meaning,
-          dimension = dimension,
-          unit = unit,
-          character = character,
-        },
-        value = raw,
-        non_negative = true,
-      }
-      in
+      let quantity_record = make_quantity_record meaning dimension unit character value in
       let checked = std.contract.apply Quantity.QuantityValue label quantity_record in
       'Ok checked.value
   )
@@ -45,6 +47,11 @@ in
 let BoundedEffectTimeoutSeconds =
   std.contract.custom (fun label value =>
     let checked = std.contract.apply (PositiveSeconds "effect execution timeout") label value in
+    let current_q = make_quantity_record "effect execution timeout" "time" "second" "difference" checked in
+    let min_q = make_quantity_record "effect execution timeout" "time" "second" "difference" MinEffectTimeoutSecs in
+    let max_q = make_quantity_record "effect execution timeout" "time" "second" "difference" MaxEffectTimeoutSecs in
+    let _cmp_min = std.contract.apply Quantity.Comparison label { left = current_q, right = min_q } in
+    let _cmp_max = std.contract.apply Quantity.Comparison label { left = current_q, right = max_q } in
     if checked < MinEffectTimeoutSecs || checked > MaxEffectTimeoutSecs then
       label
       |> std.contract.label.with_message "effect timeout_secs must fall within %{std.string.from_number MinEffectTimeoutSecs}..=%{std.string.from_number MaxEffectTimeoutSecs}"
@@ -167,6 +174,41 @@ let EffectSpec = {
 }
 in
 
+let ValidEffectsDag =
+  std.contract.custom (fun label value =>
+    let checked = std.contract.apply (BoundedArray MaxEffectsPerRepo EffectSpec) label value in
+    let names = std.array.map (fun eff => eff.name) checked in
+    let unique_names =
+      std.array.all
+        (fun name => std.array.length (std.array.filter (fun other => name == other) names) == 1)
+        names
+    in
+    let valid_deps =
+      std.array.all
+        (fun eff =>
+          std.array.all
+            (fun dep =>
+              dep != eff.name
+              && std.array.elem dep names
+              && std.array.length (std.array.filter (fun other => dep == other) eff.depends_on) == 1
+            )
+            eff.depends_on
+        )
+        checked
+    in
+    if !unique_names then
+      label
+      |> std.contract.label.with_message "effect names must be unique within a repository policy"
+      |> std.contract.blame
+    else if !valid_deps then
+      label
+      |> std.contract.label.with_message "effect depends_on must reference unique existing non-self effects"
+      |> std.contract.blame
+    else
+      'Ok checked
+  )
+in
+
 let CiRepoPolicy = {
   schema_version | std.contract.from_predicate (fun v => v == SchemaVersion),
   repository | Repository,
@@ -179,7 +221,7 @@ let CiRepoPolicy = {
   effects_on_pull_requests | Bool | default = false,
   trusted_associations | Array NonEmptyString | default = ["OWNER", "MEMBER"],
   id_token_audiences | Array NonEmptyString | default = [],
-  effects | BoundedArray MaxEffectsPerRepo EffectSpec | default = [],
+  effects | ValidEffectsDag | default = [],
 }
 in
 

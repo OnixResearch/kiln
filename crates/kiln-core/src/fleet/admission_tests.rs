@@ -49,7 +49,9 @@ fn rejects_stale_cas_with_409_and_current_rv() {
         disruption_candidate: None,
         target_machine_degraded: false,
     };
-    let err = admit_mutation(&req, &ctx).err().unwrap_or_else(|| unreachable!());
+    let err = admit_mutation(&req, &ctx)
+        .err()
+        .unwrap_or_else(|| unreachable!());
     assert_eq!(err.code, "fleet_resource_version_conflict");
     assert_eq!(err.http_status, 409);
     assert_eq!(err.current_resource_version, 42);

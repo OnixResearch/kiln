@@ -415,7 +415,21 @@ fn status_publisher_signs_deliveries_and_reports_uncertainty() {
         err(publisher.publish(&delivery())),
         PortFailure::Retryable(_)
     ));
-    assert!(HttpStatusPublisher::new("http://status.example.com", secret, 1000).is_err());
+    let mut bad_header = delivery();
+    bad_header.pipeline_id = "kiln-0123\r\nX-Injected: 1".into();
+    assert!(matches!(
+        err(publisher.publish(&bad_header)),
+        PortFailure::Domain(_)
+    ));
+    for bad_endpoint in [
+        "http://status.example.com",
+        "https://",
+        "https://:443/status",
+        "https://status.example.com/bad path",
+    ] {
+        assert!(HttpStatusPublisher::new(bad_endpoint, secret.clone(), 1000).is_err());
+    }
+    assert!(HttpStatusPublisher::new("https://status.example.com/status", secret, 1000).is_ok());
 }
 
 #[test]

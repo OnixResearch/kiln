@@ -13,14 +13,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use kiln_core::types::ContentId;
+use kiln_forge_shell::webhook;
 use kiln_provider_api::PortResult;
 
 use crate::auth::webhook_signature;
 use crate::error::{domain, infrastructure, retryable, unknown};
+use crate::identity::MAX_PIPELINE_ID_BYTES;
 use crate::nsid;
 
 /// Secrets longer than this are refused.
-pub const MAXIMUM_SECRET_BYTES: usize = 4096;
+pub const MAXIMUM_SECRET_BYTES: usize = kiln_forge_shell::MAX_SECRET_BYTES;
 /// Response bytes read from the status endpoint.
 const MAXIMUM_RESPONSE_BYTES: u64 = 4096;
 const SECRET_MODE_MASK: u32 = 0o077;
@@ -96,7 +98,7 @@ impl std::fmt::Debug for HttpStatusPublisher {
 impl HttpStatusPublisher {
     // r[impl kiln.tangled.status]
     pub fn new(endpoint: &str, secret: Vec<u8>, timeout_ms: u64) -> PortResult<Self> {
-        if !endpoint.starts_with("https://") {
+        if !webhook::valid_https_endpoint(endpoint) {
             return Err(domain(
                 "tangled_status_endpoint",
                 "status.endpoint",
@@ -149,6 +151,17 @@ impl StatusPort for HttpStatusPublisher {
                 "Status signature could not be computed",
             )
         })?;
+        if !webhook::valid_header_value(nsid::STATUS_EVENT, webhook::MAX_HEADER_BYTES)
+            || !webhook::valid_delivery_id(delivery.request_identity.as_str())
+            || !webhook::valid_header_value(&delivery.pipeline_id, MAX_PIPELINE_ID_BYTES)
+            || !webhook::valid_header_value(&signature, webhook::MAX_DELIVERY_ID_BYTES)
+        {
+            return Err(domain(
+                "tangled_status_headers",
+                "status",
+                "Status delivery headers are invalid or exceed bounds",
+            ));
+        }
         let response = self
             .agent
             .post(&self.endpoint)

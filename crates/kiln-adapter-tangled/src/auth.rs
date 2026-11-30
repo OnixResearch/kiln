@@ -7,21 +7,18 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hmac::{Hmac, Mac};
+use kiln_forge_shell::webhook;
 use serde::Deserialize;
-use sha2::Sha256;
 
 use crate::error::{Rejection, TangledResult};
 use crate::identity::valid_did;
 
 /// Tokens longer than this are refused before decoding.
-pub const MAXIMUM_TOKEN_BYTES: usize = 8192;
+pub const MAXIMUM_TOKEN_BYTES: usize = webhook::MAX_BEARER_TOKEN_BYTES;
 /// Knots use 16-byte hex nonces; Tangled caps nonces at 256 bytes.
 pub const MAXIMUM_JTI_BYTES: usize = 256;
 /// DID documents with more verification methods are refused.
 pub const MAXIMUM_VERIFICATION_METHODS: usize = 32;
-/// HMAC-SHA256 output in bytes.
-const HMAC_BYTES: usize = 32;
 const COMPRESSED_POINT_BYTES: usize = 33;
 /// Multicodec varint prefixes (`secp256k1-pub` 0xe7, `p256-pub` 0x1200).
 const SECP256K1_PREFIX: [u8; 2] = [0xe7, 0x01];
@@ -96,13 +93,10 @@ fn malformed() -> Rejection {
 
 /// Extract the token from an `Authorization: Bearer` header value.
 pub fn bearer(header: Option<&str>) -> TangledResult<&str> {
-    header
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .filter(|token| !token.is_empty())
-        .ok_or(Rejection::authentication(
-            "tangled_auth_missing",
-            "Service-auth bearer token is required",
-        ))
+    webhook::extract_bearer_token(header, MAXIMUM_TOKEN_BYTES).ok_or(Rejection::authentication(
+        "tangled_auth_missing",
+        "Service-auth bearer token is required",
+    ))
 }
 
 // r[impl kiln.tangled.auth]
@@ -343,51 +337,18 @@ pub fn multikey(key: &IssuerKey) -> String {
 /// `X-Tangled-Signature-256` value for `body` (Tangled webhook format).
 #[must_use]
 pub fn webhook_signature(body: &[u8], secret: &[u8]) -> Option<String> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret).ok()?;
-    mac.update(body);
-    let digest = mac.finalize().into_bytes();
-    Some(format!(
-        "sha256={}",
-        digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    ))
+    webhook::sign_hmac_sha256_hex(body, secret, true)
 }
 
 // r[impl kiln.tangled.auth]
 /// Constant-time verification of a Tangled webhook signature header.
 pub fn verify_webhook_signature(header: &str, body: &[u8], secret: &[u8]) -> TangledResult<()> {
-    let failure = || {
-        Rejection::authentication(
+    if webhook::verify_hmac_sha256_hex(header, body, secret, true) {
+        Ok(())
+    } else {
+        Err(Rejection::authentication(
             "tangled_webhook_signature",
             "Webhook signature does not verify",
-        )
-    };
-    if secret.is_empty() {
-        return Err(failure());
-    }
-    let encoded = header
-        .strip_prefix("sha256=")
-        .filter(|value| value.len() == HMAC_BYTES * 2)
-        .ok_or_else(failure)?;
-    let mut expected = [0_u8; HMAC_BYTES];
-    for (pair, output) in encoded.as_bytes().chunks_exact(2).zip(&mut expected) {
-        let [high, low] = pair else {
-            return Err(failure());
-        };
-        *output =
-            hex_digit(*high).ok_or_else(failure)? * 16 + hex_digit(*low).ok_or_else(failure)?;
-    }
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret).map_err(|_| failure())?;
-    mac.update(body);
-    mac.verify_slice(&expected).map_err(|_| failure())
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
+        ))
     }
 }

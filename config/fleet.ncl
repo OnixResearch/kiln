@@ -1,4 +1,16 @@
 let Quantity = import "../vendor/quantity-contracts/contracts/quantity.ncl" in
+let make_quantity_record = fun meaning dimension unit character raw =>
+  {
+    specification = {
+      meaning = meaning,
+      dimension = dimension,
+      unit = unit,
+      character = character,
+    },
+    value = raw,
+    non_negative = true,
+  }
+in
 let QuantityInteger = fun meaning dimension unit character allow_zero =>
   std.contract.custom (fun label value =>
     if !std.is_number value || !std.number.is_integer value then
@@ -10,20 +22,39 @@ let QuantityInteger = fun meaning dimension unit character allow_zero =>
       |> std.contract.label.with_message "%{meaning}: expected a %{if allow_zero then "non-negative" else "positive"} integer %{unit}"
       |> std.contract.blame
     else
-      let raw = value in
-      let quantity_record = {
-        specification = {
-          meaning = meaning,
-          dimension = dimension,
-          unit = unit,
-          character = character,
-        },
-        value = raw,
-        non_negative = true,
-      }
-      in
+      let quantity_record = make_quantity_record meaning dimension unit character value in
       let checked = std.contract.apply Quantity.QuantityValue label quantity_record in
       'Ok checked.value
+  )
+in
+let BoundedQuantityInteger = fun meaning dimension unit character min_val max_val =>
+  std.contract.custom (fun label value =>
+    let checked = std.contract.apply (QuantityInteger meaning dimension unit character (min_val == 0)) label value in
+    let current_q = make_quantity_record meaning dimension unit character checked in
+    let min_q = make_quantity_record meaning dimension unit character min_val in
+    let max_q = make_quantity_record meaning dimension unit character max_val in
+    let _cmp_min = std.contract.apply Quantity.Comparison label { left = current_q, right = min_q } in
+    let _cmp_max = std.contract.apply Quantity.Comparison label { left = current_q, right = max_q } in
+    if checked < min_val || checked > max_val then
+      label
+      |> std.contract.label.with_message "%{meaning}: expected %{unit} within %{std.string.from_number min_val}..=%{std.string.from_number max_val}"
+      |> std.contract.blame
+    else
+      'Ok checked
+  )
+in
+let MinMilliseconds = fun meaning min_ms =>
+  std.contract.custom (fun label value =>
+    let checked = std.contract.apply (QuantityInteger meaning "time" "millisecond" "difference" false) label value in
+    let current_q = make_quantity_record meaning "time" "millisecond" "difference" checked in
+    let min_q = make_quantity_record meaning "time" "millisecond" "difference" min_ms in
+    let _cmp_min = std.contract.apply Quantity.Comparison label { left = current_q, right = min_q } in
+    if checked < min_ms then
+      label
+      |> std.contract.label.with_message "%{meaning}: expected at least %{std.string.from_number min_ms} millisecond"
+      |> std.contract.blame
+    else
+      'Ok checked
   )
 in
 let PositiveMilliseconds = fun meaning =>
@@ -32,8 +63,43 @@ in
 let NonNegativeMilliseconds = fun meaning =>
   QuantityInteger meaning "time" "millisecond" "difference" true
 in
-let PositiveBytes = fun meaning =>
-  QuantityInteger meaning "information" "byte" "absolute" false
+let BoundedMilliseconds = fun meaning min_ms max_ms =>
+  BoundedQuantityInteger meaning "time" "millisecond" "difference" min_ms max_ms
+in
+let BoundedBytes = fun meaning min_bytes max_bytes =>
+  BoundedQuantityInteger meaning "information" "byte" "absolute" min_bytes max_bytes
+in
+let BoundedInteger = fun meaning min_val max_val =>
+  std.contract.custom (fun label value =>
+    if !std.is_number value || !std.number.is_integer value || value < min_val || value > max_val then
+      label
+      |> std.contract.label.with_message "%{meaning}: expected an integer within %{std.string.from_number min_val}..=%{std.string.from_number max_val}"
+      |> std.contract.blame
+    else
+      'Ok value
+  )
+in
+let BoundedArray = fun max_len ElemContract =>
+  std.contract.custom (fun label value =>
+    if !std.is_array value then
+      label
+      |> std.contract.label.with_message "expected an array"
+      |> std.contract.blame
+    else if std.array.length value > max_len then
+      label
+      |> std.contract.label.with_message "array length exceeds bound %{std.string.from_number max_len}"
+      |> std.contract.blame
+    else
+      'Ok (std.contract.apply (Array ElemContract) label value)
+  )
+in
+let HttpUrl =
+  std.contract.from_predicate (fun value =>
+    std.is_string value
+    && std.string.length value > 0
+    && std.string.length value <= 2048
+    && std.string.is_match "^https?://[^\\s/@]+(:[0-9]+)?(/[^\\s?#]*)?$" value
+  )
 in
 let Nullable = fun Contract =>
   std.contract.custom (fun label value =>
@@ -170,9 +236,9 @@ let Swarm = {
   server | NullableNonEmptyString | default = null,
   group | String | GroupName | default = "bots.claims",
   from | String | NonEmptyString,
-  timeout_ms | Number | PositiveMilliseconds "swarm command timeout" | default = 30000,
+  timeout_ms | Number | BoundedMilliseconds "swarm command timeout" 100 300000 | default = 30000,
   read_limit | Number | Positive | default = 50,
-  max_output_bytes | Number | PositiveBytes "swarm command output budget" | default = 1048576,
+  max_output_bytes | Number | BoundedBytes "swarm command output budget" 1024 4194304 | default = 1048576,
   no_relays | Bool | default = true,
   environment | { _ : String } | default = {},
 }
@@ -212,22 +278,82 @@ let MachineTaint = {
 in
 let FleetDisruptionBudget = {
   name | String | NonEmptyString,
-  hosts | Array MachineLabel,
+  hosts
+    | Array MachineLabel
+    | std.contract.from_predicate (fun hosts => std.array.length hosts > 0),
   max_unavailable | Number | Count,
 }
 in
+let ValidDisruptionBudgets = fun machines =>
+  std.contract.custom (fun label budgets =>
+    let checked = std.contract.apply (BoundedArray 32 FleetDisruptionBudget) label budgets in
+    let names = std.array.map (fun b => b.name) checked in
+    let unique_names =
+      std.array.all
+        (fun name => std.array.length (std.array.filter (fun other => name == other) names) == 1)
+        names
+    in
+    let known_hosts =
+      std.array.all
+        (fun b => std.array.all (fun host => std.array.elem host machines) b.hosts)
+        checked
+    in
+    if !unique_names then
+      label
+      |> std.contract.label.with_message "disruption_budgets names must be unique"
+      |> std.contract.blame
+    else if !known_hosts then
+      label
+      |> std.contract.label.with_message "disruption_budgets hosts must be enrolled machines"
+      |> std.contract.blame
+    else
+      'Ok checked
+  )
+in
+let ValidTaints = fun machines =>
+  std.contract.custom (fun label taints =>
+    let checked = std.contract.apply { _ : BoundedArray 32 MachineTaint } label taints in
+    let host_keys = std.record.fields checked in
+    if !(std.array.all (fun host => std.array.elem host machines) host_keys) then
+      label
+      |> std.contract.label.with_message "taints keys must be enrolled machines"
+      |> std.contract.blame
+    else
+      'Ok checked
+  )
+in
 let Policy = {
-  tick_ms | Number | PositiveMilliseconds "dispatch tick cadence" | default = 15000,
-  attempt_lease_ms | Number | PositiveMilliseconds "attempt lease duration" | default = 3600000,
+  tick_ms | Number | MinMilliseconds "dispatch tick cadence" 1000 | default = 15000,
+  attempt_lease_ms | Number | BoundedMilliseconds "attempt lease duration" 1 86400000 | default = 3600000,
   renew_before_ms | Number | PositiveMilliseconds "lease renewal lead window" | default = 600000,
   blocked_decision_after_ms | Number | PositiveMilliseconds "blocked decision timeout" | default = 300000,
   nudge_after_ms | Number | PositiveMilliseconds "stalled attempt nudge delay" | default = 600000,
-  max_nudges | Number | Count | default = 2,
-  claim_lease_ms | Number | PositiveMilliseconds "default claim lease duration" | default = 3600000,
-  max_claim_lease_ms | Number | PositiveMilliseconds "maximum claim lease duration" | default = 14400000,
+  max_nudges | Number | BoundedInteger "maximum nudges" 0 10 | default = 2,
+  claim_lease_ms | Number | BoundedMilliseconds "claim lease duration" 60000 14400000 | default = 3600000,
+  max_claim_lease_ms | Number | BoundedMilliseconds "claim lease duration" 60000 14400000 | default = 14400000,
   stale_observation_after_ms | Number | NonNegativeMilliseconds "observation staleness threshold" | default = 900000,
-  stale_keep_waiting_leases | Number | Positive | default = 2,
+  stale_keep_waiting_leases | Number | BoundedInteger "stale keep-waiting leases" 1 16 | default = 2,
 }
+in
+let PolicyConsistency =
+  std.contract.custom (fun label policy =>
+    let claim_q = make_quantity_record "claim lease duration" "time" "millisecond" "difference" policy.claim_lease_ms in
+    let max_claim_q = make_quantity_record "claim lease duration" "time" "millisecond" "difference" policy.max_claim_lease_ms in
+    let _cmp_claim = std.contract.apply Quantity.Comparison label { left = claim_q, right = max_claim_q } in
+    let renew_q = make_quantity_record "attempt lease timing" "time" "millisecond" "difference" policy.renew_before_ms in
+    let attempt_q = make_quantity_record "attempt lease timing" "time" "millisecond" "difference" policy.attempt_lease_ms in
+    let _cmp_attempt = std.contract.apply Quantity.Comparison label { left = renew_q, right = attempt_q } in
+    if policy.claim_lease_ms > policy.max_claim_lease_ms then
+      label
+      |> std.contract.label.with_message "policy.claim_lease_ms must not exceed policy.max_claim_lease_ms"
+      |> std.contract.blame
+    else if policy.renew_before_ms >= policy.attempt_lease_ms then
+      label
+      |> std.contract.label.with_message "policy.renew_before_ms must be strictly less than policy.attempt_lease_ms"
+      |> std.contract.blame
+    else
+      'Ok policy
+  )
 in
 # `kiln-fleet` service configuration, schema kiln.fleet.v1. The service
 # repeats every check at load and also refuses unknown fields.
@@ -276,11 +402,25 @@ in
     = null,
   decision_group | String | GroupName | default = "bots.general",
   capture | Nullable Capture | default = null,
-  policy | Policy | default = {},
+  policy | Policy | PolicyConsistency | default = {},
+  # Optional base URL of the unified kiln-web-service Factory Control Plane.
+  console_url | String | HttpUrl | optional,
+  # Optional shallow local repository discovery roots (at most 32).
+  repository_scan_roots | BoundedArray 32 AbsolutePath | optional,
   # Optional static Fleet Disruption Budgets seeded at coordinator startup.
-  disruption_budgets | Array FleetDisruptionBudget | optional,
+  disruption_budgets
+    | ValidDisruptionBudgets ([machine] @ std.record.values peers)
+    | optional,
   # Optional static per-machine scheduling taints seeded at coordinator startup.
-  taints | { _ : Array MachineTaint } | optional,
+  taints
+    | ValidTaints ([machine] @ std.record.values peers)
+    | optional,
+  # Optional absolute path for persisted Ed25519 workload identity keys.
+  workload_identity_key_path | String | AbsolutePath | optional,
+  # Optional OIDC/UCAN issuer URL override.
+  workload_identity_issuer | String | HttpUrl | optional,
+  # Optional allowed OIDC/UCAN audience allowlist override (at most 16).
+  workload_identity_audiences | BoundedArray 16 NonEmptyString | optional,
   dispatch
     | {
       enabled | Bool,

@@ -3365,6 +3365,7 @@ dependencies = [
  "kiln-adapter-cob",
  "kiln-adapter-lattice",
  "kiln-codec",
+ "kiln-forge-shell",
  "kiln-provider-api",
  "kiln-radicle-source-contract",
  "lattice-workflow-transport",
@@ -3439,9 +3440,9 @@ dependencies = [
  "blake3",
  "bounded-exec",
  "bs58 0.5.1",
- "hmac 0.12.1",
  "k256 0.13.4",
  "kiln-codec",
+ "kiln-forge-shell",
  "kiln-provider-api",
  "onix-kiln-core",
  "p256",
@@ -3449,7 +3450,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2 0.10.9",
  "tempfile",
  "ureq",
 ]
@@ -3570,6 +3570,7 @@ dependencies = [
  "signal-hook",
  "socket2",
  "tempfile",
+ "tokio",
  "toml 0.8.23",
 ]
 
