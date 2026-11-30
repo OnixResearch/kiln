@@ -1,0 +1,16 @@
+[package]
+name = "bounded-observability-openmetrics"
+description = "Optional bounded OpenMetrics projection adapter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bounded-observability-core.workspace = true
+bounded-observability-identity.workspace = true
+
+[lints]
+workspace = true

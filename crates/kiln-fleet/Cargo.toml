@@ -16,7 +16,13 @@ path = "src/main.rs"
 
 [dependencies]
 blake3.workspace = true
+bounded-cache.workspace = true
+bounded-cache-core.workspace = true
 bounded-exec.workspace = true
+bounded-observability-core.workspace = true
+bounded-observability-identity.workspace = true
+durable-file-publication.workspace = true
+host-control-core = { workspace = true, features = ["serde"] }
 kiln-adapter-herdr.workspace = true
 kiln-adapter-swarm = { path = "../kiln-adapter-swarm" }
 kiln-core.workspace = true

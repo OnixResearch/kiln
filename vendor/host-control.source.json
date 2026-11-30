@@ -1,0 +1,19 @@
+{
+  "source_repository": "https://github.com/OnixResearch/host-control.git",
+  "source_commit": "8f3cccc6f146b23717422436243164e634dca5f9",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "92d27468c86a747eaea43e61da75d17c3c13e1c5ac2e27b703f8d59a26c84f46",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "crates/host-control-core"
+  ],
+  "archive_blake3": "7bf822adc76d1c4f2107a4854220e2c720fcee2f1f07aa32efd6453ff8cb9038",
+  "importer": "scripts/import-pinned-source.sh",
+  "package_licenses": {
+    "host-control-core": "MIT OR Apache-2.0"
+  },
+  "scope": "Selected upstream files; absent workspace members pruned and local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds."
+}

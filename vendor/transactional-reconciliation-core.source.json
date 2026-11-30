@@ -1,0 +1,21 @@
+{
+  "source_repository": "https://seed.radicle.garden/z4Tky6zvC8w4Y6c4YBzNxVbq5n752.git",
+  "source_commit": "0b6e60c027a4f2eff1a5f92d98adbf4e1a0f38c8",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "2ebd25d66cbabbc195505e4f0ae69e4170d1373b45a1e3c95bc15eed31b748c1",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "crates"
+  ],
+  "archive_blake3": "1a731f703762e50c2d90f68b444eb473503a66d64c94bceffec1d00dca1b7971",
+  "importer": "scripts/import-pinned-source.sh",
+  "package_licenses": {
+    "transactional-reconciliation-core": "MIT"
+  },
+  "scope": "Selected upstream files; absent workspace members pruned and local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds.",
+  "repository_id": "rad:z4Tky6zvC8w4Y6c4YBzNxVbq5n752"
+}

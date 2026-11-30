@@ -4,10 +4,12 @@
 //! pure state machines (`claims`, `drift`, `scheduling`, `finalizers`, `watch`,
 //! and `admission`) and validates global safety invariants after every step.
 
+pub mod diff;
 pub mod rng;
 pub mod runner;
 pub mod world;
 
+pub use diff::{DifferentialParityReport, detect_synthetic_divergence, run_differential_parity};
 pub use rng::{DEFAULT_FALLBACK_SEED, SimRng};
 pub use runner::{run_simulation, run_simulation_with_faults};
 pub use world::{
@@ -301,6 +303,35 @@ mod tests {
             },
         );
         assert!(check_invariants(&world).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn differential_parity_agrees_across_seeds() -> Result<(), String> {
+        let seeds = [0x5EED_CAFE_0001_u64, 0, 42, 0xDEAD_BEEF_CAFE];
+        for seed in seeds {
+            let config = test_config(seed, 250);
+            let report = run_differential_parity(&config)?;
+            assert_eq!(
+                report.comparison.verdict,
+                differential_execution_core::ComparisonVerdict::Agreement
+            );
+            assert!(report.comparison.mismatch.is_none());
+            assert_eq!(report.left_final_state, report.right_final_state);
+            assert_eq!(report.primary_report, report.shadow_report);
+            assert_ne!(
+                report.replay_artifact.left_observation,
+                report.replay_artifact.right_observation
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn differential_harness_detects_synthetic_backend_divergence() -> Result<(), String> {
+        let config = test_config(0x5EED_CAFE_0001, 200);
+        let detected = detect_synthetic_divergence(&config)?;
+        assert!(detected, "expected differential harness to flag divergence");
         Ok(())
     }
 }

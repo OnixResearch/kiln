@@ -1,0 +1,45 @@
+[workspace]
+members = [
+  "crates/replay-ledger-core",
+  "crates/revocation-view-core",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96.0"
+license = "MIT"
+repository = "https://github.com/OnixResearch/durable-authority-state"
+publish = false
+
+[workspace.dependencies]
+blake3 = { version = "1.8.2", default-features = false }
+postcard = { version = "1.1.3", features = ["alloc", "use-std"] }
+redb = "3.1.1"
+serde = { version = "1.0.228", default-features = false, features = ["alloc", "derive"] }
+tempfile = "3.23.0"
+replay-ledger-core = { path = "crates/replay-ledger-core" }
+revocation-view-core = { path = "crates/revocation-view-core" }
+durable-authority-state-redb = { path = "crates/durable-authority-state-redb" }
+transactional-reconciliation-core = { path = "../transactional-reconciliation-core/crates/transactional-reconciliation-core" }
+
+[workspace.metadata.octet]
+default_scope = ["--workspace"]
+cargo_check_args = ["--all-targets", "--all-features"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+module_name_repetitions = "allow"

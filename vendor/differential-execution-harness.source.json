@@ -1,0 +1,29 @@
+{
+  "source_repository": "https://github.com/OnixResearch/differential-execution-harness.git",
+  "source_commit": "72f710f9267273aea423657582a239a9bd5b5a6e",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "4a4496fc6e382585433e67797e418b2268f950606e8ebcaa79e16ff90011a50c",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "crates/differential-execution-core"
+  ],
+  "archive_blake3": "0bd42ffb940bfd91208c6d1292741b9375174c3e6e3df08e4171a65405af1767",
+  "importer": "scripts/import-pinned-source.sh",
+  "package_licenses": {
+    "differential-execution-core": "MIT"
+  },
+  "scope": "Selected upstream files; absent workspace members pruned and local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds.",
+  "manifest_rewrites": [
+    {
+      "path": "Cargo.toml",
+      "from": "bounded-exec = { git = \"https://git.onix.computer/z2CpqLFpdP36fZXYUK5ZNWxMibpCo.git\", rev = \"29dac88ecded94457572db3fdfaaaab95fa91525\" }",
+      "to": "bounded-exec = { path = \"../bounded-exec/crates/bounded-exec\" }",
+      "occurrences": 1,
+      "reason": "resolve sibling vendored path offline without remote git fetch"
+    }
+  ]
+}

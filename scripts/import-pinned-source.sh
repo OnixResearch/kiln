@@ -99,6 +99,30 @@ case "$name" in
   cap-root)
     source_commit=b1911e42295887c399e17cad29ce298c2847f59d
     archive_blake3=681fbea08aec8deafaa3cf5bd7cc972cb0c42085592a32074fdbfc9d66c51238 ;;
+  durable-file-publication)
+    source_commit=527c7828fa10970d42064460cd7cd15c1c5a6cca
+    archive_blake3=2d972fc95190632fec3b9b9aec98b63dc25576b3d90daaa24d3a74a85663e180 ;;
+  bounded-cache)
+    source_commit=e06b8065da8d180b8d7ade298471518641d68594
+    archive_blake3=ca9c551da7b5110e094abdaa2f0ca5f4603cb984619a62a4add96ee29f280a7f ;;
+  bounded-observability)
+    source_commit=0461bf95a1ce14d829582d9edbc8bec98dac1e68
+    archive_blake3=a1c1655e861436c31eb965840f1a62b1e87e1041659af4c5246b87d40f9818d5 ;;
+  transactional-reconciliation-core)
+    source_commit=0b6e60c027a4f2eff1a5f92d98adbf4e1a0f38c8
+    archive_blake3=1a731f703762e50c2d90f68b444eb473503a66d64c94bceffec1d00dca1b7971 ;;
+  durable-authority-state)
+    source_commit=5ffb6a7db4525ae3c7ce2e82ce5617c95473a9cd
+    archive_blake3=f6c6fddb3ea645ff76feba7fde678310097c5f6f269a70a1c67183a7e8a19c34 ;;
+  differential-execution-harness)
+    source_commit=72f710f9267273aea423657582a239a9bd5b5a6e
+    archive_blake3=0bd42ffb940bfd91208c6d1292741b9375174c3e6e3df08e4171a65405af1767 ;;
+  host-control)
+    source_commit=8f3cccc6f146b23717422436243164e634dca5f9
+    archive_blake3=7bf822adc76d1c4f2107a4854220e2c720fcee2f1f07aa32efd6453ff8cb9038 ;;
+  quantity-contracts)
+    source_commit=8ef7a3bad91db4d735a021f91319f5fb89219315
+    archive_blake3=0181d0fff30a729019edd27059ede491b9a2ba67041b6c14667ca6ad07b0f613 ;;
   *) printf 'unknown source import: %s\n' "$name" >&2; exit 2 ;;
 esac
 check_pins "${BASH_SOURCE[0]}"

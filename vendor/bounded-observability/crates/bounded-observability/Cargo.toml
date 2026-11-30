@@ -1,0 +1,15 @@
+[package]
+name = "bounded-observability"
+description = "Bounded sink, queue, clock, and exporter ports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bounded-observability-core.workspace = true
+
+[lints]
+workspace = true

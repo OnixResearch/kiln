@@ -481,3 +481,296 @@ fn finalizer_backoff_caps_at_max_backoff_ms() {
     assert_eq!(finalizer_backoff_ms(&policy, 4), 30_000);
     assert_eq!(finalizer_backoff_ms(&policy, 9), 30_000);
 }
+
+fn reserve_input(
+    current_revision: u64,
+    reservation_state: RolloutReservationState,
+) -> RolloutReserveInput {
+    RolloutReserveInput {
+        machine: "aspen1".to_string(),
+        target_rev: "rev-new".to_string(),
+        target_flake_ref: "github:OnixResearch/onix-core#aspen1".to_string(),
+        spec_generation: 5,
+        observed_revision: 10,
+        current_revision,
+        prior_rev: "rev-old".to_string(),
+        attempt_key: "attempt-1".to_string(),
+        reservation_state,
+    }
+}
+
+#[test]
+fn reserve_before_deploy_plans_reservation_then_admits_exact_durable_dispatch() {
+    let missing = plan_reserve_before_deploy(&reserve_input(10, RolloutReservationState::Missing))
+        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    assert_eq!(missing.dispatch_gate, RolloutDispatchGate::ReserveBeforeEffect);
+    assert_eq!(
+        missing.publication_intent.expected_revision(),
+        transactional_reconciliation_core::Revision::observed(10)
+    );
+    assert_eq!(
+        missing.publication_intent.successor_revision(),
+        transactional_reconciliation_core::Revision::observed(11)
+    );
+
+    let admitted =
+        plan_reserve_before_deploy(&reserve_input(10, RolloutReservationState::ConfirmedCurrent))
+            .unwrap_or_else(|err| unreachable!("{err:?}"));
+    match admitted.dispatch_gate {
+        RolloutDispatchGate::Admitted(intent) => {
+            assert_eq!(intent.plan_identity(), admitted.plan.identity());
+            assert_eq!(
+                intent.attempt_identity(),
+                admitted.reservation.attempt_identity()
+            );
+            assert_eq!(
+                intent.idempotency_identity(),
+                admitted.reservation.idempotency_identity()
+            );
+        }
+        RolloutDispatchGate::ReserveBeforeEffect => unreachable!("expected admitted dispatch"),
+    }
+}
+
+#[test]
+fn reserve_before_deploy_rejects_stale_revision_foreign_reservation_and_invalid_input() {
+    let stale_err =
+        plan_reserve_before_deploy(&reserve_input(11, RolloutReservationState::ConfirmedCurrent))
+            .err()
+            .unwrap_or_else(|| unreachable!("expected stale plan error"));
+    assert_eq!(
+        stale_err,
+        RolloutReconcileError::Core(transactional_reconciliation_core::CoreError::StalePlan)
+    );
+
+    let foreign_err = plan_reserve_before_deploy(&reserve_input(
+        10,
+        RolloutReservationState::ForeignAttempt {
+            foreign_attempt_key: "attempt-other".to_string(),
+        },
+    ))
+    .err()
+    .unwrap_or_else(|| unreachable!("expected reservation mismatch"));
+    assert_eq!(
+        foreign_err,
+        RolloutReconcileError::Core(
+            transactional_reconciliation_core::CoreError::ReservationMismatch
+        )
+    );
+
+    let mut bad = reserve_input(10, RolloutReservationState::Missing);
+    bad.machine = String::new();
+    let invalid_err = plan_reserve_before_deploy(&bad)
+        .err()
+        .unwrap_or_else(|| unreachable!("expected invalid input error"));
+    assert_eq!(invalid_err, RolloutReconcileError::InvalidInput("machine"));
+}
+
+#[test]
+fn classify_rollout_publication_distinguishes_published_stale_uncertain_and_invalid() {
+    let reserved = plan_reserve_before_deploy(&reserve_input(10, RolloutReservationState::Missing))
+        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    let intent = &reserved.publication_intent;
+
+    assert_eq!(
+        classify_rollout_publication(
+            intent,
+            transactional_reconciliation_core::PublicationObservation::Applied {
+                predecessor: intent.expected_revision(),
+                successor: intent.successor_revision(),
+                successor_content_identity: intent.successor_content_identity(),
+            }
+        ),
+        transactional_reconciliation_core::PublicationClassification::Published
+    );
+    assert_eq!(
+        classify_rollout_publication(
+            intent,
+            transactional_reconciliation_core::PublicationObservation::NotApplied {
+                current_revision: intent.expected_revision(),
+            }
+        ),
+        transactional_reconciliation_core::PublicationClassification::NotPublished
+    );
+    assert_eq!(
+        classify_rollout_publication(
+            intent,
+            transactional_reconciliation_core::PublicationObservation::NotApplied {
+                current_revision: transactional_reconciliation_core::Revision::observed(99),
+            }
+        ),
+        transactional_reconciliation_core::PublicationClassification::Stale
+    );
+    assert_eq!(
+        classify_rollout_publication(
+            intent,
+            transactional_reconciliation_core::PublicationObservation::OutcomeUnknown
+        ),
+        transactional_reconciliation_core::PublicationClassification::Uncertain
+    );
+    assert_eq!(
+        classify_rollout_publication(
+            intent,
+            transactional_reconciliation_core::PublicationObservation::Applied {
+                predecessor: transactional_reconciliation_core::Revision::observed(99),
+                successor: intent.successor_revision(),
+                successor_content_identity: intent.successor_content_identity(),
+            }
+        ),
+        transactional_reconciliation_core::PublicationClassification::Invalid
+    );
+}
+
+// r[verify kiln.eco.core.reconciliation.recover]
+#[test]
+fn uncertain_commit_and_uncertain_deploy_enter_reconcile_only_and_require_explicit_acks() {
+    let planned =
+        plan_reserve_before_deploy(&reserve_input(10, RolloutReservationState::ConfirmedCurrent))
+            .unwrap_or_else(|err| unreachable!("{err:?}"));
+
+    // 1. Uncertain commit without read-back quarantines and emits ReconcileOnly with ReopenIntent.
+    let mut input = RolloutRecoveryInput {
+        machine: "aspen1".to_string(),
+        plan: planned.plan.clone(),
+        current_revision: 10,
+        desired_state_identity: planned.desired_state_identity,
+        policy_identity: planned.policy_identity,
+        reservation: planned.reservation,
+        binding: planned.binding,
+        commit_observation: transactional_reconciliation_core::CommitObservation::OutcomeUnknown,
+        read_back_observation: None,
+        terminal_observation: None,
+        retry_attempt_key: None,
+        duplicate_risk_ack: transactional_reconciliation_core::DuplicateRiskAcknowledgement::Missing,
+        unknown_outcome_ack:
+            transactional_reconciliation_core::UnknownOutcomeAcknowledgement::Missing,
+    };
+    let quarantined = classify_rollout_cas_and_recovery(&input)
+        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    match quarantined {
+        RolloutRecoveryAction::ReconcileOnly {
+            persistence,
+            reopen_intent,
+        } => {
+            assert_eq!(
+                persistence.quarantine(),
+                transactional_reconciliation_core::QuarantineStatus::Quarantined(
+                    transactional_reconciliation_core::QuarantineReason::CommitOutcomeUnknown
+                )
+            );
+            assert!(reopen_intent.is_some());
+        }
+        other => unreachable!("expected ReconcileOnly, got {other:?}"),
+    }
+
+    // 2. Read-back confirming prior revision clears quarantine and requests republish.
+    input.read_back_observation = Some(
+        transactional_reconciliation_core::ReadBackObservation::Prior {
+            revision: planned.binding.expected_predecessor(),
+            content_identity: planned.binding.predecessor_content_identity(),
+        },
+    );
+    let republish = classify_rollout_cas_and_recovery(&input)
+        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    assert!(matches!(
+        republish,
+        RolloutRecoveryAction::RepublishRequired { .. }
+    ));
+
+    // 3. Read-back confirming reservation + Unknown effect ack enters ReconcileOnly without retry.
+    input.read_back_observation = Some(
+        transactional_reconciliation_core::ReadBackObservation::Reservation(planned.binding),
+    );
+    input.terminal_observation = Some(RolloutEffectAck::Unknown);
+    let uncertain_effect = classify_rollout_cas_and_recovery(&input)
+        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    assert!(matches!(
+        uncertain_effect,
+        RolloutRecoveryAction::ReconcileOnly {
+            reopen_intent: None,
+            ..
+        }
+    ));
+
+    // 4. Retry without DuplicateRiskAcknowledgement::Accepted fails closed.
+    input.retry_attempt_key = Some("attempt-2".to_string());
+    let ack_err = classify_rollout_cas_and_recovery(&input)
+        .err()
+        .unwrap_or_else(|| unreachable!("expected acknowledgement required"));
+    assert_eq!(
+        ack_err,
+        RolloutReconcileError::Core(
+            transactional_reconciliation_core::CoreError::AcknowledgementRequired
+        )
+    );
+
+    // 5. Retry reusing same attempt_key fails closed even with ack.
+    input.duplicate_risk_ack =
+        transactional_reconciliation_core::DuplicateRiskAcknowledgement::Accepted;
+    input.retry_attempt_key = Some("attempt-1".to_string());
+    let reuse_err = classify_rollout_cas_and_recovery(&input)
+        .err()
+        .unwrap_or_else(|| unreachable!("expected attempt reuse error"));
+    assert_eq!(
+        reuse_err,
+        RolloutReconcileError::Core(
+            transactional_reconciliation_core::CoreError::AttemptIdentityReused
+        )
+    );
+
+    // 6. Retry with distinct attempt_key and explicit duplicate-risk ack reserves retry.
+    input.retry_attempt_key = Some("attempt-2".to_string());
+    let retried = classify_rollout_cas_and_recovery(&input)
+        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    match retried {
+        RolloutRecoveryAction::RetryReserved {
+            next_reservation, ..
+        } => {
+            assert_ne!(
+                next_reservation.attempt_identity(),
+                planned.reservation.attempt_identity()
+            );
+        }
+        other => unreachable!("expected RetryReserved, got {other:?}"),
+    }
+
+    // 7. Explicit unknown-outcome ack closes as AbandonedUnknown without inventing failure.
+    input.retry_attempt_key = None;
+    input.unknown_outcome_ack =
+        transactional_reconciliation_core::UnknownOutcomeAcknowledgement::Accepted;
+    let abandoned = classify_rollout_cas_and_recovery(&input)
+        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    assert_eq!(
+        abandoned,
+        RolloutRecoveryAction::AbandonedUnknown {
+            published: transactional_reconciliation_core::admit_published(
+                transactional_reconciliation_core::classify_commit(
+                    planned.binding,
+                    transactional_reconciliation_core::CommitObservation::Applied(planned.binding)
+                ),
+                planned.reservation
+            )
+            .unwrap_or_else(|err| unreachable!("{err:?}")),
+            decision: transactional_reconciliation_core::AbandonDecision::AbandonedUnknown,
+        }
+    );
+
+    // 8. Applied commit + Succeeded deploy receipt settles cleanly.
+    input.commit_observation =
+        transactional_reconciliation_core::CommitObservation::Applied(planned.binding);
+    input.read_back_observation = None;
+    input.unknown_outcome_ack =
+        transactional_reconciliation_core::UnknownOutcomeAcknowledgement::Missing;
+    input.terminal_observation = Some(RolloutEffectAck::Succeeded {
+        receipt: "/nix/store/11111111111111111111111111111111-nixos-system-aspen1".to_string(),
+    });
+    let settled = classify_rollout_cas_and_recovery(&input)
+        .unwrap_or_else(|err| unreachable!("{err:?}"));
+    assert!(matches!(
+        settled,
+        RolloutRecoveryAction::Settled {
+            terminal: transactional_reconciliation_core::EffectTerminal::Succeeded(_),
+            ..
+        }
+    ));
+}

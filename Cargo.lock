@@ -502,6 +502,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bounded-cache"
+version = "0.1.0"
+dependencies = [
+ "bounded-cache-core",
+]
+
+[[package]]
+name = "bounded-cache-core"
+version = "0.1.0"
+
+[[package]]
 name = "bounded-exec"
 version = "0.1.0"
 dependencies = [
@@ -512,6 +523,20 @@ dependencies = [
 [[package]]
 name = "bounded-exec-core"
 version = "0.1.0"
+
+[[package]]
+name = "bounded-observability-core"
+version = "0.1.0"
+dependencies = [
+ "bounded-observability-identity",
+]
+
+[[package]]
+name = "bounded-observability-identity"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+]
 
 [[package]]
 name = "bs58"
@@ -1263,6 +1288,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab03c107fafeb3ee9f5925686dbb7a73bc76e3932abb0d2b365cb64b169cf04c"
 
 [[package]]
+name = "differential-execution-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+]
+
+[[package]]
 name = "diffs"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1375,6 +1408,13 @@ name = "dtoa"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56899898ce76aaf4a0f24d914c97ea6ed976d42fec6ad33fcbb0a1103e07b2b0"
+
+[[package]]
+name = "durable-file-publication"
+version = "0.1.0"
+dependencies = [
+ "rustix 1.1.4",
+]
 
 [[package]]
 name = "dyn-clone"
@@ -2147,6 +2187,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest 0.10.7",
+]
+
+[[package]]
+name = "host-control-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
 ]
 
 [[package]]
@@ -3501,7 +3549,13 @@ name = "kiln-fleet"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bounded-cache",
+ "bounded-cache-core",
  "bounded-exec",
+ "bounded-observability-core",
+ "bounded-observability-identity",
+ "durable-file-publication",
+ "host-control-core",
  "kiln-adapter-basalt",
  "kiln-adapter-herdr",
  "kiln-adapter-swarm",
@@ -3760,6 +3814,7 @@ name = "kiln-sim"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "differential-execution-core",
  "onix-kiln-core",
  "serde",
  "serde_json",
@@ -4944,8 +4999,11 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "kiln-types",
+ "replay-ledger-core",
+ "revocation-view-core",
  "serde",
  "serde_json",
+ "transactional-reconciliation-core",
 ]
 
 [[package]]
@@ -5905,6 +5963,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "replay-ledger-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.12.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5979,6 +6045,14 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
+]
+
+[[package]]
+name = "revocation-view-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
 ]
 
 [[package]]
@@ -7452,6 +7526,10 @@ dependencies = [
  "tracing-core",
  "tracing-log",
 ]
+
+[[package]]
+name = "transactional-reconciliation-core"
+version = "0.1.0"
 
 [[package]]
 name = "tree-sitter"

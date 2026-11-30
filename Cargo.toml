@@ -144,6 +144,13 @@ exclude = [
   "vendor/detect-coding-agent",
   "web/herdr-viewer",
   "vendor/rio",
+  "vendor/durable-file-publication",
+  "vendor/bounded-cache",
+  "vendor/bounded-observability",
+  "vendor/transactional-reconciliation-core",
+  "vendor/durable-authority-state",
+  "vendor/differential-execution-harness",
+  "vendor/host-control",
 ]
 resolver = "3"
 
@@ -210,6 +217,18 @@ cairn-core = { path = "vendor/cairn-verifier/crates/cairn-core" }
 bounded-exec = { path = "vendor/bounded-exec/crates/bounded-exec" }
 bounded-exec-core = { path = "vendor/bounded-exec/crates/bounded-exec-core" }
 cap-root-core = { path = "vendor/cap-root/crates/cap-root-core" }
+durable-file-publication = { path = "vendor/durable-file-publication" }
+bounded-cache-core = { path = "vendor/bounded-cache/crates/bounded-cache-core" }
+bounded-cache = { path = "vendor/bounded-cache/crates/bounded-cache" }
+bounded-observability-identity = { path = "vendor/bounded-observability/crates/bounded-observability-identity" }
+bounded-observability-core = { path = "vendor/bounded-observability/crates/bounded-observability-core" }
+bounded-observability = { path = "vendor/bounded-observability/crates/bounded-observability" }
+bounded-observability-openmetrics = { path = "vendor/bounded-observability/crates/bounded-observability-openmetrics" }
+transactional-reconciliation-core = { path = "vendor/transactional-reconciliation-core/crates/transactional-reconciliation-core" }
+replay-ledger-core = { path = "vendor/durable-authority-state/crates/replay-ledger-core" }
+revocation-view-core = { path = "vendor/durable-authority-state/crates/revocation-view-core" }
+differential-execution-core = { path = "vendor/differential-execution-harness/crates/differential-execution-core" }
+host-control-core = { path = "vendor/host-control/crates/host-control-core" }
 # Package `onix-kiln-core`; the key and the library name stay `kiln-core`/`kiln_core`.
 kiln-types = { path = "crates/kiln-types" }
 kiln-http-shell = { path = "crates/kiln-http-shell" }
@@ -261,6 +280,10 @@ kiln-adapter-sqlite = { path = "crates/kiln-adapter-sqlite" }
 kiln-adapter-webhook = { path = "crates/kiln-adapter-webhook" }
 kiln-aspen-extension = { path = "crates/kiln-aspen-extension" }
 valence-core = { path = "vendor/valence/crates/valence-core" }
+
+[workspace.metadata.octet]
+default_scope = ["-p", "kiln-types", "-p", "onix-kiln-core", "-p", "kiln-sim", "-p", "kiln-fleet", "-p", "kiln-ui-core"]
+cargo_check_args = ["--all-targets"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

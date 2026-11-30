@@ -6,6 +6,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use durable_file_publication::core::{
+    DurabilityMode, PublicationDisposition, PublicationRequest, ReplacementMode,
+};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use durable_file_publication::shell::LinuxDirectory;
+use durable_file_publication::shell::{StageNameSource, publish_one_file};
+
 use kiln_adapter_herdr::client::MAX_READ_LINES;
 use kiln_adapter_herdr::{HerdrMachine, MachineLoad, Occupancy};
 use kiln_core::fleet::{ClaimState, FOREIGN_CLAIM_STALE_MS, FleetClaim, ForeignClaim};
@@ -17,6 +24,8 @@ use crate::config::read_bounded;
 
 pub const CONTROLS_SCHEMA: &str = "kiln.fleet-controls.v1";
 pub const MAX_CONTROLS_BYTES: u64 = 256 * 1_024;
+const CONTROLS_FILE_MODE: u32 = 0o600;
+const CONTROLS_STAGE_ATTEMPTS: usize = 16;
 pub const MAX_REASON_BYTES: usize = 400;
 pub const MAX_REQUEST_ID_BYTES: usize = 128;
 pub const MAX_RECORDED_REQUEST_IDS: usize = 256;
@@ -842,6 +851,26 @@ pub fn summarize_tick(
     }
 }
 
+/// Stage-leaf generator for atomic controls publication.
+struct ControlStageNames {
+    pid: u32,
+    attempt: usize,
+}
+
+impl ControlStageNames {
+    const fn new(pid: u32) -> Self {
+        Self { pid, attempt: 0 }
+    }
+}
+
+impl StageNameSource for ControlStageNames {
+    fn next_stage_leaf(&mut self) -> String {
+        let index = self.attempt;
+        self.attempt = self.attempt.saturating_add(1);
+        format!(".kiln-controls.stage.{}.{index}", self.pid)
+    }
+}
+
 /// Thin imperative persistence shell for [`FleetControls`].
 #[derive(Debug)]
 pub struct ControlStore {
@@ -883,6 +912,17 @@ impl ControlStore {
             .unwrap_or_default()
     }
 
+    /// Atomically publish `controls` to disk via `durable-file-publication`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if encoding fails, the encoded payload exceeds
+    /// [`MAX_CONTROLS_BYTES`], or durable publication fails.
+    pub fn persist(&self, controls: &FleetControls) -> Result<(), String> {
+        let encoded = serde_json::to_vec_pretty(controls)
+            .map_err(|error| format!("cannot encode fleet controls: {error}"))?;
+        publish_controls_bytes(&self.path, &encoded)
+    }
+
     /// Apply `mutate` to a staged copy of [`FleetControls`], atomically persist
     /// it to disk, and commit in memory only after the disk write succeeds.
     ///
@@ -899,20 +939,184 @@ impl ControlStore {
             .map_err(|_| "fleet controls state lock is poisoned".to_owned())?;
         let mut next = guard.clone();
         let result = mutate(&mut next)?;
-        let encoded = serde_json::to_vec_pretty(&next)
-            .map_err(|error| format!("cannot encode fleet controls: {error}"))?;
-        let tmp = PathBuf::from(format!(
-            "{}.tmp.{}",
-            self.path.display(),
-            std::process::id()
-        ));
-        fs::write(&tmp, &encoded)
-            .map_err(|error| format!("cannot write fleet controls: {error}"))?;
-        fs::rename(&tmp, &self.path)
-            .map_err(|error| format!("cannot persist fleet controls: {error}"))?;
+        self.persist(&next)?;
         *guard = next;
         Ok(result)
     }
+}
+
+/// Atomically publish encoded controls bytes to `path` beneath its opened parent
+/// directory using `durable-file-publication`.
+///
+/// # Errors
+/// Returns a diagnostic when the target leaf is invalid, `encoded` exceeds
+/// [`MAX_CONTROLS_BYTES`], or durable publication does not commit cleanly.
+pub fn publish_controls_bytes(path: &Path, encoded: &[u8]) -> Result<(), String> {
+    let destination_leaf = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            format!(
+                "fleet controls path {} has no valid UTF-8 file name",
+                path.display()
+            )
+        })?
+        .to_owned();
+    let maximum_payload_bytes = usize::try_from(MAX_CONTROLS_BYTES).unwrap_or(usize::MAX);
+    let request = PublicationRequest {
+        destination_leaf,
+        payload_bytes: encoded.len(),
+        maximum_payload_bytes,
+        collision_attempt_limit: CONTROLS_STAGE_ATTEMPTS,
+        final_mode: CONTROLS_FILE_MODE,
+        replacement: ReplacementMode::Replace,
+        durability: DurabilityMode::DurabilityRequired,
+    };
+
+    if encoded.len() > maximum_payload_bytes {
+        return Err(format!(
+            "cannot persist fleet controls: payload {} bytes exceeds {MAX_CONTROLS_BYTES} bytes",
+            encoded.len()
+        ));
+    }
+
+    let parent_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut names = ControlStageNames::new(std::process::id());
+    let classification = publish_with_parent(parent_path, &mut names, &request, encoded)?;
+    match classification.disposition {
+        PublicationDisposition::CommittedAndParentSynchronized
+        | PublicationDisposition::CommittedVisibilityOnly => Ok(()),
+        PublicationDisposition::CommittedDurabilityUnknown => {
+            Err("cannot persist fleet controls: published rename but parent sync failed".to_owned())
+        }
+        PublicationDisposition::NotCommitted { failure, cleanup } => Err(format!(
+            "cannot persist fleet controls: {failure:?} (cleanup: {cleanup:?})"
+        )),
+        PublicationDisposition::DestinationExists { cleanup } => Err(format!(
+            "cannot persist fleet controls: destination exists (cleanup: {cleanup:?})"
+        )),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn publish_with_parent(
+    parent_path: &Path,
+    names: &mut ControlStageNames,
+    request: &PublicationRequest,
+    encoded: &[u8],
+) -> Result<durable_file_publication::core::Classification, String> {
+    let parent_file = fs::File::open(parent_path).map_err(|error| {
+        format!(
+            "cannot open fleet controls directory {}: {error}",
+            parent_path.display()
+        )
+    })?;
+    let mut directory = LinuxDirectory::from_open_directory(parent_file).map_err(|error| {
+        format!(
+            "cannot prepare durable publication directory {}: {error}",
+            parent_path.display()
+        )
+    })?;
+    publish_one_file(&mut directory, names, request, encoded)
+        .map_err(|error| format!("cannot persist fleet controls: {error:?}"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn publish_with_parent(
+    parent_path: &Path,
+    names: &mut ControlStageNames,
+    request: &PublicationRequest,
+    encoded: &[u8],
+) -> Result<durable_file_publication::core::Classification, String> {
+    use durable_file_publication::shell::{
+        MechanicalIoFailure, PublicationIo, RenameDisposition, StageCreateDisposition,
+    };
+    use std::io::Write as _;
+
+    struct PortableDirectory {
+        parent: PathBuf,
+        stage: Option<fs::File>,
+    }
+
+    impl PublicationIo for PortableDirectory {
+        fn supports_no_replace(&self) -> bool {
+            false
+        }
+        fn supports_parent_sync(&self) -> bool {
+            true
+        }
+        fn create_stage(
+            &mut self,
+            leaf: &str,
+            _private_mode: u32,
+        ) -> Result<StageCreateDisposition, MechanicalIoFailure> {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.parent.join(leaf))
+            {
+                Ok(file) => {
+                    self.stage = Some(file);
+                    Ok(StageCreateDisposition::Created)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Ok(StageCreateDisposition::AlreadyExists)
+                }
+                Err(_) => Err(MechanicalIoFailure),
+            }
+        }
+        fn write_all(&mut self, bytes: &[u8]) -> Result<(), MechanicalIoFailure> {
+            self.stage
+                .as_mut()
+                .ok_or(MechanicalIoFailure)?
+                .write_all(bytes)
+                .map_err(|_| MechanicalIoFailure)
+        }
+        fn apply_permissions(&mut self, _mode: u32) -> Result<(), MechanicalIoFailure> {
+            Ok(())
+        }
+        fn sync_payload(&mut self) -> Result<(), MechanicalIoFailure> {
+            self.stage
+                .as_ref()
+                .ok_or(MechanicalIoFailure)?
+                .sync_all()
+                .map_err(|_| MechanicalIoFailure)
+        }
+        fn rename_stage(
+            &mut self,
+            stage_leaf: &str,
+            destination_leaf: &str,
+            replacement: ReplacementMode,
+        ) -> Result<RenameDisposition, MechanicalIoFailure> {
+            if replacement == ReplacementMode::NoReplace {
+                return Err(MechanicalIoFailure);
+            }
+            self.stage = None;
+            fs::rename(
+                self.parent.join(stage_leaf),
+                self.parent.join(destination_leaf),
+            )
+            .map(|()| RenameDisposition::Committed)
+            .map_err(|_| MechanicalIoFailure)
+        }
+        fn sync_parent(&mut self) -> Result<(), MechanicalIoFailure> {
+            Ok(())
+        }
+        fn cleanup_stage(&mut self, stage_leaf: &str) -> Result<(), MechanicalIoFailure> {
+            self.stage = None;
+            fs::remove_file(self.parent.join(stage_leaf)).map_err(|_| MechanicalIoFailure)
+        }
+    }
+
+    let mut directory = PortableDirectory {
+        parent: parent_path.to_path_buf(),
+        stage: None,
+    };
+    publish_one_file(&mut directory, names, request, encoded)
+        .map_err(|error| format!("cannot persist fleet controls: {error:?}"))
 }
 
 #[cfg(test)]
@@ -1222,5 +1426,89 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].identity, c_exp2.identity);
         assert_eq!(rows[1].identity, c_overdue.identity);
+    }
+
+    #[test]
+    fn control_store_persists_atomically_reloads_and_rejects_invalid_or_oversized()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| format!("tempdir failed: {error}"))?;
+        let db = dir.path().join("fleet.sqlite");
+        let store = ControlStore::load(&db)?;
+
+        store.mutate(|controls| {
+            controls.set_dispatch_pause(true, Some("upgrade".into()), "britton-desktop", 100);
+            controls.set_machine_drain(
+                "aspen3",
+                true,
+                Some("gpu check".into()),
+                "britton-desktop",
+                105,
+            );
+            Ok(())
+        })?;
+
+        let controls_path = PathBuf::from(format!("{}.controls.json", db.display()));
+        assert!(controls_path.is_file());
+        let saved_bytes =
+            fs::read(&controls_path).map_err(|error| format!("read controls failed: {error}"))?;
+
+        // No lingering staging files in parent directory.
+        let entries: Vec<String> = fs::read_dir(dir.path())
+            .map_err(|error| format!("read_dir failed: {error}"))?
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        assert_eq!(entries, vec!["fleet.sqlite.controls.json".to_owned()]);
+
+        // Reload preserves exact persisted state.
+        let reloaded = ControlStore::load(&db)?;
+        let snap = reloaded.snapshot();
+        assert!(snap.dispatch_pause.paused);
+        assert_eq!(snap.dispatch_pause.reason.as_deref(), Some("upgrade"));
+        assert!(snap.is_draining("aspen3"));
+
+        // Oversized payload is rejected without disturbing the committed file or memory state.
+        let oversized_len = usize::try_from(MAX_CONTROLS_BYTES)
+            .unwrap_or(0)
+            .saturating_add(16);
+        let oversized_bytes = vec![b'x'; oversized_len];
+        assert!(publish_controls_bytes(&controls_path, &oversized_bytes).is_err());
+
+        let oversized_mutate = store.mutate(|controls| {
+            for idx in 0..800 {
+                controls.set_machine_drain(
+                    &format!("machine-{idx:04}"),
+                    true,
+                    Some("x".repeat(MAX_REASON_BYTES)),
+                    "britton-desktop",
+                    200,
+                );
+            }
+            Ok(())
+        });
+        assert!(oversized_mutate.is_err());
+        assert_eq!(store.snapshot(), snap);
+        assert_eq!(fs::read(&controls_path).ok(), Some(saved_bytes));
+
+        // Corrupt JSON payload is rejected on load.
+        let bad_db = dir.path().join("bad.sqlite");
+        let bad_path = PathBuf::from(format!("{}.controls.json", bad_db.display()));
+        fs::write(&bad_path, b"{not-json").map_err(|error| format!("write failed: {error}"))?;
+        assert!(ControlStore::load(&bad_db).is_err());
+
+        // Wrong schema is rejected on load.
+        let wrong_schema = json!({
+            "schema": "kiln.fleet-controls.v999",
+            "dispatch_pause": DispatchPauseState::default(),
+            "drained_machines": BTreeMap::<String, DrainRecord>::new(),
+        });
+        fs::write(&bad_path, wrong_schema.to_string())
+            .map_err(|error| format!("write failed: {error}"))?;
+        assert!(ControlStore::load(&bad_db).is_err());
+
+        // Oversized on-disk payload is rejected on load.
+        fs::write(&bad_path, &oversized_bytes).map_err(|error| format!("write failed: {error}"))?;
+        assert!(ControlStore::load(&bad_db).is_err());
+        Ok(())
     }
 }

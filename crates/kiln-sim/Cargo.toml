@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 blake3.workspace = true
+differential-execution-core.workspace = true
 kiln-core.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true

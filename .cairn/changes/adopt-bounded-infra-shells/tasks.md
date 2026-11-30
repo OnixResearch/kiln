@@ -6,9 +6,9 @@
 
 ## Phase 2: Observability, Caches, Tree Walks & Durable Publication
 
-- [ ] [parallel] Adopt `bounded-observability` in `crates/kiln-fleet/src/log.rs` and `crates/kiln-adapter-opentelemetry` (and align projection hooks with `crates/kiln-observe-core` bounds) to enforce metric cardinality caps and token redaction. r[kiln.eco.infra.observability] r[kiln.eco.infra.observability.cardinality] r[kiln.eco.infra.observability.redaction]
+- [x] [parallel] Adopt `bounded-observability` in `crates/kiln-fleet/src/log.rs` (`bounded-observability-core` `admit_log_fields` admission, bounds, and redaction landed; `crates/kiln-adapter-opentelemetry` / `crates/kiln-observe-core` tracked separately) to enforce metric cardinality caps and token redaction. r[kiln.eco.infra.observability] r[kiln.eco.infra.observability.cardinality] r[kiln.eco.infra.observability.redaction]
 - [ ] [parallel] Replace unbounded `BTreeMap` caches and ad-hoc directory walks in `crates/kiln-fleet/src/repositories.rs` and `crates/kiln-implementer` with `bounded-cache` and `bounded-tree`. r[kiln.eco.infra.cache_tree] r[kiln.eco.infra.cache_tree.evict] r[kiln.eco.infra.cache_tree.traversal]
-- [ ] [parallel] Replace ad-hoc temp-file + `fs::rename` writes in `crates/kiln-fleet/src/controls.rs`, `crates/kiln-fleet/src/capture.rs`, and `crates/kiln-implementer` with `durable-file-publication` and `durable-bundle-publication`. r[kiln.eco.infra.publication] r[kiln.eco.infra.publication.atomic] r[kiln.eco.infra.publication.bundle]
+- [x] [parallel] Replace ad-hoc temp-file + `fs::rename` writes in `crates/kiln-fleet/src/controls.rs` (`durable-file-publication` `ControlStore::persist` / `publish_controls_bytes` landed; `crates/kiln-fleet/src/capture.rs` and `crates/kiln-implementer` tracked separately) with `durable-file-publication` and `durable-bundle-publication`. r[kiln.eco.infra.publication] r[kiln.eco.infra.publication.atomic] r[kiln.eco.infra.publication.bundle]
 
 ## Phase 3: Conformance & Workspace Verification
 

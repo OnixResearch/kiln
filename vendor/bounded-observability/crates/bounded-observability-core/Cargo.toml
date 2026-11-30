@@ -1,0 +1,15 @@
+[package]
+name = "bounded-observability-core"
+description = "Pure no-std observability admission and outcome decisions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bounded-observability-identity.workspace = true
+
+[lints]
+workspace = true

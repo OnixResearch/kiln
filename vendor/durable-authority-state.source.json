@@ -1,0 +1,32 @@
+{
+  "source_repository": "https://github.com/OnixResearch/durable-authority-state.git",
+  "source_commit": "5ffb6a7db4525ae3c7ce2e82ce5617c95473a9cd",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "fb5e865935448fcaf59e740e681416f2775af407be6b7c9c0b289781842e2d59",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "crates/replay-ledger-core",
+    "crates/revocation-view-core"
+  ],
+  "archive_blake3": "f6c6fddb3ea645ff76feba7fde678310097c5f6f269a70a1c67183a7e8a19c34",
+  "importer": "scripts/import-pinned-source.sh",
+  "package_licenses": {
+    "replay-ledger-core": "MIT",
+    "revocation-view-core": "MIT"
+  },
+  "scope": "Selected upstream files; absent workspace members pruned and local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds.",
+  "repository_id": "rad:z3kGDT73ja8rewvGLwJFLF5MTx1ih",
+  "manifest_rewrites": [
+    {
+      "path": "Cargo.toml",
+      "from": "transactional-reconciliation-core = { git = \"https://seed.radicle.garden/z4Tky6zvC8w4Y6c4YBzNxVbq5n752.git\", rev = \"3942ec2a1b7a74fff71ad5e0bf7dc022216685e0\" }",
+      "to": "transactional-reconciliation-core = { path = \"../transactional-reconciliation-core/crates/transactional-reconciliation-core\" }",
+      "occurrences": 1,
+      "reason": "resolve sibling vendored path offline without remote git fetch"
+    }
+  ]
+}

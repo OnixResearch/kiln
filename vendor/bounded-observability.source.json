@@ -1,0 +1,26 @@
+{
+  "source_repository": "https://github.com/OnixResearch/bounded-observability.git",
+  "source_commit": "0461bf95a1ce14d829582d9edbc8bec98dac1e68",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "cd30324e33d1b18591863d03798a73f85df948022baff2430aeecb2f476e2d0f",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "crates/bounded-observability-identity",
+    "crates/bounded-observability-core",
+    "crates/bounded-observability",
+    "crates/bounded-observability-openmetrics"
+  ],
+  "archive_blake3": "a1c1655e861436c31eb965840f1a62b1e87e1041659af4c5246b87d40f9818d5",
+  "importer": "scripts/import-pinned-source.sh",
+  "package_licenses": {
+    "bounded-observability-identity": "MIT",
+    "bounded-observability-core": "MIT",
+    "bounded-observability": "MIT",
+    "bounded-observability-openmetrics": "MIT"
+  },
+  "scope": "Selected upstream files; absent workspace members pruned and local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds."
+}

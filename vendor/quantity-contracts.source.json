@@ -1,0 +1,19 @@
+{
+  "source_repository": "https://github.com/OnixResearch/quantity-contracts.git",
+  "source_commit": "8ef7a3bad91db4d735a021f91319f5fb89219315",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "de09f379bb8d888d95fe6a72e1d41c80cc4d466d0be33bde04bfcaea199952d0",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "README.md",
+    "LICENSE",
+    "contracts"
+  ],
+  "archive_blake3": "0181d0fff30a729019edd27059ede491b9a2ba67041b6c14667ca6ad07b0f613",
+  "importer": "scripts/import-pinned-source.sh",
+  "package_licenses": {
+    "quantity-contracts": "MIT OR Apache-2.0"
+  },
+  "scope": "Selected upstream files; absent workspace members pruned and local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds."
+}

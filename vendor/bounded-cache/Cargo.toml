@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/bounded-cache-core",
+  "crates/bounded-cache",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+bounded-cache-core = { path = "crates/bounded-cache-core" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+module_name_repetitions = "allow"

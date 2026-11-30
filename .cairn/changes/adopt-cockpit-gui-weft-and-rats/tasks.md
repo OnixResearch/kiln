@@ -1,8 +1,8 @@
 ## Phase 1: `kiln-cockpit-gui` Sync & `weft` / `docking-layout` Foundation
 
-- [ ] [serial] Bump `OnixResearch/kiln-cockpit-gui` dependency on `kiln-ui-core` from `cd3bde4d` to `main` (`b65f0da1+`) and align snapshot/watch/finalizer DTOs. r[kiln.eco.ui.cockpit_gui_sync]
-- [ ] [parallel] Wire `GET /v1/snapshot` hydration, `GET /v1/watch?since=<rv>` delta streaming, and `410 Gone` (`resync_required`) recovery into `kiln-cockpit-gui`. r[kiln.eco.ui.cockpit_gui_sync] r[kiln.eco.ui.cockpit_gui_sync.resync_410]
-- [ ] [parallel] Add drift badges, cordon reason, taint count, finalizer status views, and the read-only `GET /v1/reconcile/plan` dry-run panel to `kiln-cockpit-gui`. r[kiln.eco.ui.cockpit_gui_ops] r[kiln.eco.ui.cockpit_gui_ops.dry_run_readonly]
+- [x] [serial] Bump `OnixResearch/kiln-cockpit-gui` dependency on `kiln-ui-core` from `cd3bde4d` to `main` (`b65f0da1+`) and align snapshot/watch/finalizer DTOs. r[kiln.eco.ui.cockpit_gui_sync]
+- [x] [parallel] Wire `GET /v1/snapshot` hydration, `GET /v1/watch?since=<rv>` delta streaming, and `410 Gone` (`resync_required`) recovery into `kiln-cockpit-gui`. r[kiln.eco.ui.cockpit_gui_sync] r[kiln.eco.ui.cockpit_gui_sync.resync_410]
+- [x] [parallel] Add drift badges, cordon reason, taint count, finalizer status views, and the read-only `GET /v1/reconcile/plan` dry-run panel to `kiln-cockpit-gui`. r[kiln.eco.ui.cockpit_gui_ops] r[kiln.eco.ui.cockpit_gui_ops.dry_run_readonly]
 
 ## Phase 2: Deterministic Runtime & Cross-Surface Tiling
 

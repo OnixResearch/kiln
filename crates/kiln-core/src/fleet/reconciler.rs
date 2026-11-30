@@ -8,8 +8,22 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt;
 
 use serde::{Deserialize, Serialize};
+use transactional_reconciliation_core::{
+    AbandonDecision, AttemptReservation, AttemptState, Blake3IdentityDeriver, Bound,
+    CommitObservation, CoreError, CurrentFacts, DispatchIntent, DuplicateRiskAcknowledgement,
+    EffectTerminal, Generation, Identity, ImmutablePlan, Limits, OperationDraft,
+    PersistenceBinding, PersistenceDecision, PersistenceState, PlanningInput,
+    PublicationClassification, PublicationIntent, PublicationObservation, PublishedReservation,
+    QuarantineStatus, ReadBackObservation, RecoveryDecision, ReopenIntent, ReservationObservation,
+    Revision, TerminalObservation, UnknownOutcomeAcknowledgement, abandon_attempt, admit_dispatch,
+    admit_published, build_plan, classify_commit, classify_publication, plan_publication,
+    plan_retry, reconcile_read_back, recover_attempt, reserve_attempt,
+};
+
+use super::bounded_line;
 
 use super::drift::{
     DEFAULT_STATUS_STALE_AFTER_MS, MachineDriftState, MachineObservedStatus, MachineSpec,
@@ -488,6 +502,447 @@ pub fn plan_finalizer_reconcile(
         actions,
         terminating_attempts,
         stuck_attempts,
+    }
+}
+
+const ROLLOUT_IDENTITY_DOMAIN: &[u8] = b"kiln.fleet.rollout.identity.v1";
+const ROLLOUT_DESIRED_DOMAIN: &[u8] = b"kiln.fleet.rollout.desired.v1";
+const ROLLOUT_POLICY_DOMAIN: &[u8] = b"kiln.fleet.rollout.policy.v1";
+const ROLLOUT_SCOPE_DOMAIN: &[u8] = b"kiln.fleet.rollout.scope.v1";
+const ROLLOUT_ATTEMPT_DOMAIN: &[u8] = b"kiln.fleet.rollout.attempt.v1";
+const ROLLOUT_CONTENT_DOMAIN: &[u8] = b"kiln.fleet.rollout.content.v1";
+const ROLLOUT_RECEIPT_DOMAIN: &[u8] = b"kiln.fleet.rollout.receipt.v1";
+const MAX_ROLLOUT_TEXT_BYTES: usize = 512;
+
+struct KilnBlake3Deriver;
+
+impl Blake3IdentityDeriver for KilnBlake3Deriver {
+    fn derive_identity(&self, framed_bytes: &[u8]) -> Result<Identity, CoreError> {
+        let digest = blake3::hash(framed_bytes);
+        Identity::new(*digest.as_bytes())
+    }
+}
+
+fn derive_rollout_identity(domain: &[u8], parts: &[&[u8]]) -> Result<Identity, RolloutReconcileError> {
+    let mut hasher = blake3::Hasher::new();
+    let domain_len = u64::try_from(domain.len())
+        .map_err(|_| RolloutReconcileError::Core(CoreError::FramingOverflow))?
+        .to_le_bytes();
+    hasher.update(&domain_len);
+    hasher.update(domain);
+    for part in parts {
+        let part_len = u64::try_from(part.len())
+            .map_err(|_| RolloutReconcileError::Core(CoreError::FramingOverflow))?
+            .to_le_bytes();
+        hasher.update(&part_len);
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    Identity::new(*digest.as_bytes()).map_err(RolloutReconcileError::Core)
+}
+
+/// Deterministic error returned by transactional rollout CAS and recovery helpers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RolloutReconcileError {
+    /// Input failed bounded-text validation before entering the reconciliation core.
+    InvalidInput(&'static str),
+    /// Rejection from `transactional_reconciliation_core`.
+    Core(CoreError),
+}
+
+impl fmt::Display for RolloutReconcileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(field) => write!(f, "invalid rollout reconciliation input: {field}"),
+            Self::Core(err) => write!(f, "transactional reconciliation error: {err:?}"),
+        }
+    }
+}
+
+impl core::error::Error for RolloutReconcileError {}
+
+impl From<CoreError> for RolloutReconcileError {
+    fn from(err: CoreError) -> Self {
+        Self::Core(err)
+    }
+}
+
+/// Durable reservation state observed before dispatching a rolling deploy step.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RolloutReservationState {
+    /// No reservation has been persisted yet for this deploy step.
+    Missing,
+    /// Exact reservation for `attempt_key` is durably persisted.
+    ConfirmedCurrent,
+    /// Another attempt reservation currently owns this deploy step.
+    ForeignAttempt { foreign_attempt_key: String },
+}
+
+/// Pure input snapshot for [`plan_reserve_before_deploy`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RolloutReserveInput {
+    pub machine: String,
+    pub target_rev: String,
+    pub target_flake_ref: String,
+    pub spec_generation: u64,
+    pub observed_revision: u64,
+    pub current_revision: u64,
+    pub prior_rev: String,
+    pub attempt_key: String,
+    pub reservation_state: RolloutReservationState,
+}
+
+/// Reserve-before-effect dispatch gate produced by [`plan_reserve_before_deploy`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RolloutDispatchGate {
+    /// Reservation must be durably persisted via CAS before running the deploy effect.
+    ReserveBeforeEffect,
+    /// Exact durable reservation confirmed; deploy effect dispatch is admitted.
+    Admitted(DispatchIntent),
+}
+
+/// Pure reserve-before-deploy plan backed by `transactional_reconciliation_core`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RolloutReservePlan {
+    pub plan: ImmutablePlan,
+    pub desired_state_identity: Identity,
+    pub policy_identity: Identity,
+    pub publication_intent: PublicationIntent,
+    pub reservation: AttemptReservation,
+    pub binding: PersistenceBinding,
+    pub dispatch_gate: RolloutDispatchGate,
+}
+
+/// Observed external deploy outcome supplied to [`classify_rollout_cas_and_recovery`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RolloutEffectAck {
+    /// Deploy completed successfully with a deterministic receipt string.
+    Succeeded { receipt: String },
+    /// Deploy failed explicitly with a deterministic receipt string.
+    Failed { receipt: String },
+    /// Deploy acknowledgement is uncertain (crash, timeout, or lost connection).
+    Unknown,
+}
+
+/// Pure input snapshot for [`classify_rollout_cas_and_recovery`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RolloutRecoveryInput {
+    pub machine: String,
+    pub plan: ImmutablePlan,
+    pub current_revision: u64,
+    pub desired_state_identity: Identity,
+    pub policy_identity: Identity,
+    pub reservation: AttemptReservation,
+    pub binding: PersistenceBinding,
+    pub commit_observation: CommitObservation,
+    pub read_back_observation: Option<ReadBackObservation>,
+    pub terminal_observation: Option<RolloutEffectAck>,
+    pub retry_attempt_key: Option<String>,
+    pub duplicate_risk_ack: DuplicateRiskAcknowledgement,
+    pub unknown_outcome_ack: UnknownOutcomeAcknowledgement,
+}
+
+/// Deterministic CAS and uncertain-outcome recovery decision for a rolling deploy step.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RolloutRecoveryAction {
+    /// Quarantine or uncertain deploy acknowledgement: probe/reconcile read-only without duplicate mutation.
+    ReconcileOnly {
+        persistence: PersistenceDecision,
+        reopen_intent: Option<ReopenIntent>,
+    },
+    /// CAS commit was not applied and prior revision remains current; safe to re-plan CAS.
+    RepublishRequired { persistence: PersistenceDecision },
+    /// Exact durable terminal outcome settled the deploy attempt.
+    Settled {
+        published: PublishedReservation,
+        terminal: EffectTerminal,
+    },
+    /// Operator acknowledged duplicate risk and a distinct retry attempt was reserved.
+    RetryReserved {
+        published: PublishedReservation,
+        next_reservation: AttemptReservation,
+    },
+    /// Operator explicitly closed an uncertain deploy outcome without inventing failure.
+    AbandonedUnknown {
+        published: PublishedReservation,
+        decision: AbandonDecision,
+    },
+}
+
+// r[impl kiln.eco.core.reconciliation]
+/// Plan an immutable CAS publication intent and reserve-before-effect deploy attempt
+/// using `transactional_reconciliation_core`.
+///
+/// # Errors
+/// Returns [`RolloutReconcileError`] when inputs fail bounded validation, current
+/// control facts are stale against `observed_revision`, or a foreign durable
+/// reservation mismatches the active attempt.
+pub fn plan_reserve_before_deploy(
+    input: &RolloutReserveInput,
+) -> Result<RolloutReservePlan, RolloutReconcileError> {
+    if !bounded_line(&input.machine, MAX_ROLLOUT_TEXT_BYTES) {
+        return Err(RolloutReconcileError::InvalidInput("machine"));
+    }
+    if !bounded_line(&input.target_rev, MAX_ROLLOUT_TEXT_BYTES) {
+        return Err(RolloutReconcileError::InvalidInput("target_rev"));
+    }
+    if !bounded_line(&input.target_flake_ref, MAX_ROLLOUT_TEXT_BYTES) {
+        return Err(RolloutReconcileError::InvalidInput("target_flake_ref"));
+    }
+    if !bounded_line(&input.attempt_key, MAX_ROLLOUT_TEXT_BYTES) {
+        return Err(RolloutReconcileError::InvalidInput("attempt_key"));
+    }
+
+    let spec_gen_bytes = input.spec_generation.to_le_bytes();
+    let desired_state_identity = derive_rollout_identity(
+        ROLLOUT_DESIRED_DOMAIN,
+        &[
+            input.machine.as_bytes(),
+            input.target_rev.as_bytes(),
+            input.target_flake_ref.as_bytes(),
+        ],
+    )?;
+    let policy_identity = derive_rollout_identity(ROLLOUT_POLICY_DOMAIN, &[&spec_gen_bytes])?;
+    let subject = derive_rollout_identity(ROLLOUT_IDENTITY_DOMAIN, &[input.machine.as_bytes()])?;
+    let op_input = derive_rollout_identity(
+        ROLLOUT_IDENTITY_DOMAIN,
+        &[
+            input.target_rev.as_bytes(),
+            input.target_flake_ref.as_bytes(),
+        ],
+    )?;
+    let effect_scope =
+        derive_rollout_identity(ROLLOUT_SCOPE_DOMAIN, &[b"deploy", input.machine.as_bytes()])?;
+    let attempt_identity = derive_rollout_identity(
+        ROLLOUT_ATTEMPT_DOMAIN,
+        &[input.machine.as_bytes(), input.attempt_key.as_bytes()],
+    )?;
+    let predecessor_content_identity = derive_rollout_identity(
+        ROLLOUT_CONTENT_DOMAIN,
+        &[input.machine.as_bytes(), input.prior_rev.as_bytes()],
+    )?;
+    let successor_content_identity = derive_rollout_identity(
+        ROLLOUT_CONTENT_DOMAIN,
+        &[
+            input.machine.as_bytes(),
+            input.target_rev.as_bytes(),
+            input.target_flake_ref.as_bytes(),
+            &spec_gen_bytes,
+        ],
+    )?;
+
+    let one = Bound::new(1)?;
+    let limits = Limits::new(one, one);
+    let draft = OperationDraft::new(
+        subject,
+        op_input,
+        Generation::observed(input.spec_generation),
+        effect_scope,
+    );
+    let planning_input = PlanningInput::new(
+        Revision::observed(input.observed_revision),
+        desired_state_identity,
+        policy_identity,
+        Vec::new(),
+        alloc::vec![draft],
+    );
+    let plan = build_plan(&KilnBlake3Deriver, limits, planning_input)?;
+    let current_facts = CurrentFacts::new(
+        Revision::observed(input.current_revision),
+        desired_state_identity,
+        policy_identity,
+        Vec::new(),
+    );
+    let publication_intent =
+        plan_publication(&plan, &current_facts, successor_content_identity)?;
+    let operation = plan
+        .operations()
+        .first()
+        .ok_or(RolloutReconcileError::Core(CoreError::EmptyPlan))?;
+    let reservation =
+        reserve_attempt(&plan, operation.idempotency_identity(), attempt_identity)?;
+    let binding = PersistenceBinding::new(
+        publication_intent,
+        reservation,
+        predecessor_content_identity,
+    )?;
+
+    let dispatch_gate = match &input.reservation_state {
+        RolloutReservationState::Missing => {
+            let _ = admit_dispatch(
+                &plan,
+                &current_facts,
+                reservation,
+                ReservationObservation::Missing,
+            );
+            RolloutDispatchGate::ReserveBeforeEffect
+        }
+        RolloutReservationState::ConfirmedCurrent => {
+            let intent = admit_dispatch(
+                &plan,
+                &current_facts,
+                reservation,
+                ReservationObservation::Durable(reservation),
+            )?;
+            RolloutDispatchGate::Admitted(intent)
+        }
+        RolloutReservationState::ForeignAttempt {
+            foreign_attempt_key,
+        } => {
+            if !bounded_line(foreign_attempt_key, MAX_ROLLOUT_TEXT_BYTES) {
+                return Err(RolloutReconcileError::InvalidInput("foreign_attempt_key"));
+            }
+            let foreign_attempt_id = derive_rollout_identity(
+                ROLLOUT_ATTEMPT_DOMAIN,
+                &[input.machine.as_bytes(), foreign_attempt_key.as_bytes()],
+            )?;
+            let foreign_reservation =
+                reserve_attempt(&plan, operation.idempotency_identity(), foreign_attempt_id)?;
+            let intent = admit_dispatch(
+                &plan,
+                &current_facts,
+                reservation,
+                ReservationObservation::Foreign(foreign_reservation),
+            )?;
+            RolloutDispatchGate::Admitted(intent)
+        }
+    };
+
+    Ok(RolloutReservePlan {
+        plan,
+        desired_state_identity,
+        policy_identity,
+        publication_intent,
+        reservation,
+        binding,
+        dispatch_gate,
+    })
+}
+
+/// Purely classify a shell publication CAS observation against its planned [`PublicationIntent`].
+#[must_use]
+pub fn classify_rollout_publication(
+    intent: &PublicationIntent,
+    observation: PublicationObservation,
+) -> PublicationClassification {
+    classify_publication(intent, observation)
+}
+
+// r[impl kiln.eco.core.reconciliation]
+// r[impl kiln.eco.core.reconciliation.recover]
+/// Classify CAS persistence commit/read-back observations and uncertain deploy
+/// acknowledgements without inventing terminal outcomes or issuing duplicate mutations.
+///
+/// # Errors
+/// Returns [`RolloutReconcileError`] if inputs fail validation, read-back reconciliation
+/// rejects a non-quarantined state, persistence binding mismatches, or a retry/abandonment
+/// transition violates `transactional_reconciliation_core` invariants.
+pub fn classify_rollout_cas_and_recovery(
+    input: &RolloutRecoveryInput,
+) -> Result<RolloutRecoveryAction, RolloutReconcileError> {
+    if !bounded_line(&input.machine, MAX_ROLLOUT_TEXT_BYTES) {
+        return Err(RolloutReconcileError::InvalidInput("machine"));
+    }
+
+    let mut persistence = classify_commit(input.binding, input.commit_observation);
+    if persistence.quarantine() != QuarantineStatus::Clear
+        && let Some(read_back) = input.read_back_observation
+    {
+        persistence = reconcile_read_back(persistence, read_back)?;
+    }
+
+    if persistence.quarantine() != QuarantineStatus::Clear {
+        return Ok(RolloutRecoveryAction::ReconcileOnly {
+            persistence,
+            reopen_intent: persistence.reopen_intent(),
+        });
+    }
+
+    if persistence.state() == PersistenceState::NotPublished {
+        return Ok(RolloutRecoveryAction::RepublishRequired { persistence });
+    }
+
+    let published = admit_published(persistence, input.reservation)?;
+    let terminal_observation = match input.terminal_observation.as_ref() {
+        Some(RolloutEffectAck::Succeeded { receipt }) => {
+            if !bounded_line(receipt, MAX_ROLLOUT_TEXT_BYTES) {
+                return Err(RolloutReconcileError::InvalidInput("receipt"));
+            }
+            let receipt_id = derive_rollout_identity(
+                ROLLOUT_RECEIPT_DOMAIN,
+                &[input.machine.as_bytes(), receipt.as_bytes()],
+            )?;
+            Some(TerminalObservation::new(
+                input.reservation.plan_identity(),
+                input.reservation.operation_identity(),
+                input.reservation.attempt_identity(),
+                EffectTerminal::Succeeded(receipt_id),
+            ))
+        }
+        Some(RolloutEffectAck::Failed { receipt }) => {
+            if !bounded_line(receipt, MAX_ROLLOUT_TEXT_BYTES) {
+                return Err(RolloutReconcileError::InvalidInput("receipt"));
+            }
+            let receipt_id = derive_rollout_identity(
+                ROLLOUT_RECEIPT_DOMAIN,
+                &[input.machine.as_bytes(), receipt.as_bytes()],
+            )?;
+            Some(TerminalObservation::new(
+                input.reservation.plan_identity(),
+                input.reservation.operation_identity(),
+                input.reservation.attempt_identity(),
+                EffectTerminal::Failed(receipt_id),
+            ))
+        }
+        Some(RolloutEffectAck::Unknown) | None => None,
+    };
+
+    match recover_attempt(input.reservation, terminal_observation) {
+        RecoveryDecision::Terminal(terminal) => {
+            Ok(RolloutRecoveryAction::Settled { published, terminal })
+        }
+        RecoveryDecision::PendingUnobserved => {
+            if input.unknown_outcome_ack == UnknownOutcomeAcknowledgement::Accepted {
+                let decision = abandon_attempt(
+                    AttemptState::PendingUnobserved(input.reservation),
+                    input.unknown_outcome_ack,
+                )?;
+                return Ok(RolloutRecoveryAction::AbandonedUnknown {
+                    published,
+                    decision,
+                });
+            }
+            if let Some(next_key) = input.retry_attempt_key.as_deref() {
+                if !bounded_line(next_key, MAX_ROLLOUT_TEXT_BYTES) {
+                    return Err(RolloutReconcileError::InvalidInput("retry_attempt_key"));
+                }
+                let next_attempt_id = derive_rollout_identity(
+                    ROLLOUT_ATTEMPT_DOMAIN,
+                    &[input.machine.as_bytes(), next_key.as_bytes()],
+                )?;
+                let current_facts = CurrentFacts::new(
+                    Revision::observed(input.current_revision),
+                    input.desired_state_identity,
+                    input.policy_identity,
+                    Vec::new(),
+                );
+                let next_reservation = plan_retry(
+                    &input.plan,
+                    &current_facts,
+                    AttemptState::PendingUnobserved(input.reservation),
+                    next_attempt_id,
+                    input.duplicate_risk_ack,
+                )?;
+                return Ok(RolloutRecoveryAction::RetryReserved {
+                    published,
+                    next_reservation,
+                });
+            }
+            Ok(RolloutRecoveryAction::ReconcileOnly {
+                persistence,
+                reopen_intent: None,
+            })
+        }
     }
 }
 

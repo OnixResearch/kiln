@@ -1,0 +1,22 @@
+{
+  "source_repository": "https://github.com/OnixResearch/bounded-cache.git",
+  "source_commit": "e06b8065da8d180b8d7ade298471518641d68594",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "f565d442dc8c16b15c231ee1e2c440b3cb736082ff2a8f13113506d45c4844e4",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "crates"
+  ],
+  "archive_blake3": "ca9c551da7b5110e094abdaa2f0ca5f4603cb984619a62a4add96ee29f280a7f",
+  "importer": "scripts/import-pinned-source.sh",
+  "package_licenses": {
+    "bounded-cache-core": "MIT OR Apache-2.0",
+    "bounded-cache": "MIT OR Apache-2.0"
+  },
+  "scope": "Selected upstream files; absent workspace members pruned and local rustfmt disabled.",
+  "nonclaims": "Local immutable import for offline reproducible Kiln builds."
+}

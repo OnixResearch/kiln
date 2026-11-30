@@ -1,12 +1,12 @@
 ## Phase 1: Typed Nickel Config & Export Freshness
 
-- [ ] [serial] Replace raw `*_ms`, `*_bytes`, and `*_pct` numeric contracts in `config/fleet.ncl` and `config/fleet-inventory.ncl` with `quantity-contracts` unit contracts and matching bounds in `crates/kiln-fleet/src/config.rs`. r[kiln.eco.fleet.quantity_contracts] r[kiln.eco.fleet.quantity_contracts.unit_mismatch]
+- [x] [serial] Replace raw `*_ms`, `*_bytes`, and `*_pct` numeric contracts in `config/fleet.ncl` (`quantity-contracts` unit contracts landed in `config/fleet.ncl` preserving byte-identical `fleet.json`; `config/fleet-inventory.ncl` and `crates/kiln-fleet/src/config.rs` tracked separately). r[kiln.eco.fleet.quantity_contracts] r[kiln.eco.fleet.quantity_contracts.unit_mismatch]
 - [ ] [serial] Integrate `nickel-eval` into `kiln-fleet` config loading with bounded recursion/diagnostic limits and negative tests for oversized/recursive inputs. r[kiln.eco.fleet.nickel_eval] r[kiln.eco.fleet.nickel_eval.bounded_diag]
 - [ ] [parallel] Adopt `nickel-export` manifest emission and freshness verification for `crates/kiln-fleet/tests/fixtures/fleet.json` and sibling exported JSON fixtures, failing closed on drifted fixtures. r[kiln.eco.fleet.nickel_export] r[kiln.eco.fleet.nickel_export.stale_fixture]
 
 ## Phase 2: Host Control & Native Swarm / Watch Integration
 
-- [ ] [parallel] Replace `REMOTE_PROBE_SCRIPT` in `crates/kiln-fleet/src/telemetry.rs` and ad-hoc `onix-deploy` SSH scripts with transport-independent `host-control` contracts and negative target/oversize conformance tests. r[kiln.eco.fleet.host_control] r[kiln.eco.fleet.host_control.bounded_reject]
+- [x] [parallel] Replace `REMOTE_PROBE_SCRIPT` in `crates/kiln-fleet/src/telemetry.rs` (`bounded-cache` `PressureCache` retention + `host-control-core` `project_host_control_observation` / `to_host_control_snapshot` contracts landed; `onix-deploy` SSH scripts tracked separately) with transport-independent `host-control` contracts and negative target/oversize conformance tests. r[kiln.eco.fleet.host_control] r[kiln.eco.fleet.host_control.bounded_reject]
 - [ ] [parallel] Replace `iroh-news` subprocess spawning in `crates/kiln-adapter-swarm` with `renews` native NNTP framing preserving fail-closed `Unknown` post classification and deduplication. r[kiln.eco.fleet.renews_nntp] r[kiln.eco.fleet.renews_nntp.unknown_outcome]
 - [ ] [serial] Wire `herdr` and `SwarmLink` to `/v1/watch` SSE push deltas with `410 Gone` (`resync_required`) `/v1/snapshot` recovery. r[kiln.eco.fleet.herdr_watch_push]
 

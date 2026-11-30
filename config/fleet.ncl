@@ -1,3 +1,40 @@
+let Quantity = import "../vendor/quantity-contracts/contracts/quantity.ncl" in
+let QuantityInteger = fun meaning dimension unit character allow_zero =>
+  std.contract.custom (fun label value =>
+    if !std.is_number value || !std.number.is_integer value then
+      label
+      |> std.contract.label.with_message "%{meaning}: expected an integer %{unit}"
+      |> std.contract.blame
+    else if (!allow_zero && value <= 0) || (allow_zero && value < 0) then
+      label
+      |> std.contract.label.with_message "%{meaning}: expected a %{if allow_zero then "non-negative" else "positive"} integer %{unit}"
+      |> std.contract.blame
+    else
+      let raw = value in
+      let quantity_record = {
+        specification = {
+          meaning = meaning,
+          dimension = dimension,
+          unit = unit,
+          character = character,
+        },
+        value = raw,
+        non_negative = true,
+      }
+      in
+      let checked = std.contract.apply Quantity.QuantityValue label quantity_record in
+      'Ok checked.value
+  )
+in
+let PositiveMilliseconds = fun meaning =>
+  QuantityInteger meaning "time" "millisecond" "difference" false
+in
+let NonNegativeMilliseconds = fun meaning =>
+  QuantityInteger meaning "time" "millisecond" "difference" true
+in
+let PositiveBytes = fun meaning =>
+  QuantityInteger meaning "information" "byte" "absolute" false
+in
 let Nullable = fun Contract =>
   std.contract.custom (fun label value =>
     if value == null then 'Ok value else 'Ok (std.contract.apply Contract label value)
@@ -133,9 +170,9 @@ let Swarm = {
   server | NullableNonEmptyString | default = null,
   group | String | GroupName | default = "bots.claims",
   from | String | NonEmptyString,
-  timeout_ms | Number | Positive | default = 30000,
+  timeout_ms | Number | PositiveMilliseconds "swarm command timeout" | default = 30000,
   read_limit | Number | Positive | default = 50,
-  max_output_bytes | Number | Positive | default = 1048576,
+  max_output_bytes | Number | PositiveBytes "swarm command output budget" | default = 1048576,
   no_relays | Bool | default = true,
   environment | { _ : String } | default = {},
 }
@@ -180,15 +217,15 @@ let FleetDisruptionBudget = {
 }
 in
 let Policy = {
-  tick_ms | Number | Positive | default = 15000,
-  attempt_lease_ms | Number | Positive | default = 3600000,
-  renew_before_ms | Number | Positive | default = 600000,
-  blocked_decision_after_ms | Number | Positive | default = 300000,
-  nudge_after_ms | Number | Positive | default = 600000,
+  tick_ms | Number | PositiveMilliseconds "dispatch tick cadence" | default = 15000,
+  attempt_lease_ms | Number | PositiveMilliseconds "attempt lease duration" | default = 3600000,
+  renew_before_ms | Number | PositiveMilliseconds "lease renewal lead window" | default = 600000,
+  blocked_decision_after_ms | Number | PositiveMilliseconds "blocked decision timeout" | default = 300000,
+  nudge_after_ms | Number | PositiveMilliseconds "stalled attempt nudge delay" | default = 600000,
   max_nudges | Number | Count | default = 2,
-  claim_lease_ms | Number | Positive | default = 3600000,
-  max_claim_lease_ms | Number | Positive | default = 14400000,
-  stale_observation_after_ms | Number | Count | default = 900000,
+  claim_lease_ms | Number | PositiveMilliseconds "default claim lease duration" | default = 3600000,
+  max_claim_lease_ms | Number | PositiveMilliseconds "maximum claim lease duration" | default = 14400000,
+  stale_observation_after_ms | Number | NonNegativeMilliseconds "observation staleness threshold" | default = 900000,
   stale_keep_waiting_leases | Number | Positive | default = 2,
 }
 in
