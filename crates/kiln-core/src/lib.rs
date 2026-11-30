@@ -2,40 +2,27 @@
 
 extern crate alloc;
 
-pub mod build;
-pub mod change_review;
-pub mod cob;
-pub mod convergence;
-pub mod discovery;
-pub mod domain;
-pub mod fair_admission;
-pub mod fleet;
-pub mod gating;
-pub mod hosting;
-pub mod implementation;
-pub mod interchange;
-pub mod inventory;
-pub mod monorepo;
-pub mod nix_ci;
-pub mod operations;
-pub mod paths;
-pub mod preview;
-pub mod projection;
-pub mod provider;
-pub mod remote;
-pub mod repository_catalog;
-pub mod review;
-pub mod semantic_merge;
-pub mod source;
-pub mod source_graph;
-pub mod task_ops;
-pub mod trigger;
-pub mod trigger_filter;
-pub mod types;
-pub mod untrusted;
-pub mod workflow;
+pub use kiln_ci_core::{
+    build, convergence, discovery, domain, gating, interchange, inventory, monorepo, nix_ci,
+    operations, paths, preview, provider, remote, repository_catalog, source, source_graph,
+    task_ops, trigger, trigger_filter, untrusted, workflow,
+};
+pub use kiln_fleet_core as fleet;
+pub use kiln_impl_core as implementation;
+pub use kiln_review_core::{change_review, cob, hosting, projection, review, semantic_merge};
+pub use kiln_types as types;
 
-pub use types::{
+pub mod fair_admission {
+    pub use kiln_ci_core::fair_admission::*;
+    pub use kiln_impl_core::host_owner::{
+        HostOwnerDecision, HostOwnerLimits, HostOwnerProfile, HostOwnerRegistration,
+        HostOwnerRepository, HostOwnerWorkClass, HostReleasePlan, HostReservationPlan,
+        MAX_HOST_OWNER_PROJECT_BYTES, MAX_HOST_OWNER_REPOSITORY_BYTES,
+        host_owner_account_identity, host_owner_governed, is_host_owner_account,
+    };
+}
+
+pub use kiln_types::{
     Alias, AttemptId, CandidateId, CommandId, ContentId, Diagnostic, EffectId, EvaluationId,
     ExternalRef, PipelineRevisionId, ProjectId, ProviderProfileId, RunId, StreamId, TaskId,
 };

@@ -1,6 +1,10 @@
 [workspace]
 members = [
   "crates/kiln-types",
+  "crates/kiln-ci-core",
+  "crates/kiln-review-core",
+  "crates/kiln-impl-core",
+  "crates/kiln-fleet-core",
   "crates/kiln-http-shell",
   "crates/kiln-forge-shell",
   "crates/kiln-core",
@@ -66,6 +70,10 @@ members = [
 # `--workspace` builds/tests.
 default-members = [
   "crates/kiln-types",
+  "crates/kiln-ci-core",
+  "crates/kiln-review-core",
+  "crates/kiln-impl-core",
+  "crates/kiln-fleet-core",
   "crates/kiln-http-shell",
   "crates/kiln-forge-shell",
   "crates/kiln-core",
@@ -231,6 +239,10 @@ differential-execution-core = { path = "vendor/differential-execution-harness/cr
 host-control-core = { path = "vendor/host-control/crates/host-control-core" }
 # Package `onix-kiln-core`; the key and the library name stay `kiln-core`/`kiln_core`.
 kiln-types = { path = "crates/kiln-types" }
+kiln-ci-core = { path = "crates/kiln-ci-core" }
+kiln-review-core = { path = "crates/kiln-review-core" }
+kiln-impl-core = { path = "crates/kiln-impl-core" }
+kiln-fleet-core = { path = "crates/kiln-fleet-core" }
 kiln-http-shell = { path = "crates/kiln-http-shell" }
 kiln-forge-shell = { path = "crates/kiln-forge-shell" }
 kiln-core = { package = "onix-kiln-core", path = "crates/kiln-core" }

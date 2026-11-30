@@ -22,27 +22,27 @@ use kiln_adapter_herdr::{
     attempt_short, evaluate_queued_rebalance, place, place_with_policy,
 };
 use kiln_adapter_swarm::Article;
-use kiln_core::fleet::finalizers::{FinalizerCommand, FinalizerKey, TargetOutcome};
-use kiln_core::fleet::placement::MoveRequest;
-use kiln_core::fleet::reconciler::{
+use kiln_fleet_core::finalizers::{FinalizerCommand, FinalizerKey, TargetOutcome};
+use kiln_fleet_core::placement::MoveRequest;
+use kiln_fleet_core::reconciler::{
     HostReconcileInput, plan_drift_reconcile, plan_finalizer_reconcile,
 };
-use kiln_core::fleet::scheduling::{
+use kiln_fleet_core::scheduling::{
     CordonState, DEFAULT_CPU_SHED_PCT, DEFAULT_MEMORY_SHED_PCT, SchedulingMatch,
     evaluate_machine_placement, synthesize_pressure_taints,
 };
-use kiln_core::fleet::{
+use kiln_fleet_core::{
     AgentStatus, ClaimCommand, ClaimEffect, ClaimOutcome, FleetAgent, FleetEffect, FleetScope,
     FleetSession, FleetTarget, ForeignClaim, HandoffInstructions, Observation, Placement,
     ScopePath, SessionState, SessionWorkspace, branch_name, overlaps, parse_scope,
     render_attempt_prompt,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, FailureClass as AttemptFailure,
     INTERACTIVE_AGENT_EFFECT, INTERACTIVE_PROVIDER_PROFILE, ImplementationAttempt,
     ImplementationDispatchPlan, ImplementationWork, MAX_DISPATCH_TOKENS, WorkspaceIsolation,
 };
-use kiln_core::types::{ContentId, ExternalRef, ProviderProfileId};
+use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
 use kiln_implementer::Implementer;
 use kiln_implementer::verification::HERDR_CANDIDATE_RECEIPT_SCHEMA;
 use serde_json::json;
@@ -547,7 +547,7 @@ impl Dispatcher {
                     ClaimCommand::MirrorObserved {
                         identity: identity.clone(),
                         release,
-                        status: kiln_core::fleet::MirrorStatus::Posted {
+                        status: kiln_fleet_core::MirrorStatus::Posted {
                             message_id: Some(message_id.clone()),
                         },
                     },
@@ -967,7 +967,7 @@ impl Dispatcher {
             );
         };
         // These reads can race a queued rebind; prove their exact association.
-        if !kiln_core::implementation::admit_dispatch_plan(&work, &record, &plan)
+        if !kiln_impl_core::admit_dispatch_plan(&work, &record, &plan)
             .is_ok_and(|identity| identity == reservation.plan)
         {
             return unplaced(
@@ -1149,7 +1149,7 @@ impl Dispatcher {
         inventory: &HerdrInventory,
         attempt: &ContentId,
         fence: u64,
-        reservation_id: &kiln_core::types::EffectId,
+        reservation_id: &kiln_types::EffectId,
         destination: &str,
         now_ms: u64,
     ) -> Result<(), String> {
@@ -1717,7 +1717,7 @@ impl Dispatcher {
             .values()
             .filter(|claim| {
                 claim.attempt.as_ref() == Some(&session.attempt)
-                    && claim.state == kiln_core::fleet::ClaimState::Open
+                    && claim.state == kiln_fleet_core::ClaimState::Open
             })
             .map(|claim| (claim.identity.clone(), claim.fence))
             .collect();
@@ -2002,7 +2002,7 @@ pub fn git_base(work: &ImplementationWork) -> Option<String> {
 /// unparseable (never narrower than the work).
 #[must_use]
 pub fn work_scopes(work: &ImplementationWork) -> Vec<FleetScope> {
-    let whole = || parse_scope(&work.repository, kiln_core::fleet::WHOLE_REPOSITORY_PATH).ok();
+    let whole = || parse_scope(&work.repository, kiln_fleet_core::WHOLE_REPOSITORY_PATH).ok();
     if work.permitted_paths.is_empty() {
         return whole().into_iter().collect();
     }

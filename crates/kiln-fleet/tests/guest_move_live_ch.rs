@@ -10,14 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use kiln_core::fleet::guest_move::{
+use kiln_fleet_core::guest_move::{
     DestinationAdmission, DestinationPlacementGrant, GuestCompatibilityProfile, GuestMoveEffect,
     GuestMoveOutcome, GuestMovePlan, GuestMoveReconcileObservation, GuestMoveRequest,
     GuestMoveSource, GuestMoveStepKind, GuestMoveStepStatus, GuestMoveSubmit, GuestRunState,
     GuestSourceKind, ReconnectConfirmation,
 };
-use kiln_core::implementation::Enrollment;
-use kiln_core::types::ContentId;
+use kiln_impl_core::Enrollment;
+use kiln_types::ContentId;
 use kiln_fleet::api::Service;
 use kiln_fleet::config::FleetConfig;
 use kiln_fleet::guest_move::{

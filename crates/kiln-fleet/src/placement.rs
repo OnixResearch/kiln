@@ -2,9 +2,9 @@
 //! the API never starts, stops, or resumes a provider session directly.
 
 use kiln_adapter_herdr::{HerdrInventory, MachineLoad, Occupancy, place};
-use kiln_core::fleet::ClaimContext;
-use kiln_core::fleet::placement::{MovePlan, SplitPlan};
-use kiln_core::types::ContentId;
+use kiln_fleet_core::ClaimContext;
+use kiln_fleet_core::placement::{MovePlan, SplitPlan};
+use kiln_types::ContentId;
 use kiln_implementer::Implementer;
 use kiln_implementer::admission::{MoveStatus, SplitStatus};
 use serde::Serialize;
@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::api::Service;
 use crate::controls::filter_draining_occupancy;
 
-pub use kiln_core::fleet::placement::{MoveRequest, MoveSubmit, SplitRequest, SplitSubmit};
+pub use kiln_fleet_core::placement::{MoveRequest, MoveSubmit, SplitRequest, SplitSubmit};
 
 #[derive(Debug, Serialize)]
 pub struct Capabilities {

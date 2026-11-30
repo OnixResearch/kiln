@@ -62,7 +62,15 @@ fn live_workspace_no_deps_dag_satisfies_architecture_boundaries() -> Result<(), 
     let json = run_cargo_metadata(&["metadata", "--no-deps", "--format-version", "1"])?;
     let edges = parse_cargo_metadata_no_deps_edges(&json)?;
 
-    for required in ["onix-kiln-core", "kiln-types", "kiln-ui-core"] {
+    for required in [
+        "onix-kiln-core",
+        "kiln-types",
+        "kiln-ci-core",
+        "kiln-review-core",
+        "kiln-impl-core",
+        "kiln-fleet-core",
+        "kiln-ui-core",
+    ] {
         if !edges.contains_key(required) {
             return Err(format!(
                 "expected workspace crate `{required}` in cargo metadata --no-deps graph"
@@ -83,7 +91,15 @@ fn live_workspace_resolved_dag_has_no_forbidden_providers_or_async_runtime() -> 
     let json = run_cargo_metadata(&["metadata", "--locked", "--format-version", "1", "--offline"])?;
     let edges = parse_cargo_metadata_resolved_edges(&json)?;
 
-    for required in ["onix-kiln-core", "kiln-types", "kiln-ui-core"] {
+    for required in [
+        "onix-kiln-core",
+        "kiln-types",
+        "kiln-ci-core",
+        "kiln-review-core",
+        "kiln-impl-core",
+        "kiln-fleet-core",
+        "kiln-ui-core",
+    ] {
         if !edges.contains_key(required) {
             return Err(format!(
                 "expected workspace crate `{required}` in resolved cargo metadata graph"

@@ -12,9 +12,9 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use kiln_core::implementation::Enrollment;
-use kiln_core::implementation::authority::{ENTRY_POINTS, FLEET_API, entry_point_roles};
-use kiln_core::implementation::grant::GrantRole;
+use kiln_impl_core::Enrollment;
+use kiln_impl_core::authority::{ENTRY_POINTS, FLEET_API, entry_point_roles};
+use kiln_impl_core::grant::GrantRole;
 use kiln_implementer::authority_config::ImplementationAuthorityConfig;
 use kiln_implementer::{Implementer, PooledConnection};
 
@@ -314,7 +314,7 @@ pub fn classify(error: &str) -> ErrorClass {
 
 #[cfg(test)]
 mod tests {
-    use kiln_core::fleet::scheduling::CordonState;
+    use kiln_fleet_core::scheduling::CordonState;
 
     use super::*;
 

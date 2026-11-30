@@ -7,11 +7,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AcceptanceObligation, Enrollment, IMPLEMENTATION_WORK_SCHEMA, ImplementationWork, SourceRef,
     TerminalPolicy, WorkBudget, WorkSourceKind,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use serde_json::{Value, json};
 
 pub const COORDINATOR: &str = "britton-desktop";
@@ -100,7 +100,7 @@ pub fn work(base: &str, profile: &ContentId, paths: &[&str]) -> TestResult<Imple
         permitted_paths: paths.iter().map(|path| (*path).to_owned()).collect(),
         permitted_effects: BTreeSet::from([
             "write_source".to_owned(),
-            kiln_core::implementation::INTERACTIVE_AGENT_EFFECT.to_owned(),
+            kiln_impl_core::INTERACTIVE_AGENT_EFFECT.to_owned(),
         ]),
         verification_profile: profile.clone(),
         budget: WorkBudget {

@@ -4,7 +4,7 @@
 //! atomic durable key persistence (`0o600`), and CSPRNG key generation while
 //! delegating all policy checks, claim validation, deterministic `jti`
 //! derivation, discovery metadata, and JWKS encoding to the pure
-//! `kiln_core::fleet::workload_identity` state machine.
+//! `kiln_fleet_core::workload_identity` state machine.
 
 use std::fmt;
 use std::fs;
@@ -17,12 +17,12 @@ use durable_file_publication::core::{
 use durable_file_publication::shell::LinuxDirectory;
 use durable_file_publication::shell::{StageNameSource, publish_one_file};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use kiln_core::fleet::workload_identity::{
+use kiln_fleet_core::workload_identity::{
     DEFAULT_WORKLOAD_TOKEN_TTL_SECS, JwksDocument, MAX_WORKLOAD_TOKEN_TTL_SECS,
     OidcDiscoveryDocument, PreparedWorkloadToken, WorkloadIdentityPolicy, WorkloadTokenRequest,
     assemble_signed_jwt, build_ed25519_jwks, build_oidc_discovery, prepare_workload_token,
 };
-use kiln_core::types::Diagnostic;
+use kiln_types::Diagnostic;
 use rcan::{
     Capability as _, CapabilityOrigin, DST as RCAN_DST, Expires as RcanExpires, Rcan,
     VERSION as RCAN_VERSION,
@@ -1072,7 +1072,7 @@ pub fn verify_rcan_delegation(
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::{Signature, VerifyingKey};
-    use kiln_core::fleet::workload_identity::{
+    use kiln_fleet_core::workload_identity::{
         UcanCapability, WorkloadTokenFormat, WorkloadTokenRequest,
     };
 

@@ -11,17 +11,17 @@ use std::path::{Path, PathBuf};
 
 use kiln_adapter_herdr::AgentKind;
 use kiln_adapter_swarm::SwarmConfig;
-use kiln_core::fleet::scheduling::{FleetDisruptionBudget, MachineTaint};
-use kiln_core::fleet::workload_identity::{
+use kiln_fleet_core::scheduling::{FleetDisruptionBudget, MachineTaint};
+use kiln_fleet_core::workload_identity::{
     MAX_AUDIENCE_ALLOWLIST, MAX_CLAIM_FIELD_BYTES, build_oidc_discovery,
 };
-use kiln_core::fleet::{
+use kiln_fleet_core::{
     DEFAULT_ATTEMPT_LEASE_MS, DEFAULT_BLOCKED_DECISION_AFTER_MS, DEFAULT_CLAIM_LEASE_MS,
     DEFAULT_MAX_NUDGES, DEFAULT_NUDGE_AFTER_MS, DEFAULT_RENEW_BEFORE_MS,
     DEFAULT_STALE_KEEP_WAITING_LEASES, DEFAULT_STALE_OBSERVATION_AFTER_MS, DEFAULT_TICK_MS,
     FleetPolicy, MAX_CLAIM_LEASE_MS, MIN_CLAIM_LEASE_MS,
 };
-use kiln_core::implementation::swarm::from_address;
+use kiln_impl_core::swarm::from_address;
 use serde::{Deserialize, Serialize};
 
 pub const FLEET_CONFIG_SCHEMA: &str = "kiln.fleet.v1";
@@ -545,11 +545,11 @@ impl FleetConfig {
                 &endpoint.snapshot_dir,
                 "cloud_hypervisor_endpoints.snapshot_dir",
             )?;
-            if endpoint.max_slots > kiln_core::fleet::live_policy::MAX_MACHINE_SLOT_CAP {
+            if endpoint.max_slots > kiln_fleet_core::live_policy::MAX_MACHINE_SLOT_CAP {
                 return Err(format!(
                     "cloud_hypervisor_endpoints machine {:?} max_slots exceeds {}",
                     endpoint.machine,
-                    kiln_core::fleet::live_policy::MAX_MACHINE_SLOT_CAP
+                    kiln_fleet_core::live_policy::MAX_MACHINE_SLOT_CAP
                 ));
             }
         }

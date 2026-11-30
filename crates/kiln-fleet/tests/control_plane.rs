@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use common::{COORDINATOR, PEER, config, executable, write_enrollment};
-use kiln_core::fleet::finalizers::{FinalizerCommand, FinalizerKey, TargetOutcome};
+use kiln_fleet_core::finalizers::{FinalizerCommand, FinalizerKey, TargetOutcome};
 use kiln_fleet::api::Service;
 use kiln_fleet::config::FleetConfig;
 use kiln_fleet::http::Request;

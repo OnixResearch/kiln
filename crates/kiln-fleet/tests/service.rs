@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use common::{COORDINATOR, PEER, TestResult, config, executable, write_enrollment};
-use kiln_core::implementation::{SourceRef, WorkSourceKind};
-use kiln_core::types::ExternalRef;
+use kiln_impl_core::{SourceRef, WorkSourceKind};
+use kiln_types::ExternalRef;
 use kiln_fleet::api::Service;
 use kiln_fleet::client::ApiClient;
 use kiln_fleet::config::FleetConfig;
@@ -1614,15 +1614,15 @@ fn observation_routes_load_no_holder_seed() -> TestResult {
 #[test]
 // r[verify kiln.fleet.api] r[verify kiln.fleet.dispatch]
 fn attempts_and_metrics_expose_session_observation_age() -> TestResult {
-    use kiln_core::fleet::{
+    use kiln_fleet_core::{
         AgentStatus, DEFAULT_STALE_OBSERVATION_AFTER_MS, Observation, Placement, SessionWorkspace,
     };
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         AcceptanceObligation, DEFAULT_LEASE_MS, IMPLEMENTATION_WORK_SCHEMA,
         INTERACTIVE_AGENT_EFFECT, ImplementationWork, SourceRef, TerminalPolicy, WorkBudget,
         WorkSourceKind,
     };
-    use kiln_core::types::{ContentId, ExternalRef};
+    use kiln_types::{ContentId, ExternalRef};
     use std::collections::BTreeSet;
 
     let fixture = fixture()?;
@@ -1962,7 +1962,7 @@ fn assert_pid_dead(raw_pid: i32) -> TestResult {
 
 #[test]
 fn hold_fake_clock_renews_within_one_third_lease_and_tracks_fence() -> TestResult {
-    use kiln_core::fleet::{ClaimEffect, ClaimState, MirrorStatus};
+    use kiln_fleet_core::{ClaimEffect, ClaimState, MirrorStatus};
     use kiln_fleet::hold::{HoldSpec, run_with};
 
     // Part A: real loopback Service + FakeHoldClock with 3-minute lease (renew <= 60_000 ms).
@@ -2234,7 +2234,7 @@ fn hold_fake_clock_renews_within_one_third_lease_and_tracks_fence() -> TestResul
 
 #[test]
 fn hold_stale_fence_or_expired_renew_kills_child_and_exits_one_without_release() -> TestResult {
-    use kiln_core::fleet::ClaimState;
+    use kiln_fleet_core::ClaimState;
     use kiln_fleet::hold::{HoldSpec, run_with};
 
     // Case A: claim externally released before renew -> 409 stale -> kills child, exits 1, sends NO release.
@@ -2388,15 +2388,15 @@ fn hold_stale_fence_or_expired_renew_kills_child_and_exits_one_without_release()
 
 #[test]
 fn hold_and_dispatched_attempt_claims_remain_independent() -> TestResult {
-    use kiln_core::fleet::{
+    use kiln_fleet_core::{
         AgentStatus, ClaimCommand, ClaimState, FleetAgent, Observation, Placement,
         SessionWorkspace, parse_scope_text,
     };
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         AcceptanceObligation, IMPLEMENTATION_WORK_SCHEMA, INTERACTIVE_AGENT_EFFECT,
         ImplementationWork, SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind,
     };
-    use kiln_core::types::{ContentId, ExternalRef};
+    use kiln_types::{ContentId, ExternalRef};
     use kiln_fleet::dispatch::Dispatcher;
     use kiln_fleet::hold::{HoldSpec, run_with};
     use std::collections::BTreeSet;
@@ -2710,7 +2710,7 @@ esac
 
 #[test]
 fn hold_unreachable_coordinator_keeps_running_and_warns_until_lease_expires() -> TestResult {
-    use kiln_core::fleet::ClaimState;
+    use kiln_fleet_core::ClaimState;
     use kiln_fleet::hold::{HoldSpec, run_with};
 
     // Subcase A: transient outage (DropConnection + 503) keeps child running and recovers before expires_ms.
@@ -2895,7 +2895,7 @@ fn hold_unreachable_coordinator_keeps_running_and_warns_until_lease_expires() ->
 
 #[test]
 fn hold_refuses_existing_same_holder_claim_without_collision_or_release() -> TestResult {
-    use kiln_core::fleet::ClaimState;
+    use kiln_fleet_core::ClaimState;
     use kiln_fleet::hold::{HoldSpec, run_with};
 
     let fixture = fixture()?;
@@ -3042,7 +3042,7 @@ fn hold_refuses_existing_same_holder_claim_without_collision_or_release() -> Tes
 
 #[test]
 fn hold_slow_renew_crossing_deadline_stops_child_without_second_renew() -> TestResult {
-    use kiln_core::fleet::ClaimState;
+    use kiln_fleet_core::ClaimState;
     use kiln_fleet::hold::{HoldSpec, run_with};
 
     for (label, renew_mode) in [
@@ -3179,7 +3179,7 @@ exit 1
     let service = Arc::new(Service::new(cfg)?);
 
     let base_ms =
-        kiln_core::implementation::swarm::parse_rfc2822_ms("Thu, 26 Nov 2026 03:55:00 +0000")
+        kiln_impl_core::swarm::parse_rfc2822_ms("Thu, 26 Nov 2026 03:55:00 +0000")
             .ok_or("bad rfc2822 date")?;
 
     // Acquire one short-lived (1m) claim and one longer (10m) claim.
@@ -3508,7 +3508,7 @@ fn claim_cancel_and_answer_routes_accept_and_deduplicate_request_id() -> TestRes
     )?;
     store.admit(&work, None)?;
     let attempt = store
-        .claim_next(now + 50, kiln_core::implementation::DEFAULT_LEASE_MS)?
+        .claim_next(now + 50, kiln_impl_core::DEFAULT_LEASE_MS)?
         .ok_or("missing attempt")?;
     let attempt_id = attempt.identity.as_str().to_owned();
 

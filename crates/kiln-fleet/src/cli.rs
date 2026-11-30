@@ -472,7 +472,7 @@ fn swarm_command(arguments: &[String]) -> Result<i32, Usage> {
             if let Some(member) = flags.get("--member") {
                 let mut bytes = member.bytes();
                 let valid = !member.is_empty()
-                    && member.len() <= kiln_core::fleet::MAX_MEMBER_NAME_BYTES
+                    && member.len() <= kiln_fleet_core::MAX_MEMBER_NAME_BYTES
                     && bytes
                         .next()
                         .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
@@ -1127,7 +1127,7 @@ fn parse_strict_bool_flag(flags: &Flags, name: &str) -> Result<Option<bool>, Usa
 }
 
 fn parse_config_reload(arguments: &[String]) -> Result<ParsedRequest, Usage> {
-    use kiln_core::fleet::live_policy::{
+    use kiln_fleet_core::live_policy::{
         MAX_LIVE_POLICY_OVERRIDES, MAX_MACHINE_LABEL_BYTES, MAX_MACHINE_SLOT_CAP, MAX_TICK_MS,
         MAX_WORKLOAD_AUDIENCES, MIN_TICK_MS,
     };
@@ -1269,7 +1269,7 @@ fn parse_u32_flag(flags: &Flags, name: &str) -> Result<u32, Usage> {
 }
 
 fn parse_scale_request(arguments: &[String], path: &str) -> Result<ParsedRequest, Usage> {
-    use kiln_core::fleet::autoscaler::{
+    use kiln_fleet_core::autoscaler::{
         MAX_COOLDOWN_MS, MAX_HOURLY_BUDGET_CENTS, MAX_POOL_ID_BYTES, MAX_POOL_WORKERS,
         MAX_PRESSURE_PERMILLE, MAX_SCALE_STEP, MIN_COOLDOWN_MS,
     };

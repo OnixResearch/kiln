@@ -5,7 +5,7 @@
 //! handoffs, decisions) to authenticated machines and runs one dispatch
 //! thread that follows herdr sessions from claimed work to a captured
 //! candidate handoff. Every decision is made by the pure
-//! `kiln_core::fleet` rules over the durable store; this crate performs
+//! `kiln_fleet_core` rules over the durable store; this crate performs
 //! effects and reports observations. Agent and swarm text is data.
 
 pub mod api;

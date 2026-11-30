@@ -14,8 +14,8 @@ use std::process::Command;
 use std::sync::{Arc, LazyLock};
 
 use common::{COORDINATOR, PEER, REPOSITORY, TestResult, config, executable, write_enrollment};
-use kiln_core::fleet::{ClaimState, SessionState};
-use kiln_core::implementation::{AttemptPhase, ImplementationWork, SupersessionRule};
+use kiln_fleet_core::{ClaimState, SessionState};
+use kiln_impl_core::{AttemptPhase, ImplementationWork, SupersessionRule};
 use kiln_fleet::api::Service;
 use kiln_fleet::config::FleetConfig;
 use kiln_fleet::dispatch::Dispatcher;
@@ -303,10 +303,10 @@ fn fleet(real: bool) -> TestResult<Fleet> {
     lattice.title = "Lattice-only work".into();
     lattice
         .permitted_effects
-        .remove(kiln_core::implementation::INTERACTIVE_AGENT_EFFECT);
+        .remove(kiln_impl_core::INTERACTIVE_AGENT_EFFECT);
     for alias in &mut lattice.aliases {
         alias.native_id = "onix/kiln#8".into();
-        alias.source = kiln_core::types::ExternalRef::new("github", "issue", "onix/kiln#8")
+        alias.source = kiln_types::ExternalRef::new("github", "issue", "onix/kiln#8")
             .map_err(|error| error.message)?;
     }
     lattice.priority = 9;
@@ -327,7 +327,7 @@ fn fleet(real: bool) -> TestResult<Fleet> {
 
 fn move_fixture(
     peer_checkout: bool,
-) -> TestResult<(Fleet, kiln_core::fleet::placement::MoveRequest)> {
+) -> TestResult<(Fleet, kiln_fleet_core::placement::MoveRequest)> {
     let mut fleet = fleet(false)?;
     fleet.dispatcher.tick(now())?;
     let mut store = fleet.service.store.open_coordinator()?;
@@ -366,7 +366,7 @@ fn move_fixture(
     fleet.dispatcher.set_pressure_sampling_enabled(false);
     Ok((
         fleet,
-        kiln_core::fleet::placement::MoveRequest {
+        kiln_fleet_core::placement::MoveRequest {
             attempt: attempt.identity,
             fence: attempt.fence,
             reservation: attempt
@@ -405,7 +405,7 @@ fn move_route(
 #[test]
 // r[verify kiln.sdlc.queued_workload_move.scenario.operator]
 fn queued_move_replaces_automatic_reservation_and_launches_once_on_selected_host() -> TestResult {
-    use kiln_core::fleet::placement::MovePlan;
+    use kiln_fleet_core::placement::MovePlan;
     let (mut fleet, request) = move_fixture(true)?;
     let mut store = fleet.service.store.open_coordinator()?;
     let attempts = move_route(&fleet, COORDINATOR, "GET", "/v1/attempts", &Value::Null);
@@ -489,7 +489,7 @@ fn queued_move_replaces_automatic_reservation_and_launches_once_on_selected_host
             .for_attempt(&request.attempt)
             .is_none()
     );
-    let stale_placement = kiln_core::fleet::Placement {
+    let stale_placement = kiln_fleet_core::Placement {
         attempt: request.attempt.clone(),
         fence: request.fence,
         work: after.work_identity,
@@ -616,7 +616,7 @@ fn queued_move_refuses_stale_and_unadmitted_requests_and_loses_to_reserved_sessi
     let plan = preview_move(&fleet.service, &mut store, request.clone(), now())?;
     let mut dispatcher_store = fleet.service.store.open_coordinator()?;
     let bound = dispatcher_store.fleet_bind_reserved_session(
-        kiln_core::fleet::Placement {
+        kiln_fleet_core::Placement {
             attempt: request.attempt.clone(),
             fence: request.fence,
             work: plan.work,
@@ -673,7 +673,7 @@ fn queued_move_round_trip_never_reuses_old_cas_token() -> TestResult {
         destination: request.destination,
     };
     submit_move(&fleet.service, &mut store, submission.clone(), clock)?;
-    let return_request = kiln_core::fleet::placement::MoveRequest {
+    let return_request = kiln_fleet_core::placement::MoveRequest {
         attempt: request.attempt.clone(),
         fence: request.fence,
         reservation: first.new_reservation,
@@ -698,7 +698,7 @@ fn queued_move_round_trip_never_reuses_old_cas_token() -> TestResult {
         submit_move(&fleet.service, &mut store, submission, clock)?.state,
         MoveState::Superseded
     );
-    let stale_placement = kiln_core::fleet::Placement {
+    let stale_placement = kiln_fleet_core::Placement {
         attempt: request.attempt,
         fence: request.fence,
         work: return_plan.work,
@@ -716,9 +716,9 @@ fn queued_move_round_trip_never_reuses_old_cas_token() -> TestResult {
 
 #[test]
 fn queued_move_eligible_matches_admission_for_re_move_and_refused_states() -> TestResult {
-    use kiln_core::fair_admission::AdmissionPolicy;
-    use kiln_core::operations::FairnessStrategy;
-    use kiln_core::types::{Alias, ContentId};
+    use kiln_ci_core::fair_admission::AdmissionPolicy;
+    use kiln_ci_core::operations::FairnessStrategy;
+    use kiln_types::{Alias, ContentId};
     use kiln_fleet::dispatch::placement::{
         MoveSubmit, SplitSubmit, preview as preview_split, preview_move, submit as submit_split,
         submit_move,
@@ -822,7 +822,7 @@ fn queued_move_eligible_matches_admission_for_re_move_and_refused_states() -> Te
             .attempt(&sess_request.attempt)?
             .ok_or("attempt missing")?;
         sess_store.fleet_bind_reserved_session(
-            kiln_core::fleet::Placement {
+            kiln_fleet_core::Placement {
                 attempt: sess_request.attempt,
                 fence: sess_request.fence,
                 work: attempt.work_identity,
@@ -851,8 +851,8 @@ fn queued_move_eligible_matches_admission_for_re_move_and_refused_states() -> Te
 fn split_fixture(
     second_path: &str,
     dependent: bool,
-) -> TestResult<(Fleet, kiln_core::fleet::placement::SplitRequest)> {
-    use kiln_core::fleet::placement::{SplitRequest, SplitUnit};
+) -> TestResult<(Fleet, kiln_fleet_core::placement::SplitRequest)> {
+    use kiln_fleet_core::placement::{SplitRequest, SplitUnit};
     let mut fleet = fleet(false)?;
     let inventory_path = fleet.root.join("inventory.json");
     let mut inventory: Value = serde_json::from_slice(&fs::read(&inventory_path)?)?;
@@ -876,7 +876,7 @@ fn split_fixture(
     other.permitted_paths = vec![second_path.into()];
     let alias = other.aliases.first_mut().ok_or("fixture alias")?;
     alias.native_id = "onix/kiln#9".into();
-    alias.source = kiln_core::types::ExternalRef::new("github", "issue", "onix/kiln#9")
+    alias.source = kiln_types::ExternalRef::new("github", "issue", "onix/kiln#9")
         .map_err(|error| error.message)?;
     let first_id = fleet.work.identity().map_err(|error| error.message)?;
     if dependent {
@@ -916,7 +916,7 @@ fn split_reserves_then_observes_exact_two_host_lineage_and_reconciles_lost_start
     let (mut fleet, request) = split_fixture("requirements", false)?;
     let mut store = fleet.service.store.open_coordinator()?;
     let plan = preview(&fleet.service, &mut store, request.clone(), now())?;
-    let reversed = kiln_core::fleet::placement::SplitRequest {
+    let reversed = kiln_fleet_core::placement::SplitRequest {
         units: request.units.iter().rev().cloned().collect(),
     };
     assert_eq!(preview(&fleet.service, &mut store, reversed, now())?, plan);
@@ -1079,7 +1079,7 @@ fn now() -> u64 {
 }
 
 impl Fleet {
-    fn session(&self) -> TestResult<kiln_core::fleet::FleetSession> {
+    fn session(&self) -> TestResult<kiln_fleet_core::FleetSession> {
         let state = self.service.store.open_coordinator()?.fleet_state()?;
         Ok(state
             .sessions
@@ -1129,7 +1129,7 @@ impl Fleet {
         assert_eq!(first.free_slots, 1);
         assert_eq!(
             first.performed,
-            vec![kiln_core::fleet::FleetEffect::ClaimNext]
+            vec![kiln_fleet_core::FleetEffect::ClaimNext]
         );
         let mut store = self.service.store.open_coordinator()?;
         let views = store.fleet_attempt_views(now())?;
@@ -1152,7 +1152,7 @@ impl Fleet {
         let second = self.dispatcher.tick(now())?;
         assert!(matches!(
             second.performed.as_slice(),
-            [kiln_core::fleet::FleetEffect::Place { .. }]
+            [kiln_fleet_core::FleetEffect::Place { .. }]
         ));
         let session = self.session()?;
         assert_eq!(session.state, SessionState::Prompted, "{session:?}");
@@ -1203,8 +1203,8 @@ impl Fleet {
     }
 }
 
-fn identity(text: &str) -> TestResult<kiln_core::types::ContentId> {
-    Ok(kiln_core::types::ContentId::from_blake3_hex(text).map_err(|error| error.message)?)
+fn identity(text: &str) -> TestResult<kiln_types::ContentId> {
+    Ok(kiln_types::ContentId::from_blake3_hex(text).map_err(|error| error.message)?)
 }
 
 #[test]
@@ -1218,7 +1218,7 @@ fn interactive_work_is_dispatched_handed_off_and_exported() -> TestResult {
     let capture = fleet.dispatcher.tick(now())?;
     assert!(matches!(
         capture.performed.as_slice(),
-        [kiln_core::fleet::FleetEffect::Capture { .. }]
+        [kiln_fleet_core::FleetEffect::Capture { .. }]
     ));
     let fetched = git(
         &fleet.authority,
@@ -1272,12 +1272,12 @@ fn interactive_work_is_dispatched_handed_off_and_exported() -> TestResult {
     assert!(
         stop.performed
             .iter()
-            .any(|effect| matches!(effect, kiln_core::fleet::FleetEffect::Cancel { .. }))
+            .any(|effect| matches!(effect, kiln_fleet_core::FleetEffect::Cancel { .. }))
     );
     assert!(
         stop.performed
             .iter()
-            .any(|effect| matches!(effect, kiln_core::fleet::FleetEffect::Stop { .. }))
+            .any(|effect| matches!(effect, kiln_fleet_core::FleetEffect::Stop { .. }))
     );
     let attempt_id = identity(&attempt)?;
     assert_eq!(
@@ -1300,7 +1300,7 @@ fn interactive_work_is_dispatched_handed_off_and_exported() -> TestResult {
         quiet
             .performed
             .iter()
-            .all(|effect| matches!(effect, kiln_core::fleet::FleetEffect::ClaimNext)),
+            .all(|effect| matches!(effect, kiln_fleet_core::FleetEffect::ClaimNext)),
         "{:?}",
         quiet.performed
     );

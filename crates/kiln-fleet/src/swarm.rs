@@ -10,14 +10,14 @@ use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
 
 use kiln_adapter_swarm::{Article, PostOutcome, PostReceipt, SwarmClient, SwarmConfig};
-use kiln_core::fleet::{
+use kiln_fleet_core::{
     ClaimEffect, ClaimState, ClaimVerb, FOREIGN_CLAIM_STALE_MS, FleetClaimRegistry, ForeignClaim,
     MirrorStatus, parse_scope, scope_subject,
 };
-use kiln_core::implementation::swarm::{
+use kiln_impl_core::swarm::{
     ClaimArticle, from_address, parse_rfc2822_ms, parse_subject,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 
 use crate::exec::Child;
 
@@ -316,7 +316,7 @@ pub fn mirror_status(receipt: PostReceipt) -> Option<MirrorStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::fleet::{ClaimCommand, ClaimContext, ClaimOutcome, FleetAgent, decide};
+    use kiln_fleet_core::{ClaimCommand, ClaimContext, ClaimOutcome, FleetAgent, decide};
 
     const NOW: u64 = 1_795_042_860_000;
     const RECENT: &str = "Wed, 18 Nov 2026 23:00:59 +0000";

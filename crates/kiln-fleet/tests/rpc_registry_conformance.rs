@@ -1,6 +1,6 @@
 //! Bidirectional conformance tests for `FLEET_RPC_REGISTRY` across all five
 //! control-plane surfaces:
-//! 1. `kiln_core::implementation::authority::ENTRY_POINTS` (`FLEET_API`)
+//! 1. `kiln_impl_core::authority::ENTRY_POINTS` (`FLEET_API`)
 //! 2. `crates/kiln-fleet/src/api.rs` (`Service::route` arms + `match_rpc_endpoint`)
 //! 3. `crates/kiln-fleet/src/mcp.rs` (live MCP `tools/list` catalog)
 //! 4. `crates/kiln-fleet/src/cli.rs` (`USAGE` subcommand documentation)
@@ -11,11 +11,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::fleet::rpc_registry::{
+use kiln_fleet_core::rpc_registry::{
     AccessTier, FLEET_RPC_REGISTRY, FleetRpcSpec, HttpMethod, WebProxyPolicy,
     is_web_proxy_admitted, lookup_mcp_tool, lookup_rpc, validate_rpc_registry,
 };
-use kiln_core::implementation::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
+use kiln_impl_core::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
 use kiln_fleet::api::{lookup_rpc_route, match_rpc_endpoint};
 use kiln_fleet::cli::USAGE;
 use kiln_fleet::client::ApiClient;

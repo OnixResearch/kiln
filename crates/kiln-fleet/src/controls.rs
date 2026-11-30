@@ -15,8 +15,8 @@ use durable_file_publication::shell::{StageNameSource, publish_one_file};
 
 use kiln_adapter_herdr::client::MAX_READ_LINES;
 use kiln_adapter_herdr::{HerdrMachine, MachineLoad, Occupancy};
-use kiln_core::fleet::{ClaimState, FOREIGN_CLAIM_STALE_MS, FleetClaim, ForeignClaim};
-use kiln_core::types::ContentId;
+use kiln_fleet_core::{ClaimState, FOREIGN_CLAIM_STALE_MS, FleetClaim, ForeignClaim};
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1142,7 +1142,7 @@ fn publish_with_parent(
 mod tests {
     use super::*;
     use kiln_adapter_herdr::{AgentKind, AgentSlots, FailureClass, HerdrFailure, KindCounts};
-    use kiln_core::fleet::{FleetAgent, FleetScope, FleetTarget, MirrorStatus, ScopePath};
+    use kiln_fleet_core::{FleetAgent, FleetScope, FleetTarget, MirrorStatus, ScopePath};
 
     #[test]
     fn claims_query_accepts_only_foreign_and_expired() {

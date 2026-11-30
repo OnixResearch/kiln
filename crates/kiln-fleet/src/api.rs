@@ -14,44 +14,44 @@ use std::time::{Duration, Instant};
 
 use kiln_adapter_herdr::client::{MAX_PROMPT_BYTES, codes, pane_handle};
 use kiln_adapter_herdr::{FailureClass, HerdrClient, HerdrFailure, HerdrInventory, MachineLoad};
-use kiln_core::fleet::autoscaler::{AutoscaleObservation, AutoscalePoolSpec, plan_compute_scale};
-use kiln_core::fleet::drift::{
+use kiln_fleet_core::autoscaler::{AutoscaleObservation, AutoscalePoolSpec, plan_compute_scale};
+use kiln_fleet_core::drift::{
     ConditionStatus, DEFAULT_STATUS_STALE_AFTER_MS, MachineCondition, MachineConditionKind,
     MachineObservedStatus, SpecUpdateRequest, classify_machine_drift,
 };
-use kiln_core::fleet::finalizers::{FinalizerCommand, FinalizerKey};
-use kiln_core::fleet::live_policy::{
+use kiln_fleet_core::finalizers::{FinalizerCommand, FinalizerKey};
+use kiln_fleet_core::live_policy::{
     LiveMachineSlotOverride, LivePolicyPatch, LivePolicyState, apply_live_policy_patch,
     validate_live_policy_patch,
 };
-use kiln_core::fleet::reconciler::{
+use kiln_fleet_core::reconciler::{
     FinalizerBackoffPolicy, HostReconcileInput, RolloutPolicy, plan_drift_reconcile,
     plan_finalizer_reconcile,
 };
-use kiln_core::fleet::remediation::{
+use kiln_fleet_core::remediation::{
     FailureSource, MAX_ERROR_SUMMARY_BYTES, MAX_REVISION_BYTES, RemediationAttemptRecord,
     RemediationFailureReport, RemediationPolicy, compute_failure_fingerprint, plan_remediation,
 };
-use kiln_core::fleet::rpc_registry::{AccessTier, FleetRpcSpec, HttpMethod, lookup_rpc};
-use kiln_core::fleet::scheduling::{
+use kiln_fleet_core::rpc_registry::{AccessTier, FleetRpcSpec, HttpMethod, lookup_rpc};
+use kiln_fleet_core::scheduling::{
     CordonState, DEFAULT_DRAIN_TIMEOUT_MS, FleetDisruptionBudget, MachineTaint,
 };
-use kiln_core::fleet::tokens::{
+use kiln_fleet_core::tokens::{
     API_TOKEN_PREFIX, ApiTokenAction, ApiTokenMintSpec, ApiTokenRecord, AuthorAssociation,
     TokenRole, create_pr_approval, decide_pr_approval, mint_api_token_record, verify_api_token,
 };
-use kiln_core::fleet::watch::{WatchError, WatchEvent};
-use kiln_core::fleet::workload_identity::{
+use kiln_fleet_core::watch::{WatchError, WatchEvent};
+use kiln_fleet_core::workload_identity::{
     UcanCapability, WorkloadTokenFormat, WorkloadTokenRequest,
 };
-use kiln_core::fleet::{
+use kiln_fleet_core::{
     BoardPostKind, ClaimCommand, ClaimOutcome, DEFAULT_STALE_AFTER_MS, FleetAgent, FleetScope,
     FleetSession, FleetTarget, ForeignClaim, MentionTarget, Observation, QuotaFailoverRequest,
     ScopePath, SessionState, SpawnMemberRequest, SwarmEnvelope, SwarmMemberState, SwarmRole,
     SwarmRunConfig, VerdictDecision, max_lease_for, parse_scope_text,
 };
-use kiln_core::implementation::Eligibility;
-use kiln_core::types::{ContentId, Diagnostic};
+use kiln_impl_core::Eligibility;
+use kiln_types::{ContentId, Diagnostic};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -1730,7 +1730,7 @@ impl Service {
                     "title": work.title,
                     "permitted_paths": work.permitted_paths,
                     "sources": work.aliases,
-                    "interactive": work.permitted_effects.contains(kiln_core::implementation::INTERACTIVE_AGENT_EFFECT),
+                    "interactive": work.permitted_effects.contains(kiln_impl_core::INTERACTIVE_AGENT_EFFECT),
                 }))
             })
             .collect();
@@ -1791,7 +1791,7 @@ impl Service {
                     .and_then(|attempt| attempt.dispatch.as_ref())
                     .filter(|reserved| {
                         reserved.provider_profile.as_str()
-                            == kiln_core::implementation::INTERACTIVE_PROVIDER_PROFILE
+                            == kiln_impl_core::INTERACTIVE_PROVIDER_PROFILE
                     });
                 let queued_move_eligible = reservation.is_some()
                     && session.is_none()
@@ -1953,8 +1953,8 @@ impl Service {
             Ok((head_rv, events)) => {
                 let bookmark = WatchEvent {
                     rv: head_rv,
-                    kind: kiln_core::fleet::watch::WatchEventKind::Bookmark,
-                    resource: kiln_core::fleet::watch::WatchResourceKind::Bookmark,
+                    kind: kiln_fleet_core::watch::WatchEventKind::Bookmark,
+                    resource: kiln_fleet_core::watch::WatchResourceKind::Bookmark,
                     key: "bookmark".to_owned(),
                     observed_ms: now_ms,
                     payload_json: None,
@@ -2743,7 +2743,7 @@ impl Service {
                     "title": work.title,
                     "permitted_paths": work.permitted_paths,
                     "sources": work.aliases,
-                    "interactive": work.permitted_effects.contains(kiln_core::implementation::INTERACTIVE_AGENT_EFFECT),
+                    "interactive": work.permitted_effects.contains(kiln_impl_core::INTERACTIVE_AGENT_EFFECT),
                 }))
             })
             .collect();
@@ -2813,7 +2813,7 @@ impl Service {
                     .and_then(|attempt| attempt.dispatch.as_ref())
                     .filter(|reserved| {
                         reserved.provider_profile.as_str()
-                            == kiln_core::implementation::INTERACTIVE_PROVIDER_PROFILE
+                            == kiln_impl_core::INTERACTIVE_PROVIDER_PROFILE
                     });
                 let queued_move_eligible = reservation.is_some()
                     && session.is_none()

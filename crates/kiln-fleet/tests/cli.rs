@@ -544,7 +544,7 @@ fn hold_usage_errors_exit_two_and_pass_child_flags_after_separator() -> TestResu
 
 #[test]
 fn hold_exit_zero_nonzero_and_conflict_against_loopback_service() -> TestResult {
-    use kiln_core::fleet::{ClaimEffect, ClaimState, MirrorStatus};
+    use kiln_fleet_core::{ClaimEffect, ClaimState, MirrorStatus};
 
     let directory = tempfile::tempdir()?;
     let (service, server, _handles) = spawn_loopback_service(directory.path())?;
@@ -744,7 +744,7 @@ fn hold_exit_zero_nonzero_and_conflict_against_loopback_service() -> TestResult 
 
 #[test]
 fn hold_sigint_and_sigterm_release_claim_kill_group_and_exit_130_143() -> TestResult {
-    use kiln_core::fleet::ClaimState;
+    use kiln_fleet_core::ClaimState;
     use nix::errno::Errno;
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
@@ -883,7 +883,7 @@ fn hold_sigint_and_sigterm_release_claim_kill_group_and_exit_130_143() -> TestRe
 
 #[test]
 fn hold_sigkill_leaves_claim_open_until_sweep_queues_release_mirror() -> TestResult {
-    use kiln_core::fleet::{ClaimEffect, ClaimState, MirrorStatus};
+    use kiln_fleet_core::{ClaimEffect, ClaimState, MirrorStatus};
     use kiln_fleet::dispatch::Dispatcher;
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
@@ -965,7 +965,7 @@ fn hold_sigkill_leaves_claim_open_until_sweep_queues_release_mirror() -> TestRes
 
 #[test]
 fn hold_refuses_existing_same_holder_claim_on_cli() -> TestResult {
-    use kiln_core::fleet::ClaimState;
+    use kiln_fleet_core::ClaimState;
 
     let directory = tempfile::tempdir()?;
     let (service, server, _handles) = spawn_loopback_service(directory.path())?;
@@ -1063,7 +1063,7 @@ fn hold_refuses_existing_same_holder_claim_on_cli() -> TestResult {
 
 #[test]
 fn hold_child_killed_by_signal_exits_128_plus_sig_and_releases_claim() -> TestResult {
-    use kiln_core::fleet::{ClaimEffect, ClaimState, MirrorStatus};
+    use kiln_fleet_core::{ClaimEffect, ClaimState, MirrorStatus};
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
 
@@ -1178,7 +1178,7 @@ fn hold_child_killed_by_signal_exits_128_plus_sig_and_releases_claim() -> TestRe
 
 #[test]
 fn hold_sigterm_kills_term_ignoring_grandchild_when_direct_child_exits() -> TestResult {
-    use kiln_core::fleet::ClaimState;
+    use kiln_fleet_core::ClaimState;
     use nix::errno::Errno;
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;

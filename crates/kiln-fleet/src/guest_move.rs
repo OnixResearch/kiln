@@ -1,7 +1,7 @@
 //! Operator-only running guest workload move adapter for `kiln-fleet`.
 //!
 //! Coordinates planning, step-by-step execution, status projection, and
-//! durable move journal persistence using `kiln_core::fleet::guest_move`.
+//! durable move journal persistence using `kiln_fleet_core::guest_move`.
 //! Fails closed before any external effect when Aspen placement fencing or
 //! Lattice epoch-scoped guest reconnect prerequisites are absent.
 
@@ -19,14 +19,14 @@ use bao_tree::io::round_up_to_chunks;
 use bao_tree::io::sync::{decode_ranges, encode_ranges_validated, outboard};
 use bao_tree::{BaoTree, BlockSize, ByteRanges, blake3 as bao_blake3};
 
-use kiln_core::fleet::guest_move::{
+use kiln_fleet_core::guest_move::{
     DestinationAdmission, DestinationPlacementGrant, GuestCompatibilityProfile, GuestMoveEffect,
     GuestMoveOutcome, GuestMovePlan, GuestMoveReconcileObservation, GuestMoveRequest,
     GuestMoveSource, GuestMoveState, GuestMoveStepKind, GuestMoveStepObservation,
     GuestMoveStepStatus, GuestMoveSubmit, GuestRunState, GuestSourceKind, PlannedGuestMoveStep,
     ReconnectConfirmation, plan_guest_move,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_implementer::Implementer;
 use serde::{Deserialize, Serialize};
 
@@ -2565,13 +2565,13 @@ pub fn classify_fleet_source(
         GuestRunState::Ended
     } else {
         match session.state {
-            kiln_core::fleet::SessionState::Placing | kiln_core::fleet::SessionState::Starting => {
+            kiln_fleet_core::SessionState::Placing | kiln_fleet_core::SessionState::Starting => {
                 GuestRunState::Queued
             }
-            kiln_core::fleet::SessionState::Prompted
-            | kiln_core::fleet::SessionState::Working
-            | kiln_core::fleet::SessionState::Blocked { .. }
-            | kiln_core::fleet::SessionState::Ready { .. } => GuestRunState::Running,
+            kiln_fleet_core::SessionState::Prompted
+            | kiln_fleet_core::SessionState::Working
+            | kiln_fleet_core::SessionState::Blocked { .. }
+            | kiln_fleet_core::SessionState::Ready { .. } => GuestRunState::Running,
             _ => GuestRunState::Ended,
         }
     };
@@ -2598,9 +2598,9 @@ mod tests {
     use std::collections::BTreeSet;
     use std::rc::Rc;
 
-    use kiln_core::fleet::FleetAgent;
-    use kiln_core::implementation::Enrollment;
-    use kiln_core::types::ExternalRef;
+    use kiln_fleet_core::FleetAgent;
+    use kiln_impl_core::Enrollment;
+    use kiln_types::ExternalRef;
 
     use crate::config::FleetConfig;
     use crate::http::{Request, Response};

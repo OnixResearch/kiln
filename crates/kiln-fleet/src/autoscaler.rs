@@ -1,6 +1,6 @@
 //! Dynamic compute autoscaling shell and versioned provisioner port for `kiln-fleet`.
 //!
-//! Pure scaling decisions are computed exclusively by `kiln_core::fleet::autoscaler::plan_compute_scale`.
+//! Pure scaling decisions are computed exclusively by `kiln_fleet_core::autoscaler::plan_compute_scale`.
 //! This shell owns the [`ComputeProvisioner`] adapter port, fail-closed default,
 //! and atomic [`LocalMicroVmProvisioner`] worker lease persistence via
 //! `durable_file_publication`.
@@ -16,7 +16,7 @@ use durable_file_publication::core::{
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use durable_file_publication::shell::LinuxDirectory;
 use durable_file_publication::shell::{StageNameSource, publish_one_file};
-use kiln_core::fleet::autoscaler::{
+use kiln_fleet_core::autoscaler::{
     AutoscaleDecision, AutoscaleObservation, AutoscalePoolSpec, ComputeProviderKind,
     MAX_POOL_ID_BYTES, MAX_POOL_WORKERS, plan_compute_scale,
 };
@@ -375,7 +375,7 @@ impl ComputeProvisioner for LocalMicroVmProvisioner {
 
 /// Pure-to-shell compute autoscaling coordinator.
 ///
-/// Calls pure `kiln_core::fleet::autoscaler::plan_compute_scale` first and ONLY
+/// Calls pure `kiln_fleet_core::autoscaler::plan_compute_scale` first and ONLY
 /// invokes `provisioner.scale_up` or `provisioner.scale_down` when the pure
 /// planner emits `AutoscaleDecision::ScaleUp` or `AutoscaleDecision::ScaleDown`.
 pub fn apply_compute_scale(
@@ -687,7 +687,7 @@ mod hcloud_provisioner {
         list_servers,
     };
     use hcloud::models::CreateServerRequest;
-    use kiln_core::fleet::autoscaler::{
+    use kiln_fleet_core::autoscaler::{
         ComputeProviderKind, MAX_HOURLY_BUDGET_CENTS, MAX_POOL_WORKERS,
     };
     use zeroize::Zeroizing;

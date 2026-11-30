@@ -9,11 +9,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use kiln_core::fleet::{GIT_AI_NOTES_REF, GitAiAuthorshipLog, GitAiNoteOutcome, parse_git_ai_note};
-use kiln_core::implementation::{
+use kiln_fleet_core::{GIT_AI_NOTES_REF, GitAiAuthorshipLog, GitAiNoteOutcome, parse_git_ai_note};
+use kiln_impl_core::{
     CandidateHandoff, ImplementationAttempt, ImplementationDispatchPlan, ImplementationWork,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_implementer::verification::{
     HerdrCandidateDisposition, HerdrCandidateReceipt, VerificationProfile, VerifierAuthority,
     attach_git_ai_note_if_tree_matches, export_commit_tree, materialize_candidate,
@@ -531,14 +531,14 @@ pub fn substitute(argv: &[String], config: &FleetConfig, values: &Placeholders) 
 mod tests {
     use super::*;
     use crate::config::CaptureRepository;
-    use kiln_core::fleet::MAX_GIT_AI_NOTE_BYTES;
-    use kiln_core::implementation::{
+    use kiln_fleet_core::MAX_GIT_AI_NOTE_BYTES;
+    use kiln_impl_core::{
         AcceptanceObligation, DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace,
         Enrollment, IMPLEMENTATION_WORK_SCHEMA, INTERACTIVE_AGENT_EFFECT,
         INTERACTIVE_PROVIDER_PROFILE, SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind,
         WorkspaceIsolation,
     };
-    use kiln_core::types::{ExternalRef, ProviderProfileId};
+    use kiln_types::{ExternalRef, ProviderProfileId};
     use kiln_implementer::Implementer;
     use std::collections::{BTreeMap, BTreeSet};
     use std::process::Command;

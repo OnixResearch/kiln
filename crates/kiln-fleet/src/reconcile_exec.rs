@@ -1,9 +1,9 @@
 //! Thin imperative shell executing pure rolling-drift and finalizer
-//! reconciliation plans emitted by `kiln_core::fleet::reconciler`.
+//! reconciliation plans emitted by `kiln_fleet_core::reconciler`.
 //!
 //! All rollout ordering, Fleet Disruption Budget quorum checks, degraded-host
 //! halts, and exponential finalizer backoff schedules remain in the pure
-//! `kiln_core::fleet::reconciler` core. This shell performs bounded side effects
+//! `kiln_fleet_core::reconciler` core. This shell performs bounded side effects
 //! against [`Implementer`] and a pluggable [`DeployDriver`], fails closed on any
 //! CAS or FDB conflict, persists finalizer failure counters in the durable
 //! store, and defaults to [`DryRunDeployDriver`] so no external deploy process
@@ -15,13 +15,13 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use kiln_core::fleet::finalizers::{AttemptLifecyclePhase, FinalizerCommand, FinalizerKey};
-use kiln_core::fleet::reconciler::{
+use kiln_fleet_core::finalizers::{AttemptLifecyclePhase, FinalizerCommand, FinalizerKey};
+use kiln_fleet_core::reconciler::{
     DEFAULT_ROLLOUT_CLAIM_LEASE_MS, DriftReconcileAction, DriftReconcilePlan,
     FinalizerBackoffPolicy, FinalizerReconcileAction, FinalizerReconcilePlan, RolloutPolicy,
 };
-use kiln_core::fleet::scheduling::DEFAULT_DRAIN_TIMEOUT_MS;
-use kiln_core::fleet::{
+use kiln_fleet_core::scheduling::DEFAULT_DRAIN_TIMEOUT_MS;
+use kiln_fleet_core::{
     ClaimCommand, ClaimConflict, ClaimOutcome, FleetAgent, ForeignClaim, parse_scope,
 };
 use kiln_implementer::Implementer;
@@ -870,16 +870,16 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    use kiln_core::fleet::drift::{
+    use kiln_fleet_core::drift::{
         ConditionStatus, MachineCondition, MachineConditionKind, MachineObservedStatus,
         SpecUpdateRequest,
     };
-    use kiln_core::fleet::finalizers::TargetOutcome;
-    use kiln_core::fleet::reconciler::{
+    use kiln_fleet_core::finalizers::TargetOutcome;
+    use kiln_fleet_core::reconciler::{
         HostReconcileInput, RolloutHaltReason, plan_drift_reconcile, plan_finalizer_reconcile,
     };
-    use kiln_core::fleet::scheduling::{CordonState, FleetDisruptionBudget};
-    use kiln_core::implementation::Enrollment;
+    use kiln_fleet_core::scheduling::{CordonState, FleetDisruptionBudget};
+    use kiln_impl_core::Enrollment;
 
     use super::*;
 

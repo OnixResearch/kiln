@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 use common::{COORDINATOR, PEER, TestResult, config, executable, write_enrollment};
-use kiln_core::fleet::remediation::RemediationAttemptRecord;
+use kiln_fleet_core::remediation::RemediationAttemptRecord;
 use kiln_fleet::api::Service;
 use kiln_fleet::autoscaler::LocalMicroVmProvisioner;
 use kiln_fleet::config::FleetConfig;

@@ -149,11 +149,32 @@ pub fn audit_patterns(
 }
 
 pub fn audit_core(root: &Path) -> std::io::Result<Vec<BoundaryFinding>> {
-    audit_application_contracts_at(root, &["crates/kiln-core"])
+    audit_application_contracts_at(
+        root,
+        &[
+            "crates/kiln-types",
+            "crates/kiln-ci-core",
+            "crates/kiln-review-core",
+            "crates/kiln-impl-core",
+            "crates/kiln-fleet-core",
+            "crates/kiln-core",
+        ],
+    )
 }
 
 pub fn audit_application_boundaries(root: &Path) -> std::io::Result<Vec<BoundaryFinding>> {
-    audit_application_contracts_at(root, &["crates/kiln-core", "crates/kiln-provider-api"])
+    audit_application_contracts_at(
+        root,
+        &[
+            "crates/kiln-types",
+            "crates/kiln-ci-core",
+            "crates/kiln-review-core",
+            "crates/kiln-impl-core",
+            "crates/kiln-fleet-core",
+            "crates/kiln-core",
+            "crates/kiln-provider-api",
+        ],
+    )
 }
 
 fn audit_application_contracts_at(
@@ -243,6 +264,11 @@ pub fn audit_reference_boundary(root: &Path) -> std::io::Result<Vec<BoundaryFind
         "Cargo.toml",
         "config",
         "flake.nix",
+        "crates/kiln-types",
+        "crates/kiln-ci-core",
+        "crates/kiln-review-core",
+        "crates/kiln-impl-core",
+        "crates/kiln-fleet-core",
         "crates/kiln-core",
         "crates/kiln-provider-api",
         "crates/kiln-codec",

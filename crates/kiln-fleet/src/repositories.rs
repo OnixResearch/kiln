@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use kiln_adapter_herdr::{HerdrInventory, HerdrMachine};
-use kiln_core::repository_catalog::{
+use kiln_ci_core::repository_catalog::{
     CopyHealth, FleetLocalCopy, LocalVcs, MAX_PATH_BYTES, validate_local_copy,
 };
 use serde::{Deserialize, Serialize};
