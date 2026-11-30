@@ -1,8 +1,10 @@
 mod archive;
+pub mod delta;
 mod local;
 mod mapping;
 mod profile;
 
+pub use delta::PijulDeltaBridge;
 pub use local::LocalPijulAdapter;
 pub use mapping::{discover_channels, resolve_and_acquire};
 pub use profile::{

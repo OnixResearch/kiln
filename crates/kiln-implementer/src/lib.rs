@@ -26,6 +26,7 @@ pub mod queue;
 pub mod runbook_routing;
 pub mod stack_publication;
 pub mod verification;
+pub mod workspace_branch;
 
 pub use fleet::{
     FLEET_STATE_KIND, FLEET_STATE_SCHEMA, FleetSchedulingState, FleetSnapshot, FleetState,

@@ -53,7 +53,7 @@ if (( $# == 1 )) && [[ "$1" == "--check-pins" ]]; then
 fi
 
 if (( $# != 2 )); then
-  printf 'usage: %s <lattice|cairn|cairn-verifier|cairn-kiln-core|valence|artifact|bounded-exec|mantle|ucan|basalt|subwayrat|rio> <source-checkout>\n' "$0" >&2
+  printf 'usage: %s <lattice|cairn|cairn-verifier|cairn-kiln-core|valence|artifact|bounded-exec|mantle|ucan|basalt|subwayrat|rio|cap-root> <source-checkout>\n' "$0" >&2
   printf '   or: %s --check-pins\n' "$0" >&2
   exit 2
 fi
@@ -96,6 +96,9 @@ case "$name" in
   rio)
     source_commit=b13db0193c61c105b86e12b4ac6c6fc255cf0a36
     archive_blake3=59422cc7102df4ae873881daf8a7dff595a17e952d49fcd2e337bf2ffd881f32 ;;
+  cap-root)
+    source_commit=b1911e42295887c399e17cad29ce298c2847f59d
+    archive_blake3=681fbea08aec8deafaa3cf5bd7cc972cb0c42085592a32074fdbfc9d66c51238 ;;
   *) printf 'unknown source import: %s\n' "$name" >&2; exit 2 ;;
 esac
 check_pins "${BASH_SOURCE[0]}"

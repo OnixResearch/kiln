@@ -6,6 +6,8 @@ license = "GPL-2.0-only"
 rust-version.workspace = true
 
 [dependencies]
+blake3.workspace = true
+git2.workspace = true
 kiln-core.workspace = true
 kiln-provider-api.workspace = true
 kiln-codec.workspace = true
@@ -15,10 +17,12 @@ pijul-macros.workspace = true
 pijul-repository.workspace = true
 sanakirja.workspace = true
 serde.workspace = true
+tempfile = "3.24.0"
 
 [dev-dependencies]
 anyhow = "1.0"
 bounded-exec.workspace = true
+kiln-workspace-branchfs.workspace = true
 serde_json.workspace = true
 tempfile = "3.24.0"
 

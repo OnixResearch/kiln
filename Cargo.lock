@@ -592,6 +592,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e9e01327e6c86e92ec72b1c798d4a94810f147209bbe3ffab6a86954937a6f"
 
 [[package]]
+name = "cap-root-core"
+version = "0.1.0"
+
+[[package]]
 name = "cbc"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3284,9 +3288,12 @@ name = "kiln-adapter-pijul"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "bounded-exec",
+ "git2",
  "kiln-codec",
  "kiln-provider-api",
+ "kiln-workspace-branchfs",
  "libpijul",
  "onix-kiln-core",
  "pijul-config",
@@ -3833,6 +3840,19 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "zeroize",
+]
+
+[[package]]
+name = "kiln-workspace-branchfs"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "cap-root-core",
+ "kiln-provider-api",
+ "onix-kiln-core",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

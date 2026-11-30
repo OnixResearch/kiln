@@ -1,6 +1,7 @@
 pub mod change_review;
 pub mod inventory;
 pub mod semantic_merge;
+pub mod workspace_branch;
 
 use core::sync::atomic::AtomicBool;
 use std::collections::BTreeSet;

@@ -1,0 +1,22 @@
+{
+  "source_repository": "ssh://git@github.com/OnixResearch/cap-root.git",
+  "source_commit": "b1911e42295887c399e17cad29ce298c2847f59d",
+  "full_archive_format": "git archive --format=tar <source_commit>",
+  "full_archive_blake3": "3750968b0773788e0139c66ba02a26a82ac1ed85c47bc3e93d12a7d2e7f65d90",
+  "archive_format": "git archive --format=tar <source_commit> -- <archive_paths...>",
+  "archive_paths": [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "crates/cap-root-core"
+  ],
+  "archive_blake3": "681fbea08aec8deafaa3cf5bd7cc972cb0c42085592a32074fdbfc9d66c51238",
+  "importer": "scripts/import-pinned-source.sh",
+  "package_licenses": {
+    "cap-root-core": "AGPL-3.0-or-later"
+  },
+  "scope": "Selected upstream files; the retained root manifest has absent workspace members pruned, and a tree-local rustfmt configuration disables host formatting.",
+  "nonclaims": "This local immutable import is not remote publication, source authority, source trust, or release eligibility. A source checkout is needed only to reproduce the import, never to build Kiln.",
+  "manifest_normalization": "Absent workspace members are pruned from the retained root manifest so Cargo can read the partial import without resolving unselected upstream producers.",
+  "formatter_scope": "Tree-local rustfmt configuration sets disable_all_formatting so the host workspace formatter covers Kiln-owned sources without rewriting pinned upstream bytes."
+}

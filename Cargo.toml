@@ -28,6 +28,7 @@ members = [
   "crates/kiln-adapter-jj",
   "crates/kiln-adapter-git",
   "crates/kiln-adapter-pijul",
+  "crates/kiln-workspace-branchfs",
   "crates/kiln-adapter-lattice",
   "crates/kiln-adapter-animus",
   "crates/kiln-adapter-iroh",
@@ -90,6 +91,7 @@ default-members = [
   "crates/kiln-adapter-cob",
   "crates/kiln-adapter-jj",
   "crates/kiln-adapter-git",
+  "crates/kiln-workspace-branchfs",
   "crates/kiln-adapter-lattice",
   "crates/kiln-adapter-animus",
   "crates/kiln-adapter-iroh",
@@ -128,6 +130,7 @@ exclude = [
   "vendor/valence",
   "vendor/artifact",
   "vendor/bounded-exec",
+  "vendor/cap-root",
   "vendor/ucan",
   "runtime/kiln-aspen-host",
   "runtime/kiln-radicle-nix-provider",
@@ -203,6 +206,7 @@ cairn-gate-contract = { path = "vendor/cairn/crates/cairn-gate-contract" }
 cairn-core = { path = "vendor/cairn-verifier/crates/cairn-core" }
 bounded-exec = { path = "vendor/bounded-exec/crates/bounded-exec" }
 bounded-exec-core = { path = "vendor/bounded-exec/crates/bounded-exec-core" }
+cap-root-core = { path = "vendor/cap-root/crates/cap-root-core" }
 # Package `onix-kiln-core`; the key and the library name stay `kiln-core`/`kiln_core`.
 kiln-types = { path = "crates/kiln-types" }
 kiln-http-shell = { path = "crates/kiln-http-shell" }
@@ -229,6 +233,7 @@ kiln-adapter-cob = { path = "crates/kiln-adapter-cob" }
 kiln-adapter-jj = { path = "crates/kiln-adapter-jj" }
 kiln-adapter-git = { path = "crates/kiln-adapter-git" }
 kiln-adapter-pijul = { path = "crates/kiln-adapter-pijul" }
+kiln-workspace-branchfs = { path = "crates/kiln-workspace-branchfs" }
 kiln-adapter-lattice = { path = "crates/kiln-adapter-lattice" }
 kiln-adapter-animus = { path = "crates/kiln-adapter-animus" }
 kiln-adapter-herdr = { path = "crates/kiln-adapter-herdr" }
