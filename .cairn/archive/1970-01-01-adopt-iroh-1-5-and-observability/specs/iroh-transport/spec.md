@@ -6,9 +6,11 @@ Upgrade Kiln's Iroh transport shells from `iroh = "=1.1.0"` to `1.5.0` and adopt
 
 ## ADDED Requirements
 
-### Requirement: Workspace Iroh cohort aligns on iroh 1.5.0 within shell crates only
+### Requirement: Workspace Iroh cohort aligns on iroh 1.5.0 within shell crates
 
 r[kiln.n0.iroh15.bump] `kiln-adapter-iroh`, `kiln-adapter-iroh-observe`, and `kiln-hosted` MUST depend on `iroh = "=1.5.0"` with `default-features = false` and explicit `portmapper`, `tls-ring`, `metrics`, and `qlog` features, and `LICENSES.md` MUST record `n0-qlog` (`BSD-2-Clause`).
+
+### Requirement: Core crate remains strictly isolated from Iroh and n0 shell dependencies
 
 r[kiln.n0.iroh15.core_isolation] `onix-kiln-core` MUST remain `#![no_std]` with `alloc` only and MUST NOT depend directly or transitively on `iroh`, `iroh-util`, `iroh-tickets`, `iroh-mdns-address-lookup`, `iroh-metrics`, `n0-watcher`, or `n0-qlog`.
 

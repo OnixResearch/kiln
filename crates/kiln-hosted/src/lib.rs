@@ -10,6 +10,7 @@ pub mod execution;
 pub mod finance;
 pub mod fleet;
 pub mod guest_move;
+pub mod irpc_transport;
 pub mod lattice_execution;
 pub mod lattice_job;
 pub mod microvm;
@@ -18,6 +19,7 @@ pub mod pipelines;
 mod placement;
 pub mod secrets;
 pub mod service;
+pub mod ticket;
 pub mod transport;
 pub mod unikernel;
 

@@ -51,6 +51,8 @@ fn create_identity(
             key_file,
             bind_address,
             relay_urls: Vec::new(),
+            allow_mdns: false,
+            allowed_peers: None,
         },
     ))
 }

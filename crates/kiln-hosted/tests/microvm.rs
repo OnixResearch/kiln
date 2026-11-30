@@ -199,6 +199,8 @@ impl Deployment {
                     key_file,
                     bind_address: "127.0.0.1:0".parse().unwrap_or_else(|e| fail("address", e)),
                     relay_urls: Vec::new(),
+                    allow_mdns: false,
+                    allowed_peers: None,
                 },
             )
         };

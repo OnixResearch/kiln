@@ -7,12 +7,17 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+use bao_tree::io::outboard::PreOrderMemOutboard;
+use bao_tree::io::round_up_to_chunks;
+use bao_tree::io::sync::{decode_ranges, encode_ranges_validated, outboard};
+use bao_tree::{BaoTree, BlockSize, ByteRanges, blake3 as bao_blake3};
 
 use kiln_core::fleet::guest_move::{
     DestinationAdmission, DestinationPlacementGrant, GuestCompatibilityProfile, GuestMoveEffect,
@@ -301,6 +306,18 @@ pub const DEFAULT_CH_IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_CH_RESPONSE_BYTES: usize = 64 * 1_024;
 /// Maximum total bytes hashed or copied for one guest checkpoint snapshot.
 pub const MAX_CH_SNAPSHOT_BYTES: u64 = 512 * 1_024 * 1_024;
+/// Canonical hard byte limit enforced for verified VM checkpoint transfers.
+pub const MAX_CHECKPOINT_BYTES: u64 = MAX_CH_SNAPSHOT_BYTES;
+/// Maximum permitted byte length for one `bao-tree` pre-order outboard buffer.
+pub const MAX_BAO_OUTBOARD_BYTES: u64 = 64 * 1_024 * 1_024;
+/// `bao-tree` block-size exponent (`2^0 = 1` KiB chunk groups for 1 KiB verified chunking).
+pub const BAO_CHECKPOINT_BLOCK_SIZE_LOG: u8 = 0;
+/// Maximum allowed `bao-tree` block-size exponent accepted in checkpoint manifests.
+const MAX_BAO_BLOCK_SIZE_LOG: u8 = 10;
+/// Default byte window per range-resumable `bao-tree` checkpoint transfer step (1 MiB).
+pub const DEFAULT_BAO_CHUNK_WINDOW_BYTES: u64 = 1_024 * 1_024;
+/// Schema identifier for serialized `bao-tree` VM checkpoint manifests.
+pub const BAO_CHECKPOINT_MANIFEST_SCHEMA: &str = "kiln.fleet-bao-checkpoint-manifest.v1";
 /// Maximum regular files permitted inside one guest checkpoint snapshot directory.
 pub const MAX_CH_SNAPSHOT_FILES: usize = 256;
 /// Maximum directory recursion depth permitted inside a snapshot directory.
@@ -333,6 +350,29 @@ pub struct GuestCheckpointReceipt {
     pub total_bytes: u64,
     pub file_count: usize,
     pub source_dir: PathBuf,
+}
+
+/// Per-file `bao-tree 0.17.0` verified streaming metadata and pre-order outboard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaoCheckpointFileEntry {
+    pub rel_path: String,
+    pub byte_len: u64,
+    pub bao_root_hex: String,
+    pub block_size_log: u8,
+    pub outboard_bytes: Vec<u8>,
+}
+
+/// Verified checkpoint manifest binding `GuestCheckpointReceipt` directory digest
+/// to per-file `bao-tree` roots and pre-order outboards for resumable chunk transfer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaoCheckpointManifest {
+    pub schema: String,
+    pub move_id: ContentId,
+    pub checkpoint_digest: ContentId,
+    pub total_bytes: u64,
+    pub files: Vec<BaoCheckpointFileEntry>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -615,13 +655,517 @@ fn hash_snapshot_dir(
     Ok((digest, hashed_total, entries.len()))
 }
 
-fn copy_snapshot_dir_atomic(
-    src_dir: &Path,
-    dest_root: &Path,
-    move_id: &str,
+fn parse_bao_hex_32(hex: &str, field: &str) -> Result<[u8; 32], String> {
+    if hex.len() != 64 {
+        return Err(format!(
+            "guest_move_checkpoint: {field} must be 64 hex characters"
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (dst, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        let decode_nibble = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        let Some(hi) = pair.first().copied().and_then(decode_nibble) else {
+            return Err(format!(
+                "guest_move_checkpoint: {field} contains invalid hex"
+            ));
+        };
+        let Some(lo) = pair.get(1).copied().and_then(decode_nibble) else {
+            return Err(format!(
+                "guest_move_checkpoint: {field} contains invalid hex"
+            ));
+        };
+        *dst = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn bao_root_hex(hash: &bao_blake3::Hash) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in hash.as_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn validate_rel_snapshot_path(rel_path: &str) -> Result<(), String> {
+    if rel_path.is_empty() || rel_path.chars().any(char::is_control) {
+        return Err(format!(
+            "guest_move_checkpoint: invalid relative snapshot path '{rel_path}'"
+        ));
+    }
+    let rel_as_path = Path::new(rel_path);
+    for comp in rel_as_path.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(format!(
+                "guest_move_transfer: refusing unsafe relative snapshot path '{rel_path}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_contained_snapshot_path(
+    root: &Path,
+    rel_path: &str,
+    check_parents_only: bool,
+) -> Result<PathBuf, String> {
+    validate_clean_root_path(root, "snapshot_dir")?;
+    validate_rel_snapshot_path(rel_path)?;
+    let root_meta = fs::symlink_metadata(root).map_err(|e| {
+        format!(
+            "guest_move_checkpoint: cannot inspect snapshot root {}: {e}",
+            root.display()
+        )
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(format!(
+            "guest_move_checkpoint: snapshot root {} must be a regular directory",
+            root.display()
+        ));
+    }
+
+    let mut cur = root.to_path_buf();
+    let components: Vec<_> = Path::new(rel_path).components().collect();
+    for (idx, comp) in components.iter().enumerate() {
+        let Component::Normal(segment) = comp else {
+            return Err(format!(
+                "guest_move_transfer: refusing unsafe relative snapshot path '{rel_path}'"
+            ));
+        };
+        cur.push(segment);
+        if !cur.starts_with(root) {
+            return Err(format!(
+                "guest_move_transfer: path escaped snapshot root for '{rel_path}'"
+            ));
+        }
+        let is_last = idx + 1 == components.len();
+        if check_parents_only && is_last {
+            if let Ok(meta) = fs::symlink_metadata(&cur)
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "guest_move_checkpoint: symlink refused at snapshot target {}",
+                    cur.display()
+                ));
+            }
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "guest_move_checkpoint: symlink refused inside snapshot directory: {}",
+                    cur.display()
+                ));
+            }
+            if !is_last && !meta.file_type().is_dir() {
+                return Err(format!(
+                    "guest_move_checkpoint: non-directory parent component {}",
+                    cur.display()
+                ));
+            }
+        } else if !is_last {
+            continue;
+        } else {
+            return Err(format!(
+                "guest_move_checkpoint: missing snapshot file {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(cur)
+}
+
+fn validate_bao_file_entry(
+    entry: &BaoCheckpointFileEntry,
+    max_bytes: u64,
+) -> Result<(BaoTree, bao_blake3::Hash), String> {
+    validate_rel_snapshot_path(&entry.rel_path)?;
+    if entry.byte_len > max_bytes || entry.byte_len > MAX_CHECKPOINT_BYTES {
+        return Err(format!(
+            "guest_move_checkpoint: file '{}' byte_len {} exceeds max checkpoint limit",
+            entry.rel_path, entry.byte_len
+        ));
+    }
+    if entry.block_size_log > MAX_BAO_BLOCK_SIZE_LOG {
+        return Err(format!(
+            "guest_move_checkpoint: block_size_log {} exceeds limit {MAX_BAO_BLOCK_SIZE_LOG}",
+            entry.block_size_log
+        ));
+    }
+    let root_bytes = parse_bao_hex_32(&entry.bao_root_hex, "bao_root_hex")?;
+    let root = bao_blake3::Hash::from(root_bytes);
+    let tree = BaoTree::new(
+        entry.byte_len,
+        BlockSize::from_chunk_log(entry.block_size_log),
+    );
+    let outboard_size = tree.outboard_size();
+    if outboard_size > MAX_BAO_OUTBOARD_BYTES {
+        return Err(format!(
+            "guest_move_checkpoint: bao outboard size {outboard_size} exceeds {MAX_BAO_OUTBOARD_BYTES}"
+        ));
+    }
+    let expected_len = usize::try_from(outboard_size)
+        .map_err(|_| "guest_move_checkpoint: bao outboard size overflows usize".to_owned())?;
+    if entry.outboard_bytes.len() != expected_len {
+        return Err(format!(
+            "guest_move_checkpoint_tampered: truncated or malformed bao outboard for '{}' (expected {expected_len} bytes, got {})",
+            entry.rel_path,
+            entry.outboard_bytes.len()
+        ));
+    }
+    Ok((tree, root))
+}
+
+/// Generate a `bao-tree 0.17.0` verified checkpoint manifest for `snapshot_dir`,
+/// preserving symlink refusal, path containment, `MAX_CHECKPOINT_BYTES`, and
+/// canonical `GuestCheckpointReceipt` BLAKE3 digest verification.
+pub fn build_bao_checkpoint_manifest(
+    snapshot_dir: &Path,
+    move_id: &ContentId,
     max_files: usize,
     max_bytes: u64,
-) -> Result<PathBuf, String> {
+) -> Result<BaoCheckpointManifest, String> {
+    let effective_max_bytes = max_bytes.min(MAX_CHECKPOINT_BYTES);
+    let (checkpoint_digest, total_bytes, _) =
+        hash_snapshot_dir(snapshot_dir, max_files, effective_max_bytes)?;
+
+    let mut collected_total: u64 = 0;
+    let mut entries = Vec::new();
+    let limits = SnapshotLimits {
+        max_files,
+        max_bytes: effective_max_bytes,
+    };
+    collect_snapshot_entries_recursive(
+        snapshot_dir,
+        snapshot_dir,
+        "",
+        0,
+        limits,
+        &mut collected_total,
+        &mut entries,
+    )?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let block_size = BlockSize::from_chunk_log(BAO_CHECKPOINT_BLOCK_SIZE_LOG);
+    let mut files = Vec::with_capacity(entries.len());
+    for (rel_path, abs_path, byte_len) in entries {
+        let tree = BaoTree::new(byte_len, block_size);
+        let outboard_size = tree.outboard_size();
+        if outboard_size > MAX_BAO_OUTBOARD_BYTES {
+            return Err(format!(
+                "guest_move_checkpoint: bao outboard size {outboard_size} exceeds {MAX_BAO_OUTBOARD_BYTES}"
+            ));
+        }
+        let outboard_len = usize::try_from(outboard_size)
+            .map_err(|_| "guest_move_checkpoint: bao outboard size overflows usize".to_owned())?;
+        let mut mem_outboard = PreOrderMemOutboard {
+            root: bao_blake3::Hash::from([0u8; 32]),
+            tree,
+            data: vec![0u8; outboard_len],
+        };
+        let file = fs::File::open(&abs_path).map_err(|e| {
+            format!(
+                "guest_move_checkpoint: cannot open snapshot file {}: {e}",
+                abs_path.display()
+            )
+        })?;
+        let actual_len = file
+            .metadata()
+            .map_err(|e| {
+                format!(
+                    "guest_move_checkpoint: cannot stat snapshot file {}: {e}",
+                    abs_path.display()
+                )
+            })?
+            .len();
+        if actual_len != byte_len {
+            return Err(format!(
+                "guest_move_checkpoint: snapshot file {} size changed ({actual_len} != {byte_len})",
+                abs_path.display()
+            ));
+        }
+        let root = outboard(file, tree, &mut mem_outboard).map_err(|e| {
+            format!(
+                "guest_move_checkpoint: failed generating bao outboard for '{}': {e}",
+                rel_path
+            )
+        })?;
+        files.push(BaoCheckpointFileEntry {
+            rel_path,
+            byte_len,
+            bao_root_hex: bao_root_hex(&root),
+            block_size_log: BAO_CHECKPOINT_BLOCK_SIZE_LOG,
+            outboard_bytes: mem_outboard.data,
+        });
+    }
+
+    Ok(BaoCheckpointManifest {
+        schema: BAO_CHECKPOINT_MANIFEST_SCHEMA.to_owned(),
+        move_id: move_id.clone(),
+        checkpoint_digest,
+        total_bytes,
+        files,
+    })
+}
+
+/// Encode and validate one byte range (`byte_start..byte_end`, rounded up to
+/// 1 KiB `bao-tree` chunks) for a checkpoint file inside `snapshot_dir`.
+pub fn encode_checkpoint_file_range(
+    snapshot_dir: &Path,
+    entry: &BaoCheckpointFileEntry,
+    byte_start: u64,
+    byte_end: u64,
+) -> Result<Vec<u8>, String> {
+    let (tree, root) = validate_bao_file_entry(entry, MAX_CHECKPOINT_BYTES)?;
+    if byte_start > byte_end || byte_end > entry.byte_len {
+        return Err(format!(
+            "guest_move_checkpoint: invalid byte range {byte_start}..{byte_end} for '{}' (len {})",
+            entry.rel_path, entry.byte_len
+        ));
+    }
+    let abs_path = resolve_contained_snapshot_path(snapshot_dir, &entry.rel_path, false)?;
+    let meta = fs::symlink_metadata(&abs_path).map_err(|e| {
+        format!(
+            "guest_move_checkpoint: cannot inspect snapshot file {}: {e}",
+            abs_path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "guest_move_checkpoint: snapshot file {} must be a regular file",
+            abs_path.display()
+        ));
+    }
+    if meta.len() != entry.byte_len {
+        return Err(format!(
+            "guest_move_checkpoint_tampered: snapshot file '{}' length mismatch (expected {}, observed {})",
+            entry.rel_path,
+            entry.byte_len,
+            meta.len()
+        ));
+    }
+    if byte_start == byte_end {
+        return Ok(Vec::new());
+    }
+    let file = fs::File::open(&abs_path).map_err(|e| {
+        format!(
+            "guest_move_checkpoint: cannot open snapshot file {}: {e}",
+            abs_path.display()
+        )
+    })?;
+    let chunk_ranges = round_up_to_chunks(&ByteRanges::from(byte_start..byte_end));
+    let outboard_ref = PreOrderMemOutboard {
+        root,
+        tree,
+        data: entry.outboard_bytes.as_slice(),
+    };
+    let mut encoded = Vec::new();
+    encode_ranges_validated(&file, &outboard_ref, &chunk_ranges, &mut encoded).map_err(|e| {
+        format!(
+            "guest_move_checkpoint_tampered: bao range encode failed for '{}': {e}",
+            entry.rel_path
+        )
+    })?;
+    Ok(encoded)
+}
+
+/// Verify and write one `bao-tree`-encoded chunk range into `dest_dir/<rel_path>`,
+/// preserving existing verified chunks for range-resumable transfers.
+pub fn decode_and_verify_checkpoint_file_range(
+    dest_dir: &Path,
+    entry: &BaoCheckpointFileEntry,
+    byte_start: u64,
+    byte_end: u64,
+    encoded_stream: &[u8],
+) -> Result<(), String> {
+    let (tree, root) = validate_bao_file_entry(entry, MAX_CHECKPOINT_BYTES)?;
+    if byte_start > byte_end || byte_end > entry.byte_len {
+        return Err(format!(
+            "guest_move_checkpoint: invalid byte range {byte_start}..{byte_end} for '{}' (len {})",
+            entry.rel_path, entry.byte_len
+        ));
+    }
+    let target = resolve_contained_snapshot_path(dest_dir, &entry.rel_path, true)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "guest_move_transfer: cannot create destination subdir {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "guest_move_transfer: refusing symlink destination file {}",
+            target.display()
+        ));
+    }
+
+    let mut dst_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&target)
+        .map_err(|e| {
+            format!(
+                "guest_move_transfer: cannot open destination file {}: {e}",
+                target.display()
+            )
+        })?;
+
+    if byte_start == byte_end {
+        if !encoded_stream.is_empty() {
+            return Err(
+                "guest_move_checkpoint_tampered: non-empty bao stream for empty byte range".into(),
+            );
+        }
+        dst_file.sync_all().map_err(|e| {
+            format!(
+                "guest_move_transfer: fsync failed on {}: {e}",
+                target.display()
+            )
+        })?;
+        return Ok(());
+    }
+
+    let chunk_ranges = round_up_to_chunks(&ByteRanges::from(byte_start..byte_end));
+    let mut mem_outboard = PreOrderMemOutboard {
+        root,
+        tree,
+        data: entry.outboard_bytes.clone(),
+    };
+    let mut cursor = Cursor::new(encoded_stream);
+    decode_ranges(&mut cursor, &chunk_ranges, &mut dst_file, &mut mem_outboard).map_err(|e| {
+        format!(
+            "guest_move_checkpoint_tampered: bao chunk verification failed for '{}': {e}",
+            entry.rel_path
+        )
+    })?;
+    let expected_pos = u64::try_from(encoded_stream.len()).unwrap_or(u64::MAX);
+    if cursor.position() != expected_pos {
+        return Err(format!(
+            "guest_move_checkpoint_tampered: trailing unverified bytes in bao stream for '{}'",
+            entry.rel_path
+        ));
+    }
+    dst_file.sync_all().map_err(|e| {
+        format!(
+            "guest_move_transfer: fsync failed on {}: {e}",
+            target.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Verify a [`BaoCheckpointManifest`] structure and check that `snapshot_dir`
+/// matches every file's `bao-tree` root/outboard and the canonical checkpoint digest.
+pub fn verify_bao_checkpoint_manifest(
+    snapshot_dir: &Path,
+    manifest: &BaoCheckpointManifest,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<GuestCheckpointReceipt, String> {
+    if manifest.schema != BAO_CHECKPOINT_MANIFEST_SCHEMA {
+        return Err(format!(
+            "guest_move_checkpoint: invalid manifest schema '{}'",
+            manifest.schema
+        ));
+    }
+    let effective_max_bytes = max_bytes.min(MAX_CHECKPOINT_BYTES);
+    if manifest.total_bytes > effective_max_bytes {
+        return Err(format!(
+            "guest_move_checkpoint: manifest total_bytes {} exceeds max {effective_max_bytes}",
+            manifest.total_bytes
+        ));
+    }
+    if manifest.files.is_empty() || manifest.files.len() > max_files {
+        return Err(format!(
+            "guest_move_checkpoint: manifest file count {} out of bounds (1..={max_files})",
+            manifest.files.len()
+        ));
+    }
+    let mut manifest_sum: u64 = 0;
+    for entry in &manifest.files {
+        let _ = validate_bao_file_entry(entry, effective_max_bytes)?;
+        manifest_sum = manifest_sum
+            .checked_add(entry.byte_len)
+            .ok_or_else(|| "guest_move_checkpoint: manifest byte sum overflow".to_owned())?;
+    }
+    if manifest_sum != manifest.total_bytes {
+        return Err(format!(
+            "guest_move_checkpoint_tampered: manifest total_bytes ({}) != sum of file lengths ({manifest_sum})",
+            manifest.total_bytes
+        ));
+    }
+
+    let (observed_digest, observed_bytes, observed_files) =
+        hash_snapshot_dir(snapshot_dir, max_files, effective_max_bytes)?;
+    if observed_digest != manifest.checkpoint_digest
+        || observed_bytes != manifest.total_bytes
+        || observed_files != manifest.files.len()
+    {
+        return Err(format!(
+            "guest_move_checkpoint_tampered: snapshot directory digest/size mismatch (expected {}, observed {})",
+            manifest.checkpoint_digest.as_str(),
+            observed_digest.as_str()
+        ));
+    }
+
+    Ok(GuestCheckpointReceipt {
+        move_id: manifest.move_id.clone(),
+        digest: observed_digest,
+        total_bytes: observed_bytes,
+        file_count: observed_files,
+        source_dir: snapshot_dir.to_path_buf(),
+    })
+}
+
+/// Transfer a checkpoint directory into `<dest_root>/<move_id>` atomically using
+/// range-resumable `bao-tree 0.17.0` verified chunk streaming, failing closed on any
+/// tampered chunk, truncated outboard, symlink, path escape, or digest mismatch.
+pub fn transfer_checkpoint_resumable_bao(
+    src_dir: &Path,
+    dest_root: &Path,
+    manifest: &BaoCheckpointManifest,
+    chunk_window_bytes: u64,
+    max_files: usize,
+    max_bytes: u64,
+) -> Result<GuestCheckpointReceipt, String> {
+    if chunk_window_bytes == 0 {
+        return Err("guest_move_transfer: chunk_window_bytes must be >= 1".into());
+    }
+    if manifest.schema != BAO_CHECKPOINT_MANIFEST_SCHEMA {
+        return Err(format!(
+            "guest_move_checkpoint: invalid manifest schema '{}'",
+            manifest.schema
+        ));
+    }
+    let effective_max_bytes = max_bytes.min(MAX_CHECKPOINT_BYTES);
+    if manifest.total_bytes > effective_max_bytes {
+        return Err(format!(
+            "guest_move_transfer: checkpoint total_bytes {} exceeds max {effective_max_bytes}",
+            manifest.total_bytes
+        ));
+    }
+    if manifest.files.is_empty() || manifest.files.len() > max_files {
+        return Err(format!(
+            "guest_move_transfer: manifest file count {} out of bounds (1..={max_files})",
+            manifest.files.len()
+        ));
+    }
+
+    let move_id = manifest.move_id.as_str();
     let dst_dir = safe_move_subdir(dest_root, move_id)?;
     fs::create_dir_all(dest_root).map_err(|e| {
         format!(
@@ -629,28 +1173,6 @@ fn copy_snapshot_dir_atomic(
             dest_root.display()
         )
     })?;
-
-    let mut total_bytes: u64 = 0;
-    let mut entries = Vec::new();
-    let limits = SnapshotLimits {
-        max_files,
-        max_bytes,
-    };
-    collect_snapshot_entries_recursive(
-        src_dir,
-        src_dir,
-        "",
-        0,
-        limits,
-        &mut total_bytes,
-        &mut entries,
-    )?;
-    if entries.is_empty() {
-        return Err(format!(
-            "guest_move_transfer: source snapshot directory {} contains no files",
-            src_dir.display()
-        ));
-    }
 
     let seq = STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let stage_name = format!(".{move_id}.stage.{}.{seq}", std::process::id());
@@ -662,93 +1184,26 @@ fn copy_snapshot_dir_atomic(
         )
     })?;
 
-    let copy_result: Result<(), String> = (|| {
-        let mut buf = vec![0u8; SNAPSHOT_IO_CHUNK_BYTES];
-        let mut copied_total: u64 = 0;
-        for (rel_path, abs_src, expected_len) in &entries {
-            let rel_as_path = Path::new(rel_path);
-            for comp in rel_as_path.components() {
-                if !matches!(comp, Component::Normal(_)) {
-                    return Err(format!(
-                        "guest_move_transfer: refusing unsafe relative snapshot path '{rel_path}'"
-                    ));
-                }
+    let transfer_result: Result<GuestCheckpointReceipt, String> = (|| {
+        for entry in &manifest.files {
+            let _ = validate_bao_file_entry(entry, effective_max_bytes)?;
+            if entry.byte_len == 0 {
+                decode_and_verify_checkpoint_file_range(&stage_dir, entry, 0, 0, &[])?;
+                continue;
             }
-            let target = stage_dir.join(rel_as_path);
-            if !target.starts_with(&stage_dir) {
-                return Err(format!(
-                    "guest_move_transfer: target path escaped staging directory for '{rel_path}'"
-                ));
+            let mut offset: u64 = 0;
+            while offset < entry.byte_len {
+                let end = offset
+                    .saturating_add(chunk_window_bytes)
+                    .min(entry.byte_len);
+                let encoded = encode_checkpoint_file_range(src_dir, entry, offset, end)?;
+                decode_and_verify_checkpoint_file_range(&stage_dir, entry, offset, end, &encoded)?;
+                offset = end;
             }
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    format!(
-                        "guest_move_transfer: cannot create staging subdir {}: {e}",
-                        parent.display()
-                    )
-                })?;
-            }
-            let mut src_file = fs::File::open(abs_src).map_err(|e| {
-                format!(
-                    "guest_move_transfer: cannot open source file {}: {e}",
-                    abs_src.display()
-                )
-            })?;
-            let mut dst_file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-                .map_err(|e| {
-                    format!(
-                        "guest_move_transfer: cannot create staged file {}: {e}",
-                        target.display()
-                    )
-                })?;
-            let mut copied_file: u64 = 0;
-            loop {
-                let n = src_file.read(&mut buf).map_err(|e| {
-                    format!(
-                        "guest_move_transfer: read failed on {}: {e}",
-                        abs_src.display()
-                    )
-                })?;
-                if n == 0 {
-                    break;
-                }
-                let slice = buf
-                    .get(..n)
-                    .ok_or_else(|| "guest_move_transfer: read length exceeded buffer".to_owned())?;
-                copied_file = copied_file
-                    .checked_add(n as u64)
-                    .ok_or_else(|| "guest_move_transfer: file byte count overflow".to_owned())?;
-                copied_total = copied_total
-                    .checked_add(n as u64)
-                    .ok_or_else(|| "guest_move_transfer: total byte count overflow".to_owned())?;
-                if copied_total > max_bytes {
-                    return Err(format!(
-                        "guest_move_transfer: copied snapshot exceeded max {max_bytes} bytes"
-                    ));
-                }
-                dst_file.write_all(slice).map_err(|e| {
-                    format!(
-                        "guest_move_transfer: write failed on {}: {e}",
-                        target.display()
-                    )
-                })?;
-            }
-            if copied_file != *expected_len {
-                return Err(format!(
-                    "guest_move_transfer: file {} length changed during copy ({copied_file} != {expected_len})",
-                    abs_src.display()
-                ));
-            }
-            dst_file.sync_all().map_err(|e| {
-                format!(
-                    "guest_move_transfer: fsync failed on {}: {e}",
-                    target.display()
-                )
-            })?;
         }
+
+        let mut receipt =
+            verify_bao_checkpoint_manifest(&stage_dir, manifest, max_files, effective_max_bytes)?;
 
         if let Ok(meta) = fs::symlink_metadata(&dst_dir) {
             if meta.file_type().is_symlink() {
@@ -771,14 +1226,15 @@ fn copy_snapshot_dir_atomic(
                 dst_dir.display()
             )
         })?;
-        Ok(())
+        receipt.source_dir = dst_dir.clone();
+        Ok(receipt)
     })();
 
-    if let Err(err) = copy_result {
+    if let Err(err) = transfer_result {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(err);
     }
-    Ok(dst_dir)
+    transfer_result
 }
 
 #[cfg(unix)]
@@ -1353,52 +1809,48 @@ impl GuestMoveProvider for CloudHypervisorGuestMoveProvider {
             Err(cause) => return Ok(ProviderStepReply::Failed { cause }),
         };
 
-        let (src_digest, _, _) =
-            match hash_snapshot_dir(&src_dir, self.max_snapshot_files, self.max_snapshot_bytes) {
-                Ok(summary) => summary,
-                Err(cause) => return Ok(ProviderStepReply::Failed { cause }),
-            };
-        if &src_digest != checkpoint {
+        let manifest = match build_bao_checkpoint_manifest(
+            &src_dir,
+            &plan.identity,
+            self.max_snapshot_files,
+            self.max_snapshot_bytes,
+        ) {
+            Ok(manifest) => manifest,
+            Err(cause) => return Ok(ProviderStepReply::Failed { cause }),
+        };
+        if &manifest.checkpoint_digest != checkpoint {
             return Ok(ProviderStepReply::Failed {
                 cause: format!(
                     "guest_move_checkpoint_tampered: source snapshot BLAKE3 digest mismatch (expected {}, observed {})",
                     checkpoint.as_str(),
-                    src_digest.as_str()
+                    manifest.checkpoint_digest.as_str()
                 ),
             });
         }
 
-        let dst_dir = match copy_snapshot_dir_atomic(
+        let receipt = match transfer_checkpoint_resumable_bao(
             &src_dir,
             &dst_ep.snapshot_dir,
-            move_id,
+            &manifest,
+            DEFAULT_BAO_CHUNK_WINDOW_BYTES,
             self.max_snapshot_files,
             self.max_snapshot_bytes,
         ) {
-            Ok(path) => path,
+            Ok(receipt) => receipt,
             Err(cause) => return Ok(ProviderStepReply::Failed { cause }),
         };
-
-        let (dst_digest, _, _) =
-            match hash_snapshot_dir(&dst_dir, self.max_snapshot_files, self.max_snapshot_bytes) {
-                Ok(summary) => summary,
-                Err(cause) => {
-                    let _ = fs::remove_dir_all(&dst_dir);
-                    return Ok(ProviderStepReply::Failed { cause });
-                }
-            };
-        if &dst_digest != checkpoint {
-            let _ = fs::remove_dir_all(&dst_dir);
+        if &receipt.digest != checkpoint {
+            let _ = fs::remove_dir_all(&receipt.source_dir);
             return Ok(ProviderStepReply::Failed {
                 cause: format!(
                     "guest_move_checkpoint_tampered: destination snapshot BLAKE3 digest mismatch (expected {}, observed {})",
                     checkpoint.as_str(),
-                    dst_digest.as_str()
+                    receipt.digest.as_str()
                 ),
             });
         }
 
-        Ok(ProviderStepReply::Confirmed(dst_digest))
+        Ok(ProviderStepReply::Confirmed(receipt.digest))
     }
 
     fn restore_destination(
@@ -2678,6 +3130,209 @@ mod tests {
             },
             ExternalRef::new("local", "x", "y").map_err(|e| format!("{e:?}"))?,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bao_checkpoint_manifest_and_resumable_range_transfer_roundtrip() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let move_id = id('e');
+        let src_snap = dir.path().join("src").join(move_id.as_str());
+        let dst_root = dir.path().join("dst");
+        fs::create_dir_all(src_snap.join("nested")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&dst_root).map_err(|e| e.to_string())?;
+
+        // Multi-chunk memory file (9_500 bytes -> 10 chunks of 1 KiB), small state JSON, and empty marker.
+        let mem_bytes: Vec<u8> = (0..9_500_usize)
+            .map(|idx| u8::try_from((idx * 31 + 7) % 251).unwrap_or(0))
+            .collect();
+        let state_bytes = br#"{"vcpus":2,"memory_mib":1024}"#;
+        fs::write(src_snap.join("memory-ranges"), &mem_bytes).map_err(|e| e.to_string())?;
+        fs::write(src_snap.join("nested").join("state.json"), state_bytes)
+            .map_err(|e| e.to_string())?;
+        fs::write(src_snap.join("empty.marker"), b"").map_err(|e| e.to_string())?;
+
+        let manifest = build_bao_checkpoint_manifest(
+            &src_snap,
+            &move_id,
+            MAX_CH_SNAPSHOT_FILES,
+            MAX_CHECKPOINT_BYTES,
+        )?;
+        assert_eq!(manifest.schema, BAO_CHECKPOINT_MANIFEST_SCHEMA);
+        assert_eq!(manifest.move_id, move_id);
+        assert_eq!(manifest.files.len(), 3);
+        assert_eq!(
+            manifest.total_bytes,
+            u64::try_from(mem_bytes.len() + state_bytes.len()).unwrap_or(0)
+        );
+
+        // Verify JSON serde roundtrip of BaoCheckpointManifest.
+        let encoded_manifest = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
+        let decoded_manifest: BaoCheckpointManifest =
+            serde_json::from_slice(&encoded_manifest).map_err(|e| e.to_string())?;
+        assert_eq!(decoded_manifest, manifest);
+
+        // Exercise range-resumable chunk transfer with a small 2_500-byte window (non-chunk-aligned).
+        let receipt = transfer_checkpoint_resumable_bao(
+            &src_snap,
+            &dst_root,
+            &decoded_manifest,
+            2_500,
+            MAX_CH_SNAPSHOT_FILES,
+            MAX_CHECKPOINT_BYTES,
+        )?;
+        assert_eq!(receipt.move_id, move_id);
+        assert_eq!(receipt.digest, manifest.checkpoint_digest);
+        assert_eq!(receipt.total_bytes, manifest.total_bytes);
+        assert_eq!(receipt.file_count, 3);
+
+        let dst_snap = dst_root.join(move_id.as_str());
+        assert_eq!(
+            fs::read(dst_snap.join("memory-ranges")).map_err(|e| e.to_string())?,
+            mem_bytes
+        );
+        assert_eq!(
+            fs::read(dst_snap.join("nested").join("state.json")).map_err(|e| e.to_string())?,
+            state_bytes
+        );
+        assert!(
+            fs::read(dst_snap.join("empty.marker"))
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+
+        // Exercise explicit mid-file resume: transfer chunks 0..3000 then resume 3000..9500 into a partial dir.
+        let partial_dir = dir.path().join("partial");
+        fs::create_dir_all(&partial_dir).map_err(|e| e.to_string())?;
+        let mem_entry = manifest
+            .files
+            .iter()
+            .find(|f| f.rel_path == "memory-ranges")
+            .ok_or_else(|| "missing memory-ranges entry".to_owned())?;
+        let first_half = encode_checkpoint_file_range(&src_snap, mem_entry, 0, 3_000)?;
+        decode_and_verify_checkpoint_file_range(&partial_dir, mem_entry, 0, 3_000, &first_half)?;
+        let second_half =
+            encode_checkpoint_file_range(&src_snap, mem_entry, 3_000, mem_entry.byte_len)?;
+        decode_and_verify_checkpoint_file_range(
+            &partial_dir,
+            mem_entry,
+            3_000,
+            mem_entry.byte_len,
+            &second_half,
+        )?;
+        assert_eq!(
+            fs::read(partial_dir.join("memory-ranges")).map_err(|e| e.to_string())?,
+            mem_bytes
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn bao_checkpoint_rejects_tampered_chunk_truncated_outboard_oversized_and_symlink_escape()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let move_id = id('f');
+        let src_snap = dir.path().join("src").join(move_id.as_str());
+        let dst_root = dir.path().join("dst");
+        fs::create_dir_all(&src_snap).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&dst_root).map_err(|e| e.to_string())?;
+
+        let mem_bytes = vec![0xA5u8; 4_500];
+        fs::write(src_snap.join("memory-ranges"), &mem_bytes).map_err(|e| e.to_string())?;
+
+        let manifest = build_bao_checkpoint_manifest(
+            &src_snap,
+            &move_id,
+            MAX_CH_SNAPSHOT_FILES,
+            MAX_CHECKPOINT_BYTES,
+        )?;
+        let mem_entry = manifest
+            .files
+            .first()
+            .ok_or_else(|| "missing memory-ranges entry".to_owned())?;
+        assert!(
+            !mem_entry.outboard_bytes.is_empty(),
+            "multi-chunk file must produce non-empty bao outboard"
+        );
+
+        // 1. Tampered chunk in encoded stream is rejected fail-closed before commit.
+        let mut tampered_stream =
+            encode_checkpoint_file_range(&src_snap, mem_entry, 0, mem_entry.byte_len)?;
+        if let Some(last_byte) = tampered_stream.last_mut() {
+            *last_byte ^= 0xFF;
+        }
+        let tamper_dir = dir.path().join("tampered-dst");
+        fs::create_dir_all(&tamper_dir).map_err(|e| e.to_string())?;
+        let tamper_err = decode_and_verify_checkpoint_file_range(
+            &tamper_dir,
+            mem_entry,
+            0,
+            mem_entry.byte_len,
+            &tampered_stream,
+        )
+        .err()
+        .ok_or_else(|| "expected tampered bao chunk rejection".to_owned())?;
+        assert!(
+            tamper_err.contains("guest_move_checkpoint_tampered"),
+            "{tamper_err}"
+        );
+
+        // 2. Truncated outboard is rejected fail-closed without panicking.
+        let mut truncated_entry = mem_entry.clone();
+        truncated_entry
+            .outboard_bytes
+            .truncate(mem_entry.outboard_bytes.len().saturating_sub(17));
+        let trunc_err =
+            encode_checkpoint_file_range(&src_snap, &truncated_entry, 0, mem_entry.byte_len)
+                .err()
+                .ok_or_else(|| "expected truncated outboard rejection".to_owned())?;
+        assert!(
+            trunc_err.contains("guest_move_checkpoint_tampered"),
+            "{trunc_err}"
+        );
+
+        // 3. Oversized checkpoint exceeding max_bytes fails closed.
+        let oversize_err = build_bao_checkpoint_manifest(&src_snap, &move_id, 16, 1_024)
+            .err()
+            .ok_or_else(|| "expected oversized checkpoint rejection".to_owned())?;
+        assert!(
+            oversize_err.contains("exceeds max"),
+            "unexpected oversize error: {oversize_err}"
+        );
+
+        // 4. Symlink inside source snapshot directory is refused fail-closed.
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside-secret");
+            fs::write(&outside, b"secret").map_err(|e| e.to_string())?;
+            let symlink_snap = dir.path().join("symlink-src").join(move_id.as_str());
+            fs::create_dir_all(&symlink_snap).map_err(|e| e.to_string())?;
+            std::os::unix::fs::symlink(&outside, symlink_snap.join("escape.bin"))
+                .map_err(|e| e.to_string())?;
+            let sym_err = build_bao_checkpoint_manifest(
+                &symlink_snap,
+                &move_id,
+                MAX_CH_SNAPSHOT_FILES,
+                MAX_CHECKPOINT_BYTES,
+            )
+            .err()
+            .ok_or_else(|| "expected symlink refusal".to_owned())?;
+            assert!(sym_err.contains("symlink refused"), "{sym_err}");
+
+            // Path traversal entry in manifest is also refused.
+            let mut escape_entry = mem_entry.clone();
+            escape_entry.rel_path = "../escape.bin".into();
+            let escape_err =
+                encode_checkpoint_file_range(&src_snap, &escape_entry, 0, mem_entry.byte_len)
+                    .err()
+                    .ok_or_else(|| "expected path traversal refusal".to_owned())?;
+            assert!(
+                escape_err.contains("refusing unsafe relative snapshot path"),
+                "{escape_err}"
+            );
+        }
+
         Ok(())
     }
 }

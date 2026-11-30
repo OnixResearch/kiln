@@ -1,13 +1,34 @@
 //! Authenticated Iroh transport for the existing native Lattice workflow contract.
 //! CI consumers use their existing Unix workflow port through a controller-local proxy.
 
+#![forbid(unsafe_code)]
+
 mod profile;
+mod qlog;
+mod rpc;
+mod ticket;
 mod transport;
 
 pub use profile::{ALPN, IROH_VERSION, PROFILE_SCHEMA, Profile};
-pub use transport::{IrohClient, bind_endpoint, serve_proxy, serve_worker};
+pub use qlog::{
+    BoundedQlogCapture, BoundedQlogTrace, MAX_QLOG_FILES, MAX_QLOG_TRACE_BYTES, QlogCaptureConfig,
+};
+pub use rpc::{
+    IRPC_ALPN, WorkflowExchangeCall, WorkflowExchangeReply, WorkflowRpcClient, WorkflowRpcHandler,
+    WorkflowRpcMessage, WorkflowRpcProtocol, WorkflowStreamCall, WorkflowStreamFrame,
+    WorkflowStreamReceiver, WorkflowStreamSender, spawn_in_process_rpc,
+};
+use serde::{Deserialize, Serialize};
+pub use ticket::{
+    MAX_TICKET_BYTES, RedactedEndpointTicket, decode_endpoint_ticket, encode_endpoint_ticket,
+};
+pub use transport::{
+    IrohClient, MAX_POOLED_CONNECTIONS, POOL_IDLE_TIMEOUT_MS, TransportReadiness,
+    admit_discovered_endpoint, bind_endpoint, bind_endpoint_with_qlog, serve_proxy, serve_worker,
+    serve_worker_with_readiness,
+};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Error {
     InvalidProfile,
     PeerDenied,

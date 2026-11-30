@@ -91,6 +91,7 @@ async fn response(
 async fn exchange(
     mut stream: TcpStream,
     endpoint: Endpoint,
+    client: crate::transport::HostedIrohClient,
     remote: EndpointAddr,
     organization: String,
     address: SocketAddr,
@@ -206,7 +207,7 @@ async fn exchange(
                     .into(),
                     input: serde_json::json!({}),
                 };
-                match crate::transport::call(&endpoint, &remote, &request).await {
+                match client.call_remote(&remote, &request).await {
                     Ok(reply) if reply.error.is_none() => {
                         let body = serde_json::to_vec(&reply.result)
                             .map_err(|_| "issuer metadata encoding failed")?;
@@ -312,7 +313,7 @@ async fn exchange(
         )
         .await;
     }
-    match crate::transport::call(&endpoint,&remote,&request).await{
+    match client.call_remote(&remote, &request).await {
         Ok(result)=>{let status=if source_webhook&&result.error.is_some(){400}else{200};let body=serde_json::to_vec(&result).map_err(|_|"RPC encoding failed")?;response(&mut stream,status,"application/json",&body).await},
         Err(_)=>response(&mut stream,503,"application/json",b"{\"error\":\"Iroh exchange unavailable; inspect the same request identity before retry\"}").await,
     }
@@ -327,6 +328,8 @@ pub async fn serve(
     if !profile.listen_address.ip().is_loopback() {
         return Err("browser bridge requires loopback".into());
     }
+    let client =
+        crate::transport::HostedIrohClient::with_remote(endpoint.clone(), profile.remote.clone())?;
     let listener = TcpListener::bind(profile.listen_address)
         .await
         .map_err(|_| "browser bridge bind failed")?;
@@ -341,7 +344,7 @@ pub async fn serve(
         tokio::select! {
             _=&mut shutdown=>break,
             _=tasks.join_next(),if !tasks.is_empty()=>{},
-            accepted=listener.accept()=>{let(stream,peer)=accepted.map_err(|_|"bridge accept failed")?;if !peer.ip().is_loopback(){continue;}let Ok(permit)=Arc::clone(&permits).try_acquire_owned()else{continue;};let endpoint=endpoint.clone();let remote=profile.remote.clone();let org=profile.organization.clone();let webhook=profile.webhook.clone();tasks.spawn(async move{let _permit=permit;let _result=tokio::time::timeout(Duration::from_millis(EXCHANGE_TIMEOUT_MS+1000),exchange(stream,endpoint,remote,org,address,webhook)).await;});}
+            accepted=listener.accept()=>{let(stream,peer)=accepted.map_err(|_|"bridge accept failed")?;if !peer.ip().is_loopback(){continue;}let Ok(permit)=Arc::clone(&permits).try_acquire_owned()else{continue;};let endpoint=endpoint.clone();let client=client.clone();let remote=profile.remote.clone();let org=profile.organization.clone();let webhook=profile.webhook.clone();tasks.spawn(async move{let _permit=permit;let _result=tokio::time::timeout(Duration::from_millis(EXCHANGE_TIMEOUT_MS+1000),exchange(stream,endpoint,client,remote,org,address,webhook)).await;});}
         }
     }
     tasks.abort_all();
@@ -445,6 +448,7 @@ impl Drop for AsyncHostedBridge {
 enum BridgeBackend {
     Iroh {
         endpoint: Endpoint,
+        client: crate::transport::HostedIrohClient,
         remote: EndpointAddr,
     },
     LocalService {
@@ -468,7 +472,9 @@ impl BridgeBackend {
 
     fn session_json(&self, organization: &str) -> serde_json::Value {
         match self {
-            Self::Iroh { endpoint, remote } => serde_json::json!({
+            Self::Iroh {
+                endpoint, remote, ..
+            } => serde_json::json!({
                 "organization": organization,
                 "peer": endpoint.id().to_string(),
                 "server": remote.id.to_string(),
@@ -484,7 +490,8 @@ impl BridgeBackend {
 
     async fn call(&self, pool: &BlockingPool, request: Request) -> Result<Response, BackendError> {
         match self {
-            Self::Iroh { endpoint, remote } => crate::transport::call(endpoint, remote, &request)
+            Self::Iroh { client, remote, .. } => client
+                .call_remote(remote, &request)
                 .await
                 .map_err(|_| BackendError::Transport),
             Self::LocalService { service, peer } => crate::service::Service::handle_async(
@@ -536,8 +543,11 @@ pub async fn serve_bridge_async_with_pool(
     pool_config: BlockingPoolConfig,
 ) -> Result<AsyncHostedBridge, String> {
     let endpoint_to_close = endpoint.clone();
+    let client =
+        crate::transport::HostedIrohClient::with_remote(endpoint.clone(), profile.remote.clone())?;
     let backend = BridgeBackend::Iroh {
         endpoint,
+        client,
         remote: profile.remote,
     };
     start_async_bridge(

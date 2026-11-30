@@ -1,16 +1,21 @@
+use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::endpoint::{BindOpts, Connection, QuicTransportConfig, VarInt, presets};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey};
+use iroh_util::access_limit::AccessLimit;
 use kiln_adapter_http_observe::{ObservationSnapshot, ObservationSource};
 use kiln_observe_core::{ObservationRequest, ObservationWindow, ViewRequest, project_observation};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::profile::{IROH_OBSERVATION_ALPN, IrohObservationProfile};
+use crate::qlog::BoundedQlogCapture;
 use crate::wire::{
     IrohObserveRequest, IrohObserveResponse, decode_request, decode_response, encode_request,
     encode_response,
@@ -21,13 +26,21 @@ const CONNECTION_CLOSE_CODE: u32 = 0;
 const CONNECTION_CLOSE_REASON: &[u8] = b"observation exchange ended";
 const DENIED_CLOSE_CODE: u32 = 1;
 const DENIED_CLOSE_REASON: &[u8] = b"observation peer denied";
-const EXCHANGE_STREAMS: u32 = 1;
 const DISABLED_STREAMS: u32 = 0;
 
 // r[impl kiln.observe.iroh.serve]
 pub async fn bind_endpoint(
     profile: &IrohObservationProfile,
     secret_key: SecretKey,
+) -> ObserveResult<Endpoint> {
+    bind_endpoint_with_qlog(profile, secret_key, None).await
+}
+
+// r[impl kiln.n0.iroh15.qlog]
+pub async fn bind_endpoint_with_qlog(
+    profile: &IrohObservationProfile,
+    secret_key: SecretKey,
+    qlog: Option<&BoundedQlogCapture>,
 ) -> ObserveResult<Endpoint> {
     profile.admit()?;
     let relays: Vec<RelayUrl> = profile
@@ -54,23 +67,47 @@ pub async fn bind_endpoint(
                 "Iroh frame window cannot be represented",
             )
         })?;
-    let frame_window = VarInt::from_u64(frame_window_bytes).map_err(|_| {
+    let stream_count = profile.endpoint.max_connections.max(1);
+    let total_window_bytes = frame_window_bytes
+        .checked_mul(stream_count)
+        .ok_or_else(|| {
+            ObserveError::new(
+                "invalid_iroh_bounds",
+                "Iroh connection window cannot be represented",
+            )
+        })?;
+    let stream_window = VarInt::from_u64(frame_window_bytes).map_err(|_| {
         ObserveError::new(
             "invalid_iroh_bounds",
             "Iroh frame window cannot be represented",
         )
     })?;
-    let quic = QuicTransportConfig::builder()
-        .max_concurrent_bidi_streams(EXCHANGE_STREAMS.into())
+    let connection_window = VarInt::from_u64(total_window_bytes).map_err(|_| {
+        ObserveError::new(
+            "invalid_iroh_bounds",
+            "Iroh connection window cannot be represented",
+        )
+    })?;
+    let max_bidi = VarInt::from_u64(stream_count).map_err(|_| {
+        ObserveError::new(
+            "invalid_iroh_bounds",
+            "Iroh stream concurrency cannot be represented",
+        )
+    })?;
+    let mut quic_builder = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(max_bidi)
         .max_concurrent_uni_streams(DISABLED_STREAMS.into())
-        .stream_receive_window(frame_window)
-        .receive_window(frame_window)
-        .send_window(frame_window_bytes)
+        .stream_receive_window(stream_window)
+        .receive_window(connection_window)
+        .send_window(total_window_bytes)
         .datagram_receive_buffer_size(None)
         .max_idle_timeout(Some(deadline(profile).try_into().map_err(|_| {
             ObserveError::new("invalid_deadline", "Iroh deadline is invalid")
-        })?))
-        .build();
+        })?));
+    if let Some(capture) = qlog {
+        quic_builder = quic_builder.qlog_factory(Arc::new(capture.factory()));
+    }
+    let quic = quic_builder.build();
     // The minimal preset installs only the ring crypto provider: no address
     // lookup service and no relay unless the profile names one.
     let builder = Endpoint::builder(presets::Minimal)
@@ -114,7 +151,87 @@ pub fn remote_address(endpoint: &Endpoint) -> EndpointAddr {
     address
 }
 
+struct ObserveProtocolHandler {
+    profile: Arc<IrohObservationProfile>,
+    source: Arc<dyn ObservationSource>,
+    concurrency: Arc<Semaphore>,
+}
+
+impl std::fmt::Debug for ObserveProtocolHandler {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ObserveProtocolHandler")
+            .field("profile_id", &self.profile.profile_id)
+            .finish()
+    }
+}
+
+impl ProtocolHandler for ObserveProtocolHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        if self.profile.admit_peer(connection.remote_id()).is_err() {
+            connection.close(DENIED_CLOSE_CODE.into(), DENIED_CLOSE_REASON);
+            return Err(AcceptError::from_err(ObserveError::new(
+                "iroh_peer_denied",
+                "Iroh observation peer is denied",
+            )));
+        }
+        let mut tasks = JoinSet::new();
+        let closed = connection.closed();
+        tokio::pin!(closed);
+        loop {
+            tokio::select! {
+                _ = &mut closed => break,
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
+                accepted = connection.accept_bi() => {
+                    let Ok((mut send, mut recv)) = accepted else {
+                        break;
+                    };
+                    let Ok(permit) = self.concurrency.clone().try_acquire_owned() else {
+                        let _ = send.reset(0u32.into());
+                        let _ = recv.stop(0u32.into());
+                        continue;
+                    };
+                    let profile = Arc::clone(&self.profile);
+                    let source = Arc::clone(&self.source);
+                    tasks.spawn(async move {
+                        let outcome = timeout(deadline(&profile), async {
+                            let body = read_frame(&mut recv, &profile).await?;
+                            require_end(&mut recv).await?;
+                            let request = decode_request(&body, max_frame(&profile))?;
+                            let response = observe(&profile, source.as_ref(), &request.request);
+                            let response_body = encode_response(&response, max_frame(&profile))?;
+                            write_frame(&mut send, &response_body, &profile).await?;
+                            send.finish().map_err(|_| {
+                                ObserveError::new(
+                                    "iroh_transport",
+                                    "Iroh response stream could not finish",
+                                )
+                            })?;
+                            Ok::<(), ObserveError>(())
+                        })
+                        .await;
+                        drop(permit);
+                        match outcome {
+                            Ok(Ok(())) => {
+                                let _acknowledged = send.stopped().await;
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                let _ = send.reset(0u32.into());
+                                let _ = recv.stop(0u32.into());
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        Ok(())
+    }
+}
+
 // r[impl kiln.observe.iroh.peer]
+// r[impl kiln.n0.iroh15.router_access] r[impl kiln.n0.iroh15.router_access.denied]
 pub async fn serve(
     endpoint: Endpoint,
     profile: IrohObservationProfile,
@@ -123,65 +240,26 @@ pub async fn serve(
 ) -> ObserveResult<()> {
     profile.admit()?;
     let profile = Arc::new(profile);
-    tokio::pin!(shutdown);
-    let mut tasks = JoinSet::new();
-    let result = loop {
-        tokio::select! {
-            _ = &mut shutdown => break Ok(()),
-            joined = tasks.join_next(), if !tasks.is_empty() => {
-                if joined.is_some_and(|result| result.is_err()) {
-                    break Err(ObserveError::new("iroh_task", "Iroh observation task failed"));
-                }
-            }
-            incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else { break Ok(()); };
-                if tasks.len() >= profile.endpoint.max_connections as usize {
-                    incoming.refuse();
-                    continue;
-                }
-                let profile = Arc::clone(&profile);
-                let source = Arc::clone(&source);
-                tasks.spawn(async move {
-                    let _outcome = timeout(deadline(&profile), async {
-                        let connection = ClosingConnection(
-                            incoming
-                                .await
-                                .map_err(|_| ObserveError::new("iroh_transport", "Iroh connection failed"))?,
-                        );
-                        if profile.admit_peer(connection.0.remote_id()).is_err() {
-                            connection
-                                .0
-                                .close(DENIED_CLOSE_CODE.into(), DENIED_CLOSE_REASON);
-                            return Err(ObserveError::new(
-                                "iroh_peer_denied",
-                                "Iroh observation peer is denied",
-                            ));
-                        }
-                        let (mut send, mut recv) = connection
-                            .0
-                            .accept_bi()
-                            .await
-                            .map_err(|_| ObserveError::new("iroh_transport", "Iroh request stream failed"))?;
-                        let body = read_frame(&mut recv, &profile).await?;
-                        require_end(&mut recv).await?;
-                        let request = decode_request(&body, max_frame(&profile))?;
-                        let response = observe(&profile, source.as_ref(), &request.request);
-                        let response_body = encode_response(&response, max_frame(&profile))?;
-                        write_frame(&mut send, &response_body, &profile).await?;
-                        send.finish().map_err(|_| {
-                            ObserveError::new("iroh_transport", "Iroh response stream could not finish")
-                        })?;
-                        let _acknowledged = send.stopped().await;
-                        Ok::<(), ObserveError>(())
-                    })
-                    .await;
-                });
-            }
-        }
+    let concurrency = Arc::new(Semaphore::new(
+        usize::try_from(profile.endpoint.max_connections.max(1)).unwrap_or(1),
+    ));
+    let handler = ObserveProtocolHandler {
+        profile: Arc::clone(&profile),
+        source,
+        concurrency,
     };
-    stop_tasks(&mut tasks).await;
-    endpoint.close().await;
-    result
+    let limiter = Arc::clone(&profile);
+    let router = Router::builder(endpoint)
+        .accept(
+            IROH_OBSERVATION_ALPN,
+            AccessLimit::new(handler, move |peer| limiter.admit_peer(peer).is_ok()),
+        )
+        .spawn();
+    shutdown.await;
+    router
+        .shutdown()
+        .await
+        .map_err(|_| ObserveError::new("iroh_task", "Iroh observation router shutdown failed"))
 }
 
 fn observe(
@@ -415,11 +493,6 @@ async fn require_end(reader: &mut (impl AsyncRead + Unpin)) -> ObserveResult<()>
             "Iroh frame has trailing bytes",
         )),
     }
-}
-
-async fn stop_tasks(tasks: &mut JoinSet<()>) {
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
 }
 
 struct ClosingConnection(Connection);

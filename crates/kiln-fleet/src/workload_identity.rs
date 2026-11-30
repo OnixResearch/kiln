@@ -23,7 +23,12 @@ use kiln_core::fleet::workload_identity::{
     assemble_signed_jwt, build_ed25519_jwks, build_oidc_discovery, prepare_workload_token,
 };
 use kiln_core::types::Diagnostic;
+use rcan::{
+    Capability as _, CapabilityOrigin, DST as RCAN_DST, Expires as RcanExpires, Rcan,
+    VERSION as RCAN_VERSION,
+};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::config::read_bounded;
 
@@ -590,6 +595,478 @@ impl WorkloadIdentityIssuer {
         let signed = assemble_signed_jwt(&prepared, &signature.to_bytes());
         Ok((signed, prepared))
     }
+
+    /// Return the active Ed25519 verifying public key bytes (`[u8; 32]`).
+    #[must_use]
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
+    }
+
+    /// Mint a short-lived root `rcan 0.4.1` capability delegation chain
+    /// signed by this issuer's active Ed25519 key, bridging `ed25519-dalek`
+    /// `2.2.0` -> `3.0.0` strictly via `Zeroizing<[u8; 32]>`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when `capability`, `audience_public_key`,
+    /// `ttl_secs`, or policy audience allowlist validation fails.
+    pub fn issue_rcan_root_delegation(
+        &self,
+        audience_public_key: &[u8; 32],
+        capability: &RcanCapability,
+        now_secs: u64,
+        ttl_secs: u64,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        if !self
+            .policy
+            .allowed_audiences
+            .iter()
+            .any(|allowed| allowed == &capability.audience)
+        {
+            return Err(format!(
+                "workload_identity_audience: audience '{}' is not permitted by issuer policy",
+                capability.audience
+            ));
+        }
+        let seed = Zeroizing::new(self.signing_key.to_bytes());
+        mint_rcan_delegation(
+            &seed,
+            audience_public_key,
+            capability,
+            &[],
+            now_secs,
+            ttl_secs,
+        )
+    }
+}
+
+/// Maximum number of links permitted in a `rcan 0.4.1` delegation proof chain.
+pub const MAX_RCAN_DELEGATION_DEPTH: usize = 4;
+/// Maximum lifetime permitted for one short-lived `rcan` delegation (seconds).
+pub const MAX_RCAN_DELEGATION_TTL_SECS: u64 = MAX_WORKLOAD_TOKEN_TTL_SECS;
+/// Maximum UTF-8 byte length for an `RcanCapability` audience identifier.
+pub const MAX_RCAN_AUDIENCE_BYTES: usize = 128;
+/// Maximum UTF-8 byte length for an `RcanCapability` hierarchical scope.
+pub const MAX_RCAN_SCOPE_BYTES: usize = 256;
+/// Maximum UTF-8 byte length for an `RcanCapability` action verb.
+pub const MAX_RCAN_ACTION_BYTES: usize = 64;
+/// Maximum number of action verbs permitted inside one `RcanCapability`.
+pub const MAX_RCAN_ACTIONS: usize = 16;
+/// Maximum serialized byte length permitted for one `rcan` wire token.
+pub const MAX_RCAN_TOKEN_BYTES: usize = 16 * 1_024;
+
+/// Short-lived fleet capability payload carried inside an `rcan 0.4.1` token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RcanCapability {
+    /// Target audience identifier (e.g. `"kiln-deploy"`, `"nix-cache"`).
+    pub audience: String,
+    /// Hierarchical resource scope prefix (e.g. `"kiln://repo/OnixResearch/kiln"`).
+    pub scope: String,
+    /// Permitted action verbs (e.g. `["deploy", "read"]`).
+    pub actions: Vec<String>,
+}
+
+impl RcanCapability {
+    /// Validate capability audience, hierarchical scope, and action bounds.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when any field is empty, oversized, or
+    /// contains forbidden traversal/wildcard/control characters.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.audience.is_empty()
+            || self.audience.len() > MAX_RCAN_AUDIENCE_BYTES
+            || !self
+                .audience
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        {
+            return Err("rcan_capability_invalid: audience must be a bounded ASCII token".into());
+        }
+        if self.scope.is_empty()
+            || self.scope.len() > MAX_RCAN_SCOPE_BYTES
+            || self
+                .scope
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+            || self.scope.contains('*')
+            || self.scope.split('/').any(|seg| seg == "..")
+        {
+            return Err(
+                "rcan_capability_invalid: scope must be a bounded non-wildcard URI/path".into(),
+            );
+        }
+        if self.actions.is_empty() || self.actions.len() > MAX_RCAN_ACTIONS {
+            return Err(format!(
+                "rcan_capability_invalid: actions count must lie within 1..={MAX_RCAN_ACTIONS}"
+            ));
+        }
+        for action in &self.actions {
+            if action.is_empty()
+                || action.len() > MAX_RCAN_ACTION_BYTES
+                || !action
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b':'))
+            {
+                return Err(format!(
+                    "rcan_capability_invalid: invalid action '{action}'"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn scope_is_subset(parent: &str, child: &str) -> bool {
+    if parent == child {
+        return true;
+    }
+    let Some(rest) = child.strip_prefix(parent) else {
+        return false;
+    };
+    parent.ends_with('/') || rest.starts_with('/')
+}
+
+impl rcan::Capability for RcanCapability {
+    fn permits(&self, other: &Self) -> bool {
+        if self.validate().is_err() || other.validate().is_err() {
+            return false;
+        }
+        if self.audience != other.audience {
+            return false;
+        }
+        if !scope_is_subset(&self.scope, &other.scope) {
+            return false;
+        }
+        other
+            .actions
+            .iter()
+            .all(|required| self.actions.iter().any(|held| held == required))
+    }
+}
+
+/// Verified outcome returned by [`verify_rcan_delegation`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRcanDelegation {
+    pub root_public_key: [u8; 32],
+    pub invoker_public_key: [u8; 32],
+    pub capability: RcanCapability,
+    pub expires_at_secs: u64,
+    pub depth: usize,
+}
+
+fn push_postcard_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let low = u8::try_from(value & 0x7f).unwrap_or(0);
+        value >>= 7;
+        if value == 0 {
+            out.push(low);
+            break;
+        }
+        out.push(low | 0x80);
+    }
+}
+
+fn push_postcard_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), String> {
+    let len = u64::try_from(bytes.len())
+        .map_err(|_| "rcan_encode: byte length overflows u64".to_owned())?;
+    push_postcard_varint(out, len);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn encode_rcan_payload(
+    issuer_pub: &[u8; 32],
+    audience_pub: &[u8; 32],
+    origin_root_pub: Option<&[u8; 32]>,
+    capability: &RcanCapability,
+    expires_at_secs: u64,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(256);
+    // Field 1: issuer (verifying_key_serde -> binary byte slice of 32 bytes)
+    push_postcard_bytes(&mut out, issuer_pub)?;
+    // Field 2: audience
+    push_postcard_bytes(&mut out, audience_pub)?;
+    // Field 3: capability_origin (enum: 0 = Issuer, 1 = Delegation(VerifyingKey))
+    match origin_root_pub {
+        None => out.push(0),
+        Some(root_pub) => {
+            out.push(1);
+            push_postcard_bytes(&mut out, root_pub)?;
+        }
+    }
+    // Field 4: capability (audience, scope, actions)
+    push_postcard_bytes(&mut out, capability.audience.as_bytes())?;
+    push_postcard_bytes(&mut out, capability.scope.as_bytes())?;
+    let actions_len = u64::try_from(capability.actions.len())
+        .map_err(|_| "rcan_encode: action count overflows u64".to_owned())?;
+    push_postcard_varint(&mut out, actions_len);
+    for action in &capability.actions {
+        push_postcard_bytes(&mut out, action.as_bytes())?;
+    }
+    // Field 5: valid_until (Expires::At(u64) => variant 1 + varint u64)
+    out.push(1);
+    push_postcard_varint(&mut out, expires_at_secs);
+    Ok(out)
+}
+
+/// Bridge `ed25519-dalek` `2.2.0` signing via zeroized `[u8; 32]` seed bytes
+/// so `2.2.0` and `rcan` (`3.0.0`) key types never cross crate boundaries.
+fn sign_rcan_payload_with_zeroized_seed(
+    seed: &Zeroizing<[u8; 32]>,
+    payload_bytes: &[u8],
+) -> ([u8; 32], [u8; 64]) {
+    let signing_key = SigningKey::from_bytes(seed);
+    let issuer_pub = signing_key.verifying_key().to_bytes();
+    let mut to_sign = Vec::with_capacity(RCAN_DST.len().saturating_add(payload_bytes.len()));
+    to_sign.extend_from_slice(RCAN_DST);
+    to_sign.extend_from_slice(payload_bytes);
+    let signature = signing_key.sign(&to_sign);
+    (issuer_pub, signature.to_bytes())
+}
+
+fn decode_and_check_rcan_chain(
+    chain: &[Vec<u8>],
+    now_secs: u64,
+) -> Result<([u8; 32], [u8; 32], RcanCapability, u64), String> {
+    if chain.is_empty() {
+        return Err("rcan_delegation_empty: delegation chain must not be empty".into());
+    }
+    if chain.len() > MAX_RCAN_DELEGATION_DEPTH {
+        return Err(format!(
+            "rcan_delegation_depth_exceeded: chain depth {} exceeds MAX_RCAN_DELEGATION_DEPTH ({MAX_RCAN_DELEGATION_DEPTH})",
+            chain.len()
+        ));
+    }
+
+    let mut root_pub: Option<[u8; 32]> = None;
+    let mut expected_issuer_pub: Option<[u8; 32]> = None;
+    let mut prev_cap: Option<RcanCapability> = None;
+    let mut prev_exp: Option<u64> = None;
+    let mut leaf_audience_pub = [0u8; 32];
+
+    for (idx, token_bytes) in chain.iter().enumerate() {
+        if token_bytes.len() > MAX_RCAN_TOKEN_BYTES {
+            return Err(format!(
+                "rcan_delegation_oversized: token at depth {idx} exceeds {MAX_RCAN_TOKEN_BYTES} bytes"
+            ));
+        }
+        let token = Rcan::<RcanCapability>::decode(token_bytes).map_err(|err| {
+            format!("rcan_delegation_signature: token at depth {idx} failed verification: {err}")
+        })?;
+        token.capability().validate()?;
+
+        let expires_at = match token.expires() {
+            RcanExpires::At(ts) => *ts,
+            RcanExpires::Never => {
+                return Err(format!(
+                    "rcan_delegation_unbounded_expiry: token at depth {idx} must carry finite expiration"
+                ));
+            }
+        };
+        if expires_at < now_secs {
+            return Err(format!(
+                "rcan_delegation_expired: token at depth {idx} expired at {expires_at} (< {now_secs})"
+            ));
+        }
+
+        let issuer_bytes = *token.issuer().as_bytes();
+        let audience_bytes = *token.audience().as_bytes();
+
+        if idx == 0 {
+            if !matches!(token.capability_origin(), CapabilityOrigin::Issuer) {
+                return Err(
+                    "rcan_delegation_origin: root token must have CapabilityOrigin::Issuer".into(),
+                );
+            }
+            root_pub = Some(issuer_bytes);
+        } else {
+            let expected_root = root_pub.ok_or_else(|| {
+                "rcan_delegation_origin: missing root issuer public key".to_owned()
+            })?;
+            match token.capability_origin() {
+                CapabilityOrigin::Delegation(origin) if *origin.as_bytes() == expected_root => {}
+                _ => {
+                    return Err(format!(
+                        "rcan_delegation_origin: token at depth {idx} has mismatched capability origin"
+                    ));
+                }
+            }
+            if expected_issuer_pub != Some(issuer_bytes) {
+                return Err(format!(
+                    "rcan_delegation_linkage: token at depth {idx} issuer does not match parent audience"
+                ));
+            }
+            if let Some(parent_cap) = &prev_cap
+                && !parent_cap.permits(token.capability())
+            {
+                return Err(format!(
+                    "rcan_delegation_scope_escalation: token at depth {idx} exceeds parent capability"
+                ));
+            }
+            if let Some(parent_exp) = prev_exp
+                && expires_at > parent_exp
+            {
+                return Err(format!(
+                    "rcan_delegation_expiry_escalation: token at depth {idx} expiry {expires_at} exceeds parent {parent_exp}"
+                ));
+            }
+        }
+
+        expected_issuer_pub = Some(audience_bytes);
+        leaf_audience_pub = audience_bytes;
+        prev_cap = Some(token.capability().clone());
+        prev_exp = Some(expires_at);
+    }
+
+    let root = root_pub.ok_or_else(|| "rcan_delegation_empty: missing root".to_owned())?;
+    let leaf_cap = prev_cap.ok_or_else(|| "rcan_delegation_empty: missing leaf cap".to_owned())?;
+    let leaf_exp = prev_exp.ok_or_else(|| "rcan_delegation_empty: missing leaf exp".to_owned())?;
+    Ok((root, leaf_audience_pub, leaf_cap, leaf_exp))
+}
+
+/// Mint a root or strictly attenuated child `rcan 0.4.1` capability delegation,
+/// bridging `ed25519-dalek` `2.2.0` -> `3.0.0` strictly via `Zeroizing<[u8; 32]>`.
+///
+/// When `parent_chain` is empty, mints a depth-1 root delegation. When
+/// `parent_chain` is non-empty, verifies the entire parent chain at `now_secs`,
+/// enforces `depth + 1 <= MAX_RCAN_DELEGATION_DEPTH`, enforces
+/// `parent_leaf.capability().permits(capability)`, and enforces
+/// `child_expiry <= parent_expiry`.
+///
+/// # Errors
+/// Returns a diagnostic string on invalid capability, invalid key, out-of-range
+/// TTL, depth overflow, scope/action escalation, or expiry escalation.
+pub fn mint_rcan_delegation(
+    issuer_seed: &Zeroizing<[u8; 32]>,
+    audience_public_key: &[u8; 32],
+    capability: &RcanCapability,
+    parent_chain: &[Vec<u8>],
+    now_secs: u64,
+    ttl_secs: u64,
+) -> Result<Vec<Vec<u8>>, String> {
+    capability.validate()?;
+    if ttl_secs == 0 || ttl_secs > MAX_RCAN_DELEGATION_TTL_SECS {
+        return Err(format!(
+            "rcan_delegation_ttl: ttl_secs {ttl_secs} must lie within 1..={MAX_RCAN_DELEGATION_TTL_SECS}"
+        ));
+    }
+    if parent_chain.len() >= MAX_RCAN_DELEGATION_DEPTH {
+        return Err(format!(
+            "rcan_delegation_depth_exceeded: delegating beyond parent depth {} exceeds MAX_RCAN_DELEGATION_DEPTH ({MAX_RCAN_DELEGATION_DEPTH})",
+            parent_chain.len()
+        ));
+    }
+    let _ = VerifyingKey::from_bytes(audience_public_key).map_err(|err| {
+        format!("rcan_delegation_key: invalid audience Ed25519 public key: {err}")
+    })?;
+    let expires_at_secs = now_secs
+        .checked_add(ttl_secs)
+        .ok_or_else(|| "rcan_delegation_ttl: expiry timestamp overflow".to_owned())?;
+
+    let issuer_verifying_bytes = SigningKey::from_bytes(issuer_seed)
+        .verifying_key()
+        .to_bytes();
+
+    let origin_root_pub = if parent_chain.is_empty() {
+        None
+    } else {
+        let (root_pub, parent_aud, parent_cap, parent_exp) =
+            decode_and_check_rcan_chain(parent_chain, now_secs)?;
+        if issuer_verifying_bytes != parent_aud {
+            return Err(
+                "rcan_delegation_issuer_mismatch: delegating signer does not match parent audience"
+                    .into(),
+            );
+        }
+        if !parent_cap.permits(capability) {
+            return Err(
+                "rcan_delegation_scope_escalation: child capability exceeds parent capability"
+                    .into(),
+            );
+        }
+        if expires_at_secs > parent_exp {
+            return Err(format!(
+                "rcan_delegation_expiry_escalation: child expiry {expires_at_secs} exceeds parent {parent_exp}"
+            ));
+        }
+        Some(root_pub)
+    };
+
+    let payload_bytes = encode_rcan_payload(
+        &issuer_verifying_bytes,
+        audience_public_key,
+        origin_root_pub.as_ref(),
+        capability,
+        expires_at_secs,
+    )?;
+    let (signed_issuer_pub, signature_bytes) =
+        sign_rcan_payload_with_zeroized_seed(issuer_seed, &payload_bytes);
+    if signed_issuer_pub != issuer_verifying_bytes {
+        return Err("rcan_delegation_key: derived issuer public key mismatch".into());
+    }
+
+    let mut wire = Vec::with_capacity(1 + payload_bytes.len() + signature_bytes.len());
+    wire.push(RCAN_VERSION);
+    wire.extend_from_slice(&payload_bytes);
+    wire.extend_from_slice(&signature_bytes);
+
+    // Roundtrip-verify through rcan 0.4.1 (ed25519-dalek 3.0.0) before returning.
+    let decoded = Rcan::<RcanCapability>::decode(&wire)
+        .map_err(|err| format!("rcan_delegation_encode: rcan self-verification failed: {err}"))?;
+    let canonical = decoded.encode();
+
+    let mut next_chain = Vec::with_capacity(parent_chain.len().saturating_add(1));
+    next_chain.extend(parent_chain.iter().cloned());
+    next_chain.push(canonical);
+    Ok(next_chain)
+}
+
+/// Verify an `rcan 0.4.1` delegation proof chain against expected root
+/// issuer key, expected invoker audience key, required capability, and `now_secs`.
+///
+/// # Errors
+/// Fails closed on empty/oversized chain, depth overflow, invalid or tampered
+/// Ed25519 signature, expired token, root/invoker/audience mismatch, or
+/// scope/action escalation.
+pub fn verify_rcan_delegation(
+    chain: &[Vec<u8>],
+    root_public_key: &[u8; 32],
+    invoker_public_key: &[u8; 32],
+    required_capability: &RcanCapability,
+    now_secs: u64,
+) -> Result<VerifiedRcanDelegation, String> {
+    required_capability.validate()?;
+    let (observed_root, leaf_audience, leaf_cap, leaf_exp) =
+        decode_and_check_rcan_chain(chain, now_secs)?;
+
+    if &observed_root != root_public_key {
+        return Err("rcan_delegation_root_mismatch: chain root issuer mismatch".into());
+    }
+    if &leaf_audience != invoker_public_key {
+        return Err(
+            "rcan_delegation_invoker_mismatch: chain leaf audience does not match invoker".into(),
+        );
+    }
+    if leaf_cap.audience != required_capability.audience {
+        return Err(format!(
+            "rcan_delegation_audience_mismatch: delegated audience '{}' does not match required '{}'",
+            leaf_cap.audience, required_capability.audience
+        ));
+    }
+    if !leaf_cap.permits(required_capability) {
+        return Err(
+            "rcan_delegation_scope_denied: delegated capability does not permit required scope/actions"
+                .into(),
+        );
+    }
+
+    Ok(VerifiedRcanDelegation {
+        root_public_key: observed_root,
+        invoker_public_key: leaf_audience,
+        capability: leaf_cap,
+        expires_at_secs: leaf_exp,
+        depth: chain.len(),
+    })
 }
 
 #[cfg(test)]
@@ -1042,6 +1519,268 @@ mod tests {
                 vec!["kiln-deploy".to_owned()],
             )
             .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn rcan_root_to_attenuated_child_delegation_verifies_end_to_end() -> Result<(), String> {
+        let issuer = WorkloadIdentityIssuer::new_ephemeral(
+            "https://kiln.internal:8095".to_owned(),
+            vec!["kiln-deploy".to_owned(), "nix-cache".to_owned()],
+        )?;
+        let root_pub = issuer.public_key_bytes();
+
+        let worker_seed = Zeroizing::new([11u8; 32]);
+        let worker_pub = SigningKey::from_bytes(&worker_seed)
+            .verifying_key()
+            .to_bytes();
+        let runner_seed = Zeroizing::new([22u8; 32]);
+        let runner_pub = SigningKey::from_bytes(&runner_seed)
+            .verifying_key()
+            .to_bytes();
+
+        let now_secs = 1_750_000_000_u64;
+        let root_cap = RcanCapability {
+            audience: "kiln-deploy".to_owned(),
+            scope: "kiln://repo/OnixResearch/kiln".to_owned(),
+            actions: vec!["read".to_owned(), "deploy".to_owned()],
+        };
+        let root_chain =
+            issuer.issue_rcan_root_delegation(&worker_pub, &root_cap, now_secs, 300)?;
+        assert_eq!(root_chain.len(), 1);
+
+        // Attenuate scope (`.../kiln/main`), actions (`["deploy"]`), and TTL (`120s <= 300s`).
+        let child_cap = RcanCapability {
+            audience: "kiln-deploy".to_owned(),
+            scope: "kiln://repo/OnixResearch/kiln/main".to_owned(),
+            actions: vec!["deploy".to_owned()],
+        };
+        let child_chain = mint_rcan_delegation(
+            &worker_seed,
+            &runner_pub,
+            &child_cap,
+            &root_chain,
+            now_secs + 10,
+            120,
+        )?;
+        assert_eq!(child_chain.len(), 2);
+
+        let verified = verify_rcan_delegation(
+            &child_chain,
+            &root_pub,
+            &runner_pub,
+            &child_cap,
+            now_secs + 20,
+        )?;
+        assert_eq!(verified.root_public_key, root_pub);
+        assert_eq!(verified.invoker_public_key, runner_pub);
+        assert_eq!(verified.capability, child_cap);
+        assert_eq!(verified.expires_at_secs, now_secs + 130);
+        assert_eq!(verified.depth, 2);
+
+        Ok(())
+    }
+
+    #[test]
+    fn rcan_delegation_rejects_escalation_expiry_audience_tamper_and_excess_depth()
+    -> Result<(), String> {
+        let root_seed = Zeroizing::new([31u8; 32]);
+        let root_pub = SigningKey::from_bytes(&root_seed)
+            .verifying_key()
+            .to_bytes();
+        let child_seed = Zeroizing::new([32u8; 32]);
+        let child_pub = SigningKey::from_bytes(&child_seed)
+            .verifying_key()
+            .to_bytes();
+        let leaf_seed = Zeroizing::new([33u8; 32]);
+        let leaf_pub = SigningKey::from_bytes(&leaf_seed)
+            .verifying_key()
+            .to_bytes();
+
+        let now_secs = 1_750_000_000_u64;
+        let root_cap = RcanCapability {
+            audience: "kiln-deploy".to_owned(),
+            scope: "kiln://repo/OnixResearch/kiln".to_owned(),
+            actions: vec!["read".to_owned()],
+        };
+        let root_chain =
+            mint_rcan_delegation(&root_seed, &child_pub, &root_cap, &[], now_secs, 120)?;
+
+        // 1. Scope escalation rejected (sibling prefix attack `kiln-evil` & parent escape).
+        let sibling_cap = RcanCapability {
+            audience: "kiln-deploy".to_owned(),
+            scope: "kiln://repo/OnixResearch/kiln-evil".to_owned(),
+            actions: vec!["read".to_owned()],
+        };
+        let scope_err = mint_rcan_delegation(
+            &child_seed,
+            &leaf_pub,
+            &sibling_cap,
+            &root_chain,
+            now_secs,
+            60,
+        )
+        .err()
+        .ok_or_else(|| "expected scope escalation rejection".to_owned())?;
+        assert!(
+            scope_err.starts_with("rcan_delegation_scope_escalation:"),
+            "{scope_err}"
+        );
+
+        // Action escalation (`"deploy"` not in `["read"]`) rejected.
+        let action_esc_cap = RcanCapability {
+            audience: "kiln-deploy".to_owned(),
+            scope: "kiln://repo/OnixResearch/kiln/main".to_owned(),
+            actions: vec!["read".to_owned(), "deploy".to_owned()],
+        };
+        let action_err = mint_rcan_delegation(
+            &child_seed,
+            &leaf_pub,
+            &action_esc_cap,
+            &root_chain,
+            now_secs,
+            60,
+        )
+        .err()
+        .ok_or_else(|| "expected action escalation rejection".to_owned())?;
+        assert!(
+            action_err.starts_with("rcan_delegation_scope_escalation:"),
+            "{action_err}"
+        );
+
+        // 2. Child expiry exceeding parent expiry rejected, and expired chain rejected.
+        let valid_child_cap = RcanCapability {
+            audience: "kiln-deploy".to_owned(),
+            scope: "kiln://repo/OnixResearch/kiln/main".to_owned(),
+            actions: vec!["read".to_owned()],
+        };
+        let exp_esc_err = mint_rcan_delegation(
+            &child_seed,
+            &leaf_pub,
+            &valid_child_cap,
+            &root_chain,
+            now_secs + 10,
+            200,
+        )
+        .err()
+        .ok_or_else(|| "expected expiry escalation rejection".to_owned())?;
+        assert!(
+            exp_esc_err.starts_with("rcan_delegation_expiry_escalation:"),
+            "{exp_esc_err}"
+        );
+
+        let valid_child_chain = mint_rcan_delegation(
+            &child_seed,
+            &leaf_pub,
+            &valid_child_cap,
+            &root_chain,
+            now_secs,
+            60,
+        )?;
+        let expired_err = verify_rcan_delegation(
+            &valid_child_chain,
+            &root_pub,
+            &leaf_pub,
+            &valid_child_cap,
+            now_secs + 61,
+        )
+        .err()
+        .ok_or_else(|| "expected expired delegation rejection".to_owned())?;
+        assert!(
+            expired_err.starts_with("rcan_delegation_expired:"),
+            "{expired_err}"
+        );
+
+        // 3. Audience mismatch rejected.
+        let wrong_aud_req = RcanCapability {
+            audience: "nix-cache".to_owned(),
+            scope: "kiln://repo/OnixResearch/kiln/main".to_owned(),
+            actions: vec!["read".to_owned()],
+        };
+        let aud_err = verify_rcan_delegation(
+            &valid_child_chain,
+            &root_pub,
+            &leaf_pub,
+            &wrong_aud_req,
+            now_secs + 10,
+        )
+        .err()
+        .ok_or_else(|| "expected audience mismatch rejection".to_owned())?;
+        assert!(
+            aud_err.starts_with("rcan_delegation_audience_mismatch:"),
+            "{aud_err}"
+        );
+
+        // 4. Tampered signature rejected.
+        let mut tampered_chain = valid_child_chain.clone();
+        if let Some(last_tok) = tampered_chain.last_mut()
+            && let Some(last_byte) = last_tok.last_mut()
+        {
+            *last_byte ^= 0xFF;
+        }
+        let sig_err = verify_rcan_delegation(
+            &tampered_chain,
+            &root_pub,
+            &leaf_pub,
+            &valid_child_cap,
+            now_secs + 10,
+        )
+        .err()
+        .ok_or_else(|| "expected tampered signature rejection".to_owned())?;
+        assert!(
+            sig_err.starts_with("rcan_delegation_signature:"),
+            "{sig_err}"
+        );
+
+        // 5. Chain depth > MAX_RCAN_DELEGATION_DEPTH rejected.
+        let mut chain = root_chain;
+        let mut current_seed = child_seed;
+        for step in 2..=MAX_RCAN_DELEGATION_DEPTH {
+            let next_seed = Zeroizing::new([u8::try_from(40 + step).unwrap_or(99); 32]);
+            let next_pub = SigningKey::from_bytes(&next_seed)
+                .verifying_key()
+                .to_bytes();
+            chain = mint_rcan_delegation(
+                &current_seed,
+                &next_pub,
+                &valid_child_cap,
+                &chain,
+                now_secs,
+                60,
+            )?;
+            current_seed = next_seed;
+        }
+        assert_eq!(chain.len(), MAX_RCAN_DELEGATION_DEPTH);
+
+        let extra_pub = SigningKey::from_bytes(&[77u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let depth_err = mint_rcan_delegation(
+            &current_seed,
+            &extra_pub,
+            &valid_child_cap,
+            &chain,
+            now_secs,
+            60,
+        )
+        .err()
+        .ok_or_else(|| "expected depth exceeded rejection".to_owned())?;
+        assert!(
+            depth_err.starts_with("rcan_delegation_depth_exceeded:"),
+            "{depth_err}"
+        );
+
+        let mut overlong = chain;
+        overlong.push(vec![0u8; 4]);
+        let verify_depth_err =
+            verify_rcan_delegation(&overlong, &root_pub, &extra_pub, &valid_child_cap, now_secs)
+                .err()
+                .ok_or_else(|| "expected verify depth exceeded rejection".to_owned())?;
+        assert!(
+            verify_depth_err.starts_with("rcan_delegation_depth_exceeded:"),
+            "{verify_depth_err}"
         );
 
         Ok(())

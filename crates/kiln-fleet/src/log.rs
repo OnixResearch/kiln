@@ -973,6 +973,295 @@ impl BoundedMetricRegistry {
         out.push_str("# EOF\n");
         out
     }
+
+    /// Export a one-shot snapshot of all counters, gauges, and histogram counts
+    /// from an `iroh_metrics::Registry` into this bounded registry, preserving
+    /// `MAX_SERIES_PER_METRIC` and `__overflow__` folding.
+    ///
+    /// # Errors
+    /// Returns [`MetricRecordError`] if a metric name, label, bound, or
+    /// `SeriesOverflow::Deny` cap rejects an exported sample.
+    pub fn record_iroh_registry(
+        &mut self,
+        iroh_registry: &iroh_metrics::Registry,
+    ) -> Result<IrohMetricsExportSummary, MetricRecordError> {
+        let mut bridge = IrohMetricsBridge::new();
+        bridge.sync_registry(iroh_registry, self)
+    }
+}
+
+/// Summary returned after exporting an `iroh_metrics::Registry` into
+/// [`BoundedMetricRegistry`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IrohMetricsExportSummary {
+    pub exported_series: usize,
+    pub overflow_series: usize,
+}
+
+type CounterSeriesKey = Vec<(String, String)>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BridgeCounterTracker {
+    series_totals: BTreeMap<CounterSeriesKey, u64>,
+    overflow_total: u64,
+    has_recorded_overflow: bool,
+}
+
+/// Stateful incremental exporter projecting `iroh_metrics::Registry` counters
+/// and gauges into [`BoundedMetricRegistry`] without double-counting monotonic
+/// counters across scrapes, while keeping internal delta state bounded by
+/// [`MAX_SERIES_PER_METRIC`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrohMetricsBridge {
+    max_tracked_series_per_metric: usize,
+    last_counters: BTreeMap<String, BridgeCounterTracker>,
+}
+
+impl Default for IrohMetricsBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IrohMetricsBridge {
+    /// Construct a bridge bounded to [`MAX_SERIES_PER_METRIC`] tracked counter
+    /// series per metric name.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            max_tracked_series_per_metric: MAX_SERIES_PER_METRIC as usize,
+            last_counters: BTreeMap::new(),
+        }
+    }
+
+    /// Construct a bridge with an explicit per-metric counter delta cap.
+    ///
+    /// # Errors
+    /// Returns [`MetricRecordError::InvalidLimit`] when `max_tracked_series_per_metric == 0`.
+    pub const fn try_with_max_tracked_series(
+        max_tracked_series_per_metric: u32,
+    ) -> Result<Self, MetricRecordError> {
+        if max_tracked_series_per_metric == 0 {
+            return Err(MetricRecordError::InvalidLimit);
+        }
+        Ok(Self {
+            max_tracked_series_per_metric: max_tracked_series_per_metric as usize,
+            last_counters: BTreeMap::new(),
+        })
+    }
+
+    /// Export all metrics currently registered in `iroh_registry` into `target`,
+    /// preserving `target`'s series cap and `__overflow__` folding.
+    ///
+    /// # Errors
+    /// Returns [`MetricRecordError`] if schema/value alignment fails or `target`
+    /// rejects an exported metric under its bounds or overflow policy.
+    pub fn sync_registry(
+        &mut self,
+        iroh_registry: &iroh_metrics::Registry,
+        target: &mut BoundedMetricRegistry,
+    ) -> Result<IrohMetricsExportSummary, MetricRecordError> {
+        let mut schema = iroh_metrics::encoding::Schema::new_without_help();
+        let mut values = iroh_metrics::encoding::Values::default();
+        iroh_registry.encode_schema(Some(&mut schema), &mut values);
+        if schema.items.len() != values.items.len() {
+            return Err(MetricRecordError::AdmissionRejected);
+        }
+
+        let mut summary = IrohMetricsExportSummary::default();
+        let mut scrape_overflow_sums: BTreeMap<String, u64> = BTreeMap::new();
+        let mut first_overflow_metrics: BTreeMap<String, bool> = BTreeMap::new();
+
+        for (item, value) in schema.items.iter().zip(values.items.iter()) {
+            let metric_name = normalize_iroh_metric_name(&item.prefixed_name());
+            let label_refs: Vec<(&str, &str)> = item
+                .labels
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+
+            let outcome = match value {
+                iroh_metrics::MetricValue::Counter(total) => self.record_tracked_counter(
+                    &metric_name,
+                    &item.labels,
+                    &label_refs,
+                    *total,
+                    target,
+                    &mut scrape_overflow_sums,
+                    &mut first_overflow_metrics,
+                )?,
+                iroh_metrics::MetricValue::Gauge(gauge) => {
+                    Some(target.record_gauge(&metric_name, *gauge, &label_refs)?)
+                }
+                iroh_metrics::MetricValue::Histogram { count, .. } => {
+                    let count_name = format!("{metric_name}_count");
+                    self.record_tracked_counter(
+                        &count_name,
+                        &item.labels,
+                        &label_refs,
+                        *count,
+                        target,
+                        &mut scrape_overflow_sums,
+                        &mut first_overflow_metrics,
+                    )?
+                }
+                _ => None,
+            };
+
+            match outcome {
+                Some(MetricRecordOutcome::Admitted { .. }) => {
+                    summary.exported_series = summary.exported_series.saturating_add(1);
+                }
+                Some(MetricRecordOutcome::CoalescedOverflow { .. }) => {
+                    summary.overflow_series = summary.overflow_series.saturating_add(1);
+                }
+                None => {}
+            }
+        }
+
+        for (metric_name, observed_overflow_sum) in scrape_overflow_sums {
+            let tracker = self.last_counters.entry(metric_name.clone()).or_default();
+            if tracker.has_recorded_overflow {
+                let delta = observed_overflow_sum.saturating_sub(tracker.overflow_total);
+                tracker.overflow_total = observed_overflow_sum;
+                if delta > 0 {
+                    let outcome = target.record_counter(
+                        &metric_name,
+                        delta,
+                        &[("series", OVERFLOW_LABEL_VALUE)],
+                    )?;
+                    match outcome {
+                        MetricRecordOutcome::Admitted { .. } => {
+                            summary.exported_series = summary.exported_series.saturating_add(1);
+                        }
+                        MetricRecordOutcome::CoalescedOverflow { .. } => {
+                            summary.overflow_series = summary.overflow_series.saturating_add(1);
+                        }
+                    }
+                }
+            } else {
+                tracker.overflow_total = observed_overflow_sum;
+                tracker.has_recorded_overflow = true;
+            }
+        }
+        Ok(summary)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_tracked_counter(
+        &mut self,
+        metric_name: &str,
+        labels: &[(String, String)],
+        label_refs: &[(&str, &str)],
+        current_total: u64,
+        target: &mut BoundedMetricRegistry,
+        scrape_overflow_sums: &mut BTreeMap<String, u64>,
+        first_overflow_metrics: &mut BTreeMap<String, bool>,
+    ) -> Result<Option<MetricRecordOutcome>, MetricRecordError> {
+        let max_tracked = self.max_tracked_series_per_metric;
+        let tracker = self
+            .last_counters
+            .entry(metric_name.to_owned())
+            .or_default();
+        let key: CounterSeriesKey = labels.to_vec();
+
+        if let Some(prev) = tracker.series_totals.get_mut(&key) {
+            let delta = if current_total >= *prev {
+                current_total.saturating_sub(*prev)
+            } else {
+                current_total
+            };
+            *prev = current_total;
+            if delta == 0 && target.metrics.contains_key(metric_name) {
+                return Ok(None);
+            }
+            return target
+                .record_counter(metric_name, delta, label_refs)
+                .map(Some);
+        }
+
+        if tracker.series_totals.len() < max_tracked {
+            tracker.series_totals.insert(key, current_total);
+            return target
+                .record_counter(metric_name, current_total, label_refs)
+                .map(Some);
+        }
+
+        // Excess series beyond the bridge's cardinality cap: accumulate the
+        // scrape's aggregate overflow sum without growing `series_totals`.
+        let sum_entry = scrape_overflow_sums
+            .entry(metric_name.to_owned())
+            .or_insert(0);
+        *sum_entry = sum_entry.saturating_add(current_total);
+
+        let is_first_overflow = *first_overflow_metrics
+            .entry(metric_name.to_owned())
+            .or_insert(!tracker.has_recorded_overflow);
+        if is_first_overflow {
+            target
+                .record_counter(metric_name, current_total, label_refs)
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn normalize_iroh_metric_name(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch == '-' { '_' } else { ch })
+        .collect()
+}
+
+/// Backpressure-free latest-state fleet readiness fanout wrapper backed by
+/// `n0_watcher::Watchable<T>`.
+///
+/// Slow observers always read the most recent published state without channel-full
+/// backpressure or losing updates when producers outpace readers.
+#[derive(Clone, Debug, Default)]
+pub struct ReadinessWatch<T> {
+    inner: n0_watcher::Watchable<T>,
+}
+
+impl<T: Clone + Eq> ReadinessWatch<T> {
+    /// Construct a readiness watch initialized with `initial`.
+    #[must_use]
+    pub fn new(initial: T) -> Self {
+        Self {
+            inner: n0_watcher::Watchable::new(initial),
+        }
+    }
+
+    /// Publish a new readiness snapshot, waking active watchers if the value changed.
+    ///
+    /// Returns `true` if `next` differed from the current state, `false` otherwise.
+    pub fn publish(&self, next: T) -> bool {
+        self.inner.set(next).is_ok()
+    }
+
+    /// Return a clone of the latest published readiness state.
+    #[must_use]
+    pub fn current(&self) -> T {
+        self.inner.get()
+    }
+
+    /// Subscribe a new latest-state watcher (`n0_watcher::Direct<T>`).
+    #[must_use]
+    pub fn watch(&self) -> n0_watcher::Direct<T> {
+        self.inner.watch()
+    }
+
+    /// Return `true` when at least one active watcher is subscribed.
+    #[must_use]
+    pub fn has_watchers(&self) -> bool {
+        self.inner.has_watchers()
+    }
+
+    /// Borrow the underlying `n0_watcher::Watchable<T>`.
+    #[must_use]
+    pub const fn as_watchable(&self) -> &n0_watcher::Watchable<T> {
+        &self.inner
+    }
 }
 
 fn valid_metric_name(name: &str) -> bool {
@@ -1467,6 +1756,186 @@ mod tests {
         assert_eq!(drained.len(), 2);
         assert!(sink.is_empty());
         assert!(drained.iter().all(|line| !line.contains("ghp_secret123")));
+        Ok(())
+    }
+
+    #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, iroh_metrics::EncodeLabelSet)]
+    struct TestPeerLabels {
+        peer: String,
+    }
+
+    #[derive(Debug, Default, iroh_metrics::MetricsGroup)]
+    #[metrics(name = "kiln_iroh_test")]
+    struct TestIrohTransportMetrics {
+        #[metrics(help = "Total packets relayed")]
+        packets_relayed: iroh_metrics::Counter,
+        #[metrics(help = "Connected peers gauge")]
+        active_peers: iroh_metrics::Gauge,
+        #[metrics(help = "Per-peer requests")]
+        peer_requests: iroh_metrics::Family<TestPeerLabels, iroh_metrics::Counter>,
+    }
+
+    #[test]
+    fn iroh_metrics_registry_exports_counters_gauges_and_deltas_into_bounded_registry()
+    -> Result<(), MetricRecordError> {
+        let metrics = std::sync::Arc::new(TestIrohTransportMetrics::default());
+        metrics.packets_relayed.inc_by(5);
+        metrics.active_peers.set(3);
+        metrics
+            .peer_requests
+            .get_or_create(&TestPeerLabels {
+                peer: "aspen1".into(),
+            })
+            .inc_by(2);
+
+        let mut iroh_reg = iroh_metrics::Registry::default();
+        iroh_reg.register(
+            std::sync::Arc::clone(&metrics) as std::sync::Arc<dyn iroh_metrics::MetricsGroup>
+        );
+
+        let mut bounded = BoundedMetricRegistry::new();
+        let mut bridge = IrohMetricsBridge::new();
+
+        let first = bridge.sync_registry(&iroh_reg, &mut bounded)?;
+        assert_eq!(first.exported_series, 3);
+        assert_eq!(first.overflow_series, 0);
+
+        // Second scrape after incrementing by 4 more packets (total = 9) must
+        // record only the delta (+4), not double-count the prior 5.
+        metrics.packets_relayed.inc_by(4);
+        metrics.active_peers.set(2);
+        let second = bridge.sync_registry(&iroh_reg, &mut bounded)?;
+        assert_eq!(second.overflow_series, 0);
+
+        let rendered = bounded.render_openmetrics();
+        assert!(rendered.contains("kiln_iroh_test_packets_relayed 9"));
+        assert!(rendered.contains("kiln_iroh_test_active_peers 2"));
+        assert!(rendered.contains("kiln_iroh_test_peer_requests{peer=\"aspen1\"} 2"));
+
+        // One-shot helper also projects cleanly into a fresh registry.
+        let mut one_shot = BoundedMetricRegistry::new();
+        let one_shot_summary = one_shot.record_iroh_registry(&iroh_reg)?;
+        assert_eq!(one_shot_summary.exported_series, 3);
+        assert!(
+            one_shot
+                .render_openmetrics()
+                .contains("kiln_iroh_test_packets_relayed 9")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn iroh_metrics_export_folds_excess_cardinality_into_overflow_and_denies_when_configured()
+    -> Result<(), MetricRecordError> {
+        let metrics = std::sync::Arc::new(TestIrohTransportMetrics::default());
+        let total_peers = MAX_SERIES_PER_METRIC.saturating_add(50);
+        for idx in 0..total_peers {
+            metrics
+                .peer_requests
+                .get_or_create(&TestPeerLabels {
+                    peer: format!("node-{idx}"),
+                })
+                .inc();
+        }
+
+        let mut iroh_reg = iroh_metrics::Registry::default();
+        iroh_reg.register(
+            std::sync::Arc::clone(&metrics) as std::sync::Arc<dyn iroh_metrics::MetricsGroup>
+        );
+
+        // Coalescing registry caps active series at MAX_SERIES_PER_METRIC and folds 50 into __overflow__.
+        let mut coalescing = BoundedMetricRegistry::new();
+        let summary = coalescing.record_iroh_registry(&iroh_reg)?;
+        assert_eq!(
+            coalescing.active_series_count("kiln_iroh_test_peer_requests"),
+            usize::try_from(MAX_SERIES_PER_METRIC).unwrap_or(0)
+        );
+        assert_eq!(
+            coalescing.overflow_count("kiln_iroh_test_peer_requests"),
+            50
+        );
+        assert_eq!(
+            coalescing.overflow_counter_total("kiln_iroh_test_peer_requests"),
+            50
+        );
+        assert_eq!(summary.overflow_series, 50);
+
+        let rendered = coalescing.render_openmetrics();
+        assert!(rendered.contains("kiln_iroh_test_peer_requests{series=\"__overflow__\"} 50"));
+        assert!(rendered.contains("kiln_iroh_test_peer_requests_overflow_total 50"));
+
+        // Strict SeriesOverflow::Deny registry refuses excess iroh-metrics cardinality fail-closed.
+        let mut denying = BoundedMetricRegistry::try_with_limits(8, SeriesOverflow::Deny)?;
+        assert_eq!(
+            denying.record_iroh_registry(&iroh_reg),
+            Err(MetricRecordError::CardinalityDenied)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn readiness_watch_delivers_latest_state_without_backpressure_and_notifies_async_readers()
+    -> Result<(), String> {
+        use n0_watcher::Watcher as _;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum FleetReadiness {
+            Booting,
+            Syncing { peers: u32 },
+            Ready { generation: u64 },
+        }
+
+        let watch = ReadinessWatch::new(FleetReadiness::Booting);
+        assert!(!watch.has_watchers());
+        assert_eq!(watch.current(), FleetReadiness::Booting);
+
+        let mut slow_observer = watch.watch();
+        let mut fast_observer = watch.watch();
+        assert!(watch.has_watchers());
+        assert!(slow_observer.is_connected());
+
+        // Publishing identical state is a no-op returning false.
+        assert!(!watch.publish(FleetReadiness::Booting));
+
+        // Rapid producer updates never block; slow_observer skips intermediate
+        // states and observes only the latest state.
+        assert!(watch.publish(FleetReadiness::Syncing { peers: 2 }));
+        assert!(watch.publish(FleetReadiness::Syncing { peers: 4 }));
+        assert!(watch.publish(FleetReadiness::Ready { generation: 7 }));
+
+        assert!(slow_observer.update());
+        assert_eq!(
+            slow_observer.peek(),
+            &FleetReadiness::Ready { generation: 7 }
+        );
+        assert!(!slow_observer.update());
+        assert_eq!(fast_observer.get(), FleetReadiness::Ready { generation: 7 });
+
+        // Async updated() wakes on change and reports Disconnected once dropped.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(async move {
+            let mut async_obs = watch.watch();
+            let next_watch = watch.clone();
+            let handle = tokio::spawn(async move {
+                next_watch.publish(FleetReadiness::Ready { generation: 8 });
+            });
+            let updated = async_obs
+                .updated()
+                .await
+                .map_err(|e| format!("unexpected disconnect: {e}"))?;
+            assert_eq!(updated, FleetReadiness::Ready { generation: 8 });
+            handle.await.map_err(|e| e.to_string())?;
+
+            drop(watch);
+            let disconnected = async_obs.updated().await;
+            assert!(disconnected.is_err());
+            assert!(!async_obs.is_connected());
+            Ok::<(), String>(())
+        })?;
+
         Ok(())
     }
 }

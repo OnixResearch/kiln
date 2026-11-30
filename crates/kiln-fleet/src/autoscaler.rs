@@ -674,6 +674,450 @@ fn publish_with_parent(
         .map_err(|error| format!("cannot persist worker lease: {error:?}"))
 }
 
+#[cfg(feature = "hcloud-provisioner")]
+mod hcloud_provisioner {
+    use std::collections::HashMap;
+    use std::fmt;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use hcloud::apis::configuration::Configuration as HcloudClientConfig;
+    use hcloud::apis::servers_api::{
+        CreateServerParams, DeleteServerParams, ListServersParams, create_server, delete_server,
+        list_servers,
+    };
+    use hcloud::models::CreateServerRequest;
+    use kiln_core::fleet::autoscaler::{
+        ComputeProviderKind, MAX_HOURLY_BUDGET_CENTS, MAX_POOL_WORKERS,
+    };
+    use zeroize::Zeroizing;
+
+    use super::{ComputeProvisioner, ProvisionedWorkers, validate_pool_id};
+
+    const MAX_HCLOUD_SERVER_TYPE_BYTES: usize = 64;
+    const MAX_HCLOUD_IMAGE_BYTES: usize = 128;
+    const MAX_HCLOUD_LOCATION_BYTES: usize = 64;
+    const MAX_HCLOUD_NAME_PREFIX_BYTES: usize = 32;
+    const MAX_HCLOUD_SSH_KEYS: usize = 16;
+    const MAX_HCLOUD_SSH_KEY_BYTES: usize = 128;
+    const DEFAULT_HCLOUD_NAME_PREFIX: &str = "kiln-worker";
+
+    /// Validated configuration for the opt-in [`HetznerCloudProvisioner`] (`hcloud` `rustls-tls`).
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct HetznerCloudConfig {
+        pub api_token: Zeroizing<String>,
+        pub server_type: String,
+        pub image: String,
+        pub location: Option<String>,
+        pub name_prefix: String,
+        pub ssh_keys: Vec<String>,
+        pub base_url: Option<String>,
+        pub max_workers: u32,
+        pub unit_cost_cents_per_hour: u64,
+        pub max_hourly_budget_cents: u64,
+    }
+
+    impl fmt::Debug for HetznerCloudConfig {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter
+                .debug_struct("HetznerCloudConfig")
+                .field("api_token", &"<redacted>")
+                .field("server_type", &self.server_type)
+                .field("image", &self.image)
+                .field("location", &self.location)
+                .field("name_prefix", &self.name_prefix)
+                .field("ssh_keys_len", &self.ssh_keys.len())
+                .field("base_url", &self.base_url)
+                .field("max_workers", &self.max_workers)
+                .field("unit_cost_cents_per_hour", &self.unit_cost_cents_per_hour)
+                .field("max_hourly_budget_cents", &self.max_hourly_budget_cents)
+                .finish()
+        }
+    }
+
+    impl Default for HetznerCloudConfig {
+        fn default() -> Self {
+            Self {
+                api_token: Zeroizing::new(String::new()),
+                server_type: String::new(),
+                image: String::new(),
+                location: None,
+                name_prefix: DEFAULT_HCLOUD_NAME_PREFIX.to_owned(),
+                ssh_keys: Vec::new(),
+                base_url: None,
+                max_workers: MAX_POOL_WORKERS,
+                unit_cost_cents_per_hour: 1,
+                max_hourly_budget_cents: MAX_HOURLY_BUDGET_CENTS,
+            }
+        }
+    }
+
+    fn valid_dns_label_token(value: &str, max_bytes: usize) -> bool {
+        !value.is_empty()
+            && value.len() <= max_bytes
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && value
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && value
+                .bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    }
+
+    fn valid_image_token(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= MAX_HCLOUD_IMAGE_BYTES
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
+    fn validate_hcloud_config(config: &HetznerCloudConfig) -> Result<(), String> {
+        let token = config.api_token.trim();
+        if token.is_empty() || token.chars().any(char::is_control) {
+            return Err(
+                "hcloud_config: api_token must be non-empty and free of control characters".into(),
+            );
+        }
+        if !valid_dns_label_token(&config.server_type, MAX_HCLOUD_SERVER_TYPE_BYTES) {
+            return Err(format!(
+                "hcloud_config: invalid server_type '{}' (expected lowercase ASCII alphanumeric/hyphen RFC-1123 token)",
+                config.server_type
+            ));
+        }
+        if !valid_image_token(&config.image) {
+            return Err(format!("hcloud_config: invalid image '{}'", config.image));
+        }
+        if let Some(location) = &config.location
+            && !valid_dns_label_token(location, MAX_HCLOUD_LOCATION_BYTES)
+        {
+            return Err(format!("hcloud_config: invalid location '{location}'"));
+        }
+        if !valid_dns_label_token(&config.name_prefix, MAX_HCLOUD_NAME_PREFIX_BYTES) {
+            return Err(format!(
+                "hcloud_config: invalid name_prefix '{}'",
+                config.name_prefix
+            ));
+        }
+        if config.ssh_keys.len() > MAX_HCLOUD_SSH_KEYS {
+            return Err(format!(
+                "hcloud_config: ssh_keys count exceeds limit {MAX_HCLOUD_SSH_KEYS}"
+            ));
+        }
+        for key in &config.ssh_keys {
+            if key.is_empty()
+                || key.len() > MAX_HCLOUD_SSH_KEY_BYTES
+                || key.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(format!("hcloud_config: invalid ssh_key entry '{key}'"));
+            }
+        }
+        if let Some(url) = &config.base_url {
+            let trimmed = url.trim();
+            if (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(format!("hcloud_config: invalid base_url '{url}'"));
+            }
+        }
+        if config.max_workers == 0 || config.max_workers > MAX_POOL_WORKERS {
+            return Err(format!(
+                "hcloud_config: max_workers must lie within 1..={MAX_POOL_WORKERS}"
+            ));
+        }
+        if config.unit_cost_cents_per_hour == 0 {
+            return Err("hcloud_config: unit_cost_cents_per_hour must be >= 1".into());
+        }
+        if config.max_hourly_budget_cents == 0
+            || config.max_hourly_budget_cents > MAX_HOURLY_BUDGET_CENTS
+        {
+            return Err(format!(
+                "hcloud_config: max_hourly_budget_cents must lie within 1..={MAX_HOURLY_BUDGET_CENTS}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn block_on_hcloud<F, T>(fut: F) -> Result<T, String>
+    where
+        F: std::future::Future<Output = T> + Send,
+        T: Send,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| {
+                                format!("hcloud_runtime: cannot build tokio runtime: {e}")
+                            })?;
+                        Ok(rt.block_on(fut))
+                    })
+                    .join()
+                    .map_err(|_| "hcloud_runtime: worker thread aborted".to_owned())?
+            })
+        } else {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("hcloud_runtime: cannot build tokio runtime: {e}"))?;
+            Ok(rt.block_on(fut))
+        }
+    }
+
+    /// Opt-in Hetzner Cloud [`ComputeProvisioner`] backed by `hcloud` (`rustls-tls`).
+    ///
+    /// Invoked only after pure `plan_compute_scale` emits `ScaleUp` or `ScaleDown`,
+    /// failing closed on missing token/config, capacity overflow, or hourly budget
+    /// violations before issuing cloud API calls.
+    pub struct HetznerCloudProvisioner {
+        config: HetznerCloudConfig,
+        client_config: HcloudClientConfig,
+        lock: Mutex<()>,
+        next_seq: AtomicU64,
+    }
+
+    impl fmt::Debug for HetznerCloudProvisioner {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter
+                .debug_struct("HetznerCloudProvisioner")
+                .field("config", &self.config)
+                .field("client_config", &"<redacted>")
+                .finish()
+        }
+    }
+
+    impl HetznerCloudProvisioner {
+        /// Construct a validated [`HetznerCloudProvisioner`] failing closed on
+        /// missing API token, invalid server type/image/location, or invalid bounds.
+        ///
+        /// # Errors
+        /// Returns a diagnostic string when `config` fails validation.
+        pub fn new(config: HetznerCloudConfig) -> Result<Self, String> {
+            validate_hcloud_config(&config)?;
+            let mut client_config = HcloudClientConfig {
+                bearer_access_token: Some(config.api_token.trim().to_owned()),
+                ..Default::default()
+            };
+            if let Some(base_url) = &config.base_url {
+                let normalized = base_url.trim().trim_end_matches('/').to_owned();
+                client_config
+                    .base_path_mapping
+                    .insert("https://api.hetzner.cloud/v1".to_owned(), normalized);
+            }
+            Ok(Self {
+                config,
+                client_config,
+                lock: Mutex::new(()),
+                next_seq: AtomicU64::new(1),
+            })
+        }
+
+        /// Return the validated provisioner configuration (API token redacted in `Debug`).
+        #[must_use]
+        pub const fn config(&self) -> &HetznerCloudConfig {
+            &self.config
+        }
+
+        /// Verify that adding `delta` workers on top of `current_workers` satisfies
+        /// both `max_workers` and `max_hourly_budget_cents` before issuing API calls.
+        ///
+        /// # Errors
+        /// Returns a diagnostic string when capacity or hourly budget would be exceeded.
+        pub fn validate_scale_up_budget(
+            &self,
+            current_workers: u32,
+            delta: u32,
+        ) -> Result<u64, String> {
+            if delta == 0 {
+                return Err("autoscaler_scale_up: delta must be at least 1".into());
+            }
+            let next_workers = current_workers
+                .checked_add(delta)
+                .ok_or_else(|| "hcloud_capacity: worker count overflow".to_owned())?;
+            let hard_cap = self.config.max_workers.min(MAX_POOL_WORKERS);
+            if next_workers > hard_cap {
+                return Err(format!(
+                    "hcloud_capacity: scaling by {delta} from {current_workers} exceeds max_workers ({hard_cap})"
+                ));
+            }
+            let projected_hourly_cents = u64::from(next_workers)
+                .checked_mul(self.config.unit_cost_cents_per_hour)
+                .ok_or_else(|| "hcloud_budget: hourly cost calculation overflow".to_owned())?;
+            if projected_hourly_cents > self.config.max_hourly_budget_cents {
+                return Err(format!(
+                    "hcloud_budget_exceeded: projected hourly cost {projected_hourly_cents} cents exceeds max_hourly_budget_cents ({})",
+                    self.config.max_hourly_budget_cents
+                ));
+            }
+            Ok(projected_hourly_cents)
+        }
+
+        fn build_server_name(&self, pool_id: &str, now_ms: u64) -> String {
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            let sanitized_pool: String = pool_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .take(16)
+                .collect();
+            let trimmed_pool = sanitized_pool.trim_matches('-');
+            let pool_part = if trimmed_pool.is_empty() {
+                "pool"
+            } else {
+                trimmed_pool
+            };
+            format!("{}-{pool_part}-{now_ms}-{seq}", self.config.name_prefix)
+        }
+    }
+
+    impl ComputeProvisioner for HetznerCloudProvisioner {
+        fn kind(&self) -> ComputeProviderKind {
+            ComputeProviderKind::CloudApi
+        }
+
+        fn scale_up(
+            &self,
+            pool_id: &str,
+            delta: u32,
+            now_ms: u64,
+        ) -> Result<ProvisionedWorkers, String> {
+            validate_pool_id(pool_id)?;
+            validate_hcloud_config(&self.config)?;
+            let _ = self.validate_scale_up_budget(0, delta)?;
+            let _guard = self
+                .lock
+                .lock()
+                .map_err(|_| "hcloud_lock: provisioner lock poisoned".to_owned())?;
+
+            let label_selector = format!("kiln_pool={pool_id},kiln_managed=true");
+            let client = self.client_config.clone();
+            let existing = block_on_hcloud(async move {
+                list_servers(
+                    &client,
+                    ListServersParams {
+                        label_selector: Some(label_selector),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })?
+            .map_err(|e| format!("hcloud_api_error: list_servers failed: {e}"))?;
+
+            let existing_count = u32::try_from(existing.servers.len()).unwrap_or(u32::MAX);
+            let _ = self.validate_scale_up_budget(existing_count, delta)?;
+
+            let mut provisioned_ids = Vec::with_capacity(usize::try_from(delta).unwrap_or(0));
+            for _ in 0..delta {
+                let server_name = self.build_server_name(pool_id, now_ms);
+                let mut labels = HashMap::new();
+                labels.insert("kiln_pool".to_owned(), pool_id.to_owned());
+                labels.insert("kiln_managed".to_owned(), "true".to_owned());
+
+                let mut req = CreateServerRequest::new(
+                    self.config.image.clone(),
+                    server_name,
+                    self.config.server_type.clone(),
+                );
+                req.location = self.config.location.clone();
+                req.labels = Some(labels);
+                if !self.config.ssh_keys.is_empty() {
+                    req.ssh_keys = Some(self.config.ssh_keys.clone());
+                }
+
+                let client = self.client_config.clone();
+                let created = block_on_hcloud(async move {
+                    create_server(
+                        &client,
+                        CreateServerParams {
+                            create_server_request: req,
+                        },
+                    )
+                    .await
+                })?
+                .map_err(|e| format!("hcloud_api_error: create_server failed: {e}"))?;
+
+                provisioned_ids.push(created.server.name);
+            }
+
+            Ok(ProvisionedWorkers {
+                pool_id: pool_id.to_owned(),
+                provider: ComputeProviderKind::CloudApi,
+                worker_ids: provisioned_ids,
+                provisioned_ms: now_ms,
+            })
+        }
+
+        fn scale_down(
+            &self,
+            pool_id: &str,
+            delta: u32,
+            _now_ms: u64,
+        ) -> Result<Vec<String>, String> {
+            validate_pool_id(pool_id)?;
+            validate_hcloud_config(&self.config)?;
+            if delta == 0 {
+                return Err("autoscaler_scale_down: delta must be at least 1".into());
+            }
+            let _guard = self
+                .lock
+                .lock()
+                .map_err(|_| "hcloud_lock: provisioner lock poisoned".to_owned())?;
+
+            let label_selector = format!("kiln_pool={pool_id},kiln_managed=true");
+            let client = self.client_config.clone();
+            let mut servers = block_on_hcloud(async move {
+                list_servers(
+                    &client,
+                    ListServersParams {
+                        label_selector: Some(label_selector),
+                        ..Default::default()
+                    },
+                )
+                .await
+            })?
+            .map_err(|e| format!("hcloud_api_error: list_servers failed: {e}"))?
+            .servers;
+
+            let requested = usize::try_from(delta).unwrap_or(usize::MAX);
+            if requested > servers.len() {
+                return Err(format!(
+                    "autoscaler_scale_down: requested retirement of {delta} hcloud servers in pool '{pool_id}', but only {} exist",
+                    servers.len()
+                ));
+            }
+
+            servers.sort_by_key(|server| std::cmp::Reverse(server.id));
+            let mut retired = Vec::with_capacity(requested);
+            for server in servers.into_iter().take(requested) {
+                let server_id = server.id;
+                let server_name = server.name;
+                let client = self.client_config.clone();
+                let _ = block_on_hcloud(async move {
+                    delete_server(&client, DeleteServerParams { id: server_id }).await
+                })?
+                .map_err(|e| format!("hcloud_api_error: delete_server({server_id}) failed: {e}"))?;
+                retired.push(server_name);
+            }
+            Ok(retired)
+        }
+    }
+}
+
+#[cfg(feature = "hcloud-provisioner")]
+pub use hcloud_provisioner::{HetznerCloudConfig, HetznerCloudProvisioner};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,5 +1353,304 @@ mod tests {
             .ok_or_else(|| "expected underflow refusal".to_owned())?;
         assert!(down_err.contains("autoscaler_scale_down"), "{down_err}");
         Ok(())
+    }
+
+    #[test]
+    fn default_fail_closed_provisioner_gates_cloud_api_specs_and_permits_hold() -> Result<(), String>
+    {
+        let mut cloud_spec = sample_spec();
+        cloud_spec.provider = ComputeProviderKind::CloudApi;
+        let provisioner = FailClosedProvisioner::default();
+        assert_eq!(provisioner.kind(), ComputeProviderKind::DryRun);
+
+        let scale_up_obs = AutoscaleObservation {
+            queue_depth: 8,
+            active_workers: 1,
+            idle_workers: 0,
+            draining_workers: 0,
+            pressure_permille: 600,
+            now_ms: 100_000,
+            last_scale_ms: None,
+        };
+        let err = apply_compute_scale(&cloud_spec, &scale_up_obs, &provisioner)
+            .err()
+            .ok_or_else(|| "expected fail-closed CloudApi refusal".to_owned())?;
+        assert!(err.contains("compute_provisioner_unavailable"), "{err}");
+
+        let hold_obs = AutoscaleObservation {
+            queue_depth: 2,
+            active_workers: 1,
+            idle_workers: 0,
+            draining_workers: 0,
+            pressure_permille: 200,
+            now_ms: 200_000,
+            last_scale_ms: None,
+        };
+        let hold_report = apply_compute_scale(&cloud_spec, &hold_obs, &provisioner)?;
+        assert!(!hold_report.applied);
+        assert!(matches!(
+            hold_report.decision,
+            AutoscaleDecision::Hold { .. }
+        ));
+        Ok(())
+    }
+
+    #[cfg(feature = "hcloud-provisioner")]
+    mod hcloud_tests {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        use super::*;
+
+        fn valid_hcloud_config(base_url: Option<String>) -> HetznerCloudConfig {
+            HetznerCloudConfig {
+                api_token: zeroize::Zeroizing::new("hcloud-test-secret-token-xyz".to_owned()),
+                server_type: "cx22".to_owned(),
+                image: "ubuntu-24.04".to_owned(),
+                location: Some("fsn1".to_owned()),
+                name_prefix: "kiln-ci".to_owned(),
+                ssh_keys: vec!["ops-key".to_owned()],
+                base_url,
+                max_workers: 4,
+                unit_cost_cents_per_hour: 100,
+                max_hourly_budget_cents: 300,
+            }
+        }
+
+        fn cloud_spec() -> AutoscalePoolSpec {
+            AutoscalePoolSpec {
+                pool_id: "hetzner-builders".into(),
+                provider: ComputeProviderKind::CloudApi,
+                min_workers: 0,
+                max_workers: 4,
+                target_queue_per_worker: 2,
+                scale_up_cooldown_ms: 30_000,
+                scale_down_cooldown_ms: 60_000,
+                max_scale_step: 4,
+                unit_cost_cents_per_hour: 100,
+                max_hourly_budget_cents: 300,
+            }
+        }
+
+        #[test]
+        fn hcloud_provisioner_validates_config_budget_and_redacts_token() -> Result<(), String> {
+            // Empty token fails closed.
+            let mut empty_tok = valid_hcloud_config(None);
+            empty_tok.api_token = zeroize::Zeroizing::new("   ".to_owned());
+            let tok_err = HetznerCloudProvisioner::new(empty_tok)
+                .err()
+                .ok_or_else(|| "expected empty token rejection".to_owned())?;
+            assert!(tok_err.contains("hcloud_config"), "{tok_err}");
+
+            // Invalid server type fails closed.
+            let mut bad_type = valid_hcloud_config(None);
+            bad_type.server_type = "INVALID_TYPE!".to_owned();
+            let type_err = HetznerCloudProvisioner::new(bad_type)
+                .err()
+                .ok_or_else(|| "expected invalid server_type rejection".to_owned())?;
+            assert!(type_err.contains("server_type"), "{type_err}");
+
+            // Invalid location fails closed.
+            let mut bad_loc = valid_hcloud_config(None);
+            bad_loc.location = Some("-bad".to_owned());
+            assert!(HetznerCloudProvisioner::new(bad_loc).is_err());
+
+            // Budget violation fails closed before any network call.
+            let cfg = valid_hcloud_config(Some("http://127.0.0.1:9".to_owned()));
+            let debug_cfg = format!("{cfg:?}");
+            assert!(!debug_cfg.contains("hcloud-test-secret-token-xyz"));
+            assert!(debug_cfg.contains("<redacted>"));
+
+            let provisioner = HetznerCloudProvisioner::new(cfg)?;
+            let debug_prov = format!("{provisioner:?}");
+            assert!(!debug_prov.contains("hcloud-test-secret-token-xyz"));
+            assert!(debug_prov.contains("<redacted>"));
+
+            // Budget allows <= 3 workers (3 * 100 = 300 cents); 4 exceeds budget (400 > 300).
+            assert_eq!(provisioner.validate_scale_up_budget(1, 2)?, 300);
+            let budget_err = provisioner
+                .scale_up("hetzner-builders", 4, 1_000)
+                .err()
+                .ok_or_else(|| "expected budget violation refusal".to_owned())?;
+            assert!(
+                budget_err.contains("hcloud_budget_exceeded"),
+                "{budget_err}"
+            );
+
+            Ok(())
+        }
+
+        #[test]
+        fn hcloud_provisioner_hold_is_noop_and_scales_via_mock_api() -> Result<(), String> {
+            // 1. Hold decision is a pure no-op even when pointing at an unroutable address.
+            let hold_provisioner = HetznerCloudProvisioner::new(valid_hcloud_config(Some(
+                "http://127.0.0.1:9".to_owned(),
+            )))?;
+            let spec = cloud_spec();
+            let hold_obs = AutoscaleObservation {
+                queue_depth: 2,
+                active_workers: 1,
+                idle_workers: 0,
+                draining_workers: 0,
+                pressure_permille: 200,
+                now_ms: 100_000,
+                last_scale_ms: None,
+            };
+            let hold_report = apply_compute_scale(&spec, &hold_obs, &hold_provisioner)?;
+            assert!(!hold_report.applied);
+            assert!(matches!(
+                hold_report.decision,
+                AutoscaleDecision::Hold { .. }
+            ));
+            assert!(hold_report.provisioned.is_empty());
+            assert!(hold_report.retired.is_empty());
+
+            // 2. Budget-capped decision is also a pure no-op.
+            let capped_obs = AutoscaleObservation {
+                queue_depth: 10,
+                active_workers: 3,
+                idle_workers: 0,
+                draining_workers: 0,
+                pressure_permille: 900,
+                now_ms: 150_000,
+                last_scale_ms: None,
+            };
+            let capped_report = apply_compute_scale(&spec, &capped_obs, &hold_provisioner)?;
+            assert!(!capped_report.applied);
+            assert!(matches!(
+                capped_report.decision,
+                AutoscaleDecision::BudgetCapped { .. }
+            ));
+
+            // 3. Mock Hetzner Cloud API server verifying ScaleUp + ScaleDown roundtrips.
+            let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+            let addr = listener.local_addr().map_err(|e| e.to_string())?;
+            let created_servers: Arc<StdMutex<Vec<hcloud::models::Server>>> =
+                Arc::new(StdMutex::new(Vec::new()));
+            let requests_seen: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+
+            let srv_state = Arc::clone(&created_servers);
+            let srv_reqs = Arc::clone(&requests_seen);
+            // Expect 5 HTTP calls: GET /servers, POST /servers, POST /servers, GET /servers, DELETE /servers/{id}
+            let handle = std::thread::spawn(move || -> Result<(), String> {
+                let mut next_id: i64 = 100;
+                for _ in 0..5 {
+                    let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
+                    let mut buf = [0u8; 8_192];
+                    let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+                    let raw = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+                    let request_line = raw.lines().next().unwrap_or("").to_owned();
+                    let parts: Vec<&str> = request_line.split_whitespace().collect();
+                    let method = parts.first().copied().unwrap_or("");
+                    let target = parts.get(1).copied().unwrap_or("");
+                    srv_reqs
+                        .lock()
+                        .map_err(|_| "lock poisoned".to_owned())?
+                        .push(format!("{method} {target}"));
+
+                    let (status, body) = if method == "GET" && target.starts_with("/servers") {
+                        let list = {
+                            let guard = srv_state.lock().map_err(|_| "lock poisoned".to_owned())?;
+                            hcloud::models::ListServersResponse::new(
+                                hcloud::models::Meta::default(),
+                                guard.clone(),
+                            )
+                        };
+                        (
+                            "200 OK",
+                            serde_json::to_string(&list).map_err(|e| e.to_string())?,
+                        )
+                    } else if method == "POST" && target == "/servers" {
+                        next_id += 1;
+                        let server = hcloud::models::Server {
+                            id: next_id,
+                            name: format!("kiln-ci-mock-{next_id}"),
+                            ..Default::default()
+                        };
+                        {
+                            let mut guard =
+                                srv_state.lock().map_err(|_| "lock poisoned".to_owned())?;
+                            guard.push(server.clone());
+                        }
+                        let resp = hcloud::models::CreateServerResponse::new(
+                            hcloud::models::Action::default(),
+                            Vec::new(),
+                            None,
+                            server,
+                        );
+                        (
+                            "201 Created",
+                            serde_json::to_string(&resp).map_err(|e| e.to_string())?,
+                        )
+                    } else if method == "DELETE" && target.starts_with("/servers/") {
+                        let id_str = target.trim_start_matches("/servers/");
+                        let del_id = id_str.parse::<i64>().unwrap_or(0);
+                        {
+                            let mut guard =
+                                srv_state.lock().map_err(|_| "lock poisoned".to_owned())?;
+                            guard.retain(|s| s.id != del_id);
+                        }
+                        let resp = hcloud::models::DeleteServerResponse::new();
+                        (
+                            "200 OK",
+                            serde_json::to_string(&resp).map_err(|e| e.to_string())?,
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+
+                    let http = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream
+                        .write_all(http.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            });
+
+            let live_provisioner =
+                HetznerCloudProvisioner::new(valid_hcloud_config(Some(format!("http://{addr}"))))?;
+            let up_obs = AutoscaleObservation {
+                queue_depth: 4,
+                active_workers: 0,
+                idle_workers: 0,
+                draining_workers: 0,
+                pressure_permille: 400,
+                now_ms: 50_000,
+                last_scale_ms: None,
+            };
+            let up_report = apply_compute_scale(&spec, &up_obs, &live_provisioner)?;
+            assert!(up_report.applied);
+            assert_eq!(up_report.provider, ComputeProviderKind::CloudApi);
+            assert_eq!(
+                up_report.provisioned,
+                vec!["kiln-ci-mock-101".to_owned(), "kiln-ci-mock-102".to_owned()]
+            );
+
+            let down_obs = AutoscaleObservation {
+                queue_depth: 0,
+                active_workers: 1,
+                idle_workers: 1,
+                draining_workers: 0,
+                pressure_permille: 100,
+                now_ms: 150_000,
+                last_scale_ms: Some(50_000),
+            };
+            let down_report = apply_compute_scale(&spec, &down_obs, &live_provisioner)?;
+            assert!(down_report.applied);
+            assert_eq!(down_report.retired, vec!["kiln-ci-mock-102".to_owned()]);
+
+            handle
+                .join()
+                .map_err(|_| "mock hcloud thread failed".to_owned())??;
+            let recorded = requests_seen
+                .lock()
+                .map_err(|_| "lock poisoned".to_owned())?;
+            assert_eq!(recorded.len(), 5);
+            Ok(())
+        }
     }
 }

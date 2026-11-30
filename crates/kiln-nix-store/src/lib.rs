@@ -7,6 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bao_stream;
+#[cfg(feature = "iroh-blobs-pilot")]
+pub mod blobs_pilot;
 pub mod cache;
 pub mod derivation;
 pub mod nar;

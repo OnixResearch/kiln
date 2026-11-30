@@ -34,9 +34,17 @@ pub struct Profile {
     pub transport: TransportProfile,
     pub contract: CapabilityProfile,
     pub exchange_timeout_ms: u64,
+    #[serde(default)]
+    pub allow_lan_mdns: bool,
 }
 
 impl Profile {
+    #[must_use]
+    pub fn with_lan_mdns(mut self, allow: bool) -> Self {
+        self.allow_lan_mdns = allow;
+        self
+    }
+
     // r[impl kiln.iroh.workflow.profile]
     pub fn admit(&self) -> Result<(), Error> {
         let path = self.socket_path.as_os_str().as_encoded_bytes();

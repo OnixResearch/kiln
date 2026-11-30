@@ -3,7 +3,9 @@
 // r[impl kiln.observe.iroh.profile]
 mod conformance;
 mod profile;
+mod qlog;
 mod shell;
+mod ticket;
 mod wire;
 
 #[cfg(test)]
@@ -20,7 +22,13 @@ pub use profile::{
     IROH_OBSERVATION_NON_CLAIMS, IROH_VERSION, IrohObservationProfile, PROFILE_SCHEMA, PeerProfile,
     did_key,
 };
-pub use shell::{bind_endpoint, client_exchange, remote_address, serve};
+pub use qlog::{
+    BoundedQlogCapture, BoundedQlogTrace, MAX_QLOG_FILES, MAX_QLOG_TRACE_BYTES, QlogCaptureConfig,
+};
+pub use shell::{bind_endpoint, bind_endpoint_with_qlog, client_exchange, remote_address, serve};
+pub use ticket::{
+    MAX_TICKET_BYTES, RedactedEndpointTicket, decode_endpoint_ticket, encode_endpoint_ticket,
+};
 pub use wire::{
     IrohObserveRequest, IrohObserveResponse, IrohResult, PAYLOAD_EVENT_RECORDS, PAYLOAD_LOG_BYTES,
     PayloadIdentity, REQUEST_SCHEMA, RESPONSE_SCHEMA, admit_equivalence, decode_request,

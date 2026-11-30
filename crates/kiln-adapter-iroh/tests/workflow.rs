@@ -8,8 +8,12 @@ use std::time::Duration;
 
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use kiln_adapter_iroh::{
-    ALPN, IROH_VERSION, IrohClient, PROFILE_SCHEMA, Profile, bind_endpoint, serve_proxy,
-    serve_worker,
+    ALPN, BoundedQlogCapture, IROH_VERSION, IRPC_ALPN, IrohClient, MAX_POOLED_CONNECTIONS,
+    MAX_QLOG_TRACE_BYTES, POOL_IDLE_TIMEOUT_MS, PROFILE_SCHEMA, Profile, QlogCaptureConfig,
+    RedactedEndpointTicket, TransportReadiness, WorkflowRpcHandler, WorkflowStreamFrame,
+    admit_discovered_endpoint, bind_endpoint, bind_endpoint_with_qlog, decode_endpoint_ticket,
+    encode_endpoint_ticket, serve_proxy, serve_worker, serve_worker_with_readiness,
+    spawn_in_process_rpc,
 };
 use kiln_adapter_lattice::UnixWorkflowExchange;
 use kiln_provider_api::{
@@ -94,6 +98,7 @@ fn profile(socket: &Path, peer: u8) -> Profile {
         },
         contract: producer().profile,
         exchange_timeout_ms: 1000,
+        allow_lan_mdns: false,
     }
 }
 
@@ -854,4 +859,558 @@ fn profile_admission_rejects_drift_empty_authority_and_invalid_bounds() {
             Err(kiln_adapter_iroh::Error::InvalidProfile)
         );
     }
+}
+
+#[derive(Debug)]
+struct CountingProtocol {
+    accept_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl iroh::protocol::ProtocolHandler for CountingProtocol {
+    async fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> Result<(), iroh::protocol::AcceptError> {
+        self.accept_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        connection.close(0u32.into(), b"counted");
+        Ok(())
+    }
+}
+
+// r[verify kiln.n0.iroh15.router_access]
+// r[verify kiln.n0.iroh15.router_access.denied]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn router_access_limit_rejects_denied_peer_before_accept_handler() {
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let server_profile = profile(&directory.path().join("lattice.sock"), 1);
+    let server_ep = bind_endpoint(&server_profile, key(2))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let accept_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let limiter_profile = Arc::new(server_profile.clone());
+    let router = iroh::protocol::Router::builder(server_ep)
+        .accept(
+            ALPN,
+            iroh_util::access_limit::AccessLimit::new(
+                CountingProtocol {
+                    accept_calls: Arc::clone(&accept_calls),
+                },
+                move |peer| limiter_profile.admit_peer(peer).is_ok(),
+            ),
+        )
+        .spawn();
+    let server_addr = address(router.endpoint());
+
+    let intruder_profile = profile(&directory.path().join("intruder.sock"), 2);
+    let intruder = bind_endpoint(&intruder_profile, key(3))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert!(raw(&intruder, server_addr.clone(), b"nope").await.is_none());
+    assert_eq!(accept_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let allowed = bind_endpoint(&intruder_profile, key(1))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let _ = raw(&allowed, server_addr, b"ok").await;
+    assert_eq!(accept_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    intruder.close().await;
+    allowed.close().await;
+    router.shutdown().await.unwrap_or_else(|_| unreachable!());
+}
+
+// r[verify kiln.n0.iroh15.connection_pool]
+// r[verify kiln.n0.iroh15.connection_pool.reuse]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_pool_reuses_active_connection_and_enforces_bounds() {
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let worker_profile = profile(&directory.path().join("lattice.sock"), 1);
+    let provider = Provider::start(&worker_profile, Reply::Normal);
+    let worker = Worker::start(worker_profile).await;
+
+    let mut controller_profile = profile(&directory.path().join("proxy.sock"), 2);
+    controller_profile.allowed_peers.insert(key(4).public());
+    let endpoint = bind_endpoint(&controller_profile, key(1))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    assert_eq!(
+        IrohClient::new_with_pool_bounds(
+            endpoint.clone(),
+            address(&worker.endpoint),
+            controller_profile.clone(),
+            0,
+            POOL_IDLE_TIMEOUT_MS,
+        )
+        .err(),
+        Some(kiln_adapter_iroh::Error::InvalidProfile)
+    );
+    assert_eq!(
+        IrohClient::new_with_pool_bounds(
+            endpoint.clone(),
+            address(&worker.endpoint),
+            controller_profile.clone(),
+            MAX_POOLED_CONNECTIONS + 1,
+            POOL_IDLE_TIMEOUT_MS,
+        )
+        .err(),
+        Some(kiln_adapter_iroh::Error::InvalidProfile)
+    );
+    assert_eq!(
+        IrohClient::new_with_pool_bounds(
+            endpoint.clone(),
+            address(&worker.endpoint),
+            controller_profile.clone(),
+            1,
+            POOL_IDLE_TIMEOUT_MS + 1,
+        )
+        .err(),
+        Some(kiln_adapter_iroh::Error::InvalidProfile)
+    );
+
+    let client = IrohClient::new_with_pool_bounds(
+        endpoint.clone(),
+        address(&worker.endpoint),
+        controller_profile,
+        1,
+        150,
+    )
+    .unwrap_or_else(|_| unreachable!());
+
+    let first = client
+        .acquire_connection()
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let first_id = first.stable_id();
+    drop(first);
+
+    let second = client
+        .acquire_connection()
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(second.stable_id(), first_id);
+
+    // While 1/1 pooled slots are held active, acquiring a second distinct peer fails closed.
+    assert_eq!(
+        client.acquire_connection_for(key(4).public()).await.err(),
+        Some(kiln_adapter_iroh::Error::Transport)
+    );
+    drop(second);
+
+    // Multiple exchanges reuse the pooled connection and preserve exact workflow semantics.
+    assert_eq!(
+        client
+            .exchange(&command("recover"))
+            .await
+            .unwrap_or_else(|_| unreachable!()),
+        recovery().not_found_response
+    );
+    let reused = client
+        .acquire_connection()
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(reused.stable_id(), first_id);
+    drop(reused);
+
+    // After idle timeout expires without active refs, a subsequent acquire dials a fresh connection.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let refreshed = client
+        .acquire_connection()
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_ne!(refreshed.stable_id(), first_id);
+    drop(refreshed);
+
+    endpoint.close().await;
+    worker.stop().await;
+    let _ = provider.stop().await;
+}
+
+// r[verify kiln.n0.iroh15.qlog]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qlog_capture_records_bounded_traces_without_zstd() {
+    assert!(
+        QlogCaptureConfig::new(Path::new("relative/qlog"), "bad")
+            .admit()
+            .is_err()
+    );
+    assert!(
+        QlogCaptureConfig::new(Path::new("/tmp/qlog"), "ok")
+            .with_max_trace_bytes(MAX_QLOG_TRACE_BYTES + 1)
+            .admit()
+            .is_err()
+    );
+
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let qlog_dir = directory.path().join("qlog");
+    let capture = BoundedQlogCapture::new(
+        QlogCaptureConfig::new(&qlog_dir, "workflow").with_max_trace_bytes(MAX_QLOG_TRACE_BYTES),
+    )
+    .unwrap_or_else(|_| unreachable!());
+
+    let worker_profile = profile(&directory.path().join("lattice.sock"), 1);
+    let provider = Provider::start(&worker_profile, Reply::Normal);
+    let worker_ep = bind_endpoint_with_qlog(&worker_profile, key(2), Some(&capture))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let worker_addr = address(&worker_ep);
+    let (shutdown, receive) = oneshot::channel();
+    let worker_task = spawn(serve_worker(worker_ep.clone(), worker_profile, async {
+        let _ = receive.await;
+    }));
+
+    let client_profile = profile(&directory.path().join("proxy.sock"), 2);
+    let client_ep = bind_endpoint(&client_profile, key(1))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let client = IrohClient::new(client_ep.clone(), worker_addr, client_profile)
+        .unwrap_or_else(|_| unreachable!());
+    let _ = client
+        .exchange(&dispatch())
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    client_ep.close().await;
+    let _ = shutdown.send(());
+    assert_eq!(worker_task.join().await, Ok(()));
+    worker_ep.close().await;
+    let _ = provider.stop().await;
+
+    let traces = capture
+        .collect_and_bound()
+        .unwrap_or_else(|_| unreachable!());
+    assert!(!traces.is_empty());
+    let first_trace = traces.first().unwrap_or_else(|| unreachable!());
+    assert!(first_trace.bytes.starts_with(b"\x1e"));
+    assert!(first_trace.bytes.len() <= MAX_QLOG_TRACE_BYTES);
+
+    // Tighter byte bound truncates the recorded trace on disk deterministically.
+    let tight_capture = BoundedQlogCapture::new(
+        QlogCaptureConfig::new(&qlog_dir, "workflow").with_max_trace_bytes(128),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let tight_traces = tight_capture
+        .collect_and_bound()
+        .unwrap_or_else(|_| unreachable!());
+    assert!(!tight_traces.is_empty());
+    for trace in tight_traces {
+        assert!(trace.bytes.len() <= 128);
+        assert!(trace.truncated);
+    }
+}
+
+// r[verify kiln.n0.iroh15.tickets_mdns]
+// r[verify kiln.n0.iroh15.tickets_mdns.opt_in_only]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tickets_redact_diagnostics_and_mdns_remains_opt_in_only() {
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let default_profile = profile(&directory.path().join("lattice.sock"), 1);
+    assert!(!default_profile.allow_lan_mdns);
+
+    // JSON profile without `allow_lan_mdns` deserializes fail-closed to `false`.
+    let mut json_value = serde_json::to_value(&default_profile).unwrap_or_else(|_| unreachable!());
+    if let Some(object) = json_value.as_object_mut() {
+        object.remove("allow_lan_mdns");
+    }
+    let decoded_profile: Profile =
+        serde_json::from_value(json_value).unwrap_or_else(|_| unreachable!());
+    assert!(!decoded_profile.allow_lan_mdns);
+
+    let minimal_ep = bind_endpoint(&decoded_profile, key(2))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert!(
+        minimal_ep
+            .address_lookup()
+            .unwrap_or_else(|_| unreachable!())
+            .is_empty()
+    );
+
+    let addr = address(&minimal_ep);
+    let ticket = RedactedEndpointTicket::from_addr(addr.clone());
+    let raw_ticket = ticket.encode_string();
+    assert!(raw_ticket.starts_with("endpoint"));
+    let debug_text = format!("{ticket:?}");
+    let display_text = format!("{ticket}");
+    assert!(debug_text.contains("[REDACTED]"));
+    assert!(display_text.contains("[REDACTED]"));
+    assert!(!debug_text.contains(&raw_ticket));
+    assert!(!display_text.contains(&raw_ticket));
+    assert!(!debug_text.contains("127.0.0.1"));
+    assert!(!display_text.contains("127.0.0.1"));
+
+    let client_profile = profile(&directory.path().join("proxy.sock"), 2);
+    let decoded_addr = decode_endpoint_ticket(&encode_endpoint_ticket(&addr), &client_profile)
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(decoded_addr, addr);
+
+    // Unauthorized peer ticket and malformed ticket fail closed.
+    let unprivileged_addr = EndpointAddr::new(key(9).public())
+        .with_ip_addr("127.0.0.1:9999".parse().unwrap_or_else(|_| unreachable!()));
+    let unprivileged_raw = encode_endpoint_ticket(&unprivileged_addr);
+    assert_eq!(
+        decode_endpoint_ticket(&unprivileged_raw, &client_profile).err(),
+        Some(kiln_adapter_iroh::Error::PeerDenied)
+    );
+    assert_eq!(
+        decode_endpoint_ticket("not-a-ticket", &client_profile).err(),
+        Some(kiln_adapter_iroh::Error::InvalidProfile)
+    );
+    assert_eq!(
+        decode_endpoint_ticket("", &client_profile).err(),
+        Some(kiln_adapter_iroh::Error::InvalidProfile)
+    );
+    minimal_ep.close().await;
+
+    // Opting into LAN mDNS attaches MdnsAddressLookup and still gates peers via Profile::admit_peer.
+    let mdns_profile = default_profile.with_lan_mdns(true);
+    let mdns_ep = bind_endpoint(&mdns_profile, key(2))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        mdns_ep
+            .address_lookup()
+            .unwrap_or_else(|_| unreachable!())
+            .len(),
+        1
+    );
+    let allowed_addr = EndpointAddr::new(key(1).public());
+    admit_discovered_endpoint(&mdns_profile, &mdns_ep, &allowed_addr)
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        admit_discovered_endpoint(&mdns_profile, &mdns_ep, &unprivileged_addr).err(),
+        Some(kiln_adapter_iroh::Error::PeerDenied)
+    );
+    mdns_ep.close().await;
+}
+
+struct InProcessBackend {
+    service: Mutex<WorkflowExchangeService<Handler>>,
+}
+
+impl std::fmt::Debug for InProcessBackend {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InProcessBackend")
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkflowRpcHandler for InProcessBackend {
+    fn handle_exchange<'a>(
+        &'a self,
+        request: &'a ExchangeRequest,
+        _raw_bytes: &'a [u8],
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<Vec<u8>, kiln_adapter_iroh::Error>> + Send + 'a>,
+    > {
+        let mut service = self.service.lock();
+        let result = service
+            .exchange(request)
+            .map_err(|_| kiln_adapter_iroh::Error::Provider)
+            .and_then(|response| {
+                serde_json::to_vec(&response).map_err(|_| kiln_adapter_iroh::Error::InvalidResponse)
+            });
+        Box::pin(async move { result })
+    }
+}
+
+// r[verify kiln.n0.bao_irpc.irpc_transport]
+// r[verify kiln.n0.bao_irpc.irpc_transport.in_process]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn irpc_in_process_channel_exercises_request_response_streaming_and_bounds() {
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let mut rpc_profile = profile(&directory.path().join("inproc.sock"), 1);
+    rpc_profile.transport.limits.maximum_frame_bytes = 8_192;
+
+    let effects = Arc::new(Mutex::new(Effects::default()));
+    let backend = Arc::new(InProcessBackend {
+        service: Mutex::new(WorkflowExchangeService::new(Handler {
+            effects: Arc::clone(&effects),
+            state: ExecutionState::Running,
+            sequence: 1,
+        })),
+    });
+    let (client, actor) =
+        spawn_in_process_rpc(rpc_profile.clone(), backend).unwrap_or_else(|_| unreachable!());
+
+    assert_eq!(
+        client
+            .exchange(&command("recover"))
+            .await
+            .unwrap_or_else(|_| unreachable!()),
+        recovery().not_found_response
+    );
+    let accepted = client
+        .exchange(&dispatch())
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        accepted.result,
+        ExchangeResult::Success(Box::new(ExchangeSuccess::Accepted(producer().accepted)))
+    );
+
+    // Bidirectional streaming over zero-network in-process irpc channel.
+    let (tx, mut rx) = client
+        .open_stream(&command("observe"))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let first = rx
+        .recv()
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert!(matches!(first, WorkflowStreamFrame::Response { .. }));
+
+    tx.send_chunk(1, b"hello-irpc".to_vec())
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let echoed = rx
+        .recv()
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        echoed,
+        WorkflowStreamFrame::Chunk {
+            sequence: 1,
+            data: b"hello-irpc".to_vec(),
+        }
+    );
+
+    // Oversized chunk fails closed with FrameTooLarge before transmitting.
+    let oversized = vec![0xab_u8; rpc_profile.transport.limits.maximum_frame_bytes as usize + 1];
+    assert_eq!(
+        tx.send_chunk(2, oversized).await.err(),
+        Some(kiln_adapter_iroh::Error::FrameTooLarge)
+    );
+
+    tx.finish().await.unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        rx.recv().await.unwrap_or_else(|_| unreachable!()),
+        Some(WorkflowStreamFrame::End)
+    );
+
+    drop(tx);
+    drop(rx);
+    drop(client);
+    actor.await.unwrap_or_else(|_| unreachable!());
+    assert_eq!(effects.lock().executions, 1);
+}
+
+// r[verify kiln.n0.bao_irpc.irpc_transport]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn irpc_quic_transport_reuses_pool_and_enforces_access_limit() {
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let worker_profile = profile(&directory.path().join("lattice.sock"), 1);
+    let provider = Provider::start(&worker_profile, Reply::Normal);
+    let readiness = n0_watcher::Watchable::new(TransportReadiness::Starting);
+    let mut watcher = readiness.watch();
+    let worker_ep = bind_endpoint(&worker_profile, key(2))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let worker_addr = address(&worker_ep);
+    let (shutdown, receive) = oneshot::channel();
+    let worker_task = spawn(serve_worker_with_readiness(
+        worker_ep.clone(),
+        worker_profile,
+        readiness,
+        async {
+            let _ = receive.await;
+        },
+    ));
+
+    let ready_state = timeout(BOUND, async {
+        loop {
+            let current = n0_watcher::Watcher::get(&mut watcher);
+            if !matches!(current, TransportReadiness::Starting) {
+                break current;
+            }
+            if n0_watcher::Watcher::updated(&mut watcher).await.is_err() {
+                break n0_watcher::Watcher::get(&mut watcher);
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| unreachable!());
+    assert!(matches!(
+        ready_state,
+        TransportReadiness::Ready {
+            lan_mdns_enabled: false,
+            ..
+        }
+    ));
+
+    let client_profile = profile(&directory.path().join("proxy.sock"), 2);
+    let client_ep = bind_endpoint(&client_profile, key(1))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let client = IrohClient::new(
+        client_ep.clone(),
+        worker_addr.clone(),
+        client_profile.clone(),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let rpc_client = client.rpc_client().unwrap_or_else(|_| unreachable!());
+
+    assert_eq!(
+        rpc_client
+            .exchange(&command("recover"))
+            .await
+            .unwrap_or_else(|_| unreachable!()),
+        recovery().not_found_response
+    );
+    let response = rpc_client
+        .exchange(&dispatch())
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        response.result,
+        ExchangeResult::Success(Box::new(ExchangeSuccess::Accepted(producer().accepted)))
+    );
+
+    let (tx, mut rx) = rpc_client
+        .open_stream(&command("observe"))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert!(matches!(
+        rx.recv().await.unwrap_or_else(|_| unreachable!()),
+        Some(WorkflowStreamFrame::Response { .. })
+    ));
+    tx.send_chunk(7, b"quic-stream".to_vec())
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        rx.recv().await.unwrap_or_else(|_| unreachable!()),
+        Some(WorkflowStreamFrame::Chunk {
+            sequence: 7,
+            data: b"quic-stream".to_vec(),
+        })
+    );
+    tx.finish().await.unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        rx.recv().await.unwrap_or_else(|_| unreachable!()),
+        Some(WorkflowStreamFrame::End)
+    );
+
+    // Denied peer dialing IRPC_ALPN is rejected by AccessLimit before handler execution.
+    let intruder = bind_endpoint(&client_profile, key(3))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let intruder_client = IrohClient::new(intruder.clone(), worker_addr, client_profile)
+        .unwrap_or_else(|_| unreachable!());
+    let intruder_rpc = intruder_client
+        .rpc_client()
+        .unwrap_or_else(|_| unreachable!());
+    assert!(intruder_rpc.exchange(&command("recover")).await.is_err());
+
+    intruder.close().await;
+    client_ep.close().await;
+    let _ = shutdown.send(());
+    assert_eq!(worker_task.join().await, Ok(()));
+    worker_ep.close().await;
+    let effects = provider.stop().await;
+    assert_eq!(effects.lock().executions, 1);
+    let _ = IRPC_ALPN;
 }

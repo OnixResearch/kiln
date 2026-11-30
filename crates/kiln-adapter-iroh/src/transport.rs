@@ -1,26 +1,59 @@
+use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{BindOpts, QuicTransportConfig, VarInt, presets};
-use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, RelayUrl, SecretKey};
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::endpoint::{BindOpts, Connection, QuicTransportConfig, VarInt, presets};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey};
+use iroh_mdns_address_lookup::MdnsAddressLookup;
+use iroh_util::access_limit::AccessLimit;
+use iroh_util::connection_pool::{
+    ConnectionPool, ConnectionRef, Options as PoolOptions, PoolConnectError,
+};
 use lattice_workflow_transport::{ExchangeRequest, ExchangeResponse};
+use n0_watcher::Watchable;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use crate::qlog::BoundedQlogCapture;
+use crate::rpc::{IRPC_ALPN, UnixSocketRpcHandler, WorkflowIrpcProtocolHandler, WorkflowRpcClient};
 use crate::{ALPN, Error, Profile};
 
-const CONNECTION_CLOSE_CODE: u32 = 0;
-const CONNECTION_CLOSE_REASON: &[u8] = b"workflow exchange ended";
-const EXCHANGE_STREAMS: u32 = 1;
 const DISABLED_STREAMS: u32 = 0;
+pub const MAX_POOLED_CONNECTIONS: usize = 64;
+pub const POOL_IDLE_TIMEOUT_MS: u64 = 30_000;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TransportReadiness {
+    #[default]
+    Starting,
+    Ready {
+        lan_mdns_enabled: bool,
+        pooled_connections_limit: usize,
+    },
+    ShuttingDown,
+    Stopped,
+}
 
 // r[impl kiln.iroh.workflow.profile]
 pub async fn bind_endpoint(profile: &Profile, secret_key: SecretKey) -> Result<Endpoint, Error> {
+    bind_endpoint_with_qlog(profile, secret_key, None).await
+}
+
+// r[impl kiln.n0.iroh15.qlog]
+// r[impl kiln.n0.iroh15.tickets_mdns.opt_in_only]
+pub async fn bind_endpoint_with_qlog(
+    profile: &Profile,
+    secret_key: SecretKey,
+    qlog: Option<&BoundedQlogCapture>,
+) -> Result<Endpoint, Error> {
     profile.admit()?;
     let relays: Vec<RelayUrl> = profile
         .relay_urls
@@ -34,32 +67,43 @@ pub async fn bind_endpoint(profile: &Profile, secret_key: SecretKey) -> Result<E
     };
     let frame_window = u64::from(profile.transport.limits.maximum_frame_bytes)
         + lattice_workflow_transport::FRAME_HEADER_BYTES as u64;
-    let receive_window = VarInt::from_u64(frame_window).map_err(|_| Error::InvalidProfile)?;
-    let quic = QuicTransportConfig::builder()
-        .max_concurrent_bidi_streams(EXCHANGE_STREAMS.into())
+    let stream_count = u64::from(profile.transport.limits.maximum_connections.max(1));
+    let total_window = frame_window
+        .checked_mul(stream_count)
+        .ok_or(Error::InvalidProfile)?;
+    let stream_receive_window =
+        VarInt::from_u64(frame_window).map_err(|_| Error::InvalidProfile)?;
+    let receive_window = VarInt::from_u64(total_window).map_err(|_| Error::InvalidProfile)?;
+    let mut quic_builder = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(profile.transport.limits.maximum_connections.max(1).into())
         .max_concurrent_uni_streams(DISABLED_STREAMS.into())
-        .stream_receive_window(receive_window)
+        .stream_receive_window(stream_receive_window)
         .receive_window(receive_window)
-        .send_window(frame_window)
+        .send_window(total_window)
         .datagram_receive_buffer_size(None)
         .max_idle_timeout(Some(
             deadline(profile)
                 .try_into()
                 .map_err(|_| Error::InvalidProfile)?,
-        ))
-        .build();
+        ));
+    if let Some(capture) = qlog {
+        quic_builder = quic_builder.qlog_factory(Arc::new(capture.factory()));
+    }
+    let quic = quic_builder.build();
     // The minimal preset installs only the ring crypto provider: no address
-    // lookup service and no relay unless the profile names one.
-    let builder = Endpoint::builder(presets::Minimal)
+    // lookup service and no relay unless the profile explicitly opts in.
+    let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(secret_key)
         .relay_mode(relay_mode)
         .transport_config(quic)
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(vec![ALPN.to_vec(), IRPC_ALPN.to_vec()])
         .clear_ip_transports();
+    if profile.allow_lan_mdns {
+        builder = builder.address_lookup(MdnsAddressLookup::builder());
+    }
     // Do not leave the other address family listening on an ambient wildcard.
     // The configured address is required; the supplemental loopback of the
-    // other family is optional, so an IPv4-only host still starts, as with
-    // Iroh 0.95.1's per-family bind.
+    // other family is optional, so an IPv4-only host still starts.
     let optional = |prefix: u8| {
         BindOpts::default()
             .set_is_required(false)
@@ -84,22 +128,110 @@ pub async fn bind_endpoint(profile: &Profile, secret_key: SecretKey) -> Result<E
         .map_err(|_| Error::Transport)
 }
 
+pub fn admit_discovered_endpoint(
+    profile: &Profile,
+    endpoint: &Endpoint,
+    addr: &EndpointAddr,
+) -> Result<(), Error> {
+    profile.admit_peer(addr.id)?;
+    let lookup = MemoryLookup::from_endpoint_info([addr.clone()]);
+    endpoint
+        .address_lookup()
+        .map_err(|_| Error::Transport)?
+        .add(lookup);
+    Ok(())
+}
+
+// r[impl kiln.n0.iroh15.connection_pool]
 #[derive(Clone, Debug)]
 pub struct IrohClient {
     endpoint: Endpoint,
     remote: EndpointAddr,
     profile: Arc<Profile>,
+    pool: ConnectionPool,
+    irpc_pool: ConnectionPool,
+    lookup: MemoryLookup,
 }
 
 impl IrohClient {
     pub fn new(endpoint: Endpoint, remote: EndpointAddr, profile: Profile) -> Result<Self, Error> {
+        let max_pooled = usize::min(
+            profile.transport.limits.maximum_connections as usize,
+            MAX_POOLED_CONNECTIONS,
+        );
+        Self::new_with_pool_bounds(endpoint, remote, profile, max_pooled, POOL_IDLE_TIMEOUT_MS)
+    }
+
+    pub fn new_with_pool_bounds(
+        endpoint: Endpoint,
+        remote: EndpointAddr,
+        profile: Profile,
+        max_pooled_connections: usize,
+        idle_timeout_ms: u64,
+    ) -> Result<Self, Error> {
         profile.admit()?;
         profile.admit_peer(remote.id)?;
+        if max_pooled_connections == 0
+            || max_pooled_connections > MAX_POOLED_CONNECTIONS
+            || idle_timeout_ms == 0
+            || idle_timeout_ms > POOL_IDLE_TIMEOUT_MS
+        {
+            return Err(Error::InvalidProfile);
+        }
+        let lookup = MemoryLookup::from_endpoint_info([remote.clone()]);
+        endpoint
+            .address_lookup()
+            .map_err(|_| Error::Transport)?
+            .add(lookup.clone());
+        let mut options = PoolOptions::default();
+        options.max_connections = max_pooled_connections;
+        options.max_pending_connections = max_pooled_connections;
+        options.idle_timeout = Duration::from_millis(idle_timeout_ms);
+        options.connect_timeout = deadline(&profile);
+        let pool = ConnectionPool::new(endpoint.clone(), ALPN, options.clone());
+        let irpc_pool = ConnectionPool::new(endpoint.clone(), IRPC_ALPN, options);
         Ok(Self {
             endpoint,
             remote,
             profile: Arc::new(profile),
+            pool,
+            irpc_pool,
+            lookup,
         })
+    }
+
+    pub fn register_peer(&self, addr: &EndpointAddr) -> Result<(), Error> {
+        self.profile.admit_peer(addr.id)?;
+        self.lookup.set_endpoint_info(addr.clone());
+        Ok(())
+    }
+
+    pub async fn acquire_connection(&self) -> Result<ConnectionRef, Error> {
+        self.acquire_connection_for(self.remote.id).await
+    }
+
+    pub async fn acquire_connection_for(&self, peer: EndpointId) -> Result<ConnectionRef, Error> {
+        self.profile.admit_peer(peer)?;
+        let connection = self
+            .pool
+            .get_or_connect(peer)
+            .await
+            .map_err(map_pool_error)?;
+        self.profile.admit_peer(connection.remote_id())?;
+        Ok(connection)
+    }
+
+    pub fn rpc_client(&self) -> Result<WorkflowRpcClient, Error> {
+        WorkflowRpcClient::from_pool(
+            self.irpc_pool.clone(),
+            self.remote.id,
+            Arc::clone(&self.profile),
+        )
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
     }
 
     pub async fn exchange(&self, request: &ExchangeRequest) -> Result<ExchangeResponse, Error> {
@@ -110,6 +242,7 @@ impl IrohClient {
     }
 
     // r[impl kiln.iroh.workflow.transport] r[impl kiln.iroh.workflow.recovery]
+    // r[impl kiln.n0.iroh15.connection_pool.reuse]
     async fn exchange_body(
         &self,
         request: &ExchangeRequest,
@@ -117,15 +250,21 @@ impl IrohClient {
     ) -> Result<(Vec<u8>, ExchangeResponse), Error> {
         check_length(body.len(), &self.profile)?;
         timeout(deadline(&self.profile), async {
-            let connection = self
-                .endpoint
-                .connect(self.remote.clone(), ALPN)
-                .await
-                .map_err(|_| Error::Transport)?;
-            let connection = ClosingConnection(connection);
-            self.profile.admit_peer(connection.0.remote_id())?;
-            let (mut send, mut recv) =
-                connection.0.open_bi().await.map_err(|_| Error::Transport)?;
+            let connection = self.acquire_connection().await?;
+            let (mut send, mut recv) = match connection.open_bi().await {
+                Ok(streams) => streams,
+                Err(_) => {
+                    drop(connection);
+                    let _ = self.pool.close(self.remote.id).await;
+                    let fresh = self.acquire_connection().await?;
+                    let streams = fresh.open_bi().await.map_err(|_| Error::Transport)?;
+                    let response_pair =
+                        run_client_exchange(&self.profile, request, body, streams.0, streams.1)
+                            .await?;
+                    return Ok(response_pair);
+                }
+            };
+            let _keep_alive = &connection;
             write_body(&mut send, body).await?;
             send.finish().map_err(|_| Error::Transport)?;
             let response_body = read_body(&mut recv, &self.profile).await?;
@@ -140,60 +279,156 @@ impl IrohClient {
     }
 }
 
+async fn run_client_exchange(
+    profile: &Profile,
+    request: &ExchangeRequest,
+    body: &[u8],
+    mut send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+) -> Result<(Vec<u8>, ExchangeResponse), Error> {
+    write_body(&mut send, body).await?;
+    send.finish().map_err(|_| Error::Transport)?;
+    let response_body = read_body(&mut recv, profile).await?;
+    require_end(&mut recv).await?;
+    let response: ExchangeResponse =
+        serde_json::from_slice(&response_body).map_err(|_| Error::InvalidResponse)?;
+    profile.admit_response(request, &response)?;
+    Ok((response_body, response))
+}
+
+fn map_pool_error(err: PoolConnectError) -> Error {
+    match err {
+        PoolConnectError::Timeout { .. } => Error::Deadline,
+        _ => Error::Transport,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WorkflowProtocolHandler {
+    profile: Arc<Profile>,
+    concurrency: Arc<Semaphore>,
+}
+
+impl ProtocolHandler for WorkflowProtocolHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        if self.profile.admit_peer(connection.remote_id()).is_err() {
+            connection.close(0u32.into(), b"peer denied");
+            return Err(AcceptError::from_err(Error::PeerDenied));
+        }
+        let mut tasks = JoinSet::new();
+        let closed = connection.closed();
+        tokio::pin!(closed);
+        loop {
+            tokio::select! {
+                _ = &mut closed => break,
+                _ = tasks.join_next(), if !tasks.is_empty() => {}
+                accepted = connection.accept_bi() => {
+                    let Ok((mut send, mut recv)) = accepted else {
+                        break;
+                    };
+                    let Ok(permit) = self.concurrency.clone().try_acquire_owned() else {
+                        let _ = send.reset(0u32.into());
+                        let _ = recv.stop(0u32.into());
+                        continue;
+                    };
+                    let profile = Arc::clone(&self.profile);
+                    tasks.spawn(async move {
+                        let outcome = timeout(deadline(&profile), async {
+                            let body = read_body(&mut recv, &profile).await?;
+                            require_end(&mut recv).await?;
+                            let request: ExchangeRequest =
+                                serde_json::from_slice(&body).map_err(|_| Error::InvalidRequest)?;
+                            profile.admit_request(&request)?;
+                            let response_body = forward_local(&profile, &request, &body).await?;
+                            write_body(&mut send, &response_body).await?;
+                            send.finish().map_err(|_| Error::Transport)?;
+                            Ok::<(), Error>(())
+                        })
+                        .await;
+                        drop(permit);
+                        match outcome {
+                            Ok(Ok(())) => {
+                                let _acknowledged = send.stopped().await;
+                            }
+                            Ok(Err(_)) | Err(_) => {
+                                let _ = send.reset(0u32.into());
+                                let _ = recv.stop(0u32.into());
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        Ok(())
+    }
+}
+
 // r[impl kiln.iroh.workflow.peers] r[impl kiln.iroh.workflow.transport]
+// r[impl kiln.n0.iroh15.router_access] r[impl kiln.n0.iroh15.router_access.denied]
 pub async fn serve_worker(
     endpoint: Endpoint,
     profile: Profile,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), Error> {
+    let readiness = Watchable::new(TransportReadiness::Starting);
+    serve_worker_with_readiness(endpoint, profile, readiness, shutdown).await
+}
+
+pub async fn serve_worker_with_readiness(
+    endpoint: Endpoint,
+    profile: Profile,
+    readiness: Watchable<TransportReadiness>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), Error> {
     profile.admit()?;
     let profile = Arc::new(profile);
-    tokio::pin!(shutdown);
-    let mut tasks = JoinSet::new();
-    let result = loop {
-        tokio::select! {
-            _ = &mut shutdown => break Ok(()),
-            joined = tasks.join_next(), if !tasks.is_empty() => {
-                if joined.is_some_and(|result| result.is_err()) {
-                    break Err(Error::Transport);
-                }
-            }
-            incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else { break Ok(()); };
-                if tasks.len() >= profile.transport.limits.maximum_connections as usize {
-                    incoming.refuse();
-                    continue;
-                }
-                let profile = profile.clone();
-                tasks.spawn(async move {
-                    let _outcome = timeout(deadline(&profile), async {
-                        let connection = ClosingConnection(incoming.await.map_err(|_| Error::Transport)?);
-                        profile.admit_peer(connection.0.remote_id())?;
-                        let (mut send, mut recv) = connection.0.accept_bi().await.map_err(|_| Error::Transport)?;
-                        let body = read_body(&mut recv, &profile).await?;
-                        require_end(&mut recv).await?;
-                        let request: ExchangeRequest = serde_json::from_slice(&body).map_err(|_| Error::InvalidRequest)?;
-                        profile.admit_request(&request)?;
-                        let response_body = forward_local(&profile, &request, &body).await?;
-                        write_body(&mut send, &response_body).await?;
-                        send.finish().map_err(|_| Error::Transport)?;
-                        // Retain the connection until its response has been acknowledged.
-                        let _acknowledged = send.stopped().await;
-                        Ok::<(), Error>(())
-                    }).await;
-                });
-            }
-        }
+    let concurrency = Arc::new(Semaphore::new(
+        (profile.transport.limits.maximum_connections as usize).max(1),
+    ));
+    let workflow_handler = WorkflowProtocolHandler {
+        profile: Arc::clone(&profile),
+        concurrency: Arc::clone(&concurrency),
     };
-    stop_tasks(&mut tasks).await;
-    // QUIC draining outlives an exchange deadline; do not cancel owned teardown.
-    endpoint.close().await;
-    result
+    let irpc_handler = WorkflowIrpcProtocolHandler::new(
+        Arc::clone(&profile),
+        Arc::new(UnixSocketRpcHandler::new(Arc::clone(&profile))),
+        concurrency,
+    );
+    let workflow_limiter = Arc::clone(&profile);
+    let irpc_limiter = Arc::clone(&profile);
+    let router = Router::builder(endpoint)
+        .accept(
+            ALPN,
+            AccessLimit::new(workflow_handler, move |peer| {
+                workflow_limiter.admit_peer(peer).is_ok()
+            }),
+        )
+        .accept(
+            IRPC_ALPN,
+            AccessLimit::new(irpc_handler, move |peer| {
+                irpc_limiter.admit_peer(peer).is_ok()
+            }),
+        )
+        .spawn();
+    let _ = readiness.set(TransportReadiness::Ready {
+        lan_mdns_enabled: profile.allow_lan_mdns,
+        pooled_connections_limit: usize::min(
+            profile.transport.limits.maximum_connections as usize,
+            MAX_POOLED_CONNECTIONS,
+        ),
+    });
+    shutdown.await;
+    let _ = readiness.set(TransportReadiness::ShuttingDown);
+    let shutdown_result = router.shutdown().await.map_err(|_| Error::Transport);
+    let _ = readiness.set(TransportReadiness::Stopped);
+    shutdown_result
 }
 
 // The original bytes and native identities cross the bridge unchanged. No errors
 // here are promoted into a safe retry or a synthetic workflow result.
-async fn forward_local(
+pub(crate) async fn forward_local(
     profile: &Profile,
     request: &ExchangeRequest,
     body: &[u8],
@@ -274,11 +509,11 @@ pub async fn serve_proxy(
     result
 }
 
-fn deadline(profile: &Profile) -> Duration {
+pub(crate) fn deadline(profile: &Profile) -> Duration {
     Duration::from_millis(profile.exchange_timeout_ms)
 }
 
-fn check_length(length: usize, profile: &Profile) -> Result<(), Error> {
+pub(crate) fn check_length(length: usize, profile: &Profile) -> Result<(), Error> {
     if length == 0 || length > profile.transport.limits.maximum_frame_bytes as usize {
         Err(Error::FrameTooLarge)
     } else {
@@ -320,15 +555,6 @@ async fn require_end(reader: &mut (impl AsyncRead + Unpin)) -> Result<(), Error>
 async fn stop_tasks(tasks: &mut JoinSet<()>) {
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
-}
-
-struct ClosingConnection(iroh::endpoint::Connection);
-
-impl Drop for ClosingConnection {
-    fn drop(&mut self) {
-        self.0
-            .close(CONNECTION_CLOSE_CODE.into(), CONNECTION_CLOSE_REASON);
-    }
 }
 
 struct OwnedSocket {

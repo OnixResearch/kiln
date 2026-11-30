@@ -5,8 +5,15 @@ license.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
+[features]
+# Opt-in pilot for iroh-blobs (0.105.0 pre-1.0 rewrite); default builds use bao-tree directly.
+iroh-blobs-pilot = ["dep:iroh-blobs", "dep:iroh"]
+
 [dependencies]
+bao-tree.workspace = true
 blake3.workspace = true
+iroh = { workspace = true, optional = true }
+iroh-blobs = { workspace = true, optional = true }
 kiln-core.workspace = true
 nix-archive.workspace = true
 nix-derivation.workspace = true

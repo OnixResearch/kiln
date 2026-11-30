@@ -465,22 +465,29 @@ mod tests {
     #[test]
     fn accepted_receipt_admits_only_bounded_message_ids() {
         assert_eq!(
-            PostReceipt::accepted(br#"{"posted":true,"message_id":"<id@swarm.local>"}"#).message_id.as_deref(),
+            PostReceipt::accepted(br#"{"posted":true,"message_id":"<id@swarm.local>"}"#)
+                .message_id
+                .as_deref(),
             Some("<id@swarm.local>")
         );
         assert_eq!(
-            PostReceipt::accepted(br#"{"posted":false,"message_id":"<id@swarm.local>"}"#).message_id,
+            PostReceipt::accepted(br#"{"posted":false,"message_id":"<id@swarm.local>"}"#)
+                .message_id,
             None
         );
         assert_eq!(
-            PostReceipt::accepted(br#"{"posted":true,"message_id":"not-angle-bracketed"}"#).message_id,
+            PostReceipt::accepted(br#"{"posted":true,"message_id":"not-angle-bracketed"}"#)
+                .message_id,
             None
         );
         assert_eq!(
             PostReceipt::accepted(br#"{"posted":true,"message_id":"<bad<id@swarm>"}"#).message_id,
             None
         );
-        let oversized = format!(r#"{{"posted":true,"message_id":"<{}@swarm>"}}"#, "x".repeat(MAX_MESSAGE_ID_BYTES));
+        let oversized = format!(
+            r#"{{"posted":true,"message_id":"<{}@swarm>"}}"#,
+            "x".repeat(MAX_MESSAGE_ID_BYTES)
+        );
         assert_eq!(PostReceipt::accepted(oversized.as_bytes()).message_id, None);
         assert_eq!(PostReceipt::accepted(b"plain ok").message_id, None);
     }

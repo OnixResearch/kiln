@@ -788,3 +788,196 @@ async fn transport_failure_is_bounded_and_never_claims_a_view() {
     assert!(result.is_err());
     client.close().await;
 }
+
+#[derive(Debug)]
+struct CountingObserveProtocol {
+    accept_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl iroh::protocol::ProtocolHandler for CountingObserveProtocol {
+    async fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> Result<(), iroh::protocol::AcceptError> {
+        self.accept_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        connection.close(0u32.into(), b"counted");
+        Ok(())
+    }
+}
+
+// r[verify kiln.n0.iroh15.router_access]
+// r[verify kiln.n0.iroh15.router_access.denied]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn router_access_limit_rejects_denied_and_revoked_peers_before_accept() {
+    let server_profile = profile(key(2), false);
+    let server_ep = bind_endpoint(&server_profile, key(1))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let accept_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let limiter = Arc::new(server_profile.clone());
+    let router = iroh::protocol::Router::builder(server_ep)
+        .accept(
+            IROH_OBSERVATION_ALPN,
+            iroh_util::access_limit::AccessLimit::new(
+                CountingObserveProtocol {
+                    accept_calls: Arc::clone(&accept_calls),
+                },
+                move |peer| limiter.admit_peer(peer).is_ok(),
+            ),
+        )
+        .spawn();
+    let server_addr = remote_address(router.endpoint());
+
+    let intruder_profile = profile(key(1), false);
+    let intruder = bind_endpoint(&intruder_profile, key(3))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert!(
+        timeout(
+            BOUND,
+            client_exchange(
+                &intruder,
+                server_addr.clone(),
+                &intruder_profile,
+                &state_request()
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .is_err()
+    );
+    assert_eq!(accept_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let allowed = client(&intruder_profile).await;
+    let _ = timeout(
+        BOUND,
+        client_exchange(&allowed, server_addr, &intruder_profile, &state_request()),
+    )
+    .await;
+    assert_eq!(accept_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    intruder.close().await;
+    allowed.close().await;
+    router.shutdown().await.unwrap_or_else(|_| unreachable!());
+}
+
+// r[verify kiln.n0.iroh15.qlog]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qlog_capture_records_bounded_observation_traces() {
+    assert!(
+        QlogCaptureConfig::new(std::path::Path::new("relative/qlog"), "obs")
+            .admit()
+            .is_err()
+    );
+    assert!(
+        QlogCaptureConfig::new(std::path::Path::new("/tmp/qlog"), "obs")
+            .with_max_trace_bytes(MAX_QLOG_TRACE_BYTES + 1)
+            .admit()
+            .is_err()
+    );
+
+    let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let qlog_dir = directory.path().join("observe-qlog");
+    let capture = BoundedQlogCapture::new(
+        QlogCaptureConfig::new(&qlog_dir, "observe").with_max_trace_bytes(MAX_QLOG_TRACE_BYTES),
+    )
+    .unwrap_or_else(|_| unreachable!());
+
+    let server_profile = profile(key(2), false);
+    let server_ep = bind_endpoint_with_qlog(&server_profile, key(1), Some(&capture))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let server_addr = remote_address(&server_ep);
+    let (shutdown, receive) = oneshot::channel();
+    let source: Arc<dyn ObservationSource> = Arc::new(MemoryObservationSource::new(snapshot()));
+    let server_task = tokio::spawn(serve(server_ep.clone(), server_profile, source, async {
+        let _ = receive.await;
+    }));
+
+    let client_profile = profile(key(1), false);
+    let client_ep = client(&client_profile).await;
+    let response = timeout(
+        BOUND,
+        client_exchange(&client_ep, server_addr, &client_profile, &state_request()),
+    )
+    .await
+    .unwrap_or_else(|_| unreachable!())
+    .unwrap_or_else(|_| unreachable!());
+    assert!(logical_view(&response).is_some());
+
+    client_ep.close().await;
+    let _ = shutdown.send(());
+    let _ = timeout(BOUND, server_task).await;
+    server_ep.close().await;
+
+    let traces = capture
+        .collect_and_bound()
+        .unwrap_or_else(|_| unreachable!());
+    assert!(!traces.is_empty());
+    let first = traces.first().unwrap_or_else(|| unreachable!());
+    assert!(first.bytes.starts_with(b"\x1e"));
+    assert!(first.bytes.len() <= MAX_QLOG_TRACE_BYTES);
+
+    let tight = BoundedQlogCapture::new(
+        QlogCaptureConfig::new(&qlog_dir, "observe").with_max_trace_bytes(128),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let tight_traces = tight.collect_and_bound().unwrap_or_else(|_| unreachable!());
+    assert!(!tight_traces.is_empty());
+    for trace in tight_traces {
+        assert!(trace.bytes.len() <= 128);
+        assert!(trace.truncated);
+    }
+}
+
+// r[verify kiln.n0.iroh15.tickets_mdns]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observation_ticket_redacts_diagnostics_and_rejects_denied_peers() {
+    let server_profile = profile(key(2), false);
+    let server_ep = bind_endpoint(&server_profile, key(1))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let addr = remote_address(&server_ep);
+    let ticket = RedactedEndpointTicket::from_addr(addr.clone());
+    let raw_ticket = ticket.encode_string();
+    assert!(raw_ticket.starts_with("endpoint"));
+
+    let debug_text = format!("{ticket:?}");
+    let display_text = format!("{ticket}");
+    assert!(debug_text.contains("[REDACTED]"));
+    assert!(display_text.contains("[REDACTED]"));
+    assert!(!debug_text.contains(&raw_ticket));
+    assert!(!display_text.contains(&raw_ticket));
+    assert!(!debug_text.contains("127.0.0.1"));
+    assert!(!display_text.contains("127.0.0.1"));
+
+    let client_profile = profile(key(1), false);
+    let decoded = decode_endpoint_ticket(&encode_endpoint_ticket(&addr), &client_profile)
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(decoded, addr);
+
+    let revoked_profile = profile(key(1), true);
+    assert_eq!(
+        decode_endpoint_ticket(&raw_ticket, &revoked_profile)
+            .err()
+            .map(|err| err.code),
+        Some("iroh_peer_revoked")
+    );
+
+    let unknown_addr = iroh::EndpointAddr::new(key(9).public());
+    assert_eq!(
+        decode_endpoint_ticket(&encode_endpoint_ticket(&unknown_addr), &client_profile)
+            .err()
+            .map(|err| err.code),
+        Some("iroh_peer_denied")
+    );
+    assert_eq!(
+        decode_endpoint_ticket("malformed-ticket", &client_profile)
+            .err()
+            .map(|err| err.code),
+        Some("invalid_iroh_ticket")
+    );
+
+    server_ep.close().await;
+}

@@ -24,6 +24,8 @@ fn removed_lattice_policy_never_releases_retained_attempt_or_source_namespace() 
                 .parse()
                 .unwrap_or_else(|e| unreachable!("{e}")),
             relay_urls: Vec::new(),
+            allow_mdns: false,
+            allowed_peers: None,
         },
         bootstrap_peer: peer.clone(),
         bootstrap_organization: "org".into(),

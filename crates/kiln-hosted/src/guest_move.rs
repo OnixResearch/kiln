@@ -431,10 +431,7 @@ where
                         .ok();
                     let _ = state.mark_step_uncertain(GuestMoveStepKind::Restore, &cause);
                     // Placement grant rejected before restore: abort cleanly without retiring source.
-                    if let Some(step) = state
-                        .plan
-                        .steps
-                        .get_mut(GuestMoveStepKind::Restore.index())
+                    if let Some(step) = state.plan.steps.get_mut(GuestMoveStepKind::Restore.index())
                     {
                         step.status = GuestMoveStepStatus::Failed;
                         step.diagnostic = Some(cause);
@@ -761,7 +758,8 @@ mod tests {
 
     fn durable_db() -> Result<(tempfile::TempDir, Connection), String> {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let db = Connection::open(dir.path().join("guest_move.sqlite")).map_err(|e| e.to_string())?;
+        let db =
+            Connection::open(dir.path().join("guest_move.sqlite")).map_err(|e| e.to_string())?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|e| e.to_string())?;
         init(&db)?;
@@ -1035,9 +1033,17 @@ mod tests {
         let src = source();
         let req = request(&src);
 
-        let err = execute_move(&mut db, &mut aspen, &mut lattice, &mut runtime, &src, &req, 100)
-            .err()
-            .ok_or("default ports must fail closed")?;
+        let err = execute_move(
+            &mut db,
+            &mut aspen,
+            &mut lattice,
+            &mut runtime,
+            &src,
+            &req,
+            100,
+        )
+        .err()
+        .ok_or("default ports must fail closed")?;
         assert!(err.starts_with("guest_move_unsupported:"));
         assert!(runtime.calls.borrow().is_empty());
         let rows: i64 = db
@@ -1086,8 +1092,8 @@ mod tests {
 
     // r[verify kiln.sdlc.guest_move.scenario.uncertain]
     #[test]
-    fn lost_reply_at_each_step_marks_uncertain_never_retries_or_retires_source() -> Result<(), String>
-    {
+    fn lost_reply_at_each_step_marks_uncertain_never_retries_or_retires_source()
+    -> Result<(), String> {
         for step in GuestMoveStepKind::ORDERED {
             let (_dir, mut db) = durable_db()?;
             let mut ports = MockPorts {
@@ -1163,7 +1169,15 @@ mod tests {
         let mut lattice = ports.clone();
         let src = source();
         let req = request(&src);
-        let incompatible = execute_move(&mut db, &mut aspen, &mut lattice, &mut ports, &src, &req, 10);
+        let incompatible = execute_move(
+            &mut db,
+            &mut aspen,
+            &mut lattice,
+            &mut ports,
+            &src,
+            &req,
+            10,
+        );
         assert!(
             incompatible
                 .err()
@@ -1177,7 +1191,15 @@ mod tests {
         };
         let mut aspen = ports.clone();
         let mut lattice = ports.clone();
-        let state = execute_move(&mut db, &mut aspen, &mut lattice, &mut ports, &src, &req, 20)?;
+        let state = execute_move(
+            &mut db,
+            &mut aspen,
+            &mut lattice,
+            &mut ports,
+            &src,
+            &req,
+            20,
+        )?;
         assert_eq!(state.outcome, GuestMoveOutcome::RestoreFailedPaused);
         assert!(!state.source_retired());
         assert!(

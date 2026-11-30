@@ -47,6 +47,8 @@ fn identity(directory: &Path, name: &str) -> (String, NetworkProfile) {
                 .parse()
                 .unwrap_or_else(|error| unreachable!("journey prerequisite failed: {error:?}")),
             relay_urls: Vec::new(),
+            allow_mdns: false,
+            allowed_peers: None,
         },
     )
 }
