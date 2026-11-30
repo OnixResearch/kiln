@@ -334,4 +334,83 @@ mod tests {
         assert!(detected, "expected differential harness to flag divergence");
         Ok(())
     }
+
+    #[test]
+    fn self_healing_remediation_never_exceeds_attempt_budget_under_chaos() -> Result<(), String> {
+        use kiln_core::fleet::remediation::{
+            FailureSource, RemediationAttemptRecord, RemediationDecision,
+            RemediationFailureReport, RemediationPolicy, compute_failure_fingerprint,
+            plan_remediation,
+        };
+        let policy = RemediationPolicy {
+            enabled: true,
+            max_attempts_per_fingerprint: 3,
+            cooldown_ms: 60_000,
+            auto_remediate_branches: vec![String::from("main")],
+            escalate_on_deploy_degraded: false,
+        };
+        let mut history: Vec<RemediationAttemptRecord> = Vec::new();
+        let mut enqueued = 0u32;
+        let mut escalated = 0u32;
+        let mut deferred = 0u32;
+        let mut skipped = 0u32;
+
+        for step in 0..40u64 {
+            let now_ms = 1_000_000 + step * 25_000;
+            // Mark prior active attempt finished after 40s so cooldown/budget are exercised.
+            for rec in &mut history {
+                if rec.active && now_ms.saturating_sub(rec.started_ms) >= 40_000 {
+                    rec.active = false;
+                }
+            }
+            let report = RemediationFailureReport {
+                repository: String::from("OnixResearch/kiln"),
+                branch: String::from("main"),
+                revision: format!("rev-{step}"),
+                candidate_id: format!("cand-{step}"),
+                source: FailureSource::NixBuild {
+                    attr_path: String::from("packages.x86_64-linux.kiln-fleet"),
+                    drv_path: Some(String::from("/nix/store/demo.drv")),
+                },
+                error_summary: String::from("error[E0425]: cannot find value in scope"),
+                log_tail: format!("build log step {step}"),
+                eval_warnings: vec![String::from("evaluation warning: deprecated attr")],
+                reported_ms: now_ms,
+            };
+            let fp = compute_failure_fingerprint(&report).map_err(|e| e.message)?;
+            let decision = plan_remediation(&policy, &report, &history, now_ms)
+                .map_err(|e| e.message)?;
+            match decision {
+                RemediationDecision::EnqueueRepairWork(plan) => {
+                    assert_eq!(plan.fingerprint, fp);
+                    enqueued += 1;
+                    assert!(
+                        enqueued <= policy.max_attempts_per_fingerprint,
+                        "remediation exceeded retry budget"
+                    );
+                    history.push(RemediationAttemptRecord {
+                        fingerprint: fp,
+                        candidate_id: plan.candidate_id,
+                        attempt_number: plan.attempt_number,
+                        started_ms: now_ms,
+                        active: true,
+                    });
+                }
+                RemediationDecision::SkipActiveDuplicate { .. } => skipped += 1,
+                RemediationDecision::DeferCooldown { .. } => deferred += 1,
+                RemediationDecision::EscalateOperator {
+                    attempts_exhausted, ..
+                } => {
+                    assert_eq!(attempts_exhausted, policy.max_attempts_per_fingerprint);
+                    escalated += 1;
+                }
+                other => return Err(format!("unexpected decision: {other:?}")),
+            }
+        }
+        assert_eq!(enqueued, 3);
+        assert!(skipped >= 1);
+        assert!(deferred >= 1);
+        assert!(escalated >= 1);
+        Ok(())
+    }
 }

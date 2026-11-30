@@ -7,7 +7,7 @@ use crate::implementation::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
 #[test]
 fn registry_validates_cleanly() {
     assert_eq!(validate_rpc_registry(FLEET_RPC_REGISTRY), Ok(()));
-    assert_eq!(FLEET_RPC_REGISTRY.len(), 61);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 68);
 }
 
 #[test]
@@ -44,6 +44,34 @@ fn lookup_rpc_matches_exact_and_parameterized_routes() {
         .map(|spec| spec.id),
         Some("fleet.machines.windows.capture")
     );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/workload-identity/token").map(|spec| spec.id),
+        Some("fleet.workload_identity.token")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/tokens").map(|spec| spec.id),
+        Some("fleet.tokens.list")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/tokens").map(|spec| spec.id),
+        Some("fleet.tokens.create")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/tokens/tok-1/revoke").map(|spec| spec.id),
+        Some("fleet.tokens.revoke")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/approvals").map(|spec| spec.id),
+        Some("fleet.approvals.list")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/approvals/app-1/approve").map(|spec| spec.id),
+        Some("fleet.approvals.approve")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/remediate/plan").map(|spec| spec.id),
+        Some("fleet.remediate.plan")
+    );
 }
 
 #[test]
@@ -54,6 +82,13 @@ fn lookup_mcp_tool_resolves_registered_tools() {
         ("kiln_cordon", "fleet.machines.cordon"),
         ("kiln_finalizers", "fleet.finalizers.list"),
         ("kiln_reconcile_plan", "fleet.reconcile.plan"),
+        ("kiln_id_token", "fleet.workload_identity.token"),
+        ("kiln_tokens", "fleet.tokens.list"),
+        ("kiln_token_create", "fleet.tokens.create"),
+        ("kiln_token_revoke", "fleet.tokens.revoke"),
+        ("kiln_approvals", "fleet.approvals.list"),
+        ("kiln_approve_pr", "fleet.approvals.approve"),
+        ("kiln_remediate_plan", "fleet.remediate.plan"),
     ] {
         assert_eq!(
             lookup_mcp_tool(tool).map(|spec| spec.id),
@@ -138,9 +173,25 @@ fn web_proxy_admission_matches_policy() {
         "/v1/attempts/att-1/handoff"
     ));
     assert!(!is_web_proxy_admitted(HttpMethod::Post, "/v1/swarms"));
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/reconcile/plan"));
     assert!(is_web_proxy_admitted(
-        HttpMethod::Get,
-        "/v1/reconcile/plan"
+        HttpMethod::Post,
+        "/v1/workload-identity/token"
+    ));
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/tokens"));
+    assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/tokens"));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/tokens/tok-1/revoke"
+    ));
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/approvals"));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/approvals/app-1/approve"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/remediate/plan"
     ));
     assert!(!is_web_proxy_admitted(
         HttpMethod::Get,

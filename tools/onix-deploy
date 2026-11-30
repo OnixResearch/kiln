@@ -308,7 +308,47 @@ def build_rollback_script(prev_gen: str) -> str:
     )
 
 
-def build_smoke_script(host: str, ignore_failed: tuple[str, ...] = ()) -> str:
+def build_deploy_guard_confirm_script(
+    *, require_guard: bool = False, include_header: bool = True
+) -> str:
+    lines = ["set -eu"] if include_header else []
+    lines.extend(
+        [
+            'GUARD_CONFIRM_BIN=""',
+            "if [ -x /run/current-system/sw/bin/kiln-deploy-guard-confirm ]; then",
+            '  GUARD_CONFIRM_BIN="/run/current-system/sw/bin/kiln-deploy-guard-confirm"',
+            "elif command -v kiln-deploy-guard-confirm >/dev/null 2>&1; then",
+            '  GUARD_CONFIRM_BIN="$(command -v kiln-deploy-guard-confirm)"',
+            "fi",
+            'if [ -n "$GUARD_CONFIRM_BIN" ]; then',
+            '  "$GUARD_CONFIRM_BIN"',
+        ]
+    )
+    if require_guard:
+        lines.extend(
+            [
+                "else",
+                '  echo "ERROR: kiln-deploy-guard-confirm not found in /run/current-system/sw/bin or PATH" >&2',
+                "  exit 1",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "else",
+                '  echo "SKIP kiln-deploy-guard-confirm not installed on host"',
+            ]
+        )
+    lines.append("fi")
+    return "\n".join(lines) + "\n"
+
+
+def build_smoke_script(
+    host: str,
+    ignore_failed: tuple[str, ...] = (),
+    *,
+    auto_confirm_guard: bool = False,
+) -> str:
     lines = ["set -eu"]
     if host == "britton-desktop":
         lines.extend(
@@ -370,6 +410,12 @@ def build_smoke_script(host: str, ignore_failed: tuple[str, ...] = ()) -> str:
                 "  fi",
                 "fi",
             ]
+        )
+    if auto_confirm_guard:
+        lines.extend(
+            build_deploy_guard_confirm_script(
+                require_guard=False, include_header=False
+            ).splitlines()
         )
     return "\n".join(lines) + "\n"
 
@@ -642,6 +688,8 @@ def format_dry_run_plan(
     skip_smoke: bool,
     backend: str = "raw",
     clan_cmd: list[str] | None = None,
+    confirm_guard: bool = False,
+    require_deploy_guard: bool = False,
 ) -> str:
     lines = [
         f"DRY-RUN DEPLOY PLAN for host={host} (backend={backend})",
@@ -685,6 +733,15 @@ def format_dry_run_plan(
         lines.append(
             f"{step_num}. auto-rollback on smoke failure: nix-env -p /nix/var/nix/profiles/system --set \"$PREV_GEN\" && \"$PREV_GEN/bin/switch-to-configuration\" switch"
         )
+    if confirm_guard or require_deploy_guard:
+        step_num += 1
+        lines.append(
+            f"{step_num}. confirm deploy-guard via {shlex.join(build_ssh_command(ssh_dest))}:"
+        )
+        for gline in build_deploy_guard_confirm_script(
+            require_guard=require_deploy_guard
+        ).strip().splitlines():
+            lines.append(f"   {gline}")
     step_num += 1
     if claim_payload is not None:
         lines.append(
@@ -756,6 +813,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--skip-smoke",
         action="store_true",
         help="Skip the post-switch canary smoke gate",
+    )
+    parser.add_argument(
+        "--confirm-guard",
+        action="store_true",
+        help="Invoke host-side kiln-deploy-guard-confirm explicitly right after smoke checks pass",
+    )
+    parser.add_argument(
+        "--require-deploy-guard",
+        action="store_true",
+        help="Fail deploy if kiln-deploy-guard-confirm is not installed on target host (implies --confirm-guard)",
     )
     parser.add_argument(
         "--claims-url",
@@ -913,6 +980,8 @@ def main(
                 skip_smoke=args.skip_smoke,
                 backend=effective_backend,
                 clan_cmd=clan_cmd,
+                confirm_guard=args.confirm_guard,
+                require_deploy_guard=args.require_deploy_guard,
             )
         )
         out.flush()
@@ -1070,11 +1139,16 @@ def main(
                 )
 
         # 5. Canary smoke gate + auto-rollback
+        explicit_confirm_guard = bool(args.confirm_guard or args.require_deploy_guard)
         if not args.skip_smoke:
             smoke_res = _run_ssh_script(
                 runner,
                 ssh_dest,
-                build_smoke_script(host, ignore_failed=pre_failed),
+                build_smoke_script(
+                    host,
+                    ignore_failed=pre_failed,
+                    auto_confirm_guard=not explicit_confirm_guard,
+                ),
                 stream_to=(out, err),
             )
             if smoke_res.returncode != 0:
@@ -1105,6 +1179,21 @@ def main(
                 raise DeployError(
                     f"smoke failed on {host}; rolled back to {prev_gen}",
                     exit_code=smoke_res.returncode or 1,
+                )
+
+        if explicit_confirm_guard:
+            confirm_res = _run_ssh_script(
+                runner,
+                ssh_dest,
+                build_deploy_guard_confirm_script(
+                    require_guard=args.require_deploy_guard
+                ),
+                stream_to=(out, err),
+            )
+            if confirm_res.returncode != 0:
+                raise DeployError(
+                    f"deploy-guard confirmation failed on {host} (exit {confirm_res.returncode})",
+                    exit_code=confirm_res.returncode or 1,
                 )
 
         if claim_handle is not None and not args.no_cordon:

@@ -49,6 +49,8 @@ pub struct HttpRequest {
     /// Optional raw query string (after `?`).
     pub query: Option<String>,
     pub body: Vec<u8>,
+    /// Trimmed `Authorization` header value when present.
+    pub authorization: Option<String>,
     /// Whether the client requested or defaults to HTTP/1.1 keep-alive.
     pub keep_alive: bool,
 }
@@ -240,6 +242,7 @@ pub fn read_request_buffered(
         None => (target.to_owned(), None),
     };
     let mut content_length: Option<usize> = None;
+    let mut authorization: Option<String> = None;
     let mut keep_alive = version == "HTTP/1.1";
     let mut count = 0_usize;
     for line in lines {
@@ -265,6 +268,15 @@ pub fn read_request_buffered(
             } else if value.eq_ignore_ascii_case("keep-alive") {
                 keep_alive = true;
             }
+        }
+        if name.eq_ignore_ascii_case("authorization") {
+            if authorization.is_some() {
+                return Err(HttpError::Malformed("duplicate Authorization header"));
+            }
+            if value.chars().any(char::is_control) {
+                return Err(HttpError::Malformed("malformed Authorization header"));
+            }
+            authorization = Some(value.to_owned());
         }
         if name.eq_ignore_ascii_case("content-length") {
             let length = value
@@ -313,6 +325,7 @@ pub fn read_request_buffered(
         path,
         query,
         body: remaining_buf,
+        authorization,
         keep_alive,
     })
 }
@@ -525,5 +538,57 @@ mod tests {
             Err(HttpError::PayloadTooLarge)
         );
         assert_eq!(reason_phrase(410), "Gone");
+    }
+
+    #[test]
+    fn authorization_header_is_captured_trimmed_and_validated() {
+        let limits = HttpLimits::default();
+        let req = read_request(
+            &mut Cursor::new(
+                b"GET /v1/health HTTP/1.1\r\nHost: a\r\naUtHoRiZaTiOn:   Bearer tok-123  \r\n\r\n"
+                    .to_vec(),
+            ),
+            limits,
+        )
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(req.authorization.as_deref(), Some("Bearer tok-123"));
+
+        let no_auth = read_request(
+            &mut Cursor::new(b"GET /v1/health HTTP/1.1\r\nHost: a\r\n\r\n".to_vec()),
+            limits,
+        )
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(no_auth.authorization, None);
+
+        assert_eq!(
+            read_request(
+                &mut Cursor::new(
+                    b"GET /x HTTP/1.1\r\nAuthorization: Bearer a\r\nauthorization: Bearer b\r\n\r\n"
+                        .to_vec()
+                ),
+                limits
+            ),
+            Err(HttpError::Malformed("duplicate Authorization header"))
+        );
+
+        assert_eq!(
+            read_request(
+                &mut Cursor::new(
+                    b"GET /x HTTP/1.1\r\nAuthorization: Bearer bad\x00tok\r\n\r\n".to_vec()
+                ),
+                limits
+            ),
+            Err(HttpError::Malformed("malformed Authorization header"))
+        );
+
+        assert_eq!(
+            read_request(
+                &mut Cursor::new(
+                    b"GET /x HTTP/1.1\r\nAuthorization: Bearer bad\x7ftok\r\n\r\n".to_vec()
+                ),
+                limits
+            ),
+            Err(HttpError::Malformed("malformed Authorization header"))
+        );
     }
 }

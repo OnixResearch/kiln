@@ -22,10 +22,21 @@ use kiln_core::fleet::reconciler::{
     FinalizerBackoffPolicy, HostReconcileInput, RolloutPolicy, plan_drift_reconcile,
     plan_finalizer_reconcile,
 };
+use kiln_core::fleet::remediation::{
+    FailureSource, RemediationAttemptRecord, RemediationFailureReport, RemediationPolicy,
+    compute_failure_fingerprint, plan_remediation,
+};
 use kiln_core::fleet::scheduling::{
     CordonState, DEFAULT_DRAIN_TIMEOUT_MS, FleetDisruptionBudget, MachineTaint,
 };
+use kiln_core::fleet::tokens::{
+    API_TOKEN_PREFIX, ApiTokenAction, ApiTokenMintSpec, ApiTokenRecord, AuthorAssociation,
+    TokenRole, create_pr_approval, decide_pr_approval, mint_api_token_record, verify_api_token,
+};
 use kiln_core::fleet::watch::{WatchError, WatchEvent};
+use kiln_core::fleet::workload_identity::{
+    UcanCapability, WorkloadTokenFormat, WorkloadTokenRequest,
+};
 use kiln_core::fleet::{
     BoardPostKind, ClaimCommand, ClaimOutcome, DEFAULT_STALE_AFTER_MS, FleetAgent, FleetScope,
     FleetSession, FleetTarget, ForeignClaim, MentionTarget, Observation, QuotaFailoverRequest,
@@ -33,7 +44,7 @@ use kiln_core::fleet::{
     SwarmRunConfig, VerdictDecision, max_lease_for, parse_scope_text,
 };
 use kiln_core::implementation::Eligibility;
-use kiln_core::types::ContentId;
+use kiln_core::types::{ContentId, Diagnostic};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -51,6 +62,7 @@ use crate::identity::PeerIdentity;
 use crate::log;
 use crate::store::{Store, classify, error_code};
 use crate::swarm::SwarmLink;
+use crate::workload_identity::{DEFAULT_WORKLOAD_AUDIENCES, WorkloadIdentityIssuer};
 
 pub const API_VERSION: &str = "v1";
 pub const MAX_LISTED_WORK: usize = 100;
@@ -174,6 +186,7 @@ pub struct Service {
     herdr: Mutex<Option<HerdrClient>>,
     last_tick: Mutex<Option<TickSummary>>,
     watch_notifier: Arc<(Mutex<u64>, Condvar)>,
+    workload_issuer: WorkloadIdentityIssuer,
 }
 
 #[derive(Deserialize)]
@@ -401,6 +414,102 @@ struct SwarmWatchdogBody {
     apply: bool,
 }
 
+const fn default_workload_token_format() -> WorkloadTokenFormat {
+    WorkloadTokenFormat::OidcJwt
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkloadTokenBody {
+    audience: String,
+    #[serde(default = "default_workload_token_format")]
+    format: WorkloadTokenFormat,
+    repository: String,
+    revision: String,
+    branch: String,
+    candidate_id: String,
+    #[serde(default)]
+    attempt_id: Option<String>,
+    #[serde(default)]
+    fence: Option<u64>,
+    #[serde(default)]
+    is_pull_request: bool,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    requested_ttl_secs: Option<u64>,
+    #[serde(default)]
+    requested_capabilities: Vec<UcanCapability>,
+}
+
+const fn default_token_role() -> TokenRole {
+    TokenRole::ReadOnly
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTokenBody {
+    label: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default = "default_token_role")]
+    role: TokenRole,
+    #[serde(default)]
+    allowed_repos: Vec<String>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovePrBody {
+    #[serde(default)]
+    expected_candidate_id: Option<String>,
+    #[serde(default)]
+    candidate_id: Option<String>,
+    #[serde(default)]
+    approve: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    repository: Option<String>,
+    #[serde(default)]
+    pull_request_number: Option<u64>,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    association: Option<AuthorAssociation>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemediationFailureReportBody {
+    repository: String,
+    branch: String,
+    revision: String,
+    candidate_id: String,
+    source: FailureSource,
+    error_summary: String,
+    #[serde(default)]
+    log_tail: String,
+    #[serde(default)]
+    eval_warnings: Vec<String>,
+    #[serde(default)]
+    reported_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemediatePlanBody {
+    #[serde(default)]
+    policy: Option<RemediationPolicy>,
+    report: RemediationFailureReportBody,
+    #[serde(default)]
+    history: Vec<RemediationAttemptRecord>,
+}
+
 type Handled = Result<Response, Response>;
 
 impl Service {
@@ -452,6 +561,13 @@ impl Service {
                 }
             }
         }
+        let workload_issuer = WorkloadIdentityIssuer::new_ephemeral(
+            format!("http://{}:8095", config.machine),
+            DEFAULT_WORKLOAD_AUDIENCES
+                .iter()
+                .map(|audience| (*audience).to_owned())
+                .collect(),
+        )?;
         Ok(Self {
             identity: PeerIdentity::new(&config),
             config: Arc::new(config),
@@ -464,6 +580,7 @@ impl Service {
             herdr: Mutex::default(),
             last_tick: Mutex::default(),
             watch_notifier: Arc::new((Mutex::new(0), Condvar::new())),
+            workload_issuer,
         })
     }
 
@@ -504,17 +621,65 @@ impl Service {
     /// Authenticate the peer, then route.
     #[must_use]
     pub fn handle(&self, peer: IpAddr, request: &Request) -> Response {
+        if matches!(
+            request.path.as_str(),
+            "/.well-known/openid-configuration" | "/.well-known/jwks.json" | "/jwks.json"
+        ) {
+            if request.method != "GET" {
+                return Response::error(405, "fleet_method", "method not allowed on this route");
+            }
+            return if request.path == "/.well-known/openid-configuration" {
+                match self.workload_issuer.discovery_document() {
+                    Ok(document) => Response::new(200, json!(document)),
+                    Err(error) => Response::error(500, "workload_identity_discovery", error),
+                }
+            } else {
+                match self.workload_issuer.jwks_document() {
+                    Ok(jwks) => Response::new(200, json!(jwks)),
+                    Err(error) => Response::error(500, "workload_identity_jwks", error),
+                }
+            };
+        }
         let now_ms = (self.clock)();
         match self.identity.identify(peer, now_ms) {
             Ok(machine) => self.route(&machine, request, now_ms),
             Err(error) => {
-                log::warn(
-                    "api.refused_peer",
-                    json!({ "peer": peer.to_string(), "reason": error }),
-                );
-                Response::error(403, "fleet_peer", error)
+                if let Some(bearer) = request.bearer_token() {
+                    match self.authenticate_bearer_token(bearer, request, now_ms) {
+                        Ok(machine) => self.route(&machine, request, now_ms),
+                        Err(response) => {
+                            log::warn(
+                                "api.refused_token",
+                                json!({ "peer": peer.to_string(), "path": request.path }),
+                            );
+                            response
+                        }
+                    }
+                } else {
+                    log::warn(
+                        "api.refused_peer",
+                        json!({ "peer": peer.to_string(), "reason": error }),
+                    );
+                    Response::error(403, "fleet_peer", error)
+                }
             }
         }
+    }
+
+    fn authenticate_bearer_token(
+        &self,
+        bearer: &str,
+        request: &Request,
+        now_ms: u64,
+    ) -> Result<String, Response> {
+        let records = self
+            .open("GET /v1/tokens")?
+            .list_api_tokens()
+            .map_err(|error| store_error(&error))?;
+        let action = required_token_action(&request.method, &request.path);
+        let auth = verify_api_token(bearer, &records, action, None, now_ms, None)
+            .map_err(|diagnostic| Response::error(403, "fleet_token", diagnostic.message))?;
+        Ok(format!("token:{}", auth.owner))
     }
 
     // r[impl kiln.fleet.unified_console_surface]
@@ -651,15 +816,30 @@ impl Service {
             }
             ("GET", ["swarms", id, "graph"]) => self.swarm_graph(id, request.query.as_deref()),
             ("GET", ["reconcile", "plan"]) => self.reconcile_plan(now_ms),
+            ("POST", ["workload-identity", "token"]) => {
+                self.issue_workload_identity(machine, &request.body, now_ms)
+            }
+            ("GET", ["tokens"]) => self.list_tokens(),
+            ("POST", ["tokens"]) => self.create_token(machine, &request.body, now_ms),
+            ("POST", ["tokens", id, "revoke"]) => self.revoke_token(machine, id, now_ms),
+            ("GET", ["approvals"]) => self.list_approvals(),
+            ("POST", ["approvals", id, "approve"]) => {
+                self.approve_pr(machine, id, &request.body, now_ms)
+            }
+            ("POST", ["remediate", "plan"]) => self.remediate_plan(&request.body, now_ms),
             (
                 _,
                 [
                     "health" | "snapshot" | "watch" | "machines" | "repositories" | "version"
                     | "claims" | "work" | "attempts" | "decisions" | "metrics" | "swarms"
-                    | "disruption-budgets" | "finalizers",
+                    | "disruption-budgets" | "finalizers" | "tokens" | "approvals",
                 ]
                 | ["machines", "drift"]
                 | ["reconcile", "plan"]
+                | ["workload-identity", "token"]
+                | ["remediate", "plan"]
+                | ["tokens", _, "revoke"]
+                | ["approvals", _, "approve"]
                 | ["machines", _, "drain" | "spec" | "status" | "cordon" | "uncordon" | "taints"]
                 | ["machines", _, "windows"]
                 | ["machines", _, "windows", _, "capture"]
@@ -3503,6 +3683,363 @@ impl Service {
             .map_err(|error| store_error(&error))?;
         Ok(Response::new(200, json!({ "graph": graph })))
     }
+
+    fn issue_workload_identity(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        let parsed: WorkloadTokenBody = parse_body(body)?;
+        let request = WorkloadTokenRequest {
+            audience: parsed.audience,
+            format: parsed.format,
+            repository: parsed.repository,
+            revision: parsed.revision,
+            branch: parsed.branch,
+            candidate_id: parsed.candidate_id,
+            attempt_id: parsed.attempt_id,
+            fence: parsed.fence,
+            is_pull_request: parsed.is_pull_request,
+            actor: parsed.actor.unwrap_or_else(|| machine.to_owned()),
+            requested_ttl_secs: parsed.requested_ttl_secs,
+            requested_capabilities: parsed.requested_capabilities,
+        };
+        let (token, prepared) = self
+            .workload_issuer
+            .issue_token(&request, now_ms)
+            .map_err(|error| workload_identity_error(&error))?;
+        log::info(
+            "api.workload_identity_issued",
+            json!({
+                "actor": machine,
+                "jti": prepared.jti,
+                "aud": prepared.claims.aud,
+                "repository": prepared.claims.repository,
+                "candidate_id": prepared.claims.candidate_id,
+            }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "token": token,
+                "jti": prepared.jti,
+                "expires_ms": prepared.expires_ms,
+                "claims": prepared.claims,
+            }),
+        ))
+    }
+
+    fn list_tokens(&self) -> Handled {
+        let records = self
+            .open("GET /v1/tokens")?
+            .list_api_tokens()
+            .map_err(|error| store_error(&error))?;
+        let tokens: Vec<Value> = records.iter().map(redact_token_record).collect();
+        Ok(Response::new(200, json!({ "tokens": tokens })))
+    }
+
+    fn create_token(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        if !self.config.is_operator(machine) && !machine.starts_with("token:") {
+            return Err(Response::error(
+                403,
+                "fleet_operator",
+                "only an operator machine or admin token may create API tokens",
+            ));
+        }
+        let parsed: CreateTokenBody = parse_body(body)?;
+        let mut entropy = [0u8; 24];
+        getrandom::fill(&mut entropy).map_err(|error| {
+            Response::error(
+                500,
+                "fleet_token_entropy",
+                format!("token randomness unavailable: {error}"),
+            )
+        })?;
+        let mut plaintext = String::with_capacity(API_TOKEN_PREFIX.len() + entropy.len() * 2);
+        plaintext.push_str(API_TOKEN_PREFIX);
+        for byte in entropy {
+            use std::fmt::Write as _;
+            let _ = write!(plaintext, "{byte:02x}");
+        }
+        let spec = ApiTokenMintSpec {
+            label: parsed.label,
+            owner: parsed.owner.unwrap_or_else(|| machine.to_owned()),
+            role: parsed.role,
+            allowed_repos: parsed.allowed_repos,
+            ttl_secs: parsed.ttl_secs,
+        };
+        let record = mint_api_token_record(&spec, &plaintext, now_ms)
+            .map_err(|diagnostic| Response::error(400, &diagnostic.code, diagnostic.message))?;
+        self.open("POST /v1/tokens")?
+            .upsert_api_token(&record)
+            .map_err(|error| store_error(&error))?;
+        log::info(
+            "api.token_created",
+            json!({
+                "actor": machine,
+                "token_id": record.token_id,
+                "label": record.label,
+                "owner": record.owner,
+                "role": record.role,
+            }),
+        );
+        Ok(Response::new(
+            201,
+            json!({
+                "token": plaintext,
+                "record": redact_token_record(&record),
+            }),
+        ))
+    }
+
+    fn revoke_token(&self, machine: &str, id: &str, now_ms: u64) -> Handled {
+        if !self.config.is_operator(machine) && !machine.starts_with("token:") {
+            return Err(Response::error(
+                403,
+                "fleet_operator",
+                "only an operator machine or admin token may revoke API tokens",
+            ));
+        }
+        let updated = self
+            .open("POST /v1/tokens/{id}/revoke")?
+            .revoke_api_token_record(id, now_ms)
+            .map_err(|error| {
+                if error_code(&error) == Some("fleet_token_already_revoked") {
+                    Response::error(409, "fleet_token_already_revoked", error)
+                } else {
+                    store_error(&error)
+                }
+            })?;
+        let Some(record) = updated else {
+            return Err(Response::error(
+                404,
+                "fleet_token_unknown",
+                "no such API token",
+            ));
+        };
+        log::info(
+            "api.token_revoked",
+            json!({ "actor": machine, "token_id": record.token_id }),
+        );
+        Ok(Response::new(
+            200,
+            json!({ "token": redact_token_record(&record) }),
+        ))
+    }
+
+    fn list_approvals(&self) -> Handled {
+        let approvals = self
+            .open("GET /v1/approvals")?
+            .list_pr_approvals()
+            .map_err(|error| store_error(&error))?;
+        Ok(Response::new(200, json!({ "approvals": approvals })))
+    }
+
+    fn approve_pr(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
+        let parsed: ApprovePrBody = parse_body(body)?;
+        let approver_role = if self.config.is_operator(machine) {
+            TokenRole::Admin
+        } else if machine.starts_with("token:") {
+            TokenRole::RepoWriter
+        } else {
+            TokenRole::ReadOnly
+        };
+        let mut implementer = self.open("POST /v1/approvals/{id}/approve")?;
+        let approvals = implementer
+            .list_pr_approvals()
+            .map_err(|error| store_error(&error))?;
+        if let Some(existing) = approvals
+            .into_iter()
+            .find(|record| record.approval_id == id)
+        {
+            let expected_candidate = parsed
+                .expected_candidate_id
+                .as_deref()
+                .or(parsed.candidate_id.as_deref())
+                .ok_or_else(|| {
+                    Response::error(
+                        400,
+                        "fleet_pr_approval_candidate",
+                        "expected_candidate_id is required to decide a PR approval",
+                    )
+                })?;
+            let approve = parsed.approve.unwrap_or(true);
+            let decided = decide_pr_approval(
+                &existing,
+                machine,
+                approver_role,
+                expected_candidate,
+                approve,
+                parsed.reason.as_deref(),
+                now_ms,
+            )
+            .map_err(pr_approval_diagnostic_error)?;
+            implementer
+                .upsert_pr_approval(&decided)
+                .map_err(|error| store_error(&error))?;
+            log::info(
+                "api.pr_approval_decided",
+                json!({
+                    "actor": machine,
+                    "approval_id": decided.approval_id,
+                    "status": decided.status,
+                    "candidate_id": decided.candidate_id,
+                }),
+            );
+            return Ok(Response::new(200, json!({ "approval": decided })));
+        }
+
+        if let (
+            Some(repository),
+            Some(pull_request_number),
+            Some(candidate_id),
+            Some(revision),
+            Some(author),
+        ) = (
+            parsed.repository.as_deref(),
+            parsed.pull_request_number,
+            parsed.candidate_id.as_deref(),
+            parsed.revision.as_deref(),
+            parsed.author.as_deref(),
+        ) {
+            if !matches!(approver_role, TokenRole::Admin | TokenRole::RepoWriter) {
+                return Err(Response::error(
+                    403,
+                    "fleet_pr_approval_forbidden",
+                    "approver role must be admin or repo_writer",
+                ));
+            }
+            let association = parsed.association.unwrap_or(AuthorAssociation::Contributor);
+            let created = create_pr_approval(
+                repository,
+                pull_request_number,
+                candidate_id,
+                revision,
+                author,
+                association,
+                now_ms,
+            )
+            .map_err(pr_approval_diagnostic_error)?;
+            let final_record = match parsed.approve {
+                Some(approve) => {
+                    let expected_candidate = parsed
+                        .expected_candidate_id
+                        .as_deref()
+                        .unwrap_or(candidate_id);
+                    decide_pr_approval(
+                        &created,
+                        machine,
+                        approver_role,
+                        expected_candidate,
+                        approve,
+                        parsed.reason.as_deref(),
+                        now_ms,
+                    )
+                    .map_err(pr_approval_diagnostic_error)?
+                }
+                None => created,
+            };
+            implementer
+                .upsert_pr_approval(&final_record)
+                .map_err(|error| store_error(&error))?;
+            log::info(
+                "api.pr_approval_recorded",
+                json!({
+                    "actor": machine,
+                    "approval_id": final_record.approval_id,
+                    "status": final_record.status,
+                    "candidate_id": final_record.candidate_id,
+                }),
+            );
+            return Ok(Response::new(201, json!({ "approval": final_record })));
+        }
+
+        Err(Response::error(
+            404,
+            "fleet_pr_approval_unknown",
+            "no such PR approval record",
+        ))
+    }
+
+    fn remediate_plan(&self, body: &[u8], now_ms: u64) -> Handled {
+        let parsed: RemediatePlanBody = parse_body(body)?;
+        let report = RemediationFailureReport {
+            repository: parsed.report.repository,
+            branch: parsed.report.branch,
+            revision: parsed.report.revision,
+            candidate_id: parsed.report.candidate_id,
+            source: parsed.report.source,
+            error_summary: parsed.report.error_summary,
+            log_tail: parsed.report.log_tail,
+            eval_warnings: parsed.report.eval_warnings,
+            reported_ms: parsed.report.reported_ms.unwrap_or(now_ms),
+        };
+        let policy = parsed.policy.unwrap_or_default();
+        let fingerprint = compute_failure_fingerprint(&report)
+            .map_err(|diagnostic| Response::error(400, &diagnostic.code, diagnostic.message))?;
+        let decision = plan_remediation(&policy, &report, &parsed.history, now_ms)
+            .map_err(|diagnostic| Response::error(400, &diagnostic.code, diagnostic.message))?;
+        Ok(Response::new(
+            200,
+            json!({
+                "fingerprint": fingerprint,
+                "decision": decision,
+            }),
+        ))
+    }
+}
+
+fn required_token_action(method: &str, path: &str) -> ApiTokenAction {
+    if method == "GET" {
+        return ApiTokenAction::ReadFleet;
+    }
+    let trimmed = path.trim_end_matches('/');
+    if trimmed == "/v1/tokens" || trimmed.starts_with("/v1/tokens/") {
+        ApiTokenAction::ManageTokens
+    } else if trimmed.starts_with("/v1/approvals/") {
+        ApiTokenAction::ApprovePr
+    } else if trimmed == "/v1/claims" || trimmed.starts_with("/v1/claims/") {
+        ApiTokenAction::ManageClaims
+    } else if trimmed == "/v1/workload-identity/token" {
+        ApiTokenAction::ManageEffects
+    } else if trimmed == "/v1/remediate/plan" {
+        ApiTokenAction::ReadFleet
+    } else {
+        ApiTokenAction::AdminControl
+    }
+}
+
+fn redact_token_record(record: &ApiTokenRecord) -> Value {
+    json!({
+        "token_id": record.token_id,
+        "label": record.label,
+        "owner": record.owner,
+        "role": record.role,
+        "allowed_repos": record.allowed_repos,
+        "created_ms": record.created_ms,
+        "expires_ms": record.expires_ms,
+        "revoked_at_ms": record.revoked_at_ms,
+    })
+}
+
+fn workload_identity_error(error: &str) -> Response {
+    let code = error_code(error);
+    let status = match code {
+        Some(
+            "workload_identity_audience"
+            | "workload_identity_pr_denied"
+            | "workload_identity_revoked"
+            | "workload_identity_revocation_untrusted",
+        ) => 403,
+        Some(other) if other.starts_with("workload_identity_") => 400,
+        _ => 500,
+    };
+    Response::error(status, code.unwrap_or("workload_identity"), error)
+}
+
+fn pr_approval_diagnostic_error(diagnostic: Diagnostic) -> Response {
+    let status = match diagnostic.code.as_str() {
+        "fleet_pr_approval_forbidden" => 403,
+        "fleet_pr_approval_already_decided" | "fleet_pr_approval_candidate_mismatch" => 409,
+        _ => 400,
+    };
+    Response::error(status, &diagnostic.code, diagnostic.message)
 }
 
 fn claim_response(outcome: ClaimOutcome) -> Response {

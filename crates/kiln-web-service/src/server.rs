@@ -1112,6 +1112,11 @@ fn route(
         Err(response) => return response,
     };
     if request.method == "GET"
+        && (request.target == "/badges" || request.target.starts_with("/badges/"))
+    {
+        return badge_response_for_target(&request.target, context);
+    }
+    if request.method == "GET"
         && (request.target.starts_with("/feeds.xml")
             || request.target.starts_with("/feeds.rss")
             || request.target.starts_with("/feeds.opml")
@@ -1714,6 +1719,20 @@ fn route(
     } else {
         error_response(405, "method_denied")
     }
+}
+
+fn badge_response_for_target(target: &str, context: &Context<'_>) -> ApiResponse {
+    let Some((owner, repo, branch)) = crate::badges::parse_badge_target(target) else {
+        return error_response(404, "not_found");
+    };
+    let ci = context
+        .engine
+        .lock()
+        .ok()
+        .map(|engine| engine.code_review_ci())
+        .unwrap_or_default();
+    let status = crate::badges::status_from_ci_facts(&owner, &repo, &ci);
+    crate::badges::badge_response(&owner, &repo, branch.as_deref(), status)
 }
 
 mod static_assets {

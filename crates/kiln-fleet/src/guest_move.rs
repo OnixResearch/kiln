@@ -899,6 +899,7 @@ mod tests {
                 path: path.into(),
                 query: None,
                 body: body.to_vec(),
+                authorization: None,
             },
             1_000,
         )

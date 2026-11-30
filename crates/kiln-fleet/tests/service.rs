@@ -62,6 +62,7 @@ fn request(method: &str, target: &str, body: Option<Value>) -> Request {
         body: body
             .map(|body| body.to_string().into_bytes())
             .unwrap_or_default(),
+        authorization: None,
     }
 }
 
@@ -815,6 +816,13 @@ fn mcp_tools_call_the_api() -> TestResult {
             "kiln_cordon",
             "kiln_uncordon",
             "kiln_reconcile_plan",
+            "kiln_id_token",
+            "kiln_tokens",
+            "kiln_token_create",
+            "kiln_token_revoke",
+            "kiln_approvals",
+            "kiln_approve_pr",
+            "kiln_remediate_plan",
         ]
     );
     assert!(

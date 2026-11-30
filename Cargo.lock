@@ -3555,6 +3555,8 @@ dependencies = [
  "bounded-observability-core",
  "bounded-observability-identity",
  "durable-file-publication",
+ "ed25519-dalek 2.2.0",
+ "getrandom 0.3.4",
  "host-control-core",
  "kiln-adapter-basalt",
  "kiln-adapter-herdr",
@@ -3568,6 +3570,7 @@ dependencies = [
  "signal-hook",
  "socket2",
  "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]

@@ -16,6 +16,7 @@ pub mod implementation;
 pub mod interchange;
 pub mod inventory;
 pub mod monorepo;
+pub mod nix_ci;
 pub mod operations;
 pub mod paths;
 pub mod preview;

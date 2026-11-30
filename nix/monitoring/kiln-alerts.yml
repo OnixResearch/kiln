@@ -1,0 +1,78 @@
+groups:
+  - name: kiln-fleet-and-factory
+    rules:
+      - alert: KilnFleetDown
+        expr: up{job="kiln-fleet"} == 0 or absent(kiln_fleet_state_version)
+        for: 2m
+        labels:
+          severity: critical
+          component: kiln-fleet
+        annotations:
+          summary: "kiln-fleet coordinator is unreachable or down"
+          description: "Prometheus cannot scrape kiln-fleet (up == 0 or kiln_fleet_state_version absent for 2m). Claim acquisition, cordon/FDB checks, and machine drift reporting are impaired."
+
+      - alert: KilnMachineDegraded
+        expr: kiln_fleet_machine_degraded{status="true"} == 1
+        for: 3m
+        labels:
+          severity: critical
+          component: machine-health
+        annotations:
+          summary: "Managed host {{ $labels.machine }} is marked Degraded"
+          description: "Host {{ $labels.machine }} has reported Degraded=true (reason={{ $labels.reason }}) for 3m. Uncordon and reconciliation are halted until remediated."
+
+      - alert: KilnMachineDriftStuck
+        expr: kiln_fleet_machine_drift_state{state="drifted"} == 1 and changes(kiln_fleet_machine_observed_generation[30m]) == 0
+        for: 30m
+        labels:
+          severity: warning
+          component: reconciler
+        annotations:
+          summary: "Managed host {{ $labels.machine }} drift has not converged for 30m"
+          description: "Host {{ $labels.machine }} remains in state=drifted with no observed generation progress for 30m."
+
+      - alert: KilnDeployGuardReverted
+        expr: increase(kiln_deploy_guard_reverts_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: deploy-guard
+        annotations:
+          summary: "Host-side deploy-guard triggered an automatic generation rollback on {{ $labels.host }}"
+          description: "kiln-deploy-guard-revert executed {{ $value }} time(s) in the last 15m on {{ $labels.host }} because post-switch confirmation never arrived within the dead-man's-switch window."
+
+      - alert: KilnClaimLeaseExpiringWithoutRenewal
+        expr: kiln_fleet_claims_expiring_15m > 0 and kiln_fleet_sessions_stale > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: claims
+        annotations:
+          summary: "Active Kiln claim lease(s) expiring within 15m while observed sessions are stale"
+          description: "{{ $value }} claim(s) are expiring within 15m alongside stale observed sessions (kiln_fleet_sessions_stale > 0), indicating an agent may have stalled without renewing or releasing its claim."
+
+      - alert: KilnRemediationEscalationSpike
+        expr: increase(kiln_remediation_escalations_total[15m]) >= 3
+        for: 5m
+        labels:
+          severity: warning
+          component: remediation
+        annotations:
+          summary: "Spike in Kiln remediation escalations on {{ $labels.machine }}"
+          description: "Remediation loop escalated {{ $value }} times in 15m (reason={{ $labels.reason }}), indicating repeated auto-repair failure requiring operator intervention."
+
+      - alert: KilnBuildReuseCacheMissSpike
+        expr: |
+          (
+            sum(rate(kiln_build_cache_misses_total[15m]))
+            /
+            clamp_min(sum(rate(kiln_build_cache_lookups_total[15m])), 1)
+          ) > 0.5
+          and sum(rate(kiln_build_cache_lookups_total[15m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+          component: build-cache
+        annotations:
+          summary: "Kiln build-reuse cache miss ratio exceeded 50% over 15m"
+          description: "More than half of Nix/Kiln build cache lookups missed over the last 15m (ratio={{ $value | humanizePercentage }}). Verify Harmonia signing, post-build-hook uploads, and substituter reachability."

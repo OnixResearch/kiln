@@ -28,3 +28,4 @@ pub mod server;
 pub mod store;
 pub mod swarm;
 pub mod telemetry;
+pub mod workload_identity;

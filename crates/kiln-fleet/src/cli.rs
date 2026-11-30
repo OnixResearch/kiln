@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::api::Service;
-use crate::client::{ApiClient, SERVER_ENVIRONMENT};
+use crate::client::{ApiClient, SERVER_ENVIRONMENT, TOKEN_ENVIRONMENT, discover_server_from_cwd};
 use crate::config::{CONSOLE_URL_ENVIRONMENT, FleetConfig, validate_console_url};
 use crate::dispatch::Dispatcher;
 use crate::mcp::McpServer;
@@ -27,7 +27,12 @@ pub const USAGE: &str = "usage:
   kiln-fleet hold --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N] [--server URL] -- <command> [args...]
   kiln-fleet renew --claim ID --fence N [--lease-minutes N]
   kiln-fleet release --claim ID --fence N [--note TEXT]
-  kiln-fleet claims | work | attempts | decisions | snapshot | drift | budgets | finalizers | reconcile-plan
+  kiln-fleet claims | work | attempts | decisions | snapshot | drift | budgets | finalizers | reconcile-plan | tokens | approvals
+  kiln-fleet id-token --audience AUD --repo OWNER/REPO --rev REV --branch BRANCH --candidate ID [--format oidc_jwt|ucan] [--ttl SECS] [--actor NAME] [--fence N] [--attempt ID] [--pr] [--cap WITH=CAN]... [--server URL]
+  kiln-fleet token-create --label LABEL --owner OWNER [--role admin|repo_writer|pr_author|read_only] [--repo PATTERN]... [--ttl-secs SECS] [--server URL]
+  kiln-fleet token-revoke TOKEN_ID [--server URL]
+  kiln-fleet approve APPROVAL_ID --candidate ID [--reject] [--reason TEXT] [--repo OWNER/REPO] [--pr NUM] [--rev REV] [--author NAME] [--association ASSOC] [--server URL]
+  kiln-fleet remediate-plan --repo OWNER/REPO --branch BRANCH --rev REV --candidate ID --summary TEXT [--attr NIX_ATTR] [--drv DRV_PATH] [--host HOST --failed-check NAME] [--gate NAME] [--log-tail TEXT] [--server URL]
   kiln-fleet status [--format json|waybar|tmux] [--server URL]
   kiln-fleet watch [--interval SECONDS] [--iterations N] [--server URL]
   kiln-fleet events [--since RV] [--wait-ms MS] [--server URL]
@@ -38,9 +43,18 @@ pub const USAGE: &str = "usage:
   kiln-fleet answer --decision ID --text TEXT
   kiln-fleet cancel --attempt ID --reason TEXT
   kiln-fleet swarm list | status | create | spawn | member-state | post | read | verdict | watchdog | failover | graph ...
-client commands take --server URL (default $KILN_FLEET_SERVER)";
+client commands take --server URL (default $KILN_FLEET_SERVER, git config kiln.url, or hosts.toml; Bearer token from $KILN_FLEET_TOKEN or hosts.toml)";
 
+#[derive(Debug, PartialEq, Eq)]
 struct Usage(String);
+
+#[derive(Debug, PartialEq)]
+struct ParsedRequest {
+    server: Option<String>,
+    method: &'static str,
+    path: String,
+    body: Option<Value>,
+}
 
 type Flags = BTreeMap<String, String>;
 
@@ -90,6 +104,13 @@ pub fn main_with(arguments: &[String]) -> i32 {
         "claims" | "work" | "attempts" | "decisions" | "snapshot" | "finalizers" => {
             flags(rest, &[], &["--server"]).and_then(|flags| call(&flags, "GET", format!("/v1/{command}"), None))
         }
+        "tokens" => parse_tokens(rest).and_then(execute_parsed),
+        "approvals" => parse_approvals(rest).and_then(execute_parsed),
+        "id-token" => parse_id_token(rest).and_then(execute_parsed),
+        "token-create" => parse_token_create(rest).and_then(execute_parsed),
+        "token-revoke" => parse_token_revoke(rest).and_then(execute_parsed),
+        "approve" => parse_approve(rest).and_then(execute_parsed),
+        "remediate-plan" => parse_remediate_plan(rest).and_then(execute_parsed),
         "drift" => flags(rest, &[], &["--server"])
             .and_then(|flags| call(&flags, "GET", "/v1/machines/drift".to_owned(), None)),
         "budgets" => flags(rest, &[], &["--server"])
@@ -646,17 +667,426 @@ fn optional_bool(flags: &Flags, name: &str) -> Result<bool, Usage> {
     }
 }
 
-fn server(flags: &Flags) -> Result<ApiClient, Usage> {
-    let server = flags
-        .get("--server")
-        .cloned()
-        .or_else(|| std::env::var(SERVER_ENVIRONMENT).ok())
-        .ok_or_else(|| Usage(format!("--server or {SERVER_ENVIRONMENT} is required")))?;
-    ApiClient::new(&server).map_err(Usage)
+fn safe_path_id(value: &str, label: &str) -> Result<String, Usage> {
+    if !value.is_empty()
+        && value.len() <= 128
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        Ok(value.to_owned())
+    } else {
+        Err(Usage(format!("{label} must be a valid path identifier")))
+    }
 }
 
-fn call(flags: &Flags, method: &str, path: String, body: Option<Value>) -> Result<i32, Usage> {
-    let client = server(flags)?;
+fn parse_tokens(arguments: &[String]) -> Result<ParsedRequest, Usage> {
+    let parsed = flags(arguments, &[], &["--server"])?;
+    Ok(ParsedRequest {
+        server: parsed.get("--server").cloned(),
+        method: "GET",
+        path: "/v1/tokens".to_owned(),
+        body: None,
+    })
+}
+
+fn parse_approvals(arguments: &[String]) -> Result<ParsedRequest, Usage> {
+    let parsed = flags(arguments, &[], &["--server"])?;
+    Ok(ParsedRequest {
+        server: parsed.get("--server").cloned(),
+        method: "GET",
+        path: "/v1/approvals".to_owned(),
+        body: None,
+    })
+}
+
+fn parse_id_token(arguments: &[String]) -> Result<ParsedRequest, Usage> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--audience",
+        "--repo",
+        "--rev",
+        "--branch",
+        "--candidate",
+        "--format",
+        "--ttl",
+        "--actor",
+        "--fence",
+        "--attempt",
+        "--server",
+    ];
+    let mut parsed = Flags::new();
+    let mut is_pull_request = false;
+    let mut capabilities = Vec::new();
+    let mut iterator = arguments.iter();
+    while let Some(arg) = iterator.next() {
+        match arg.as_str() {
+            "--pr" => {
+                if is_pull_request {
+                    return Err(Usage("--pr is repeated".into()));
+                }
+                is_pull_request = true;
+            }
+            "--cap" => {
+                let raw = iterator
+                    .next()
+                    .ok_or_else(|| Usage("--cap needs a WITH=CAN value".into()))?;
+                let Some((with, can)) = raw.split_once('=') else {
+                    return Err(Usage("--cap must be formatted as WITH=CAN".into()));
+                };
+                if with.trim().is_empty() || can.trim().is_empty() {
+                    return Err(Usage("--cap must have non-empty WITH and CAN".into()));
+                }
+                capabilities.push(json!({ "with": with, "can": can }));
+            }
+            name if VALUE_FLAGS.contains(&name) => {
+                let value = iterator
+                    .next()
+                    .ok_or_else(|| Usage(format!("{name} needs a value")))?;
+                if parsed.insert(name.to_owned(), value.clone()).is_some() {
+                    return Err(Usage(format!("{name} is repeated")));
+                }
+            }
+            other => return Err(Usage(format!("unknown argument {other}"))),
+        }
+    }
+    let audience = required(&parsed, "--audience")?;
+    let repository = required(&parsed, "--repo")?;
+    let revision = required(&parsed, "--rev")?;
+    let branch = required(&parsed, "--branch")?;
+    let candidate_id = required(&parsed, "--candidate")?;
+    let format = parsed.get("--format").map_or("oidc_jwt", String::as_str);
+    if !matches!(format, "oidc_jwt" | "ucan") {
+        return Err(Usage("--format must be oidc_jwt or ucan".into()));
+    }
+    let ttl = if parsed.contains_key("--ttl") {
+        Some(number(&parsed, "--ttl")?)
+    } else {
+        None
+    };
+    let fence = if parsed.contains_key("--fence") {
+        Some(number(&parsed, "--fence")?)
+    } else {
+        None
+    };
+    let mut body = json!({
+        "audience": audience,
+        "format": format,
+        "repository": repository,
+        "revision": revision,
+        "branch": branch,
+        "candidate_id": candidate_id,
+        "is_pull_request": is_pull_request,
+    });
+    if let Some(object) = body.as_object_mut() {
+        if let Some(actor) = parsed.get("--actor") {
+            object.insert("actor".into(), json!(actor));
+        }
+        if let Some(attempt) = parsed.get("--attempt") {
+            object.insert("attempt_id".into(), json!(attempt));
+        }
+        if let Some(fence_value) = fence {
+            object.insert("fence".into(), json!(fence_value));
+        }
+        if let Some(ttl_secs) = ttl {
+            object.insert("requested_ttl_secs".into(), json!(ttl_secs));
+        }
+        if !capabilities.is_empty() {
+            object.insert("requested_capabilities".into(), json!(capabilities));
+        }
+    }
+    Ok(ParsedRequest {
+        server: parsed.get("--server").cloned(),
+        method: "POST",
+        path: "/v1/workload-identity/token".to_owned(),
+        body: Some(body),
+    })
+}
+
+fn parse_token_create(arguments: &[String]) -> Result<ParsedRequest, Usage> {
+    const VALUE_FLAGS: &[&str] = &["--label", "--owner", "--role", "--ttl-secs", "--server"];
+    let mut parsed = Flags::new();
+    let mut allowed_repos = Vec::new();
+    let mut iterator = arguments.iter();
+    while let Some(arg) = iterator.next() {
+        match arg.as_str() {
+            "--repo" => {
+                let value = iterator
+                    .next()
+                    .ok_or_else(|| Usage("--repo needs a value".into()))?;
+                allowed_repos.push(value.clone());
+            }
+            name if VALUE_FLAGS.contains(&name) => {
+                let value = iterator
+                    .next()
+                    .ok_or_else(|| Usage(format!("{name} needs a value")))?;
+                if parsed.insert(name.to_owned(), value.clone()).is_some() {
+                    return Err(Usage(format!("{name} is repeated")));
+                }
+            }
+            other => return Err(Usage(format!("unknown argument {other}"))),
+        }
+    }
+    let label = required(&parsed, "--label")?;
+    let owner = required(&parsed, "--owner")?;
+    let role = parsed.get("--role").map_or("read_only", String::as_str);
+    if !matches!(role, "admin" | "repo_writer" | "pr_author" | "read_only") {
+        return Err(Usage(
+            "--role must be admin, repo_writer, pr_author, or read_only".into(),
+        ));
+    }
+    let ttl_secs = if parsed.contains_key("--ttl-secs") {
+        Some(number(&parsed, "--ttl-secs")?)
+    } else {
+        None
+    };
+    let mut body = json!({
+        "label": label,
+        "owner": owner,
+        "role": role,
+        "allowed_repos": allowed_repos,
+    });
+    if let (Some(ttl), Some(object)) = (ttl_secs, body.as_object_mut()) {
+        object.insert("ttl_secs".into(), json!(ttl));
+    }
+    Ok(ParsedRequest {
+        server: parsed.get("--server").cloned(),
+        method: "POST",
+        path: "/v1/tokens".to_owned(),
+        body: Some(body),
+    })
+}
+
+fn parse_token_revoke(arguments: &[String]) -> Result<ParsedRequest, Usage> {
+    let mut token_id: Option<String> = None;
+    let mut cli_server: Option<String> = None;
+    let mut iterator = arguments.iter();
+    while let Some(arg) = iterator.next() {
+        if arg == "--server" {
+            let value = iterator
+                .next()
+                .ok_or_else(|| Usage("--server needs a value".into()))?;
+            if cli_server.replace(value.clone()).is_some() {
+                return Err(Usage("--server is repeated".into()));
+            }
+        } else if arg.starts_with("--") {
+            return Err(Usage(format!("unknown argument {arg}")));
+        } else if token_id.replace(arg.clone()).is_some() {
+            return Err(Usage(format!("unexpected extra argument {arg}")));
+        }
+    }
+    let id = token_id.ok_or_else(|| Usage("token-revoke requires <token-id>".into()))?;
+    let id = safe_path_id(&id, "<token-id>")?;
+    Ok(ParsedRequest {
+        server: cli_server,
+        method: "POST",
+        path: format!("/v1/tokens/{id}/revoke"),
+        body: Some(json!({})),
+    })
+}
+
+fn parse_approve(arguments: &[String]) -> Result<ParsedRequest, Usage> {
+    const VALUE_FLAGS: &[&str] = &[
+        "--candidate",
+        "--reason",
+        "--repo",
+        "--pr",
+        "--rev",
+        "--author",
+        "--association",
+        "--server",
+    ];
+    let mut approval_id: Option<String> = None;
+    let mut parsed = Flags::new();
+    let mut reject = false;
+    let mut iterator = arguments.iter();
+    while let Some(arg) = iterator.next() {
+        match arg.as_str() {
+            "--reject" => {
+                if reject {
+                    return Err(Usage("--reject is repeated".into()));
+                }
+                reject = true;
+            }
+            name if VALUE_FLAGS.contains(&name) => {
+                let value = iterator
+                    .next()
+                    .ok_or_else(|| Usage(format!("{name} needs a value")))?;
+                if parsed.insert(name.to_owned(), value.clone()).is_some() {
+                    return Err(Usage(format!("{name} is repeated")));
+                }
+            }
+            other if other.starts_with("--") => {
+                return Err(Usage(format!("unknown argument {other}")));
+            }
+            positional => {
+                if approval_id.replace(positional.to_owned()).is_some() {
+                    return Err(Usage(format!("unexpected extra argument {positional}")));
+                }
+            }
+        }
+    }
+    let id = approval_id.ok_or_else(|| Usage("approve requires <approval-id>".into()))?;
+    let id = safe_path_id(&id, "<approval-id>")?;
+    let candidate = required(&parsed, "--candidate")?;
+    let pr_number = if parsed.contains_key("--pr") {
+        Some(number(&parsed, "--pr")?)
+    } else {
+        None
+    };
+    if let Some(association) = parsed.get("--association").map(String::as_str)
+        && !matches!(
+            association,
+            "owner" | "member" | "collaborator" | "contributor" | "first_time_contributor" | "none"
+        )
+    {
+        return Err(Usage(
+            "--association must be owner, member, collaborator, contributor, first_time_contributor, or none"
+                .into(),
+        ));
+    }
+    let mut body = json!({
+        "expected_candidate_id": candidate,
+        "candidate_id": candidate,
+        "approve": !reject,
+    });
+    if let Some(object) = body.as_object_mut() {
+        if let Some(reason) = parsed.get("--reason") {
+            object.insert("reason".into(), json!(reason));
+        }
+        if let Some(repo) = parsed.get("--repo") {
+            object.insert("repository".into(), json!(repo));
+        }
+        if let Some(pr_num) = pr_number {
+            object.insert("pull_request_number".into(), json!(pr_num));
+        }
+        if let Some(rev) = parsed.get("--rev") {
+            object.insert("revision".into(), json!(rev));
+        }
+        if let Some(author) = parsed.get("--author") {
+            object.insert("author".into(), json!(author));
+        }
+        if let Some(association) = parsed.get("--association") {
+            object.insert("association".into(), json!(association));
+        }
+    }
+    Ok(ParsedRequest {
+        server: parsed.get("--server").cloned(),
+        method: "POST",
+        path: format!("/v1/approvals/{id}/approve"),
+        body: Some(body),
+    })
+}
+
+fn parse_remediate_plan(arguments: &[String]) -> Result<ParsedRequest, Usage> {
+    let parsed = flags(
+        arguments,
+        &["--repo", "--branch", "--rev", "--candidate", "--summary"],
+        &[
+            "--attr",
+            "--drv",
+            "--host",
+            "--failed-check",
+            "--gate",
+            "--log-tail",
+            "--server",
+        ],
+    )?;
+    let has_nix_build = parsed.contains_key("--attr") || parsed.contains_key("--drv");
+    let has_deploy = parsed.contains_key("--host") || parsed.contains_key("--failed-check");
+    let has_gate = parsed.contains_key("--gate");
+    let source_kinds = usize::from(has_nix_build) + usize::from(has_deploy) + usize::from(has_gate);
+    if source_kinds > 1 {
+        return Err(Usage(
+            "specify only one failure source: --attr, --host/--failed-check, or --gate".into(),
+        ));
+    }
+    let source = if has_nix_build {
+        let attr_path = required(&parsed, "--attr")?;
+        json!({
+            "kind": "nix_build",
+            "attr_path": attr_path,
+            "drv_path": parsed.get("--drv"),
+        })
+    } else if has_deploy {
+        let host = required(&parsed, "--host")?;
+        let failed_check = required(&parsed, "--failed-check")?;
+        json!({
+            "kind": "deploy_guard_degraded",
+            "host": host,
+            "failed_check": failed_check,
+        })
+    } else if has_gate {
+        json!({
+            "kind": "check_gate",
+            "gate_name": required(&parsed, "--gate")?,
+        })
+    } else {
+        json!({ "kind": "nix_eval" })
+    };
+    let mut report = json!({
+        "repository": required(&parsed, "--repo")?,
+        "branch": required(&parsed, "--branch")?,
+        "revision": required(&parsed, "--rev")?,
+        "candidate_id": required(&parsed, "--candidate")?,
+        "source": source,
+        "error_summary": required(&parsed, "--summary")?,
+    });
+    if let (Some(log_tail), Some(object)) = (parsed.get("--log-tail"), report.as_object_mut()) {
+        object.insert("log_tail".into(), json!(log_tail));
+    }
+    Ok(ParsedRequest {
+        server: parsed.get("--server").cloned(),
+        method: "POST",
+        path: "/v1/remediate/plan".to_owned(),
+        body: Some(json!({ "report": report })),
+    })
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn resolve_client(cli_server: Option<&str>) -> Result<ApiClient, Usage> {
+    if let Some(explicit) = cli_server {
+        let client = ApiClient::new(explicit).map_err(Usage)?;
+        let token = discover_server_from_cwd(Some(explicit))
+            .and_then(|resolved| resolved.token)
+            .or_else(|| non_empty_env(TOKEN_ENVIRONMENT));
+        return Ok(client.with_bearer_token(token));
+    }
+    if let Some(resolved) = discover_server_from_cwd(None) {
+        let token = resolved.token.or_else(|| non_empty_env(TOKEN_ENVIRONMENT));
+        return Ok(ApiClient::new(&resolved.url)
+            .map_err(Usage)?
+            .with_bearer_token(token));
+    }
+    let fallback = non_empty_env(SERVER_ENVIRONMENT).ok_or_else(|| {
+        Usage(format!(
+            "--server, {SERVER_ENVIRONMENT}, git config kiln.url, or hosts.toml is required"
+        ))
+    })?;
+    let token = non_empty_env(TOKEN_ENVIRONMENT);
+    Ok(ApiClient::new(&fallback)
+        .map_err(Usage)?
+        .with_bearer_token(token))
+}
+
+fn server(flags: &Flags) -> Result<ApiClient, Usage> {
+    resolve_client(flags.get("--server").map(String::as_str))
+}
+
+fn call_with_server(
+    cli_server: Option<&str>,
+    method: &str,
+    path: String,
+    body: Option<Value>,
+) -> Result<i32, Usage> {
+    let client = resolve_client(cli_server)?;
     Ok(match client.request(method, &path, body.as_ref()) {
         Ok((status, value)) if (200..300).contains(&status) => {
             println!("{value}");
@@ -665,6 +1095,24 @@ fn call(flags: &Flags, method: &str, path: String, body: Option<Value>) -> Resul
         Ok((status, value)) => refused(&json!({ "status": status, "response": value })),
         Err(error) => refused(&json!({ "error": error })),
     })
+}
+
+fn execute_parsed(request: ParsedRequest) -> Result<i32, Usage> {
+    call_with_server(
+        request.server.as_deref(),
+        request.method,
+        request.path,
+        request.body,
+    )
+}
+
+fn call(flags: &Flags, method: &str, path: String, body: Option<Value>) -> Result<i32, Usage> {
+    call_with_server(
+        flags.get("--server").map(String::as_str),
+        method,
+        path,
+        body,
+    )
 }
 
 fn endpoint(client: &ApiClient, path: &str) -> Result<Value, String> {
@@ -1098,4 +1546,471 @@ fn serve_with_console_url(
         let _ = handle.join();
     }
     Err("the service threads stopped".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn usage_documents_all_new_subcommands() {
+        for subcommand in [
+            "id-token",
+            "tokens",
+            "token-create",
+            "token-revoke",
+            "approvals",
+            "approve",
+            "remediate-plan",
+            "hosts.toml",
+            "KILN_FLEET_TOKEN",
+        ] {
+            assert!(USAGE.contains(subcommand), "USAGE missing {subcommand}");
+        }
+    }
+
+    #[test]
+    fn parses_id_token_oidc_and_ucan_and_rejects_invalid_inputs() {
+        let oidc = parse_id_token(&args(&[
+            "--audience",
+            "kiln-deploy",
+            "--repo",
+            "OnixResearch/kiln",
+            "--rev",
+            "abcdef0123456789",
+            "--branch",
+            "main",
+            "--candidate",
+            "cand-1",
+            "--server",
+            "http://127.0.0.1:8095",
+        ]));
+        assert_eq!(
+            oidc,
+            Ok(ParsedRequest {
+                server: Some("http://127.0.0.1:8095".to_owned()),
+                method: "POST",
+                path: "/v1/workload-identity/token".to_owned(),
+                body: Some(json!({
+                    "audience": "kiln-deploy",
+                    "format": "oidc_jwt",
+                    "repository": "OnixResearch/kiln",
+                    "revision": "abcdef0123456789",
+                    "branch": "main",
+                    "candidate_id": "cand-1",
+                    "is_pull_request": false,
+                })),
+            })
+        );
+
+        let ucan = parse_id_token(&args(&[
+            "--audience",
+            "aws",
+            "--repo",
+            "OnixResearch/kiln",
+            "--rev",
+            "1234567890",
+            "--branch",
+            "pr/42",
+            "--candidate",
+            "cand-2",
+            "--format",
+            "ucan",
+            "--ttl",
+            "120",
+            "--actor",
+            "agent-1",
+            "--fence",
+            "7",
+            "--attempt",
+            "att-9",
+            "--pr",
+            "--cap",
+            "repo:OnixResearch/kiln=deploy:write",
+        ]));
+        assert_eq!(
+            ucan,
+            Ok(ParsedRequest {
+                server: None,
+                method: "POST",
+                path: "/v1/workload-identity/token".to_owned(),
+                body: Some(json!({
+                    "audience": "aws",
+                    "format": "ucan",
+                    "repository": "OnixResearch/kiln",
+                    "revision": "1234567890",
+                    "branch": "pr/42",
+                    "candidate_id": "cand-2",
+                    "is_pull_request": true,
+                    "actor": "agent-1",
+                    "attempt_id": "att-9",
+                    "fence": 7,
+                    "requested_ttl_secs": 120,
+                    "requested_capabilities": [
+                        { "with": "repo:OnixResearch/kiln", "can": "deploy:write" }
+                    ],
+                })),
+            })
+        );
+
+        assert!(parse_id_token(&args(&["--audience", "aws"])).is_err());
+        assert!(
+            parse_id_token(&args(&[
+                "--audience",
+                "aws",
+                "--repo",
+                "a/b",
+                "--rev",
+                "r",
+                "--branch",
+                "main",
+                "--candidate",
+                "c",
+                "--format",
+                "saml",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_id_token(&args(&[
+                "--audience",
+                "aws",
+                "--repo",
+                "a/b",
+                "--rev",
+                "r",
+                "--branch",
+                "main",
+                "--candidate",
+                "c",
+                "--pr",
+                "--pr",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_id_token(&args(&[
+                "--audience",
+                "aws",
+                "--repo",
+                "a/b",
+                "--rev",
+                "r",
+                "--branch",
+                "main",
+                "--candidate",
+                "c",
+                "--cap",
+                "missing-equals",
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_tokens_token_create_and_token_revoke() {
+        assert_eq!(
+            parse_tokens(&args(&["--server", "http://127.0.0.1:8095"])),
+            Ok(ParsedRequest {
+                server: Some("http://127.0.0.1:8095".to_owned()),
+                method: "GET",
+                path: "/v1/tokens".to_owned(),
+                body: None,
+            })
+        );
+        assert!(parse_tokens(&args(&["--bogus", "1"])).is_err());
+
+        let created = parse_token_create(&args(&[
+            "--label",
+            "ci-bot",
+            "--owner",
+            "britton",
+            "--role",
+            "repo_writer",
+            "--repo",
+            "OnixResearch/*",
+            "--repo",
+            "brittonr/nix-redox",
+            "--ttl-secs",
+            "3600",
+        ]));
+        assert_eq!(
+            created,
+            Ok(ParsedRequest {
+                server: None,
+                method: "POST",
+                path: "/v1/tokens".to_owned(),
+                body: Some(json!({
+                    "label": "ci-bot",
+                    "owner": "britton",
+                    "role": "repo_writer",
+                    "allowed_repos": ["OnixResearch/*", "brittonr/nix-redox"],
+                    "ttl_secs": 3600,
+                })),
+            })
+        );
+        assert!(
+            parse_token_create(&args(&[
+                "--label",
+                "ci-bot",
+                "--owner",
+                "britton",
+                "--role",
+                "superuser",
+            ]))
+            .is_err()
+        );
+        assert!(parse_token_create(&args(&["--label", "only-label"])).is_err());
+
+        let tok_id = "a".repeat(64);
+        assert_eq!(
+            parse_token_revoke(&args(&[&tok_id, "--server", "http://127.0.0.1:8095"])),
+            Ok(ParsedRequest {
+                server: Some("http://127.0.0.1:8095".to_owned()),
+                method: "POST",
+                path: format!("/v1/tokens/{tok_id}/revoke"),
+                body: Some(json!({})),
+            })
+        );
+        assert!(parse_token_revoke(&args(&[])).is_err());
+        assert!(parse_token_revoke(&args(&["../etc"])).is_err());
+        assert!(parse_token_revoke(&args(&["tok-1", "tok-2"])).is_err());
+    }
+
+    #[test]
+    fn parses_approvals_and_approve_commands() {
+        assert_eq!(
+            parse_approvals(&args(&[])),
+            Ok(ParsedRequest {
+                server: None,
+                method: "GET",
+                path: "/v1/approvals".to_owned(),
+                body: None,
+            })
+        );
+
+        let approved = parse_approve(&args(&[
+            "pr-42",
+            "--candidate",
+            "cand-42",
+            "--reason",
+            "reviewed diff",
+            "--repo",
+            "OnixResearch/kiln",
+            "--pr",
+            "42",
+            "--rev",
+            "deadbeef",
+            "--author",
+            "external-dev",
+        ]));
+        assert_eq!(
+            approved,
+            Ok(ParsedRequest {
+                server: None,
+                method: "POST",
+                path: "/v1/approvals/pr-42/approve".to_owned(),
+                body: Some(json!({
+                    "expected_candidate_id": "cand-42",
+                    "candidate_id": "cand-42",
+                    "approve": true,
+                    "reason": "reviewed diff",
+                    "repository": "OnixResearch/kiln",
+                    "pull_request_number": 42,
+                    "revision": "deadbeef",
+                    "author": "external-dev",
+                })),
+            })
+        );
+
+        let rejected = parse_approve(&args(&[
+            "pr-42",
+            "--candidate",
+            "cand-42",
+            "--reject",
+            "--reason",
+            "needs tests",
+        ]));
+        assert_eq!(
+            rejected,
+            Ok(ParsedRequest {
+                server: None,
+                method: "POST",
+                path: "/v1/approvals/pr-42/approve".to_owned(),
+                body: Some(json!({
+                    "expected_candidate_id": "cand-42",
+                    "candidate_id": "cand-42",
+                    "approve": false,
+                    "reason": "needs tests",
+                })),
+            })
+        );
+
+        assert!(parse_approve(&args(&["--candidate", "cand-1"])).is_err());
+        assert!(parse_approve(&args(&["pr-42"])).is_err());
+        assert!(parse_approve(&args(&["../bad", "--candidate", "cand-1"])).is_err());
+        assert!(
+            parse_approve(&args(&[
+                "pr-42",
+                "--candidate",
+                "cand-1",
+                "--reject",
+                "--reject",
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_remediate_plan_sources_and_rejects_conflicts() {
+        let nix_build = parse_remediate_plan(&args(&[
+            "--repo",
+            "OnixResearch/kiln",
+            "--branch",
+            "main",
+            "--rev",
+            "abc123",
+            "--candidate",
+            "cand-9",
+            "--summary",
+            "clippy failed",
+            "--attr",
+            "packages.x86_64-linux.kiln",
+        ]));
+        assert_eq!(
+            nix_build,
+            Ok(ParsedRequest {
+                server: None,
+                method: "POST",
+                path: "/v1/remediate/plan".to_owned(),
+                body: Some(json!({
+                    "report": {
+                        "repository": "OnixResearch/kiln",
+                        "branch": "main",
+                        "revision": "abc123",
+                        "candidate_id": "cand-9",
+                        "source": {
+                            "kind": "nix_build",
+                            "attr_path": "packages.x86_64-linux.kiln",
+                            "drv_path": null,
+                        },
+                        "error_summary": "clippy failed",
+                    }
+                })),
+            })
+        );
+
+        let deploy_guard = parse_remediate_plan(&args(&[
+            "--repo",
+            "OnixResearch/onix-core",
+            "--branch",
+            "main",
+            "--rev",
+            "def456",
+            "--candidate",
+            "cand-10",
+            "--summary",
+            "systemd unit degraded",
+            "--host",
+            "aspen1",
+            "--failed-check",
+            "kiln-fleet.service",
+        ]));
+        assert_eq!(
+            deploy_guard,
+            Ok(ParsedRequest {
+                server: None,
+                method: "POST",
+                path: "/v1/remediate/plan".to_owned(),
+                body: Some(json!({
+                    "report": {
+                        "repository": "OnixResearch/onix-core",
+                        "branch": "main",
+                        "revision": "def456",
+                        "candidate_id": "cand-10",
+                        "source": {
+                            "kind": "deploy_guard_degraded",
+                            "host": "aspen1",
+                            "failed_check": "kiln-fleet.service",
+                        },
+                        "error_summary": "systemd unit degraded",
+                    }
+                })),
+            })
+        );
+
+        let nix_eval = parse_remediate_plan(&args(&[
+            "--repo",
+            "OnixResearch/kiln",
+            "--branch",
+            "main",
+            "--rev",
+            "abc123",
+            "--candidate",
+            "cand-11",
+            "--summary",
+            "flake eval failed",
+        ]));
+        assert_eq!(
+            nix_eval,
+            Ok(ParsedRequest {
+                server: None,
+                method: "POST",
+                path: "/v1/remediate/plan".to_owned(),
+                body: Some(json!({
+                    "report": {
+                        "repository": "OnixResearch/kiln",
+                        "branch": "main",
+                        "revision": "abc123",
+                        "candidate_id": "cand-11",
+                        "source": { "kind": "nix_eval" },
+                        "error_summary": "flake eval failed",
+                    }
+                })),
+            })
+        );
+
+        assert!(
+            parse_remediate_plan(&args(&[
+                "--repo",
+                "OnixResearch/kiln",
+                "--branch",
+                "main",
+                "--rev",
+                "abc123",
+                "--candidate",
+                "cand-12",
+                "--summary",
+                "conflict",
+                "--attr",
+                "pkgs.foo",
+                "--host",
+                "aspen1",
+                "--failed-check",
+                "health",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_remediate_plan(&args(&[
+                "--repo",
+                "OnixResearch/kiln",
+                "--branch",
+                "main",
+                "--rev",
+                "abc123",
+                "--candidate",
+                "cand-13",
+                "--summary",
+                "missing check",
+                "--host",
+                "aspen1",
+            ]))
+            .is_err()
+        );
+    }
 }

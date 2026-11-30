@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod automation;
+pub mod badges;
 pub mod cache;
 pub mod cairn_authoring;
 pub mod cairn_workspace;

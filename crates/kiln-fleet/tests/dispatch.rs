@@ -396,6 +396,7 @@ fn move_route(
             } else {
                 body.to_string().into_bytes()
             },
+            authorization: None,
         },
         now(),
     )
@@ -1117,6 +1118,7 @@ impl Fleet {
             body: json!({ "fence": fence, "commit": commit })
                 .to_string()
                 .into_bytes(),
+            authorization: None,
         };
         self.service.route(machine, &request, now()).status
     }
@@ -1350,6 +1352,7 @@ fn work_without_interactive_agent_is_left_for_lattice() -> TestResult {
         path: "/v1/work".into(),
         query: None,
         body: Vec::new(),
+        authorization: None,
     };
     let listed = fleet.service.route(COORDINATOR, &request, now());
     assert_eq!(listed.status, 200);
@@ -1374,6 +1377,7 @@ fn work_without_interactive_agent_is_left_for_lattice() -> TestResult {
             path: "/v1/attempts".into(),
             query: None,
             body: Vec::new(),
+            authorization: None,
         },
         now(),
     );
@@ -1453,6 +1457,7 @@ fn enrolled_roster_reports_only_fresh_successful_herdr_counts() -> TestResult {
                 path: "/v1/machines".into(),
                 query: None,
                 body: Vec::new(),
+                authorization: None,
             },
             now_ms,
         );
@@ -1711,6 +1716,7 @@ fn drain_and_dispatch_pause_prevent_new_dispatches_and_pane_steering_works() -> 
                     body: body
                         .map(|value| value.to_string().into_bytes())
                         .unwrap_or_default(),
+                    authorization: None,
                 },
                 now(),
             )

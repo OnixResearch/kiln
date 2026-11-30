@@ -201,6 +201,7 @@ class FakeRunner:
         switch_rc: int = 0,
         smoke_rc: int = 0,
         rollback_rc: int = 0,
+        confirm_guard_rc: int = 0,
         on_build: object | None = None,
     ) -> None:
         self.build_rc = build_rc
@@ -209,6 +210,7 @@ class FakeRunner:
         self.switch_rc = switch_rc
         self.smoke_rc = smoke_rc
         self.rollback_rc = rollback_rc
+        self.confirm_guard_rc = confirm_guard_rc
         self.on_build = on_build
         self.calls: list[tuple[list[str], str | None]] = []
 
@@ -262,6 +264,13 @@ class FakeRunner:
                     self.smoke_rc,
                     stdout="ALL CHECKS PASSED\n" if self.smoke_rc == 0 else "",
                     stderr="" if self.smoke_rc == 0 else "smoke failed\n",
+                )
+            if "GUARD_CONFIRM_BIN=" in script:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    self.confirm_guard_rc,
+                    stdout="CONFIRMED kiln-deploy-guard\n" if self.confirm_guard_rc == 0 else "",
+                    stderr="" if self.confirm_guard_rc == 0 else "kiln-deploy-guard-confirm failed\n",
                 )
         raise AssertionError(f"unexpected command in FakeRunner: {cmd!r} input={input_text!r}")
 
@@ -807,6 +816,151 @@ class OnixDeployTests(unittest.TestCase):
                 # Must not have run nix build or switch, and MUST still release claim!
                 self.assertFalse(any(cmd[0] == "nix" for cmd, _ in runner.calls))
                 self.assertEqual(len(state.release_requests), 1)
+
+    def test_build_deploy_guard_confirm_script_optional_vs_required(self) -> None:
+        opt_script = onix_deploy.build_deploy_guard_confirm_script(require_guard=False)
+        req_script = onix_deploy.build_deploy_guard_confirm_script(require_guard=True)
+        self.assertIn("/run/current-system/sw/bin/kiln-deploy-guard-confirm", opt_script)
+        self.assertIn("SKIP kiln-deploy-guard-confirm not installed on host", opt_script)
+        self.assertIn("ERROR: kiln-deploy-guard-confirm not found", req_script)
+
+        # Execute generated scripts directly with an isolated PATH containing no kiln-deploy-guard-confirm
+        # (unless /run/current-system/sw/bin already has it on this host).
+        if not os.path.exists("/run/current-system/sw/bin/kiln-deploy-guard-confirm"):
+            with tempfile.TemporaryDirectory() as empty_bin:
+                env_empty = {"PATH": f"{empty_bin}:/run/current-system/sw/bin:/usr/bin:/bin"}
+                res_opt = subprocess.run(
+                    ["sh", "-s"], input=opt_script, text=True, capture_output=True, env=env_empty, check=False
+                )
+                self.assertEqual(res_opt.returncode, 0, res_opt.stderr)
+                self.assertIn("SKIP kiln-deploy-guard-confirm", res_opt.stdout)
+
+                res_req = subprocess.run(
+                    ["sh", "-s"], input=req_script, text=True, capture_output=True, env=env_empty, check=False
+                )
+                self.assertEqual(res_req.returncode, 1)
+                self.assertIn("not found", res_req.stderr)
+
+        # Positive execution when kiln-deploy-guard-confirm exists on PATH
+        with tempfile.TemporaryDirectory() as fake_bin:
+            marker = os.path.join(fake_bin, "confirmed.marker")
+            confirm_bin = os.path.join(fake_bin, "kiln-deploy-guard-confirm")
+            with open(confirm_bin, "w", encoding="utf-8") as handle:
+                handle.write(f"#!/bin/sh\nset -eu\n: > {marker!r}\necho CONFIRMED_OK\n")
+            os.chmod(confirm_bin, 0o755)
+            env_with_bin = {"PATH": f"{fake_bin}:/run/current-system/sw/bin:/usr/bin:/bin"}
+            res_ok = subprocess.run(
+                ["sh", "-s"], input=req_script, text=True, capture_output=True, env=env_with_bin, check=False
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertIn("CONFIRMED_OK", res_ok.stdout)
+            self.assertTrue(os.path.exists(marker))
+
+    def test_deploy_guard_auto_confirm_in_smoke_vs_read_only_smoke_only(self) -> None:
+        state = MockKilnState()
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner()
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                ["britton-desktop", "--repo", repo, "--backend", "raw", "--claims-url", srv.url],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 0, err.getvalue())
+            ssh_scripts = [inp or "" for cmd, inp in runner.calls if cmd[0] == "ssh"]
+            self.assertEqual(len(ssh_scripts), 3)
+            self.assertIn("kiln-deploy-guard-confirm", ssh_scripts[2])
+
+        # --smoke-only must stay read-only and NOT run kiln-deploy-guard-confirm
+        runner2 = FakeRunner()
+        out2, err2 = io.StringIO(), io.StringIO()
+        rc2 = onix_deploy.main(
+            ["britton-desktop", "--smoke-only"],
+            runner=runner2,
+            stdout=out2,
+            stderr=err2,
+            local_hostname="britton-desktop",
+            install_signals=False,
+        )
+        self.assertEqual(rc2, 0)
+        self.assertNotIn("kiln-deploy-guard-confirm", runner2.calls[0][1] or "")
+
+    def test_confirm_guard_flag_explicit_step_and_require_failure_releases_claim(self) -> None:
+        state = MockKilnState(enable_control_plane=True)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+            # Positive: --confirm-guard invokes dedicated confirm script after smoke
+            runner_ok = FakeRunner(confirm_guard_rc=0)
+            out_ok, err_ok = io.StringIO(), io.StringIO()
+            rc_ok = onix_deploy.main(
+                [
+                    "aspen3",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--confirm-guard",
+                ],
+                runner=runner_ok,
+                stdout=out_ok,
+                stderr=err_ok,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc_ok, 0, err_ok.getvalue())
+            ssh_scripts_ok = [inp or "" for cmd, inp in runner_ok.calls if cmd[0] == "ssh"]
+            # 1: PREV_GEN, 2: switch, 3: smoke (without inline confirm), 4: explicit confirm-guard
+            self.assertEqual(len(ssh_scripts_ok), 4)
+            self.assertNotIn("GUARD_CONFIRM_BIN=", ssh_scripts_ok[2])
+            self.assertIn("GUARD_CONFIRM_BIN=", ssh_scripts_ok[3])
+            self.assertEqual(state.uncordon_requests, ["aspen3"])
+            self.assertEqual(len(state.release_requests), 1)
+
+            # Dry-run includes confirm deploy-guard step
+            out_dry, err_dry = io.StringIO(), io.StringIO()
+            rc_dry = onix_deploy.main(
+                ["aspen3", "--repo", repo, "--backend", "raw", "--dry-run", "--require-deploy-guard"],
+                runner=FakeRunner(),
+                stdout=out_dry,
+                stderr=err_dry,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc_dry, 0)
+            self.assertIn("confirm deploy-guard", out_dry.getvalue())
+
+            # Negative: --require-deploy-guard fails deploy if confirm script fails, skips uncordon, releases claim
+            state_fail = MockKilnState(enable_control_plane=True)
+            with MockKilnServer(state_fail) as srv_fail:
+                runner_fail = FakeRunner(confirm_guard_rc=1)
+                out_fail, err_fail = io.StringIO(), io.StringIO()
+                rc_fail = onix_deploy.main(
+                    [
+                        "aspen3",
+                        "--repo",
+                        repo,
+                        "--backend",
+                        "raw",
+                        "--claims-url",
+                        srv_fail.url,
+                        "--require-deploy-guard",
+                    ],
+                    runner=runner_fail,
+                    stdout=out_fail,
+                    stderr=err_fail,
+                    local_hostname="britton-desktop",
+                    install_signals=False,
+                )
+                self.assertEqual(rc_fail, 1)
+                self.assertIn("deploy-guard confirmation failed", err_fail.getvalue())
+                self.assertEqual(state_fail.uncordon_requests, [])
+                self.assertEqual(len(state_fail.release_requests), 1)
 
 
 if __name__ == "__main__":

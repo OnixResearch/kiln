@@ -23,6 +23,35 @@ pub struct Request {
     /// Optional raw query string (after `?`), when present.
     pub query: Option<String>,
     pub body: Vec<u8>,
+    /// Trimmed `Authorization` header value, when present.
+    pub authorization: Option<String>,
+}
+
+impl Request {
+    /// Construct a request without an `Authorization` header.
+    #[must_use]
+    pub const fn new(method: String, path: String, query: Option<String>, body: Vec<u8>) -> Self {
+        Self {
+            method,
+            path,
+            query,
+            body,
+            authorization: None,
+        }
+    }
+
+    /// Extract a trimmed non-empty Bearer token from the `Authorization` header,
+    /// matching the `"Bearer "` prefix case-insensitively.
+    #[must_use]
+    pub fn bearer_token(&self) -> Option<&str> {
+        let auth = self.authorization.as_deref()?.trim();
+        let prefix = auth.get(..7)?;
+        if !prefix.eq_ignore_ascii_case("bearer ") {
+            return None;
+        }
+        let token = auth.get(7..)?.trim();
+        if token.is_empty() { None } else { Some(token) }
+    }
 }
 
 impl From<HttpRequest> for Request {
@@ -32,6 +61,7 @@ impl From<HttpRequest> for Request {
             path: req.path,
             query: req.query,
             body: req.body,
+            authorization: req.authorization,
         }
     }
 }
@@ -247,5 +277,30 @@ mod tests {
         assert!(text.contains("Content-Length: 7\r\n"));
         assert!(text.contains("Connection: close\r\n"));
         assert!(text.ends_with("{\"a\":1}"));
+    }
+
+    #[test]
+    fn authorization_propagates_and_bearer_token_is_extracted() {
+        let req = parse(
+            b"GET /v1/health HTTP/1.1\r\nHost: a\r\nAuthorization:   bEaReR  secret-token-1 \r\n\r\n",
+        )
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(req.authorization.as_deref(), Some("bEaReR  secret-token-1"));
+        assert_eq!(req.bearer_token(), Some("secret-token-1"));
+
+        let missing = Request::new("GET".into(), "/v1/health".into(), None, Vec::new());
+        assert_eq!(missing.bearer_token(), None);
+
+        for raw in [
+            "Basic dXNlcjpwYXNz",
+            "Bearer ",
+            "Bearer    ",
+            "Bearertok",
+            "Bearer",
+        ] {
+            let mut r = Request::new("GET".into(), "/".into(), None, Vec::new());
+            r.authorization = Some(raw.to_owned());
+            assert_eq!(r.bearer_token(), None, "unexpected token for {raw:?}");
+        }
     }
 }

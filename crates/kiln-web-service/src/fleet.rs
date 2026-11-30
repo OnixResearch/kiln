@@ -490,6 +490,19 @@ pub fn upstream_path(method: &str, target: &str) -> Option<String> {
         ("POST", ["decisions", id, "answer"]) if query.is_none() && identity(id) => {
             Some(format!("/v1/decisions/{id}/answer"))
         }
+        ("GET", ["tokens"]) if query.is_none() => Some("/v1/tokens".to_owned()),
+        ("POST", ["tokens"]) if query.is_none() => Some("/v1/tokens".to_owned()),
+        ("POST", ["tokens", id, "revoke"]) if query.is_none() && finalizer_attempt_id(id) => {
+            Some(format!("/v1/tokens/{id}/revoke"))
+        }
+        ("GET", ["approvals"]) if query.is_none() => Some("/v1/approvals".to_owned()),
+        ("POST", ["approvals", id, "approve"]) if query.is_none() && finalizer_attempt_id(id) => {
+            Some(format!("/v1/approvals/{id}/approve"))
+        }
+        ("POST", ["remediate", "plan"]) if query.is_none() => Some("/v1/remediate/plan".to_owned()),
+        ("POST", ["workload-identity", "token"]) if query.is_none() => {
+            Some("/v1/workload-identity/token".to_owned())
+        }
         _ => None,
     }
 }
@@ -1460,6 +1473,25 @@ mod tests {
                 "/v1/finalizers/att-1/force-clear",
             ),
             ("GET", "/api/fleet/reconcile/plan", "/v1/reconcile/plan"),
+            ("GET", "/api/fleet/tokens", "/v1/tokens"),
+            ("POST", "/api/fleet/tokens", "/v1/tokens"),
+            (
+                "POST",
+                "/api/fleet/tokens/tok-1/revoke",
+                "/v1/tokens/tok-1/revoke",
+            ),
+            ("GET", "/api/fleet/approvals", "/v1/approvals"),
+            (
+                "POST",
+                "/api/fleet/approvals/apr-1/approve",
+                "/v1/approvals/apr-1/approve",
+            ),
+            ("POST", "/api/fleet/remediate/plan", "/v1/remediate/plan"),
+            (
+                "POST",
+                "/api/fleet/workload-identity/token",
+                "/v1/workload-identity/token",
+            ),
         ] {
             assert_eq!(
                 upstream_path(method, path).as_deref(),
@@ -1483,6 +1515,20 @@ mod tests {
             ("POST", "/api/fleet/machines/ASPEN3/cordon"),
             ("GET", "/api/fleet/finalizers/att-1/force-clear"),
             ("POST", "/api/fleet/finalizers/bad%20id/force-clear"),
+            ("DELETE", "/api/fleet/tokens"),
+            ("GET", "/api/fleet/tokens?x=1"),
+            ("GET", "/api/fleet/tokens/tok-1/revoke"),
+            ("POST", "/api/fleet/tokens/../revoke"),
+            ("POST", "/api/fleet/tokens/bad%20id/revoke"),
+            ("POST", "/api/fleet/approvals"),
+            ("GET", "/api/fleet/approvals?x=1"),
+            ("GET", "/api/fleet/approvals/apr-1/approve"),
+            ("POST", "/api/fleet/approvals/../approve"),
+            ("POST", "/api/fleet/approvals/bad%20id/approve"),
+            ("GET", "/api/fleet/remediate/plan"),
+            ("POST", "/api/fleet/remediate/plan?x=1"),
+            ("GET", "/api/fleet/workload-identity/token"),
+            ("POST", "/api/fleet/workload-identity/token?x=1"),
         ] {
             assert_eq!(
                 upstream_path(method, path),

@@ -38,6 +38,10 @@ pub use runbook_routing::{RunbookRoutingLock, RunbookRoutingStore};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use kiln_core::fleet::tokens::{
+    ApiTokenRecord, AuthorAssociation, PrApprovalRecord, PrApprovalStatus, TokenRole,
+    revoke_api_token,
+};
 use kiln_core::implementation::authority::{
     AuthorityDecision, AuthorityRequest, AuthoritySelection, AuthoritySessionId,
     NO_EXPECTED_TARGET, ProtectedAuthority, ProtectedOperation,
@@ -49,6 +53,7 @@ use kiln_core::implementation::{
     PlanReviewCommand, PlanReviewResult, PublicationPlan, PublicationRecord, SourceMapping,
     SourceStatusPlan, SourceStatusReceipt, VerificationOutcome, WorkLedger, WorkerObservation,
 };
+use kiln_core::nix_ci::CachedBuildHit;
 use kiln_core::types::ContentId;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
@@ -90,6 +95,36 @@ CREATE TABLE IF NOT EXISTS fleet_watch_log (
     key TEXT NOT NULL,
     observed_ms INTEGER NOT NULL,
     payload_json TEXT
+);
+CREATE TABLE IF NOT EXISTS fleet_api_tokens (
+    token_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    role TEXT NOT NULL,
+    allowed_repos_json TEXT NOT NULL,
+    digest_blake3 TEXT NOT NULL UNIQUE,
+    created_ms INTEGER NOT NULL,
+    expires_ms INTEGER NOT NULL,
+    revoked_at_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS fleet_pr_approvals (
+    approval_id TEXT PRIMARY KEY,
+    repository TEXT NOT NULL,
+    pull_request_number INTEGER NOT NULL,
+    candidate_id TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    author TEXT NOT NULL,
+    association TEXT NOT NULL,
+    status TEXT NOT NULL,
+    decided_by TEXT,
+    decided_ms INTEGER,
+    reason TEXT,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nix_build_reuse (
+    drv_hash TEXT PRIMARY KEY,
+    output_paths_json TEXT NOT NULL,
+    built_at_ms INTEGER NOT NULL
 );";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1621,6 +1656,216 @@ impl Implementer {
         self.with_ledgers(|ledger, _| ledger.plan_feedback(work))
     }
 
+    /// Insert or update one minted API token record in `fleet_api_tokens`.
+    pub fn upsert_api_token(&mut self, record: &ApiTokenRecord) -> Result<(), String> {
+        let role = encode_enum_tag(record.role, "token role")?;
+        let allowed_repos_json = serde_json::to_string(&record.allowed_repos).map_err(text)?;
+        let created_ms = u64_to_i64(record.created_ms)?;
+        let expires_ms = u64_to_i64(record.expires_ms)?;
+        let revoked_at_ms = record.revoked_at_ms.map(u64_to_i64).transpose()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        transaction
+            .execute(
+                "INSERT INTO fleet_api_tokens (
+                    token_id, label, owner, role, allowed_repos_json, digest_blake3,
+                    created_ms, expires_ms, revoked_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(token_id) DO UPDATE SET
+                    label = excluded.label,
+                    owner = excluded.owner,
+                    role = excluded.role,
+                    allowed_repos_json = excluded.allowed_repos_json,
+                    digest_blake3 = excluded.digest_blake3,
+                    created_ms = excluded.created_ms,
+                    expires_ms = excluded.expires_ms,
+                    revoked_at_ms = excluded.revoked_at_ms",
+                params![
+                    record.token_id,
+                    record.label,
+                    record.owner,
+                    role,
+                    allowed_repos_json,
+                    record.digest_blake3,
+                    created_ms,
+                    expires_ms,
+                    revoked_at_ms,
+                ],
+            )
+            .map_err(text)?;
+        transaction.commit().map_err(text)
+    }
+
+    /// Return all persisted API token records ordered deterministically by creation time.
+    pub fn list_api_tokens(&self) -> Result<Vec<ApiTokenRecord>, String> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT token_id, label, owner, role, allowed_repos_json, digest_blake3,
+                        created_ms, expires_ms, revoked_at_ms
+                 FROM fleet_api_tokens
+                 ORDER BY created_ms ASC, token_id ASC",
+            )
+            .map_err(text)?;
+        let mut rows = statement.query([]).map_err(text)?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().map_err(text)? {
+            records.push(decode_api_token_row(row)?);
+        }
+        Ok(records)
+    }
+
+    /// Revoke a persisted API token record via `kiln_core::fleet::tokens::revoke_api_token`.
+    pub fn revoke_api_token_record(
+        &mut self,
+        token_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApiTokenRecord>, String> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        let existing = match transaction.query_row(
+            "SELECT token_id, label, owner, role, allowed_repos_json, digest_blake3,
+                    created_ms, expires_ms, revoked_at_ms
+             FROM fleet_api_tokens
+             WHERE token_id = ?1",
+            params![token_id],
+            |row| Ok(decode_api_token_row(row)),
+        ) {
+            Ok(decoded) => decoded?,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                transaction.commit().map_err(text)?;
+                return Ok(None);
+            }
+            Err(error) => return Err(text(error)),
+        };
+        let updated = revoke_api_token(&existing, now_ms).map_err(diagnostic)?;
+        let revoked_at_ms = updated.revoked_at_ms.map(u64_to_i64).transpose()?;
+        transaction
+            .execute(
+                "UPDATE fleet_api_tokens SET revoked_at_ms = ?2 WHERE token_id = ?1",
+                params![token_id, revoked_at_ms],
+            )
+            .map_err(text)?;
+        transaction.commit().map_err(text)?;
+        Ok(Some(updated))
+    }
+
+    /// Insert or update one candidate-bound PR approval record in `fleet_pr_approvals`.
+    pub fn upsert_pr_approval(&mut self, record: &PrApprovalRecord) -> Result<(), String> {
+        let pull_request_number = u64_to_i64(record.pull_request_number)?;
+        let association = encode_enum_tag(record.association, "author association")?;
+        let status = encode_enum_tag(record.status, "pr approval status")?;
+        let decided_ms = record.decided_ms.map(u64_to_i64).transpose()?;
+        let created_ms = u64_to_i64(record.created_ms)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        transaction
+            .execute(
+                "INSERT INTO fleet_pr_approvals (
+                    approval_id, repository, pull_request_number, candidate_id, revision,
+                    author, association, status, decided_by, decided_ms, reason, created_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(approval_id) DO UPDATE SET
+                    repository = excluded.repository,
+                    pull_request_number = excluded.pull_request_number,
+                    candidate_id = excluded.candidate_id,
+                    revision = excluded.revision,
+                    author = excluded.author,
+                    association = excluded.association,
+                    status = excluded.status,
+                    decided_by = excluded.decided_by,
+                    decided_ms = excluded.decided_ms,
+                    reason = excluded.reason,
+                    created_ms = excluded.created_ms",
+                params![
+                    record.approval_id,
+                    record.repository,
+                    pull_request_number,
+                    record.candidate_id,
+                    record.revision,
+                    record.author,
+                    association,
+                    status,
+                    record.decided_by,
+                    decided_ms,
+                    record.reason,
+                    created_ms,
+                ],
+            )
+            .map_err(text)?;
+        transaction.commit().map_err(text)
+    }
+
+    /// Return all persisted PR approval records ordered deterministically by creation time.
+    pub fn list_pr_approvals(&self) -> Result<Vec<PrApprovalRecord>, String> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT approval_id, repository, pull_request_number, candidate_id, revision,
+                        author, association, status, decided_by, decided_ms, reason, created_ms
+                 FROM fleet_pr_approvals
+                 ORDER BY created_ms ASC, approval_id ASC",
+            )
+            .map_err(text)?;
+        let mut rows = statement.query([]).map_err(text)?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().map_err(text)? {
+            records.push(decode_pr_approval_row(row)?);
+        }
+        Ok(records)
+    }
+
+    /// Record or update a realized Nix derivation build hit in `nix_build_reuse`.
+    pub fn record_nix_build_reuse(&mut self, hit: &CachedBuildHit) -> Result<(), String> {
+        let output_paths_json = serde_json::to_string(&hit.output_paths).map_err(text)?;
+        let built_at_ms = u64_to_i64(hit.built_at_ms)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        transaction
+            .execute(
+                "INSERT INTO nix_build_reuse (drv_hash, output_paths_json, built_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(drv_hash) DO UPDATE SET
+                    output_paths_json = excluded.output_paths_json,
+                    built_at_ms = excluded.built_at_ms",
+                params![hit.drv_hash, output_paths_json, built_at_ms],
+            )
+            .map_err(text)?;
+        transaction.commit().map_err(text)
+    }
+
+    /// Look up one previously realized Nix derivation build hit by `drv_hash`.
+    pub fn lookup_nix_build_reuse(&self, drv_hash: &str) -> Result<Option<CachedBuildHit>, String> {
+        match self.connection.query_row(
+            "SELECT drv_hash, output_paths_json, built_at_ms
+             FROM nix_build_reuse
+             WHERE drv_hash = ?1",
+            params![drv_hash],
+            |row| {
+                let drv_hash: String = row.get(0)?;
+                let output_paths_json: String = row.get(1)?;
+                let built_at_ms: i64 = row.get(2)?;
+                Ok((drv_hash, output_paths_json, built_at_ms))
+            },
+        ) {
+            Ok((drv_hash, output_paths_json, built_at_ms)) => Ok(Some(CachedBuildHit {
+                drv_hash,
+                output_paths: serde_json::from_str(&output_paths_json).map_err(text)?,
+                built_at_ms: i64_to_u64(built_at_ms)?,
+            })),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(text(error)),
+        }
+    }
+
     fn with_ledgers<T>(
         &mut self,
         apply: impl FnOnce(
@@ -1846,6 +2091,89 @@ fn diagnostic(error: kiln_core::types::Diagnostic) -> String {
     format!("{}: {}", error.code, error.message)
 }
 
+fn u64_to_i64(value: u64) -> Result<i64, String> {
+    i64::try_from(value).map_err(text)
+}
+
+fn i64_to_u64(value: i64) -> Result<u64, String> {
+    u64::try_from(value).map_err(text)
+}
+
+fn encode_enum_tag<T: serde::Serialize>(value: T, label: &str) -> Result<String, String> {
+    match serde_json::to_value(value).map_err(text)? {
+        serde_json::Value::String(tag) => Ok(tag),
+        other => Err(format!("unexpected serialized {label}: {other}")),
+    }
+}
+
+fn decode_enum_tag<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(text)
+}
+
+fn decode_api_token_row(row: &rusqlite::Row<'_>) -> Result<ApiTokenRecord, String> {
+    let token_id: String = row.get(0).map_err(text)?;
+    let label: String = row.get(1).map_err(text)?;
+    let owner: String = row.get(2).map_err(text)?;
+    let role_raw: String = row.get(3).map_err(text)?;
+    let allowed_repos_json: String = row.get(4).map_err(text)?;
+    let digest_blake3: String = row.get(5).map_err(text)?;
+    let created_ms = i64_to_u64(row.get(6).map_err(text)?)?;
+    let expires_ms = i64_to_u64(row.get(7).map_err(text)?)?;
+    let revoked_at_ms = row
+        .get::<_, Option<i64>>(8)
+        .map_err(text)?
+        .map(i64_to_u64)
+        .transpose()?;
+    let role: TokenRole = decode_enum_tag(&role_raw)?;
+    let allowed_repos: Vec<String> = serde_json::from_str(&allowed_repos_json).map_err(text)?;
+    Ok(ApiTokenRecord {
+        token_id,
+        label,
+        owner,
+        role,
+        allowed_repos,
+        digest_blake3,
+        created_ms,
+        expires_ms,
+        revoked_at_ms,
+    })
+}
+
+fn decode_pr_approval_row(row: &rusqlite::Row<'_>) -> Result<PrApprovalRecord, String> {
+    let approval_id: String = row.get(0).map_err(text)?;
+    let repository: String = row.get(1).map_err(text)?;
+    let pull_request_number = i64_to_u64(row.get(2).map_err(text)?)?;
+    let candidate_id: String = row.get(3).map_err(text)?;
+    let revision: String = row.get(4).map_err(text)?;
+    let author: String = row.get(5).map_err(text)?;
+    let association_raw: String = row.get(6).map_err(text)?;
+    let status_raw: String = row.get(7).map_err(text)?;
+    let decided_by: Option<String> = row.get(8).map_err(text)?;
+    let decided_ms = row
+        .get::<_, Option<i64>>(9)
+        .map_err(text)?
+        .map(i64_to_u64)
+        .transpose()?;
+    let reason: Option<String> = row.get(10).map_err(text)?;
+    let created_ms = i64_to_u64(row.get(11).map_err(text)?)?;
+    let association: AuthorAssociation = decode_enum_tag(&association_raw)?;
+    let status: PrApprovalStatus = decode_enum_tag(&status_raw)?;
+    Ok(PrApprovalRecord {
+        approval_id,
+        repository,
+        pull_request_number,
+        candidate_id,
+        revision,
+        author,
+        association,
+        status,
+        decided_by,
+        decided_ms,
+        reason,
+        created_ms,
+    })
+}
+
 /// Admit the exact `Dispatch` request of one reservation, for the attempt
 /// that holds it.
 fn authorize_reservation(
@@ -1924,5 +2252,221 @@ mod save_elision_tests {
             Err(error) => unreachable!("load v3 failed: {error}"),
         };
         assert_eq!(v3, 2);
+    }
+}
+
+#[cfg(test)]
+mod normalized_table_tests {
+    use std::collections::BTreeSet;
+    use std::io::Read as _;
+
+    use kiln_core::fleet::tokens::{
+        ApiTokenMintSpec, AuthorAssociation, PrApprovalStatus, TokenRole, create_pr_approval,
+        decide_pr_approval, mint_api_token_record,
+    };
+
+    use super::*;
+
+    fn test_enrollment() -> Enrollment {
+        Enrollment {
+            repositories: BTreeSet::new(),
+            actors: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn api_tokens_upsert_list_revoke_and_double_revoke_refusal() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(text)?;
+        let db_path = dir.path().join("ledger.sqlite");
+        let mut implementer = Implementer::open(&db_path, test_enrollment())?;
+
+        assert!(implementer.list_api_tokens()?.is_empty());
+
+        let record = mint_api_token_record(
+            &ApiTokenMintSpec {
+                label: "ci-runner".to_owned(),
+                owner: "alice".to_owned(),
+                role: TokenRole::RepoWriter,
+                allowed_repos: vec!["onixresearch/*".to_owned()],
+                ttl_secs: Some(3600),
+            },
+            "kiln_0123456789abcdef0123456789",
+            10_000,
+        )
+        .map_err(diagnostic)?;
+
+        implementer.upsert_api_token(&record)?;
+        let listed = implementer.list_api_tokens()?;
+        assert_eq!(listed, vec![record.clone()]);
+
+        let mut updated = record.clone();
+        updated.label = "ci-runner-v2".to_owned();
+        implementer.upsert_api_token(&updated)?;
+        assert_eq!(implementer.list_api_tokens()?, vec![updated.clone()]);
+
+        assert_eq!(
+            implementer.revoke_api_token_record("missing-token", 15_000)?,
+            None
+        );
+
+        let revoked = implementer
+            .revoke_api_token_record(&record.token_id, 20_000)?
+            .ok_or_else(|| "expected minted token to be revoked".to_owned())?;
+        assert_eq!(revoked.revoked_at_ms, Some(20_000));
+        assert_eq!(implementer.list_api_tokens()?, vec![revoked]);
+
+        let second_revoke = implementer.revoke_api_token_record(&record.token_id, 25_000);
+        assert!(second_revoke.is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn pr_approvals_upsert_update_and_list() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(text)?;
+        let db_path = dir.path().join("ledger.sqlite");
+        let mut implementer = Implementer::open(&db_path, test_enrollment())?;
+
+        assert!(implementer.list_pr_approvals()?.is_empty());
+
+        let pending = create_pr_approval(
+            "OnixResearch/kiln",
+            42,
+            "cand-42",
+            "rev-abc",
+            "contributor-1",
+            AuthorAssociation::FirstTimeContributor,
+            1_000,
+        )
+        .map_err(diagnostic)?;
+        implementer.upsert_pr_approval(&pending)?;
+        assert_eq!(implementer.list_pr_approvals()?, vec![pending.clone()]);
+
+        let approved = decide_pr_approval(
+            &pending,
+            "maintainer",
+            TokenRole::Admin,
+            "cand-42",
+            true,
+            Some("looks safe"),
+            2_000,
+        )
+        .map_err(diagnostic)?;
+        implementer.upsert_pr_approval(&approved)?;
+
+        let listed = implementer.list_pr_approvals()?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed.first().map(|entry| entry.status),
+            Some(PrApprovalStatus::Approved)
+        );
+        assert_eq!(listed, vec![approved]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn nix_build_reuse_record_update_and_lookup_hit_miss() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(text)?;
+        let db_path = dir.path().join("ledger.sqlite");
+        let mut implementer = Implementer::open(&db_path, test_enrollment())?;
+
+        assert_eq!(implementer.lookup_nix_build_reuse("missing-drv")?, None);
+
+        let initial = CachedBuildHit {
+            drv_hash: "drv-hash-1".to_owned(),
+            output_paths: vec!["/nix/store/aaa-out".to_owned()],
+            built_at_ms: 5_000,
+        };
+        implementer.record_nix_build_reuse(&initial)?;
+        assert_eq!(
+            implementer.lookup_nix_build_reuse("drv-hash-1")?,
+            Some(initial)
+        );
+
+        let refreshed = CachedBuildHit {
+            drv_hash: "drv-hash-1".to_owned(),
+            output_paths: vec![
+                "/nix/store/aaa-out".to_owned(),
+                "/nix/store/bbb-dev".to_owned(),
+            ],
+            built_at_ms: 9_000,
+        };
+        implementer.record_nix_build_reuse(&refreshed)?;
+        assert_eq!(
+            implementer.lookup_nix_build_reuse("drv-hash-1")?,
+            Some(refreshed)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn normalized_tables_persist_and_preserve_rollback_journal() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(text)?;
+        let db_path = dir.path().join("ledger.sqlite");
+
+        let token = mint_api_token_record(
+            &ApiTokenMintSpec {
+                label: "reader".to_owned(),
+                owner: "bob".to_owned(),
+                role: TokenRole::ReadOnly,
+                allowed_repos: vec!["*".to_owned()],
+                ttl_secs: Some(600),
+            },
+            "kiln_fedcba9876543210fedcba9876",
+            1_000,
+        )
+        .map_err(diagnostic)?;
+        let approval = create_pr_approval(
+            "OnixResearch/kiln",
+            7,
+            "cand-7",
+            "rev-7",
+            "guest",
+            AuthorAssociation::None,
+            2_000,
+        )
+        .map_err(diagnostic)?;
+        let hit = CachedBuildHit {
+            drv_hash: "drv-7".to_owned(),
+            output_paths: vec!["/nix/store/777-pkg".to_owned()],
+            built_at_ms: 3_000,
+        };
+
+        {
+            let mut implementer = Implementer::open(&db_path, test_enrollment())?;
+            implementer.upsert_api_token(&token)?;
+            implementer.upsert_pr_approval(&approval)?;
+            implementer.record_nix_build_reuse(&hit)?;
+
+            let journal_mode: String = implementer
+                .connection
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .map_err(text)?;
+            assert_ne!(journal_mode.to_ascii_lowercase(), "wal");
+        }
+
+        let mut header = Vec::new();
+        std::fs::File::open(&db_path)
+            .and_then(|file| file.take(SQLITE_HEADER_BYTES).read_to_end(&mut header))
+            .map_err(text)?;
+        assert!(!sqlite_header_names_wal(&header));
+        assert!(!dir.path().join("ledger.sqlite-wal").exists());
+        assert!(!dir.path().join("ledger.sqlite-shm").exists());
+
+        let mut read_only = Implementer::open_read_only(&db_path, test_enrollment())?;
+        assert_eq!(read_only.list_api_tokens()?, vec![token.clone()]);
+        assert_eq!(read_only.list_pr_approvals()?, vec![approval.clone()]);
+        assert_eq!(
+            read_only.lookup_nix_build_reuse("drv-7")?,
+            Some(hit.clone())
+        );
+
+        assert!(read_only.upsert_api_token(&token).is_err());
+        assert!(read_only.upsert_pr_approval(&approval).is_err());
+        assert!(read_only.record_nix_build_reuse(&hit).is_err());
+
+        Ok(())
     }
 }

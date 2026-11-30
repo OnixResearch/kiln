@@ -42,6 +42,7 @@ fn req(method: &str, path: &str, query: Option<&str>, body: Option<Value>) -> Re
         body: body
             .map(|v| serde_json::to_vec(&v).unwrap_or_else(|_| unreachable!()))
             .unwrap_or_default(),
+        authorization: None,
     }
 }
 

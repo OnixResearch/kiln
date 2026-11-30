@@ -402,8 +402,244 @@ impl McpServer {
             "kiln_uncordon" => {
                 let host = valid_machine_label(&text("machine")?)?;
                 let force = arguments.get("force").and_then(Value::as_bool) == Some(true);
-                let body = if force { json!({ "force": true }) } else { json!({}) };
+                let body = if force {
+                    json!({ "force": true })
+                } else {
+                    json!({})
+                };
                 ("POST", format!("/v1/machines/{host}/uncordon"), Some(body))
+            }
+            "kiln_id_token" => {
+                let mut body = json!({
+                    "audience": text("audience")?,
+                    "repository": text("repository")?,
+                    "revision": text("revision")?,
+                    "branch": text("branch")?,
+                    "candidate_id": text("candidate_id")?,
+                });
+                if let Some(object) = body.as_object_mut() {
+                    if let Some(raw_format) = arguments.get("format") {
+                        let format = raw_format
+                            .as_str()
+                            .ok_or("kiln_id_token format must be a string")?;
+                        if !matches!(format, "oidc_jwt" | "ucan") {
+                            return Err("kiln_id_token format must be oidc_jwt or ucan".to_owned());
+                        }
+                        object.insert("format".into(), json!(format));
+                    }
+                    if let Some(raw_attempt) = arguments.get("attempt_id") {
+                        let attempt = raw_attempt
+                            .as_str()
+                            .ok_or("kiln_id_token attempt_id must be a string")?;
+                        object.insert("attempt_id".into(), json!(attempt));
+                    }
+                    if let Some(raw_fence) = arguments.get("fence") {
+                        let fence = raw_fence
+                            .as_u64()
+                            .ok_or("kiln_id_token fence must be an integer")?;
+                        object.insert("fence".into(), json!(fence));
+                    }
+                    if let Some(raw_pr) = arguments.get("is_pull_request") {
+                        let is_pr = raw_pr
+                            .as_bool()
+                            .ok_or("kiln_id_token is_pull_request must be a boolean")?;
+                        object.insert("is_pull_request".into(), json!(is_pr));
+                    }
+                    if let Some(raw_actor) = arguments.get("actor") {
+                        let actor = raw_actor
+                            .as_str()
+                            .ok_or("kiln_id_token actor must be a string")?;
+                        object.insert("actor".into(), json!(actor));
+                    }
+                    if let Some(raw_ttl) = arguments.get("requested_ttl_secs") {
+                        let ttl = raw_ttl
+                            .as_u64()
+                            .ok_or("kiln_id_token requested_ttl_secs must be an integer")?;
+                        object.insert("requested_ttl_secs".into(), json!(ttl));
+                    }
+                    if let Some(raw_caps) = arguments.get("requested_capabilities") {
+                        let caps = raw_caps
+                            .as_array()
+                            .ok_or("kiln_id_token requested_capabilities must be an array")?;
+                        for cap in caps {
+                            let valid = cap.get("with").and_then(Value::as_str).is_some()
+                                && cap.get("can").and_then(Value::as_str).is_some();
+                            if !valid {
+                                return Err(
+                                    "kiln_id_token requested_capabilities entries need string with and can"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        object.insert("requested_capabilities".into(), json!(caps));
+                    }
+                }
+                ("POST", "/v1/workload-identity/token".to_owned(), Some(body))
+            }
+            "kiln_tokens" => ("GET", "/v1/tokens".to_owned(), None),
+            "kiln_token_create" => {
+                let mut body = json!({ "label": text("label")? });
+                if let Some(object) = body.as_object_mut() {
+                    if let Some(raw_owner) = arguments.get("owner") {
+                        let owner = raw_owner
+                            .as_str()
+                            .ok_or("kiln_token_create owner must be a string")?;
+                        object.insert("owner".into(), json!(owner));
+                    }
+                    if let Some(raw_role) = arguments.get("role") {
+                        let role = raw_role
+                            .as_str()
+                            .ok_or("kiln_token_create role must be a string")?;
+                        if !matches!(role, "admin" | "repo_writer" | "pr_author" | "read_only") {
+                            return Err(
+                                "kiln_token_create role must be admin, repo_writer, pr_author, or read_only"
+                                    .to_owned(),
+                            );
+                        }
+                        object.insert("role".into(), json!(role));
+                    }
+                    if let Some(raw_repos) = arguments.get("allowed_repos") {
+                        let repos = raw_repos
+                            .as_array()
+                            .ok_or("kiln_token_create allowed_repos must be an array")?;
+                        if !repos.iter().all(Value::is_string) {
+                            return Err("kiln_token_create allowed_repos entries must be strings"
+                                .to_owned());
+                        }
+                        object.insert("allowed_repos".into(), json!(repos));
+                    }
+                    if let Some(raw_ttl) = arguments.get("ttl_secs") {
+                        let ttl = raw_ttl
+                            .as_u64()
+                            .ok_or("kiln_token_create ttl_secs must be an integer")?;
+                        object.insert("ttl_secs".into(), json!(ttl));
+                    }
+                }
+                ("POST", "/v1/tokens".to_owned(), Some(body))
+            }
+            "kiln_token_revoke" => {
+                let token_id = valid_path_id(&text("token_id")?, "token_id")?;
+                (
+                    "POST",
+                    format!("/v1/tokens/{token_id}/revoke"),
+                    Some(json!({})),
+                )
+            }
+            "kiln_approvals" => ("GET", "/v1/approvals".to_owned(), None),
+            "kiln_approve_pr" => {
+                let approval_id = valid_path_id(&text("approval_id")?, "approval_id")?;
+                let expected = match arguments.get("expected_candidate_id") {
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .ok_or("kiln_approve_pr expected_candidate_id must be a string")?,
+                    ),
+                    None => None,
+                };
+                let candidate = match arguments.get("candidate_id") {
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .ok_or("kiln_approve_pr candidate_id must be a string")?,
+                    ),
+                    None => None,
+                };
+                if expected.is_none() && candidate.is_none() {
+                    return Err(
+                        "kiln_approve_pr needs a string expected_candidate_id or candidate_id"
+                            .to_owned(),
+                    );
+                }
+                let mut body = json!({});
+                if let Some(object) = body.as_object_mut() {
+                    if let Some(expected_id) = expected {
+                        object.insert("expected_candidate_id".into(), json!(expected_id));
+                    }
+                    if let Some(candidate_id) = candidate {
+                        object.insert("candidate_id".into(), json!(candidate_id));
+                    }
+                    if let Some(raw_approve) = arguments.get("approve") {
+                        let approve = raw_approve
+                            .as_bool()
+                            .ok_or("kiln_approve_pr approve must be a boolean")?;
+                        object.insert("approve".into(), json!(approve));
+                    }
+                    for key in ["reason", "repository", "revision", "author"] {
+                        if let Some(raw_value) = arguments.get(key) {
+                            let value = raw_value
+                                .as_str()
+                                .ok_or_else(|| format!("kiln_approve_pr {key} must be a string"))?;
+                            object.insert(key.into(), json!(value));
+                        }
+                    }
+                    if let Some(raw_pr) = arguments.get("pull_request_number") {
+                        let pr_num = raw_pr
+                            .as_u64()
+                            .ok_or("kiln_approve_pr pull_request_number must be an integer")?;
+                        object.insert("pull_request_number".into(), json!(pr_num));
+                    }
+                    if let Some(raw_assoc) = arguments.get("association") {
+                        let assoc = raw_assoc
+                            .as_str()
+                            .ok_or("kiln_approve_pr association must be a string")?;
+                        if !matches!(
+                            assoc,
+                            "owner"
+                                | "member"
+                                | "collaborator"
+                                | "contributor"
+                                | "first_time_contributor"
+                                | "none"
+                        ) {
+                            return Err(
+                                "kiln_approve_pr association must be owner, member, collaborator, contributor, first_time_contributor, or none"
+                                    .to_owned(),
+                            );
+                        }
+                        object.insert("association".into(), json!(assoc));
+                    }
+                }
+                (
+                    "POST",
+                    format!("/v1/approvals/{approval_id}/approve"),
+                    Some(body),
+                )
+            }
+            "kiln_remediate_plan" => {
+                let report = arguments
+                    .get("report")
+                    .filter(|value| value.is_object())
+                    .ok_or("kiln_remediate_plan needs an object report")?;
+                for key in [
+                    "repository",
+                    "branch",
+                    "revision",
+                    "candidate_id",
+                    "error_summary",
+                ] {
+                    if report.get(key).and_then(Value::as_str).is_none() {
+                        return Err(format!("kiln_remediate_plan report needs a string {key}"));
+                    }
+                }
+                if !report.get("source").is_some_and(Value::is_object) {
+                    return Err("kiln_remediate_plan report needs an object source".to_owned());
+                }
+                let mut body = json!({ "report": report });
+                if let Some(object) = body.as_object_mut() {
+                    if let Some(policy) = arguments.get("policy") {
+                        if !policy.is_object() {
+                            return Err("kiln_remediate_plan policy must be an object".to_owned());
+                        }
+                        object.insert("policy".into(), policy.clone());
+                    }
+                    if let Some(history) = arguments.get("history") {
+                        if !history.is_array() {
+                            return Err("kiln_remediate_plan history must be an array".to_owned());
+                        }
+                        object.insert("history".into(), history.clone());
+                    }
+                }
+                ("POST", "/v1/remediate/plan".to_owned(), Some(body))
             }
             _ => return Err(format!("unknown tool {name}")),
         };
@@ -495,6 +731,21 @@ fn valid_machine_label(value: &str) -> Result<String, String> {
     }
 }
 
+fn valid_path_id(value: &str, field: &str) -> Result<String, String> {
+    if !value.is_empty()
+        && value.len() <= 128
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        Ok(value.to_owned())
+    } else {
+        Err(format!("{field} must be a valid path identifier"))
+    }
+}
+
 fn resource_entry(uri: &str) -> Option<&'static str> {
     match uri {
         "kiln-fleet://claims" => Some("/v1/claims"),
@@ -569,7 +820,7 @@ fn tools() -> Value {
     let identity =
         json!({ "type": "string", "description": "64-character lowercase hex identity" });
     let empty = json!({ "type": "object", "properties": {}, "additionalProperties": false });
-    json!([
+    let mut list = match json!([
         {
             "name": "kiln_claims",
             "description": format!("List open fleet claims (GET /v1/claims). {UNTRUSTED}"),
@@ -815,7 +1066,153 @@ fn tools() -> Value {
             "description": format!("Compute a read-only dry-run fleet drift and finalizer reconciliation plan without mutating claims, cordons, or machine state (GET /v1/reconcile/plan). {UNTRUSTED}"),
             "inputSchema": empty,
         },
-    ])
+    ]) {
+        Value::Array(items) => items,
+        _ => Vec::new(),
+    };
+    if let Value::Array(extra) = json!([
+        {
+            "name": "kiln_id_token",
+            "description": format!("Issue a candidate-bound Ed25519 OIDC JWT or UCAN workload identity token (POST /v1/workload-identity/token). {UNTRUSTED}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "audience": { "type": "string" },
+                    "format": { "type": "string", "enum": ["oidc_jwt", "ucan"] },
+                    "repository": { "type": "string" },
+                    "revision": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "candidate_id": { "type": "string" },
+                    "attempt_id": { "type": "string" },
+                    "fence": { "type": "integer", "minimum": 1 },
+                    "is_pull_request": { "type": "boolean" },
+                    "actor": { "type": "string" },
+                    "requested_ttl_secs": { "type": "integer", "minimum": 30 },
+                    "requested_capabilities": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "with": { "type": "string" },
+                                "can": { "type": "string" },
+                            },
+                            "required": ["with", "can"],
+                            "additionalProperties": false,
+                        },
+                    },
+                },
+                "required": ["audience", "repository", "revision", "branch", "candidate_id"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "kiln_tokens",
+            "description": format!("List minted fleet API tokens with secrets and digests redacted (GET /v1/tokens). {UNTRUSTED}"),
+            "inputSchema": empty,
+        },
+        {
+            "name": "kiln_token_create",
+            "description": format!("Mint a scoped, revocable fleet Bearer API token (POST /v1/tokens). {UNTRUSTED}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "label": { "type": "string" },
+                    "owner": { "type": "string" },
+                    "role": { "type": "string", "enum": ["admin", "repo_writer", "pr_author", "read_only"] },
+                    "allowed_repos": { "type": "array", "items": { "type": "string" } },
+                    "ttl_secs": { "type": "integer", "minimum": 60 },
+                },
+                "required": ["label"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "kiln_token_revoke",
+            "description": format!("Revoke an existing fleet Bearer API token by id (POST /v1/tokens/{{id}}/revoke). {UNTRUSTED}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "token_id": { "type": "string", "description": "API token id" },
+                },
+                "required": ["token_id"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "kiln_approvals",
+            "description": format!("List candidate-bound pull request approval records (GET /v1/approvals). {UNTRUSTED}"),
+            "inputSchema": empty,
+        },
+        {
+            "name": "kiln_approve_pr",
+            "description": format!("Approve or reject a candidate-bound pull request approval gate, preventing TOCTOU approval across pushed commits (POST /v1/approvals/{{id}}/approve). {UNTRUSTED}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "approval_id": { "type": "string" },
+                    "expected_candidate_id": { "type": "string" },
+                    "candidate_id": { "type": "string" },
+                    "approve": { "type": "boolean" },
+                    "reason": { "type": "string" },
+                    "repository": { "type": "string" },
+                    "pull_request_number": { "type": "integer", "minimum": 1 },
+                    "revision": { "type": "string" },
+                    "author": { "type": "string" },
+                    "association": {
+                        "type": "string",
+                        "enum": [
+                            "owner",
+                            "member",
+                            "collaborator",
+                            "contributor",
+                            "first_time_contributor",
+                            "none",
+                        ],
+                    },
+                },
+                "required": ["approval_id"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "kiln_remediate_plan",
+            "description": format!("Compute a deterministic self-healing CI/deploy remediation decision and failure fingerprint (POST /v1/remediate/plan). {UNTRUSTED}"),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "report": {
+                        "type": "object",
+                        "properties": {
+                            "repository": { "type": "string" },
+                            "branch": { "type": "string" },
+                            "revision": { "type": "string" },
+                            "candidate_id": { "type": "string" },
+                            "source": { "type": "object" },
+                            "error_summary": { "type": "string" },
+                            "log_tail": { "type": "string" },
+                            "eval_warnings": { "type": "array", "items": { "type": "string" } },
+                            "reported_ms": { "type": "integer", "minimum": 0 },
+                        },
+                        "required": [
+                            "repository",
+                            "branch",
+                            "revision",
+                            "candidate_id",
+                            "source",
+                            "error_summary",
+                        ],
+                    },
+                    "policy": { "type": "object" },
+                    "history": { "type": "array", "items": { "type": "object" } },
+                },
+                "required": ["report"],
+                "additionalProperties": false,
+            },
+        },
+    ]) {
+        list.extend(extra);
+    }
+    Value::Array(list)
 }
 
 fn result_reply(id: &Value, result: Value) -> String {
@@ -847,6 +1244,130 @@ mod tests {
             ("///", FALLBACK_TOOL),
         ] {
             assert_eq!(tool_for_client(name), tool, "{name}");
+        }
+    }
+
+    #[test]
+    fn tools_match_rpc_registry_and_mark_untrusted_data() {
+        let listed = tools();
+        let Some(entries) = listed.as_array() else {
+            assert!(listed.is_array(), "tools() must return a JSON array");
+            return;
+        };
+        let names: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "kiln_claims",
+                "kiln_claim",
+                "kiln_renew",
+                "kiln_release",
+                "kiln_work",
+                "kiln_attempts",
+                "kiln_handoff",
+                "kiln_decisions",
+                "kiln_swarm_create",
+                "kiln_swarm_spawn",
+                "kiln_swarm_post",
+                "kiln_swarm_read",
+                "kiln_swarm_verdict",
+                "kiln_swarm_watchdog",
+                "kiln_swarm_failover",
+                "kiln_swarm_status",
+                "kiln_drift",
+                "kiln_disruption_budgets",
+                "kiln_finalizers",
+                "kiln_cordon",
+                "kiln_uncordon",
+                "kiln_reconcile_plan",
+                "kiln_id_token",
+                "kiln_tokens",
+                "kiln_token_create",
+                "kiln_token_revoke",
+                "kiln_approvals",
+                "kiln_approve_pr",
+                "kiln_remediate_plan",
+            ]
+        );
+        for entry in entries {
+            let desc = entry
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            assert!(
+                desc.contains("untrusted data"),
+                "missing untrusted data warning on {entry}"
+            );
+        }
+        for spec in kiln_core::fleet::rpc_registry::FLEET_RPC_REGISTRY {
+            if let Some(mcp_name) = spec.mcp_tool {
+                assert!(
+                    names.contains(&mcp_name),
+                    "FLEET_RPC_REGISTRY mcp tool {mcp_name} missing from mcp::tools()"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_arguments_for_new_tools_before_http_call() {
+        let Ok(client) = ApiClient::new("http://127.0.0.1:1") else {
+            return;
+        };
+        let mut server = McpServer::new(client, None);
+        for (name, arguments) in [
+            (
+                "kiln_id_token",
+                json!({
+                    "audience": "aws",
+                    "repository": "OnixResearch/kiln",
+                    "revision": "abc",
+                    "branch": "main",
+                    "candidate_id": "c1",
+                    "format": "invalid",
+                }),
+            ),
+            (
+                "kiln_token_create",
+                json!({
+                    "label": "bad-role",
+                    "role": "root",
+                }),
+            ),
+            ("kiln_token_revoke", json!({ "token_id": "../etc/passwd" })),
+            ("kiln_approve_pr", json!({ "approval_id": "pr-1" })),
+            (
+                "kiln_approve_pr",
+                json!({
+                    "approval_id": "pr-1",
+                    "expected_candidate_id": "c1",
+                    "association": "stranger",
+                }),
+            ),
+            (
+                "kiln_remediate_plan",
+                json!({ "report": { "repository": "OnixResearch/kiln" } }),
+            ),
+        ] {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments },
+            })
+            .to_string();
+            let reply = server.handle_line(&request);
+            let parsed = reply
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            assert_eq!(
+                parsed.as_ref().and_then(|v| v.pointer("/error/code")),
+                Some(&json!(INVALID_PARAMS)),
+                "expected INVALID_PARAMS for {name}: {parsed:?}"
+            );
         }
     }
 }

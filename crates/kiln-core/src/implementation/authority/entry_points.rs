@@ -256,6 +256,14 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     observe(LIB, "attempts"),
     observe(LIB, "attempt"),
     observe(LIB, "plan_feedback"),
+    // ── Implementer: normalized fleet tokens, PR approvals, and Nix build reuse ──
+    operator(LIB, "upsert_api_token"),
+    observe(LIB, "list_api_tokens"),
+    operator(LIB, "revoke_api_token_record"),
+    operator(LIB, "upsert_pr_approval"),
+    observe(LIB, "list_pr_approvals"),
+    operator(LIB, "record_nix_build_reuse"),
+    observe(LIB, "lookup_nix_build_reuse"),
     // ── Implementer: fleet ledger ──
     // A fleet scope lease between authenticated fleet machines; it creates no
     // attempt. Attempt claims go through `claim_next_deferred`.
@@ -443,6 +451,13 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     operator(FLEET_API, "POST /v1/swarms/{id}/failover"),
     observe(FLEET_API, "GET /v1/swarms/{id}/graph"),
     observe(FLEET_API, "GET /v1/reconcile/plan"),
+    operator(FLEET_API, "POST /v1/workload-identity/token"),
+    observe(FLEET_API, "GET /v1/tokens"),
+    operator(FLEET_API, "POST /v1/tokens"),
+    operator(FLEET_API, "POST /v1/tokens/{id}/revoke"),
+    observe(FLEET_API, "GET /v1/approvals"),
+    operator(FLEET_API, "POST /v1/approvals/{id}/approve"),
+    observe(FLEET_API, "POST /v1/remediate/plan"),
     // ── Web campaign controls ──
     observe(CONTROLS, "GET /api/implementation/campaign-definitions"),
     observe(CONTROLS, "GET /api/implementation/campaigns/inbox"),
