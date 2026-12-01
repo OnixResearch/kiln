@@ -25,7 +25,7 @@ The supported platform is `x86_64-linux`. The adapter crate uses `GPL-2.0-only` 
 
 The adapter links the Pijul libraries; this is not merely invocation of a separately installed GPL executable. Its `GPL-2.0-only` package declaration is an exception to the workspace's default `MIT OR Apache-2.0` declaration. The fixture-producing Pijul executable and each linked library retain their own upstream terms. The legacy `GPL-2.0` spelling above is the repository wrapper's declaration, not a new grant of later-version rights.
 
-Distribution of this adapter and binaries incorporating it must account for the applicable GPL terms, notices, and corresponding-source obligations. This does not relicense unrelated Kiln packages or prohibit publishing this source. See the repository [license map](../LICENSES.md) and included [GPL version 2 text](../LICENSE-GPL-2.0); do not assume that every combination with other copyleft adapters is distributable under one license.
+Distribution of this adapter and binaries incorporating it must account for the applicable GPL terms, notices, and corresponding-source obligations. This does not relicense unrelated Kiln packages or prohibit publishing this source. See the repository [license map](../LICENSES.md) and included [GPL version 2 text](../LICENSES/GPL-2.0.txt); do not assume that every combination with other copyleft adapters is distributable under one license.
 
 ## Profile
 

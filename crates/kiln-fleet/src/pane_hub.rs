@@ -18,14 +18,18 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use kiln_adapter_herdr::hc::hc_address;
 use kiln_adapter_herdr::{AgentStatus, HerdrBackend, HerdrFailure, HerdrInventory, HerdrPane};
-use kiln_fleet_core::wire_types::{BulkWindowsHostDto, WireHerdrPane, WirePaneScroll};
+use kiln_fleet_core::wire_types::{
+    BulkWindowsHostDto, HC_CONNECTION_ALL_ID, WireHerdrPane, WirePaneScroll,
+};
 use serde_json::json;
 use tokio::sync::broadcast;
 
 /// Default TTL for cached per-host pane listings (1.5 seconds).
 pub const DEFAULT_PANE_CACHE_TTL_MS: u64 = 1_500;
-/// Maximum number of hosts retained in [`PaneCache`].
+/// Maximum number of hosts retained per connection in [`PaneCache`].
 pub const MAX_CACHED_HOSTS: usize = 64;
+/// Maximum total `(connection_id, host)` entries retained in [`PaneCache`].
+pub const MAX_CACHED_ENTRIES: usize = MAX_CACHED_HOSTS * 4;
 /// Bounded ring buffer of recent terminal bytes retained per active stream (64 KiB).
 pub const PANE_STREAM_RING_BYTES: usize = 64 * 1_024;
 /// Bounded broadcast channel depth per active pane stream room.
@@ -58,12 +62,14 @@ pub struct CachedHostPanes {
     pub cached_at_ms: u64,
 }
 
-/// Coalesced per-host terminal pane listing cache.
+type CacheKey = (String, String);
+
+/// Coalesced per-`(connection_id, host)` terminal pane listing cache.
 #[derive(Debug)]
 pub struct PaneCache {
     ttl_ms: u64,
-    entries: RwLock<BTreeMap<String, CachedHostPanes>>,
-    inflight: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    entries: RwLock<BTreeMap<CacheKey, CachedHostPanes>>,
+    inflight: Mutex<BTreeMap<CacheKey, Arc<Mutex<()>>>>,
     rv: AtomicU64,
 }
 
@@ -91,11 +97,28 @@ impl PaneCache {
         self.rv.load(Ordering::Acquire)
     }
 
-    /// Evict cached windows for `host` (e.g., after `send`/`keys`/`interrupt`)
+    /// Evict cached windows for `host` under the shared `"all"` connection
     /// and advance the cache revision.
     pub fn invalidate(&self, host: &str) {
+        self.invalidate_for(HC_CONNECTION_ALL_ID, host);
+    }
+
+    /// Evict cached windows for `(connection_id, host)` and advance the cache revision.
+    pub fn invalidate_for(&self, connection_id: &str, host: &str) {
+        let key = (connection_id.to_owned(), host.to_owned());
         if let Ok(mut guard) = self.entries.write() {
-            guard.remove(host);
+            guard.remove(&key);
+        }
+        self.rv.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Evict all cached host entries belonging to `connection_id` and advance the cache revision.
+    pub fn invalidate_connection(&self, connection_id: &str) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.retain(|(conn, _), _| conn != connection_id);
+        }
+        if let Ok(mut map) = self.inflight.lock() {
+            map.retain(|(conn, _), lock| conn != connection_id || Arc::strong_count(lock) > 1);
         }
         self.rv.fetch_add(1, Ordering::AcqRel);
     }
@@ -108,25 +131,25 @@ impl PaneCache {
         self.rv.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn host_lock(&self, host: &str) -> Arc<Mutex<()>> {
+    fn entry_lock(&self, key: &CacheKey) -> Arc<Mutex<()>> {
         if let Ok(mut map) = self.inflight.lock() {
-            if let Some(lock) = map.get(host) {
+            if let Some(lock) = map.get(key) {
                 return Arc::clone(lock);
             }
-            if map.len() >= MAX_CACHED_HOSTS {
+            if map.len() >= MAX_CACHED_ENTRIES {
                 map.retain(|_, lock| Arc::strong_count(lock) > 1);
             }
             let lock = Arc::new(Mutex::new(()));
-            map.insert(host.to_owned(), Arc::clone(&lock));
+            map.insert(key.clone(), Arc::clone(&lock));
             lock
         } else {
             Arc::new(Mutex::new(()))
         }
     }
 
-    fn fresh_cached(&self, host: &str, now_ms: u64) -> Option<CachedHostPanes> {
+    fn fresh_cached(&self, key: &CacheKey, now_ms: u64) -> Option<CachedHostPanes> {
         let guard = self.entries.read().ok()?;
-        let entry = guard.get(host)?;
+        let entry = guard.get(key)?;
         if now_ms.saturating_sub(entry.cached_at_ms) < self.ttl_ms {
             Some(entry.clone())
         } else {
@@ -134,12 +157,12 @@ impl PaneCache {
         }
     }
 
-    fn stale_cached(&self, host: &str) -> Option<CachedHostPanes> {
-        self.entries.read().ok()?.get(host).cloned()
+    fn stale_cached(&self, key: &CacheKey) -> Option<CachedHostPanes> {
+        self.entries.read().ok()?.get(key).cloned()
     }
 
-    /// Return cached panes for `host` if fresh within TTL, otherwise coalesce
-    /// concurrent misses behind a per-host single-flight lock and invoke `fetch`.
+    /// Return cached panes for `host` under the shared `"all"` connection if fresh
+    /// within TTL, otherwise coalesce concurrent misses and invoke `fetch`.
     ///
     /// # Errors
     /// Propagates the [`HerdrFailure`] returned by `fetch`.
@@ -152,12 +175,32 @@ impl PaneCache {
     where
         F: FnOnce() -> Result<Vec<HerdrPane>, HerdrFailure>,
     {
-        if let Some(cached) = self.fresh_cached(host, now_ms) {
+        self.get_or_fetch_for(HC_CONNECTION_ALL_ID, host, now_ms, fetch)
+    }
+
+    /// Return cached panes for `(connection_id, host)` if fresh within TTL,
+    /// otherwise coalesce concurrent misses behind a per-key single-flight lock
+    /// and invoke `fetch`.
+    ///
+    /// # Errors
+    /// Propagates the [`HerdrFailure`] returned by `fetch`.
+    pub fn get_or_fetch_for<F>(
+        &self,
+        connection_id: &str,
+        host: &str,
+        now_ms: u64,
+        fetch: F,
+    ) -> Result<CachedHostPanes, HerdrFailure>
+    where
+        F: FnOnce() -> Result<Vec<HerdrPane>, HerdrFailure>,
+    {
+        let key = (connection_id.to_owned(), host.to_owned());
+        if let Some(cached) = self.fresh_cached(&key, now_ms) {
             return Ok(cached);
         }
-        let host_lock = self.host_lock(host);
+        let host_lock = self.entry_lock(&key);
         let _flight = host_lock.lock();
-        if let Some(cached) = self.fresh_cached(host, now_ms) {
+        if let Some(cached) = self.fresh_cached(&key, now_ms) {
             return Ok(cached);
         }
         let windows = fetch()?;
@@ -168,12 +211,12 @@ impl PaneCache {
         };
         let mut changed = true;
         if let Ok(mut guard) = self.entries.write() {
-            if let Some(previous) = guard.get(host)
+            if let Some(previous) = guard.get(&key)
                 && previous.windows == snapshot.windows
             {
                 changed = false;
             }
-            if guard.len() >= MAX_CACHED_HOSTS && !guard.contains_key(host) {
+            if guard.len() >= MAX_CACHED_ENTRIES && !guard.contains_key(&key) {
                 let oldest_key = guard
                     .iter()
                     .min_by_key(|(_, entry)| entry.cached_at_ms)
@@ -182,7 +225,7 @@ impl PaneCache {
                     guard.remove(&evict);
                 }
             }
-            guard.insert(host.to_owned(), snapshot.clone());
+            guard.insert(key, snapshot.clone());
         }
         if changed {
             self.rv.fetch_add(1, Ordering::AcqRel);
@@ -190,14 +233,29 @@ impl PaneCache {
         Ok(snapshot)
     }
 
-    /// Bulk-friendly fetch for `GET /v1/windows`: returns fresh windows on success,
-    /// or degrades cleanly to the last cached snapshot with `stale: true` and `error`
-    /// when a host is temporarily unreachable.
+    /// Bulk-friendly fetch for `GET /v1/windows` under the shared `"all"` connection.
     pub fn get_or_fetch_bulk<F>(&self, host: &str, now_ms: u64, fetch: F) -> BulkWindowsHostDto
     where
         F: FnOnce() -> Result<Vec<HerdrPane>, HerdrFailure>,
     {
-        match self.get_or_fetch(host, now_ms, fetch) {
+        self.get_or_fetch_bulk_for(HC_CONNECTION_ALL_ID, host, now_ms, fetch)
+    }
+
+    /// Bulk-friendly fetch for `GET /v1/windows` scoped to `(connection_id, host)`:
+    /// returns fresh windows on success, or degrades cleanly to the last cached
+    /// snapshot for that exact `(connection_id, host)` with `stale: true` and `error`.
+    pub fn get_or_fetch_bulk_for<F>(
+        &self,
+        connection_id: &str,
+        host: &str,
+        now_ms: u64,
+        fetch: F,
+    ) -> BulkWindowsHostDto
+    where
+        F: FnOnce() -> Result<Vec<HerdrPane>, HerdrFailure>,
+    {
+        let key = (connection_id.to_owned(), host.to_owned());
+        match self.get_or_fetch_for(connection_id, host, now_ms, fetch) {
             Ok(cached) => BulkWindowsHostDto {
                 machine: cached.machine,
                 windows: cached.windows.iter().map(herdr_pane_to_wire).collect(),
@@ -206,7 +264,7 @@ impl PaneCache {
                 error: None,
             },
             Err(failure) => {
-                let previous = self.stale_cached(host);
+                let previous = self.stale_cached(&key);
                 BulkWindowsHostDto {
                     machine: host.to_owned(),
                     windows: previous
@@ -369,15 +427,16 @@ impl StreamRoom {
     }
 }
 
-type RoomMap = Arc<Mutex<BTreeMap<(String, String), Arc<StreamRoom>>>>;
+type RoomKey = (String, String, String);
+type RoomMap = Arc<Mutex<BTreeMap<RoomKey, Arc<StreamRoom>>>>;
 
 /// Active subscription to a shared brokered pane stream.
 ///
-/// Dropping the last subscription for a `(machine, pane_id)` automatically
-/// terminates and reaps the shared `hc attach` child process.
+/// Dropping the last subscription for a `(connection_id, machine, pane_id)`
+/// automatically terminates and reaps the shared `hc attach` child process.
 #[derive(Debug)]
 pub struct PaneStreamSubscription {
-    key: (String, String),
+    key: RoomKey,
     room_id: u64,
     replay: VecDeque<(u64, Vec<u8>)>,
     last_replayed_seq: u64,
@@ -473,9 +532,8 @@ impl PaneStreamBroker {
         self.rooms.lock().map_or(0, |guard| guard.len())
     }
 
-    /// Subscribe to the live byte stream for `(machine, pane_id)`, reusing an
-    /// active shared subprocess when present or spawning one bounded `hc attach`
-    /// reader thread otherwise.
+    /// Subscribe to the live byte stream for `(machine, pane_id)` under the shared
+    /// `"all"` connection.
     ///
     /// # Errors
     /// Returns a diagnostic reason suitable for an SSE `fallback` event when
@@ -486,7 +544,28 @@ impl PaneStreamBroker {
         pane_id: &str,
         spec: &PaneAttachSpec,
     ) -> Result<PaneStreamSubscription, String> {
-        let key = (machine.to_owned(), pane_id.to_owned());
+        self.subscribe_for(HC_CONNECTION_ALL_ID, machine, pane_id, spec)
+    }
+
+    /// Subscribe to the live byte stream for `(connection_id, machine, pane_id)`,
+    /// reusing an active shared subprocess for that exact connection + pane when
+    /// present or spawning one bounded `hc attach` reader thread otherwise.
+    ///
+    /// # Errors
+    /// Returns a diagnostic reason suitable for an SSE `fallback` event when
+    /// capacity is exhausted or spawning the subprocess fails.
+    pub fn subscribe_for(
+        &self,
+        connection_id: &str,
+        machine: &str,
+        pane_id: &str,
+        spec: &PaneAttachSpec,
+    ) -> Result<PaneStreamSubscription, String> {
+        let key = (
+            connection_id.to_owned(),
+            machine.to_owned(),
+            pane_id.to_owned(),
+        );
         let mut rooms_guard = self
             .rooms
             .lock()
@@ -864,6 +943,93 @@ mod tests {
         assert_eq!(broker.active_stream_count(), 1);
         assert_eq!(sub2.subscriber_count(), 1);
         drop(sub2);
+        assert_eq!(broker.active_stream_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn pane_cache_and_stream_broker_isolate_connections() {
+        let cache = PaneCache::new(1_500);
+        let all_snap = cache
+            .get_or_fetch_for("all", "aspen3", 10_000, || Ok(vec![sample_pane("all-p1")]))
+            .unwrap_or_else(|err| unreachable!("{err}"));
+        let alice_snap = cache
+            .get_or_fetch_for("alice-local", "aspen3", 10_000, || {
+                Ok(vec![sample_pane("alice-p1"), sample_pane("alice-p2")])
+            })
+            .unwrap_or_else(|err| unreachable!("{err}"));
+        assert_eq!(all_snap.windows.len(), 1);
+        assert_eq!(alice_snap.windows.len(), 2);
+
+        // Invalidating alice-local must not evict "all".
+        cache.invalidate_connection("alice-local");
+        let all_hit = cache
+            .get_or_fetch_for("all", "aspen3", 10_500, || Ok(vec![]))
+            .unwrap_or_else(|err| unreachable!("{err}"));
+        assert_eq!(all_hit.windows.len(), 1);
+
+        let alice_refreshed = cache
+            .get_or_fetch_for("alice-local", "aspen3", 10_500, || {
+                Ok(vec![sample_pane("alice-p3")])
+            })
+            .unwrap_or_else(|err| unreachable!("{err}"));
+        assert_eq!(alice_refreshed.windows.len(), 1);
+        assert_eq!(
+            alice_refreshed.windows.first().map(|p| p.pane_id.as_str()),
+            Some("alice-p3")
+        );
+
+        // Stream broker isolates (connection_id, machine, pane_id) rooms.
+        let broker = PaneStreamBroker::new();
+        let path_env = std::env::var("PATH").unwrap_or_else(|_| "/bin:/usr/bin".to_owned());
+        let spec_all = PaneAttachSpec {
+            executable: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), "printf 'from-all\\n'; sleep 30".to_owned()],
+            env: vec![("PATH".to_owned(), path_env.clone())],
+        };
+        let spec_alice = PaneAttachSpec {
+            executable: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".to_owned(),
+                "printf 'from-alice\\n'; sleep 30".to_owned(),
+            ],
+            env: vec![("PATH".to_owned(), path_env)],
+        };
+
+        let mut sub_all = broker
+            .subscribe_for("all", "aspen3", "t2p", &spec_all)
+            .unwrap_or_else(|err| unreachable!("{err}"));
+        let mut sub_alice = broker
+            .subscribe_for("alice-local", "aspen3", "t2p", &spec_alice)
+            .unwrap_or_else(|err| unreachable!("{err}"));
+        assert_eq!(broker.active_stream_count(), 2);
+        assert_eq!(sub_all.subscriber_count(), 1);
+        assert_eq!(sub_alice.subscriber_count(), 1);
+
+        let ev_all = tokio::time::timeout(std::time::Duration::from_secs(3), sub_all.next_event())
+            .await
+            .unwrap_or_else(|_| unreachable!("timed out waiting for all stream"));
+        let ev_alice =
+            tokio::time::timeout(std::time::Duration::from_secs(3), sub_alice.next_event())
+                .await
+                .unwrap_or_else(|_| unreachable!("timed out waiting for alice stream"));
+        assert_eq!(
+            ev_all,
+            Some(PaneStreamEvent::Chunk {
+                seq: 1,
+                data: b"from-all\n".to_vec()
+            })
+        );
+        assert_eq!(
+            ev_alice,
+            Some(PaneStreamEvent::Chunk {
+                seq: 1,
+                data: b"from-alice\n".to_vec()
+            })
+        );
+
+        drop(sub_all);
+        assert_eq!(broker.active_stream_count(), 1);
+        drop(sub_alice);
         assert_eq!(broker.active_stream_count(), 0);
     }
 }

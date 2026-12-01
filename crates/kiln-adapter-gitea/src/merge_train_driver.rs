@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use kiln_adapter_jj::staging::{
     ConflictLocation as JjConflictLocation, JjMergeTrainShell, RegenerationOutcome, StagedPrRef,
@@ -19,9 +20,9 @@ use kiln_adapter_jj::staging::{
 use kiln_forge_shell::webhook::valid_repository_name;
 use kiln_provider_api::{PortFailure, PortResult};
 use kiln_review_core::merge_train::{
-    BatchCiResult, BatchId, ConflictLocation as CoreConflictLocation, ConflictTriage,
-    EjectionReason, MergeTrainBatch, MergeTrainCommand, MergeTrainEffect, MergeTrainError,
-    MergeTrainState, classify_conflicts,
+    BatchCiResult, BatchGroupingMode, BatchId, ConflictLocation as CoreConflictLocation,
+    ConflictTriage, EjectionReason, MergeTrainBatch, MergeTrainCommand, MergeTrainEffect,
+    MergeTrainError, MergeTrainEvent, MergeTrainEventKind, MergeTrainState, classify_conflicts,
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,7 @@ use crate::merge_train::{
     GiteaPrReadiness, MERGE_TRAIN_LABEL, NEEDS_REBASE_LABEL, PrState, format_needs_rebase_comment,
     format_queue_position_comment,
 };
+use crate::merge_train_hooks::{HookDeliveryReport, MergeTrainHookDispatcher, MergeTrainHookSink};
 use crate::{domain, infrastructure};
 
 /// Maximum UTF-8 byte length for a Gitea repository owner segment.
@@ -46,6 +48,8 @@ pub struct EnqueueSummary {
     pub position: usize,
     pub queue_len: usize,
     pub comment_id: Option<u64>,
+    #[serde(default)]
+    pub hook_deliveries: Vec<HookDeliveryReport>,
 }
 
 /// Summary for one culprit PR ejected during batch processing or bisection.
@@ -102,6 +106,8 @@ pub struct BatchStepSummary {
     pub target_moved: bool,
     pub regenerations: Vec<RegenerationOutcome>,
     pub outcome: BatchStepOutcome,
+    #[serde(default)]
+    pub hook_deliveries: Vec<HookDeliveryReport>,
 }
 
 impl BatchStepSummary {
@@ -281,6 +287,7 @@ pub struct GiteaJjMergeTrainDriver {
     repository: String,
     gitea: GiteaMergeTrainClient,
     jj_shell: JjMergeTrainShell,
+    hooks: Option<Arc<dyn MergeTrainHookSink>>,
 }
 
 impl GiteaJjMergeTrainDriver {
@@ -300,7 +307,33 @@ impl GiteaJjMergeTrainDriver {
             repository,
             gitea,
             jj_shell,
+            hooks: None,
         })
+    }
+
+    /// Attach a pluggable [`MergeTrainHookSink`] to receive structured domain events.
+    #[must_use]
+    pub fn with_hook_sink(mut self, sink: Arc<dyn MergeTrainHookSink>) -> Self {
+        self.hooks = Some(sink);
+        self
+    }
+
+    /// Attach a validated [`MergeTrainHookDispatcher`] for configured command/webhook hooks.
+    #[must_use]
+    pub fn with_hooks(self, dispatcher: MergeTrainHookDispatcher) -> Self {
+        self.with_hook_sink(Arc::new(dispatcher))
+    }
+
+    fn emit_hook_event(
+        &self,
+        event: &MergeTrainEvent,
+        deliveries: &mut Vec<HookDeliveryReport>,
+    ) -> PortResult<()> {
+        if let Some(ref sink) = self.hooks {
+            let mut reports = sink.deliver(event)?;
+            deliveries.append(&mut reports);
+        }
+        Ok(())
     }
 
     /// Repository owner segment.
@@ -350,9 +383,21 @@ impl GiteaJjMergeTrainDriver {
             .gitea
             .fetch_pr_readiness(&self.owner, &self.repo, pr_number)?;
         let command = build_enqueue_command(&self.repository, actor, &readiness, now_ms)?;
-        let (next_state, outcome) = state
+        let (mut next_state, outcome) = state
             .transition(command)
             .map_err(merge_train_error_to_port_failure)?;
+
+        if next_state.policy.grouping_mode == BatchGroupingMode::ConflictAware {
+            let touched_paths = self
+                .gitea
+                .fetch_pr_files(&self.owner, &self.repo, pr_number)?;
+            let _ = next_state
+                .apply(MergeTrainCommand::SetTouchedPaths {
+                    pr_number,
+                    touched_paths,
+                })
+                .map_err(merge_train_error_to_port_failure)?;
+        }
 
         let mut planned_comments: Vec<(u64, String, usize, usize)> = Vec::new();
         for effect in &outcome.effects {
@@ -386,6 +431,24 @@ impl GiteaJjMergeTrainDriver {
         }
 
         *state = next_state;
+
+        let mut hook_deliveries = Vec::new();
+        let mut enqueued_event = MergeTrainEvent::new(
+            MergeTrainEventKind::Enqueued,
+            self.repository.clone(),
+            readiness.base_ref.clone(),
+            now_ms,
+        )
+        .with_pr_numbers(vec![pr_number])
+        .with_actor(actor)
+        .with_details(format!(
+            "PR #{pr_number} queued at FIFO position {final_position}/{final_queue_len}"
+        ));
+        if let Some(ref base_sha) = state.target_base_sha {
+            enqueued_event = enqueued_event.with_base_sha(base_sha.clone());
+        }
+        self.emit_hook_event(&enqueued_event, &mut hook_deliveries)?;
+
         Ok(EnqueueSummary {
             pr_number,
             head_sha: readiness.head_sha,
@@ -393,6 +456,7 @@ impl GiteaJjMergeTrainDriver {
             position: final_position,
             queue_len: final_queue_len,
             comment_id: last_comment_id,
+            hook_deliveries,
         })
     }
 
@@ -445,12 +509,29 @@ impl GiteaJjMergeTrainDriver {
                 .map_err(merge_train_error_to_port_failure)?;
         }
 
+        let mut hook_deliveries = Vec::new();
+        if target_moved {
+            let mut moved_event = MergeTrainEvent::new(
+                MergeTrainEventKind::TargetMoved,
+                self.repository.clone(),
+                state.target_branch.clone(),
+                now_ms,
+            )
+            .with_base_sha(base_sha.clone());
+            if let Some(prev) = previous_base.as_deref() {
+                moved_event =
+                    moved_event.with_details(format!("target moved from {prev} to {base_sha}"));
+            }
+            self.emit_hook_event(&moved_event, &mut hook_deliveries)?;
+        }
+
         if state.paused {
             return Ok(BatchStepSummary {
                 base_sha,
                 target_moved,
                 regenerations: Vec::new(),
                 outcome: BatchStepOutcome::Idle,
+                hook_deliveries,
             });
         }
 
@@ -468,10 +549,27 @@ impl GiteaJjMergeTrainDriver {
                         target_moved,
                         regenerations: Vec::new(),
                         outcome: BatchStepOutcome::Idle,
+                        hook_deliveries,
                     });
                 }
             }
         };
+
+        let batch_planned_event = MergeTrainEvent::new(
+            MergeTrainEventKind::BatchPlanned,
+            self.repository.clone(),
+            batch.target_branch.clone(),
+            now_ms,
+        )
+        .with_batch_id(batch.batch_id.clone())
+        .with_pr_numbers(batch.pr_numbers())
+        .with_base_sha(base_sha.clone())
+        .with_details(if batch.is_bisect_probe {
+            "bisect probe batch started"
+        } else {
+            "speculative merge train batch started"
+        });
+        self.emit_hook_event(&batch_planned_event, &mut hook_deliveries)?;
 
         let pr_refs = batch_to_staged_pr_refs(&batch);
         let stack = self.jj_shell.stack_prs_linearly(&base_sha, &pr_refs)?;
@@ -511,7 +609,22 @@ impl GiteaJjMergeTrainDriver {
                                     &regen_ids,
                                     &allowed_set,
                                 )?;
+                                let regen_event = MergeTrainEvent::new(
+                                    MergeTrainEventKind::MechanicalRegenerated,
+                                    self.repository.clone(),
+                                    batch.target_branch.clone(),
+                                    now_ms,
+                                )
+                                .with_batch_id(batch.batch_id.clone())
+                                .with_pr_numbers(vec![staged.pr_number])
+                                .with_base_sha(base_sha.clone())
+                                .with_details(format!(
+                                    "regenerators [{}] updated [{}]",
+                                    regen_ids.join(", "),
+                                    outcome.modified_paths.join(", ")
+                                ));
                                 regenerations.push(outcome);
+                                self.emit_hook_event(&regen_event, &mut hook_deliveries)?;
                             }
                             MergeTrainEffect::EjectCulprit {
                                 pr_number,
@@ -542,6 +655,19 @@ impl GiteaJjMergeTrainDriver {
                     }
 
                     if !ejected.is_empty() {
+                        for culprit in &ejected {
+                            let ejected_event = MergeTrainEvent::new(
+                                MergeTrainEventKind::CulpritEjected,
+                                self.repository.clone(),
+                                batch.target_branch.clone(),
+                                now_ms,
+                            )
+                            .with_batch_id(batch.batch_id.clone())
+                            .with_pr_numbers(vec![culprit.pr_number])
+                            .with_base_sha(base_sha.clone())
+                            .with_details(culprit.details.clone());
+                            self.emit_hook_event(&ejected_event, &mut hook_deliveries)?;
+                        }
                         return Ok(BatchStepSummary {
                             base_sha,
                             target_moved,
@@ -554,6 +680,7 @@ impl GiteaJjMergeTrainDriver {
                                 landed_sha: None,
                                 landed_prs: Vec::new(),
                             },
+                            hook_deliveries,
                         });
                     }
                 }
@@ -565,6 +692,7 @@ impl GiteaJjMergeTrainDriver {
                         &batch.target_branch,
                         &gitea_conflicts,
                     )?;
+                    let kickback_conflicts = locations.clone();
                     let report = state
                         .apply(MergeTrainCommand::ReportBatchConflicts {
                             batch_id: batch.batch_id.clone(),
@@ -598,6 +726,22 @@ impl GiteaJjMergeTrainDriver {
                         &comment_body,
                     )?;
 
+                    let kickback_event = MergeTrainEvent::new(
+                        MergeTrainEventKind::LogicConflictKickback,
+                        self.repository.clone(),
+                        batch.target_branch.clone(),
+                        now_ms,
+                    )
+                    .with_batch_id(batch.batch_id.clone())
+                    .with_pr_numbers(vec![staged.pr_number])
+                    .with_base_sha(base_sha.clone())
+                    .with_conflicts(kickback_conflicts)
+                    .with_details(format!(
+                        "PR #{} kicked back with needs-rebase (comment #{})",
+                        staged.pr_number, posted.comment_id
+                    ));
+                    self.emit_hook_event(&kickback_event, &mut hook_deliveries)?;
+
                     return Ok(BatchStepSummary {
                         base_sha,
                         target_moved,
@@ -608,6 +752,7 @@ impl GiteaJjMergeTrainDriver {
                             locations: gitea_conflicts,
                             comment_id: posted.comment_id,
                         },
+                        hook_deliveries,
                     });
                 }
             }
@@ -634,6 +779,7 @@ impl GiteaJjMergeTrainDriver {
                 regenerations,
                 tip_commit_id,
                 now_ms,
+                hook_deliveries,
             )
         } else {
             self.finish_failing_batch(
@@ -644,6 +790,7 @@ impl GiteaJjMergeTrainDriver {
                 target_moved,
                 regenerations,
                 now_ms,
+                hook_deliveries,
             )
         }
     }
@@ -691,6 +838,7 @@ impl GiteaJjMergeTrainDriver {
         regenerations: Vec<RegenerationOutcome>,
         tip_commit_id: String,
         now_ms: u64,
+        mut hook_deliveries: Vec<HookDeliveryReport>,
     ) -> PortResult<BatchStepSummary> {
         let conflict_iterations = state
             .active_batch
@@ -771,6 +919,38 @@ impl GiteaJjMergeTrainDriver {
                     .mark_manually_merged(&self.owner, &self.repo, pr_number, &pushed_sha)?;
             }
 
+            for culprit in &ejected {
+                let ejected_event = MergeTrainEvent::new(
+                    MergeTrainEventKind::CulpritEjected,
+                    self.repository.clone(),
+                    batch.target_branch.clone(),
+                    now_ms,
+                )
+                .with_batch_id(batch.batch_id.clone())
+                .with_pr_numbers(vec![culprit.pr_number])
+                .with_base_sha(base_sha.clone())
+                .with_details(culprit.details.clone());
+                self.emit_hook_event(&ejected_event, &mut hook_deliveries)?;
+            }
+
+            let landed_event = MergeTrainEvent::new(
+                MergeTrainEventKind::BatchLanded,
+                self.repository.clone(),
+                batch.target_branch.clone(),
+                now_ms,
+            )
+            .with_batch_id(batch.batch_id.clone())
+            .with_pr_numbers(pr_numbers.clone())
+            .with_landed_sha(pushed_sha.clone())
+            .with_base_sha(base_sha.clone())
+            .with_details(format!(
+                "landed {} PR(s) onto {} at {}",
+                pr_numbers.len(),
+                batch.target_branch,
+                pushed_sha
+            ));
+            self.emit_hook_event(&landed_event, &mut hook_deliveries)?;
+
             return Ok(BatchStepSummary {
                 base_sha,
                 target_moved,
@@ -782,6 +962,7 @@ impl GiteaJjMergeTrainDriver {
                     ejected,
                     next_probe_batch_id,
                 },
+                hook_deliveries,
             });
         }
 
@@ -796,6 +977,7 @@ impl GiteaJjMergeTrainDriver {
                 held_sha: tip_commit_id,
                 next_probe_batch_id,
             },
+            hook_deliveries,
         })
     }
 
@@ -809,6 +991,7 @@ impl GiteaJjMergeTrainDriver {
         target_moved: bool,
         regenerations: Vec<RegenerationOutcome>,
         now_ms: u64,
+        mut hook_deliveries: Vec<HookDeliveryReport>,
     ) -> PortResult<BatchStepSummary> {
         let (next_state, outcome) = state
             .transition(MergeTrainCommand::RecordBatchCiResult(
@@ -898,6 +1081,58 @@ impl GiteaJjMergeTrainDriver {
             )?;
         }
 
+        if let Some(ref pushed_sha) = landed_sha_out {
+            let landed_event = MergeTrainEvent::new(
+                MergeTrainEventKind::BatchLanded,
+                self.repository.clone(),
+                batch.target_branch.clone(),
+                now_ms,
+            )
+            .with_batch_id(batch.batch_id.clone())
+            .with_pr_numbers(landed_prs_out.clone())
+            .with_landed_sha(pushed_sha.clone())
+            .with_base_sha(base_sha.clone())
+            .with_details(format!(
+                "landed {} PR(s) onto {} at {}",
+                landed_prs_out.len(),
+                batch.target_branch,
+                pushed_sha
+            ));
+            self.emit_hook_event(&landed_event, &mut hook_deliveries)?;
+        }
+
+        for culprit in &ejected {
+            let ejected_event = MergeTrainEvent::new(
+                MergeTrainEventKind::CulpritEjected,
+                self.repository.clone(),
+                batch.target_branch.clone(),
+                now_ms,
+            )
+            .with_batch_id(batch.batch_id.clone())
+            .with_pr_numbers(vec![culprit.pr_number])
+            .with_base_sha(base_sha.clone())
+            .with_details(culprit.details.clone());
+            self.emit_hook_event(&ejected_event, &mut hook_deliveries)?;
+        }
+
+        if let Some(ref probe) = next_probe {
+            let bisect_event = MergeTrainEvent::new(
+                MergeTrainEventKind::BatchFailedBisecting,
+                self.repository.clone(),
+                batch.target_branch.clone(),
+                now_ms,
+            )
+            .with_batch_id(batch.batch_id.clone())
+            .with_pr_numbers(batch.pr_numbers())
+            .with_base_sha(base_sha.clone())
+            .with_details(format!(
+                "batch CI failed; scheduled bisect probe {} for PRs {:?}",
+                probe.batch_id,
+                probe.pr_numbers()
+            ));
+            self.emit_hook_event(&bisect_event, &mut hook_deliveries)?;
+        }
+
         Ok(BatchStepSummary {
             base_sha,
             target_moved,
@@ -910,6 +1145,7 @@ impl GiteaJjMergeTrainDriver {
                 landed_sha: landed_sha_out,
                 landed_prs: landed_prs_out,
             },
+            hook_deliveries,
         })
     }
 
@@ -1129,6 +1365,8 @@ mod tests {
             reviewed: true,
             last_green_ms: NOW_MS - 1_000,
             enqueued_at_ms: NOW_MS,
+            touched_paths: Vec::new(),
+            fifo_skips: 0,
         };
         let batch_id = BatchId::new("mtb-0001").unwrap_or_else(|err| unreachable!("{err}"));
         let full = MergeTrainBatch {

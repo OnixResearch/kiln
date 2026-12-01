@@ -7222,3 +7222,415 @@ fn slurm_endpoints_and_slurm_autoscaler_cover_unconfigured_cached_etag_cas_and_l
     );
     Ok(())
 }
+
+#[test]
+fn per_user_hc_connections_isolation_routing_and_cas() -> TestResult {
+    let fixture = fixture()?;
+    let root = fixture._directory.path();
+    let argv_log = root.join("hc-conn-argv.log");
+    let alice_sock = "/run/user/1001/herdr-core/alice.sock";
+    let fake = executable(
+        "hc-per-user",
+        &format!(
+            r#"#!/bin/sh
+printf 'SOCK=%s ARGS=%s\n' "${{HERDR_SOCKET:-UNSET}}" "$*" >> "{argv}"
+if [ "$1" = "ls" ]; then
+  if [ "$HERDR_SOCKET" = "{alice_sock}" ]; then
+    printf '%s\n' '{{"terminals":[{{"address":"t9a","name":"alice-shell","state":"live","where":"alice-ws/t1","cwd":"/home/alice"}}]}}'
+  else
+    printf '%s\n' '{{"machines":[{{"name":"saved-peer","state":"connected"}}],"terminals":[{{"address":"t1a","name":"shared-local","state":"live","where":"fleet/t1","cwd":"/tmp"}},{{"address":"saved-peer/t2b","name":"shared-peer","state":"live","where":"fleet/t2","cwd":"/tmp"}}]}}'
+  fi
+  exit 0
+fi
+if [ "$1" = "send" ] || [ "$1" = "keys" ] || [ "$1" = "interrupt" ]; then
+  exit 0
+fi
+exit 0
+"#,
+            argv = argv_log.display(),
+            alice_sock = alice_sock,
+        ),
+    );
+    let inventory = json!({
+        "schema": "kiln.fleet-inventory.v1",
+        "executable": fake,
+        "backend": "hc",
+        "session": "fixture",
+        "environment": { "home": root, "path": "/bin:/usr/bin" },
+        "machines": [
+            { "label": COORDINATOR, "worktree_root": root },
+            { "label": PEER, "herdr_machine": "saved-peer", "worktree_root": root },
+        ],
+    });
+    fixture
+        .service
+        .set_herdr(kiln_adapter_herdr::HerdrClient::new(
+            kiln_adapter_herdr::HerdrInventory::from_json(&inventory.to_string())?,
+        )?);
+
+    let remote_ip: IpAddr = "203.0.113.88".parse()?;
+    let (alice_auth, _) = mint_scoped_token(
+        &fixture.service,
+        "alice",
+        "alice@onix.dev",
+        "repo_writer",
+        &["*"],
+    )?;
+    let (bob_auth, _) = mint_scoped_token(
+        &fixture.service,
+        "bob",
+        "bob@onix.dev",
+        "repo_writer",
+        &["*"],
+    )?;
+    let (ro_auth, _) = mint_scoped_token(
+        &fixture.service,
+        "viewer",
+        "viewer@onix.dev",
+        "read_only",
+        &["*"],
+    )?;
+    let (admin_auth, _) =
+        mint_scoped_token(&fixture.service, "admin", "admin@onix.dev", "admin", &["*"])?;
+
+    // 1. Initial GET /v1/hc/connections returns built-in "all" + ETag + 304 Not Modified.
+    let list0 = fixture.service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/hc/connections", None, Some(&alice_auth)),
+    );
+    assert_eq!(list0.status, 200, "{}", list0.body);
+    let initial_rv = list0
+        .body
+        .get("rv")
+        .and_then(Value::as_u64)
+        .ok_or("missing rv")?;
+    let list0_etag = list0
+        .etag
+        .as_deref()
+        .map(str::to_owned)
+        .ok_or("missing ETag")?;
+    assert_eq!(
+        list0
+            .body
+            .get("connections")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    let mut req_304 = authed_request("GET", "/v1/hc/connections", None, Some(&alice_auth));
+    req_304.if_none_match = Some(list0_etag);
+    let list0_304 = fixture.service.handle(remote_ip, &req_304);
+    assert_eq!(list0_304.status, 304);
+
+    // 2. Negative registration checks: read-only 403, hijack owner 403, reserved "all" 400, stale CAS 409.
+    let ro_reg = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/hc/connections/register",
+            Some(json!({ "id": "ro-conn", "label": "RO" })),
+            Some(&ro_auth),
+        ),
+    );
+    assert_eq!(ro_reg.status, 403, "{}", ro_reg.body);
+
+    let hijack = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/hc/connections/register",
+            Some(json!({ "id": "bob-hijack", "label": "Hijack", "owner": "bob@onix.dev" })),
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(hijack.status, 403, "{}", hijack.body);
+
+    let reserved = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/hc/connections/register",
+            Some(json!({ "id": "all", "label": "Override All" })),
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(reserved.status, 400, "{}", reserved.body);
+
+    let bad_cas = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/hc/connections/register",
+            Some(json!({
+                "id": "alice-local",
+                "label": "Alice Local",
+                "machine": COORDINATOR,
+                "socket_path": alice_sock,
+                "expected_rv": initial_rv + 42
+            })),
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(bad_cas.status, 409, "{}", bad_cas.body);
+
+    // 3. Alice registers her private hc connection (201) -> visible to Alice & Admin, hidden from Bob.
+    let reg = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/hc/connections/register",
+            Some(json!({
+                "id": "alice-local",
+                "label": "Alice Local",
+                "machine": COORDINATOR,
+                "socket_path": alice_sock,
+                "expected_rv": initial_rv
+            })),
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(reg.status, 201, "{}", reg.body);
+    assert_eq!(reg.body.get("id"), Some(&json!("alice-local")));
+    assert_eq!(reg.body.get("owner"), Some(&json!("alice@onix.dev")));
+    assert_eq!(reg.body.get("source"), Some(&json!("dynamic")));
+
+    let alice_list = fixture.service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/hc/connections", None, Some(&alice_auth)),
+    );
+    assert_eq!(alice_list.status, 200);
+    let rv_after_reg = alice_list
+        .body
+        .get("rv")
+        .and_then(Value::as_u64)
+        .ok_or("missing rv after register")?;
+    assert_eq!(rv_after_reg, initial_rv + 1);
+    assert_eq!(
+        alice_list
+            .body
+            .get("connections")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+
+    let bob_list = fixture.service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/hc/connections", None, Some(&bob_auth)),
+    );
+    assert_eq!(bob_list.status, 200);
+    assert_eq!(
+        bob_list
+            .body
+            .get("connections")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1),
+        "Bob must not see Alice's private hc connection"
+    );
+
+    let admin_list = fixture.service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/hc/connections", None, Some(&admin_auth)),
+    );
+    assert_eq!(admin_list.status, 200);
+    assert_eq!(
+        admin_list
+            .body
+            .get("connections")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+
+    // 4. Scoped routing, HERDR_SOCKET env isolation, cache isolation, and 403 cross-user protection.
+    let shared_windows = fixture.service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/windows", None, Some(&alice_auth)),
+    );
+    assert_eq!(shared_windows.status, 200, "{}", shared_windows.body);
+    assert_eq!(shared_windows.body.get("connection"), Some(&json!("all")));
+    assert_eq!(shared_windows.body.get("owner"), Some(&json!("all")));
+    assert_eq!(
+        shared_windows.body.pointer("/hosts/0/windows/0/pane_id"),
+        Some(&json!("t1a"))
+    );
+
+    let alice_windows = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "GET",
+            "/v1/windows?connection=alice-local",
+            None,
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(alice_windows.status, 200, "{}", alice_windows.body);
+    assert_eq!(
+        alice_windows.body.get("connection"),
+        Some(&json!("alice-local"))
+    );
+    assert_eq!(
+        alice_windows.body.get("owner"),
+        Some(&json!("alice@onix.dev"))
+    );
+    assert_eq!(
+        alice_windows.body.pointer("/hosts/0/windows/0/pane_id"),
+        Some(&json!("t9a"))
+    );
+    assert_ne!(
+        shared_windows.etag, alice_windows.etag,
+        "ETag must differ per connection"
+    );
+
+    // ?owner= filter resolves Alice's connection for Alice and refuses Bob with 403.
+    let owner_alice = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "GET",
+            "/v1/windows?owner=alice@onix.dev",
+            None,
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(owner_alice.status, 200, "{}", owner_alice.body);
+    assert_eq!(
+        owner_alice.body.get("connection"),
+        Some(&json!("alice-local"))
+    );
+
+    let bob_forbidden_win = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "GET",
+            "/v1/windows?connection=alice-local",
+            None,
+            Some(&bob_auth),
+        ),
+    );
+    assert_eq!(bob_forbidden_win.status, 403, "{}", bob_forbidden_win.body);
+    assert_eq!(
+        bob_forbidden_win.body.get("code"),
+        Some(&json!("fleet_hc_connection_forbidden"))
+    );
+
+    let bob_forbidden_owner = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "GET",
+            "/v1/windows?owner=alice@onix.dev",
+            None,
+            Some(&bob_auth),
+        ),
+    );
+    assert_eq!(
+        bob_forbidden_owner.status, 403,
+        "{}",
+        bob_forbidden_owner.body
+    );
+
+    // Send & stream scoped to ?connection=alice-local pass HERDR_SOCKET and block Bob.
+    let send_path = format!("/v1/machines/{COORDINATOR}/windows/t9a/send?connection=alice-local");
+    let send_bob = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &send_path,
+            Some(json!({ "text": "echo secret\n" })),
+            Some(&bob_auth),
+        ),
+    );
+    assert_eq!(send_bob.status, 403, "{}", send_bob.body);
+
+    let send_alice = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &send_path,
+            Some(json!({ "text": "echo hi\n" })),
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(send_alice.status, 200, "{}", send_alice.body);
+
+    let stream_path =
+        format!("/v1/machines/{COORDINATOR}/windows/t9a/stream?connection=alice-local");
+    let stream_bob = fixture.service.handle(
+        remote_ip,
+        &authed_request("GET", &stream_path, None, Some(&bob_auth)),
+    );
+    assert_eq!(stream_bob.status, 403, "{}", stream_bob.body);
+    let stream_alice = fixture.service.handle(
+        remote_ip,
+        &authed_request("GET", &stream_path, None, Some(&alice_auth)),
+    );
+    assert_eq!(stream_alice.status, 200);
+
+    // Confirm fake hc saw HERDR_SOCKET=/run/user/1001/herdr-core/alice.sock on alice-local send.
+    let log_text = std::fs::read_to_string(&argv_log)?;
+    assert!(
+        log_text.contains(&format!("SOCK={alice_sock} ARGS=send t9a echo hi")),
+        "expected HERDR_SOCKET in send invocation log, got:\n{log_text}"
+    );
+    assert!(
+        log_text.contains("SOCK=UNSET ARGS=ls --json"),
+        "expected unset HERDR_SOCKET for shared all listing, got:\n{log_text}"
+    );
+
+    // 5. Remove checks: 400 on "all", 403 for Bob, 409 on stale CAS, 200 for Alice -> 404 thereafter.
+    let rm_all = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/hc/connections/remove",
+            Some(json!({ "id": "all" })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(rm_all.status, 400, "{}", rm_all.body);
+
+    let rm_bob = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/hc/connections/remove",
+            Some(json!({ "id": "alice-local" })),
+            Some(&bob_auth),
+        ),
+    );
+    assert_eq!(rm_bob.status, 403, "{}", rm_bob.body);
+
+    let rm_cas = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/hc/connections/remove",
+            Some(json!({ "id": "alice-local", "expected_rv": initial_rv })),
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(rm_cas.status, 409, "{}", rm_cas.body);
+
+    let rm_ok = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/hc/connections/remove",
+            Some(json!({ "id": "alice-local", "expected_rv": rv_after_reg })),
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(rm_ok.status, 200, "{}", rm_ok.body);
+
+    let after_rm = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "GET",
+            "/v1/windows?connection=alice-local",
+            None,
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(after_rm.status, 404, "{}", after_rm.body);
+    Ok(())
+}

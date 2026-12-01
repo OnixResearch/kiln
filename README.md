@@ -19,7 +19,7 @@ state can be replayed.
 | Version | `0.1.0`; no tagged release yet |
 | Status | Self-hosted and under active development. No production or hostile-isolation qualification is claimed |
 | Install | From source with the Nix flake; exercised on `x86_64-linux` |
-| License | Mixed. Kiln-owned packages default to `MIT OR Apache-2.0`; see the [license map](LICENSES.md) |
+| License | Dual-licensed `MIT OR Apache-2.0` ([LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)); optional/third-party notices in [LICENSES.md](LICENSES.md) |
 | Source | Canonical on Radicle at `rad:z2wsvXm5S2sJGvuV1k5JHiwi1PbKE`, with read-only HTTPS and GitHub projections |
 
 [5-minute quickstart](docs/quickstart.md) · [Quick start](#quick-start) · [What runs today](#what-runs-today) ·
@@ -267,7 +267,7 @@ Kiln does not own these functions:
 
 ## Licensing
 
-Kiln-owned packages generally declare `MIT OR Apache-2.0`, except `kiln-adapter-pijul` (`GPL-2.0-only`). Linked AGPL/MPL dependencies and imported components retain their own terms; combined artifacts are not necessarily permissive-only. See the [license map and third-party notices](LICENSES.md). Owner-specific reuse grants do not extend to public recipients.
+Kiln is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option (all default workspace crates inherit `MIT OR Apache-2.0`; the off-by-default `kiln-adapter-pijul` crate declares `GPL-2.0-only`). Linked third-party/optional dependencies and imported components retain their own terms; combined artifacts are not necessarily permissive-only. See the [license map and third-party notices](LICENSES.md) and [`LICENSES/`](LICENSES/). Owner-specific reuse grants do not extend to public recipients.
 
 ## Repository hosting
 

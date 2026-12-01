@@ -476,15 +476,19 @@ async fn handle_live_pane_stream(
             }
         };
         let broker = service.pane_stream_broker();
-        let mut subscription =
-            match broker.subscribe(&authorized.machine, &authorized.pane_id, &spec) {
-                Ok(sub) => sub,
-                Err(reason) => {
-                    let data = format_fallback_sse_data(&reason);
-                    let _ = sender.send_event(Some("fallback"), &data).await;
-                    return;
-                }
-            };
+        let mut subscription = match broker.subscribe_for(
+            &authorized.connection_id,
+            &authorized.machine,
+            &authorized.pane_id,
+            &spec,
+        ) {
+            Ok(sub) => sub,
+            Err(reason) => {
+                let data = format_fallback_sse_data(&reason);
+                let _ = sender.send_event(Some("fallback"), &data).await;
+                return;
+            }
+        };
 
         let mut shutdown = sse_shutdown;
         let mut keepalive = tokio::time::interval(Duration::from_secs(PANE_STREAM_KEEPALIVE_SECS));

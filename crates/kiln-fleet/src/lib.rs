@@ -20,6 +20,7 @@ mod core_observer;
 pub mod dispatch;
 pub mod exec;
 pub mod guest_move;
+pub mod hc_connections;
 pub mod hold;
 pub mod http;
 pub mod identity;

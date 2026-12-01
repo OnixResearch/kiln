@@ -1986,11 +1986,20 @@ fn route(
     {
         return swarm_html_response(&request, context, principal.as_ref());
     }
-    if request.method == "GET" && request.target == crate::cockpit::ROUTE {
-        if principal.is_none() {
-            return denied(&request, context, None, 401, "unauthorized");
+    if request.method == "GET" {
+        let (cockpit_path, cockpit_query) = request
+            .target
+            .split_once('?')
+            .map_or((request.target.as_str(), None), |(path, query)| {
+                (path, Some(query))
+            });
+        if cockpit_path == crate::cockpit::ROUTE {
+            if principal.is_none() {
+                return denied(&request, context, None, 401, "unauthorized");
+            }
+            let modules = crate::cockpit::CockpitModules::from_query(cockpit_query);
+            return render_cockpit_page_with_modules(context, &modules, None, None);
         }
-        return render_cockpit_page(context, None, None);
     }
     if request.method == "POST" && request.target == crate::cockpit::ACTION_ROUTE {
         let Some(principal) = principal else {
@@ -4667,6 +4676,20 @@ fn render_cockpit_page(
     notice: Option<&str>,
     egglog_result: Option<&str>,
 ) -> ApiResponse {
+    render_cockpit_page_with_modules(
+        context,
+        &crate::cockpit::CockpitModules::default_enabled(),
+        notice,
+        egglog_result,
+    )
+}
+
+fn render_cockpit_page_with_modules(
+    context: &Context<'_>,
+    modules: &crate::cockpit::CockpitModules,
+    notice: Option<&str>,
+    egglog_result: Option<&str>,
+) -> ApiResponse {
     // Fast path: fetch the unified `/v1/snapshot` in ONE round-trip.
     let snapshot: Option<serde_json::Value> = context.fleet.and_then(|client| {
         client
@@ -4716,7 +4739,7 @@ fn render_cockpit_page(
         .lock()
         .ok()
         .map_or(0, |engine| engine.code_review_ci().len());
-    crate::cockpit::render_html_with_control_plane(
+    crate::cockpit::render_html_with_modules(
         &context.profile.origin,
         machines.as_ref(),
         claims.as_ref(),
@@ -4727,6 +4750,7 @@ fn render_cockpit_page(
         run_count,
         notice,
         egglog_result,
+        modules,
     )
 }
 

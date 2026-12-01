@@ -13,7 +13,7 @@ package-specific declarations.
   package's own source. See [LICENSE-MIT](LICENSE-MIT) and
   [LICENSE-APACHE](LICENSE-APACHE). Existing copyright notices remain unchanged.
 - **Exception:** [`kiln-adapter-pijul`](crates/kiln-adapter-pijul/Cargo.toml)
-  declares `GPL-2.0-only`. See [LICENSE-GPL-2.0](LICENSE-GPL-2.0).
+  declares `GPL-2.0-only`. See [LICENSES/GPL-2.0.txt](LICENSES/GPL-2.0.txt).
 - The permissive declaration on an adapter's own source does not relicense a
   linked dependency or establish the license of a combined executable. In
   particular, the Cairn, Patchgate, Mantle, Nix build, Nix-eval, Radicle, and GitHub adapters link Bounded Exec;
@@ -24,7 +24,7 @@ package-specific declarations.
 
 | Component and scope | Public terms and retained notices |
 | --- | --- |
-| `kiln-adapter-pijul` and its linked Pijul cohort | Adapter: `GPL-2.0-only`. `libpijul` and the Pijul fixture-producing executable at `1.0.0-beta.11` declare `GPL-2.0-or-later`; `pijul-repository` at `1.0.0-beta.10` declares the legacy identifier `GPL-2.0`. That legacy spelling is not a grant of later-version rights. Other cohort members retain their individual upstream terms. See [the Pijul adapter documentation](docs/pijul-source-adapter.md) and [GPL version 2](LICENSE-GPL-2.0). |
+| `kiln-adapter-pijul` and its linked Pijul cohort | Adapter: `GPL-2.0-only`. `libpijul` and the Pijul fixture-producing executable at `1.0.0-beta.11` declare `GPL-2.0-or-later`; `pijul-repository` at `1.0.0-beta.10` declares the legacy identifier `GPL-2.0`. That legacy spelling is not a grant of later-version rights. Other cohort members retain their individual upstream terms. See [the Pijul adapter documentation](docs/pijul-source-adapter.md) and [GPL version 2](LICENSES/GPL-2.0.txt). |
 | Bounded Exec process libraries, revision `29dac88ecded94457572db3fdfaaaab95fa91525` | `bounded-exec` and `bounded-exec-core`: `AGPL-3.0-or-later`. Retained source and license: [`vendor/bounded-exec/`](vendor/bounded-exec/) and its [`LICENSE`](vendor/bounded-exec/LICENSE). These are linked Rust libraries, not merely an external executable. |
 | UCAN observation-auth and implementation-authority cohort, revision `fca62a6ed6895689ff18112b497bc7a986516c20` | Vendored root `ucan` shell and `ucan-nostr`: `AGPL-3.0-or-later`; `ucan-core` and the immutable `verified-logic` snapshot: `MPL-2.0`. Retained license texts are in [`vendor/ucan/LICENSES/`](vendor/ucan/LICENSES/). The HTTP observation adapter and the Basalt authority adapter link this one cohort. |
 | Basalt authority adapter and packaged policy, revision `fac0d7f1fd7ac936ca4d3f251f3287666e93d4bb` | `AGPL-3.0-or-later`. Retained source and license: [`vendor/basalt/`](vendor/basalt/) and its [`LICENSE`](vendor/basalt/LICENSE). The nested UCAN snapshot is omitted and its three path dependencies resolve to Kiln's single UCAN cohort. `kiln-adapter-basalt` links this source for implementation authority; combined artifacts are not permissive-only. |
@@ -206,11 +206,11 @@ authority to publish.
 
 ## Included license texts and provenance
 
-- [LICENSE-GPL-2.0](LICENSE-GPL-2.0) is the verbatim GPL version 2 text retrieved
+- [LICENSES/GPL-2.0.txt](LICENSES/GPL-2.0.txt) is the verbatim GPL version 2 text retrieved
   from the Free Software Foundation's official
   [`https://ftp.gnu.org/gnu/Licenses/gpl-2.0.txt`](https://ftp.gnu.org/gnu/Licenses/gpl-2.0.txt).
   SHA-256: `edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6`.
-- [LICENSE-AGPL-3.0](LICENSE-AGPL-3.0) is copied verbatim from Bounded Exec's
+- [LICENSES/AGPL-3.0.txt](LICENSES/AGPL-3.0.txt) is copied verbatim from Bounded Exec's
   `LICENSE` at revision `29dac88ecded94457572db3fdfaaaab95fa91525`, also retained
   as [`vendor/bounded-exec/LICENSE`](vendor/bounded-exec/LICENSE).
   SHA-256: `0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0`.

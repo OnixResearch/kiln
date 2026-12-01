@@ -55,7 +55,8 @@ use kiln_fleet_core::watch::{WatchError, WatchEvent};
 use kiln_fleet_core::wire_types::{
     BulkWindowsResponse, CairnArchiveRequest, CairnArtifactKind as WireCairnArtifactKind,
     CairnArtifactRequest, CairnCreateRequest, CairnDependAction as WireCairnDependAction,
-    CairnDependRequest, CairnPromoteRequest, CairnValidateRequest, HexIdentity, MachineLabel,
+    CairnDependRequest, CairnPromoteRequest, CairnValidateRequest, HcConnectionId,
+    HcConnectionRegisterRequest, HcConnectionRemoveRequest, HexIdentity, MachineLabel,
     MergeTrainDequeueRequest, MergeTrainPauseRequest, MergeTrainResumeRequest,
     PaneControlAcquireRequest, PaneControlReleaseRequest, PresenceHeartbeatRequest,
     ProjectEnrollRequest, ProjectMode as WireProjectMode, ProjectRemoveRequest,
@@ -95,9 +96,13 @@ use crate::config::{FleetConfig, fleet_console_target, machine_label, validate_c
 use crate::controls::{
     ControlStore, FleetControls, MAX_EXPIRED_CLAIMS, MAX_PANE_TEXT_BYTES, RequestIdConflict,
     TickSummary, WindowCaptureFormat, bound_ansi_output, parse_claims_query,
-    parse_pane_lines_query, parse_window_capture_query, payload_hash, project_foreign_claim,
-    project_inventory_machine, project_machine_slots, sanitize_pane_output, select_expired_claims,
-    validate_reason, validate_request_id,
+    parse_pane_lines_query, parse_window_capture_query_with_connection, payload_hash,
+    project_foreign_claim, project_inventory_machine, project_machine_slots, sanitize_pane_output,
+    select_expired_claims, validate_reason, validate_request_id,
+};
+use crate::hc_connections::{
+    HcConnectionError, HcConnectionStore, ResolvedHcConnection, ScopedHcClient,
+    principal_owns_or_admin,
 };
 use crate::http::{Request, Response};
 use crate::identity::PeerIdentity;
@@ -105,7 +110,7 @@ use crate::log;
 use crate::merge_train::{MergeTrainStore, MergeTrainStoreError};
 use crate::pane_hub::{
     PANE_STREAM_DEFAULT_HISTORY, PANE_STREAM_MAX_HISTORY, PaneAttachSpec, PaneCache,
-    PaneStreamBroker, build_hc_attach_spec, format_fallback_sse_data,
+    PaneStreamBroker, format_fallback_sse_data,
 };
 use crate::projects::{ProjectError, ProjectMode, ProjectRegistry, validate_repo_name};
 use crate::slurm::{SlurmClusterBridge, SlurmCommandRunner, SlurmError};
@@ -153,6 +158,7 @@ struct WorkFilter {
 /// async SSE PTY streamer in `server.rs`.
 #[derive(Clone, Debug)]
 pub struct AuthorizedPaneStream {
+    pub connection_id: String,
     pub principal: String,
     pub machine: String,
     pub pane_id: String,
@@ -297,6 +303,7 @@ pub struct Service {
     pane_leases: Mutex<PaneLeaseRegistry>,
     pane_cache: PaneCache,
     pane_stream_broker: Arc<PaneStreamBroker>,
+    hc_connections: HcConnectionStore,
     work_meta: Mutex<BTreeMap<String, WorkMeta>>,
     slurm: Arc<SlurmClusterBridge>,
     slurm_provisioner: Arc<SlurmComputeProvisioner>,
@@ -752,6 +759,7 @@ impl Service {
         let controls = ControlStore::load(&config.implementer.database)?;
         let merge_train = MergeTrainStore::open(&config.implementer.database)?;
         let projects = ProjectRegistry::load(&config, &store.enrollment)?;
+        let hc_connections = HcConnectionStore::load(&config)?;
         // Seed static disruption_budgets and taints from config on first startup
         // without clobbering any runtime operator updates already persisted.
         if (!config.disruption_budgets.is_empty() || !config.taints.is_empty())
@@ -843,6 +851,7 @@ impl Service {
             pane_leases: Mutex::new(PaneLeaseRegistry::new()),
             pane_cache: PaneCache::default(),
             pane_stream_broker: Arc::new(PaneStreamBroker::new()),
+            hc_connections,
             work_meta: Mutex::default(),
             slurm,
             slurm_provisioner,
@@ -1272,21 +1281,25 @@ impl Service {
                 "invalid native pane ID",
             ));
         }
-        let history = parse_pane_stream_history(request.query.as_deref())?;
+        let (history, connection_id) = parse_pane_stream_query(request.query.as_deref())?;
+        let resolved = self
+            .hc_connections
+            .resolve_for(connection_id.as_deref(), &principal, self.herdr_client())
+            .map_err(hc_connection_error_response)?;
         let display = principal.display_name();
         if let Ok(mut registry) = self.pane_leases.lock() {
             let _ = registry.record_observer(host, pane_id, &display, now_ms);
         }
-        let attach_spec = match self.window_host(host) {
-            Ok(herdr) => build_hc_attach_spec(herdr.inventory(), host, pane_id, history),
-            Err(resp) => Err(resp
-                .body
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("herdr is unavailable on this host")
-                .to_owned()),
-        };
+        let configured_machines = self.config.machines();
+        let attach_spec = resolved.build_attach_spec(
+            host,
+            pane_id,
+            history,
+            &self.config.machine,
+            &configured_machines,
+        );
         Ok(AuthorizedPaneStream {
+            connection_id: resolved.connection_id,
             principal: display,
             machine: host.to_owned(),
             pane_id: pane_id.to_owned(),
@@ -1389,7 +1402,7 @@ impl Service {
                 self.herdr_windows(principal, name, request, now_ms)
             }
             ("POST", ["machines", name, "windows", pane, "capture"]) if !rest.ends_with('/') => {
-                self.capture_herdr_window(machine, name, pane, request)
+                self.capture_herdr_window(principal, name, pane, request)
             }
             ("POST", ["machines", name, "windows", pane, "send"]) if !rest.ends_with('/') => {
                 self.send_herdr_window(principal, name, pane, request, now_ms)
@@ -1567,6 +1580,13 @@ impl Service {
             ("POST", ["slurm", "jobs", id, "cancel"]) => {
                 self.slurm_job_cancel(principal, id, &request.body, now_ms)
             }
+            ("GET", ["hc", "connections"]) => self.list_hc_connections(principal, request),
+            ("POST", ["hc", "connections", "register"]) => {
+                self.register_hc_connection(principal, &request.body, now_ms)
+            }
+            ("POST", ["hc", "connections", "remove"]) => {
+                self.remove_hc_connection(principal, &request.body)
+            }
             (
                 _,
                 [
@@ -1638,6 +1658,8 @@ impl Service {
                 | ["slurm", "status" | "submit"]
                 | ["slurm", "jobs", _]
                 | ["slurm", "jobs", _, "cancel"]
+                | ["hc", "connections"]
+                | ["hc", "connections", "register" | "remove"]
                 | [
                     "attempts",
                     _,
@@ -4140,33 +4162,85 @@ impl Service {
         Ok((attempt.fence, session, agent))
     }
 
-    fn window_host(&self, host: &str) -> Result<HerdrClient, Response> {
-        let unknown = || {
-            Response::error(
-                404,
-                "fleet_herdr_host_unknown",
-                "host is not configured for Herdr windows",
-            )
-        };
-        if !machine_label(host) || !self.config.machines().contains(host) {
-            return Err(unknown());
+    fn window_host_for(
+        &self,
+        host: &str,
+        connection_id: Option<&str>,
+        principal: &PrincipalIdentity,
+    ) -> Result<(ResolvedHcConnection, ScopedHcClient), Response> {
+        let resolved = self
+            .hc_connections
+            .resolve_for(connection_id, principal, self.herdr_client())
+            .map_err(hc_connection_error_response)?;
+        let configured_machines = self.config.machines();
+        let client = resolved
+            .client_for_host(host, &self.config.machine, &configured_machines)
+            .map_err(hc_connection_error_response)?;
+        Ok((resolved, client))
+    }
+
+    fn list_hc_connections(&self, principal: &PrincipalIdentity, request: &Request) -> Handled {
+        let resp = self
+            .hc_connections
+            .list_for(principal, self.herdr_client().as_ref())
+            .map_err(hc_connection_error_response)?;
+        let payload = json!(resp);
+        let etag = compute_json_etag("hc", resp.rv, &payload);
+        if request.matches_etag(&etag) {
+            return Ok(Response::not_modified(etag));
         }
-        let herdr = self.herdr_client().ok_or_else(|| {
-            Response::error(
-                503,
-                "fleet_herdr_unavailable",
-                "no Herdr inventory is attached",
-            )
-        })?;
-        let machine = herdr.inventory().machine(host).ok_or_else(unknown)?;
-        if host != self.config.machine && machine.herdr_machine.is_none() {
-            return Err(Response::error(
-                503,
-                "fleet_herdr_unavailable",
-                "no Herdr route is configured for this host",
-            ));
-        }
-        Ok(herdr)
+        Ok(Response::new(200, payload).with_etag(etag))
+    }
+
+    fn register_hc_connection(
+        &self,
+        principal: &PrincipalIdentity,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
+        let parsed: HcConnectionRegisterRequest = parse_body(body)?;
+        let (profile, rv) = self
+            .hc_connections
+            .register(&parsed, principal, self.herdr_client().as_ref(), now_ms)
+            .map_err(hc_connection_error_response)?;
+        self.pane_cache.invalidate_connection(&profile.id);
+        let actor = principal.display_name();
+        log::info(
+            "api.hc_connection_registered",
+            json!({
+                "actor": actor,
+                "id": profile.id,
+                "owner": profile.owner,
+                "rv": rv,
+            }),
+        );
+        Ok(Response::new(201, json!(profile)))
+    }
+
+    fn remove_hc_connection(&self, principal: &PrincipalIdentity, body: &[u8]) -> Handled {
+        let parsed: HcConnectionRemoveRequest = parse_body(body)?;
+        let (removed_id, rv) = self
+            .hc_connections
+            .remove(&parsed, principal)
+            .map_err(hc_connection_error_response)?;
+        self.pane_cache.invalidate_connection(&removed_id);
+        let actor = principal.display_name();
+        log::info(
+            "api.hc_connection_removed",
+            json!({
+                "actor": actor,
+                "id": removed_id,
+                "rv": rv,
+            }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "id": removed_id,
+                "rv": rv,
+                "outcome": "removed",
+            }),
+        ))
     }
 
     // r[impl kiln.sdlc.herdr_windows]
@@ -4178,20 +4252,28 @@ impl Service {
         now_ms: u64,
     ) -> Handled {
         self.authorize_principal(principal, ApiTokenAction::PaneObserve, None)?;
-        if request.query.is_some() || !request.body.is_empty() {
+        if !request.body.is_empty() {
             return Err(Response::error(
                 400,
                 "fleet_query",
-                "window inventory does not accept parameters",
+                "window inventory does not accept a request body",
             ));
         }
-        let herdr = self.window_host(host)?;
+        let connection_id = parse_optional_connection_query(request.query.as_deref())?;
+        let (resolved, client) = self.window_host_for(host, connection_id.as_deref(), principal)?;
         let cached = self
             .pane_cache
-            .get_or_fetch(host, now_ms, || herdr.list_panes(host))
+            .get_or_fetch_for(&resolved.connection_id, host, now_ms, || {
+                client.list_panes(host)
+            })
             .map_err(window_read_error)?;
         let payload = json!({ "machine": host, "windows": cached.windows });
-        let etag = compute_json_etag("win", self.pane_cache.rv(), &payload);
+        let etag_payload = json!({
+            "connection": resolved.connection_id,
+            "machine": host,
+            "windows": cached.windows,
+        });
+        let etag = compute_json_etag("win", self.pane_cache.rv(), &etag_payload);
         if request.matches_etag(&etag) {
             return Ok(Response::not_modified(etag));
         }
@@ -4206,6 +4288,8 @@ impl Service {
     ) -> Handled {
         self.authorize_principal(principal, ApiTokenAction::PaneObserve, None)?;
         let mut machine_filter: Option<String> = None;
+        let mut connection_filter: Option<String> = None;
+        let mut owner_filter: Option<String> = None;
         if let Some(raw) = request.query.as_deref() {
             for pair in raw.split('&').filter(|part| !part.is_empty()) {
                 let Some((key, value)) = pair.split_once('=') else {
@@ -4215,56 +4299,123 @@ impl Service {
                         "malformed query parameter",
                     ));
                 };
-                if key == "machine" && machine_filter.is_none() {
-                    let parsed = MachineLabel::parse(value)
-                        .map_err(|msg| Response::error(400, "fleet_query", msg))?;
-                    machine_filter = Some(parsed.into_inner());
-                } else {
-                    return Err(Response::error(
-                        400,
-                        "fleet_query",
-                        format!("duplicate or unknown query parameter `{key}`"),
-                    ));
+                match key {
+                    "machine" if machine_filter.is_none() => {
+                        let parsed = MachineLabel::parse(value)
+                            .map_err(|msg| Response::error(400, "fleet_query", msg))?;
+                        machine_filter = Some(parsed.into_inner());
+                    }
+                    "connection" if connection_filter.is_none() => {
+                        let parsed = HcConnectionId::parse(value)
+                            .map_err(|msg| Response::error(400, "fleet_query", msg))?;
+                        connection_filter = Some(parsed.into_inner());
+                    }
+                    "owner" if owner_filter.is_none() => {
+                        let parsed = TenantId::parse(value)
+                            .map_err(|msg| Response::error(400, "fleet_query", msg))?;
+                        owner_filter = Some(parsed.into_inner());
+                    }
+                    _ => {
+                        return Err(Response::error(
+                            400,
+                            "fleet_query",
+                            format!("duplicate or unknown query parameter `{key}`"),
+                        ));
+                    }
                 }
             }
         }
-        let herdr = self.herdr_client();
-        let target_hosts: Vec<String> = if let Some(ref single) = machine_filter {
-            if !self.config.machines().contains(single.as_str()) {
-                return Err(Response::error(
-                    404,
-                    "fleet_herdr_host_unknown",
-                    "host is not configured for Herdr windows",
-                ));
+
+        if let Some(ref requested_owner) = owner_filter
+            && !requested_owner.eq_ignore_ascii_case("all")
+            && !principal_owns_or_admin(principal, requested_owner)
+        {
+            return Err(Response::error(
+                403,
+                "fleet_hc_connection_forbidden",
+                format!(
+                    "principal `{}` cannot query hc windows owned by `{requested_owner}`",
+                    principal.display_name()
+                ),
+            ));
+        }
+
+        let effective_connection = match (connection_filter, owner_filter.as_deref()) {
+            (Some(conn), _) => Some(conn),
+            (None, Some(owner)) => {
+                match self
+                    .hc_connections
+                    .first_connection_id_for_owner(owner, principal)
+                    .map_err(hc_connection_error_response)?
+                {
+                    Some(found) => Some(found),
+                    None => {
+                        let rv = self.pane_cache.rv();
+                        let bulk = BulkWindowsResponse {
+                            rv,
+                            cached_at_ms: now_ms,
+                            hosts: Vec::new(),
+                            connection: None,
+                            owner: Some(owner.to_owned()),
+                        };
+                        let etag_payload = json!({
+                            "rv": bulk.rv,
+                            "connection": bulk.connection,
+                            "owner": bulk.owner,
+                            "hosts": bulk.hosts,
+                        });
+                        let etag = compute_json_etag("win", bulk.rv, &etag_payload);
+                        if request.matches_etag(&etag) {
+                            return Ok(Response::not_modified(etag));
+                        }
+                        return Ok(Response::new(200, json!(bulk)).with_etag(etag));
+                    }
+                }
             }
-            vec![single.clone()]
-        } else if let Some(ref client) = herdr {
-            client
-                .inventory()
-                .machines
-                .iter()
-                .filter(|m| m.label == self.config.machine || m.herdr_machine.is_some())
-                .map(|m| m.label.clone())
-                .collect()
-        } else {
-            self.config
-                .machines()
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
+            (None, None) => None,
         };
+
+        let resolved = self
+            .hc_connections
+            .resolve_for(
+                effective_connection.as_deref(),
+                principal,
+                self.herdr_client(),
+            )
+            .map_err(hc_connection_error_response)?;
+        if let Some(ref requested_owner) = owner_filter
+            && !resolved.owner.eq_ignore_ascii_case(requested_owner)
+        {
+            return Err(Response::error(
+                404,
+                "fleet_hc_connection_unknown",
+                format!(
+                    "hc connection `{}` is not owned by `{requested_owner}`",
+                    resolved.connection_id
+                ),
+            ));
+        }
+
+        let configured_machines = self.config.machines();
+        let target_hosts = resolved
+            .target_hosts(
+                machine_filter.as_deref(),
+                &self.config.machine,
+                &configured_machines,
+            )
+            .map_err(hc_connection_error_response)?;
 
         let mut hosts = Vec::with_capacity(target_hosts.len());
         for host in &target_hosts {
-            let entry = match &herdr {
+            let entry = match &resolved.client {
                 Some(client) => {
-                    let has_route = client
-                        .inventory()
-                        .machine(host)
-                        .is_some_and(|m| host == &self.config.machine || m.herdr_machine.is_some());
-                    if has_route {
-                        self.pane_cache
-                            .get_or_fetch_bulk(host, now_ms, || client.list_panes(host))
+                    if resolved.has_route_for_host(host, &self.config.machine) {
+                        self.pane_cache.get_or_fetch_bulk_for(
+                            &resolved.connection_id,
+                            host,
+                            now_ms,
+                            || client.list_panes(host),
+                        )
                     } else {
                         kiln_fleet_core::wire_types::BulkWindowsHostDto {
                             machine: host.clone(),
@@ -4291,8 +4442,15 @@ impl Service {
             rv,
             cached_at_ms: now_ms,
             hosts,
+            connection: Some(resolved.connection_id.clone()),
+            owner: Some(resolved.owner.clone()),
         };
-        let etag_payload = json!({ "rv": bulk.rv, "hosts": bulk.hosts });
+        let etag_payload = json!({
+            "rv": bulk.rv,
+            "connection": bulk.connection,
+            "owner": bulk.owner,
+            "hosts": bulk.hosts,
+        });
         let etag = compute_json_etag("win", bulk.rv, &etag_payload);
         if request.matches_etag(&etag) {
             return Ok(Response::not_modified(etag));
@@ -4303,11 +4461,12 @@ impl Service {
     // POST deliberately uses the Web bridge's operator-only, same-origin JSON admission.
     fn capture_herdr_window(
         &self,
-        actor: &str,
+        principal: &PrincipalIdentity,
         host: &str,
         pane_id: &str,
         request: &Request,
     ) -> Handled {
+        let actor = principal.machine.as_str();
         self.operator(actor)?;
         if !matches!(parse_body::<Value>(&request.body)?, Value::Object(fields) if fields.is_empty())
         {
@@ -4324,10 +4483,11 @@ impl Service {
                 "invalid native pane ID",
             ));
         }
-        let query = parse_window_capture_query(request.query.as_deref())
-            .map_err(|message| Response::error(400, "fleet_query", message))?;
+        let (query, connection_id) =
+            parse_window_capture_query_with_connection(request.query.as_deref())
+                .map_err(|message| Response::error(400, "fleet_query", message))?;
         let requested_lines = query.lines;
-        let herdr = self.window_host(host)?;
+        let (resolved, herdr) = self.window_host_for(host, connection_id.as_deref(), principal)?;
         if query.format == WindowCaptureFormat::Ansi {
             let (window, size, raw) = herdr
                 .read_observed_pane_ansi(host, pane_id, requested_lines)
@@ -4335,7 +4495,7 @@ impl Service {
             let pane = bound_ansi_output(&raw, requested_lines, MAX_WINDOW_ANSI_BYTES);
             log::info(
                 "api.herdr_window_captured",
-                json!({ "actor": actor, "machine": host, "pane_id": pane_id, "requested_lines": requested_lines, "format": "ansi" }),
+                json!({ "actor": actor, "connection": resolved.connection_id, "machine": host, "pane_id": pane_id, "requested_lines": requested_lines, "format": "ansi" }),
             );
             return Ok(Response::new(
                 200,
@@ -4359,7 +4519,7 @@ impl Service {
         let pane = sanitize_pane_output(&raw, requested_lines, MAX_WINDOW_TEXT_BYTES);
         log::info(
             "api.herdr_window_captured",
-            json!({ "actor": actor, "machine": host, "pane_id": pane_id, "requested_lines": requested_lines }),
+            json!({ "actor": actor, "connection": resolved.connection_id, "machine": host, "pane_id": pane_id, "requested_lines": requested_lines }),
         );
         Ok(Response::new(
             200,
@@ -4380,15 +4540,9 @@ impl Service {
         host: &str,
         pane_id: &str,
         query: Option<&str>,
-    ) -> Result<HerdrClient, Response> {
+    ) -> Result<(String, ScopedHcClient), Response> {
         self.authorize_principal(principal, ApiTokenAction::PaneControl, None)?;
-        if query.is_some() {
-            return Err(Response::error(
-                400,
-                "fleet_query",
-                "window control does not accept query parameters",
-            ));
-        }
+        let connection_id = parse_optional_connection_query(query)?;
         if !pane_handle(pane_id) {
             return Err(Response::error(
                 400,
@@ -4396,7 +4550,8 @@ impl Service {
                 "invalid native pane ID",
             ));
         }
-        self.window_host(host)
+        let (resolved, client) = self.window_host_for(host, connection_id.as_deref(), principal)?;
+        Ok((resolved.connection_id, client))
     }
 
     fn check_pane_floor_control(
@@ -4428,7 +4583,7 @@ impl Service {
         request: &Request,
         now_ms: u64,
     ) -> Handled {
-        let herdr = self.validate_window_control_target(
+        let (connection_id, herdr) = self.validate_window_control_target(
             principal,
             host,
             pane_id,
@@ -4446,11 +4601,11 @@ impl Service {
         herdr
             .send_window_text(host, pane_id, &body.text)
             .map_err(window_control_error)?;
-        self.pane_cache.invalidate(host);
+        self.pane_cache.invalidate_for(&connection_id, host);
         let actor = principal.display_name();
         log::info(
             "api.herdr_window_sent",
-            json!({ "actor": actor, "machine": host, "pane_id": pane_id, "bytes": body.text.len() }),
+            json!({ "actor": actor, "connection": connection_id, "machine": host, "pane_id": pane_id, "bytes": body.text.len() }),
         );
         Ok(Response::new(
             200,
@@ -4470,7 +4625,7 @@ impl Service {
         request: &Request,
         now_ms: u64,
     ) -> Handled {
-        let herdr = self.validate_window_control_target(
+        let (connection_id, herdr) = self.validate_window_control_target(
             principal,
             host,
             pane_id,
@@ -4488,11 +4643,11 @@ impl Service {
         herdr
             .send_window_keys(host, pane_id, &body.keys)
             .map_err(window_control_error)?;
-        self.pane_cache.invalidate(host);
+        self.pane_cache.invalidate_for(&connection_id, host);
         let actor = principal.display_name();
         log::info(
             "api.herdr_window_keys",
-            json!({ "actor": actor, "machine": host, "pane_id": pane_id, "count": body.keys.len() }),
+            json!({ "actor": actor, "connection": connection_id, "machine": host, "pane_id": pane_id, "count": body.keys.len() }),
         );
         Ok(Response::new(
             200,
@@ -4512,7 +4667,7 @@ impl Service {
         request: &Request,
         now_ms: u64,
     ) -> Handled {
-        let herdr = self.validate_window_control_target(
+        let (connection_id, herdr) = self.validate_window_control_target(
             principal,
             host,
             pane_id,
@@ -4531,11 +4686,11 @@ impl Service {
         herdr
             .interrupt_window(host, pane_id)
             .map_err(window_control_error)?;
-        self.pane_cache.invalidate(host);
+        self.pane_cache.invalidate_for(&connection_id, host);
         let actor = principal.display_name();
         log::info(
             "api.herdr_window_interrupted",
-            json!({ "actor": actor, "machine": host, "pane_id": pane_id }),
+            json!({ "actor": actor, "connection": connection_id, "machine": host, "pane_id": pane_id }),
         );
         Ok(Response::new(
             200,
@@ -4702,7 +4857,11 @@ impl Service {
     ) -> Handled {
         self.authorize_principal(principal, ApiTokenAction::PaneObserve, None)?;
         self.validate_pane_host_and_id(host, pane_id)?;
-        let _ = parse_pane_stream_history(request.query.as_deref())?;
+        let (_history, connection_id) = parse_pane_stream_query(request.query.as_deref())?;
+        let _resolved = self
+            .hc_connections
+            .resolve_for(connection_id.as_deref(), principal, self.herdr_client())
+            .map_err(hc_connection_error_response)?;
         let actor = principal.display_name();
         if let Ok(mut registry) = self.pane_leases.lock() {
             let _ = registry.record_observer(host, pane_id, &actor, now_ms);
@@ -7092,10 +7251,46 @@ fn work_matches_filter(
     true
 }
 
-fn parse_pane_stream_history(query: Option<&str>) -> Result<u32, Response> {
-    let mut history = PANE_STREAM_DEFAULT_HISTORY;
+fn parse_optional_connection_query(query: Option<&str>) -> Result<Option<String>, Response> {
     let Some(raw) = query else {
-        return Ok(history);
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Err(Response::error(
+            400,
+            "fleet_query",
+            "query must not be empty",
+        ));
+    }
+    let mut connection: Option<String> = None;
+    for pair in raw.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(Response::error(
+                400,
+                "fleet_query",
+                "malformed query parameter",
+            ));
+        };
+        if key == "connection" && connection.is_none() {
+            let parsed = HcConnectionId::parse(value)
+                .map_err(|msg| Response::error(400, "fleet_query", msg))?;
+            connection = Some(parsed.into_inner());
+        } else {
+            return Err(Response::error(
+                400,
+                "fleet_query",
+                format!("duplicate or unknown query parameter `{key}`"),
+            ));
+        }
+    }
+    Ok(connection)
+}
+
+fn parse_pane_stream_query(query: Option<&str>) -> Result<(u32, Option<String>), Response> {
+    let mut history = PANE_STREAM_DEFAULT_HISTORY;
+    let mut connection: Option<String> = None;
+    let Some(raw) = query else {
+        return Ok((history, connection));
     };
     let mut seen_history = false;
     let mut seen_observe = false;
@@ -7132,6 +7327,11 @@ fn parse_pane_stream_history(query: Option<&str>) -> Result<u32, Response> {
                     ));
                 }
             }
+            "connection" if connection.is_none() => {
+                let parsed = HcConnectionId::parse(value)
+                    .map_err(|msg| Response::error(400, "fleet_query", msg))?;
+                connection = Some(parsed.into_inner());
+            }
             _ => {
                 return Err(Response::error(
                     400,
@@ -7141,7 +7341,32 @@ fn parse_pane_stream_history(query: Option<&str>) -> Result<u32, Response> {
             }
         }
     }
-    Ok(history)
+    Ok((history, connection))
+}
+
+fn hc_connection_error_response(error: HcConnectionError) -> Response {
+    match error {
+        HcConnectionError::Invalid { code, message } => Response::error(400, code, message),
+        HcConnectionError::Forbidden { code, message } => Response::error(403, code, message),
+        HcConnectionError::NotFound { code, message } => Response::error(404, code, message),
+        HcConnectionError::Conflict {
+            code,
+            message,
+            expected_rv: Some(expected),
+            current_rv: Some(current),
+        } => Response::new(
+            409,
+            json!({
+                "code": code,
+                "error": message,
+                "expected_rv": expected,
+                "current_rv": current,
+            }),
+        ),
+        HcConnectionError::Conflict { code, message, .. } => Response::error(409, code, message),
+        HcConnectionError::Unavailable { code, message } => Response::error(503, code, message),
+        HcConnectionError::Internal { code, message } => Response::error(500, code, message),
+    }
 }
 
 fn watch_event_matches_repo(event: &WatchEvent, repo: &str) -> bool {
@@ -7330,7 +7555,11 @@ fn required_token_action(method: &str, path: &str) -> ApiTokenAction {
         ApiTokenAction::ManageTokens
     } else if trimmed.starts_with("/v1/approvals/") {
         ApiTokenAction::ApprovePr
-    } else if trimmed == "/v1/claims" || trimmed.starts_with("/v1/claims/") {
+    } else if trimmed == "/v1/claims"
+        || trimmed.starts_with("/v1/claims/")
+        || trimmed == "/v1/hc/connections/register"
+        || trimmed == "/v1/hc/connections/remove"
+    {
         ApiTokenAction::ManageClaims
     } else if trimmed == "/v1/work/admit" || trimmed.starts_with("/v1/work/") {
         ApiTokenAction::WorkMutate
@@ -7672,6 +7901,7 @@ pub enum QueryParamBound {
     ChangeId,
     TenantId,
     MachineLabel,
+    HcConnectionId,
 }
 
 /// Named query parameter bound attached to a registered Fleet RPC endpoint.
@@ -7725,10 +7955,25 @@ const WORK_LIST_QUERY_BOUNDS: &[QueryParamSpec] = &[
     },
 ];
 
-const WINDOWS_LIST_QUERY_BOUNDS: &[QueryParamSpec] = &[QueryParamSpec {
-    key: "machine",
-    bound: QueryParamBound::MachineLabel,
+const WINDOWS_CONNECTION_QUERY_BOUNDS: &[QueryParamSpec] = &[QueryParamSpec {
+    key: "connection",
+    bound: QueryParamBound::HcConnectionId,
 }];
+
+const WINDOWS_LIST_QUERY_BOUNDS: &[QueryParamSpec] = &[
+    QueryParamSpec {
+        key: "machine",
+        bound: QueryParamBound::MachineLabel,
+    },
+    QueryParamSpec {
+        key: "connection",
+        bound: QueryParamBound::HcConnectionId,
+    },
+    QueryParamSpec {
+        key: "owner",
+        bound: QueryParamBound::TenantId,
+    },
+];
 
 const WINDOWS_STREAM_QUERY_BOUNDS: &[QueryParamSpec] = &[
     QueryParamSpec {
@@ -7741,6 +7986,10 @@ const WINDOWS_STREAM_QUERY_BOUNDS: &[QueryParamSpec] = &[
     QueryParamSpec {
         key: "observe",
         bound: QueryParamBound::Enum(&["true", "false"]),
+    },
+    QueryParamSpec {
+        key: "connection",
+        bound: QueryParamBound::HcConnectionId,
     },
 ];
 
@@ -7786,6 +8035,10 @@ const WINDOW_CAPTURE_QUERY_BOUNDS: &[QueryParamSpec] = &[
     QueryParamSpec {
         key: "source",
         bound: QueryParamBound::Enum(&["visible"]),
+    },
+    QueryParamSpec {
+        key: "connection",
+        bound: QueryParamBound::HcConnectionId,
     },
 ];
 
@@ -7863,6 +8116,7 @@ pub fn rpc_query_bounds(rpc_id: &str) -> &'static [QueryParamSpec] {
         QueryKind::WorkList => WORK_LIST_QUERY_BOUNDS,
         QueryKind::AttemptPane => PANE_QUERY_BOUNDS,
         QueryKind::WindowCapture => WINDOW_CAPTURE_QUERY_BOUNDS,
+        QueryKind::WindowsConnection => WINDOWS_CONNECTION_QUERY_BOUNDS,
         QueryKind::WindowsList => WINDOWS_LIST_QUERY_BOUNDS,
         QueryKind::WindowsStream => WINDOWS_STREAM_QUERY_BOUNDS,
         QueryKind::SwarmBoard => SWARM_BOARD_QUERY_BOUNDS,
@@ -8059,6 +8313,7 @@ fn validate_query_bound(key: &str, value: &str, bound: QueryParamBound) -> Resul
         }
         QueryParamBound::TenantId => TenantId::parse(value).map(|_| ()),
         QueryParamBound::MachineLabel => MachineLabel::parse(value).map(|_| ()),
+        QueryParamBound::HcConnectionId => HcConnectionId::parse(value).map(|_| ()),
     }
 }
 

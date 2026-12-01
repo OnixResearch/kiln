@@ -46,6 +46,14 @@ pub const DEFAULT_MAX_CONFLICT_ITERATIONS: u32 = 3;
 pub const DEFAULT_TARGET_BRANCH: &str = "dev";
 /// Protected primary branch names refused whenever `forbid_main_target` is enabled.
 pub const FORBIDDEN_MAIN_BRANCHES: [&str; 2] = ["main", "master"];
+/// Maximum number of repository-relative touched paths tracked per queued PR entry.
+pub const MAX_TOUCHED_PATHS_PER_ENTRY: usize = 512;
+/// Default maximum number of times a queued PR may be skipped by conflict-aware grouping.
+pub const DEFAULT_MAX_FIFO_SKIPS: u32 = 3;
+/// Absolute upper bound on [`MergeTrainPolicy::max_fifo_skips`].
+pub const MAX_FIFO_SKIPS_CEILING: u32 = 32;
+/// Schema version for provider-neutral [`MergeTrainEvent`] payloads.
+pub const MERGE_TRAIN_EVENT_SCHEMA_VERSION: u16 = 1;
 
 const BATCH_ID_DOMAIN: &[u8] = b"kiln.merge-train.batch-id.v1\0";
 const BATCH_ID_DIGEST_BYTES: usize = 16;
@@ -519,6 +527,21 @@ pub fn classify_conflicts(
     }
 }
 
+/// Strategy used to group queued pull requests into speculative CI batches.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchGroupingMode {
+    /// Strictly preserve arrival order (`queued[..take_count]`).
+    #[default]
+    StrictFifo,
+    /// Group non-overlapping pull requests around the FIFO head while bounding skips per entry.
+    ConflictAware,
+}
+
+const fn default_max_fifo_skips() -> u32 {
+    DEFAULT_MAX_FIFO_SKIPS
+}
+
 /// Policy bounds and safety guards for a merge train.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MergeTrainPolicy {
@@ -530,6 +553,10 @@ pub struct MergeTrainPolicy {
     pub green_window_ms: u64,
     pub max_conflict_iterations: u32,
     pub mechanical_allowlist: MechanicalAllowlist,
+    #[serde(default)]
+    pub grouping_mode: BatchGroupingMode,
+    #[serde(default = "default_max_fifo_skips")]
+    pub max_fifo_skips: u32,
 }
 
 impl Default for MergeTrainPolicy {
@@ -545,6 +572,8 @@ impl Default for MergeTrainPolicy {
             green_window_ms: DEFAULT_GREEN_WINDOW_MS,
             max_conflict_iterations: DEFAULT_MAX_CONFLICT_ITERATIONS,
             mechanical_allowlist: MechanicalAllowlist::default(),
+            grouping_mode: BatchGroupingMode::StrictFifo,
+            max_fifo_skips: DEFAULT_MAX_FIFO_SKIPS,
         }
     }
 }
@@ -590,6 +619,12 @@ impl MergeTrainPolicy {
                 reason: "green_window_ms must be greater than zero".to_string(),
             });
         }
+        if self.max_fifo_skips > MAX_FIFO_SKIPS_CEILING {
+            return Err(MergeTrainError::InvalidPolicy {
+                field: "max_fifo_skips".to_string(),
+                reason: format!("must be <= {MAX_FIFO_SKIPS_CEILING}"),
+            });
+        }
         self.mechanical_allowlist.validate()?;
         Ok(())
     }
@@ -623,6 +658,10 @@ pub struct MergeTrainEntry {
     pub reviewed: bool,
     pub last_green_ms: u64,
     pub enqueued_at_ms: u64,
+    #[serde(default)]
+    pub touched_paths: Vec<String>,
+    #[serde(default)]
+    pub fifo_skips: u32,
 }
 
 /// One speculative CI batch (normal or bisection probe) bound to an exact `base_sha`.
@@ -776,6 +815,10 @@ pub enum MergeTrainCommand {
         locations: Vec<ConflictLocation>,
         observed_at_ms: u64,
     },
+    SetTouchedPaths {
+        pr_number: u64,
+        touched_paths: Vec<String>,
+    },
 }
 
 /// Requested imperative-shell effects emitted by state transitions.
@@ -829,6 +872,143 @@ pub struct CommandOutcome {
     pub planned_batch: Option<MergeTrainBatch>,
 }
 
+/// Structured domain event kind for provider-neutral external merge train hooks.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeTrainEventKind {
+    Enqueued,
+    AutoDequeued,
+    Dequeued,
+    BatchPlanned,
+    MechanicalRegenerated,
+    LogicConflictKickback,
+    BatchLanded,
+    BatchFailedBisecting,
+    CulpritEjected,
+    TargetMoved,
+    Paused,
+    Resumed,
+}
+
+impl MergeTrainEventKind {
+    /// Returns the stable `snake_case` identifier for this event kind.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Enqueued => "enqueued",
+            Self::AutoDequeued => "auto_dequeued",
+            Self::Dequeued => "dequeued",
+            Self::BatchPlanned => "batch_planned",
+            Self::MechanicalRegenerated => "mechanical_regenerated",
+            Self::LogicConflictKickback => "logic_conflict_kickback",
+            Self::BatchLanded => "batch_landed",
+            Self::BatchFailedBisecting => "batch_failed_bisecting",
+            Self::CulpritEjected => "culprit_ejected",
+            Self::TargetMoved => "target_moved",
+            Self::Paused => "paused",
+            Self::Resumed => "resumed",
+        }
+    }
+}
+
+impl fmt::Display for MergeTrainEventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Provider-neutral structured domain event emitted for configurable external hooks.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MergeTrainEvent {
+    pub schema_version: u16,
+    pub kind: MergeTrainEventKind,
+    pub repository: String,
+    pub target_branch: String,
+    pub timestamp_ms: u64,
+    pub batch_id: Option<BatchId>,
+    pub pr_numbers: Vec<u64>,
+    pub landed_sha: Option<String>,
+    pub base_sha: Option<String>,
+    pub conflicts: Vec<ConflictLocation>,
+    pub actor: Option<String>,
+    pub details: Option<String>,
+}
+
+impl MergeTrainEvent {
+    /// Creates a new [`MergeTrainEvent`] stamped with [`MERGE_TRAIN_EVENT_SCHEMA_VERSION`].
+    #[must_use]
+    pub fn new(
+        kind: MergeTrainEventKind,
+        repository: impl Into<String>,
+        target_branch: impl Into<String>,
+        timestamp_ms: u64,
+    ) -> Self {
+        Self {
+            schema_version: MERGE_TRAIN_EVENT_SCHEMA_VERSION,
+            kind,
+            repository: repository.into(),
+            target_branch: target_branch.into(),
+            timestamp_ms,
+            batch_id: None,
+            pr_numbers: Vec::new(),
+            landed_sha: None,
+            base_sha: None,
+            conflicts: Vec::new(),
+            actor: None,
+            details: None,
+        }
+    }
+
+    /// Attaches a batch identifier to this event.
+    #[must_use]
+    pub fn with_batch_id(mut self, batch_id: BatchId) -> Self {
+        self.batch_id = Some(batch_id);
+        self
+    }
+
+    /// Attaches the ordered pull request numbers associated with this event.
+    #[must_use]
+    pub fn with_pr_numbers(mut self, pr_numbers: Vec<u64>) -> Self {
+        self.pr_numbers = pr_numbers;
+        self
+    }
+
+    /// Attaches the landed commit SHA to this event.
+    #[must_use]
+    pub fn with_landed_sha(mut self, landed_sha: impl Into<String>) -> Self {
+        self.landed_sha = Some(landed_sha.into());
+        self
+    }
+
+    /// Attaches the base commit SHA to this event.
+    #[must_use]
+    pub fn with_base_sha(mut self, base_sha: impl Into<String>) -> Self {
+        self.base_sha = Some(base_sha.into());
+        self
+    }
+
+    /// Attaches conflict locations to this event.
+    #[must_use]
+    pub fn with_conflicts(mut self, conflicts: Vec<ConflictLocation>) -> Self {
+        self.conflicts = conflicts;
+        self
+    }
+
+    /// Attaches the actor identity to this event.
+    #[must_use]
+    pub fn with_actor(mut self, actor: impl Into<String>) -> Self {
+        self.actor = Some(actor.into());
+        self
+    }
+
+    /// Attaches human-readable details to this event.
+    #[must_use]
+    pub fn with_details(mut self, details: impl Into<String>) -> Self {
+        self.details = Some(details.into());
+        self
+    }
+}
+
 /// Cumulative merge train counters and latency totals.
 ///
 /// Note: `bisect_ejected_total` counts all PRs ejected via CI bisection, while
@@ -848,6 +1028,7 @@ pub struct MergeTrainMetrics {
     pub target_drift_invalidations_total: u64,
     pub total_wait_ms: u64,
     pub conflict_iterations_total: u64,
+    pub conflict_aware_reorders_total: u64,
 }
 
 /// One queued entry paired with its 1-based FIFO position for status views.
@@ -1068,13 +1249,106 @@ impl MergeTrainState {
                     reason: "target base SHA must be known before planning a batch".to_string(),
                 })?;
 
-        let take_count = self.queued.len().min(self.policy.max_batch_size);
-        let entries: Vec<MergeTrainEntry> = self.queued.drain(..take_count).collect();
+        let entries = self.select_batch_entries();
         let batch = self.launch_batch(entries, base_sha, now_ms, false)?;
         let effect = MergeTrainEffect::RunBatchCi {
             batch: batch.clone(),
         };
         Ok(Some((batch, vec![effect])))
+    }
+
+    fn select_batch_entries(&mut self) -> Vec<MergeTrainEntry> {
+        match self.policy.grouping_mode {
+            BatchGroupingMode::StrictFifo => {
+                let take_count = self.queued.len().min(self.policy.max_batch_size);
+                self.queued.drain(..take_count).collect()
+            }
+            BatchGroupingMode::ConflictAware => self.select_conflict_aware_batch(),
+        }
+    }
+
+    fn select_conflict_aware_batch(&mut self) -> Vec<MergeTrainEntry> {
+        if self.queued.is_empty() {
+            return Vec::new();
+        }
+        let max_batch_size = self.policy.max_batch_size;
+        let mut selected_indices = BTreeSet::new();
+        let mut batch_non_mechanical: BTreeSet<&str> = BTreeSet::new();
+        let mut has_skipped = false;
+        let mut reordered_count: u64 = 0;
+
+        // Always select index 0 (FIFO head-of-line anchor so front never starves).
+        if let Some(head) = self.queued.first() {
+            selected_indices.insert(0usize);
+            for path in &head.touched_paths {
+                if self.policy.mechanical_allowlist.match_path(path).is_none() {
+                    batch_non_mechanical.insert(path.as_str());
+                }
+            }
+        }
+
+        for (idx, candidate) in self.queued.iter().enumerate().skip(1) {
+            if selected_indices.len() >= max_batch_size {
+                break;
+            }
+
+            let is_compatible = if candidate.touched_paths.is_empty() {
+                // If the batch also has no known non-mechanical paths (caller did not supply
+                // touched_paths), degrade smoothly to FIFO; otherwise treat unknown diff as
+                // potentially overlapping.
+                batch_non_mechanical.is_empty()
+            } else {
+                candidate
+                    .touched_paths
+                    .iter()
+                    .filter(|p| self.policy.mechanical_allowlist.match_path(p).is_none())
+                    .all(|p| !batch_non_mechanical.contains(p.as_str()))
+            };
+
+            if is_compatible {
+                selected_indices.insert(idx);
+                for path in &candidate.touched_paths {
+                    if self.policy.mechanical_allowlist.match_path(path).is_none() {
+                        batch_non_mechanical.insert(path.as_str());
+                    }
+                }
+                if has_skipped {
+                    reordered_count = reordered_count.saturating_add(1);
+                }
+            } else {
+                has_skipped = true;
+                // Anti-starvation barrier: once a skipped entry reaches max_fifo_skips,
+                // stop scanning so no newer PR can jump past it.
+                if candidate.fifo_skips >= self.policy.max_fifo_skips {
+                    break;
+                }
+            }
+        }
+
+        let max_selected_idx = selected_indices.iter().next_back().copied().unwrap_or(0);
+        let selected_count = selected_indices.len();
+        let remaining_cap = self.queued.len().saturating_sub(selected_count);
+        let mut selected_entries = Vec::with_capacity(selected_count);
+        let mut remaining_entries = Vec::with_capacity(remaining_cap);
+
+        for (idx, mut entry) in core::mem::take(&mut self.queued).into_iter().enumerate() {
+            if selected_indices.contains(&idx) {
+                selected_entries.push(entry);
+            } else {
+                if idx < max_selected_idx {
+                    entry.fifo_skips = entry.fifo_skips.saturating_add(1);
+                }
+                remaining_entries.push(entry);
+            }
+        }
+
+        self.queued = remaining_entries;
+        self.metrics.conflict_aware_reorders_total = self
+            .metrics
+            .conflict_aware_reorders_total
+            .saturating_add(reordered_count);
+
+        selected_entries
     }
 
     /// Records the CI result for the currently active batch, advancing `dev` on pass
@@ -1169,6 +1443,10 @@ impl MergeTrainState {
                 locations,
                 observed_at_ms: _,
             } => self.handle_report_batch_conflicts(batch_id, pr_number, &locations),
+            MergeTrainCommand::SetTouchedPaths {
+                pr_number,
+                touched_paths,
+            } => self.handle_set_touched_paths(pr_number, touched_paths),
         }
     }
 
@@ -1250,6 +1528,8 @@ impl MergeTrainState {
             reviewed,
             last_green_ms: green_ms,
             enqueued_at_ms,
+            touched_paths: Vec::new(),
+            fifo_skips: 0,
         });
         let position = self.queued.len();
         self.metrics.enqueued_total = self.metrics.enqueued_total.saturating_add(1);
@@ -1558,6 +1838,45 @@ impl MergeTrainState {
                 })
             }
         }
+    }
+
+    fn handle_set_touched_paths(
+        &mut self,
+        pr_number: u64,
+        touched_paths: Vec<String>,
+    ) -> Result<CommandOutcome, MergeTrainError> {
+        let Some(entry_idx) = self
+            .queued
+            .iter()
+            .position(|entry| entry.pr_number == pr_number)
+        else {
+            return Err(MergeTrainError::EntryNotFound { pr_number });
+        };
+        if touched_paths.len() > MAX_TOUCHED_PATHS_PER_ENTRY {
+            return Err(MergeTrainError::InvalidInput {
+                field: "touched_paths".to_string(),
+                reason: format!(
+                    "touched_paths count {} exceeds MAX_TOUCHED_PATHS_PER_ENTRY ({MAX_TOUCHED_PATHS_PER_ENTRY})",
+                    touched_paths.len()
+                ),
+            });
+        }
+
+        let mut canonical = BTreeSet::new();
+        for path in touched_paths {
+            validate_repo_path("touched_paths", &path).map_err(|err| match err {
+                MergeTrainError::InvalidPolicy { field, reason } => {
+                    MergeTrainError::InvalidInput { field, reason }
+                }
+                other => other,
+            })?;
+            canonical.insert(path);
+        }
+
+        if let Some(entry) = self.queued.get_mut(entry_idx) {
+            entry.touched_paths = canonical.into_iter().collect();
+        }
+        Ok(CommandOutcome::default())
     }
 
     fn record_batch_ci_result_in_place(
@@ -3282,6 +3601,8 @@ mod tests {
             reviewed: true,
             last_green_ms: 900,
             enqueued_at_ms: 1_000,
+            touched_paths: Vec::new(),
+            fifo_skips: 0,
         };
         let id1 = compute_batch_id(
             "OnixResearch/kiln",
@@ -3601,7 +3922,7 @@ mod tests {
             return false;
         }
         while let ([ha, ra @ ..], [hb, rb @ ..]) = (a, b) {
-            if ha.to_ascii_lowercase() != hb.to_ascii_lowercase() {
+            if !ha.eq_ignore_ascii_case(hb) {
                 return false;
             }
             a = ra;
@@ -3613,10 +3934,13 @@ mod tests {
     // Compile-time invariants for merge train bounds and forbidden branch policy.
     const _: () = {
         assert!(MERGE_TRAIN_STATE_VERSION >= 1);
+        assert!(MERGE_TRAIN_EVENT_SCHEMA_VERSION >= 1);
         assert!(MAX_TRAIN_ENTRIES > 0);
         assert!(MAX_BATCH_SIZE > 0);
         assert!(MAX_BATCH_SIZE <= MAX_BATCH_SIZE_CEILING);
         assert!(MAX_BATCH_SIZE_CEILING <= MAX_TRAIN_ENTRIES);
+        assert!(MAX_TOUCHED_PATHS_PER_ENTRY > 0);
+        assert!(DEFAULT_MAX_FIFO_SKIPS <= MAX_FIFO_SKIPS_CEILING);
         assert!(DEFAULT_GREEN_WINDOW_MS > 0);
         assert!(DEFAULT_BATCH_WAIT_MS > 0);
         assert!(DEFAULT_MAX_CONFLICT_ITERATIONS > 0);
@@ -3905,5 +4229,584 @@ mod tests {
             }
             assert_contiguous_invariants(&state);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Conflict-aware pre-grouping, anti-starvation, and domain events
+    // -------------------------------------------------------------------------
+
+    fn set_paths_cmd(pr_number: u64, paths: &[&str]) -> MergeTrainCommand {
+        MergeTrainCommand::SetTouchedPaths {
+            pr_number,
+            touched_paths: paths.iter().map(|p| (*p).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn strict_fifo_keeps_arrival_order_even_when_touched_paths_overlap() {
+        let policy = MergeTrainPolicy {
+            max_batch_size: 3,
+            grouping_mode: BatchGroupingMode::StrictFifo,
+            ..MergeTrainPolicy::default()
+        };
+        let mut state = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "base-fifo-0",
+            policy,
+        ));
+        for pr in 1..=4 {
+            must_ok(state.apply(enqueue_cmd(pr, 10_000 + pr * 10)));
+        }
+        must_ok(state.apply(set_paths_cmd(1, &["src/a.rs"])));
+        must_ok(state.apply(set_paths_cmd(2, &["src/a.rs"])));
+        must_ok(state.apply(set_paths_cmd(3, &["src/b.rs"])));
+        must_ok(state.apply(set_paths_cmd(4, &["src/c.rs"])));
+
+        let (batch, _effects) = must_some(must_ok(state.plan_next_batch(11_000, false)));
+        assert_eq!(batch.pr_numbers(), vec![1, 2, 3]);
+        assert_eq!(state.metrics.conflict_aware_reorders_total, 0);
+        assert_eq!(state.queued.len(), 1);
+        assert_eq!(state.queued.first().map(|e| e.pr_number), Some(4));
+        assert_eq!(state.queued.first().map(|e| e.fifo_skips), Some(0));
+    }
+
+    #[test]
+    fn conflict_aware_groups_disjoint_prs_and_tracks_skips_and_reorders() {
+        let policy = MergeTrainPolicy {
+            max_batch_size: 3,
+            grouping_mode: BatchGroupingMode::ConflictAware,
+            ..MergeTrainPolicy::default()
+        };
+        let mut state = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "base-ca-0",
+            policy,
+        ));
+        for pr in 1..=4 {
+            must_ok(state.apply(enqueue_cmd(pr, 10_000 + pr * 10)));
+        }
+        must_ok(state.apply(set_paths_cmd(1, &["src/a.rs"])));
+        must_ok(state.apply(set_paths_cmd(2, &["src/a.rs"])));
+        must_ok(state.apply(set_paths_cmd(3, &["src/b.rs"])));
+        must_ok(state.apply(set_paths_cmd(4, &["src/c.rs"])));
+
+        let (batch, _effects) = must_some(must_ok(state.plan_next_batch(11_000, false)));
+        assert_eq!(batch.pr_numbers(), vec![1, 3, 4]);
+        assert_eq!(state.metrics.conflict_aware_reorders_total, 2);
+        assert_eq!(state.queued.len(), 1);
+        let skipped = must_some(state.queued.first());
+        assert_eq!(skipped.pr_number, 2);
+        assert_eq!(skipped.fifo_skips, 1);
+
+        // Land batch 1 and verify PR 2 is now head-of-line anchor in batch 2.
+        must_ok(state.record_batch_ci_result(BatchCiResult::Passed {
+            batch_id: batch.batch_id,
+            tested_base_sha: "base-ca-0".to_string(),
+            landed_sha: "base-ca-1".to_string(),
+            completed_at_ms: 12_000,
+            conflict_iterations: 0,
+        }));
+        let (batch2, _) = must_some(must_ok(state.plan_next_batch(12_500, true)));
+        assert_eq!(batch2.pr_numbers(), vec![2]);
+        assert!(state.queued.is_empty());
+    }
+
+    #[test]
+    fn conflict_aware_ignores_allowlisted_mechanical_paths() {
+        let allowlist = must_ok(MechanicalAllowlist::new(vec![AllowlistRule {
+            matcher: PathMatchRule::Exact("Cargo.lock".to_string()),
+            regenerator_id: "cargo_lock".to_string(),
+        }]));
+        let policy = MergeTrainPolicy {
+            max_batch_size: 2,
+            grouping_mode: BatchGroupingMode::ConflictAware,
+            mechanical_allowlist: allowlist,
+            ..MergeTrainPolicy::default()
+        };
+        let mut state = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "base-mech-0",
+            policy,
+        ));
+        must_ok(state.apply(enqueue_cmd(1, 10_000)));
+        must_ok(state.apply(enqueue_cmd(2, 10_010)));
+        must_ok(state.apply(set_paths_cmd(1, &["src/a.rs", "Cargo.lock"])));
+        must_ok(state.apply(set_paths_cmd(2, &["src/b.rs", "Cargo.lock"])));
+
+        let (batch, _) = must_some(must_ok(state.plan_next_batch(11_000, false)));
+        assert_eq!(batch.pr_numbers(), vec![1, 2]);
+        assert_eq!(state.metrics.conflict_aware_reorders_total, 0);
+        assert!(state.queued.is_empty());
+
+        // Contrast: without Cargo.lock allowlisted, PR 2 conflicts on Cargo.lock and is skipped.
+        let strict_policy = MergeTrainPolicy {
+            max_batch_size: 2,
+            grouping_mode: BatchGroupingMode::ConflictAware,
+            ..MergeTrainPolicy::default()
+        };
+        let mut state_no_allow = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "base-mech-1",
+            strict_policy,
+        ));
+        must_ok(state_no_allow.apply(enqueue_cmd(1, 10_000)));
+        must_ok(state_no_allow.apply(enqueue_cmd(2, 10_010)));
+        must_ok(state_no_allow.apply(set_paths_cmd(1, &["src/a.rs", "Cargo.lock"])));
+        must_ok(state_no_allow.apply(set_paths_cmd(2, &["src/b.rs", "Cargo.lock"])));
+
+        let (batch_no_allow, _) = must_some(must_ok(state_no_allow.plan_next_batch(11_000, false)));
+        assert_eq!(batch_no_allow.pr_numbers(), vec![1]);
+        assert_eq!(state_no_allow.queued.len(), 1);
+        assert_eq!(state_no_allow.queued.first().map(|e| e.pr_number), Some(2));
+    }
+
+    #[test]
+    fn conflict_aware_anti_starvation_barrier_prevents_indefinite_skipping() {
+        let policy = MergeTrainPolicy {
+            max_batch_size: 2,
+            grouping_mode: BatchGroupingMode::ConflictAware,
+            max_fifo_skips: 2,
+            ..MergeTrainPolicy::default()
+        };
+        let mut state = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "base-starve-0",
+            policy,
+        ));
+        // Four conflicting PRs on a.rs followed by three disjoint PRs.
+        for pr in 1..=7 {
+            must_ok(state.apply(enqueue_cmd(pr, 10_000 + pr * 10)));
+        }
+        must_ok(state.apply(set_paths_cmd(1, &["src/a.rs"])));
+        must_ok(state.apply(set_paths_cmd(2, &["src/a.rs"])));
+        must_ok(state.apply(set_paths_cmd(3, &["src/a.rs"])));
+        must_ok(state.apply(set_paths_cmd(4, &["src/a.rs"])));
+        must_ok(state.apply(set_paths_cmd(5, &["src/b.rs"])));
+        must_ok(state.apply(set_paths_cmd(6, &["src/c.rs"])));
+        must_ok(state.apply(set_paths_cmd(7, &["src/d.rs"])));
+
+        // Batch 1: [1, 5]; PRs 2, 3, 4 each reach fifo_skips == 1.
+        let (b1, _) = must_some(must_ok(state.plan_next_batch(11_000, false)));
+        assert_eq!(b1.pr_numbers(), vec![1, 5]);
+        assert_eq!(state.metrics.conflict_aware_reorders_total, 1);
+        assert_eq!(
+            state
+                .queued
+                .iter()
+                .map(|e| (e.pr_number, e.fifo_skips))
+                .collect::<Vec<_>>(),
+            vec![(2, 1), (3, 1), (4, 1), (6, 0), (7, 0)]
+        );
+        must_ok(state.record_batch_ci_result(BatchCiResult::Passed {
+            batch_id: b1.batch_id,
+            tested_base_sha: "base-starve-0".to_string(),
+            landed_sha: "base-starve-1".to_string(),
+            completed_at_ms: 12_000,
+            conflict_iterations: 0,
+        }));
+
+        // Batch 2: [2, 6]; PRs 3 and 4 reach fifo_skips == 2 == max_fifo_skips.
+        let (b2, _) = must_some(must_ok(state.plan_next_batch(12_100, false)));
+        assert_eq!(b2.pr_numbers(), vec![2, 6]);
+        assert_eq!(state.metrics.conflict_aware_reorders_total, 2);
+        assert_eq!(
+            state
+                .queued
+                .iter()
+                .map(|e| (e.pr_number, e.fifo_skips))
+                .collect::<Vec<_>>(),
+            vec![(3, 2), (4, 2), (7, 0)]
+        );
+        must_ok(state.record_batch_ci_result(BatchCiResult::Passed {
+            batch_id: b2.batch_id,
+            tested_base_sha: "base-starve-1".to_string(),
+            landed_sha: "base-starve-2".to_string(),
+            completed_at_ms: 13_000,
+            conflict_iterations: 0,
+        }));
+
+        // Batch 3: PR 3 is head-of-line anchor; PR 4 overlaps AND has fifo_skips == max_fifo_skips,
+        // so PR 4 acts as an anti-starvation barrier blocking PR 7 from jumping past it!
+        let (b3, _) = must_some(must_ok(state.plan_next_batch(13_100, false)));
+        assert_eq!(b3.pr_numbers(), vec![3]);
+        assert_eq!(state.metrics.conflict_aware_reorders_total, 2);
+        assert_eq!(
+            state
+                .queued
+                .iter()
+                .map(|e| (e.pr_number, e.fifo_skips))
+                .collect::<Vec<_>>(),
+            vec![(4, 2), (7, 0)]
+        );
+        must_ok(state.record_batch_ci_result(BatchCiResult::Passed {
+            batch_id: b3.batch_id,
+            tested_base_sha: "base-starve-2".to_string(),
+            landed_sha: "base-starve-3".to_string(),
+            completed_at_ms: 14_000,
+            conflict_iterations: 0,
+        }));
+
+        // Batch 4: PR 4 lands on the very next batch (and pairs with disjoint PR 7).
+        let (b4, _) = must_some(must_ok(state.plan_next_batch(14_100, false)));
+        assert_eq!(b4.pr_numbers(), vec![4, 7]);
+        assert!(state.queued.is_empty());
+
+        // Also verify max_fifo_skips == 0 forbids any PR from jumping past a skipped entry.
+        let zero_skip_policy = MergeTrainPolicy {
+            max_batch_size: 3,
+            grouping_mode: BatchGroupingMode::ConflictAware,
+            max_fifo_skips: 0,
+            ..MergeTrainPolicy::default()
+        };
+        let mut zero_state = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "base-zero-0",
+            zero_skip_policy,
+        ));
+        for pr in 1..=3 {
+            must_ok(zero_state.apply(enqueue_cmd(pr, 10_000 + pr * 10)));
+        }
+        must_ok(zero_state.apply(set_paths_cmd(1, &["src/a.rs"])));
+        must_ok(zero_state.apply(set_paths_cmd(2, &["src/a.rs"])));
+        must_ok(zero_state.apply(set_paths_cmd(3, &["src/b.rs"])));
+        let (bz, _) = must_some(must_ok(zero_state.plan_next_batch(11_000, false)));
+        assert_eq!(bz.pr_numbers(), vec![1]);
+        assert_eq!(zero_state.metrics.conflict_aware_reorders_total, 0);
+        assert_eq!(
+            zero_state
+                .queued
+                .iter()
+                .map(|e| (e.pr_number, e.fifo_skips))
+                .collect::<Vec<_>>(),
+            vec![(2, 0), (3, 0)]
+        );
+    }
+
+    #[test]
+    fn conflict_aware_unknown_touched_paths_degrades_to_fifo_or_defers_conservatively() {
+        // 1. All entries lack touched_paths -> smooth FIFO degradation.
+        let policy = MergeTrainPolicy {
+            max_batch_size: 3,
+            grouping_mode: BatchGroupingMode::ConflictAware,
+            ..MergeTrainPolicy::default()
+        };
+        let mut fifo_fallback = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "base-unk-0",
+            policy.clone(),
+        ));
+        for pr in 1..=3 {
+            must_ok(fifo_fallback.apply(enqueue_cmd(pr, 10_000 + pr * 10)));
+        }
+        let (batch_all_unknown, _) =
+            must_some(must_ok(fifo_fallback.plan_next_batch(11_000, false)));
+        assert_eq!(batch_all_unknown.pr_numbers(), vec![1, 2, 3]);
+        assert_eq!(fifo_fallback.metrics.conflict_aware_reorders_total, 0);
+
+        // 2. Batch has known paths; candidate with empty touched_paths is NOT assumed disjoint.
+        let mut mixed = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "base-unk-1",
+            policy,
+        ));
+        for pr in 1..=3 {
+            must_ok(mixed.apply(enqueue_cmd(pr, 10_000 + pr * 10)));
+        }
+        must_ok(mixed.apply(set_paths_cmd(1, &["src/a.rs"])));
+        // PR 2 has empty touched_paths (unknown diff).
+        must_ok(mixed.apply(set_paths_cmd(3, &["src/b.rs"])));
+
+        let (batch_mixed, _) = must_some(must_ok(mixed.plan_next_batch(11_000, false)));
+        assert_eq!(batch_mixed.pr_numbers(), vec![1, 3]);
+        assert_eq!(mixed.metrics.conflict_aware_reorders_total, 1);
+        assert_eq!(mixed.queued.len(), 1);
+        assert_eq!(mixed.queued.first().map(|e| e.pr_number), Some(2));
+        assert_eq!(mixed.queued.first().map(|e| e.fifo_skips), Some(1));
+
+        // 3. Unknown-diff candidate at anti-starvation barrier blocks later PRs from jumping it.
+        let barrier_policy = MergeTrainPolicy {
+            max_batch_size: 3,
+            grouping_mode: BatchGroupingMode::ConflictAware,
+            max_fifo_skips: 1,
+            ..MergeTrainPolicy::default()
+        };
+        let mut barrier_state = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "base-unk-2",
+            barrier_policy,
+        ));
+        for pr in 1..=3 {
+            must_ok(barrier_state.apply(enqueue_cmd(pr, 10_000 + pr * 10)));
+        }
+        must_ok(barrier_state.apply(set_paths_cmd(1, &["src/a.rs"])));
+        if let Some(entry2) = barrier_state.queued.get_mut(1) {
+            entry2.fifo_skips = 1;
+        }
+        must_ok(barrier_state.apply(set_paths_cmd(3, &["src/b.rs"])));
+        let (batch_barrier, _) = must_some(must_ok(barrier_state.plan_next_batch(11_000, false)));
+        assert_eq!(batch_barrier.pr_numbers(), vec![1]);
+        assert_eq!(
+            barrier_state
+                .queued
+                .iter()
+                .map(|e| e.pr_number)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+    }
+
+    #[test]
+    fn set_touched_paths_deduplicates_sorts_and_rejects_invalid_inputs() {
+        let mut state = test_state();
+        must_ok(state.apply(enqueue_cmd(10, 10_000)));
+
+        // Deduplicates and sorts canonically.
+        must_ok(state.apply(set_paths_cmd(
+            10,
+            &["src/z.rs", "src/a.rs", "src/z.rs", "Cargo.lock"],
+        )));
+        assert_eq!(
+            state.queued.first().map(|e| e.touched_paths.as_slice()),
+            Some(
+                &[
+                    "Cargo.lock".to_string(),
+                    "src/a.rs".to_string(),
+                    "src/z.rs".to_string(),
+                ][..]
+            )
+        );
+
+        let before = state.clone();
+
+        // Unknown PR rejected with EntryNotFound.
+        assert_eq!(
+            state.apply(set_paths_cmd(999, &["src/a.rs"])),
+            Err(MergeTrainError::EntryNotFound { pr_number: 999 })
+        );
+
+        // Invalid path inputs rejected and state remains atomic.
+        for bad_path in [
+            "../etc/passwd",
+            "src/../etc/passwd",
+            "/etc/passwd",
+            "src/\0evil.rs",
+            "src/\nnewline.rs",
+            "src\\windows.rs",
+            "",
+            ".",
+            "src//double.rs",
+        ] {
+            let err = state.apply(set_paths_cmd(10, &[bad_path]));
+            assert!(
+                matches!(err, Err(MergeTrainError::InvalidInput { ref field, .. }) if field == "touched_paths"),
+                "expected InvalidInput for bad path {bad_path:?}, got {err:?}"
+            );
+            assert_eq!(state, before, "state mutated after rejecting {bad_path:?}");
+        }
+
+        // Exceeding MAX_TOUCHED_PATHS_PER_ENTRY rejected with InvalidInput.
+        let too_many: Vec<String> = (0..=MAX_TOUCHED_PATHS_PER_ENTRY)
+            .map(|i| format!("src/file_{i}.rs"))
+            .collect();
+        let err = state.apply(MergeTrainCommand::SetTouchedPaths {
+            pr_number: 10,
+            touched_paths: too_many,
+        });
+        assert!(matches!(
+            err,
+            Err(MergeTrainError::InvalidInput { ref field, .. }) if field == "touched_paths"
+        ));
+        assert_eq!(state, before);
+
+        // In-flight PR is no longer queued -> EntryNotFound.
+        let (_batch, _) = must_some(must_ok(state.plan_next_batch(11_000, true)));
+        assert_eq!(
+            state.apply(set_paths_cmd(10, &["src/a.rs"])),
+            Err(MergeTrainError::EntryNotFound { pr_number: 10 })
+        );
+    }
+
+    #[test]
+    fn policy_validation_enforces_max_fifo_skips_ceiling() {
+        let valid_zero = MergeTrainPolicy {
+            max_fifo_skips: 0,
+            ..MergeTrainPolicy::default()
+        };
+        assert!(valid_zero.validate().is_ok());
+
+        let valid_ceiling = MergeTrainPolicy {
+            max_fifo_skips: MAX_FIFO_SKIPS_CEILING,
+            ..MergeTrainPolicy::default()
+        };
+        assert!(valid_ceiling.validate().is_ok());
+
+        let over_ceiling = MergeTrainPolicy {
+            max_fifo_skips: MAX_FIFO_SKIPS_CEILING + 1,
+            ..MergeTrainPolicy::default()
+        };
+        assert!(matches!(
+            over_ceiling.validate(),
+            Err(MergeTrainError::InvalidPolicy { ref field, .. }) if field == "max_fifo_skips"
+        ));
+    }
+
+    #[test]
+    fn legacy_merge_train_state_json_deserializes_with_backward_compatible_defaults() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "repository": "OnixResearch/kiln",
+            "target_branch": "dev",
+            "target_base_sha": "base-legacy-1",
+            "policy": {
+                "allowed_targets": ["dev"],
+                "forbid_main_target": true,
+                "max_train_entries": 128,
+                "max_batch_size": 5,
+                "batch_wait_ms": 1800000,
+                "green_window_ms": 28800000,
+                "max_conflict_iterations": 3,
+                "mechanical_allowlist": { "rules": [] }
+            },
+            "paused": false,
+            "paused_by": null,
+            "paused_reason": null,
+            "paused_at_ms": null,
+            "last_resumed_by": null,
+            "last_resumed_at_ms": null,
+            "next_batch_seq": 4,
+            "queued": [
+                {
+                    "pr_number": 42,
+                    "repository": "OnixResearch/kiln",
+                    "target_branch": "dev",
+                    "head_sha": "head-42",
+                    "change_id": "chg-42",
+                    "author": "alice",
+                    "reviewed": true,
+                    "last_green_ms": 9000,
+                    "enqueued_at_ms": 10000
+                }
+            ],
+            "active_batch": null,
+            "bisect": null,
+            "metrics": {
+                "enqueued_total": 10,
+                "landed_total": 9,
+                "auto_dequeued_sync_total": 0,
+                "mechanical_autofix_total": 1,
+                "logic_kickback_total": 0,
+                "batch_ci_runs_total": 4,
+                "bisect_ejected_total": 0,
+                "interacting_pair_ejected_total": 0,
+                "target_drift_invalidations_total": 0,
+                "total_wait_ms": 50000,
+                "conflict_iterations_total": 1
+            }
+        }"#;
+
+        let decoded: MergeTrainState = match serde_json::from_str(legacy_json) {
+            Ok(v) => v,
+            Err(err) => unreachable!("legacy MergeTrainState JSON must deserialize: {err}"),
+        };
+        assert_eq!(decoded.policy.grouping_mode, BatchGroupingMode::StrictFifo);
+        assert_eq!(decoded.policy.max_fifo_skips, DEFAULT_MAX_FIFO_SKIPS);
+        assert_eq!(decoded.metrics.conflict_aware_reorders_total, 0);
+        let entry = must_some(decoded.queued.first());
+        assert_eq!(entry.pr_number, 42);
+        assert!(entry.touched_paths.is_empty());
+        assert_eq!(entry.fifo_skips, 0);
+        assert!(decoded.policy.validate().is_ok());
+    }
+
+    #[test]
+    fn merge_train_event_json_round_trip_and_all_kinds_match_serde() {
+        let all_kinds = [
+            (MergeTrainEventKind::Enqueued, "enqueued"),
+            (MergeTrainEventKind::AutoDequeued, "auto_dequeued"),
+            (MergeTrainEventKind::Dequeued, "dequeued"),
+            (MergeTrainEventKind::BatchPlanned, "batch_planned"),
+            (
+                MergeTrainEventKind::MechanicalRegenerated,
+                "mechanical_regenerated",
+            ),
+            (
+                MergeTrainEventKind::LogicConflictKickback,
+                "logic_conflict_kickback",
+            ),
+            (MergeTrainEventKind::BatchLanded, "batch_landed"),
+            (
+                MergeTrainEventKind::BatchFailedBisecting,
+                "batch_failed_bisecting",
+            ),
+            (MergeTrainEventKind::CulpritEjected, "culprit_ejected"),
+            (MergeTrainEventKind::TargetMoved, "target_moved"),
+            (MergeTrainEventKind::Paused, "paused"),
+            (MergeTrainEventKind::Resumed, "resumed"),
+        ];
+
+        for (kind, expected_str) in all_kinds {
+            assert_eq!(kind.as_str(), expected_str);
+            assert_eq!(kind.to_string(), expected_str);
+            let encoded = match serde_json::to_string(&kind) {
+                Ok(v) => v,
+                Err(err) => unreachable!("serialize kind failed: {err}"),
+            };
+            assert_eq!(encoded, format!("\"{expected_str}\""));
+            let decoded: MergeTrainEventKind = match serde_json::from_str(&encoded) {
+                Ok(v) => v,
+                Err(err) => unreachable!("deserialize kind failed: {err}"),
+            };
+            assert_eq!(decoded, kind);
+        }
+
+        let batch_id = must_ok(BatchId::new("mtb-0123456789abcdef0123456789abcdef"));
+        let event = MergeTrainEvent::new(
+            MergeTrainEventKind::LogicConflictKickback,
+            "OnixResearch/kiln",
+            "dev",
+            1_700_000_000_000,
+        )
+        .with_batch_id(batch_id.clone())
+        .with_pr_numbers(vec![101, 102])
+        .with_landed_sha("sha-landed-1")
+        .with_base_sha("sha-base-0")
+        .with_conflicts(vec![ConflictLocation {
+            path: "crates/kiln-review-core/src/merge_train.rs".to_string(),
+            line: Some(42),
+        }])
+        .with_actor("operator-alice")
+        .with_details("non-mechanical conflict in merge_train.rs");
+
+        assert_eq!(event.schema_version, MERGE_TRAIN_EVENT_SCHEMA_VERSION);
+        assert_eq!(event.kind, MergeTrainEventKind::LogicConflictKickback);
+        assert_eq!(event.batch_id, Some(batch_id));
+        assert_eq!(event.pr_numbers, vec![101, 102]);
+        assert_eq!(event.landed_sha.as_deref(), Some("sha-landed-1"));
+        assert_eq!(event.base_sha.as_deref(), Some("sha-base-0"));
+        assert_eq!(event.conflicts.len(), 1);
+        assert_eq!(event.actor.as_deref(), Some("operator-alice"));
+        assert_eq!(
+            event.details.as_deref(),
+            Some("non-mechanical conflict in merge_train.rs")
+        );
+
+        let json = match serde_json::to_string(&event) {
+            Ok(v) => v,
+            Err(err) => unreachable!("serialize MergeTrainEvent failed: {err}"),
+        };
+        let round_tripped: MergeTrainEvent = match serde_json::from_str(&json) {
+            Ok(v) => v,
+            Err(err) => unreachable!("deserialize MergeTrainEvent failed: {err}"),
+        };
+        assert_eq!(round_tripped, event);
     }
 }

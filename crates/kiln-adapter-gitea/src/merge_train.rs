@@ -6,12 +6,13 @@
 //! resolution, explicit connect/read timeouts, response size caps, and secret
 //! redaction.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::time::Duration;
 
 use kiln_forge_shell::webhook::{valid_branch_reference, valid_repository_name};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use kiln_review_core::merge_train::{MAX_PATH_BYTES, MAX_TOUCHED_PATHS_PER_ENTRY};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -673,6 +674,66 @@ impl GiteaMergeTrainClient {
         })
     }
 
+    /// Reads the bounded, deduplicated, canonically sorted list of repository-relative
+    /// file paths modified by `pr_number` via Gitea's paginated PR files endpoint.
+    pub fn fetch_pr_files(
+        &self,
+        owner: &str,
+        repo: &str,
+        pr_number: u64,
+    ) -> PortResult<Vec<String>> {
+        admit_repo_coords(owner, repo)?;
+        admit_pr_number(pr_number)?;
+
+        let mut files: BTreeSet<String> = BTreeSet::new();
+        for page in 1..=self.config.maximum_pages {
+            let path = format!(
+                "/repos/{owner}/{repo}/pulls/{pr_number}/files?page={page}&limit={PAGE_SIZE}"
+            );
+            let response = self.response(self.request("GET", &path)?.call(), false, 200)?;
+            let next_link = response
+                .header("Link")
+                .is_some_and(|value| value.contains("rel=\"next\""));
+            let total = response
+                .header("X-Total-Count")
+                .and_then(|value| value.parse::<usize>().ok());
+            let bytes = self.body(response, false)?;
+            let page_items: Vec<WirePullRequestFile> =
+                serde_json::from_slice(&bytes).map_err(|_| {
+                    unknown(
+                        "gitea_pr_files_malformed",
+                        "Gitea PR files response was malformed",
+                    )
+                })?;
+            let page_len = page_items.len();
+            if page_len > PAGE_SIZE {
+                return Err(unknown(
+                    "gitea_pr_files_page_bound",
+                    "Gitea PR files response exceeded its page bound",
+                ));
+            }
+            for raw in page_items {
+                admit_pr_file_path(&raw.filename)?;
+                files.insert(raw.filename);
+                if files.len() > MAX_TOUCHED_PATHS_PER_ENTRY {
+                    return Err(unknown(
+                        "gitea_pr_files_bound",
+                        "Gitea PR changed files exceeded MAX_TOUCHED_PATHS_PER_ENTRY",
+                    ));
+                }
+            }
+            if total.is_some_and(|total| total <= page * PAGE_SIZE)
+                || (page_len < PAGE_SIZE && !next_link)
+            {
+                return Ok(files.into_iter().collect());
+            }
+        }
+        Err(unknown(
+            "gitea_pr_files_pages_exhausted",
+            "Gitea PR files lookup exhausted its page bound",
+        ))
+    }
+
     /// Posts a bounded markdown comment on the pull request.
     pub fn post_pr_comment(
         &self,
@@ -1212,6 +1273,25 @@ fn admit_conflict_location(location: &ConflictLocation) -> PortResult<()> {
     Ok(())
 }
 
+fn admit_pr_file_path(path: &str) -> PortResult<()> {
+    if path.is_empty()
+        || path.len() > MAX_PATH_BYTES
+        || path.starts_with('/')
+        || path.contains('\0')
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+        || path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(unknown(
+            "gitea_pr_files_malformed",
+            "Gitea PR file entry carried a malformed repository-relative path",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_pr_state(state: &str) -> PortResult<PrState> {
     match state {
         "open" => Ok(PrState::Open),
@@ -1458,6 +1538,11 @@ struct WireCommitStatus {
     created_at: Option<String>,
     #[serde(default)]
     updated_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WirePullRequestFile {
+    filename: String,
 }
 
 #[derive(Serialize)]
@@ -2333,5 +2418,136 @@ mod tests {
         let earlier = parse_rfc3339_unix_secs("2026-11-30T20:59:59Z")
             .unwrap_or_else(|| unreachable!("fixture timestamp is valid"));
         assert!(!readiness.is_reviewed_and_green_within_8h(earlier));
+    }
+
+    #[test]
+    fn fetch_pr_files_paginates_deduplicates_and_sorts_canonically() {
+        let mut page1: Vec<Value> = (0..PAGE_SIZE)
+            .map(|idx| json!({"filename": format!("crates/mod-{idx:02}/lib.rs")}))
+            .collect();
+        // Reverse order on page 1 so we verify canonical sorting across pages.
+        page1.reverse();
+        let page2 = json!([
+            {"filename": "Cargo.lock"},
+            {"filename": "crates/mod-00/lib.rs"},
+            {"filename": "src/main.rs"}
+        ])
+        .to_string();
+
+        let replies = vec![
+            Reply::Http(http_reply(
+                200,
+                &Value::Array(page1).to_string(),
+                "Link: <https://git.example.com/api/v1/repos/o/r/pulls/42/files?page=2>; rel=\"next\"\r\n",
+            )),
+            Reply::Http(http_reply(200, &page2, "")),
+        ];
+        let (client, server) = spawn_fixture(config(), replies);
+        let files = client
+            .fetch_pr_files("OnixResearch", "kiln", 42)
+            .unwrap_or_else(|err| unreachable!("fetch_pr_files succeeds: {err:?}"));
+        let requests = server
+            .join()
+            .unwrap_or_else(|_| unreachable!("fixture server joins cleanly"));
+
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests.first().map(|r| r.request_line.as_str()),
+            Some("GET /repos/OnixResearch/kiln/pulls/42/files?page=1&limit=50 HTTP/1.1")
+        );
+        assert_eq!(
+            requests.get(1).map(|r| r.request_line.as_str()),
+            Some("GET /repos/OnixResearch/kiln/pulls/42/files?page=2&limit=50 HTTP/1.1")
+        );
+        // 50 unique files from page 1 + 2 new files from page 2 (1 duplicate removed).
+        assert_eq!(files.len(), PAGE_SIZE + 2);
+        assert_eq!(files.first().map(String::as_str), Some("Cargo.lock"));
+        assert_eq!(
+            files.get(1).map(String::as_str),
+            Some("crates/mod-00/lib.rs")
+        );
+        assert_eq!(files.last().map(String::as_str), Some("src/main.rs"));
+        let mut sorted = files.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(files, sorted);
+    }
+
+    #[test]
+    fn fetch_pr_files_rejects_excessive_count_malformed_json_and_bad_paths() {
+        // Invalid repo/PR number fails BEFORE any HTTP call.
+        let (client, server) = spawn_fixture(config(), vec![]);
+        assert!(client.fetch_pr_files("../escape", "kiln", 42).is_err());
+        assert!(client.fetch_pr_files("OnixResearch", "kiln", 0).is_err());
+        let requests = server
+            .join()
+            .unwrap_or_else(|_| unreachable!("fixture server joins cleanly"));
+        assert!(requests.is_empty());
+
+        // Malformed JSON fails closed with gitea_pr_files_malformed.
+        let (client, server) =
+            spawn_fixture(config(), vec![Reply::Http(http_reply(200, "not-json", ""))]);
+        let err = client
+            .fetch_pr_files("OnixResearch", "kiln", 42)
+            .err()
+            .unwrap_or_else(|| unreachable!("malformed JSON must fail"));
+        let _ = server.join();
+        assert!(matches!(
+            err,
+            PortFailure::Unknown(ref f) if f.code == "gitea_pr_files_malformed"
+        ));
+
+        // Path traversal filename fails closed with gitea_pr_files_malformed.
+        let (client, server) = spawn_fixture(
+            config(),
+            vec![Reply::Http(http_reply(
+                200,
+                &json!([{"filename": "../escape.rs"}]).to_string(),
+                "",
+            ))],
+        );
+        let err = client
+            .fetch_pr_files("OnixResearch", "kiln", 42)
+            .err()
+            .unwrap_or_else(|| unreachable!("traversal path must fail"));
+        let _ = server.join();
+        assert!(matches!(
+            err,
+            PortFailure::Unknown(ref f) if f.code == "gitea_pr_files_malformed"
+        ));
+
+        // Exceeding MAX_TOUCHED_PATHS_PER_ENTRY across pages fails closed with gitea_pr_files_bound.
+        let pages_needed = (MAX_TOUCHED_PATHS_PER_ENTRY / PAGE_SIZE) + 1;
+        let mut big_cfg = config();
+        big_cfg.maximum_pages = pages_needed + 2;
+        let mut replies = Vec::with_capacity(pages_needed);
+        for page_idx in 0..pages_needed {
+            let items: Vec<Value> = (0..PAGE_SIZE)
+                .map(|item_idx| {
+                    json!({
+                        "filename": format!("src/file_{:04}.rs", page_idx * PAGE_SIZE + item_idx)
+                    })
+                })
+                .collect();
+            let extra = format!(
+                "Link: <https://git.example.com/api/v1/repos/o/r/pulls/42/files?page={}>; rel=\"next\"\r\n",
+                page_idx + 2
+            );
+            replies.push(Reply::Http(http_reply(
+                200,
+                &Value::Array(items).to_string(),
+                &extra,
+            )));
+        }
+        let (client, server) = spawn_fixture(big_cfg, replies);
+        let err = client
+            .fetch_pr_files("OnixResearch", "kiln", 42)
+            .err()
+            .unwrap_or_else(|| unreachable!("exceeding MAX_TOUCHED_PATHS_PER_ENTRY must fail"));
+        let _ = server.join();
+        assert!(matches!(
+            err,
+            PortFailure::Unknown(ref f) if f.code == "gitea_pr_files_bound"
+        ));
     }
 }

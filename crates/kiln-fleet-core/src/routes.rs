@@ -91,11 +91,13 @@ pub enum QueryKind {
     WorkList,
     /// Optional `lines`.
     AttemptPane,
-    /// Optional `lines`, `format`, `source`.
+    /// Optional `lines`, `format`, `source`, `connection`.
     WindowCapture,
-    /// Optional `machine`.
+    /// Optional `connection`.
+    WindowsConnection,
+    /// Optional `machine`, `connection`, `owner`.
     WindowsList,
-    /// Optional `history`, `observe`.
+    /// Optional `history`, `observe`, `connection`.
     WindowsStream,
     /// Optional `since`, `limit`, `seqs`, `member`.
     SwarmBoard,
@@ -118,9 +120,10 @@ impl QueryKind {
             Self::ClaimsList => &["include"],
             Self::WorkList => &["repo", "owner", "tenant", "mine"],
             Self::AttemptPane => &["lines"],
-            Self::WindowCapture => &["lines", "format", "source"],
-            Self::WindowsList => &["machine"],
-            Self::WindowsStream => &["history", "observe"],
+            Self::WindowCapture => &["lines", "format", "source", "connection"],
+            Self::WindowsConnection => &["connection"],
+            Self::WindowsList => &["machine", "connection", "owner"],
+            Self::WindowsStream => &["history", "observe", "connection"],
             Self::SwarmBoard => &["since", "limit", "seqs", "member"],
             Self::SwarmGraph => &["up_to_seq"],
             Self::CairnChanges => &["repository", "include_archived"],
@@ -243,6 +246,9 @@ pub enum FleetRpcId {
     SlurmSubmit,
     SlurmJobGet,
     SlurmJobCancel,
+    HcConnectionsList,
+    HcConnectionsRegister,
+    HcConnectionsRemove,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -270,7 +276,7 @@ const fn rpc(
 
 impl FleetRpcId {
     /// Total number of registered Fleet `/v1/*` RPC routes.
-    pub const COUNT: usize = 111;
+    pub const COUNT: usize = 114;
 
     /// Canonical ordered list of every [`FleetRpcId`] variant.
     pub const ALL: [Self; Self::COUNT] = [
@@ -385,6 +391,9 @@ impl FleetRpcId {
         Self::SlurmSubmit,
         Self::SlurmJobGet,
         Self::SlurmJobCancel,
+        Self::HcConnectionsList,
+        Self::HcConnectionsRegister,
+        Self::HcConnectionsRemove,
     ];
 
     /// Exhaustive declarative specification for this route.
@@ -1502,6 +1511,36 @@ impl FleetRpcId {
                 WebProxyPolicy::Parameterized,
                 "POST /v1/slurm/jobs/{id}/cancel",
             ),
+            Self::HcConnectionsList => rpc(
+                "fleet.hc.connections.list",
+                HttpMethod::Get,
+                "/v1/hc/connections",
+                AccessTier::PublicRead,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "GET /v1/hc/connections",
+            ),
+            Self::HcConnectionsRegister => rpc(
+                "fleet.hc.connections.register",
+                HttpMethod::Post,
+                "/v1/hc/connections/register",
+                AccessTier::PeerWrite,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "POST /v1/hc/connections/register",
+            ),
+            Self::HcConnectionsRemove => rpc(
+                "fleet.hc.connections.remove",
+                HttpMethod::Post,
+                "/v1/hc/connections/remove",
+                AccessTier::PeerWrite,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "POST /v1/hc/connections/remove",
+            ),
         }
     }
 
@@ -1630,7 +1669,10 @@ impl FleetRpcId {
             | Self::PresenceHeartbeat
             | Self::FairnessStatus
             | Self::SlurmStatus
-            | Self::SlurmSubmit => IdParamKind::None,
+            | Self::SlurmSubmit
+            | Self::HcConnectionsList
+            | Self::HcConnectionsRegister
+            | Self::HcConnectionsRemove => IdParamKind::None,
         }
     }
 
@@ -1647,6 +1689,10 @@ impl FleetRpcId {
             Self::WorkList => QueryKind::WorkList,
             Self::AttemptsPane => QueryKind::AttemptPane,
             Self::MachinesWindowsCapture => QueryKind::WindowCapture,
+            Self::MachinesWindowsList
+            | Self::MachinesWindowsSend
+            | Self::MachinesWindowsKeys
+            | Self::MachinesWindowsInterrupt => QueryKind::WindowsConnection,
             Self::WindowsList => QueryKind::WindowsList,
             Self::MachinesWindowsStream => QueryKind::WindowsStream,
             Self::SwarmsBoardRead => QueryKind::SwarmBoard,
@@ -1668,10 +1714,6 @@ impl FleetRpcId {
             | Self::FinalizersList
             | Self::FinalizersConfirm
             | Self::FinalizersForceClear
-            | Self::MachinesWindowsList
-            | Self::MachinesWindowsSend
-            | Self::MachinesWindowsKeys
-            | Self::MachinesWindowsInterrupt
             | Self::RepositoriesList
             | Self::MachinesDrain
             | Self::ClaimsAcquire
@@ -1752,7 +1794,10 @@ impl FleetRpcId {
             | Self::SlurmStatus
             | Self::SlurmSubmit
             | Self::SlurmJobGet
-            | Self::SlurmJobCancel => QueryKind::None,
+            | Self::SlurmJobCancel
+            | Self::HcConnectionsList
+            | Self::HcConnectionsRegister
+            | Self::HcConnectionsRemove => QueryKind::None,
         }
     }
 
@@ -1915,6 +1960,9 @@ pub const FLEET_RPC_SPECS: [FleetRpcSpec; FleetRpcId::COUNT] = [
     FleetRpcId::SlurmSubmit.spec(),
     FleetRpcId::SlurmJobGet.spec(),
     FleetRpcId::SlurmJobCancel.spec(),
+    FleetRpcId::HcConnectionsList.spec(),
+    FleetRpcId::HcConnectionsRegister.spec(),
+    FleetRpcId::HcConnectionsRemove.spec(),
 ];
 
 const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -2074,15 +2122,35 @@ mod tests {
     fn multi_user_query_kinds_expose_expected_keys() {
         assert_eq!(FleetRpcId::Whoami.query_kind(), QueryKind::None);
         assert_eq!(FleetRpcId::WindowsList.query_kind(), QueryKind::WindowsList);
-        assert_eq!(QueryKind::WindowsList.allowed_keys(), &["machine"]);
+        assert_eq!(
+            QueryKind::WindowsList.allowed_keys(),
+            &["machine", "connection", "owner"]
+        );
         assert_eq!(
             FleetRpcId::MachinesWindowsStream.query_kind(),
             QueryKind::WindowsStream
         );
         assert_eq!(
             QueryKind::WindowsStream.allowed_keys(),
-            &["history", "observe"]
+            &["history", "observe", "connection"]
         );
+        assert_eq!(
+            FleetRpcId::MachinesWindowsCapture.query_kind(),
+            QueryKind::WindowCapture
+        );
+        assert_eq!(
+            QueryKind::WindowCapture.allowed_keys(),
+            &["lines", "format", "source", "connection"]
+        );
+        assert_eq!(QueryKind::WindowsConnection.allowed_keys(), &["connection"]);
+        for route in [
+            FleetRpcId::MachinesWindowsList,
+            FleetRpcId::MachinesWindowsSend,
+            FleetRpcId::MachinesWindowsKeys,
+            FleetRpcId::MachinesWindowsInterrupt,
+        ] {
+            assert_eq!(route.query_kind(), QueryKind::WindowsConnection);
+        }
         assert_eq!(FleetRpcId::WorkList.query_kind(), QueryKind::WorkList);
         assert_eq!(
             QueryKind::WorkList.allowed_keys(),
@@ -2126,5 +2194,27 @@ mod tests {
         assert!(!FleetRpcId::SlurmJobGet.validate_path_params("/v1/slurm/jobs/bad!id"));
         assert!(FleetRpcId::SlurmJobCancel.validate_path_params("/v1/slurm/jobs/job-42/cancel"));
         assert!(!FleetRpcId::SlurmJobCancel.validate_path_params("/v1/slurm/jobs/bad!id/cancel"));
+        for (route, valid_path, bad_path) in [
+            (
+                FleetRpcId::HcConnectionsList,
+                "/v1/hc/connections",
+                "/v1/hc/connections/extra",
+            ),
+            (
+                FleetRpcId::HcConnectionsRegister,
+                "/v1/hc/connections/register",
+                "/v1/hc/connections/other",
+            ),
+            (
+                FleetRpcId::HcConnectionsRemove,
+                "/v1/hc/connections/remove",
+                "/v1/hc/connections/delete",
+            ),
+        ] {
+            assert_eq!(route.query_kind(), QueryKind::None);
+            assert_eq!(route.id_param_kind(), IdParamKind::None);
+            assert!(route.validate_path_params(valid_path));
+            assert!(!route.validate_path_params(bad_path));
+        }
     }
 }

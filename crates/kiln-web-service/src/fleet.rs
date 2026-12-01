@@ -30,7 +30,10 @@ pub const MAX_WORK_OWNER_QUERY_BYTES: usize = 128;
 pub const MAX_WATCH_WAIT_MS: u64 = 30_000;
 pub const MAX_WATCH_QUERY_BYTES: usize = 256;
 pub const MAX_WORK_LIST_QUERY_BYTES: usize = 512;
-pub const MAX_WINDOWS_STREAM_QUERY_BYTES: usize = 64;
+pub const MAX_WINDOWS_CONNECTION_QUERY_BYTES: usize = 128;
+pub const MAX_WINDOWS_LIST_QUERY_BYTES: usize = 512;
+pub const MAX_WINDOWS_STREAM_QUERY_BYTES: usize = 256;
+pub const MAX_WINDOW_CAPTURE_QUERY_BYTES: usize = 256;
 pub const MAX_FORWARDED_HEADER_BYTES: usize = 1_024;
 
 /// Runtime-only console projection policy. It is deliberately outside the
@@ -469,6 +472,7 @@ fn validate_rpc_query(
         QueryKind::Watch => validated_watch_query(raw)?,
         QueryKind::WorkList => validated_work_list_query(raw)?,
         QueryKind::WindowCapture => validated_window_capture_query(raw)?,
+        QueryKind::WindowsConnection => validated_windows_connection_query(raw)?,
         QueryKind::WindowsList => validated_windows_list_query(raw)?,
         QueryKind::WindowsStream => validated_windows_stream_query(raw)?,
         QueryKind::ClaimsList => validated_claims_query(raw)?,
@@ -595,16 +599,58 @@ fn validated_work_list_query(raw: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("&"))
 }
 
-fn validated_windows_list_query(raw: &str) -> Option<String> {
-    if raw.is_empty() {
+fn validated_hc_connection_param(value: &str) -> Option<String> {
+    kiln_core::fleet::wire_types::HcConnectionId::parse(value)
+        .ok()
+        .map(kiln_core::fleet::wire_types::HcConnectionId::into_inner)
+}
+
+fn validated_windows_connection_query(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_WINDOWS_CONNECTION_QUERY_BYTES {
         return None;
     }
     let (key, value) = raw.split_once('=')?;
-    if key != "machine" || value.contains('&') {
+    if key != "connection" || value.contains('&') {
         return None;
     }
-    let label = kiln_core::fleet::wire_types::MachineLabel::parse(value).ok()?;
-    Some(format!("machine={}", label.as_str()))
+    let connection = validated_hc_connection_param(value)?;
+    Some(format!("connection={connection}"))
+}
+
+fn validated_windows_list_query(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_WINDOWS_LIST_QUERY_BYTES {
+        return None;
+    }
+    let mut machine: Option<String> = None;
+    let mut connection: Option<String> = None;
+    let mut owner: Option<String> = None;
+    for pair in raw.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        match key {
+            "machine" if machine.is_none() => {
+                let label = kiln_core::fleet::wire_types::MachineLabel::parse(value).ok()?;
+                machine = Some(label.into_inner());
+            }
+            "connection" if connection.is_none() => {
+                connection = Some(validated_hc_connection_param(value)?);
+            }
+            "owner" if owner.is_none() => {
+                owner = Some(validated_tenant_param(value)?);
+            }
+            _ => return None,
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(label) = machine {
+        parts.push(format!("machine={label}"));
+    }
+    if let Some(conn) = connection {
+        parts.push(format!("connection={conn}"));
+    }
+    if let Some(owner) = owner {
+        parts.push(format!("owner={owner}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("&"))
 }
 
 fn validated_windows_stream_query(raw: &str) -> Option<String> {
@@ -613,6 +659,7 @@ fn validated_windows_stream_query(raw: &str) -> Option<String> {
     }
     let mut history: Option<u32> = None;
     let mut observe: Option<&str> = None;
+    let mut connection: Option<String> = None;
     for pair in raw.split('&') {
         let (key, value) = pair.split_once('=')?;
         match key {
@@ -629,6 +676,9 @@ fn validated_windows_stream_query(raw: &str) -> Option<String> {
             "observe" if observe.is_none() && matches!(value, "true" | "false") => {
                 observe = Some(value);
             }
+            "connection" if connection.is_none() => {
+                connection = Some(validated_hc_connection_param(value)?);
+            }
             _ => return None,
         }
     }
@@ -638,6 +688,9 @@ fn validated_windows_stream_query(raw: &str) -> Option<String> {
     }
     if let Some(flag) = observe {
         parts.push(format!("observe={flag}"));
+    }
+    if let Some(conn) = connection {
+        parts.push(format!("connection={conn}"));
     }
     (!parts.is_empty()).then(|| parts.join("&"))
 }
@@ -688,19 +741,22 @@ fn validated_pane_query(raw: &str) -> Option<String> {
     Some(format!("lines={parsed}"))
 }
 
-/// The capture route's exact query: optional `lines`, and optionally
-/// `format=text`, or `format=ansi` with `source=visible`, each once.
+/// The capture route's exact query: optional `lines`, optionally `format=text`
+/// or `format=ansi` with `source=visible`, and optional `connection`, each once.
 fn validated_window_capture_query(raw: &str) -> Option<String> {
-    if raw.is_empty() {
+    if raw.is_empty() || raw.len() > MAX_WINDOW_CAPTURE_QUERY_BYTES {
         return None;
     }
-    let (mut lines, mut format, mut visible) = (None, None, false);
+    let (mut lines, mut format, mut visible, mut connection) = (None, None, false, None);
     for pair in raw.split('&') {
         let (key, value) = pair.split_once('=')?;
         match (key, value) {
             ("lines", _) if lines.is_none() => lines = Some(validated_pane_query(pair)?),
             ("format", "text" | "ansi") if format.is_none() => format = Some(value),
             ("source", "visible") if !visible => visible = true,
+            ("connection", _) if connection.is_none() => {
+                connection = Some(validated_hc_connection_param(value)?);
+            }
             _ => return None,
         }
     }
@@ -714,7 +770,10 @@ fn validated_window_capture_query(raw: &str) -> Option<String> {
     if visible {
         parts.push("source=visible".to_owned());
     }
-    Some(parts.join("&"))
+    if let Some(conn) = connection {
+        parts.push(format!("connection={conn}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("&"))
 }
 
 fn validated_graph_query(raw: &str) -> Option<String> {
@@ -2347,6 +2406,301 @@ mod tests {
             ("POST", "/api/fleet/slurm/jobs/job!42/cancel"),
             ("POST", "/api/fleet/slurm/jobs/job-42/cancel#frag"),
             ("POST", oversized_cancel_target.as_str()),
+        ] {
+            assert_eq!(
+                upstream_path(method, target),
+                None,
+                "expected reject for {method} {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hc_connections_routes_are_strictly_allowlisted() {
+        use kiln_core::fleet::routes::{FleetRpcId, IdParamKind, QueryKind};
+
+        for route in [
+            FleetRpcId::HcConnectionsList,
+            FleetRpcId::HcConnectionsRegister,
+            FleetRpcId::HcConnectionsRemove,
+        ] {
+            assert_eq!(route.id_param_kind(), IdParamKind::None);
+            assert_eq!(route.query_kind(), QueryKind::None);
+        }
+
+        for (method, target, expected) in [
+            ("GET", "/api/fleet/hc/connections", "/v1/hc/connections"),
+            (
+                "POST",
+                "/api/fleet/hc/connections/register",
+                "/v1/hc/connections/register",
+            ),
+            (
+                "POST",
+                "/api/fleet/hc/connections/remove",
+                "/v1/hc/connections/remove",
+            ),
+        ] {
+            assert_eq!(
+                upstream_path(method, target).as_deref(),
+                Some(expected),
+                "{method} {target}"
+            );
+        }
+
+        for (method, target) in [
+            ("POST", "/api/fleet/hc/connections"),
+            ("PUT", "/api/fleet/hc/connections"),
+            ("DELETE", "/api/fleet/hc/connections"),
+            ("GET", "/api/fleet/hc/connections/register"),
+            ("DELETE", "/api/fleet/hc/connections/register"),
+            ("GET", "/api/fleet/hc/connections/remove"),
+            ("DELETE", "/api/fleet/hc/connections/remove"),
+            ("GET", "/api/fleet/hc/connections?"),
+            ("GET", "/api/fleet/hc/connections?connection=all"),
+            ("POST", "/api/fleet/hc/connections/register?"),
+            ("POST", "/api/fleet/hc/connections/register?x=1"),
+            ("POST", "/api/fleet/hc/connections/remove?"),
+            ("POST", "/api/fleet/hc/connections/remove?id=alice-local"),
+            ("GET", "/api/fleet/hc/connections/"),
+            ("GET", "/api/fleet/hc/connections/extra"),
+            ("GET", "/api/fleet/hc/connections#frag"),
+            ("GET", "/api/fleet/hc/connections\r\n"),
+            ("POST", "/api/fleet/hc/connections/register/"),
+            ("POST", "/api/fleet/hc/connections/register/extra"),
+            ("POST", "/api/fleet/hc/connections/register#frag"),
+            ("POST", "/api/fleet/hc/connections/register\r\n"),
+            ("POST", "/api/fleet/hc/connections/remove/"),
+            ("POST", "/api/fleet/hc/connections/remove/extra"),
+            ("POST", "/api/fleet/hc/connections/remove#frag"),
+            ("POST", "/api/fleet/hc/connections/remove\r\n"),
+            ("GET", "/api/fleet/hc/connections/../claims"),
+            ("POST", "/api/fleet/hc/connections/..%2fregister"),
+        ] {
+            assert_eq!(
+                upstream_path(method, target),
+                None,
+                "expected reject for {method} {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hc_connection_query_validation_covers_windows_routes() {
+        use kiln_core::fleet::wire_types::{HcConnectionId, TenantId};
+
+        let max_conn = "a".repeat(HcConnectionId::MAX_BYTES);
+        let oversized_conn = "a".repeat(HcConnectionId::MAX_BYTES + 1);
+        let max_owner = "u".repeat(TenantId::MAX_BYTES);
+        let oversized_owner = "u".repeat(TenantId::MAX_BYTES + 1);
+
+        let max_machine_list_target =
+            format!("/api/fleet/machines/aspen3/windows?connection={max_conn}");
+        let max_machine_list_expected =
+            format!("/v1/machines/aspen3/windows?connection={max_conn}");
+        let max_stream_target = format!(
+            "/api/fleet/machines/aspen3/windows/w1:p1/stream?history=5000&observe=false&connection={max_conn}"
+        );
+        let max_stream_expected = format!(
+            "/v1/machines/aspen3/windows/w1:p1/stream?history=5000&observe=false&connection={max_conn}"
+        );
+        let max_windows_owner_target = format!("/api/fleet/windows?owner={max_owner}");
+        let max_windows_owner_expected = format!("/v1/windows?owner={max_owner}");
+
+        for (method, target, expected) in [
+            // QueryKind::WindowsConnection
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows?connection=all",
+                "/v1/machines/aspen3/windows?connection=all",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows?connection=Alice-Local",
+                "/v1/machines/aspen3/windows?connection=alice-local",
+            ),
+            (
+                "GET",
+                max_machine_list_target.as_str(),
+                max_machine_list_expected.as_str(),
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/send?connection=all",
+                "/v1/machines/aspen3/windows/w1:p1/send?connection=all",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/send?connection=alice-local",
+                "/v1/machines/aspen3/windows/w1:p1/send?connection=alice-local",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/keys?connection=alice.dev_01-local",
+                "/v1/machines/aspen3/windows/w1:p1/keys?connection=alice.dev_01-local",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/interrupt?connection=ALL",
+                "/v1/machines/aspen3/windows/w1:p1/interrupt?connection=all",
+            ),
+            // QueryKind::WindowsList
+            (
+                "GET",
+                "/api/fleet/windows?connection=all",
+                "/v1/windows?connection=all",
+            ),
+            (
+                "GET",
+                "/api/fleet/windows?connection=alice-local",
+                "/v1/windows?connection=alice-local",
+            ),
+            (
+                "GET",
+                "/api/fleet/windows?owner=Alice%40Example.com",
+                "/v1/windows?owner=alice@example.com",
+            ),
+            (
+                "GET",
+                max_windows_owner_target.as_str(),
+                max_windows_owner_expected.as_str(),
+            ),
+            (
+                "GET",
+                "/api/fleet/windows?owner=alice@example.com&connection=Alice-Local&machine=aspen3",
+                "/v1/windows?machine=aspen3&connection=alice-local&owner=alice@example.com",
+            ),
+            // QueryKind::WindowsStream
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?connection=all",
+                "/v1/machines/aspen3/windows/w1:p1/stream?connection=all",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?connection=Alice-Local&observe=true&history=0200",
+                "/v1/machines/aspen3/windows/w1:p1/stream?history=200&observe=true&connection=alice-local",
+            ),
+            (
+                "GET",
+                max_stream_target.as_str(),
+                max_stream_expected.as_str(),
+            ),
+            // QueryKind::WindowCapture
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/capture?connection=all",
+                "/v1/machines/aspen3/windows/w1:p1/capture?connection=all",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/capture?connection=alice-local&format=text",
+                "/v1/machines/aspen3/windows/w1:p1/capture?format=text&connection=alice-local",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/capture?connection=Alice-Local&source=visible&lines=040&format=ansi",
+                "/v1/machines/aspen3/windows/w1:p1/capture?lines=40&format=ansi&source=visible&connection=alice-local",
+            ),
+        ] {
+            assert_eq!(
+                upstream_path(method, target).as_deref(),
+                Some(expected),
+                "{method} {target}"
+            );
+        }
+
+        let bad_connections = [
+            "",
+            "../bad",
+            "a..b",
+            "a/b",
+            "a\\b",
+            "-bad",
+            ".bad",
+            "_bad",
+            "bad\nid",
+            "bad\r\nid",
+            "bad\x00id",
+            "bad id",
+            "bad%20id",
+            oversized_conn.as_str(),
+        ];
+
+        for bad in bad_connections {
+            for (method, prefix) in [
+                ("GET", "/api/fleet/windows"),
+                ("GET", "/api/fleet/machines/aspen3/windows"),
+                ("POST", "/api/fleet/machines/aspen3/windows/w1:p1/send"),
+                ("POST", "/api/fleet/machines/aspen3/windows/w1:p1/keys"),
+                ("POST", "/api/fleet/machines/aspen3/windows/w1:p1/interrupt"),
+                ("GET", "/api/fleet/machines/aspen3/windows/w1:p1/stream"),
+                ("POST", "/api/fleet/machines/aspen3/windows/w1:p1/capture"),
+            ] {
+                let target = format!("{prefix}?connection={bad}");
+                assert_eq!(
+                    upstream_path(method, &target),
+                    None,
+                    "expected reject for {method} {target:?}"
+                );
+            }
+        }
+
+        let oversized_owner_target = format!("/api/fleet/windows?owner={oversized_owner}");
+        for (method, target) in [
+            ("GET", "/api/fleet/machines/aspen3/windows?"),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows?connection=all&connection=alice-local",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows?connection=all&extra=1",
+            ),
+            ("POST", "/api/fleet/machines/aspen3/windows/w1:p1/send?"),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/send?connection=all&extra=1",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/keys?unknown=1",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/interrupt?connection=all&connection=all",
+            ),
+            (
+                "GET",
+                "/api/fleet/windows?connection=all&connection=alice-local",
+            ),
+            ("GET", "/api/fleet/windows?owner="),
+            ("GET", "/api/fleet/windows?owner=../bad"),
+            ("GET", "/api/fleet/windows?owner=bad/slash"),
+            ("GET", "/api/fleet/windows?owner=bad\nid"),
+            ("GET", "/api/fleet/windows?owner=bad\x00id"),
+            ("GET", "/api/fleet/windows?owner=alice&owner=bob"),
+            ("GET", oversized_owner_target.as_str()),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?connection=all&connection=alice-local",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/capture?connection=all&connection=alice-local",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/capture?format=ansi&connection=all",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/capture?source=visible&connection=all",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/capture?format=text&source=visible&connection=all",
+            ),
         ] {
             assert_eq!(
                 upstream_path(method, target),

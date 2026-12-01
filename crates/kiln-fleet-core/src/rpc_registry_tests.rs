@@ -7,7 +7,7 @@ use crate::implementation::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
 #[test]
 fn registry_validates_cleanly() {
     assert_eq!(validate_rpc_registry(FLEET_RPC_REGISTRY), Ok(()));
-    assert_eq!(FLEET_RPC_REGISTRY.len(), 111);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 114);
     assert_eq!(FLEET_RPC_REGISTRY.len(), crate::routes::FleetRpcId::COUNT);
     for (route, spec) in crate::routes::FleetRpcId::ALL
         .iter()
@@ -271,6 +271,30 @@ fn lookup_rpc_matches_exact_and_parameterized_routes() {
         lookup_rpc(HttpMethod::Post, "/v1/slurm/jobs/job-42/cancel").map(|spec| spec.id),
         Some("fleet.slurm.jobs.cancel")
     );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/hc/connections").map(|spec| spec.id),
+        Some("fleet.hc.connections.list")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/hc/connections").map(|spec| spec.access),
+        Some(AccessTier::PublicRead)
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/hc/connections/register").map(|spec| spec.id),
+        Some("fleet.hc.connections.register")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/hc/connections/register").map(|spec| spec.access),
+        Some(AccessTier::PeerWrite)
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/hc/connections/remove").map(|spec| spec.id),
+        Some("fleet.hc.connections.remove")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/hc/connections/remove").map(|spec| spec.access),
+        Some(AccessTier::PeerWrite)
+    );
 }
 
 #[test]
@@ -502,6 +526,27 @@ fn web_proxy_admission_matches_policy() {
         HttpMethod::Get,
         "/v1/slurm/jobs/job-42/cancel"
     ));
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/hc/connections"));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/hc/connections/register"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/hc/connections/remove"
+    ));
+    assert!(!is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/hc/connections"
+    ));
+    assert!(!is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/hc/connections/register"
+    ));
+    assert!(!is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/hc/connections/remove"
+    ));
     assert!(!is_web_proxy_admitted(
         HttpMethod::Get,
         "/v1/machines/%2e%2e/cordon"
@@ -603,6 +648,19 @@ fn lookup_rpc_rejects_wrong_method_traversal_and_unknown_paths() {
     assert_eq!(lookup_rpc(HttpMethod::Post, "/v1/slurm/jobs/job-42"), None);
     assert_eq!(
         lookup_rpc(HttpMethod::Get, "/v1/slurm/jobs/job-42/cancel"),
+        None
+    );
+    assert_eq!(lookup_rpc(HttpMethod::Post, "/v1/hc/connections"), None);
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/hc/connections/register"),
+        None
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/hc/connections/remove"),
+        None
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/hc/connections/register/extra"),
         None
     );
     assert_eq!(

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use kiln_adapter_herdr::{AgentKind, HerdrInventory};
 use kiln_adapter_swarm::SwarmConfig;
 use kiln_fleet_core::scheduling::{FleetDisruptionBudget, MachineTaint};
+use kiln_fleet_core::wire_types::{HcConnectionId, TenantId};
 use kiln_fleet_core::workload_identity::{
     MAX_AUDIENCE_ALLOWLIST, MAX_CLAIM_FIELD_BYTES, build_oidc_discovery,
 };
@@ -58,6 +59,12 @@ pub const MAX_SLURM_MEMORY_MB_LIMIT: u64 = 16 * 1_024 * 1_024;
 pub const MAX_SLURM_GPUS_LIMIT: u32 = 128;
 pub const MAX_SLURM_TIME_LIMIT_MINUTES: u32 = 30 * 24 * 60;
 pub const MAX_SLURM_IN_FLIGHT_LIMIT: usize = 1_024;
+pub const MAX_USER_HC_CONNECTIONS: usize = 64;
+pub const MAX_HC_CONNECTION_LABEL_BYTES: usize = 128;
+pub const MAX_HC_CONNECTION_ENV_VARS: usize = 16;
+pub const MAX_HC_CONNECTION_ENV_KEY_BYTES: usize = 64;
+pub const MAX_HC_CONNECTION_ENV_VALUE_BYTES: usize = 1_024;
+pub const MAX_HERDR_MACHINE_ALIAS_BYTES: usize = 128;
 /// Environment variable naming the unified `kiln-web-service` Factory Control Plane base URL.
 pub const CONSOLE_URL_ENVIRONMENT: &str = "KILN_CONSOLE_URL";
 /// Placeholders substituted as whole arguments in `verify_argv`/`publish_argv`.
@@ -153,9 +160,113 @@ pub struct FleetConfig {
     /// Optional Slurm HPC cluster integration settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slurm: Option<SlurmFleetConfig>,
+    /// Optional static per-user `hc` terminal connections keyed by connection ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub user_hc_connections: BTreeMap<String, UserHcConnectionConfig>,
     /// Source file path populated by [`FleetConfig::load`] for live disk reloads.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
+}
+
+/// Static per-user `hc` terminal connection profile (`kiln.fleet.v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserHcConnectionConfig {
+    pub owner: String,
+    pub label: String,
+    pub executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub herdr_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment: BTreeMap<String, String>,
+}
+
+impl UserHcConnectionConfig {
+    /// Validate one static per-user `hc` connection profile.
+    ///
+    /// # Errors
+    /// Returns the first violated constraint.
+    pub fn validate(&self, id: &str) -> Result<(), String> {
+        let parsed_id =
+            HcConnectionId::parse(id).map_err(|err| format!("user_hc_connections.{id}: {err}"))?;
+        if parsed_id.is_all() {
+            return Err("user_hc_connections cannot use reserved id `all`".to_owned());
+        }
+        TenantId::parse(&self.owner)
+            .map_err(|err| format!("user_hc_connections.{id}.owner: {err}"))?;
+        let trimmed_label = self.label.trim();
+        if trimmed_label.is_empty()
+            || trimmed_label.len() > MAX_HC_CONNECTION_LABEL_BYTES
+            || self.label.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "user_hc_connections.{id}.label must be non-empty single-line text within {MAX_HC_CONNECTION_LABEL_BYTES} bytes"
+            ));
+        }
+        absolute(
+            &self.executable,
+            &format!("user_hc_connections.{id}.executable"),
+        )?;
+        if self
+            .executable
+            .to_string_lossy()
+            .chars()
+            .any(char::is_control)
+        {
+            return Err(format!(
+                "user_hc_connections.{id}.executable must not contain control characters"
+            ));
+        }
+        if let Some(socket_path) = &self.socket_path {
+            absolute(
+                socket_path,
+                &format!("user_hc_connections.{id}.socket_path"),
+            )?;
+            if socket_path.to_string_lossy().chars().any(char::is_control) {
+                return Err(format!(
+                    "user_hc_connections.{id}.socket_path must not contain control characters"
+                ));
+            }
+        }
+        if let Some(alias) = &self.herdr_machine
+            && !valid_herdr_machine_alias(alias)
+        {
+            return Err(format!(
+                "user_hc_connections.{id}.herdr_machine {alias:?} is invalid"
+            ));
+        }
+        if let Some(machine) = &self.machine
+            && !machine_label(machine)
+        {
+            return Err(format!(
+                "user_hc_connections.{id}.machine {machine:?} is not a valid machine label"
+            ));
+        }
+        if self.environment.len() > MAX_HC_CONNECTION_ENV_VARS {
+            return Err(format!(
+                "user_hc_connections.{id}.environment must define at most {MAX_HC_CONNECTION_ENV_VARS} variables"
+            ));
+        }
+        for (key, value) in &self.environment {
+            if !valid_env_key(key) {
+                return Err(format!(
+                    "user_hc_connections.{id}.environment key {key:?} is invalid"
+                ));
+            }
+            if value.len() > MAX_HC_CONNECTION_ENV_VALUE_BYTES
+                || value.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "user_hc_connections.{id}.environment.{key} exceeds bounds or contains control characters"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Optional Slurm cluster integration configuration (`kiln.fleet.v1`).
@@ -718,6 +829,21 @@ impl FleetConfig {
         if let Some(slurm) = &self.slurm {
             slurm.validate()?;
         }
+        if self.user_hc_connections.len() > MAX_USER_HC_CONNECTIONS {
+            return Err(format!(
+                "user_hc_connections must name at most {MAX_USER_HC_CONNECTIONS} entries"
+            ));
+        }
+        let mut seen_hc_ids = BTreeSet::new();
+        for (id, conn) in &self.user_hc_connections {
+            conn.validate(id)?;
+            let canonical = HcConnectionId::parse(id)?.into_inner();
+            if !seen_hc_ids.insert(canonical.clone()) {
+                return Err(format!(
+                    "user_hc_connections id `{canonical}` is duplicated"
+                ));
+            }
+        }
         self.validate_policy()?;
         self.validate_dispatch()
     }
@@ -1011,6 +1137,33 @@ fn slurm_gres_prefix(value: &str) -> bool {
         && !value.ends_with(':')
 }
 
+/// Validate an `hc` saved machine alias (`[A-Za-z0-9][A-Za-z0-9._-]*`, bounded, no `..`).
+#[must_use]
+pub(crate) fn valid_herdr_machine_alias(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_HERDR_MACHINE_ALIAS_BYTES
+        && !value.contains("..")
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn valid_env_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_HC_CONNECTION_ENV_KEY_BYTES
+        && key
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 /// Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
 #[must_use]
 pub fn tailnet(address: IpAddr) -> bool {
@@ -1042,6 +1195,7 @@ pub struct ConfigCheckReport {
     pub slurm_enabled: bool,
     pub peers: usize,
     pub cairn_roots: usize,
+    pub user_hc_connections: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub herdr_core_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1117,6 +1271,7 @@ pub fn validate_config_bundle(
         slurm_enabled: config.active_slurm().is_some(),
         peers: config.peers.len(),
         cairn_roots: config.cairn_roots.len(),
+        user_hc_connections: config.user_hc_connections.len(),
         herdr_core_version: config.herdr_core.as_ref().map(|core| core.version.clone()),
         inventory_machines,
         enrollment_repositories,
@@ -2014,6 +2169,126 @@ mod tests {
             assert!(
                 parse(&bad_cfg).is_err(),
                 "expected reject for {pointer}={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_hc_connections_validates_bounds_and_reports_check_config_count() {
+        let base_bytes = serde_json::to_vec(&document()).unwrap_or_else(|e| unreachable!("{e}"));
+        let base_report = validate_config_bundle(&base_bytes, None, None, true)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(base_report.user_hc_connections, 0);
+
+        let mut cfg = document();
+        set(
+            &mut cfg,
+            "/user_hc_connections",
+            json!({
+                "alice-local": {
+                    "owner": "alice@onix.dev",
+                    "label": "Alice Local HC",
+                    "executable": "/run/current-system/sw/bin/hc",
+                    "socket_path": "/run/user/1001/herdr-core/daemon.sock",
+                    "herdr_machine": "alice-workstation",
+                    "machine": "britton-desktop",
+                    "environment": { "CUSTOM_TAG": "alice" }
+                }
+            }),
+        );
+        let parsed = parse(&cfg).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(parsed.user_hc_connections.len(), 1);
+        let bytes = serde_json::to_vec(&cfg).unwrap_or_else(|e| unreachable!("{e}"));
+        let report = validate_config_bundle(&bytes, None, None, true)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(report.user_hc_connections, 1);
+
+        // Reject reserved "all" key and case-insensitive duplicates.
+        for bad_map in [
+            json!({
+                "all": {
+                    "owner": "alice@onix.dev",
+                    "label": "Reserved",
+                    "executable": "/usr/bin/hc"
+                }
+            }),
+            json!({
+                "ALL": {
+                    "owner": "alice@onix.dev",
+                    "label": "Reserved Upper",
+                    "executable": "/usr/bin/hc"
+                }
+            }),
+            json!({
+                "Alice": {
+                    "owner": "alice@onix.dev",
+                    "label": "Dup 1",
+                    "executable": "/usr/bin/hc"
+                },
+                "alice": {
+                    "owner": "alice@onix.dev",
+                    "label": "Dup 2",
+                    "executable": "/usr/bin/hc"
+                }
+            }),
+            json!({
+                "../bad": {
+                    "owner": "alice@onix.dev",
+                    "label": "Bad Id",
+                    "executable": "/usr/bin/hc"
+                }
+            }),
+            json!({
+                "alice-local": {
+                    "owner": "bad owner!",
+                    "label": "Bad Owner",
+                    "executable": "/usr/bin/hc"
+                }
+            }),
+            json!({
+                "alice-local": {
+                    "owner": "alice@onix.dev",
+                    "label": "   ",
+                    "executable": "/usr/bin/hc"
+                }
+            }),
+            json!({
+                "alice-local": {
+                    "owner": "alice@onix.dev",
+                    "label": "Relative Exec",
+                    "executable": "relative/hc"
+                }
+            }),
+            json!({
+                "alice-local": {
+                    "owner": "alice@onix.dev",
+                    "label": "Traversal Socket",
+                    "executable": "/usr/bin/hc",
+                    "socket_path": "/run/../etc/passwd"
+                }
+            }),
+            json!({
+                "alice-local": {
+                    "owner": "alice@onix.dev",
+                    "label": "Bad Env Key",
+                    "executable": "/usr/bin/hc",
+                    "environment": { "1BAD": "val" }
+                }
+            }),
+            json!({
+                "alice-local": {
+                    "owner": "alice@onix.dev",
+                    "label": "Bad Alias",
+                    "executable": "/usr/bin/hc",
+                    "herdr_machine": "../escape"
+                }
+            }),
+        ] {
+            let mut bad_cfg = document();
+            set(&mut bad_cfg, "/user_hc_connections", bad_map.clone());
+            assert!(
+                parse(&bad_cfg).is_err(),
+                "expected reject for user_hc_connections={bad_map}"
             );
         }
     }

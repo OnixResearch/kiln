@@ -18,12 +18,16 @@ use kiln_adapter_gitea::merge_train::{
     GiteaMergeTrainClient, MERGE_TRAIN_LABEL, MergeTrainClientConfig, NEEDS_REBASE_LABEL,
 };
 use kiln_adapter_gitea::merge_train_driver::{BatchStepOutcome, GiteaJjMergeTrainDriver};
+use kiln_adapter_gitea::merge_train_hooks::{
+    HookDeliveryReport, HookDeliveryStatus, MergeTrainHookSink,
+};
 use kiln_adapter_gitea::secret::ResolvedSecret;
 use kiln_adapter_jj::fixtures::executable as jj_executable;
 use kiln_adapter_jj::staging::{JjMergeTrainConfig, JjMergeTrainShell, RegeneratorCommand};
-use kiln_provider_api::PortFailure;
+use kiln_provider_api::{PortFailure, PortResult};
 use kiln_review_core::merge_train::{
-    AllowlistRule, MechanicalAllowlist, MergeTrainPolicy, MergeTrainState, PathMatchRule,
+    AllowlistRule, BatchGroupingMode, MechanicalAllowlist, MergeTrainEvent, MergeTrainEventKind,
+    MergeTrainPolicy, MergeTrainState, PathMatchRule,
 };
 use serde_json::{Value, json};
 
@@ -314,6 +318,7 @@ struct MockPr {
     status_updated_at: String,
     labels: BTreeSet<u64>,
     merged: bool,
+    changed_files: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -350,6 +355,17 @@ impl MockGiteaState {
     }
 
     fn add_ready_pr(&mut self, number: u64, head_ref: &str, head_sha: &str, base_sha: &str) {
+        self.add_ready_pr_with_files(number, head_ref, head_sha, base_sha, Vec::new());
+    }
+
+    fn add_ready_pr_with_files(
+        &mut self,
+        number: u64,
+        head_ref: &str,
+        head_sha: &str,
+        base_sha: &str,
+        changed_files: Vec<String>,
+    ) {
         self.add_pr(MockPr {
             number,
             head_ref: head_ref.to_owned(),
@@ -361,6 +377,7 @@ impl MockGiteaState {
             status_updated_at: FRESH_STATUS_AT.to_owned(),
             labels: BTreeSet::from([1]),
             merged: false,
+            changed_files,
         });
     }
 
@@ -544,8 +561,23 @@ fn route_mock_gitea(
         return (404, json!({"message": "commit not found"}).to_string());
     }
 
-    // Pull request routes: /pulls/{n}, /pulls/{n}/reviews, /pulls/{n}/merge
+    // Pull request routes: /pulls/{n}, /pulls/{n}/files, /pulls/{n}/reviews, /pulls/{n}/merge
     if let Some(tail) = rest.strip_prefix("/pulls/") {
+        if let Some(num_str) = tail.strip_suffix("/files")
+            && method == "GET"
+            && let Ok(pr_num) = num_str.parse::<u64>()
+        {
+            let Some(pr) = guard.prs.get(&pr_num) else {
+                return (404, json!({"message": "pr not found"}).to_string());
+            };
+            let items: Vec<Value> = pr
+                .changed_files
+                .iter()
+                .map(|filename| json!({"filename": filename}))
+                .collect();
+            return (200, Value::Array(items).to_string());
+        }
+
         if let Some(num_str) = tail.strip_suffix("/reviews")
             && method == "GET"
             && let Ok(pr_num) = num_str.parse::<u64>()
@@ -1140,6 +1172,7 @@ fn e2e_negative_readiness_gates_and_cas_drift_fail_closed_then_recover() {
         status_updated_at: FRESH_STATUS_AT.to_owned(),
         labels: BTreeSet::from([1]),
         merged: false,
+        changed_files: Vec::new(),
     });
     // PR #41: stale CI (10h old > 8h green window)
     mock_state.add_pr(MockPr {
@@ -1153,6 +1186,7 @@ fn e2e_negative_readiness_gates_and_cas_drift_fail_closed_then_recover() {
         status_updated_at: STALE_STATUS_AT.to_owned(),
         labels: BTreeSet::from([1]),
         merged: false,
+        changed_files: Vec::new(),
     });
     // PR #42: targets protected `main` branch
     mock_state.add_pr(MockPr {
@@ -1166,6 +1200,7 @@ fn e2e_negative_readiness_gates_and_cas_drift_fail_closed_then_recover() {
         status_updated_at: FRESH_STATUS_AT.to_owned(),
         labels: BTreeSet::from([1]),
         merged: false,
+        changed_files: Vec::new(),
     });
     // PR #43: valid
     mock_state.add_ready_pr(43, "pr-43", &pr43_sha, &initial_dev);
@@ -1269,5 +1304,240 @@ fn e2e_negative_readiness_gates_and_cas_drift_fail_closed_then_recover() {
     assert_eq!(
         kiln_adapter_gitea::merge_train::parse_rfc3339_unix_secs("2026-11-30T23:00:00Z"),
         Some(NOW_SECS)
+    );
+}
+
+#[derive(Debug)]
+struct RecordingHookSink {
+    hook_id: String,
+    events: Arc<Mutex<Vec<MergeTrainEvent>>>,
+}
+
+impl MergeTrainHookSink for RecordingHookSink {
+    fn deliver(&self, event: &MergeTrainEvent) -> PortResult<Vec<HookDeliveryReport>> {
+        lock_state(&self.events).push(event.clone());
+        Ok(vec![HookDeliveryReport {
+            hook_id: self.hook_id.clone(),
+            event_kind: event.kind,
+            status: HookDeliveryStatus::Delivered,
+        }])
+    }
+}
+
+#[test]
+fn e2e_conflict_aware_grouping_with_fetch_pr_files_and_hooks() {
+    let harness = GitJjHarness::new("conflict-aware-hooks");
+    let initial_dev = harness.remote_ref_sha("refs/heads/dev");
+
+    // PR #50 and PR #51 both edit line 3 of `src/lib.rs` (will conflict!).
+    // PR #52 edits a completely disjoint file `src/disjoint52.rs`.
+    let pr50_sha = harness.push_pr(
+        "pr-50",
+        &[(
+            "src/lib.rs",
+            "// line 1\n// line 2\npub fn value() -> u32 { 50 }\n// line 4\n",
+        )],
+        "PR #50: update src/lib.rs to 50",
+    );
+    let pr51_sha = harness.push_pr(
+        "pr-51",
+        &[(
+            "src/lib.rs",
+            "// line 1\n// line 2\npub fn value() -> u32 { 51 }\n// line 4\n",
+        )],
+        "PR #51: conflicting update to src/lib.rs",
+    );
+    let pr52_sha = harness.push_pr(
+        "pr-52",
+        &[("src/disjoint52.rs", "pub fn disjoint52() -> u32 { 52 }\n")],
+        "PR #52: disjoint file",
+    );
+
+    let mut mock_state = MockGiteaState::new();
+    mock_state.add_ready_pr_with_files(
+        50,
+        "pr-50",
+        &pr50_sha,
+        &initial_dev,
+        vec!["src/lib.rs".to_owned()],
+    );
+    mock_state.add_ready_pr_with_files(
+        51,
+        "pr-51",
+        &pr51_sha,
+        &initial_dev,
+        vec!["src/lib.rs".to_owned()],
+    );
+    mock_state.add_ready_pr_with_files(
+        52,
+        "pr-52",
+        &pr52_sha,
+        &initial_dev,
+        vec!["src/disjoint52.rs".to_owned()],
+    );
+    let server = MockGiteaServer::start(mock_state);
+
+    let recorded_events = Arc::new(Mutex::new(Vec::<MergeTrainEvent>::new()));
+    let sink = Arc::new(RecordingHookSink {
+        hook_id: "e2e-recorder".to_owned(),
+        events: Arc::clone(&recorded_events),
+    });
+
+    let jj_shell = must_ok(JjMergeTrainShell::new(harness.jj_config()), "jj shell");
+    let driver = must_ok(
+        GiteaJjMergeTrainDriver::new(OWNER, REPO, server.client(), jj_shell),
+        "driver",
+    )
+    .with_hook_sink(sink);
+
+    let policy = MergeTrainPolicy {
+        max_batch_size: 2,
+        grouping_mode: BatchGroupingMode::ConflictAware,
+        max_fifo_skips: 3,
+        ..MergeTrainPolicy::default()
+    };
+    let mut state = must_ok(
+        MergeTrainState::with_base(
+            format!("{OWNER}/{REPO}"),
+            "dev",
+            initial_dev.clone(),
+            policy,
+        ),
+        "state",
+    );
+
+    for (idx, pr_num) in [50_u64, 51, 52].into_iter().enumerate() {
+        let summary = must_ok(
+            driver.handle_label_enqueue(&mut state, pr_num, "alice", NOW_MS + (idx as u64) * 1_000),
+            &format!("enqueue PR #{pr_num}"),
+        );
+        assert_eq!(summary.hook_deliveries.len(), 1);
+        assert_eq!(
+            summary.hook_deliveries.first().map(|r| r.event_kind),
+            Some(MergeTrainEventKind::Enqueued)
+        );
+    }
+
+    // Verify `fetch_pr_files` populated `touched_paths` on all 3 entries.
+    let touched_by_pr: BTreeMap<u64, Vec<String>> = state
+        .queued
+        .iter()
+        .map(|entry| (entry.pr_number, entry.touched_paths.clone()))
+        .collect();
+    assert_eq!(touched_by_pr.get(&50), Some(&vec!["src/lib.rs".to_owned()]));
+    assert_eq!(touched_by_pr.get(&51), Some(&vec!["src/lib.rs".to_owned()]));
+    assert_eq!(
+        touched_by_pr.get(&52),
+        Some(&vec!["src/disjoint52.rs".to_owned()])
+    );
+
+    // Step 1: ConflictAware skips PR #51 (overlaps `src/lib.rs` with PR #50) and groups [50, 52]!
+    let step1 = must_ok(
+        driver.run_batch_step(&mut state, NOW_MS + 4_000, true, &|_ws, _tip| Ok(true)),
+        "conflict-aware batch step 1",
+    );
+    let landed_sha = match step1.outcome {
+        BatchStepOutcome::Landed {
+            landed_sha,
+            landed_prs,
+            ..
+        } => {
+            assert_eq!(landed_prs, vec![50, 52]);
+            landed_sha
+        }
+        other => unreachable!("expected [50, 52] to land, got {other:?}"),
+    };
+    assert_eq!(state.metrics.conflict_aware_reorders_total, 1);
+    assert_eq!(state.queued.len(), 1);
+    assert_eq!(state.queued.first().map(|e| e.pr_number), Some(51));
+    assert_eq!(state.queued.first().map(|e| e.fifo_skips), Some(1));
+    assert_eq!(
+        step1
+            .hook_deliveries
+            .iter()
+            .map(|r| r.event_kind)
+            .collect::<Vec<_>>(),
+        vec![
+            MergeTrainEventKind::BatchPlanned,
+            MergeTrainEventKind::BatchLanded,
+        ]
+    );
+
+    // Step 2: PR #51 now conflicts on `src/lib.rs:3` against landed PR #50 -> LogicConflictKickback!
+    let step2 = must_ok(
+        driver.run_batch_step(&mut state, NOW_MS + 5_000, true, &|_ws, _tip| {
+            Err("CI runner must not run on logic conflict".to_owned())
+        }),
+        "conflict-aware batch step 2",
+    );
+    match step2.outcome {
+        BatchStepOutcome::LogicConflictKickback {
+            pr_number,
+            locations,
+            ..
+        } => {
+            assert_eq!(pr_number, 51);
+            assert!(
+                locations
+                    .iter()
+                    .any(|loc| loc.path == "src/lib.rs" && loc.line == 3),
+                "expected src/lib.rs:3 conflict, got {locations:?}"
+            );
+        }
+        other => unreachable!("expected LogicConflictKickback for PR #51, got {other:?}"),
+    }
+    assert_eq!(
+        step2
+            .hook_deliveries
+            .iter()
+            .map(|r| r.event_kind)
+            .collect::<Vec<_>>(),
+        vec![
+            MergeTrainEventKind::BatchPlanned,
+            MergeTrainEventKind::LogicConflictKickback,
+        ]
+    );
+
+    // Inspect all structured events emitted to the hook sink in order.
+    let events = lock_state(&recorded_events).clone();
+    let kinds: Vec<MergeTrainEventKind> = events.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            MergeTrainEventKind::Enqueued,
+            MergeTrainEventKind::Enqueued,
+            MergeTrainEventKind::Enqueued,
+            MergeTrainEventKind::BatchPlanned,
+            MergeTrainEventKind::BatchLanded,
+            MergeTrainEventKind::BatchPlanned,
+            MergeTrainEventKind::LogicConflictKickback,
+        ]
+    );
+    let landed_event = must_some(
+        events
+            .iter()
+            .find(|e| e.kind == MergeTrainEventKind::BatchLanded),
+        "BatchLanded event",
+    );
+    assert_eq!(landed_event.pr_numbers, vec![50, 52]);
+    assert_eq!(
+        landed_event.landed_sha.as_deref(),
+        Some(landed_sha.as_str())
+    );
+
+    let kickback_event = must_some(
+        events
+            .iter()
+            .find(|e| e.kind == MergeTrainEventKind::LogicConflictKickback),
+        "LogicConflictKickback event",
+    );
+    assert_eq!(kickback_event.pr_numbers, vec![51]);
+    assert!(
+        kickback_event
+            .conflicts
+            .iter()
+            .any(|loc| loc.path == "src/lib.rs" && loc.line == Some(3)),
+        "expected exact src/lib.rs:3 in hook event conflicts, got {:?}",
+        kickback_event.conflicts
     );
 }

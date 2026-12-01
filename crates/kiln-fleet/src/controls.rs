@@ -15,6 +15,7 @@ use durable_file_publication::shell::{StageNameSource, publish_one_file};
 
 use kiln_adapter_herdr::client::MAX_READ_LINES;
 use kiln_adapter_herdr::{HerdrMachine, MachineLoad, Occupancy};
+use kiln_fleet_core::wire_types::HcConnectionId;
 use kiln_fleet_core::{ClaimState, FOREIGN_CLAIM_STALE_MS, FleetClaim, ForeignClaim};
 use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
@@ -387,16 +388,34 @@ pub struct WindowCaptureQuery {
 /// Rejects malformed, repeated or unknown parameters, counts outside
 /// `1..=MAX_PANE_LINES`, and any source without `format=ansi` or the reverse.
 pub fn parse_window_capture_query(query: Option<&str>) -> Result<WindowCaptureQuery, &'static str> {
+    let (parsed, connection) = parse_window_capture_query_with_connection(query)?;
+    if connection.is_some() {
+        return Err("capture accepts only lines, format and source, each once");
+    }
+    Ok(parsed)
+}
+
+/// Parse the window capture query including optional `connection=<id>`.
+///
+/// # Errors
+/// Rejects malformed, repeated or unknown parameters, invalid `connection` IDs,
+/// counts outside `1..=MAX_PANE_LINES`, and any source without `format=ansi` or the reverse.
+pub fn parse_window_capture_query_with_connection(
+    query: Option<&str>,
+) -> Result<(WindowCaptureQuery, Option<String>), &'static str> {
     let Some(raw) = query else {
-        return Ok(WindowCaptureQuery {
-            lines: DEFAULT_PANE_LINES,
-            format: WindowCaptureFormat::Text,
-        });
+        return Ok((
+            WindowCaptureQuery {
+                lines: DEFAULT_PANE_LINES,
+                format: WindowCaptureFormat::Text,
+            },
+            None,
+        ));
     };
     if raw.is_empty() {
         return Err("query must not be empty");
     }
-    let (mut lines, mut format, mut visible) = (None, None, false);
+    let (mut lines, mut format, mut visible, mut connection) = (None, None, false, None);
     for pair in raw.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
             return Err("malformed query parameter");
@@ -416,17 +435,27 @@ pub fn parse_window_capture_query(query: Option<&str>) -> Result<WindowCaptureQu
                 }
                 visible = true;
             }
-            _ => return Err("capture accepts only lines, format and source, each once"),
+            "connection" if connection.is_none() => {
+                let parsed = HcConnectionId::parse(value)
+                    .map_err(|_| "connection must be a valid hc connection identifier")?;
+                connection = Some(parsed.into_inner());
+            }
+            _ => {
+                return Err("capture accepts only lines, format, source and connection, each once");
+            }
         }
     }
     let format = format.unwrap_or(WindowCaptureFormat::Text);
     if (format == WindowCaptureFormat::Ansi) != visible {
         return Err("format=ansi requires source=visible, and source requires format=ansi");
     }
-    Ok(WindowCaptureQuery {
-        lines: lines.unwrap_or(DEFAULT_PANE_LINES),
-        format,
-    })
+    Ok((
+        WindowCaptureQuery {
+            lines: lines.unwrap_or(DEFAULT_PANE_LINES),
+            format,
+        },
+        connection,
+    ))
 }
 
 /// Strip ANSI escape sequences and control characters, keeping at most the

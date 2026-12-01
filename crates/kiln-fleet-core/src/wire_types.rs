@@ -21,6 +21,8 @@ use crate::tokens::TokenRole;
 pub const DEFAULT_OPERATOR_WORK_PRIORITY: u8 = 50;
 /// Default operator attempt budget (`1..=10`).
 pub const DEFAULT_OPERATOR_ATTEMPT_BUDGET: u32 = 2;
+/// Reserved connection identifier for the shared fleet-wide `hc` connection.
+pub const HC_CONNECTION_ALL_ID: &str = "all";
 
 const fn default_true() -> bool {
     true
@@ -837,6 +839,113 @@ impl<'de> Deserialize<'de> for TenantId {
     }
 }
 
+/// Validated lowercase `hc` connection identifier: `[a-z0-9][a-z0-9._-]{0,63}`.
+///
+/// Canonicalizes ASCII uppercase to lowercase and rejects empty strings, `..`,
+/// path separators (`/`, `\`), whitespace, control characters, invalid leading
+/// punctuation, and lengths exceeding [`HcConnectionId::MAX_BYTES`] (`64`).
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct HcConnectionId(String);
+
+impl HcConnectionId {
+    /// Maximum byte length of an `hc` connection identifier.
+    pub const MAX_BYTES: usize = 64;
+
+    /// Validate and lowercase-normalize `raw` into an [`HcConnectionId`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` does not match `[a-z0-9][a-z0-9._-]{0,63}`
+    /// (after ASCII lowercasing) or contains path separators / `..`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() || raw.len() > Self::MAX_BYTES {
+            return Err(format!(
+                "hc_connection_id must be 1..={} bytes",
+                Self::MAX_BYTES
+            ));
+        }
+        if raw.contains("..") || raw.contains('/') || raw.contains('\\') {
+            return Err("hc_connection_id must not contain path separators or `..`".to_string());
+        }
+        let normalized = raw.to_ascii_lowercase();
+        let first_ok = normalized
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+        let rest_ok = normalized.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        });
+        if !first_ok || !rest_ok {
+            return Err("hc_connection_id must match `[a-z0-9][a-z0-9._-]{0,63}`".to_string());
+        }
+        Ok(Self(normalized))
+    }
+
+    /// Construct a validated [`HcConnectionId`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` violates `hc` connection identifier constraints.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, String> {
+        Self::parse(raw.as_ref())
+    }
+
+    /// Construct the reserved shared `"all"` fleet connection identifier.
+    #[must_use]
+    pub fn all() -> Self {
+        Self(HC_CONNECTION_ALL_ID.to_string())
+    }
+
+    /// Validated lowercase connection identifier string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume this identifier and return the owned lowercase `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+
+    /// Return `true` when this identifier is the reserved shared `"all"` connection.
+    #[must_use]
+    pub fn is_all(&self) -> bool {
+        self.0 == HC_CONNECTION_ALL_ID
+    }
+}
+
+impl AsRef<str> for HcConnectionId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for HcConnectionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for HcConnectionId {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for HcConnectionId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for HcConnectionId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared typed wire DTOs
 // ---------------------------------------------------------------------------
@@ -1394,6 +1503,10 @@ pub struct BulkWindowsResponse {
     pub cached_at_ms: u64,
     #[serde(default)]
     pub hosts: Vec<BulkWindowsHostDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 /// Request payload for `POST /v1/machines/{name}/windows/{pane}/control/acquire`.
@@ -1635,6 +1748,77 @@ pub struct SlurmJobDetailDto {
     pub stderr_tail: Option<String>,
 }
 
+// --- Per-user and shared `hc` connection DTOs ---
+
+/// Ownership scope of an `hc` terminal connection profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HcConnectionScope {
+    All,
+    User,
+}
+
+/// Configured `hc` connection profile returned by `GET /v1/hc/connections`
+/// and mutation endpoints.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HcConnectionProfileDto {
+    pub id: String,
+    pub owner: String,
+    pub label: String,
+    pub scope: HcConnectionScope,
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub herdr_machine: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    pub source: String,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
+/// Request payload for `POST /v1/hc/connections/register`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HcConnectionRegisterRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<HcConnectionId>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<TenantId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineLabel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub herdr_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_rv: Option<u64>,
+}
+
+/// Request payload for `POST /v1/hc/connections/remove`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HcConnectionRemoveRequest {
+    pub id: HcConnectionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_rv: Option<u64>,
+}
+
+/// Response payload for `GET /v1/hc/connections`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HcConnectionsListResponse {
+    #[serde(default)]
+    pub rv: u64,
+    #[serde(default)]
+    pub active_principal: String,
+    #[serde(default)]
+    pub connections: Vec<HcConnectionProfileDto>,
+}
+
 const _: () = {
     assert!(WorkPriority::MIN == 1);
     assert!(WorkPriority::MAX == 255);
@@ -1648,6 +1832,7 @@ const _: () = {
     assert!(MachineLabel::MAX_BYTES == 63);
     assert!(HexIdentity::LEN == 64);
     assert!(TenantId::MAX_BYTES == 96);
+    assert!(HcConnectionId::MAX_BYTES == 64);
 };
 
 #[cfg(test)]
@@ -2086,8 +2271,12 @@ mod tests {
                 stale: false,
                 error: None,
             }],
+            connection: None,
+            owner: None,
         };
         let bulk_json = serde_json::to_string(&bulk).unwrap_or_default();
+        assert!(!bulk_json.contains("\"connection\""));
+        assert!(!bulk_json.contains("\"owner\""));
         assert_eq!(
             serde_json::from_str::<BulkWindowsResponse>(&bulk_json).ok(),
             Some(bulk)
@@ -2330,6 +2519,250 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<SlurmJobDetailDto>(&detail_json).ok(),
             Some(detail)
+        );
+    }
+
+    #[test]
+    fn hc_connection_id_normalizes_and_rejects_invalid_values() {
+        let all = HcConnectionId::all();
+        assert_eq!(all.as_str(), HC_CONNECTION_ALL_ID);
+        assert!(all.is_all());
+
+        let parsed_all = HcConnectionId::parse("ALL");
+        assert_eq!(parsed_all.as_ref().map(HcConnectionId::as_str), Ok("all"));
+        assert_eq!(parsed_all.as_ref().map(HcConnectionId::is_all), Ok(true));
+
+        let user = HcConnectionId::new("Alice.Dev_01-local");
+        assert_eq!(
+            user.as_ref().map(HcConnectionId::as_str),
+            Ok("alice.dev_01-local")
+        );
+        assert_eq!(user.as_ref().map(HcConnectionId::is_all), Ok(false));
+
+        let from_json: Result<HcConnectionId, _> = serde_json::from_str(r#""Work.Host-1""#);
+        assert_eq!(
+            from_json.as_ref().map(HcConnectionId::as_str).ok(),
+            Some("work.host-1")
+        );
+
+        let max_valid = "a".repeat(HcConnectionId::MAX_BYTES);
+        assert!(HcConnectionId::parse(&max_valid).is_ok());
+        let too_long = "a".repeat(HcConnectionId::MAX_BYTES + 1);
+
+        for bad in [
+            "",
+            "-leading",
+            ".leading",
+            "_leading",
+            "alice..bob",
+            "alice/bob",
+            "alice\\bob",
+            "alice@onix",
+            "alice bob",
+            "alice\nbob",
+            "alice\0bob",
+            "alice:1",
+            too_long.as_str(),
+        ] {
+            assert!(
+                HcConnectionId::parse(bad).is_err(),
+                "expected reject for `{bad:?}`"
+            );
+            let json = serde_json::to_string(bad).unwrap_or_default();
+            assert!(
+                serde_json::from_str::<HcConnectionId>(&json).is_err(),
+                "expected serde reject for `{bad:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn hc_connection_dtos_roundtrip_and_enforce_bounds() {
+        // Scope enum snake_case serde.
+        assert_eq!(
+            serde_json::to_string(&HcConnectionScope::All)
+                .ok()
+                .as_deref(),
+            Some("\"all\"")
+        );
+        assert_eq!(
+            serde_json::to_string(&HcConnectionScope::User)
+                .ok()
+                .as_deref(),
+            Some("\"user\"")
+        );
+        assert_eq!(
+            serde_json::from_str::<HcConnectionScope>("\"all\"").ok(),
+            Some(HcConnectionScope::All)
+        );
+        assert_eq!(
+            serde_json::from_str::<HcConnectionScope>("\"user\"").ok(),
+            Some(HcConnectionScope::User)
+        );
+        assert!(serde_json::from_str::<HcConnectionScope>("\"fleet\"").is_err());
+
+        // Minimal register request omits optional fields cleanly.
+        let minimal_reg: Result<HcConnectionRegisterRequest, _> =
+            serde_json::from_str(r#"{"label":"Alice Laptop"}"#);
+        assert_eq!(
+            minimal_reg.ok(),
+            Some(HcConnectionRegisterRequest {
+                id: None,
+                label: "Alice Laptop".to_string(),
+                owner: None,
+                machine: None,
+                socket_path: None,
+                herdr_machine: None,
+                expected_rv: None,
+            })
+        );
+
+        // Full register request normalizes id/owner and roundtrips.
+        let full_reg: Result<HcConnectionRegisterRequest, _> = serde_json::from_str(
+            r#"{
+                "id": "Alice-Main.1",
+                "label": "Alice Primary HC",
+                "owner": "Alice@Onix.dev",
+                "machine": "aspen3",
+                "socket_path": "/run/user/1000/hc.sock",
+                "herdr_machine": "aspen3",
+                "expected_rv": 17
+            }"#,
+        );
+        assert!(full_reg.is_ok());
+        if let Ok(req) = full_reg {
+            assert_eq!(
+                req.id.as_ref().map(HcConnectionId::as_str),
+                Some("alice-main.1")
+            );
+            assert_eq!(
+                req.owner.as_ref().map(TenantId::as_str),
+                Some("alice@onix.dev")
+            );
+            assert_eq!(
+                req.machine.as_ref().map(MachineLabel::as_str),
+                Some("aspen3")
+            );
+            assert_eq!(req.expected_rv, Some(17));
+            let encoded = serde_json::to_string(&req).unwrap_or_default();
+            assert_eq!(
+                serde_json::from_str::<HcConnectionRegisterRequest>(&encoded).ok(),
+                Some(req)
+            );
+        }
+
+        // Negative register requests: invalid id, invalid owner, invalid machine, unknown field, missing label.
+        assert!(
+            serde_json::from_str::<HcConnectionRegisterRequest>(
+                r#"{"id":"../escape","label":"bad"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<HcConnectionRegisterRequest>(
+                r#"{"label":"bad","owner":"../escape"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<HcConnectionRegisterRequest>(
+                r#"{"label":"bad","machine":"ASPEN3"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<HcConnectionRegisterRequest>(
+                r#"{"label":"ok","unexpected":true}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<HcConnectionRegisterRequest>(r#"{"id":"work"}"#).is_err());
+
+        // Remove request positive & negative.
+        let remove: Result<HcConnectionRemoveRequest, _> =
+            serde_json::from_str(r#"{"id":"Work_1","expected_rv":9}"#);
+        assert!(remove.is_ok());
+        if let Ok(req) = remove {
+            assert_eq!(req.id.as_str(), "work_1");
+            assert_eq!(req.expected_rv, Some(9));
+            let encoded = serde_json::to_string(&req).unwrap_or_default();
+            assert_eq!(
+                serde_json::from_str::<HcConnectionRemoveRequest>(&encoded).ok(),
+                Some(req)
+            );
+        }
+        assert!(serde_json::from_str::<HcConnectionRemoveRequest>(r#"{"id":"bad/id"}"#).is_err());
+        assert!(
+            serde_json::from_str::<HcConnectionRemoveRequest>(r#"{"id":"work","extra":1}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<HcConnectionRemoveRequest>(r#"{}"#).is_err());
+
+        // List response + profile DTO roundtrip.
+        let list = HcConnectionsListResponse {
+            rv: 42,
+            active_principal: "alice@onix.dev".to_string(),
+            connections: vec![
+                HcConnectionProfileDto {
+                    id: HC_CONNECTION_ALL_ID.to_string(),
+                    owner: "fleet".to_string(),
+                    label: "All Fleet".to_string(),
+                    scope: HcConnectionScope::All,
+                    backend: "fleet".to_string(),
+                    machine: None,
+                    socket_path: None,
+                    herdr_machine: None,
+                    active: true,
+                    source: "builtin".to_string(),
+                    created_at_ms: 0,
+                },
+                HcConnectionProfileDto {
+                    id: "alice-dev".to_string(),
+                    owner: "alice@onix.dev".to_string(),
+                    label: "Alice Dev".to_string(),
+                    scope: HcConnectionScope::User,
+                    backend: "hc_socket".to_string(),
+                    machine: Some("britton-desktop".to_string()),
+                    socket_path: Some("/run/user/1000/hc.sock".to_string()),
+                    herdr_machine: Some("britton-desktop".to_string()),
+                    active: true,
+                    source: "dynamic".to_string(),
+                    created_at_ms: 1_700_000_000_000,
+                },
+            ],
+        };
+        let list_json = serde_json::to_string(&list).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<HcConnectionsListResponse>(&list_json).ok(),
+            Some(list)
+        );
+
+        // BulkWindowsResponse backward-compatible old JSON + new connection/owner fields.
+        let legacy_bulk: Result<BulkWindowsResponse, _> =
+            serde_json::from_str(r#"{"rv":3,"cached_at_ms":100,"hosts":[]}"#);
+        assert_eq!(
+            legacy_bulk.ok(),
+            Some(BulkWindowsResponse {
+                rv: 3,
+                cached_at_ms: 100,
+                hosts: Vec::new(),
+                connection: None,
+                owner: None,
+            })
+        );
+        let scoped_bulk = BulkWindowsResponse {
+            rv: 4,
+            cached_at_ms: 200,
+            hosts: Vec::new(),
+            connection: Some("alice-dev".to_string()),
+            owner: Some("alice@onix.dev".to_string()),
+        };
+        let scoped_json = serde_json::to_string(&scoped_bulk).unwrap_or_default();
+        assert!(scoped_json.contains("\"connection\":\"alice-dev\""));
+        assert!(scoped_json.contains("\"owner\":\"alice@onix.dev\""));
+        assert_eq!(
+            serde_json::from_str::<BulkWindowsResponse>(&scoped_json).ok(),
+            Some(scoped_bulk)
         );
     }
 }
