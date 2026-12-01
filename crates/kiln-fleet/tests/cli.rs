@@ -1289,9 +1289,9 @@ fn control_plane_cli_subcommands_round_trip() -> TestResult {
         );
     }
 
-    // Cordon and uncordon aspen3 via CLI.
-    let cordoned = kiln_fleet(&[
-        "cordon",
+    // Pause and resume aspen3 via CLI.
+    let paused = kiln_fleet(&[
+        "pause",
         "--machine",
         "aspen3",
         "--reason",
@@ -1300,20 +1300,20 @@ fn control_plane_cli_subcommands_round_trip() -> TestResult {
         &server,
     ])?;
     assert_eq!(
-        cordoned.status.code(),
+        paused.status.code(),
         Some(0),
         "{}",
-        String::from_utf8_lossy(&cordoned.stderr)
+        String::from_utf8_lossy(&paused.stderr)
     );
-    let uncordoned = kiln_fleet(&["uncordon", "--machine", "aspen3", "--server", &server])?;
+    let resumed = kiln_fleet(&["resume", "--machine", "aspen3", "--server", &server])?;
     assert_eq!(
-        uncordoned.status.code(),
+        resumed.status.code(),
         Some(0),
         "{}",
-        String::from_utf8_lossy(&uncordoned.stderr)
+        String::from_utf8_lossy(&resumed.stderr)
     );
 
-    // Watch events since 0 returns the cordon + uncordon watch entries.
+    // Watch events since 0 returns the pause + resume watch entries.
     let events = kiln_fleet(&[
         "events",
         "--since",
@@ -1335,7 +1335,7 @@ fn control_plane_cli_subcommands_round_trip() -> TestResult {
 
     // Negative: invalid machine label exits with usage code 2.
     let bad_machine = kiln_fleet(&[
-        "cordon",
+        "pause",
         "--machine",
         "../etc",
         "--reason",

@@ -1,4 +1,4 @@
-//! Pure cordon/drain, taints/tolerations, and Fleet Disruption Budgets (`no_std + alloc`).
+//! Pure pause/drain, taints/tolerations, and Fleet Disruption Budgets (`no_std + alloc`).
 
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -22,10 +22,10 @@ const PRESSURE_MEMORY_VALUE: &str = "memory";
 
 /// Scheduling availability state for a fleet machine.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum CordonState {
+pub enum PauseState {
     #[default]
     Active,
-    Cordoned {
+    Paused {
         reason: String,
         since_ms: u64,
         drain_deadline_ms: u64,
@@ -64,7 +64,7 @@ pub struct WorkToleration {
     pub effect: Option<TaintEffect>,
 }
 
-/// Outcome of evaluating a machine's cordon state and taints against work tolerations.
+/// Outcome of evaluating a machine's pause state and taints against work tolerations.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SchedulingMatch {
     Admit,
@@ -146,19 +146,19 @@ fn is_tolerated(taint: &MachineTaint, tolerations: &[WorkToleration]) -> bool {
         .any(|toleration| toleration_matches(toleration, taint))
 }
 
-/// Evaluate whether a machine can accept new work placement given its cordon state,
+/// Evaluate whether a machine can accept new work placement given its pause state,
 /// active taints, and the work item's tolerations.
-// r[impl kiln.fleet.cordon.no_schedule]
+// r[impl kiln.fleet.pause.no_schedule]
 // r[impl kiln.fleet.taints.match]
 #[must_use]
 pub fn evaluate_machine_placement(
-    cordon: &CordonState,
+    pause: &PauseState,
     taints: &[MachineTaint],
     tolerations: &[WorkToleration],
 ) -> SchedulingMatch {
-    if matches!(cordon, CordonState::Cordoned { .. }) {
+    if matches!(pause, PauseState::Paused { .. }) {
         return SchedulingMatch::RejectHard {
-            reason: String::from("machine_cordoned"),
+            reason: String::from("machine_paused"),
         };
     }
 
@@ -244,8 +244,8 @@ pub fn admit_disruption(
     Ok(())
 }
 
-/// Verify whether a cordoned machine may be uncordoned back into active scheduling.
-pub const fn can_uncordon(is_degraded: bool) -> Result<(), &'static str> {
+/// Verify whether a paused machine may be resumed back into active scheduling.
+pub const fn can_resume(is_degraded: bool) -> Result<(), &'static str> {
     if is_degraded {
         Err("machine_degraded")
     } else {

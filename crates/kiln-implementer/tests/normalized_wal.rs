@@ -142,8 +142,8 @@ fn populate_all_fleet_domains(store: &mut Implementer) -> Result<(), String> {
         2_200,
     )?;
 
-    // 4. Cordons (one cordoned, one explicitly active).
-    let _ = store.fleet_cordon_machine(
+    // 4. Pauses (one paused, one explicitly active).
+    let _ = store.fleet_pause_machine(
         "aspen1",
         "kernel upgrade".to_owned(),
         60_000,
@@ -152,7 +152,7 @@ fn populate_all_fleet_domains(store: &mut Implementer) -> Result<(), String> {
         true,
         2_300,
     )?;
-    let _ = store.fleet_cordon_machine(
+    let _ = store.fleet_pause_machine(
         "aspen3",
         "brief drain".to_owned(),
         60_000,
@@ -161,7 +161,7 @@ fn populate_all_fleet_domains(store: &mut Implementer) -> Result<(), String> {
         true,
         2_350,
     )?;
-    let _ = store.fleet_uncordon_machine("aspen3", None, "operator", true, 2_400)?;
+    let _ = store.fleet_resume_machine("aspen3", None, "operator", true, 2_400)?;
 
     // 5. Taints (multiple taints on aspen1, plus empty cleared taints on aspen3).
     let _ = store.fleet_set_machine_taints(
@@ -479,7 +479,7 @@ fn backfill_idempotency_parity_roundtrip_and_synthetic_divergence_detection() ->
     assert_eq!(initial_parity.claims_count, 2);
     assert_eq!(initial_parity.machine_specs_count, 2);
     assert_eq!(initial_parity.machine_statuses_count, 1);
-    assert_eq!(initial_parity.cordons_count, 2);
+    assert_eq!(initial_parity.pauses_count, 2);
     assert_eq!(initial_parity.taints_count, 2);
     assert_eq!(initial_parity.finalizers_count, 1);
     assert!(initial_parity.legacy_head_rv > 0);
@@ -495,7 +495,7 @@ fn backfill_idempotency_parity_roundtrip_and_synthetic_divergence_detection() ->
             "fleet_claims",
             "fleet_machine_specs",
             "fleet_machine_statuses",
-            "fleet_cordons",
+            "fleet_pauses",
             "fleet_taints",
             "fleet_finalizers",
             "fleet_meta",
@@ -518,7 +518,7 @@ fn backfill_idempotency_parity_roundtrip_and_synthetic_divergence_detection() ->
         "fleet_claims",
         "fleet_machine_specs",
         "fleet_machine_statuses",
-        "fleet_cordons",
+        "fleet_pauses",
         "fleet_taints",
         "fleet_finalizers",
         "fleet_meta.head_rv",
@@ -536,7 +536,7 @@ fn backfill_idempotency_parity_roundtrip_and_synthetic_divergence_detection() ->
     assert_eq!(first.claims, 2);
     assert_eq!(first.machine_specs, 2);
     assert_eq!(first.machine_statuses, 1);
-    assert_eq!(first.cordons, 2);
+    assert_eq!(first.pauses, 2);
     assert_eq!(first.taints, 2);
     assert_eq!(first.finalizers, 1);
     assert!(first.watch_events > 0);
@@ -556,7 +556,7 @@ fn backfill_idempotency_parity_roundtrip_and_synthetic_divergence_detection() ->
     assert_eq!(second.claims, first.claims);
     assert_eq!(second.machine_specs, first.machine_specs);
     assert_eq!(second.machine_statuses, first.machine_statuses);
-    assert_eq!(second.cordons, first.cordons);
+    assert_eq!(second.pauses, first.pauses);
     assert_eq!(second.taints, first.taints);
     assert_eq!(second.finalizers, first.finalizers);
     assert_eq!(second.head_rv, first.head_rv);

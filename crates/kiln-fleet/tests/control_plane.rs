@@ -163,7 +163,7 @@ fn drift_spec_cas_status_and_snapshot_work_end_to_end() {
 }
 
 #[test]
-fn cordon_fdb_quorum_taints_and_degraded_uncordon_guard_work() {
+fn pause_fdb_quorum_taints_and_degraded_resume_guard_work() {
     let (_dir, service) = test_service();
     let now = 1_700_000_000_000;
 
@@ -186,12 +186,12 @@ fn cordon_fdb_quorum_taints_and_degraded_uncordon_guard_work() {
     );
     assert_eq!(fdb.status, 200, "{}", fdb.body);
 
-    // Cordon aspen3 succeeds.
+    // Pause aspen3 succeeds.
     let c1 = service.route(
         COORDINATOR,
         &req(
             "POST",
-            "/v1/machines/aspen3/cordon",
+            "/v1/machines/aspen3/pause",
             None,
             Some(json!({ "reason": "nixos deploy" })),
         ),
@@ -199,12 +199,12 @@ fn cordon_fdb_quorum_taints_and_degraded_uncordon_guard_work() {
     );
     assert_eq!(c1.status, 200, "{}", c1.body);
 
-    // Negative: cordoning aspen1 breaches FDB -> 409!
+    // Negative: pausing aspen1 breaches FDB -> 409!
     let c2 = service.route(
         COORDINATOR,
         &req(
             "POST",
-            "/v1/machines/aspen1/cordon",
+            "/v1/machines/aspen1/pause",
             None,
             Some(json!({ "reason": "concurrent deploy" })),
         ),
@@ -236,7 +236,7 @@ fn cordon_fdb_quorum_taints_and_degraded_uncordon_guard_work() {
         "fleet_disruption_budget_exceeded"
     );
 
-    // Mark aspen3 Degraded -> uncordon MUST fail with 409!
+    // Mark aspen3 Degraded -> resume MUST fail with 409!
     let _ = service.route(
         COORDINATOR,
         &req(
@@ -270,15 +270,15 @@ fn cordon_fdb_quorum_taints_and_degraded_uncordon_guard_work() {
         ),
         now + 35,
     );
-    let uncordon_denied = service.route(
+    let resume_denied = service.route(
         COORDINATOR,
-        &req("POST", "/v1/machines/aspen3/uncordon", None, None),
+        &req("POST", "/v1/machines/aspen3/resume", None, None),
         now + 40,
     );
-    assert_eq!(uncordon_denied.status, 409, "{}", uncordon_denied.body);
-    assert_eq!(uncordon_denied.body["code"], "fleet_machine_degraded");
+    assert_eq!(resume_denied.status, 409, "{}", resume_denied.body);
+    assert_eq!(resume_denied.body["code"], "fleet_machine_degraded");
 
-    // Clear degraded condition -> uncordon succeeds!
+    // Clear degraded condition -> resume succeeds!
     let _ = service.route(
         COORDINATOR,
         &req(
@@ -299,12 +299,12 @@ fn cordon_fdb_quorum_taints_and_degraded_uncordon_guard_work() {
         ),
         now + 45,
     );
-    let uncordon_ok = service.route(
+    let resume_ok = service.route(
         COORDINATOR,
-        &req("POST", "/v1/machines/aspen3/uncordon", None, None),
+        &req("POST", "/v1/machines/aspen3/resume", None, None),
         now + 50,
     );
-    assert_eq!(uncordon_ok.status, 200, "{}", uncordon_ok.body);
+    assert_eq!(resume_ok.status, 200, "{}", resume_ok.body);
 
     // Non-operator peer cannot set taints (403).
     let non_op = service.route(
@@ -516,7 +516,7 @@ fn watch_and_version_long_poll_wake_immediately_on_mutation() {
     );
     assert_eq!(bad_after.status, 400, "{}", bad_after.body);
 
-    // Spawn a thread that performs a cordon mutation 40ms later.
+    // Spawn a thread that performs a pause mutation 40ms later.
     let writer = Arc::clone(&service);
     let handle = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(40));
@@ -524,7 +524,7 @@ fn watch_and_version_long_poll_wake_immediately_on_mutation() {
             COORDINATOR,
             &req(
                 "POST",
-                "/v1/machines/aspen3/cordon",
+                "/v1/machines/aspen3/pause",
                 None,
                 Some(json!({ "reason": "wakeup test" })),
             ),

@@ -1,10 +1,10 @@
 use super::*;
 use crate::authority::ProtectedOperation as Op;
+use crate::types::ExternalRef;
 use crate::{
     AcceptanceObligation, AttemptLedger, DEFAULT_LEASE_MS, IMPLEMENTATION_WORK_SCHEMA,
     ImplementationWork, SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind,
 };
-use crate::types::ExternalRef;
 use alloc::vec;
 use alloc::vec::Vec;
 

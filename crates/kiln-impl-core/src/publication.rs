@@ -482,7 +482,6 @@ fn refusal(code: &str, field: &str, message: &str) -> Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_ci_core::ci_facts::{CiCheck, CiFact};
     use crate::{
         AcceptanceObligation, AttemptPhase, CANDIDATE_HANDOFF_SCHEMA, CandidateEvidence,
         EvidenceKind, EvidenceOutcome, IMPLEMENTATION_WORK_SCHEMA, ImplementationAttempt,
@@ -491,6 +490,7 @@ mod tests {
     use alloc::collections::BTreeSet;
     use alloc::string::ToString;
     use alloc::vec;
+    use kiln_ci_core::ci_facts::{CiCheck, CiFact};
 
     fn content(character: char) -> ContentId {
         ContentId::from_blake3_hex(character.to_string().repeat(64))
@@ -581,8 +581,7 @@ mod tests {
                 .unwrap_or_else(|_| unreachable!()),
             tree: ExternalRef::new("git", "tree", "tree").unwrap_or_else(|_| unreachable!()),
             changed_paths: vec!["crates/src/lib.rs".to_string()],
-            acceptance_digest: crate::acceptance_digest(work)
-                .unwrap_or_else(|_| unreachable!()),
+            acceptance_digest: crate::acceptance_digest(work).unwrap_or_else(|_| unreachable!()),
             verification_profile: work.verification_profile.clone(),
             toolchain: content('7'),
             environment: content('8'),
@@ -602,12 +601,8 @@ mod tests {
     ) -> CandidateVerification {
         CandidateVerification {
             schema: VERIFICATION_SCHEMA.to_string(),
-            handoff: crate::admit_candidate_handoff(
-                work,
-                &attempt_stub(work, handoff),
-                handoff,
-            )
-            .unwrap_or_else(|_| unreachable!()),
+            handoff: crate::admit_candidate_handoff(work, &attempt_stub(work, handoff), handoff)
+                .unwrap_or_else(|_| unreachable!()),
             work_identity: handoff.work_identity.clone(),
             work_revision: handoff.work_revision,
             attempt: handoff.attempt_identity.clone(),

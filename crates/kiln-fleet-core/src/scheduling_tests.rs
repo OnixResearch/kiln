@@ -3,10 +3,10 @@ use alloc::string::String;
 use alloc::vec;
 
 use super::{
-    CordonState, DEFAULT_CPU_SHED_PCT, DEFAULT_DRAIN_TIMEOUT_MS, DEFAULT_MEMORY_SHED_PCT,
-    DisruptionBudgetViolation, FleetDisruptionBudget, MachineTaint, SchedulingMatch, TaintEffect,
-    TolerationOperator, WorkToleration, admit_disruption, can_uncordon, evaluate_machine_placement,
-    should_evict_running_attempt, synthesize_pressure_taints,
+    DEFAULT_CPU_SHED_PCT, DEFAULT_DRAIN_TIMEOUT_MS, DEFAULT_MEMORY_SHED_PCT,
+    DisruptionBudgetViolation, FleetDisruptionBudget, MachineTaint, PauseState, SchedulingMatch,
+    TaintEffect, TolerationOperator, WorkToleration, admit_disruption, can_resume,
+    evaluate_machine_placement, should_evict_running_attempt, synthesize_pressure_taints,
 };
 
 fn taint(key: &str, value: &str, effect: TaintEffect) -> MachineTaint {
@@ -38,19 +38,19 @@ fn constants_match_named_defaults() {
     assert_eq!(DEFAULT_DRAIN_TIMEOUT_MS, 300_000);
 }
 
-// r[verify kiln.fleet.cordon.skip]
+// r[verify kiln.fleet.pause.skip]
 #[test]
-fn cordoned_machine_is_rejected_even_without_taints() {
-    let cordon = CordonState::Cordoned {
+fn paused_machine_is_rejected_even_without_taints() {
+    let pause = PauseState::Paused {
         reason: String::from("rolling-deploy"),
         since_ms: 1_000,
         drain_deadline_ms: 1_000 + DEFAULT_DRAIN_TIMEOUT_MS,
     };
-    let result = evaluate_machine_placement(&cordon, &[], &[]);
+    let result = evaluate_machine_placement(&pause, &[], &[]);
     assert_eq!(
         result,
         SchedulingMatch::RejectHard {
-            reason: String::from("machine_cordoned"),
+            reason: String::from("machine_paused"),
         }
     );
 }
@@ -59,7 +59,7 @@ fn cordoned_machine_is_rejected_even_without_taints() {
 #[test]
 fn untolerated_no_schedule_taint_rejects_placement() {
     let taints = [taint("hardware", "tenstorrent", TaintEffect::NoSchedule)];
-    let result = evaluate_machine_placement(&CordonState::Active, &taints, &[]);
+    let result = evaluate_machine_placement(&PauseState::Active, &taints, &[]);
     assert_eq!(
         result,
         SchedulingMatch::RejectHard {
@@ -78,7 +78,7 @@ fn equal_toleration_admits_matching_taint_and_rejects_mismatch() {
         Some(TaintEffect::NoSchedule),
     )];
     assert_eq!(
-        evaluate_machine_placement(&CordonState::Active, &taints, &matching),
+        evaluate_machine_placement(&PauseState::Active, &taints, &matching),
         SchedulingMatch::Admit
     );
 
@@ -89,7 +89,7 @@ fn equal_toleration_admits_matching_taint_and_rejects_mismatch() {
         Some(TaintEffect::NoSchedule),
     )];
     assert_eq!(
-        evaluate_machine_placement(&CordonState::Active, &taints, &wrong_value),
+        evaluate_machine_placement(&PauseState::Active, &taints, &wrong_value),
         SchedulingMatch::RejectHard {
             reason: String::from("untolerated_taint:hardware=tenstorrent"),
         }
@@ -102,7 +102,7 @@ fn equal_toleration_admits_matching_taint_and_rejects_mismatch() {
         Some(TaintEffect::PreferNoSchedule),
     )];
     assert_eq!(
-        evaluate_machine_placement(&CordonState::Active, &taints, &wrong_effect),
+        evaluate_machine_placement(&PauseState::Active, &taints, &wrong_effect),
         SchedulingMatch::RejectHard {
             reason: String::from("untolerated_taint:hardware=tenstorrent"),
         }
@@ -123,7 +123,7 @@ fn exists_toleration_admits_any_value_when_effect_matches_or_is_none() {
         Some(TaintEffect::NoSchedule),
     )];
     assert_eq!(
-        evaluate_machine_placement(&CordonState::Active, &taints, &scoped_exists),
+        evaluate_machine_placement(&PauseState::Active, &taints, &scoped_exists),
         SchedulingMatch::DeferSoft {
             taint_key: String::from("pressure"),
         }
@@ -131,7 +131,7 @@ fn exists_toleration_admits_any_value_when_effect_matches_or_is_none() {
 
     let wildcard_exists = [toleration("", TolerationOperator::Exists, None, None)];
     assert_eq!(
-        evaluate_machine_placement(&CordonState::Active, &taints, &wildcard_exists),
+        evaluate_machine_placement(&PauseState::Active, &taints, &wildcard_exists),
         SchedulingMatch::Admit
     );
 }
@@ -140,7 +140,7 @@ fn exists_toleration_admits_any_value_when_effect_matches_or_is_none() {
 fn prefer_no_schedule_defers_soft_only_when_no_hard_taints_block() {
     let soft_only = [taint("pressure", "cpu", TaintEffect::PreferNoSchedule)];
     assert_eq!(
-        evaluate_machine_placement(&CordonState::Active, &soft_only, &[]),
+        evaluate_machine_placement(&PauseState::Active, &soft_only, &[]),
         SchedulingMatch::DeferSoft {
             taint_key: String::from("pressure"),
         }
@@ -151,7 +151,7 @@ fn prefer_no_schedule_defers_soft_only_when_no_hard_taints_block() {
         taint("hardware", "gpu", TaintEffect::NoSchedule),
     ];
     assert_eq!(
-        evaluate_machine_placement(&CordonState::Active, &soft_and_hard, &[]),
+        evaluate_machine_placement(&PauseState::Active, &soft_and_hard, &[]),
         SchedulingMatch::RejectHard {
             reason: String::from("untolerated_taint:hardware=gpu"),
         }
@@ -255,7 +255,7 @@ fn admit_disruption_accepts_within_budget_rejects_breach_and_is_idempotent() {
 }
 
 #[test]
-fn can_uncordon_rejects_degraded_hosts() {
-    assert_eq!(can_uncordon(false), Ok(()));
-    assert_eq!(can_uncordon(true), Err("machine_degraded"));
+fn can_resume_rejects_degraded_hosts() {
+    assert_eq!(can_resume(false), Ok(()));
+    assert_eq!(can_resume(true), Err("machine_degraded"));
 }

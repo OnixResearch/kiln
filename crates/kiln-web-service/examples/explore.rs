@@ -1484,12 +1484,16 @@ fn campaign_index_from_store(campaign_db: &Path) -> Result<Value> {
         let pending_decisions = state
             .decisions
             .values()
-            .filter(|d| d.state == kiln_core::implementation::campaign::DecisionRequestState::Outstanding)
+            .filter(|d| {
+                d.state == kiln_core::implementation::campaign::DecisionRequestState::Outstanding
+            })
             .count();
         let unissued_decisions = state
             .decisions
             .values()
-            .filter(|d| d.state == kiln_core::implementation::campaign::DecisionRequestState::Unissued)
+            .filter(|d| {
+                d.state == kiln_core::implementation::campaign::DecisionRequestState::Unissued
+            })
             .count();
         let pending_effects = state
             .pending_effects
@@ -1554,11 +1558,15 @@ fn synthetic_attention_json(
     ]);
 
     if let Some(awaiting_id) = ci_runs.get("awaiting-approval")
-        && let Ok(resp) = ci_engine.api_as("GET", &format!("/api/runs/{awaiting_id}"), &[], principal)
+        && let Ok(resp) =
+            ci_engine.api_as("GET", &format!("/api/runs/{awaiting_id}"), &[], principal)
         && (200..300).contains(&resp.status)
         && let Ok(run) = serde_json::from_slice::<Value>(&resp.body)
     {
-        let commit = run["source_revision"].as_str().unwrap_or_default().to_owned();
+        let commit = run["source_revision"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let pr_label = run
             .pointer("/untrusted/pull_request")
             .and_then(Value::as_u64)
@@ -1599,7 +1607,11 @@ fn synthetic_attention_json(
         && let Ok(states) = store.list()
     {
         for state in states {
-            let store_version = store.version(&state.contract.campaign_id).ok().flatten().unwrap_or(1);
+            let store_version = store
+                .version(&state.contract.campaign_id)
+                .ok()
+                .flatten()
+                .unwrap_or(1);
             for decision in state.decisions.values() {
                 if !matches!(
                     decision.state,
@@ -1741,12 +1753,11 @@ fn synthetic_attention_json(
     }))
 }
 
-fn ci_live_snapshot_payload(
-    ci: &mut ci::Seed,
-    principal: &Principal,
-) -> Result<(u64, String)> {
+fn ci_live_snapshot_payload(ci: &mut ci::Seed, principal: &Principal) -> Result<(u64, String)> {
     ci.poll()?;
-    let resp = ci.engine.api_as("GET", "/api/live?after=0", &[], principal)?;
+    let resp = ci
+        .engine
+        .api_as("GET", "/api/live?after=0", &[], principal)?;
     if !(200..300).contains(&resp.status) {
         return Err("CI live snapshot unavailable".into());
     }
@@ -2273,10 +2284,10 @@ impl Workspace {
         if path.starts_with("/api/") {
             // Poll only the in-process simulator, never an execution transport.
             self.ci.poll()?;
-            let mut response = self
-                .ci
-                .engine
-                .api_as(&req.method, &req.target, &req.body, &principal)?;
+            let mut response =
+                self.ci
+                    .engine
+                    .api_as(&req.method, &req.target, &req.body, &principal)?;
             if path == "/api/session"
                 && req.method == "GET"
                 && req.body.is_empty()
@@ -2456,11 +2467,7 @@ fn serve_listener(
                                 let initial = response.body;
                                 sse_threads.push(std::thread::spawn(move || {
                                     let _ = stream_sse(
-                                        stream,
-                                        &initial,
-                                        keepalive,
-                                        interval,
-                                        &stop_flag,
+                                        stream, &initial, keepalive, interval, &stop_flag,
                                     );
                                 }));
                             }
@@ -2854,7 +2861,10 @@ mod tests {
         assert!(events_text.contains("event: ci\n"));
         assert!(events_text.contains("event: fleet\n"));
         assert!(events_text.contains("event: repositories\n"));
-        assert_eq!(ws.route(&get_req("/api/events?channels=bogus"))?.status, 400);
+        assert_eq!(
+            ws.route(&get_req("/api/events?channels=bogus"))?.status,
+            400
+        );
         assert_eq!(
             ws.route(&Request {
                 method: "POST".into(),
@@ -3047,10 +3057,7 @@ mod tests {
 
         let mut sse = TcpStream::connect(&authority)?;
         sse.set_read_timeout(Some(Duration::from_secs(3)))?;
-        write!(
-            sse,
-            "GET /api/events HTTP/1.1\r\nHost: {authority}\r\n\r\n"
-        )?;
+        write!(sse, "GET /api/events HTTP/1.1\r\nHost: {authority}\r\n\r\n")?;
         sse.flush()?;
 
         let mut reader = BufReader::new(sse);

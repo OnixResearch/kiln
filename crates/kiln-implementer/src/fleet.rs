@@ -21,7 +21,7 @@ use kiln_core::fleet::finalizers::{
     AttemptLifecyclePhase, FinalizerCommand, FinalizerEffect, FinalizerError, FinalizerState,
     retry_delay_ms, step_finalizers,
 };
-use kiln_core::fleet::scheduling::{CordonState, FleetDisruptionBudget, MachineTaint, TaintEffect};
+use kiln_core::fleet::scheduling::{FleetDisruptionBudget, MachineTaint, PauseState, TaintEffect};
 use kiln_core::fleet::watch::{
     WatchError, WatchEvent, WatchEventKind, WatchResourceKind, WatchRing,
 };
@@ -72,7 +72,7 @@ const NORMALIZED_FLEET_TABLES: [&str; 7] = [
     "fleet_claims",
     "fleet_machine_specs",
     "fleet_machine_statuses",
-    "fleet_cordons",
+    "fleet_pauses",
     "fleet_taints",
     "fleet_finalizers",
     "fleet_meta",
@@ -99,7 +99,7 @@ pub struct NormalizedBackfillReport {
     pub claims: usize,
     pub machine_specs: usize,
     pub machine_statuses: usize,
-    pub cordons: usize,
+    pub pauses: usize,
     pub taints: usize,
     pub finalizers: usize,
     pub watch_events: usize,
@@ -123,7 +123,7 @@ pub struct NormalizedParityReport {
     pub claims_count: usize,
     pub machine_specs_count: usize,
     pub machine_statuses_count: usize,
-    pub cordons_count: usize,
+    pub pauses_count: usize,
     pub taints_count: usize,
     pub finalizers_count: usize,
     pub mismatches: Vec<NormalizedParityMismatch>,
@@ -145,7 +145,7 @@ pub struct FleetState {
     #[serde(default)]
     pub machine_statuses: BTreeMap<String, MachineObservedStatus>,
     #[serde(default)]
-    pub machine_cordons: BTreeMap<String, CordonState>,
+    pub machine_pauses: BTreeMap<String, PauseState>,
     #[serde(default)]
     pub machine_taints: BTreeMap<String, Vec<MachineTaint>>,
     #[serde(default)]
@@ -166,7 +166,7 @@ impl Default for FleetState {
             swarms: SwarmLedger::default(),
             machine_specs: BTreeMap::new(),
             machine_statuses: BTreeMap::new(),
-            machine_cordons: BTreeMap::new(),
+            machine_pauses: BTreeMap::new(),
             machine_taints: BTreeMap::new(),
             disruption_budgets: Vec::new(),
             finalizers: BTreeMap::new(),
@@ -196,10 +196,10 @@ pub struct MachineDriftReport {
     pub drift: MachineDriftState,
 }
 
-/// Persisted scheduling controls snapshot (cordons, static taints, disruption budgets).
+/// Persisted scheduling controls snapshot (pauses, static taints, disruption budgets).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FleetSchedulingState {
-    pub cordons: BTreeMap<String, CordonState>,
+    pub pauses: BTreeMap<String, PauseState>,
     pub taints: BTreeMap<String, Vec<MachineTaint>>,
     pub disruption_budgets: Vec<FleetDisruptionBudget>,
 }
@@ -233,7 +233,7 @@ impl Implementer {
     }
 
     /// Idempotently backfill all 7 normalized fleet tables (`fleet_claims`,
-    /// `fleet_machine_specs`, `fleet_machine_statuses`, `fleet_cordons`,
+    /// `fleet_machine_specs`, `fleet_machine_statuses`, `fleet_pauses`,
     /// `fleet_taints`, `fleet_finalizers`, `fleet_meta`) and any unmirrored
     /// watch ring entries from the legacy `implementation_state` (`kind = 'fleet'`)
     /// blob in a single `IMMEDIATE` SQLite transaction.
@@ -267,7 +267,7 @@ impl Implementer {
             claims: counts.claims,
             machine_specs: counts.machine_specs,
             machine_statuses: counts.machine_statuses,
-            cordons: counts.cordons,
+            pauses: counts.pauses,
             taints: counts.taints,
             finalizers: counts.finalizers,
             watch_events,
@@ -280,7 +280,7 @@ impl Implementer {
     /// transaction.
     ///
     /// Checks claims (and `next_fence`), machine specs, machine statuses,
-    /// cordons, taints, finalizers, indexed columns against `payload_json`,
+    /// pauses, taints, finalizers, indexed columns against `payload_json`,
     /// and `head_rv`.
     ///
     /// # Errors
@@ -592,14 +592,14 @@ impl Implementer {
         })
     }
 
-    /// Cordon a machine for maintenance/deploy after checking validating admission
+    /// Pause a machine for maintenance/deploy after checking validating admission
     /// and every applicable [`FleetDisruptionBudget`].
     ///
     /// # Errors
     /// Returns `fleet_disruption_budget_exceeded`, `fleet_operator_required`,
     /// `fleet_resource_version_conflict`, or a store error.
     #[allow(clippy::too_many_arguments)]
-    pub fn fleet_cordon_machine(
+    pub fn fleet_pause_machine(
         &mut self,
         machine: &str,
         reason: String,
@@ -608,10 +608,10 @@ impl Implementer {
         actor: &str,
         actor_is_operator: bool,
         now_ms: u64,
-    ) -> Result<(CordonState, u64), String> {
+    ) -> Result<(PauseState, u64), String> {
         self.with_fleet_tx(Access::Write, |transaction, fleet| {
             let admission_req = AdmissionRequest {
-                kind: AdmissionMutationKind::MachineCordon,
+                kind: AdmissionMutationKind::MachinePause,
                 actor: actor.to_owned(),
                 expected_resource_version,
                 require_operator: true,
@@ -621,13 +621,13 @@ impl Implementer {
             };
             let ctx = admission_context(fleet);
             admit_mutation(&admission_req, &ctx).map_err(admission_error)?;
-            let state = CordonState::Cordoned {
+            let state = PauseState::Paused {
                 reason,
                 since_ms: now_ms,
                 drain_deadline_ms,
             };
             fleet
-                .machine_cordons
+                .machine_pauses
                 .insert(machine.to_owned(), state.clone());
             let payload = serde_json::to_string(&state).ok();
             let event = record_watch_event(
@@ -643,19 +643,19 @@ impl Implementer {
         })
     }
 
-    /// Uncordon a machine back into active scheduling, refusing degraded machines.
+    /// Resume a machine back into active scheduling, refusing degraded machines.
     ///
     /// # Errors
     /// Returns `fleet_machine_degraded`, `fleet_operator_required`,
     /// `fleet_resource_version_conflict`, or a store error.
-    pub fn fleet_uncordon_machine(
+    pub fn fleet_resume_machine(
         &mut self,
         machine: &str,
         expected_resource_version: Option<u64>,
         actor: &str,
         actor_is_operator: bool,
         now_ms: u64,
-    ) -> Result<(CordonState, u64), String> {
+    ) -> Result<(PauseState, u64), String> {
         self.with_fleet_tx(Access::Write, |transaction, fleet| {
             let drift = classify_machine_drift(
                 fleet.machine_specs.get(machine),
@@ -665,7 +665,7 @@ impl Implementer {
             );
             let is_degraded = matches!(drift, MachineDriftState::Degraded { .. });
             let admission_req = AdmissionRequest {
-                kind: AdmissionMutationKind::MachineUncordon,
+                kind: AdmissionMutationKind::MachineResume,
                 actor: actor.to_owned(),
                 expected_resource_version,
                 require_operator: true,
@@ -676,9 +676,9 @@ impl Implementer {
             let ctx = admission_context(fleet);
             admit_mutation(&admission_req, &ctx).map_err(admission_error)?;
             fleet
-                .machine_cordons
-                .insert(machine.to_owned(), CordonState::Active);
-            let payload = serde_json::to_string(&CordonState::Active).ok();
+                .machine_pauses
+                .insert(machine.to_owned(), PauseState::Active);
+            let payload = serde_json::to_string(&PauseState::Active).ok();
             let event = record_watch_event(
                 transaction,
                 fleet,
@@ -688,7 +688,7 @@ impl Implementer {
                 now_ms,
                 payload,
             )?;
-            Ok((CordonState::Active, event.rv))
+            Ok((PauseState::Active, event.rv))
         })
     }
 
@@ -773,14 +773,14 @@ impl Implementer {
         })
     }
 
-    /// Read persisted scheduling controls (cordons, taints, disruption budgets).
+    /// Read persisted scheduling controls (pauses, taints, disruption budgets).
     ///
     /// # Errors
     /// Returns the store diagnostic.
     pub fn fleet_scheduling_state(&mut self) -> Result<FleetSchedulingState, String> {
         self.with_fleet(Access::Read, |fleet| {
             Ok(FleetSchedulingState {
-                cordons: fleet.machine_cordons.clone(),
+                pauses: fleet.machine_pauses.clone(),
                 taints: fleet.machine_taints.clone(),
                 disruption_budgets: fleet.disruption_budgets.clone(),
             })
@@ -866,7 +866,7 @@ impl Implementer {
             {
                 let host = scope.target_text();
                 let mut unavailable = unavailable_hosts(fleet, now_ms);
-                // Re-claiming a host already cordoned/unavailable is idempotent;
+                // Re-claiming a host already paused/unavailable is idempotent;
                 // only reject if adding `host` exceeds a budget.
                 let ctx = AdmissionContext {
                     head_rv: fleet.watch.head_rv(),
@@ -1748,8 +1748,8 @@ fn ready_work(work: &WorkLedger, attempts: &AttemptLedger, now_ms: u64) -> u32 {
 
 fn unavailable_hosts(fleet: &FleetState, now_ms: u64) -> BTreeSet<String> {
     let mut unavailable = BTreeSet::new();
-    for (host, cordon) in &fleet.machine_cordons {
-        if matches!(cordon, CordonState::Cordoned { .. }) {
+    for (host, pause) in &fleet.machine_pauses {
+        if matches!(pause, PauseState::Paused { .. }) {
             unavailable.insert(host.clone());
         }
     }
@@ -1763,8 +1763,8 @@ fn unavailable_hosts(fleet: &FleetState, now_ms: u64) -> BTreeSet<String> {
 
 fn admission_context(fleet: &FleetState) -> AdmissionContext {
     let mut unavailable = BTreeSet::new();
-    for (host, cordon) in &fleet.machine_cordons {
-        if matches!(cordon, CordonState::Cordoned { .. }) {
+    for (host, pause) in &fleet.machine_pauses {
+        if matches!(pause, PauseState::Paused { .. }) {
             unavailable.insert(host.clone());
         }
     }
@@ -1916,7 +1916,7 @@ struct NormalizedSyncCounts {
     claims: usize,
     machine_specs: usize,
     machine_statuses: usize,
-    cordons: usize,
+    pauses: usize,
     taints: usize,
     finalizers: usize,
 }
@@ -2055,7 +2055,7 @@ fn sync_normalized_fleet_tables(
     check_normalized_bound("fleet_claims", state.claims.claims.len())?;
     check_normalized_bound("fleet_machine_specs", state.machine_specs.len())?;
     check_normalized_bound("fleet_machine_statuses", state.machine_statuses.len())?;
-    check_normalized_bound("fleet_cordons", state.machine_cordons.len())?;
+    check_normalized_bound("fleet_pauses", state.machine_pauses.len())?;
     check_normalized_bound("fleet_taints", total_taints)?;
     check_normalized_bound("fleet_finalizers", state.finalizers.len())?;
 
@@ -2134,23 +2134,23 @@ fn sync_normalized_fleet_tables(
     }
 
     transaction
-        .execute("DELETE FROM fleet_cordons", [])
+        .execute("DELETE FROM fleet_pauses", [])
         .map_err(text)?;
     {
         let mut stmt = transaction
             .prepare(
-                "INSERT INTO fleet_cordons (
-                    host, cordoned, updated_ms, payload_json
+                "INSERT INTO fleet_pauses (
+                    host, paused, updated_ms, payload_json
                  ) VALUES (?1, ?2, ?3, ?4)",
             )
             .map_err(text)?;
-        for (host, cordon) in &state.machine_cordons {
-            let (cordoned, updated_ms) = match cordon {
-                CordonState::Active => (0_i64, 0_i64),
-                CordonState::Cordoned { since_ms, .. } => (1_i64, u64_to_i64(*since_ms)?),
+        for (host, pause) in &state.machine_pauses {
+            let (paused, updated_ms) = match pause {
+                PauseState::Active => (0_i64, 0_i64),
+                PauseState::Paused { since_ms, .. } => (1_i64, u64_to_i64(*since_ms)?),
             };
-            let payload_json = serde_json::to_string(cordon).map_err(text)?;
-            stmt.execute(rusqlite::params![host, cordoned, updated_ms, payload_json])
+            let payload_json = serde_json::to_string(pause).map_err(text)?;
+            stmt.execute(rusqlite::params![host, paused, updated_ms, payload_json])
                 .map_err(text)?;
         }
     }
@@ -2224,7 +2224,7 @@ fn sync_normalized_fleet_tables(
         claims: state.claims.claims.len(),
         machine_specs: state.machine_specs.len(),
         machine_statuses: state.machine_statuses.len(),
-        cordons: state.machine_cordons.len(),
+        pauses: state.machine_pauses.len(),
         taints: total_taints,
         finalizers: state.finalizers.len(),
     })
@@ -2234,7 +2234,7 @@ struct NormalizedDomainRows {
     claims: BTreeMap<ContentId, FleetClaim>,
     machine_specs: BTreeMap<String, MachineSpec>,
     machine_statuses: BTreeMap<String, MachineObservedStatus>,
-    machine_cordons: BTreeMap<String, CordonState>,
+    machine_pauses: BTreeMap<String, PauseState>,
     machine_taints: BTreeMap<String, Vec<MachineTaint>>,
     finalizers: BTreeMap<String, FinalizerState>,
     head_rv: Option<u64>,
@@ -2347,33 +2347,33 @@ fn load_normalized_domain_rows(
         }
     }
 
-    let mut machine_cordons = BTreeMap::new();
+    let mut machine_pauses = BTreeMap::new();
     {
         let mut stmt = transaction
             .prepare(
-                "SELECT host, cordoned, updated_ms, payload_json
-                 FROM fleet_cordons
+                "SELECT host, paused, updated_ms, payload_json
+                 FROM fleet_pauses
                  ORDER BY host ASC",
             )
             .map_err(text)?;
         let mut rows = stmt.query([]).map_err(text)?;
         while let Some(row) = rows.next().map_err(text)? {
             let host: String = row.get(0).map_err(text)?;
-            let cordoned: i64 = row.get(1).map_err(text)?;
+            let paused: i64 = row.get(1).map_err(text)?;
             let updated_ms = i64_to_u64(row.get::<_, i64>(2).map_err(text)?)?;
             let payload_json: String = row.get(3).map_err(text)?;
-            let cordon: CordonState = serde_json::from_str(&payload_json).map_err(text)?;
-            let (expected_cordoned, expected_updated_ms) = match cordon {
-                CordonState::Active => (0_i64, 0_u64),
-                CordonState::Cordoned { since_ms, .. } => (1_i64, since_ms),
+            let pause: PauseState = serde_json::from_str(&payload_json).map_err(text)?;
+            let (expected_paused, expected_updated_ms) = match pause {
+                PauseState::Active => (0_i64, 0_u64),
+                PauseState::Paused { since_ms, .. } => (1_i64, since_ms),
             };
-            if cordoned != expected_cordoned || updated_ms != expected_updated_ms {
+            if paused != expected_paused || updated_ms != expected_updated_ms {
                 index_mismatches.push(NormalizedParityMismatch {
-                    domain: "fleet_cordons".to_owned(),
+                    domain: "fleet_pauses".to_owned(),
                     detail: format!("indexed columns disagree with payload_json for host `{host}`"),
                 });
             }
-            machine_cordons.insert(host, cordon);
+            machine_pauses.insert(host, pause);
         }
     }
 
@@ -2443,7 +2443,7 @@ fn load_normalized_domain_rows(
         claims,
         machine_specs,
         machine_statuses,
-        machine_cordons,
+        machine_pauses,
         machine_taints,
         finalizers,
         head_rv,
@@ -2466,7 +2466,7 @@ fn overlay_normalized_fleet_tables(
     }
     state.machine_specs = normalized.machine_specs;
     state.machine_statuses = normalized.machine_statuses;
-    state.machine_cordons = normalized.machine_cordons;
+    state.machine_pauses = normalized.machine_pauses;
     state.machine_taints = normalized.machine_taints;
     state.finalizers = normalized.finalizers;
     if let Some(head_rv) = normalized.head_rv
@@ -2525,13 +2525,13 @@ fn compute_normalized_parity(
             ),
         });
     }
-    if legacy.machine_cordons != normalized.machine_cordons {
+    if legacy.machine_pauses != normalized.machine_pauses {
         mismatches.push(NormalizedParityMismatch {
-            domain: "fleet_cordons".to_owned(),
+            domain: "fleet_pauses".to_owned(),
             detail: format!(
-                "machine cordons differ (legacy={}, normalized={})",
-                legacy.machine_cordons.len(),
-                normalized.machine_cordons.len()
+                "machine pauses differ (legacy={}, normalized={})",
+                legacy.machine_pauses.len(),
+                normalized.machine_pauses.len()
             ),
         });
     }
@@ -2581,7 +2581,7 @@ fn compute_normalized_parity(
         claims_count: normalized.claims.len(),
         machine_specs_count: normalized.machine_specs.len(),
         machine_statuses_count: normalized.machine_statuses.len(),
-        cordons_count: normalized.machine_cordons.len(),
+        pauses_count: normalized.machine_pauses.len(),
         taints_count,
         finalizers_count: normalized.finalizers.len(),
         mismatches,
@@ -2765,7 +2765,7 @@ mod watch_log_tests {
             )?;
             assert_eq!(rv1, 1);
 
-            let (_, rv2) = implementer.fleet_cordon_machine(
+            let (_, rv2) = implementer.fleet_pause_machine(
                 "aspen3",
                 "deploy maintenance".to_owned(),
                 5_000,
@@ -2873,7 +2873,7 @@ mod watch_log_tests {
             true,
             1_000,
         )?;
-        let (_, rv2) = implementer.fleet_cordon_machine(
+        let (_, rv2) = implementer.fleet_pause_machine(
             "aspen1",
             "drain".to_owned(),
             4_000,
@@ -2953,7 +2953,7 @@ mod watch_log_tests {
             true,
             1_000,
         )?;
-        let _ = implementer.fleet_cordon_machine(
+        let _ = implementer.fleet_pause_machine(
             "aspen2",
             "maintenance".to_owned(),
             5_000,

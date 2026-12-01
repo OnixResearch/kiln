@@ -32,8 +32,8 @@ fn lookup_rpc_matches_exact_and_parameterized_routes() {
         Some("fleet.reconcile.plan")
     );
     assert_eq!(
-        lookup_rpc(HttpMethod::Post, "/v1/machines/aspen3/cordon").map(|spec| spec.id),
-        Some("fleet.machines.cordon")
+        lookup_rpc(HttpMethod::Post, "/v1/machines/aspen3/pause").map(|spec| spec.id),
+        Some("fleet.machines.pause")
     );
     assert_eq!(
         lookup_rpc(HttpMethod::Post, "/v1/finalizers/att-1/force-clear").map(|spec| spec.id),
@@ -338,7 +338,7 @@ fn lookup_mcp_tool_resolves_registered_tools() {
     for (tool, expected_id) in [
         ("kiln_claims", "fleet.claims.list"),
         ("kiln_drift", "fleet.machines.drift"),
-        ("kiln_cordon", "fleet.machines.cordon"),
+        ("kiln_machine_pause", "fleet.machines.pause"),
         ("kiln_finalizers", "fleet.finalizers.list"),
         ("kiln_reconcile_plan", "fleet.reconcile.plan"),
         ("kiln_id_token", "fleet.workload_identity.token"),
@@ -422,7 +422,7 @@ fn web_proxy_admission_matches_policy() {
     assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/snapshot"));
     assert!(is_web_proxy_admitted(
         HttpMethod::Post,
-        "/v1/machines/aspen3/cordon"
+        "/v1/machines/aspen3/pause"
     ));
     assert!(is_web_proxy_admitted(
         HttpMethod::Get,
@@ -609,7 +609,7 @@ fn web_proxy_admission_matches_policy() {
     ));
     assert!(!is_web_proxy_admitted(
         HttpMethod::Get,
-        "/v1/machines/%2e%2e/cordon"
+        "/v1/machines/%2e%2e/pause"
     ));
     assert!(!is_web_proxy_admitted(HttpMethod::Get, "/v1/unknown"));
 }
@@ -740,11 +740,11 @@ fn lookup_rpc_rejects_wrong_method_traversal_and_unknown_paths() {
         None
     );
     assert_eq!(
-        lookup_rpc(HttpMethod::Get, "/v1/machines/aspen3/cordon"),
+        lookup_rpc(HttpMethod::Get, "/v1/machines/aspen3/pause"),
         None
     );
     assert_eq!(
-        lookup_rpc(HttpMethod::Post, "/v1/machines/aspen3/cordon/.."),
+        lookup_rpc(HttpMethod::Post, "/v1/machines/aspen3/pause/.."),
         None
     );
     assert_eq!(lookup_rpc(HttpMethod::Get, "/v1/machines/../claims"), None);
@@ -754,7 +754,7 @@ fn lookup_rpc_rejects_wrong_method_traversal_and_unknown_paths() {
     assert_eq!(lookup_rpc(HttpMethod::Get, "/v1/snapshot?since=1"), None);
     assert_eq!(lookup_rpc(HttpMethod::Get, "/v1/snapshot#frag"), None);
     assert_eq!(
-        lookup_rpc(HttpMethod::Post, "/v1/machines/{name}/cordon"),
+        lookup_rpc(HttpMethod::Post, "/v1/machines/{name}/pause"),
         None
     );
     assert_eq!(lookup_rpc(HttpMethod::Get, "/v1/merge-train/flush"), None);

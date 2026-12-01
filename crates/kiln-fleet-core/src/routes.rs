@@ -142,8 +142,8 @@ pub enum FleetRpcId {
     MachinesDrift,
     MachinesSpec,
     MachinesStatus,
-    MachinesCordon,
-    MachinesUncordon,
+    MachinesPause,
+    MachinesResume,
     MachinesTaints,
     DisruptionBudgetsList,
     DisruptionBudgetsSet,
@@ -290,8 +290,8 @@ impl FleetRpcId {
         Self::MachinesDrift,
         Self::MachinesSpec,
         Self::MachinesStatus,
-        Self::MachinesCordon,
-        Self::MachinesUncordon,
+        Self::MachinesPause,
+        Self::MachinesResume,
         Self::MachinesTaints,
         Self::DisruptionBudgetsList,
         Self::DisruptionBudgetsSet,
@@ -477,25 +477,25 @@ impl FleetRpcId {
                 WebProxyPolicy::Parameterized,
                 "POST /v1/machines/{name}/status",
             ),
-            Self::MachinesCordon => rpc(
-                "fleet.machines.cordon",
+            Self::MachinesPause => rpc(
+                "fleet.machines.pause",
                 HttpMethod::Post,
-                "/v1/machines/{name}/cordon",
+                "/v1/machines/{name}/pause",
                 AccessTier::OperatorWrite,
-                Some("cordon"),
-                Some("kiln_cordon"),
+                Some("pause"),
+                Some("kiln_machine_pause"),
                 WebProxyPolicy::Parameterized,
-                "POST /v1/machines/{name}/cordon",
+                "POST /v1/machines/{name}/pause",
             ),
-            Self::MachinesUncordon => rpc(
-                "fleet.machines.uncordon",
+            Self::MachinesResume => rpc(
+                "fleet.machines.resume",
                 HttpMethod::Post,
-                "/v1/machines/{name}/uncordon",
+                "/v1/machines/{name}/resume",
                 AccessTier::OperatorWrite,
-                Some("uncordon"),
-                Some("kiln_uncordon"),
+                Some("resume"),
+                Some("kiln_machine_resume"),
                 WebProxyPolicy::Parameterized,
-                "POST /v1/machines/{name}/uncordon",
+                "POST /v1/machines/{name}/resume",
             ),
             Self::MachinesTaints => rpc(
                 "fleet.machines.taints",
@@ -1633,8 +1633,8 @@ impl FleetRpcId {
             | Self::MachinesDrift
             | Self::MachinesSpec
             | Self::MachinesStatus
-            | Self::MachinesCordon
-            | Self::MachinesUncordon
+            | Self::MachinesPause
+            | Self::MachinesResume
             | Self::MachinesTaints
             | Self::DisruptionBudgetsList
             | Self::DisruptionBudgetsSet
@@ -1745,8 +1745,8 @@ impl FleetRpcId {
             | Self::MachinesDrift
             | Self::MachinesSpec
             | Self::MachinesStatus
-            | Self::MachinesCordon
-            | Self::MachinesUncordon
+            | Self::MachinesPause
+            | Self::MachinesResume
             | Self::MachinesTaints
             | Self::DisruptionBudgetsList
             | Self::DisruptionBudgetsSet
@@ -1898,8 +1898,8 @@ pub const FLEET_RPC_SPECS: [FleetRpcSpec; FleetRpcId::COUNT] = [
     FleetRpcId::MachinesDrift.spec(),
     FleetRpcId::MachinesSpec.spec(),
     FleetRpcId::MachinesStatus.spec(),
-    FleetRpcId::MachinesCordon.spec(),
-    FleetRpcId::MachinesUncordon.spec(),
+    FleetRpcId::MachinesPause.spec(),
+    FleetRpcId::MachinesResume.spec(),
     FleetRpcId::MachinesTaints.spec(),
     FleetRpcId::DisruptionBudgetsList.spec(),
     FleetRpcId::DisruptionBudgetsSet.spec(),

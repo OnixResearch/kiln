@@ -43,8 +43,8 @@ pub const USAGE: &str = "usage:
   kiln-fleet status [--format json|waybar|tmux] [--server URL]
   kiln-fleet watch [--interval SECONDS] [--iterations N] [--server URL]
   kiln-fleet events [--since RV] [--wait-ms MS] [--server URL]
-  kiln-fleet cordon --machine HOST --reason TEXT [--force true|false] [--server URL]
-  kiln-fleet uncordon --machine HOST [--force true|false] [--server URL]
+  kiln-fleet pause --machine HOST --reason TEXT [--force true|false] [--server URL]
+  kiln-fleet resume --machine HOST [--force true|false] [--server URL]
   kiln-fleet force-clear --attempt ID --key KEY --reason TEXT [--server URL]
   kiln-fleet handoff --attempt ID --fence N --commit SHA
   kiln-fleet answer --decision ID --text TEXT
@@ -173,7 +173,7 @@ pub fn main_with(arguments: &[String]) -> i32 {
             };
             call(&flags, "GET", path, None)
         }),
-        "cordon" => flags(
+        "pause" => flags(
             rest,
             &["--machine", "--reason"],
             &["--force", "--server"],
@@ -187,13 +187,13 @@ pub fn main_with(arguments: &[String]) -> i32 {
             {
                 object.insert("force".into(), json!(true));
             }
-            call(&flags, "POST", format!("/v1/machines/{host}/cordon"), Some(body))
+            call(&flags, "POST", format!("/v1/machines/{host}/pause"), Some(body))
         }),
-        "uncordon" => flags(rest, &["--machine"], &["--force", "--server"]).and_then(|flags| {
+        "resume" => flags(rest, &["--machine"], &["--force", "--server"]).and_then(|flags| {
             let host = machine_flag(&flags, "--machine")?;
             let force = optional_bool(&flags, "--force")?;
             let body = if force { json!({ "force": true }) } else { json!({}) };
-            call(&flags, "POST", format!("/v1/machines/{host}/uncordon"), Some(body))
+            call(&flags, "POST", format!("/v1/machines/{host}/resume"), Some(body))
         }),
         "force-clear" => flags(
             rest,

@@ -13,8 +13,8 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use super::{ImplementationWork, content_identity, push_str};
-use kiln_ci_core::workspace_pin::{WORKSPACE_PIN_SCHEMA, WorkspacePin};
 use crate::types::{ContentId, CoreResult, Diagnostic, ExternalRef, ProviderProfileId};
+use kiln_ci_core::workspace_pin::{WORKSPACE_PIN_SCHEMA, WorkspacePin};
 
 pub const DISPATCH_PLAN_SCHEMA: &str = "kiln.implementation-dispatch-plan.v2";
 pub const MAX_DISPATCH_PATHS: usize = 64;

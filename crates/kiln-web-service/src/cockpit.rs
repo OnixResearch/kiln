@@ -296,9 +296,9 @@ pub enum CockpitAction {
         machine: String,
         draining: bool,
     },
-    CordonMachine {
+    PauseMachine {
         machine: String,
-        cordon: bool,
+        pause: bool,
     },
     FinalizerForceClear {
         attempt: String,
@@ -392,19 +392,19 @@ pub fn parse_action(body: &[u8]) -> Result<CockpitAction, &'static str> {
                 draining,
             })
         }
-        "cordon" => {
+        "pause" => {
             let machine = fields.get("machine").map(String::as_str).unwrap_or("");
             if !valid_machine_label(machine) {
                 return Err("invalid_machine");
             }
-            let cordon = match fields.get("cordon").map(String::as_str) {
+            let pause = match fields.get("pause").map(String::as_str) {
                 Some("true") => true,
                 Some("false") => false,
-                _ => return Err("invalid_cordon_flag"),
+                _ => return Err("invalid_paused_flag"),
             };
-            Ok(CockpitAction::CordonMachine {
+            Ok(CockpitAction::PauseMachine {
                 machine: machine.to_owned(),
-                cordon,
+                pause,
             })
         }
         "finalizer_force_clear" => {
@@ -655,7 +655,7 @@ pub fn render_html(
     )
 }
 
-/// Full Steering Cockpit SSR including live machine drift, cordons/taints,
+/// Full Steering Cockpit SSR including live machine drift, pauses/taints,
 /// watch `head_rv`, and lifecycle finalizers with operator force-clear forms.
 ///
 /// Uses [`CockpitModules::default_enabled`] (Egglog disabled unless
@@ -891,9 +891,9 @@ fn render_machines_section(machines: Option<&[Value]>, drift_json: Option<&Value
                 Some(other) => format!(" <span class=\"pill\">{}</span>", escape_html(other)),
                 None => String::new(),
             };
-            let cordoned = m.pointer("/cordon/Cordoned").is_some();
-            let cordon_badge = if cordoned {
-                " <span class=\"pill warn\">CORDONED</span>"
+            let paused = m.pointer("/pause/Paused").is_some();
+            let pause_badge = if paused {
+                " <span class=\"pill warn\">PAUSED</span>"
             } else {
                 ""
             };
@@ -943,11 +943,11 @@ fn render_machines_section(machines: Option<&[Value]>, drift_json: Option<&Value
                 .unwrap_or_default();
             let next_drain = if draining { "false" } else { "true" };
             let drain_label = if draining { "Undrain" } else { "Drain" };
-            let next_cordon = if cordoned { "false" } else { "true" };
-            let cordon_label = if cordoned { "Uncordon" } else { "Cordon" };
+            let next_pause = if paused { "false" } else { "true" };
+            let pause_label = if paused { "Resume" } else { "Pause" };
             let escaped_name = escape_html(name);
             machines_html.push_str(&format!(
-                "<div class=\"row\"><div><strong>{escaped_name}</strong> <span class=\"{state_cls}\">{}</span>{drift_badge}{cordon_badge}{taint_badge}{conditions_badges}</div><div class=\"actions\">{pressure_badge}<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"cordon\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"cordon\" value=\"{next_cordon}\"><button class=\"btn\" type=\"submit\">{cordon_label}</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\"><button class=\"btn\" type=\"submit\">{drain_label}</button></form></div></div>",
+                "<div class=\"row\"><div><strong>{escaped_name}</strong> <span class=\"{state_cls}\">{}</span>{drift_badge}{pause_badge}{taint_badge}{conditions_badges}</div><div class=\"actions\">{pressure_badge}<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"pause\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"pause\" value=\"{next_pause}\"><button class=\"btn\" type=\"submit\">{pause_label}</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\"><button class=\"btn\" type=\"submit\">{drain_label}</button></form></div></div>",
                 escape_html(state_txt),
             ));
         }
@@ -2034,9 +2034,9 @@ fn render_egglog_section(egglog_result: Option<&str>) -> String {
 
 fn render_apis_section(egglog_enabled: bool) -> String {
     if egglog_enabled {
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIVE CONTROL &amp; FORMAL VERIFICATION APIS</div><div class=\"muted mono\">POST /cockpit/action (cordon/drain/pause/finalizer/merge-train/egglog) · POST /api/verify/egglog · GET /api/fleet/merge-train/status · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
+        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIVE CONTROL &amp; FORMAL VERIFICATION APIS</div><div class=\"muted mono\">POST /cockpit/action (pause/drain/pause/finalizer/merge-train/egglog) · POST /api/verify/egglog · GET /api/fleet/merge-train/status · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
     } else {
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIVE CONTROL APIS</div><div class=\"muted mono\">POST /cockpit/action (cordon/drain/pause/finalizer/merge-train) · GET /api/fleet/merge-train/status · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
+        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIVE CONTROL APIS</div><div class=\"muted mono\">POST /cockpit/action (pause/drain/pause/finalizer/merge-train) · GET /api/fleet/merge-train/status · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
     }
 }
 
@@ -2218,12 +2218,12 @@ mod tests {
     }
 
     #[test]
-    fn cockpit_renders_drift_cordon_finalizers_and_parses_control_plane_actions() {
+    fn cockpit_renders_drift_pause_finalizers_and_parses_control_plane_actions() {
         assert_eq!(
-            parse_action(b"action=cordon&machine=aspen3&cordon=true"),
-            Ok(CockpitAction::CordonMachine {
+            parse_action(b"action=pause&machine=aspen3&pause=true"),
+            Ok(CockpitAction::PauseMachine {
                 machine: "aspen3".to_owned(),
-                cordon: true,
+                pause: true,
             })
         );
         assert_eq!(
@@ -2246,7 +2246,7 @@ mod tests {
                 "machine": "aspen3",
                 "health": "available",
                 "draining": true,
-                "cordon": { "Cordoned": { "reason": "deploy", "since_ms": 1, "drain_deadline_ms": 2 } },
+                "pause": { "Paused": { "reason": "deploy", "since_ms": 1, "drain_deadline_ms": 2 } },
                 "taints": [{ "key": "gpu", "value": "rocm", "effect": "NoSchedule" }]
             }]
         });
@@ -2285,9 +2285,9 @@ mod tests {
         assert!(text.contains("DRIFTED"), "{text}");
         assert!(text.contains("Ready:true"), "{text}");
         assert!(text.contains("SmokePassed:false"), "{text}");
-        assert!(text.contains("CORDONED"), "{text}");
+        assert!(text.contains("PAUSED"), "{text}");
         assert!(text.contains("TAINTS:1"), "{text}");
-        assert!(text.contains("Uncordon"), "{text}");
+        assert!(text.contains("Resume"), "{text}");
         assert!(text.contains("finalizer_stuck"), "{text}");
         assert!(text.contains("Force Clear worktree_pruned"), "{text}");
         assert!(!text.contains("EGGLOG FORMAL PROOF RUNNER"), "{text}");
@@ -2340,7 +2340,7 @@ mod tests {
         assert!(!text.contains("EGGLOG FORMAL PROOF RUNNER"));
         assert!(!text.contains("Run Formal Proof"));
         assert!(!text.contains("FORMAL VERIFICATION APIS"));
-        assert!(!text.contains("cordon/drain/pause/finalizer/egglog"));
+        assert!(!text.contains("pause/drain/pause/finalizer/egglog"));
         assert!(text.contains(
             "/cockpit?modules=machines,slurm,cairn,merge_queue,finalizers,claims,apis,egglog"
         ));

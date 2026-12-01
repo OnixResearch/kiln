@@ -70,7 +70,7 @@ Keys (interactive):
   j / k / Up / Down  Move selection
   /                  Live filter (Enter applies, Esc clears)
   d                  Drain or undrain selected machine (inline y/n confirm)
-  c                  Cordon or uncordon selected machine (inline y/n confirm)
+  P                  Pause or resume selected machine (inline y/n confirm)
   p                  Pause or resume fleet dispatch (inline y/n confirm)
   R / x              Renew (+30m) or release selected claim (inline y/n confirm)
   Enter              Capture selected Herdr pane & parse agent OSC 7501 status
@@ -141,9 +141,9 @@ enum PendingConfirm {
         machine: String,
         draining: bool,
     },
-    Cordon {
+    Pause {
         machine: String,
-        cordon: bool,
+        pause: bool,
     },
     DispatchPause {
         pause: bool,
@@ -943,11 +943,11 @@ fn apply_machine_scheduling_delta(
         .find(|m| m.name == ev.key)
         .ok_or_else(|| format!("unknown machine '{}' in scheduling delta", ev.key))?;
     if val.as_str() == Some("Active") {
-        machine.cordon_reason = None;
+        machine.pause_reason = None;
         return Ok(());
     }
-    if let Some(reason) = val.pointer("/Cordoned/reason").and_then(Value::as_str) {
-        machine.cordon_reason = Some(clean_inline_text(reason));
+    if let Some(reason) = val.pointer("/Paused/reason").and_then(Value::as_str) {
+        machine.pause_reason = Some(clean_inline_text(reason));
         return Ok(());
     }
     if let Some(taints) = val.as_array() {
@@ -1302,8 +1302,8 @@ fn format_machine_badges(m: &MachineRow) -> String {
     {
         badges.push(format!("[{}]", drift.to_ascii_uppercase()));
     }
-    if m.cordon_reason.is_some() {
-        badges.push("[CORDONED]".to_owned());
+    if m.pause_reason.is_some() {
+        badges.push("[PAUSED]".to_owned());
     }
     if m.taint_count > 0 {
         badges.push(format!("[taints={}]", m.taint_count));
@@ -1663,15 +1663,15 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
                             "reason": "kiln cockpit operator action"
                         }),
                     ),
-                    PendingConfirm::Cordon { machine, cordon } => post_fleet_action(
+                    PendingConfirm::Pause { machine, pause } => post_fleet_action(
                         client,
                         &state.url,
                         &format!(
                             "/machines/{machine}/{}",
-                            if cordon { "cordon" } else { "uncordon" }
+                            if pause { "pause" } else { "resume" }
                         ),
-                        &if cordon {
-                            serde_json::json!({ "reason": "kiln cockpit operator cordon" })
+                        &if pause {
+                            serde_json::json!({ "reason": "kiln cockpit operator pause" })
                         } else {
                             serde_json::json!({})
                         },
@@ -1807,20 +1807,20 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             }
             LoopControl::Continue
         }
-        KeyCode::Char('c') => {
+        KeyCode::Char('P') => {
             if state.view == CockpitView::Machines {
                 let target = state
                     .filtered_machines()
                     .get(state.selected)
-                    .map(|m| (m.name.clone(), m.cordon_reason.is_none()));
-                if let Some((machine, next_cordon)) = target {
-                    state.pending = Some(PendingConfirm::Cordon {
+                    .map(|m| (m.name.clone(), m.pause_reason.is_none()));
+                if let Some((machine, next_pause)) = target {
+                    state.pending = Some(PendingConfirm::Pause {
                         machine: machine.clone(),
-                        cordon: next_cordon,
+                        pause: next_pause,
                     });
                     state.notice = Some(format!(
                         "Confirm {} {}? [y/n]",
-                        if next_cordon { "CORDON" } else { "UNCORDON" },
+                        if next_pause { "PAUSE" } else { "RESUME" },
                         machine
                     ));
                 }
@@ -2045,7 +2045,7 @@ fn draw_screen(
                 let color = if m.overloaded || m.drift_state.as_deref() == Some("degraded") {
                     Color::Red
                 } else if m.draining
-                    || m.cordon_reason.is_some()
+                    || m.pause_reason.is_some()
                     || m.drift_state.as_deref() == Some("drifted")
                     || m.health != "available"
                 {
@@ -2243,14 +2243,14 @@ fn draw_screen(
         execute!(
             stdout,
             Print(
-                "KEYS: 1-5/Tab views | / filter | j/k move | d drain | c cordon | p pause | R renew | x release | Enter capture | e/E egglog | q quit\r\n"
+                "KEYS: 1-5/Tab views | / filter | j/k move | d drain | P pause host | p pause dispatch | R renew | x release | Enter capture | e/E egglog | q quit\r\n"
             )
         )?;
     } else {
         execute!(
             stdout,
             Print(
-                "1-5 views · / filter · j/k move · d drain · c cordon · p pause · R/x claim · e/E egglog · ? help · q quit\r\n"
+                "1-5 views · / filter · j/k move · d drain · P host · p dispatch · R/x claim · e/E egglog · ? help · q quit\r\n"
             )
         )?;
     }
@@ -2425,7 +2425,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_snapshot_renders_rv_drift_cordon_taints_and_finalizers() {
+    fn plain_snapshot_renders_rv_drift_pause_taints_and_finalizers() {
         let snap = CockpitSnapshot {
             machines: vec![MachineRow {
                 name: "aspen3".into(),
@@ -2436,7 +2436,7 @@ mod tests {
                 gpu_pct: None,
                 overloaded: false,
                 drift_state: Some("drifted".into()),
-                cordon_reason: Some("kernel upgrade".into()),
+                pause_reason: Some("kernel upgrade".into()),
                 taint_count: 2,
             }],
             finalizers: vec![kiln_ui_core::fleet_snapshot::FinalizerSnapshot {
@@ -2454,7 +2454,7 @@ mod tests {
         assert!(rendered.contains("rv: 42"), "{rendered}");
         assert!(rendered.contains("finalizers: 1"), "{rendered}");
         assert!(
-            rendered.contains("[DRIFTED] [CORDONED] [taints=2]"),
+            rendered.contains("[DRIFTED] [PAUSED] [taints=2]"),
             "{rendered}"
         );
         assert!(
@@ -2617,7 +2617,7 @@ mod tests {
         assert_eq!(snap.head_rv, 14);
         assert_eq!(snap.observed_at_ms, 2_000);
 
-        // 2. Multi-resource incremental delta batch: claim add + cordon + drift + finalizer.
+        // 2. Multi-resource incremental delta batch: claim add + pause + drift + finalizer.
         let claim_payload = serde_json::json!({
             "identity": "clm-1",
             "scope": { "target": { "repository": "onixresearch/kiln" } },
@@ -2626,8 +2626,8 @@ mod tests {
             "purpose": "verify watch"
         })
         .to_string();
-        let cordon_payload = serde_json::json!({
-            "Cordoned": { "reason": "kernel deploy", "since_ms": 1, "drain_deadline_ms": 2 }
+        let pause_payload = serde_json::json!({
+            "Paused": { "reason": "kernel deploy", "since_ms": 1, "drain_deadline_ms": 2 }
         })
         .to_string();
         let drift_payload = serde_json::json!({
@@ -2654,7 +2654,7 @@ mod tests {
             "head_rv": 18,
             "events": [
                 { "rv": 15, "kind": "added", "resource": "claim", "key": "clm-1", "payload_json": claim_payload },
-                { "rv": 16, "kind": "modified", "resource": "machine_scheduling", "key": "aspen3", "payload_json": cordon_payload },
+                { "rv": 16, "kind": "modified", "resource": "machine_scheduling", "key": "aspen3", "payload_json": pause_payload },
                 { "rv": 17, "kind": "modified", "resource": "machine_drift", "key": "aspen3", "payload_json": drift_payload },
                 { "rv": 18, "kind": "added", "resource": "finalizer", "key": "att-9", "payload_json": fin_payload }
             ],
@@ -2683,7 +2683,7 @@ mod tests {
         assert_eq!(
             snap.machines
                 .first()
-                .and_then(|m| m.cordon_reason.as_deref()),
+                .and_then(|m| m.pause_reason.as_deref()),
             Some("kernel deploy")
         );
         assert_eq!(
@@ -2703,7 +2703,7 @@ mod tests {
             Some("worktree_pruned")
         );
 
-        // 3. Claim deletion (even without payload_json, e.g. sweep) + uncordon + taints.
+        // 3. Claim deletion (even without payload_json, e.g. sweep) + resume + taints.
         let cleanup_json = serde_json::json!({
             "head_rv": 22,
             "events": [
@@ -2730,7 +2730,7 @@ mod tests {
         assert_eq!(
             snap.machines
                 .first()
-                .and_then(|m| m.cordon_reason.as_deref()),
+                .and_then(|m| m.pause_reason.as_deref()),
             None
         );
         assert_eq!(snap.machines.first().map(|m| m.taint_count), Some(1));

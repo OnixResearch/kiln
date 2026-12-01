@@ -55,12 +55,12 @@ pub fn tool_annotations(tool_name: &str) -> Value {
             || spec.path.contains("/flush")
             || spec.path.contains("/archive")
             || spec.path.contains("/force-clear")
-            || spec.path.contains("/cordon")
+            || spec.path.contains("/pause")
             || spec.path.contains("/drain")
             || spec.path.contains("/interrupt"));
     let idempotent = read_only
-        || spec.path.contains("/cordon")
-        || spec.path.contains("/uncordon")
+        || spec.path.contains("/pause")
+        || spec.path.contains("/resume")
         || spec.path.contains("/pause")
         || spec.path.contains("/resume")
         || spec.path.contains("/drain")
@@ -907,7 +907,7 @@ pub fn extended_tools() -> Vec<Value> {
         // Machines & Lifecycle
         tool(
             "kiln_machines",
-            "List Fleet machines with occupancy, health, and cordon state (GET /v1/machines).",
+            "List Fleet machines with occupancy, health, and pause state (GET /v1/machines).",
             empty.clone(),
         ),
         tool(
@@ -1868,7 +1868,7 @@ pub fn all_resources() -> Value {
         (
             "kiln-fleet://machines",
             "Fleet machines",
-            "Registered machines, occupancy, health, and cordon status.",
+            "Registered machines, occupancy, health, and pause status.",
             "application/json",
         ),
         (
@@ -2370,7 +2370,7 @@ pub fn get_prompt(params: &Value) -> Result<Value, String> {
                 format!(
                     "1. Inspect `kiln_drift`, `kiln_finalizers`, and `kiln_reconcile_plan` (focus: {machine}).\n\
                      2. Use `kiln_remediate_plan` before `kiln_remediate_apply` for failing builds or hosts.\n\
-                     3. Respect `kiln_disruption_budgets` before calling `kiln_cordon`, `kiln_machine_drain`, or `kiln_finalizer_force_clear`."
+                     3. Respect `kiln_disruption_budgets` before calling `kiln_machine_pause`, `kiln_machine_drain`, or `kiln_finalizer_force_clear`."
                 ),
             )
         }

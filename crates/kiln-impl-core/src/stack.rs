@@ -23,8 +23,8 @@ use super::{
     ImplementationWork, IntegrationMapping, PUBLICATION_SCHEMA, PublicationPlan, TerminalPolicy,
     content_identity, push_str,
 };
-use kiln_ci_core::ci_facts::CiFact;
 use crate::types::{ContentId, CoreResult, Diagnostic, ExternalRef};
+use kiln_ci_core::ci_facts::CiFact;
 
 pub const STACK_SCHEMA: &str = "kiln.implementation-stack.v1";
 pub const LAYER_VERIFICATION_SCHEMA: &str = "kiln.implementation-stack-layer-verification.v1";

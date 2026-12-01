@@ -1,7 +1,6 @@
 //! Route, layer verification, plan, gate, retained publication and prefix
 //! integration of an ordered stack.
 use super::*;
-use kiln_ci_core::ci_facts::CiCheck;
 use crate::{
     ATTEMPT_SCHEMA, AcceptanceObligation, CANDIDATE_HANDOFF_SCHEMA, CandidateEvidence,
     EvidenceKind, EvidenceOutcome, IMPLEMENTATION_WORK_SCHEMA, SourceRef, VERIFICATION_SCHEMA,
@@ -10,6 +9,7 @@ use crate::{
 };
 use alloc::collections::BTreeSet;
 use alloc::vec;
+use kiln_ci_core::ci_facts::CiCheck;
 
 const BASE: char = '1';
 const LOWER: char = 'a';

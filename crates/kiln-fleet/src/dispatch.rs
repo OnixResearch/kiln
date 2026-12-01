@@ -28,7 +28,7 @@ use kiln_fleet_core::reconciler::{
     HostReconcileInput, plan_drift_reconcile, plan_finalizer_reconcile,
 };
 use kiln_fleet_core::scheduling::{
-    CordonState, DEFAULT_CPU_SHED_PCT, DEFAULT_MEMORY_SHED_PCT, SchedulingMatch,
+    DEFAULT_CPU_SHED_PCT, DEFAULT_MEMORY_SHED_PCT, PauseState, SchedulingMatch,
     evaluate_machine_placement, synthesize_pressure_taints,
 };
 use kiln_fleet_core::{
@@ -308,11 +308,11 @@ impl Dispatcher {
         if let Ok(scheduling) = self.store.fleet_scheduling_state() {
             let mut rejected = BTreeSet::new();
             for machine in dispatch_occupancy.machines.keys() {
-                let cordon = scheduling
-                    .cordons
+                let pause = scheduling
+                    .pauses
                     .get(machine)
                     .cloned()
-                    .unwrap_or(CordonState::Active);
+                    .unwrap_or(PauseState::Active);
                 let mut taints = scheduling.taints.get(machine).cloned().unwrap_or_default();
                 if let Some(pressure) = sampled_pressure.get(machine) {
                     let policy = PressurePolicy::default();
@@ -327,7 +327,7 @@ impl Dispatcher {
                     ));
                 }
                 if matches!(
-                    evaluate_machine_placement(&cordon, &taints, &[]),
+                    evaluate_machine_placement(&pause, &taints, &[]),
                     SchedulingMatch::RejectHard { .. }
                 ) {
                     rejected.insert(machine.clone());
@@ -518,7 +518,7 @@ impl Dispatcher {
                     machine: host.to_owned(),
                     spec: state.machine_specs.get(host).cloned(),
                     status: state.machine_statuses.get(host).cloned(),
-                    cordon: state.machine_cordons.get(host).cloned(),
+                    pause: state.machine_pauses.get(host).cloned(),
                     active_attempts,
                     system_claim_held,
                 }

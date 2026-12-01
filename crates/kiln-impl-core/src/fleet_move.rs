@@ -1,11 +1,11 @@
 use alloc::string::String;
 use serde::{Deserialize, Serialize};
 
+use crate::types::{ContentId, CoreResult, Diagnostic, EffectId};
 use crate::{
     AttemptLedger, AttemptPhase, INTERACTIVE_PROVIDER_PROFILE, ImplementationAttempt,
     ImplementationDispatchPlan, ImplementationWork, admit_dispatch_plan,
 };
-use crate::types::{ContentId, CoreResult, Diagnostic, EffectId};
 
 pub const MAX_DESTINATION_BYTES: usize = 128;
 

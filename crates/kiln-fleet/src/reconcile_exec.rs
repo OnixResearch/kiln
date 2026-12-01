@@ -546,12 +546,12 @@ impl ReconcileExecutor {
                     Err(error) => self.record_host_failure(machine, error),
                 }
             }
-            DriftReconcileAction::CordonHost { machine, reason } => {
+            DriftReconcileAction::PauseHost { machine, reason } => {
                 if let Some(escalated) = self.check_host_escalation(machine) {
                     return escalated;
                 }
                 let deadline = now_ms.saturating_add(DEFAULT_DRAIN_TIMEOUT_MS);
-                match store.fleet_cordon_machine(
+                match store.fleet_pause_machine(
                     machine,
                     reason.clone(),
                     deadline,
@@ -563,7 +563,7 @@ impl ReconcileExecutor {
                     Ok((_, new_rv)) => {
                         *current_rv = new_rv;
                         ActionExecutionOutcome::Executed {
-                            detail: format!("cordoned {machine} at rv {new_rv}"),
+                            detail: format!("paused {machine} at rv {new_rv}"),
                         }
                     }
                     Err(error) if is_cas_or_fdb_conflict(&error) => {
@@ -602,8 +602,8 @@ impl ReconcileExecutor {
                     Err(error) => self.record_host_failure(machine, error),
                 }
             }
-            DriftReconcileAction::UncordonHost { machine, reason } => {
-                match store.fleet_uncordon_machine(
+            DriftReconcileAction::ResumeHost { machine, reason } => {
+                match store.fleet_resume_machine(
                     machine,
                     Some(*current_rv),
                     &self.coordinator,
@@ -614,7 +614,7 @@ impl ReconcileExecutor {
                         *current_rv = new_rv;
                         self.host_failures.remove(machine);
                         ActionExecutionOutcome::Executed {
-                            detail: format!("uncordoned {machine} at rv {new_rv}: {reason}"),
+                            detail: format!("resumed {machine} at rv {new_rv}: {reason}"),
                         }
                     }
                     Err(error) if is_cas_or_fdb_conflict(&error) => {
@@ -878,7 +878,7 @@ mod tests {
     use kiln_fleet_core::reconciler::{
         HostReconcileInput, RolloutHaltReason, plan_drift_reconcile, plan_finalizer_reconcile,
     };
-    use kiln_fleet_core::scheduling::{CordonState, FleetDisruptionBudget};
+    use kiln_fleet_core::scheduling::{FleetDisruptionBudget, PauseState};
     use kiln_impl_core::Enrollment;
 
     use super::*;
@@ -967,7 +967,7 @@ mod tests {
         let driver = Arc::new(DryRunDeployDriver::new());
         let mut executor = ReconcileExecutor::new(COORDINATOR, Arc::clone(&driver) as Arc<_>);
 
-        // Seed host spec + drifted observed status so uncordon later sees healthy status.
+        // Seed host spec + drifted observed status so resume later sees healthy status.
         store.fleet_set_machine_spec(
             &SpecUpdateRequest {
                 machine: HOST_A.to_owned(),
@@ -1027,10 +1027,10 @@ mod tests {
         let state = store.fleet_state()?;
         assert_eq!(state.claims.live(NOW_MS + 10).count(), 1);
 
-        // 2. CordonHost
+        // 2. PauseHost
         let rv2 = store.fleet_head_rv()?;
         let plan2 = DriftReconcilePlan {
-            actions: vec![DriftReconcileAction::CordonHost {
+            actions: vec![DriftReconcileAction::PauseHost {
                 machine: HOST_A.to_owned(),
                 reason: "rolling-deploy: rev-2".to_owned(),
             }],
@@ -1050,8 +1050,8 @@ mod tests {
             Some(ActionExecutionOutcome::Executed { .. })
         ));
         assert!(matches!(
-            store.fleet_scheduling_state()?.cordons.get(HOST_A),
-            Some(CordonState::Cordoned { .. })
+            store.fleet_scheduling_state()?.pauses.get(HOST_A),
+            Some(PauseState::Paused { .. })
         ));
 
         // 3. WaitDrain (non-mutating defer)
@@ -1110,10 +1110,10 @@ mod tests {
             }]
         );
 
-        // 5. UncordonHost
+        // 5. ResumeHost
         let rv5 = store.fleet_head_rv()?;
         let plan5 = DriftReconcilePlan {
-            actions: vec![DriftReconcileAction::UncordonHost {
+            actions: vec![DriftReconcileAction::ResumeHost {
                 machine: HOST_A.to_owned(),
                 reason: "rollout-complete".to_owned(),
             }],
@@ -1133,8 +1133,8 @@ mod tests {
             Some(ActionExecutionOutcome::Executed { .. })
         ));
         assert_eq!(
-            store.fleet_scheduling_state()?.cordons.get(HOST_A),
-            Some(&CordonState::Active)
+            store.fleet_scheduling_state()?.pauses.get(HOST_A),
+            Some(&PauseState::Active)
         );
 
         // 6. HaltRollout stops drift execution cleanly
@@ -1218,7 +1218,7 @@ mod tests {
         ));
 
         // Configure a strict FDB requiring all hosts available (max_unavailable = 0),
-        // then verify CordonHost fails closed on FDB rejection.
+        // then verify PauseHost fails closed on FDB rejection.
         let (_, fdb_rv) = store.fleet_set_disruption_budgets(
             vec![FleetDisruptionBudget {
                 name: "gpu-pool".to_owned(),
@@ -1230,9 +1230,9 @@ mod tests {
             true,
             NOW_MS + 20,
         )?;
-        let cordon_plan = DriftReconcilePlan {
+        let pause_plan = DriftReconcilePlan {
             actions: vec![
-                DriftReconcileAction::CordonHost {
+                DriftReconcileAction::PauseHost {
                     machine: HOST_A.to_owned(),
                     reason: "rolling-deploy: rev-2".to_owned(),
                 },
@@ -1248,7 +1248,7 @@ mod tests {
         let fdb_report = executor.execute_plans(
             &mut store,
             fdb_rv,
-            &cordon_plan,
+            &pause_plan,
             &empty_finalizer_plan(),
             &[],
             NOW_MS + 30,
@@ -1502,7 +1502,7 @@ mod tests {
             machine: HOST_A.to_owned(),
             spec: None,
             status: None,
-            cordon: None,
+            pause: None,
             active_attempts: 0,
             system_claim_held: false,
         }];

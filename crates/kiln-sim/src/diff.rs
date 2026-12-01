@@ -302,10 +302,10 @@ fn build_admitted_observation(
         )?,
         build_event(
             b"fleet.scheduling",
-            b"cordon_fdb",
+            b"pause_fdb",
             &[
-                &report.cordons_applied.to_le_bytes(),
-                &report.cordons_denied_fdb.to_le_bytes(),
+                &report.pauses_applied.to_le_bytes(),
+                &report.pauses_denied_fdb.to_le_bytes(),
             ],
         )?,
         build_event(
@@ -429,8 +429,8 @@ fn encode_canonical_report_bytes(report: &SimReport, final_state: Identity) -> V
     bytes.extend_from_slice(&(report.steps_executed as u64).to_le_bytes());
     bytes.extend_from_slice(&report.claims_granted.to_le_bytes());
     bytes.extend_from_slice(&report.claims_denied.to_le_bytes());
-    bytes.extend_from_slice(&report.cordons_applied.to_le_bytes());
-    bytes.extend_from_slice(&report.cordons_denied_fdb.to_le_bytes());
+    bytes.extend_from_slice(&report.pauses_applied.to_le_bytes());
+    bytes.extend_from_slice(&report.pauses_denied_fdb.to_le_bytes());
     bytes.extend_from_slice(&report.drift_transitions.to_le_bytes());
     bytes.extend_from_slice(&report.finalizers_completed.to_le_bytes());
     bytes.extend_from_slice(&report.finalizers_force_cleared.to_le_bytes());

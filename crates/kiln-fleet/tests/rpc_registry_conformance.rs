@@ -1067,15 +1067,15 @@ fn conformance_checker_rejects_unregistered_routes_and_access_tier_mismatches() 
 
     let mut mismatched_write = authority_fleet_map();
     mismatched_write.insert(
-        "POST /v1/machines/{name}/cordon".to_owned(),
+        "POST /v1/machines/{name}/pause".to_owned(),
         EntryClass::ObservationOnly,
     );
     let tier_err_write = check_authority_parity(FLEET_RPC_REGISTRY, &mismatched_write);
     assert!(
         tier_err_write.as_ref().is_err_and(|msg| {
-            msg.contains("access tier mismatch") && msg.contains("POST /v1/machines/{name}/cordon")
+            msg.contains("access tier mismatch") && msg.contains("POST /v1/machines/{name}/pause")
         }),
-        "expected AccessTier mismatch rejection on POST /v1/machines/{{name}}/cordon, got {tier_err_write:?}"
+        "expected AccessTier mismatch rejection on POST /v1/machines/{{name}}/pause, got {tier_err_write:?}"
     );
 
     Ok(())

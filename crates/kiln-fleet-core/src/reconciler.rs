@@ -30,7 +30,7 @@ use super::drift::{
     classify_machine_drift,
 };
 use super::finalizers::{AttemptLifecyclePhase, FinalizerKey, FinalizerState};
-use super::scheduling::{CordonState, FleetDisruptionBudget, admit_disruption, can_uncordon};
+use super::scheduling::{FleetDisruptionBudget, PauseState, admit_disruption, can_resume};
 
 /// Default maximum number of hosts rolling concurrently across the fleet.
 pub const DEFAULT_MAX_CONCURRENT_ROLLOUTS: usize = 1;
@@ -44,8 +44,8 @@ pub const DEFAULT_CLEANUP_MAX_BACKOFF_MS: u64 = 300_000;
 /// Matches [`super::finalizers::MAX_FINALIZER_ATTEMPTS`].
 pub const DEFAULT_MAX_CLEANUP_ATTEMPTS: u32 = super::finalizers::MAX_FINALIZER_ATTEMPTS;
 
-const ROLLOUT_CORDON_REASON: &str = "rolling-deploy";
-const ROLLOUT_UNCORDON_REASON: &str = "rollout-complete";
+const ROLLOUT_PAUSE_REASON: &str = "rolling-deploy";
+const ROLLOUT_RESUME_REASON: &str = "rollout-complete";
 
 /// Per-host read-only snapshot evaluated by [`plan_drift_reconcile`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -53,7 +53,7 @@ pub struct HostReconcileInput {
     pub machine: String,
     pub spec: Option<MachineSpec>,
     pub status: Option<MachineObservedStatus>,
-    pub cordon: Option<CordonState>,
+    pub pause: Option<PauseState>,
     pub active_attempts: usize,
     pub system_claim_held: bool,
 }
@@ -94,7 +94,7 @@ pub enum DriftReconcileAction {
         target_rev: String,
         spec_generation: u64,
     },
-    CordonHost {
+    PauseHost {
         machine: String,
         reason: String,
     },
@@ -108,7 +108,7 @@ pub enum DriftReconcileAction {
         target_flake_ref: String,
         spec_generation: u64,
     },
-    UncordonHost {
+    ResumeHost {
         machine: String,
         reason: String,
     },
@@ -183,19 +183,19 @@ pub struct FinalizerReconcilePlan {
     pub stuck_attempts: usize,
 }
 
-fn is_cordoned(cordon: Option<&CordonState>) -> bool {
-    matches!(cordon, Some(CordonState::Cordoned { .. }))
+fn is_paused(pause: Option<&PauseState>) -> bool {
+    matches!(pause, Some(PauseState::Paused { .. }))
 }
 
-fn cordon_reason(cordon: Option<&CordonState>) -> Option<&str> {
-    match cordon {
-        Some(CordonState::Cordoned { reason, .. }) => Some(reason.as_str()),
-        Some(CordonState::Active) | None => None,
+fn pause_reason(pause: Option<&PauseState>) -> Option<&str> {
+    match pause {
+        Some(PauseState::Paused { reason, .. }) => Some(reason.as_str()),
+        Some(PauseState::Active) | None => None,
     }
 }
 
-fn is_rollout_cordon_reason(reason: &str) -> bool {
-    reason.starts_with(ROLLOUT_CORDON_REASON)
+fn is_rollout_pause_reason(reason: &str) -> bool {
+    reason.starts_with(ROLLOUT_PAUSE_REASON)
         || reason.starts_with("rollout")
         || reason.starts_with("reconciler")
 }
@@ -207,7 +207,7 @@ fn build_unavailable_set(
 ) -> BTreeSet<String> {
     let mut unavailable = extra_planned.clone();
     for (host, drift) in classified {
-        if is_cordoned(host.cordon.as_ref())
+        if is_paused(host.pause.as_ref())
             || matches!(drift, MachineDriftState::Degraded { .. })
             || (host.system_claim_held && host.machine != candidate_host)
         {
@@ -224,10 +224,10 @@ fn build_unavailable_set(
 /// Purely classify fleet machine drift and plan the next bounded rolling deployment actions.
 ///
 /// Evaluates hosts in deterministic lexicographical order by machine name, halts immediately
-/// if any host is `Degraded` (when `policy.halt_on_any_degraded` is set), uncordons completed
-/// `InSync` hosts that were cordoned for rollout, enforces `FleetDisruptionBudget` quorum via
+/// if any host is `Degraded` (when `policy.halt_on_any_degraded` is set), resumes completed
+/// `InSync` hosts that were paused for rollout, enforces `FleetDisruptionBudget` quorum via
 /// [`admit_disruption`], and advances at most `policy.max_concurrent_rollouts` `Drifted` hosts
-/// through `AcquireDeployClaim -> CordonHost -> WaitDrain -> RunDeploy`.
+/// through `AcquireDeployClaim -> PauseHost -> WaitDrain -> RunDeploy`.
 #[must_use]
 pub fn plan_drift_reconcile(
     hosts: &[HostReconcileInput],
@@ -278,13 +278,13 @@ pub fn plan_drift_reconcile(
 
     for (host, state) in &classified {
         if matches!(state, MachineDriftState::InSync { .. })
-            && let Some(reason) = cordon_reason(host.cordon.as_ref())
-            && is_rollout_cordon_reason(reason)
-            && can_uncordon(false).is_ok()
+            && let Some(reason) = pause_reason(host.pause.as_ref())
+            && is_rollout_pause_reason(reason)
+            && can_resume(false).is_ok()
         {
-            actions.push(DriftReconcileAction::UncordonHost {
+            actions.push(DriftReconcileAction::ResumeHost {
                 machine: host.machine.clone(),
-                reason: ROLLOUT_UNCORDON_REASON.to_string(),
+                reason: ROLLOUT_RESUME_REASON.to_string(),
             });
         }
     }
@@ -303,7 +303,7 @@ pub fn plan_drift_reconcile(
         .iter()
         .filter(|(host, state)| {
             matches!(state, MachineDriftState::Drifted { .. })
-                && (is_cordoned(host.cordon.as_ref()) || host.system_claim_held)
+                && (is_paused(host.pause.as_ref()) || host.system_claim_held)
         })
         .map(|(host, _)| host.machine.clone())
         .collect();
@@ -346,8 +346,8 @@ pub fn plan_drift_reconcile(
             continue;
         }
 
-        let cordoned = is_cordoned(host.cordon.as_ref());
-        if !cordoned {
+        let paused = is_paused(host.pause.as_ref());
+        if !paused {
             let unavailable =
                 build_unavailable_set(&classified, &host.machine, &planned_unavailable);
             if let Err(violation) = admit_disruption(budgets, &unavailable, &host.machine) {
@@ -369,10 +369,10 @@ pub fn plan_drift_reconcile(
                 target_rev: spec.target_rev.clone(),
                 spec_generation: spec.spec_generation,
             });
-        } else if !cordoned {
-            actions.push(DriftReconcileAction::CordonHost {
+        } else if !paused {
+            actions.push(DriftReconcileAction::PauseHost {
                 machine: host.machine.clone(),
-                reason: format!("{ROLLOUT_CORDON_REASON}: {}", spec.target_rev),
+                reason: format!("{ROLLOUT_PAUSE_REASON}: {}", spec.target_rev),
             });
         } else if host.active_attempts > 0 {
             actions.push(DriftReconcileAction::WaitDrain {
@@ -1570,7 +1570,7 @@ mod phase2_tests {
                 }],
                 reported_ms: TEST_NOW_MS,
             }),
-            cordon: None,
+            pause: None,
             active_attempts: 0,
             system_claim_held: false,
         }
@@ -1600,7 +1600,7 @@ mod phase2_tests {
                 }],
                 reported_ms: TEST_NOW_MS,
             }),
-            cordon: None,
+            pause: None,
             active_attempts: 0,
             system_claim_held: false,
         }

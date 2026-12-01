@@ -387,7 +387,7 @@ pub fn available_commands() -> Vec<AcpAvailableCommand> {
         cmd("merge-train", "Inspect Merge Train queue status.", None),
         cmd(
             "machines",
-            "List fleet machines and drift/cordon status.",
+            "List fleet machines and drift/pause status.",
             None,
         ),
         cmd("swarms", "List active Kiln-governed swarm runs.", None),

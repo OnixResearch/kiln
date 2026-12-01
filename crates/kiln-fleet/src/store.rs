@@ -570,7 +570,7 @@ pub fn classify(error: &str) -> ErrorClass {
 
 #[cfg(test)]
 mod tests {
-    use kiln_fleet_core::scheduling::CordonState;
+    use kiln_fleet_core::scheduling::PauseState;
 
     use super::*;
 
@@ -624,7 +624,7 @@ mod tests {
                 .open_pooled(&empty_roles)
                 .unwrap_or_else(|error| unreachable!("{error}"));
             let _ = writer
-                .fleet_cordon_machine(
+                .fleet_pause_machine(
                     "aspen3",
                     "wal pool verification".to_owned(),
                     60_000,
@@ -653,8 +653,8 @@ mod tests {
                 .fleet_state()
                 .unwrap_or_else(|error| unreachable!("{error}"));
             assert!(matches!(
-                state.machine_cordons.get("aspen3"),
-                Some(CordonState::Cordoned { .. })
+                state.machine_pauses.get("aspen3"),
+                Some(PauseState::Paused { .. })
             ));
             let head_rv = snapshot
                 .fleet_head_rv()
@@ -673,8 +673,8 @@ mod tests {
                 .fleet_state()
                 .unwrap_or_else(|error| unreachable!("{error}"));
             assert!(matches!(
-                state.machine_cordons.get("aspen3"),
-                Some(CordonState::Cordoned { .. })
+                state.machine_pauses.get("aspen3"),
+                Some(PauseState::Paused { .. })
             ));
         }
         assert_eq!(wal_store.pooled_count(), 1);
@@ -712,7 +712,7 @@ mod tests {
                 .open_pooled(&BTreeSet::new())
                 .unwrap_or_else(|error| unreachable!("{error}"));
             let _ = writer
-                .fleet_cordon_machine(
+                .fleet_pause_machine(
                     "aspen3",
                     "ro pool test".to_owned(),
                     60_000,

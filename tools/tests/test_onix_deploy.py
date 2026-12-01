@@ -56,14 +56,14 @@ class MockKilnState:
         *,
         conflict_payload: dict | None = None,
         enable_control_plane: bool = False,
-        cordon_conflict_payload: dict | None = None,
+        pause_conflict_payload: dict | None = None,
         strict_fence: bool = False,
         renew_responses: list[object] | None = None,
         renew_hook: object | None = None,
     ) -> None:
         self.conflict_payload = conflict_payload
         self.enable_control_plane = enable_control_plane
-        self.cordon_conflict_payload = cordon_conflict_payload
+        self.pause_conflict_payload = pause_conflict_payload
         self.strict_fence = strict_fence
         self.renew_responses: list[object] = list(renew_responses) if renew_responses else []
         self.renew_hook = renew_hook
@@ -73,8 +73,8 @@ class MockKilnState:
         self.renew_requests: list[tuple[str, dict]] = []
         self.successful_renewals: int = 0
         self.release_requests: list[tuple[str, dict]] = []
-        self.cordon_requests: list[tuple[str, dict]] = []
-        self.uncordon_requests: list[str] = []
+        self.pause_requests: list[tuple[str, dict]] = []
+        self.unpause_requests: list[str] = []
         self.status_reports: list[tuple[str, dict]] = []
         self.identity = "a" * 64
         self.fence = 42
@@ -208,23 +208,23 @@ class MockKilnServer:
                     return
 
                 if state.enable_control_plane:
-                    m_cordon = re.fullmatch(r"/v1/machines/([^/]+)/cordon", self.path)
-                    if m_cordon:
-                        host = m_cordon.group(1)
+                    m_pause = re.fullmatch(r"/v1/machines/([^/]+)/pause", self.path)
+                    if m_pause:
+                        host = m_pause.group(1)
                         with state.lock:
-                            state.cordon_requests.append((host, body))
-                            cordon_conflict = state.cordon_conflict_payload
-                        if cordon_conflict is not None:
-                            self._send(409, cordon_conflict)
+                            state.pause_requests.append((host, body))
+                            pause_conflict = state.pause_conflict_payload
+                        if pause_conflict is not None:
+                            self._send(409, pause_conflict)
                             return
-                        self._send(200, {"machine": host, "cordon": "Cordoned", "rv": 1})
+                        self._send(200, {"machine": host, "pause": "Paused", "rv": 1})
                         return
-                    m_uncordon = re.fullmatch(r"/v1/machines/([^/]+)/uncordon", self.path)
-                    if m_uncordon:
-                        host = m_uncordon.group(1)
+                    m_resume = re.fullmatch(r"/v1/machines/([^/]+)/resume", self.path)
+                    if m_resume:
+                        host = m_resume.group(1)
                         with state.lock:
-                            state.uncordon_requests.append(host)
-                        self._send(200, {"machine": host, "cordon": "Active", "rv": 3})
+                            state.unpause_requests.append(host)
+                        self._send(200, {"machine": host, "pause": "Active", "rv": 3})
                         return
                     m_status = re.fullmatch(r"/v1/machines/([^/]+)/status", self.path)
                     if m_status:
@@ -851,7 +851,7 @@ class OnixDeployTests(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("was not found on PATH", err.getvalue())
 
-    def test_cordon_status_report_and_uncordon_lifecycle(self) -> None:
+    def test_pause_status_report_and_resume_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = make_temp_git_repo(tmp)
             state = MockKilnState(enable_control_plane=True)
@@ -868,7 +868,7 @@ class OnixDeployTests(unittest.TestCase):
                         "--claims-url",
                         srv.url,
                         "--session",
-                        "test-cordon",
+                        "test-pause",
                     ],
                     runner=runner,
                     stdout=out,
@@ -877,19 +877,19 @@ class OnixDeployTests(unittest.TestCase):
                     install_signals=False,
                 )
                 self.assertEqual(rc, 0, err.getvalue())
-                self.assertEqual(len(state.cordon_requests), 1)
-                self.assertEqual(state.cordon_requests[0][0], "britton-desktop")
+                self.assertEqual(len(state.pause_requests), 1)
+                self.assertEqual(state.pause_requests[0][0], "britton-desktop")
                 self.assertEqual(len(state.status_reports), 1)
                 self.assertEqual(state.status_reports[0][0], "britton-desktop")
-                self.assertEqual(state.uncordon_requests, ["britton-desktop"])
+                self.assertEqual(state.unpause_requests, ["britton-desktop"])
                 self.assertEqual(len(state.release_requests), 1)
 
-    def test_fdb_409_cordon_conflict_aborts_before_build_and_releases_claim(self) -> None:
+    def test_fdb_409_pause_conflict_aborts_before_build_and_releases_claim(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = make_temp_git_repo(tmp)
             state = MockKilnState(
                 enable_control_plane=True,
-                cordon_conflict_payload={
+                pause_conflict_payload={
                     "code": "fleet_disruption_budget_exceeded",
                     "error": "budget aspen-pool max_unavailable=1 exceeded",
                 },
@@ -916,7 +916,7 @@ class OnixDeployTests(unittest.TestCase):
                     install_signals=False,
                 )
                 self.assertEqual(rc, 1)
-                self.assertIn("disruption budget / cordon conflict", err.getvalue())
+                self.assertIn("disruption budget / pause conflict", err.getvalue())
                 # Must not have run nix build or switch, and MUST still release claim!
                 self.assertFalse(any(cmd[0] == "nix" for cmd, _ in runner.calls))
                 self.assertEqual(len(state.release_requests), 1)
@@ -1023,7 +1023,7 @@ class OnixDeployTests(unittest.TestCase):
             self.assertEqual(len(ssh_scripts_ok), 4)
             self.assertNotIn("GUARD_CONFIRM_BIN=", ssh_scripts_ok[2])
             self.assertIn("GUARD_CONFIRM_BIN=", ssh_scripts_ok[3])
-            self.assertEqual(state.uncordon_requests, ["aspen3"])
+            self.assertEqual(state.unpause_requests, ["aspen3"])
             self.assertEqual(len(state.release_requests), 1)
 
             # Dry-run includes confirm deploy-guard step
@@ -1039,7 +1039,7 @@ class OnixDeployTests(unittest.TestCase):
             self.assertEqual(rc_dry, 0)
             self.assertIn("confirm deploy-guard", out_dry.getvalue())
 
-            # Negative: --require-deploy-guard fails deploy if confirm script fails, skips uncordon, releases claim
+            # Negative: --require-deploy-guard fails deploy if confirm script fails, skips resume, releases claim
             state_fail = MockKilnState(enable_control_plane=True)
             with MockKilnServer(state_fail) as srv_fail:
                 runner_fail = FakeRunner(confirm_guard_rc=1)
@@ -1063,7 +1063,7 @@ class OnixDeployTests(unittest.TestCase):
                 )
                 self.assertEqual(rc_fail, 1)
                 self.assertIn("deploy-guard confirmation failed", err_fail.getvalue())
-                self.assertEqual(state_fail.uncordon_requests, [])
+                self.assertEqual(state_fail.unpause_requests, [])
                 self.assertEqual(len(state_fail.release_requests), 1)
 
     def test_compute_renew_interval_is_at_most_one_third_lease(self) -> None:

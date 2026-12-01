@@ -44,7 +44,7 @@ use kiln_fleet_core::renewal::{recommended_renew_after_ms, session_claims_to_ren
 use kiln_fleet_core::routes::{FleetRpcId, QueryKind};
 use kiln_fleet_core::rpc_registry::{AccessTier, FleetRpcSpec, HttpMethod, lookup_rpc};
 use kiln_fleet_core::scheduling::{
-    CordonState, DEFAULT_DRAIN_TIMEOUT_MS, FleetDisruptionBudget, MachineTaint,
+    DEFAULT_DRAIN_TIMEOUT_MS, FleetDisruptionBudget, MachineTaint, PauseState,
 };
 use kiln_fleet_core::tokens::{
     API_TOKEN_PREFIX, ApiTokenAction, ApiTokenMintSpec, ApiTokenRecord, AuthorAssociation,
@@ -1384,11 +1384,11 @@ impl Service {
             ("POST", ["machines", name, "status"]) => {
                 self.report_machine_status(machine, name, &request.body, now_ms)
             }
-            ("POST", ["machines", name, "cordon"]) => {
-                self.cordon_machine(machine, name, &request.body, now_ms)
+            ("POST", ["machines", name, "pause"]) => {
+                self.pause_machine(machine, name, &request.body, now_ms)
             }
-            ("POST", ["machines", name, "uncordon"]) => {
-                self.uncordon_machine(machine, name, &request.body, now_ms)
+            ("POST", ["machines", name, "resume"]) => {
+                self.resume_machine(machine, name, &request.body, now_ms)
             }
             ("POST", ["machines", name, "taints"]) => {
                 self.set_machine_taints(machine, name, &request.body, now_ms)
@@ -1632,7 +1632,7 @@ impl Service {
                 | [
                     "machines",
                     _,
-                    "drain" | "spec" | "status" | "cordon" | "uncordon" | "taints",
+                    "drain" | "spec" | "status" | "pause" | "resume" | "taints",
                 ]
                 | ["machines", _, "windows"]
                 | [
@@ -1888,11 +1888,11 @@ impl Service {
                     project_machine_slots(state, inventory_machine, load, herdr.is_some());
                 let drain = controls.drain_record(machine);
                 let active_attempts = active_by_machine.get(machine).cloned().unwrap_or_default();
-                let cordon = fleet_state
-                    .machine_cordons
+                let pause = fleet_state
+                    .machine_pauses
                     .get(machine)
                     .cloned()
-                    .unwrap_or(CordonState::Active);
+                    .unwrap_or(PauseState::Active);
                 let taints = fleet_state
                     .machine_taints
                     .get(machine)
@@ -1914,14 +1914,14 @@ impl Service {
                     "error": error,
                     "slots": slots,
                     "active_attempts": active_attempts,
-                    "draining": drain.is_some() || matches!(cordon, CordonState::Cordoned { .. }),
+                    "draining": drain.is_some() || matches!(pause, PauseState::Paused { .. }),
                     "drain_reason": drain.and_then(|record| record.reason.clone()),
                     "drained_at_ms": drain.map(|record| record.updated_at_ms),
                     "inventory": inventory_machine.map(project_inventory_machine),
                 });
                 if let Some(obj) = entry.as_object_mut() {
-                    if matches!(cordon, CordonState::Cordoned { .. }) {
-                        obj.insert("cordon".to_owned(), json!(cordon));
+                    if matches!(pause, PauseState::Paused { .. }) {
+                        obj.insert("pause".to_owned(), json!(pause));
                     }
                     if !taints.is_empty() {
                         obj.insert("taints".to_owned(), json!(taints));
@@ -2351,7 +2351,7 @@ impl Service {
                 "machines": machines_resp.body,
                 "drift": drift,
                 "scheduling": {
-                    "cordons": state.machine_cordons,
+                    "pauses": state.machine_pauses,
                     "taints": state.machine_taints,
                     "disruption_budgets": state.disruption_budgets,
                 },
@@ -2637,9 +2637,9 @@ impl Service {
         Ok(Response::new(200, payload))
     }
 
-    // r[impl kiln.fleet.cordon.no_schedule]
+    // r[impl kiln.fleet.pause.no_schedule]
     // r[impl kiln.fleet.fdb.admit]
-    fn cordon_machine(&self, machine: &str, name: &str, body: &[u8], now_ms: u64) -> Handled {
+    fn pause_machine(&self, machine: &str, name: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator(machine)?;
         if !machine_label(name) {
             return Err(Response::error(
@@ -2660,12 +2660,12 @@ impl Service {
         let body: Body = parse_body(body)?;
         let reason = validate_reason(Some(&body.reason))
             .map_err(|msg| Response::error(400, "fleet_body", msg))?
-            .ok_or_else(|| Response::error(400, "fleet_body", "cordon reason is required"))?;
+            .ok_or_else(|| Response::error(400, "fleet_body", "pause reason is required"))?;
         let deadline =
             now_ms.saturating_add(body.drain_timeout_ms.unwrap_or(DEFAULT_DRAIN_TIMEOUT_MS));
-        let (cordon, rv) = self
-            .open("POST /v1/machines/{name}/cordon")?
-            .fleet_cordon_machine(
+        let (pause, rv) = self
+            .open("POST /v1/machines/{name}/pause")?
+            .fleet_pause_machine(
                 name,
                 reason,
                 deadline,
@@ -2677,11 +2677,11 @@ impl Service {
             .map_err(|error| store_error(&error))?;
         Ok(Response::new(
             200,
-            json!({ "machine": name, "cordon": cordon, "rv": rv }),
+            json!({ "machine": name, "pause": pause, "rv": rv }),
         ))
     }
 
-    fn uncordon_machine(&self, machine: &str, name: &str, body: &[u8], now_ms: u64) -> Handled {
+    fn resume_machine(&self, machine: &str, name: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator(machine)?;
         if !machine_label(name) {
             return Err(Response::error(
@@ -2701,13 +2701,13 @@ impl Service {
         } else {
             parse_body(body)?
         };
-        let (cordon, rv) = self
-            .open("POST /v1/machines/{name}/uncordon")?
-            .fleet_uncordon_machine(name, body.expected_resource_version, machine, true, now_ms)
+        let (pause, rv) = self
+            .open("POST /v1/machines/{name}/resume")?
+            .fleet_resume_machine(name, body.expected_resource_version, machine, true, now_ms)
             .map_err(|error| store_error(&error))?;
         Ok(Response::new(
             200,
-            json!({ "machine": name, "cordon": cordon, "rv": rv }),
+            json!({ "machine": name, "pause": pause, "rv": rv }),
         ))
     }
 
@@ -2876,7 +2876,7 @@ impl Service {
                     machine: host.to_owned(),
                     spec: state.machine_specs.get(host).cloned(),
                     status: state.machine_statuses.get(host).cloned(),
-                    cordon: state.machine_cordons.get(host).cloned(),
+                    pause: state.machine_pauses.get(host).cloned(),
                     active_attempts,
                     system_claim_held,
                 }

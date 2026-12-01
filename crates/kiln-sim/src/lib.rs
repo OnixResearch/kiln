@@ -44,7 +44,7 @@ mod tests {
         ConditionStatus, MachineCondition, MachineConditionKind, MachineObservedStatus, MachineSpec,
     };
     use kiln_core::fleet::finalizers::{AttemptLifecyclePhase, FinalizerKey, TargetOutcome};
-    use kiln_core::fleet::scheduling::CordonState;
+    use kiln_core::fleet::scheduling::PauseState;
     use kiln_core::fleet::scope::parse_scope;
     use kiln_core::fleet::watch::{WatchEventKind, WatchResourceKind};
 
@@ -90,8 +90,8 @@ mod tests {
     -> Result<(), InvariantViolation> {
         let mut total_claims_granted = 0_u64;
         let mut total_claims_denied = 0_u64;
-        let mut total_cordons_applied = 0_u64;
-        let mut total_cordons_denied_fdb = 0_u64;
+        let mut total_pauses_applied = 0_u64;
+        let mut total_pauses_denied_fdb = 0_u64;
         let mut total_drift_transitions = 0_u64;
         let mut total_finalizers_completed = 0_u64;
         let mut total_finalizers_force_cleared = 0_u64;
@@ -108,9 +108,9 @@ mod tests {
             total_steps = total_steps.saturating_add(report.steps_executed);
             total_claims_granted = total_claims_granted.saturating_add(report.claims_granted);
             total_claims_denied = total_claims_denied.saturating_add(report.claims_denied);
-            total_cordons_applied = total_cordons_applied.saturating_add(report.cordons_applied);
-            total_cordons_denied_fdb =
-                total_cordons_denied_fdb.saturating_add(report.cordons_denied_fdb);
+            total_pauses_applied = total_pauses_applied.saturating_add(report.pauses_applied);
+            total_pauses_denied_fdb =
+                total_pauses_denied_fdb.saturating_add(report.pauses_denied_fdb);
             total_drift_transitions =
                 total_drift_transitions.saturating_add(report.drift_transitions);
             total_finalizers_completed =
@@ -123,8 +123,8 @@ mod tests {
         assert_eq!(total_steps, 10_000);
         assert!(total_claims_granted > 0, "expected granted claims");
         assert!(total_claims_denied > 0, "expected denied/conflicted claims");
-        assert!(total_cordons_applied > 0, "expected applied cordons");
-        assert!(total_cordons_denied_fdb > 0, "expected FDB cordon denials");
+        assert!(total_pauses_applied > 0, "expected applied pauses");
+        assert!(total_pauses_denied_fdb > 0, "expected FDB pause denials");
         assert!(total_drift_transitions > 0, "expected drift transitions");
         assert!(
             total_finalizers_completed > 0,
@@ -223,19 +223,19 @@ mod tests {
             Some(InvariantKind::TerminalFinalizerWithPendingKeys)
         );
 
-        // 3. Non-forced cordon violating FDB max_unavailable.
+        // 3. Non-forced pause violating FDB max_unavailable.
         let mut world = SimWorld::new(&config);
-        world.cordons.insert(
+        world.pauses.insert(
             String::from("aspen1"),
-            CordonState::Cordoned {
+            PauseState::Paused {
                 reason: String::from("bypass-1"),
                 since_ms: world.now_ms,
                 drain_deadline_ms: world.now_ms + 60_000,
             },
         );
-        world.cordons.insert(
+        world.pauses.insert(
             String::from("aspen2"),
-            CordonState::Cordoned {
+            PauseState::Paused {
                 reason: String::from("bypass-2"),
                 since_ms: world.now_ms,
                 drain_deadline_ms: world.now_ms + 60_000,

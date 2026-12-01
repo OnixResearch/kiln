@@ -464,7 +464,9 @@ pub fn run_with_options(path: &Path, options: &Options) -> Result<(), String> {
                             engine.set_fleet_claims_snapshot(snapshot);
                         }
                         let notifications = engine.poll().map_err(|_| ())?;
-                        review_ref.advance_queue(&mut *engine, now).map_err(|_| ())?;
+                        review_ref
+                            .advance_queue(&mut *engine, now)
+                            .map_err(|_| ())?;
                         notifications
                     };
                     hub_ref.wake_watcher();
@@ -2039,14 +2041,14 @@ fn route(
                     ),
                 }
             }
-            Ok(crate::cockpit::CockpitAction::CordonMachine { machine, cordon }) => {
-                let (path, payload) = if cordon {
+            Ok(crate::cockpit::CockpitAction::PauseMachine { machine, pause }) => {
+                let (path, payload) = if pause {
                     (
-                        format!("/v1/machines/{machine}/cordon"),
-                        serde_json::json!({ "reason": "cockpit operator cordon" }).to_string(),
+                        format!("/v1/machines/{machine}/pause"),
+                        serde_json::json!({ "reason": "cockpit operator pause" }).to_string(),
                     )
                 } else {
-                    (format!("/v1/machines/{machine}/uncordon"), "{}".to_owned())
+                    (format!("/v1/machines/{machine}/resume"), "{}".to_owned())
                 };
                 match context
                     .fleet
@@ -2057,12 +2059,12 @@ fn route(
                     }
                     Some(Ok(reply)) if reply.status == 409 => render_cockpit_page(
                         context,
-                        Some("Cordon/uncordon refused (409 disruption budget or degraded host)"),
+                        Some("Pause/resume refused (409 disruption budget or degraded host)"),
                         None,
                     ),
                     _ => render_cockpit_page(
                         context,
-                        Some("Fleet coordinator rejected cordon update"),
+                        Some("Fleet coordinator rejected pause update"),
                         None,
                     ),
                 }
@@ -2126,10 +2128,9 @@ fn route(
                     None => serde_json::json!({ "actor": actor }),
                 }
                 .to_string();
-                match context
-                    .fleet
-                    .map(|client| client.call("POST", "/v1/merge-train/pause", Some(body.as_bytes())))
-                {
+                match context.fleet.map(|client| {
+                    client.call("POST", "/v1/merge-train/pause", Some(body.as_bytes()))
+                }) {
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit()
                     }
@@ -2141,9 +2142,8 @@ fn route(
                 }
             }
             Ok(crate::cockpit::CockpitAction::MergeTrainResume) => {
-                let body =
-                    serde_json::json!({ "actor": cockpit_merge_train_actor(&principal) })
-                        .to_string();
+                let body = serde_json::json!({ "actor": cockpit_merge_train_actor(&principal) })
+                    .to_string();
                 match context.fleet.map(|client| {
                     client.call("POST", "/v1/merge-train/resume", Some(body.as_bytes()))
                 }) {
@@ -2158,13 +2158,11 @@ fn route(
                 }
             }
             Ok(crate::cockpit::CockpitAction::MergeTrainFlush) => {
-                let body =
-                    serde_json::json!({ "actor": cockpit_merge_train_actor(&principal) })
-                        .to_string();
-                match context
-                    .fleet
-                    .map(|client| client.call("POST", "/v1/merge-train/flush", Some(body.as_bytes())))
-                {
+                let body = serde_json::json!({ "actor": cockpit_merge_train_actor(&principal) })
+                    .to_string();
+                match context.fleet.map(|client| {
+                    client.call("POST", "/v1/merge-train/flush", Some(body.as_bytes()))
+                }) {
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit()
                     }

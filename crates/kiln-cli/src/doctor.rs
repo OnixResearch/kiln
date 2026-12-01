@@ -19,7 +19,7 @@ usage: kiln doctor [--config PATH] [--fleet-url URL] [--json]
 
 options:
   --config PATH     path to kiln.json (kiln.factory-workspace.v1) to validate
-  --fleet-url URL   optional live kiln-fleet URL to check drift, cordons & finalizers
+  --fleet-url URL   optional live kiln-fleet URL to check drift, pauses & finalizers
   --json            emit machine-readable JSON report on stdout
   --help, -h        print this text";
 
@@ -374,7 +374,7 @@ pub fn run(arguments: impl Iterator<Item = String>) -> i32 {
 }
 
 /// Purely evaluate a live [`kiln_ui_core::fleet_snapshot::CockpitSnapshot`]
-/// into structured Fleet health, drift, cordon, and finalizer diagnostic checks.
+/// into structured Fleet health, drift, pause, and finalizer diagnostic checks.
 #[must_use]
 pub fn evaluate_fleet_snapshot_checks(
     snap: &kiln_ui_core::fleet_snapshot::CockpitSnapshot,
@@ -409,11 +409,11 @@ pub fn evaluate_fleet_snapshot_checks(
             }),
             _ => {}
         }
-        if let Some(reason) = &m.cordon_reason {
+        if let Some(reason) = &m.pause_reason {
             checks.push(DoctorCheck {
-                name: format!("fleet.cordon.{}", m.name),
+                name: format!("fleet.pause.{}", m.name),
                 severity: CheckSeverity::Warning,
-                detail: format!("cordoned ({reason})"),
+                detail: format!("paused ({reason})"),
             });
         }
     }
@@ -426,7 +426,10 @@ pub fn evaluate_fleet_snapshot_checks(
         checks.push(DoctorCheck {
             name: "fleet.finalizers".to_owned(),
             severity: CheckSeverity::Error,
-            detail: format!("{} stuck finalizer(s) require operator attention", stuck.len()),
+            detail: format!(
+                "{} stuck finalizer(s) require operator attention",
+                stuck.len()
+            ),
         });
     } else {
         let terminating = snap
@@ -837,7 +840,7 @@ mod tests {
                 name: "aspen1".into(),
                 health: "available".into(),
                 drift_state: Some("degraded".into()),
-                cordon_reason: Some("deploy".into()),
+                pause_reason: Some("deploy".into()),
                 ..MachineSnapshot::default()
             }],
             finalizers: vec![FinalizerSnapshot {
@@ -851,8 +854,23 @@ mod tests {
         };
         let bad_report = evaluate_report(evaluate_fleet_snapshot_checks(&unhealthy));
         assert!(!bad_report.ok);
-        assert!(bad_report.checks.iter().any(|c| c.name == "fleet.drift.aspen1" && c.severity == CheckSeverity::Error));
-        assert!(bad_report.checks.iter().any(|c| c.name == "fleet.cordon.aspen1" && c.severity == CheckSeverity::Warning));
-        assert!(bad_report.checks.iter().any(|c| c.name == "fleet.finalizers" && c.severity == CheckSeverity::Error));
+        assert!(
+            bad_report
+                .checks
+                .iter()
+                .any(|c| c.name == "fleet.drift.aspen1" && c.severity == CheckSeverity::Error)
+        );
+        assert!(
+            bad_report
+                .checks
+                .iter()
+                .any(|c| c.name == "fleet.pause.aspen1" && c.severity == CheckSeverity::Warning)
+        );
+        assert!(
+            bad_report
+                .checks
+                .iter()
+                .any(|c| c.name == "fleet.finalizers" && c.severity == CheckSeverity::Error)
+        );
     }
 }

@@ -825,7 +825,7 @@ impl McpServer {
             "kiln_disruption_budgets" => ("GET", "/v1/disruption-budgets".to_owned(), None),
             "kiln_finalizers" => ("GET", "/v1/finalizers".to_owned(), None),
             "kiln_reconcile_plan" => ("GET", "/v1/reconcile/plan".to_owned(), None),
-            "kiln_cordon" => {
+            "kiln_machine_pause" => {
                 let host = valid_machine_label(&text("machine")?)?;
                 let mut body = json!({ "reason": text("reason")? });
                 if arguments.get("force").and_then(Value::as_bool) == Some(true)
@@ -833,9 +833,9 @@ impl McpServer {
                 {
                     object.insert("force".into(), json!(true));
                 }
-                ("POST", format!("/v1/machines/{host}/cordon"), Some(body))
+                ("POST", format!("/v1/machines/{host}/pause"), Some(body))
             }
-            "kiln_uncordon" => {
+            "kiln_machine_resume" => {
                 let host = valid_machine_label(&text("machine")?)?;
                 let force = arguments.get("force").and_then(Value::as_bool) == Some(true);
                 let body = if force {
@@ -843,7 +843,7 @@ impl McpServer {
                 } else {
                     json!({})
                 };
-                ("POST", format!("/v1/machines/{host}/uncordon"), Some(body))
+                ("POST", format!("/v1/machines/{host}/resume"), Some(body))
             }
             "kiln_id_token" => {
                 let mut body = json!({
@@ -1814,13 +1814,13 @@ fn tools() -> Value {
             "inputSchema": empty,
         },
         {
-            "name": "kiln_cordon",
-            "description": format!("Cordon a machine to block new work placement while honoring Fleet Disruption Budgets (POST /v1/machines/{{host}}/cordon). {UNTRUSTED}"),
+            "name": "kiln_machine_pause",
+            "description": format!("Pause a machine to block new work placement while honoring Fleet Disruption Budgets (POST /v1/machines/{{host}}/pause). {UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "machine": { "type": "string", "description": "Machine label" },
-                    "reason": { "type": "string", "description": "Why the machine is cordoned" },
+                    "reason": { "type": "string", "description": "Why the machine is paused" },
                     "force": { "type": "boolean" },
                 },
                 "required": ["machine", "reason"],
@@ -1828,8 +1828,8 @@ fn tools() -> Value {
             },
         },
         {
-            "name": "kiln_uncordon",
-            "description": format!("Clear a machine cordon and resume scheduling (POST /v1/machines/{{host}}/uncordon). Refuses degraded machines unless force=true. {UNTRUSTED}"),
+            "name": "kiln_machine_resume",
+            "description": format!("Clear a machine pause and resume scheduling (POST /v1/machines/{{host}}/resume). Refuses degraded machines unless force=true. {UNTRUSTED}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1842,7 +1842,7 @@ fn tools() -> Value {
         },
         {
             "name": "kiln_reconcile_plan",
-            "description": format!("Compute a read-only dry-run fleet drift and finalizer reconciliation plan without mutating claims, cordons, or machine state (GET /v1/reconcile/plan). {UNTRUSTED}"),
+            "description": format!("Compute a read-only dry-run fleet drift and finalizer reconciliation plan without mutating claims, pauses, or machine state (GET /v1/reconcile/plan). {UNTRUSTED}"),
             "inputSchema": empty,
         },
     ]) {

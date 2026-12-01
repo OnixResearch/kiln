@@ -620,9 +620,7 @@ fn admitted(work: AdmittedSelectedWork) -> SelectedWorkObservation {
     }
 }
 
-fn member(
-    stage: crate::campaign::MemberStage,
-) -> crate::campaign::MemberObservation {
+fn member(stage: crate::campaign::MemberStage) -> crate::campaign::MemberObservation {
     use crate::campaign::{EnumerationState, Freshness, MemberObservation};
     MemberObservation {
         member: "change/t1".into(),

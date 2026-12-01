@@ -9,7 +9,7 @@ use kiln_core::fleet::drift::{
     MachineObservedStatus, MachineSpec, classify_machine_drift,
 };
 use kiln_core::fleet::finalizers::{AttemptLifecyclePhase, FinalizerState};
-use kiln_core::fleet::scheduling::{CordonState, FleetDisruptionBudget, MachineTaint};
+use kiln_core::fleet::scheduling::{FleetDisruptionBudget, MachineTaint, PauseState};
 use kiln_core::fleet::scope::overlaps;
 use kiln_core::fleet::watch::WatchRing;
 use serde::{Deserialize, Serialize};
@@ -112,7 +112,7 @@ pub struct SimWorld {
     pub claims: FleetClaimRegistry,
     pub specs: BTreeMap<String, MachineSpec>,
     pub observed: BTreeMap<String, MachineObservedStatus>,
-    pub cordons: BTreeMap<String, CordonState>,
+    pub pauses: BTreeMap<String, PauseState>,
     pub taints: BTreeMap<String, Vec<MachineTaint>>,
     pub budgets: Vec<FleetDisruptionBudget>,
     pub finalizers: BTreeMap<String, FinalizerState>,
@@ -123,8 +123,8 @@ pub struct SimWorld {
     pub steps_executed: usize,
     pub claims_granted: u64,
     pub claims_denied: u64,
-    pub cordons_applied: u64,
-    pub cordons_denied_fdb: u64,
+    pub pauses_applied: u64,
+    pub pauses_denied_fdb: u64,
     pub drift_transitions: u64,
     pub finalizers_completed: u64,
     pub finalizers_force_cleared: u64,
@@ -133,7 +133,7 @@ pub struct SimWorld {
     pub invariants_checked: u64,
     pub last_spec_generations: BTreeMap<String, u64>,
     pub last_watch_head_rv: u64,
-    pub forced_cordons: BTreeSet<String>,
+    pub forced_pauses: BTreeSet<String>,
     pub last_drift_states: BTreeMap<String, MachineDriftState>,
     pub fast_follower_cursor_rv: u64,
     pub slow_follower_cursor_rv: u64,
@@ -143,9 +143,9 @@ impl SimWorld {
     /// Construct a fresh deterministic simulation world from `config`.
     #[must_use]
     pub fn new(config: &SimConfig) -> Self {
-        let mut cordons = BTreeMap::new();
+        let mut pauses = BTreeMap::new();
         for host in &config.hosts {
-            cordons.insert(host.clone(), CordonState::Active);
+            pauses.insert(host.clone(), PauseState::Active);
         }
 
         let budgets = if config.hosts.is_empty() {
@@ -162,7 +162,7 @@ impl SimWorld {
             claims: FleetClaimRegistry::default(),
             specs: BTreeMap::new(),
             observed: BTreeMap::new(),
-            cordons,
+            pauses,
             taints: BTreeMap::new(),
             budgets,
             finalizers: BTreeMap::new(),
@@ -173,8 +173,8 @@ impl SimWorld {
             steps_executed: 0,
             claims_granted: 0,
             claims_denied: 0,
-            cordons_applied: 0,
-            cordons_denied_fdb: 0,
+            pauses_applied: 0,
+            pauses_denied_fdb: 0,
             drift_transitions: 0,
             finalizers_completed: 0,
             finalizers_force_cleared: 0,
@@ -183,7 +183,7 @@ impl SimWorld {
             invariants_checked: 0,
             last_spec_generations: BTreeMap::new(),
             last_watch_head_rv: 0,
-            forced_cordons: BTreeSet::new(),
+            forced_pauses: BTreeSet::new(),
             last_drift_states: BTreeMap::new(),
             fast_follower_cursor_rv: 0,
             slow_follower_cursor_rv: 0,
@@ -198,8 +198,8 @@ impl SimWorld {
             steps_executed: self.steps_executed,
             claims_granted: self.claims_granted,
             claims_denied: self.claims_denied,
-            cordons_applied: self.cordons_applied,
-            cordons_denied_fdb: self.cordons_denied_fdb,
+            pauses_applied: self.pauses_applied,
+            pauses_denied_fdb: self.pauses_denied_fdb,
             drift_transitions: self.drift_transitions,
             finalizers_completed: self.finalizers_completed,
             finalizers_force_cleared: self.finalizers_force_cleared,
@@ -217,8 +217,8 @@ pub struct SimReport {
     pub steps_executed: usize,
     pub claims_granted: u64,
     pub claims_denied: u64,
-    pub cordons_applied: u64,
-    pub cordons_denied_fdb: u64,
+    pub pauses_applied: u64,
+    pub pauses_denied_fdb: u64,
     pub drift_transitions: u64,
     pub finalizers_completed: u64,
     pub finalizers_force_cleared: u64,
@@ -379,29 +379,29 @@ pub fn check_invariants(world: &SimWorld) -> Result<(), InvariantViolation> {
         }
     }
 
-    // 4. No non-forced cordon ever violates the active `FleetDisruptionBudget`.
+    // 4. No non-forced pause ever violates the active `FleetDisruptionBudget`.
     for budget in &world.budgets {
         let mut seen = BTreeSet::new();
-        let mut non_forced_cordoned = Vec::new();
+        let mut non_forced_paused = Vec::new();
         for host in &budget.hosts {
             if !seen.insert(host.as_str()) {
                 continue;
             }
-            let is_cordoned = matches!(world.cordons.get(host), Some(CordonState::Cordoned { .. }));
-            let is_forced = world.forced_cordons.contains(host.as_str());
-            if is_cordoned && !is_forced {
-                non_forced_cordoned.push(host.clone());
+            let is_paused = matches!(world.pauses.get(host), Some(PauseState::Paused { .. }));
+            let is_forced = world.forced_pauses.contains(host.as_str());
+            if is_paused && !is_forced {
+                non_forced_paused.push(host.clone());
             }
         }
-        if non_forced_cordoned.len() > budget.max_unavailable {
+        if non_forced_paused.len() > budget.max_unavailable {
             return Err(violation(
                 world,
                 InvariantKind::DisruptionBudgetViolated,
                 format!(
-                    "budget '{}' exceeded: {} non-forced cordoned hosts ({:?}) > max_unavailable {}",
+                    "budget '{}' exceeded: {} non-forced paused hosts ({:?}) > max_unavailable {}",
                     budget.name,
-                    non_forced_cordoned.len(),
-                    non_forced_cordoned,
+                    non_forced_paused.len(),
+                    non_forced_paused,
                     budget.max_unavailable
                 ),
             ));
@@ -492,8 +492,8 @@ pub fn compute_world_digest_hex(world: &SimWorld) -> String {
     hasher.update(&world.now_ms.to_le_bytes());
     hasher.update(&world.claims_granted.to_le_bytes());
     hasher.update(&world.claims_denied.to_le_bytes());
-    hasher.update(&world.cordons_applied.to_le_bytes());
-    hasher.update(&world.cordons_denied_fdb.to_le_bytes());
+    hasher.update(&world.pauses_applied.to_le_bytes());
+    hasher.update(&world.pauses_denied_fdb.to_le_bytes());
     hasher.update(&world.drift_transitions.to_le_bytes());
     hasher.update(&world.finalizers_completed.to_le_bytes());
     hasher.update(&world.finalizers_force_cleared.to_le_bytes());
@@ -504,12 +504,12 @@ pub fn compute_world_digest_hex(world: &SimWorld) -> String {
     hash_json(&mut hasher, &world.claims);
     hash_json(&mut hasher, &world.specs);
     hash_json(&mut hasher, &world.observed);
-    hash_json(&mut hasher, &world.cordons);
+    hash_json(&mut hasher, &world.pauses);
     hash_json(&mut hasher, &world.taints);
     hash_json(&mut hasher, &world.budgets);
     hash_json(&mut hasher, &world.finalizers);
     hash_json(&mut hasher, &world.watch);
-    hash_json(&mut hasher, &world.forced_cordons);
+    hash_json(&mut hasher, &world.forced_pauses);
 
     hasher.finalize().to_hex().to_string()
 }

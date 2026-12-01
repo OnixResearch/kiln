@@ -20,7 +20,7 @@ fn context_with_budget() -> AdmissionContext {
 fn admits_valid_operator_mutation_with_matching_cas() {
     let ctx = context_with_budget();
     let req = AdmissionRequest {
-        kind: AdmissionMutationKind::MachineCordon,
+        kind: AdmissionMutationKind::MachinePause,
         actor: String::from("britton-desktop"),
         expected_resource_version: Some(42),
         require_operator: true,
@@ -58,12 +58,12 @@ fn rejects_stale_cas_with_409_and_current_rv() {
 }
 
 #[test]
-fn rejects_disruption_budget_breach_and_non_operator_and_degraded_uncordon() {
+fn rejects_disruption_budget_breach_and_non_operator_and_degraded_resume() {
     let ctx = context_with_budget();
 
     // FDB breach: aspen1 already unavailable, max_unavailable=1, disrupting aspen3 denied.
     let fdb_req = AdmissionRequest {
-        kind: AdmissionMutationKind::MachineCordon,
+        kind: AdmissionMutationKind::MachinePause,
         actor: String::from("britton-desktop"),
         expected_resource_version: None,
         require_operator: true,
@@ -79,7 +79,7 @@ fn rejects_disruption_budget_breach_and_non_operator_and_degraded_uncordon() {
 
     // Non-operator denied 403.
     let auth_req = AdmissionRequest {
-        kind: AdmissionMutationKind::MachineCordon,
+        kind: AdmissionMutationKind::MachinePause,
         actor: String::from("aspen3"),
         expected_resource_version: None,
         require_operator: true,
@@ -93,9 +93,9 @@ fn rejects_disruption_budget_breach_and_non_operator_and_degraded_uncordon() {
     assert_eq!(err.code, "fleet_operator_required");
     assert_eq!(err.http_status, 403);
 
-    // Uncordon on degraded machine denied 409.
+    // Resume on degraded machine denied 409.
     let degraded_req = AdmissionRequest {
-        kind: AdmissionMutationKind::MachineUncordon,
+        kind: AdmissionMutationKind::MachineResume,
         actor: String::from("britton-desktop"),
         expected_resource_version: None,
         require_operator: true,
@@ -150,7 +150,7 @@ fn replay_input(
 fn replay_evaluation_accepts_first_seen_detects_exact_replay_and_rejects_conflicts() {
     // 1. First-seen request is admitted and emits a reserve-before-effect CAS creation command.
     let first_req = replay_input(
-        AdmissionMutationKind::MachineCordon,
+        AdmissionMutationKind::MachinePause,
         br#"{"machine":"aspen1","reason":"maintenance"}"#,
         "att-1",
         replay_ledger_core::SlotObservation::Empty,
@@ -175,7 +175,7 @@ fn replay_evaluation_accepts_first_seen_detects_exact_replay_and_rejects_conflic
 
     // 2. While reserved (in-flight), another request on the same scope is refused 409.
     let in_flight_req = replay_input(
-        AdmissionMutationKind::MachineCordon,
+        AdmissionMutationKind::MachinePause,
         br#"{"machine":"aspen1","reason":"maintenance"}"#,
         "att-2",
         replay_ledger_core::SlotObservation::Present(reserved_record),
@@ -194,7 +194,7 @@ fn replay_evaluation_accepts_first_seen_detects_exact_replay_and_rejects_conflic
     let committed_record = commit_cmd.replacement();
 
     let exact_replay_req = replay_input(
-        AdmissionMutationKind::MachineCordon,
+        AdmissionMutationKind::MachinePause,
         br#"{"machine":"aspen1","reason":"maintenance"}"#,
         "att-3",
         replay_ledger_core::SlotObservation::Present(committed_record),
@@ -208,7 +208,7 @@ fn replay_evaluation_accepts_first_seen_detects_exact_replay_and_rejects_conflic
 
     // 4. Conflicting payload reusing the same nonce is rejected 409 before effects.
     let conflict_req = replay_input(
-        AdmissionMutationKind::MachineCordon,
+        AdmissionMutationKind::MachinePause,
         br#"{"machine":"aspen3","reason":"different-target"}"#,
         "att-4",
         replay_ledger_core::SlotObservation::Present(committed_record),
@@ -221,7 +221,7 @@ fn replay_evaluation_accepts_first_seen_detects_exact_replay_and_rejects_conflic
 
     // 5. Unavailable ledger observation and generation=0 both fail closed.
     let unavailable_req = replay_input(
-        AdmissionMutationKind::MachineCordon,
+        AdmissionMutationKind::MachinePause,
         br#"{"machine":"aspen1","reason":"maintenance"}"#,
         "att-5",
         replay_ledger_core::SlotObservation::Unavailable,

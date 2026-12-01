@@ -17,9 +17,8 @@ use kiln_core::implementation::grant::{
     RootGrantRequest,
 };
 use kiln_core::implementation::{
-    DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, FailureClass,
-    ImplementationAttempt, ImplementationDispatchPlan, ImplementationWork, SupersessionRule,
-    WorkspaceIsolation,
+    DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, FailureClass, ImplementationAttempt,
+    ImplementationDispatchPlan, ImplementationWork, SupersessionRule, WorkspaceIsolation,
 };
 use kiln_core::operations::{FairnessStrategy, TenantUsage, UsageValue};
 use kiln_core::types::{Alias, ContentId, ExternalRef, ProviderProfileId};
@@ -28,9 +27,7 @@ use kiln_implementer::admission::{AdmissionCommand as Cmd, AdmissionResult as Re
 use kiln_implementer::authority_state::{
     AuthorityStateStore as _, SqliteAuthorityState, SqliteRevocationView, authority_state_path,
 };
-use kiln_implementer::grant_issuance::{
-    GrantIssuanceAction, GrantRef, explain_work_admission,
-};
+use kiln_implementer::grant_issuance::{GrantIssuanceAction, GrantRef, explain_work_admission};
 use rusqlite::Connection;
 use ucan::ProofReference;
 
@@ -77,7 +74,10 @@ fn open_local(db: &Path) -> Implementer {
     ))
 }
 
-fn setup_work_and_claim(i: &mut Implementer, name: &str) -> (ImplementationWork, ImplementationAttempt) {
+fn setup_work_and_claim(
+    i: &mut Implementer,
+    name: &str,
+) -> (ImplementationWork, ImplementationAttempt) {
     let mut w = work(name);
     w.base = Some(ok(ExternalRef::new("git", "commit", &"b".repeat(40))));
     let policy = AdmissionPolicy {
@@ -341,7 +341,12 @@ fn durable_grant_issuance_and_crash_recovery_survive_sqlite_reopen() {
         Res::GrantsReconciled { actions } => actions,
         other => unreachable!("{other:?}"),
     };
-    assert_eq!(actions, vec![GrantIssuanceAction::Issue { intent: intent.clone() }]);
+    assert_eq!(
+        actions,
+        vec![GrantIssuanceAction::Issue {
+            intent: intent.clone()
+        }]
+    );
 
     // Now issue the grant under that exact intent.
     let binding = match ok(i.admission_apply(
@@ -451,7 +456,10 @@ fn concurrent_child_budget_cap_enforces_exhaustion_release_and_non_escalation() 
         },
         NOW,
     ));
-    assert!(escalation_err.contains("role_escalation"), "{escalation_err}");
+    assert!(
+        escalation_err.contains("role_escalation"),
+        "{escalation_err}"
+    );
 
     // Budget conflict (claiming child c1 from a foreign parent budget) is refused.
     let foreign_budget_err = err(i.admission_apply(
@@ -471,7 +479,10 @@ fn concurrent_child_budget_cap_enforces_exhaustion_release_and_non_escalation() 
         },
         NOW,
     ));
-    assert!(foreign_budget_err.contains("budget_unbound"), "{foreign_budget_err}");
+    assert!(
+        foreign_budget_err.contains("budget_unbound"),
+        "{foreign_budget_err}"
+    );
 
     // Admit and issue 2 concurrent children (cap = 2).
     let child1 = match ok(i.admission_apply(
@@ -614,7 +625,8 @@ fn parent_revocation_cascades_across_restart_and_blocks_verified_authority() {
         Res::GrantIntended { intent } => intent,
         other => unreachable!("{other:?}"),
     };
-    let root_proof = test_support::token_ref(fixture.grant(kiln_core::implementation::grant::GrantRole::Coding));
+    let root_proof =
+        test_support::token_ref(fixture.grant(kiln_core::implementation::grant::GrantRole::Coding));
     ok(i.admission_apply(
         Cmd::RecordIssuedGrant {
             intent: root_intent.clone(),
@@ -690,8 +702,10 @@ fn parent_revocation_cascades_across_restart_and_blocks_verified_authority() {
 
     // Both parent and issued child are durably revoked in SqliteRevocationView!
     let auth_path = ok(authority_state_path(&db));
-    let feed_key = kiln_implementer::authority_state::revocation_feed_key(&dir.path().join("revocations.json"))
-        .unwrap_or_else(|e| unreachable!("{e}"));
+    let feed_key = kiln_implementer::authority_state::revocation_feed_key(
+        &dir.path().join("revocations.json"),
+    )
+    .unwrap_or_else(|e| unreachable!("{e}"));
     let rev_view = ok(SqliteRevocationView::open(&auth_path, feed_key, MAX_AGE_MS));
     assert_eq!(
         ok(rev_view.is_revoked(&ProofReference::new(root_proof.to_vec()), NOW + 2_000)),
@@ -733,7 +747,10 @@ fn parent_revocation_cascades_across_restart_and_blocks_verified_authority() {
         ))
         .contains("revoked or fenced")
     );
-    assert!(i.renew(&attempt.identity, attempt.fence, NOW + 2_000, LEASE_MS).is_err());
+    assert!(
+        i.renew(&attempt.identity, attempt.fence, NOW + 2_000, LEASE_MS)
+            .is_err()
+    );
     assert!(
         i.admission_apply(
             Cmd::Request {
@@ -850,8 +867,14 @@ fn unknown_termination_holds_capacity_and_revokes_grant_until_independently_reco
     let auth_path = ok(authority_state_path(&db));
     let auth_state = ok(SqliteAuthorityState::open(&auth_path));
     let gs = ok(auth_state.load_grant_issuance_state());
-    assert_eq!(gs.lifecycle_phase(&root_intent), GrantLifecyclePhase::UnknownFenced);
-    assert_eq!(gs.lifecycle_phase(&child_intent), GrantLifecyclePhase::UnknownFenced);
+    assert_eq!(
+        gs.lifecycle_phase(&root_intent),
+        GrantLifecyclePhase::UnknownFenced
+    );
+    assert_eq!(
+        gs.lifecycle_phase(&child_intent),
+        GrantLifecyclePhase::UnknownFenced
+    );
     assert!(gs.is_revoked(&proof_ref(30)));
     assert!(gs.is_revoked(&proof_ref(31)));
     assert_eq!(
@@ -889,7 +912,10 @@ fn unknown_termination_holds_capacity_and_revokes_grant_until_independently_reco
 
     // Conflicting second termination fails closed.
     let term_b = ok(ExternalRef::new("lattice", "termination", "run-1-other"));
-    assert!(i.reconcile_unknown(&attempt.identity, attempt.fence, &term_b).is_err());
+    assert!(
+        i.reconcile_unknown(&attempt.identity, attempt.fence, &term_b)
+            .is_err()
+    );
 
     // After resolution, UnknownResolved keeps proofs revoked AND releases the held child slot!
     let gs_after = ok(auth_state.load_grant_issuance_state());
@@ -1034,7 +1060,13 @@ fn redacted_admission_explanation_exposes_denial_and_lineage_without_secrets_or_
 
     // Read via open_read_only to verify read-only #60 observation safety.
     let mut reader = ok(Implementer::open_read_only(&db, enrollment()));
-    let explained = ok(explain_work_admission(&mut reader, &work_id, NOW + 300, AUTH_GEN, 2));
+    let explained = ok(explain_work_admission(
+        &mut reader,
+        &work_id,
+        NOW + 300,
+        AUTH_GEN,
+        2,
+    ));
     assert_eq!(
         explained.grant_authority.phase,
         GrantLifecyclePhase::Revoked
@@ -1050,10 +1082,7 @@ fn redacted_admission_explanation_exposes_denial_and_lineage_without_secrets_or_
             .any(|d| d.reason == "role_escalation")
     );
     assert_eq!(
-        explained
-            .admission
-            .as_ref()
-            .map(|a| a.reason),
+        explained.admission.as_ref().map(|a| a.reason),
         Some(AdmissionReason::Denied)
     );
 

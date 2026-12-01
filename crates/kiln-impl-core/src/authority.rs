@@ -23,10 +23,10 @@ use serde::{Deserialize, Serialize};
 use crate::types::{ContentId, CoreResult, Diagnostic};
 
 pub use kiln_ci_core::authority_types::{
-    AUTHORITY_DIGEST_BYTES, AUTHORITY_NONCE_BYTES, AUTHORITY_SIGNATURE_BYTES,
-    AttemptCurrentness, AuthorityCredential, AuthorityProfile, AuthorityProvenance,
-    AuthoritySessionId, MAX_AUTHORITY_FIELD_BYTES, MAX_AUTHORITY_REFERENCE_BYTES,
-    MAX_AUTHORITY_TOKEN_BYTES, ProtectedOperation, valid_authority_text,
+    AUTHORITY_DIGEST_BYTES, AUTHORITY_NONCE_BYTES, AUTHORITY_SIGNATURE_BYTES, AttemptCurrentness,
+    AuthorityCredential, AuthorityProfile, AuthorityProvenance, AuthoritySessionId,
+    MAX_AUTHORITY_FIELD_BYTES, MAX_AUTHORITY_REFERENCE_BYTES, MAX_AUTHORITY_TOKEN_BYTES,
+    ProtectedOperation, valid_authority_text,
 };
 
 pub const IMPLEMENTATION_AUTHORITY_SCHEMA: &str = "kiln.implementation-authority-coverage.v2";

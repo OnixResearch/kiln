@@ -68,7 +68,7 @@ fn in_sync_host(machine: &str, rev: &str, generation: u64) -> HostReconcileInput
             NOW_MS,
             vec![ready_condition(generation)],
         )),
-        cordon: None,
+        pause: None,
         active_attempts: 0,
         system_claim_held: false,
     }
@@ -85,14 +85,14 @@ fn drifted_host(machine: &str, target_rev: &str, generation: u64) -> HostReconci
             NOW_MS,
             vec![ready_condition(generation.saturating_sub(1))],
         )),
-        cordon: None,
+        pause: None,
         active_attempts: 0,
         system_claim_held: false,
     }
 }
 
-fn cordoned(reason: &str) -> CordonState {
-    CordonState::Cordoned {
+fn paused(reason: &str) -> PauseState {
+    PauseState::Paused {
         reason: reason.to_string(),
         since_ms: NOW_MS.saturating_sub(10_000),
         drain_deadline_ms: NOW_MS.saturating_add(290_000),
@@ -140,20 +140,20 @@ fn single_drifted_host_progresses_through_ordered_wave_phases() {
         }]
     );
 
-    // Phase 2: CordonHost once claim is held (even if CordonState::Active is explicitly present).
+    // Phase 2: PauseHost once claim is held (even if PauseState::Active is explicitly present).
     host.system_claim_held = true;
-    host.cordon = Some(CordonState::Active);
+    host.pause = Some(PauseState::Active);
     let plan2 = plan_drift_reconcile(core::slice::from_ref(&host), &budgets, &policy, NOW_MS);
     assert_eq!(
         plan2.actions,
-        vec![DriftReconcileAction::CordonHost {
+        vec![DriftReconcileAction::PauseHost {
             machine: "aspen1".to_string(),
             reason: "rolling-deploy: rev-new".to_string(),
         }]
     );
 
     // Phase 3: WaitDrain while active_attempts > 0.
-    host.cordon = Some(cordoned("rolling-deploy: rev-new"));
+    host.pause = Some(paused("rolling-deploy: rev-new"));
     host.active_attempts = 2;
     let plan3 = plan_drift_reconcile(core::slice::from_ref(&host), &budgets, &policy, NOW_MS);
     assert_eq!(
@@ -177,7 +177,7 @@ fn single_drifted_host_progresses_through_ordered_wave_phases() {
         }]
     );
 
-    // Phase 5: UncordonHost once observed status confirms InSync.
+    // Phase 5: ResumeHost once observed status confirms InSync.
     host.status = Some(status(
         "aspen1",
         Some("rev-new"),
@@ -188,7 +188,7 @@ fn single_drifted_host_progresses_through_ordered_wave_phases() {
     let plan5 = plan_drift_reconcile(core::slice::from_ref(&host), &budgets, &policy, NOW_MS);
     assert_eq!(
         plan5.actions,
-        vec![DriftReconcileAction::UncordonHost {
+        vec![DriftReconcileAction::ResumeHost {
             machine: "aspen1".to_string(),
             reason: "rollout-complete".to_string(),
         }]
@@ -222,10 +222,10 @@ fn multiple_drifted_hosts_respect_max_concurrent_rollouts_in_alphabetical_order(
         }]
     );
 
-    // When beta is already rolling (claim held + cordoned), only beta advances; alpha does not start.
+    // When beta is already rolling (claim held + paused), only beta advances; alpha does not start.
     let mut active_beta = drifted_host("beta", "rev-2", 2);
     active_beta.system_claim_held = true;
-    active_beta.cordon = Some(cordoned("rolling-deploy: rev-2"));
+    active_beta.pause = Some(paused("rolling-deploy: rev-2"));
     let hosts_with_active = vec![
         drifted_host("alpha", "rev-2", 2),
         active_beta,
@@ -246,10 +246,10 @@ fn multiple_drifted_hosts_respect_max_concurrent_rollouts_in_alphabetical_order(
 // r[verify kiln.fleet.reconcile.halt_on_degraded]
 // r[verify kiln.fleet.reconcile.degraded_halts]
 #[test]
-fn degraded_host_halts_rollout_and_blocks_all_deploys_and_uncordons() {
-    let mut cordoned_in_sync = in_sync_host("aspen1", "rev-2", 3);
-    cordoned_in_sync.cordon = Some(cordoned("rolling-deploy"));
-    cordoned_in_sync.system_claim_held = true;
+fn degraded_host_halts_rollout_and_blocks_all_deploys_and_resumes() {
+    let mut paused_in_sync = in_sync_host("aspen1", "rev-2", 3);
+    paused_in_sync.pause = Some(paused("rolling-deploy"));
+    paused_in_sync.system_claim_held = true;
 
     let mut degraded = in_sync_host("aspen3", "rev-2", 3);
     degraded.status = Some(status(
@@ -266,7 +266,7 @@ fn degraded_host_halts_rollout_and_blocks_all_deploys_and_uncordons() {
     let drifted = drifted_host("britton-desktop", "rev-2", 3);
 
     let plan = plan_drift_reconcile(
-        &[drifted, degraded, cordoned_in_sync],
+        &[drifted, degraded, paused_in_sync],
         &[],
         &RolloutPolicy::default(),
         NOW_MS,
@@ -286,18 +286,18 @@ fn degraded_host_halts_rollout_and_blocks_all_deploys_and_uncordons() {
 }
 
 #[test]
-fn fdb_quorum_violation_blocks_cordon_with_fdb_blocked() {
+fn fdb_quorum_violation_blocks_pause_with_fdb_blocked() {
     let budgets = vec![FleetDisruptionBudget {
         name: "aspen-quorum".to_string(),
         hosts: vec!["aspen1".to_string(), "aspen3".to_string()],
         max_unavailable: 1,
     }];
 
-    // aspen3 is manually cordoned (InSync, not rollout-cordoned -> stays cordoned).
+    // aspen3 is manually paused (InSync, not rollout-paused -> stays paused).
     let mut aspen3 = in_sync_host("aspen3", "rev-1", 1);
-    aspen3.cordon = Some(cordoned("manual-maintenance"));
+    aspen3.pause = Some(paused("manual-maintenance"));
 
-    // aspen1 is Drifted and already holds the deploy claim, ready to cordon -> blocked by FDB.
+    // aspen1 is Drifted and already holds the deploy claim, ready to pause -> blocked by FDB.
     let mut aspen1 = drifted_host("aspen1", "rev-2", 2);
     aspen1.system_claim_held = true;
 
@@ -319,21 +319,21 @@ fn fdb_quorum_violation_blocks_cordon_with_fdb_blocked() {
 }
 
 #[test]
-fn manual_cordon_without_system_claim_is_not_auto_uncordoned_and_unknown_is_classified() {
-    let mut manual_cordoned = in_sync_host("aspen1", "rev-1", 1);
-    manual_cordoned.cordon = Some(cordoned("manual-maintenance"));
+fn manual_pause_without_system_claim_is_not_auto_resumed_and_unknown_is_classified() {
+    let mut manual_paused = in_sync_host("aspen1", "rev-1", 1);
+    manual_paused.pause = Some(paused("manual-maintenance"));
 
     let unknown = HostReconcileInput {
         machine: "aspen3".to_string(),
         spec: Some(spec("aspen3", "rev-1", 1)),
         status: None,
-        cordon: None,
+        pause: None,
         active_attempts: 0,
         system_claim_held: false,
     };
 
     let plan = plan_drift_reconcile(
-        &[manual_cordoned, unknown],
+        &[manual_paused, unknown],
         &[],
         &RolloutPolicy::default(),
         NOW_MS,

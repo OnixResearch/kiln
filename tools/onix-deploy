@@ -613,31 +613,31 @@ class ClaimsClient:
                 f"claim release failed for {handle.identity} (HTTP {status}): {data}"
             )
 
-    def cordon(self, host: str, reason: str) -> bool:
-        """Cordon `host` before deploy; raises ClaimConflictError on 409 FDB breach.
+    def pause(self, host: str, reason: str) -> bool:
+        """Pause `host` before deploy; raises ClaimConflictError on 409 FDB breach.
         Returns False gracefully if an older coordinator returns 404."""
         clean_reason = sanitize_single_line(reason, MAX_PURPOSE_BYTES) or "onix-deploy"
         status, data = self._post_json(
-            f"/v1/machines/{host}/cordon",
+            f"/v1/machines/{host}/pause",
             {"reason": clean_reason},
         )
         if status == 404:
             return False
         if status == 409:
             raise ClaimConflictError(
-                f"disruption budget / cordon conflict for {host} (HTTP 409): {data.get('error') or data}"
+                f"disruption budget / pause conflict for {host} (HTTP 409): {data.get('error') or data}"
             )
         if not (200 <= status < 300):
-            raise DeployError(f"cordon failed for {host} (HTTP {status}): {data}")
+            raise DeployError(f"pause failed for {host} (HTTP {status}): {data}")
         return True
 
-    def uncordon(self, host: str) -> bool:
-        """Uncordon `host` after healthy deploy; returns False on 404."""
-        status, data = self._post_json(f"/v1/machines/{host}/uncordon", {})
+    def resume(self, host: str) -> bool:
+        """Resume `host` after healthy deploy; returns False on 404."""
+        status, data = self._post_json(f"/v1/machines/{host}/resume", {})
         if status == 404:
             return False
         if not (200 <= status < 300):
-            raise DeployError(f"uncordon failed for {host} (HTTP {status}): {data}")
+            raise DeployError(f"resume failed for {host} (HTTP {status}): {data}")
         return True
 
     def report_status(
@@ -1059,9 +1059,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip acquiring and releasing a Kiln claim",
     )
     parser.add_argument(
-        "--no-cordon",
+        "--no-pause",
         action="store_true",
-        help="Skip cordoning/uncordoning the host in Kiln Fleet during deploy",
+        help="Skip pausing/resuming the host in Kiln Fleet during deploy",
     )
     parser.add_argument(
         "--skip-smoke",
@@ -1267,7 +1267,7 @@ def main(
     claim_handle: ClaimHandle | None = None
     renewer: ClaimRenewer | None = None
     claim_released = False
-    cordoned_by_deploy = False
+    paused_by_deploy = False
     deployed_target_path: str | None = None
     release_note = f"deploy finished for {host}"
 
@@ -1304,10 +1304,10 @@ def main(
                 ),
             )
             renewer.start()
-            if not args.no_cordon:
-                if claims_client.cordon(host, f"onix-deploy {host}"):
-                    cordoned_by_deploy = True
-                    out.write(f"CORDONED {host}\n")
+            if not args.no_pause:
+                if claims_client.pause(host, f"onix-deploy {host}"):
+                    paused_by_deploy = True
+                    out.write(f"PAUSED {host}\n")
                     out.flush()
 
         def _capture_prev_gen() -> tuple[str, tuple[str, ...]]:
@@ -1424,7 +1424,7 @@ def main(
                 stream_to=(out, err),
             )
             if smoke_res.returncode != 0:
-                if claim_handle is not None and not args.no_cordon:
+                if claim_handle is not None and not args.no_pause:
                     try:
                         claims_client.report_status(
                             host,
@@ -1468,7 +1468,7 @@ def main(
                     exit_code=confirm_res.returncode or 1,
                 )
 
-        if claim_handle is not None and not args.no_cordon:
+        if claim_handle is not None and not args.no_pause:
             try:
                 rev_res = runner(["git", "-C", args.repo, "rev-parse", "HEAD"])
                 observed_rev = rev_res.stdout.strip() if rev_res.returncode == 0 and rev_res.stdout.strip() else None
@@ -1479,12 +1479,12 @@ def main(
                     smoke_passed=not args.skip_smoke,
                     ready=True,
                 )
-                if cordoned_by_deploy and claims_client.uncordon(host):
-                    cordoned_by_deploy = False
-                    out.write(f"UNCORDONED {host}\n")
+                if paused_by_deploy and claims_client.resume(host):
+                    paused_by_deploy = False
+                    out.write(f"RESUMED {host}\n")
                     out.flush()
             except DeployError as status_exc:
-                err.write(f"WARNING: post-deploy fleet status/uncordon update failed: {status_exc}\n")
+                err.write(f"WARNING: post-deploy fleet status/resume update failed: {status_exc}\n")
                 err.flush()
 
         release_note = f"deploy succeeded for {host}"

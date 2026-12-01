@@ -26,7 +26,7 @@ use revocation_view_core::{
 use serde::{Deserialize, Serialize};
 
 use super::bounded_line;
-use super::scheduling::{FleetDisruptionBudget, admit_disruption, can_uncordon};
+use super::scheduling::{FleetDisruptionBudget, admit_disruption, can_resume};
 
 /// Maximum UTF-8 bytes allowed for an admission actor label.
 pub const MAX_ADMISSION_ACTOR_BYTES: usize = 128;
@@ -40,8 +40,8 @@ pub enum AdmissionMutationKind {
     ClaimRelease,
     MachineSpecUpdate,
     MachineStatusReport,
-    MachineCordon,
-    MachineUncordon,
+    MachinePause,
+    MachineResume,
     MachineTaintUpdate,
     DisruptionBudgetUpdate,
     FinalizerConfirm,
@@ -62,7 +62,7 @@ pub struct AdmissionRequest {
     pub require_operator: bool,
     #[serde(default)]
     pub actor_is_operator: bool,
-    /// Host that would become unavailable if this mutation commits (e.g., cordon
+    /// Host that would become unavailable if this mutation commits (e.g., pause
     /// or whole-machine `system` claim).
     #[serde(default)]
     pub disruption_candidate: Option<String>,
@@ -118,7 +118,7 @@ impl core::error::Error for AdmissionRejection {}
 /// 2. Operator authorization boundary (`403`)
 /// 3. Optimistic `expected_resource_version` CAS (`409`)
 /// 4. Fleet Disruption Budget quorum guardrails (`409`)
-/// 5. Degraded-machine uncordon guard (`409`)
+/// 5. Degraded-machine resume guard (`409`)
 ///
 /// # Errors
 /// Returns [`AdmissionRejection`] without mutating any state or requesting effects.
@@ -178,13 +178,13 @@ pub fn admit_mutation(
         });
     }
 
-    if request.kind == AdmissionMutationKind::MachineUncordon
-        && let Err(reason) = can_uncordon(request.target_machine_degraded)
+    if request.kind == AdmissionMutationKind::MachineResume
+        && let Err(reason) = can_resume(request.target_machine_degraded)
     {
         return Err(AdmissionRejection {
             code: "fleet_machine_degraded".to_string(),
             http_status: 409,
-            message: format!("cannot uncordon machine: {reason}"),
+            message: format!("cannot resume machine: {reason}"),
             current_resource_version: context.head_rv,
         });
     }
@@ -225,8 +225,8 @@ impl AdmissionMutationKind {
             Self::ClaimRelease => "claim_release",
             Self::MachineSpecUpdate => "machine_spec_update",
             Self::MachineStatusReport => "machine_status_report",
-            Self::MachineCordon => "machine_cordon",
-            Self::MachineUncordon => "machine_uncordon",
+            Self::MachinePause => "machine_pause",
+            Self::MachineResume => "machine_resume",
             Self::MachineTaintUpdate => "machine_taint_update",
             Self::DisruptionBudgetUpdate => "disruption_budget_update",
             Self::FinalizerConfirm => "finalizer_confirm",
@@ -971,7 +971,7 @@ mod phase2_tests {
         let first_req = MutationReplayInput {
             tenant: String::from("onix-prod"),
             actor: String::from("britton-desktop"),
-            kind: AdmissionMutationKind::MachineCordon,
+            kind: AdmissionMutationKind::MachinePause,
             payload_canonical: br#"{"machine":"aspen1"}"#.to_vec(),
             nonce: String::from("nonce-recovery-1"),
             authority_generation: 3,
@@ -1076,7 +1076,7 @@ mod phase2_tests {
 
         let valid_input = ProtectedAdmissionInput {
             request: AdmissionRequest {
-                kind: AdmissionMutationKind::MachineCordon,
+                kind: AdmissionMutationKind::MachinePause,
                 actor: String::from("britton-desktop"),
                 expected_resource_version: Some(14),
                 require_operator: true,
@@ -1094,7 +1094,7 @@ mod phase2_tests {
             replay: MutationReplayInput {
                 tenant: String::from("onix-prod"),
                 actor: String::from("britton-desktop"),
-                kind: AdmissionMutationKind::MachineCordon,
+                kind: AdmissionMutationKind::MachinePause,
                 payload_canonical: br#"{"machine":"aspen1"}"#.to_vec(),
                 nonce: String::from("nonce-protected-1"),
                 authority_generation: 9,

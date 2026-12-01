@@ -2,11 +2,11 @@
 // r[verify kiln.admission.host_owner_profile]
 // r[verify kiln.admission.host_owner_profile.scenario.exports]
 use super::host_owner::*;
+use crate::types::{Alias, ContentId, CoreResult, ExternalRef};
 use crate::{
     AcceptanceObligation, AttemptLedger, Enrollment, IMPLEMENTATION_WORK_SCHEMA,
     ImplementationWork, SourceRef, TerminalPolicy, WorkBudget, WorkLedger, WorkSourceKind,
 };
-use crate::types::{Alias, ContentId, CoreResult, ExternalRef};
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use kiln_ci_core::fair_admission::{

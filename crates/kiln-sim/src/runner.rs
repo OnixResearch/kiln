@@ -19,7 +19,7 @@ use kiln_core::fleet::finalizers::{
     step_finalizers,
 };
 use kiln_core::fleet::scheduling::{
-    CordonState, DEFAULT_CPU_SHED_PCT, DEFAULT_DRAIN_TIMEOUT_MS, DEFAULT_MEMORY_SHED_PCT,
+    DEFAULT_CPU_SHED_PCT, DEFAULT_DRAIN_TIMEOUT_MS, DEFAULT_MEMORY_SHED_PCT, PauseState,
     SchedulingMatch, TaintEffect, TolerationOperator, WorkToleration, evaluate_machine_placement,
     synthesize_pressure_taints,
 };
@@ -109,7 +109,7 @@ fn step_one(
     } else if roll < 64 {
         step_observed_status(world, faults, rng);
     } else if roll < 80 {
-        step_cordon_and_taints(world, faults, rng);
+        step_pause_and_taints(world, faults, rng);
     } else if roll < 94 {
         step_finalizer(world, faults, rng, next_attempt_seq);
     } else {
@@ -179,11 +179,11 @@ fn emit_watch(
 
 fn unavailable_hosts_set(world: &SimWorld) -> BTreeSet<String> {
     world
-        .cordons
+        .pauses
         .iter()
         .filter_map(|(host, state)| match state {
-            CordonState::Cordoned { .. } => Some(host.clone()),
-            CordonState::Active => None,
+            PauseState::Paused { .. } => Some(host.clone()),
+            PauseState::Active => None,
         })
         .collect()
 }
@@ -598,7 +598,7 @@ fn step_observed_status(world: &mut SimWorld, faults: &SimFaults, rng: &mut SimR
     );
 }
 
-fn step_cordon_and_taints(world: &mut SimWorld, faults: &SimFaults, rng: &mut SimRng) {
+fn step_pause_and_taints(world: &mut SimWorld, faults: &SimFaults, rng: &mut SimRng) {
     if world.hosts.is_empty() {
         return;
     }
@@ -622,19 +622,19 @@ fn step_cordon_and_taints(world: &mut SimWorld, faults: &SimFaults, rng: &mut Si
         value: Some(String::from("cpu")),
         effect: Some(TaintEffect::PreferNoSchedule),
     }];
-    let current_cordon = world.cordons.get(&host).cloned().unwrap_or_default();
+    let current_pause = world.pauses.get(&host).cloned().unwrap_or_default();
     let _placement: SchedulingMatch =
-        evaluate_machine_placement(&current_cordon, &taints, &tolerations);
+        evaluate_machine_placement(&current_pause, &taints, &tolerations);
     world.taints.insert(host.clone(), taints);
 
-    let is_cordoned = matches!(current_cordon, CordonState::Cordoned { .. });
-    // Under FDB saturation testing, bias toward cordoning active hosts so the
+    let is_paused = matches!(current_pause, PauseState::Paused { .. });
+    // Under FDB saturation testing, bias toward pausing active hosts so the
     // budget boundary is exercised frequently.
-    let should_cordon = !is_cordoned && (!faults.fdb_quorum_saturation || rng.chance(3, 4));
+    let should_pause = !is_paused && (!faults.fdb_quorum_saturation || rng.chance(3, 4));
 
-    if should_cordon {
+    if should_pause {
         let adm_req = AdmissionRequest {
-            kind: AdmissionMutationKind::MachineCordon,
+            kind: AdmissionMutationKind::MachinePause,
             actor: String::from(SIM_ACTOR),
             expected_resource_version: Some(world.watch.head_rv()),
             require_operator: true,
@@ -645,16 +645,16 @@ fn step_cordon_and_taints(world: &mut SimWorld, faults: &SimFaults, rng: &mut Si
 
         match admit_mutation(&adm_req, &admission_context(world)) {
             Ok(_) => {
-                world.cordons.insert(
+                world.pauses.insert(
                     host.clone(),
-                    CordonState::Cordoned {
+                    PauseState::Paused {
                         reason: String::from("sim-rolling-deploy"),
                         since_ms: world.now_ms,
                         drain_deadline_ms: world.now_ms.saturating_add(DEFAULT_DRAIN_TIMEOUT_MS),
                     },
                 );
-                world.forced_cordons.remove(&host);
-                world.cordons_applied = world.cordons_applied.saturating_add(1);
+                world.forced_pauses.remove(&host);
+                world.pauses_applied = world.pauses_applied.saturating_add(1);
                 emit_watch(
                     world,
                     WatchEventKind::Modified,
@@ -665,11 +665,11 @@ fn step_cordon_and_taints(world: &mut SimWorld, faults: &SimFaults, rng: &mut Si
             }
             Err(rejection) => {
                 if rejection.code == "fleet_disruption_budget_exceeded" {
-                    world.cordons_denied_fdb = world.cordons_denied_fdb.saturating_add(1);
+                    world.pauses_denied_fdb = world.pauses_denied_fdb.saturating_add(1);
                     if faults.forced_overrides && rng.chance(1, 6) {
-                        world.cordons.insert(
+                        world.pauses.insert(
                             host.clone(),
-                            CordonState::Cordoned {
+                            PauseState::Paused {
                                 reason: String::from("sim-forced-override"),
                                 since_ms: world.now_ms,
                                 drain_deadline_ms: world
@@ -677,8 +677,8 @@ fn step_cordon_and_taints(world: &mut SimWorld, faults: &SimFaults, rng: &mut Si
                                     .saturating_add(DEFAULT_DRAIN_TIMEOUT_MS),
                             },
                         );
-                        world.forced_cordons.insert(host.clone());
-                        world.cordons_applied = world.cordons_applied.saturating_add(1);
+                        world.forced_pauses.insert(host.clone());
+                        world.pauses_applied = world.pauses_applied.saturating_add(1);
                         emit_watch(
                             world,
                             WatchEventKind::Modified,
@@ -690,13 +690,13 @@ fn step_cordon_and_taints(world: &mut SimWorld, faults: &SimFaults, rng: &mut Si
                 }
             }
         }
-    } else if is_cordoned {
+    } else if is_paused {
         let degraded = world
             .observed
             .get(&host)
             .is_some_and(has_degraded_condition);
         let adm_req = AdmissionRequest {
-            kind: AdmissionMutationKind::MachineUncordon,
+            kind: AdmissionMutationKind::MachineResume,
             actor: String::from(SIM_ACTOR),
             expected_resource_version: Some(world.watch.head_rv()),
             require_operator: true,
@@ -705,8 +705,8 @@ fn step_cordon_and_taints(world: &mut SimWorld, faults: &SimFaults, rng: &mut Si
             target_machine_degraded: degraded,
         };
         if admit_mutation(&adm_req, &admission_context(world)).is_ok() {
-            world.cordons.insert(host.clone(), CordonState::Active);
-            world.forced_cordons.remove(&host);
+            world.pauses.insert(host.clone(), PauseState::Active);
+            world.forced_pauses.remove(&host);
             emit_watch(
                 world,
                 WatchEventKind::Modified,

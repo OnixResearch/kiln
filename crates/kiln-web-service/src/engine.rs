@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use kiln_adapter_lattice::{LatticeAdapter, UnixWorkflowExchange};
 use kiln_provider_api::WorkflowPort;
 
-pub use kiln_review_service::support::{ApiResponse, PreviewBuildEvidence, Role};
 pub(crate) use kiln_review_service::support::identity;
+pub use kiln_review_service::support::{ApiResponse, PreviewBuildEvidence, Role};
 
 use crate::profile::ServiceProfile;
 mod admission;

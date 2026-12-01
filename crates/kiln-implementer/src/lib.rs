@@ -209,9 +209,9 @@ CREATE TABLE IF NOT EXISTS fleet_machine_statuses (
     updated_ms INTEGER NOT NULL,
     payload_json TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS fleet_cordons (
+CREATE TABLE IF NOT EXISTS fleet_pauses (
     host TEXT PRIMARY KEY,
-    cordoned INTEGER NOT NULL,
+    paused INTEGER NOT NULL,
     updated_ms INTEGER NOT NULL,
     payload_json TEXT NOT NULL
 );

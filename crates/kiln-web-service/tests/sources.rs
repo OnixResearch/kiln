@@ -3417,7 +3417,9 @@ fn restricted_search_download_and_tree_redaction_close_s5_oracles_and_cursor_rep
     assert_eq!(search_secret.status, 200);
     let search_secret_json = value(&search_secret);
     assert_eq!(
-        search_secret_json.get("total_matches").and_then(Value::as_u64),
+        search_secret_json
+            .get("total_matches")
+            .and_then(Value::as_u64),
         Some(0)
     );
     assert_eq!(
@@ -3431,7 +3433,10 @@ fn restricted_search_download_and_tree_redaction_close_s5_oracles_and_cursor_rep
     let search_p1 = call_broad("/api/sources/kiln/search?q=needle&limit=1");
     assert_eq!(search_p1.status, 200);
     let p1_json = value(&search_p1);
-    assert_eq!(p1_json.get("total_matches").and_then(Value::as_u64), Some(2));
+    assert_eq!(
+        p1_json.get("total_matches").and_then(Value::as_u64),
+        Some(2)
+    );
     let cursor = p1_json
         .get("next_cursor")
         .and_then(Value::as_str)
@@ -3442,7 +3447,9 @@ fn restricted_search_download_and_tree_redaction_close_s5_oracles_and_cursor_rep
         Some("src/public/alpha.rs")
     );
 
-    let search_p2 = call_broad(&format!("/api/sources/kiln/search?q=needle&limit=1&cursor={cursor}"));
+    let search_p2 = call_broad(&format!(
+        "/api/sources/kiln/search?q=needle&limit=1&cursor={cursor}"
+    ));
     assert_eq!(search_p2.status, 200);
     let p2_json = value(&search_p2);
     assert_eq!(
@@ -3488,7 +3495,9 @@ fn restricted_search_download_and_tree_redaction_close_s5_oracles_and_cursor_rep
         };
         browser.restricted_response("GET", target, &[], Role::Viewer, &mut access)
     };
-    let replay_cursor = call_narrow(&format!("/api/sources/kiln/search?q=needle&cursor={cursor}"));
+    let replay_cursor = call_narrow(&format!(
+        "/api/sources/kiln/search?q=needle&cursor={cursor}"
+    ));
     assert_eq!(replay_cursor.status, 404);
     assert_eq!(value(&replay_cursor), json!({"error": "unavailable"}));
 

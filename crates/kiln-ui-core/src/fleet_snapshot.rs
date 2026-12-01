@@ -93,9 +93,9 @@ pub struct MachineSnapshot {
     /// Optional drift state (`in_sync`, `drifted`, `degraded`, `unknown`).
     #[serde(default)]
     pub drift_state: Option<String>,
-    /// Optional cordon reason when explicitly cordoned.
+    /// Optional pause reason when explicitly paused.
     #[serde(default)]
-    pub cordon_reason: Option<String>,
+    pub pause_reason: Option<String>,
     /// Number of active static taints on this machine.
     #[serde(default)]
     pub taint_count: usize,
@@ -439,9 +439,9 @@ fn parse_machines_from_value(value: &JsonValue) -> Vec<MachineSnapshot> {
                 .and_then(|d| d.get("state"))
                 .and_then(JsonValue::as_str)
                 .map(ToString::to_string);
-            let cordon_reason = m
-                .get("cordon")
-                .and_then(|c| c.get("Cordoned"))
+            let pause_reason = m
+                .get("pause")
+                .and_then(|c| c.get("Paused"))
                 .and_then(|c| c.get("reason"))
                 .and_then(JsonValue::as_str)
                 .map(ToString::to_string);
@@ -458,7 +458,7 @@ fn parse_machines_from_value(value: &JsonValue) -> Vec<MachineSnapshot> {
                 gpu_pct,
                 overloaded,
                 drift_state,
-                cordon_reason,
+                pause_reason,
                 taint_count,
             }
         })
@@ -1264,7 +1264,7 @@ mod tests {
                     gpu_pct: Some(100),
                     overloaded: true,
                     drift_state: None,
-                    cordon_reason: None,
+                    pause_reason: None,
                     taint_count: 0,
                 },
                 MachineSnapshot {
@@ -1276,7 +1276,7 @@ mod tests {
                     gpu_pct: None,
                     overloaded: false,
                     drift_state: None,
-                    cordon_reason: None,
+                    pause_reason: None,
                     taint_count: 0,
                 },
             ]
@@ -1405,7 +1405,7 @@ mod tests {
                 gpu_pct: None,
                 overloaded: false,
                 drift_state: None,
-                cordon_reason: None,
+                pause_reason: None,
                 taint_count: 0,
             }]
         );
@@ -1467,7 +1467,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_unified_snapshot_drift_cordon_finalizers_and_watch_batches() {
+    fn parses_unified_snapshot_drift_pause_finalizers_and_watch_batches() {
         let unified = r#"{
             "head_rv": 17,
             "machines": {
@@ -1475,7 +1475,7 @@ mod tests {
                     "machine": "aspen3",
                     "health": "available",
                     "draining": true,
-                    "cordon": { "Cordoned": { "reason": "deploy", "since_ms": 1, "drain_deadline_ms": 2 } },
+                    "pause": { "Paused": { "reason": "deploy", "since_ms": 1, "drain_deadline_ms": 2 } },
                     "taints": [{ "key": "gpu", "value": "rocm", "effect": "NoSchedule" }]
                 }]
             },
@@ -1497,7 +1497,7 @@ mod tests {
         assert_eq!(snap.machines.len(), 1);
         let m = snap.machines.first().unwrap_or_else(|| unreachable!());
         assert_eq!(m.drift_state.as_deref(), Some("drifted"));
-        assert_eq!(m.cordon_reason.as_deref(), Some("deploy"));
+        assert_eq!(m.pause_reason.as_deref(), Some("deploy"));
         assert_eq!(m.taint_count, 1);
         assert!(m.matches("DRIFT"));
         assert_eq!(snap.finalizers.len(), 1);

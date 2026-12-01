@@ -9,7 +9,7 @@ groups:
           component: kiln-fleet
         annotations:
           summary: "kiln-fleet coordinator is unreachable or down"
-          description: "Prometheus cannot scrape kiln-fleet (up == 0 or kiln_fleet_state_version absent for 2m). Claim acquisition, cordon/FDB checks, and machine drift reporting are impaired."
+          description: "Prometheus cannot scrape kiln-fleet (up == 0 or kiln_fleet_state_version absent for 2m). Claim acquisition, pause/FDB checks, and machine drift reporting are impaired."
 
       - alert: KilnMachineDegraded
         expr: kiln_fleet_machine_degraded{status="true"} == 1
@@ -19,7 +19,7 @@ groups:
           component: machine-health
         annotations:
           summary: "Managed host {{ $labels.machine }} is marked Degraded"
-          description: "Host {{ $labels.machine }} has reported Degraded=true (reason={{ $labels.reason }}) for 3m. Uncordon and reconciliation are halted until remediated."
+          description: "Host {{ $labels.machine }} has reported Degraded=true (reason={{ $labels.reason }}) for 3m. Resume and reconciliation are halted until remediated."
 
       - alert: KilnMachineDriftStuck
         expr: kiln_fleet_machine_drift_state{state="drifted"} == 1 and changes(kiln_fleet_machine_observed_generation[30m]) == 0

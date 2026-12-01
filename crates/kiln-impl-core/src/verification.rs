@@ -11,8 +11,8 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use super::{CandidateHandoff, ImplementationWork, content_identity, push_str};
-use kiln_ci_core::ci_facts::{CiCheck, CiFact};
 use crate::types::{ContentId, CoreResult, Diagnostic, ExternalRef};
+use kiln_ci_core::ci_facts::{CiCheck, CiFact};
 
 pub const VERIFICATION_SCHEMA: &str = "kiln.implementation-verification.v1";
 pub const MAX_VERIFICATION_CHECKS: usize = 64;
@@ -200,7 +200,6 @@ fn refusal(code: &str, field: &str, message: &str) -> Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_ci_core::ci_facts::CiCheck;
     use crate::{
         AcceptanceObligation, AttemptLedger, AttemptPhase, CandidateEvidence, CandidateHandoff,
         DEFAULT_LEASE_MS, EvidenceKind, EvidenceOutcome, IMPLEMENTATION_WORK_SCHEMA,
@@ -209,6 +208,7 @@ mod tests {
     use alloc::collections::BTreeSet;
     use alloc::string::ToString;
     use alloc::vec;
+    use kiln_ci_core::ci_facts::CiCheck;
 
     fn content(character: char) -> ContentId {
         ContentId::from_blake3_hex(character.to_string().repeat(64))

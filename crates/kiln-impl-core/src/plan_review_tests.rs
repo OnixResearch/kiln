@@ -1,11 +1,11 @@
 //! Pinned plans, annotations, the plan gate, feedback, comparison, opt-in
 //! work eligibility and the frozen comparison receipt.
 use super::*;
+use crate::types::ExternalRef;
 use crate::{
     AcceptanceObligation, BlockReason, Eligibility, Enrollment, IMPLEMENTATION_WORK_SCHEMA,
     SourceRef, TerminalPolicy, WorkBudget, WorkLedger, WorkSourceKind,
 };
-use crate::types::ExternalRef;
 use alloc::format;
 use alloc::vec;
 
