@@ -7,7 +7,7 @@
 //! holds no credentials.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -159,14 +159,44 @@ impl HerdrEnvironment {
     }
 }
 
+/// Terminal driver CLI backend for an inventory executable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HerdrBackend {
+    /// Legacy `herdr` CLI (`--session`/`--machine` selectors and JSON envelopes).
+    Herdr,
+    /// Herdr Core `hc` CLI (`hc ls --json`, `hc get`, `hc read`, `hc run`, etc.).
+    Hc,
+}
+
+/// Auto-detect the CLI backend from an executable path's basename.
+///
+/// Basenames equal to `hc` or `herdr-core`, or containing `-hc` (such as
+/// `kiln-fleet-hc`), select [`HerdrBackend::Hc`]; all others default to
+/// [`HerdrBackend::Herdr`].
+#[must_use]
+pub fn detect_backend_from_executable(executable: &Path) -> HerdrBackend {
+    let Some(name) = executable.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return HerdrBackend::Herdr;
+    };
+    if name == "hc" || name == "herdr-core" || name.contains("-hc") {
+        HerdrBackend::Hc
+    } else {
+        HerdrBackend::Herdr
+    }
+}
+
 /// Reviewed herdr fleet inventory.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HerdrInventory {
     pub schema: String,
-    /// Absolute path to the pinned `herdr` executable.
+    /// Absolute path to the pinned `herdr` or `hc` executable.
     pub executable: PathBuf,
-    /// Local headless session name.
+    /// Optional explicit CLI backend; when omitted, auto-detected from `executable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<HerdrBackend>,
+    /// Local headless session name (used by legacy `herdr`; ignored by `hc`).
     #[serde(default = "default_session")]
     pub session: String,
     pub environment: HerdrEnvironment,
@@ -211,6 +241,14 @@ impl HerdrInventory {
         Ok(inventory)
     }
 
+    /// Resolve the active backend: explicit `backend` wins; otherwise auto-detect
+    /// from `executable`.
+    #[must_use]
+    pub fn effective_backend(&self) -> HerdrBackend {
+        self.backend
+            .unwrap_or_else(|| detect_backend_from_executable(&self.executable))
+    }
+
     /// Machine by fleet label.
     #[must_use]
     pub fn machine(&self, label: &str) -> Option<&HerdrMachine> {
@@ -228,7 +266,11 @@ impl HerdrInventory {
         if !self.executable.is_absolute() {
             return Err("herdr executable must be an absolute path".to_owned());
         }
-        if !session_name(&self.session) {
+        let session_valid = match self.effective_backend() {
+            HerdrBackend::Herdr => session_name(&self.session),
+            HerdrBackend::Hc => self.session.is_empty() || session_name(&self.session),
+        };
+        if !session_valid {
             return Err("herdr session name is invalid".to_owned());
         }
         self.validate_environment()?;
@@ -411,6 +453,7 @@ mod tests {
         HerdrInventory {
             schema: INVENTORY_SCHEMA.to_owned(),
             executable: PathBuf::from("/run/current-system/sw/bin/herdr"),
+            backend: None,
             session: DEFAULT_SESSION.to_owned(),
             environment: HerdrEnvironment {
                 home: "/home/kiln".to_owned(),
@@ -565,5 +608,46 @@ mod tests {
                 ("XDG_RUNTIME_DIR", "/run/user/1000"),
             ]
         );
+    }
+
+    #[test]
+    fn backend_auto_detects_from_executable_and_honors_explicit_override() {
+        for (path, expected) in [
+            ("/run/current-system/sw/bin/hc", HerdrBackend::Hc),
+            ("/run/current-system/sw/bin/herdr-core", HerdrBackend::Hc),
+            ("/run/current-system/sw/bin/kiln-fleet-hc", HerdrBackend::Hc),
+            ("/usr/local/bin/my-hc-wrapper", HerdrBackend::Hc),
+            ("/run/current-system/sw/bin/herdr", HerdrBackend::Herdr),
+            ("/usr/bin/window-herdr", HerdrBackend::Herdr),
+            ("/bin/hctool", HerdrBackend::Herdr),
+        ] {
+            let mut candidate = inventory();
+            candidate.executable = PathBuf::from(path);
+            candidate.backend = None;
+            assert_eq!(candidate.effective_backend(), expected, "{path}");
+        }
+
+        let mut explicit_hc = inventory();
+        explicit_hc.executable = PathBuf::from("/run/current-system/sw/bin/herdr");
+        explicit_hc.backend = Some(HerdrBackend::Hc);
+        assert_eq!(explicit_hc.effective_backend(), HerdrBackend::Hc);
+        explicit_hc.session = String::new();
+        assert!(explicit_hc.validate().is_ok());
+
+        let mut explicit_herdr = inventory();
+        explicit_herdr.executable = PathBuf::from("/run/current-system/sw/bin/hc");
+        explicit_herdr.backend = Some(HerdrBackend::Herdr);
+        assert_eq!(explicit_herdr.effective_backend(), HerdrBackend::Herdr);
+        explicit_herdr.session = String::new();
+        assert!(explicit_herdr.validate().is_err());
+
+        let json_hc = serde_json::to_string(&explicit_hc).unwrap_or_else(|_| unreachable!());
+        assert!(json_hc.contains("\"backend\":\"hc\""));
+        let parsed =
+            HerdrInventory::from_json(&json_hc).unwrap_or_else(|err| unreachable!("{err}"));
+        assert_eq!(parsed.backend, Some(HerdrBackend::Hc));
+
+        let bad_backend = json_hc.replace("\"backend\":\"hc\"", "\"backend\":\"tmux\"");
+        assert!(HerdrInventory::from_json(&bad_backend).is_err());
     }
 }

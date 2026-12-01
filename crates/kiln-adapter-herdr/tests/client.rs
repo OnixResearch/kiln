@@ -17,9 +17,9 @@ use std::thread;
 use std::time::Duration;
 
 use kiln_adapter_herdr::{
-    AgentKind, AgentObservation, AgentSlots, AgentStatus, FailureClass, HerdrClient,
+    AgentKind, AgentObservation, AgentSlots, AgentStatus, FailureClass, HerdrBackend, HerdrClient,
     HerdrEnvironment, HerdrFailure, HerdrInventory, HerdrMachine, INVENTORY_SCHEMA, MachineLoad,
-    Placement, place,
+    PaneSize, Placement, place,
 };
 use kiln_core::ContentId;
 
@@ -150,6 +150,7 @@ fn inventory(home: &Path) -> HerdrInventory {
     HerdrInventory {
         schema: INVENTORY_SCHEMA.to_owned(),
         executable: EXECUTABLE.clone(),
+        backend: None,
         session: "kiln-test".to_owned(),
         environment: HerdrEnvironment {
             home: home.to_string_lossy().into_owned(),
@@ -832,6 +833,7 @@ fn nickel_export_of_the_positive_fixture_is_admitted() {
     let text = include_str!("fixtures/fleet-inventory.json");
     let inventory = HerdrInventory::from_json(text).unwrap_or_else(|error| unreachable!("{error}"));
     assert_eq!(inventory.session, "kiln");
+    assert_eq!(inventory.effective_backend(), HerdrBackend::Herdr);
     assert_eq!(inventory.machines.len(), 2);
     let aspen3 = inventory
         .machine("aspen3")
@@ -839,4 +841,215 @@ fn nickel_export_of_the_positive_fixture_is_admitted() {
     assert_eq!(aspen3.herdr_machine.as_deref(), Some("aspen3"));
     assert_eq!(aspen3.slots(AgentKind::Agy), 1);
     assert!(HerdrClient::new(inventory).is_ok());
+}
+
+const HC_SCRIPT: &str = r#"#!/bin/sh
+state="$HOME"
+printf '%s\n' "$*" >> "$state/hc-argv.log"
+emit() { while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$1"; }
+if [ -f "$state/hc.down" ]; then
+  echo "error: failed to connect to herdr-core socket" >&2
+  exit 1
+fi
+key="$1"
+if [ -f "$state/$key.err" ]; then emit "$state/$key.err" >&2; exit 1; fi
+if [ -f "$state/$key.out" ]; then emit "$state/$key.out"; exit 0; fi
+echo "error: unscripted hc subcommand $key" >&2
+exit 2
+"#;
+
+static HC_EXECUTABLE: LazyLock<PathBuf> = LazyLock::new(|| {
+    let executable = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("kiln-fleet-hc-fake-{}", std::process::id()));
+    fs::write(&executable, HC_SCRIPT).unwrap_or_else(|_| unreachable!());
+    let mut permissions = fs::metadata(&executable)
+        .unwrap_or_else(|_| unreachable!())
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&executable, permissions).unwrap_or_else(|_| unreachable!());
+    executable
+});
+
+fn hc_inventory(home: &Path) -> HerdrInventory {
+    HerdrInventory {
+        schema: INVENTORY_SCHEMA.to_owned(),
+        executable: HC_EXECUTABLE.clone(),
+        backend: None, // auto-detected from `-hc` basename
+        session: "kiln-test".to_owned(),
+        environment: HerdrEnvironment {
+            home: home.to_string_lossy().into_owned(),
+            path: AGENT_PATH.to_owned(),
+            xdg_runtime_dir: Some("/run/user/1000".to_owned()),
+            xdg_config_home: None,
+            ssh_auth_sock: None,
+        },
+        timeout_ms: 400,
+        start_timeout_ms: 100,
+        max_output_bytes: 4_096,
+        machines: vec![
+            machine(
+                "britton-desktop",
+                None,
+                vec![slots(AgentKind::Omp, 2, &["--model", "fast"])],
+            ),
+            machine(
+                "aspen3",
+                Some("aspen3"),
+                vec![slots(AgentKind::Claude, 1, &[])],
+            ),
+        ],
+    }
+}
+
+#[test]
+fn hc_backend_drives_panes_and_agents_without_legacy_selectors() {
+    LazyLock::force(&HC_EXECUTABLE);
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let home = dir.path();
+    let inv = hc_inventory(home);
+    assert_eq!(inv.effective_backend(), HerdrBackend::Hc);
+    let client = HerdrClient::new(inv).unwrap_or_else(|err| unreachable!("{err}"));
+
+    fs::write(
+        home.join("ls.out"),
+        r#"{"hidden_finished":0,"machines":[{"name":"aspen3","state":"connected"}],"terminals":[{"address":"t2p","agent":"omp","name":"kiln-0123456789ab","cwd":"/repo","state":"live","status":"working","turn":0,"where":"kiln / fleet"},{"address":"aspen3/t5x","agent":"claude","name":"kiln-aaaaaaaaaaaa","cwd":"/srv/kiln","state":"live","status":"idle","turn":2,"where":"kiln / remote"},{"address":"aspen3/t9","agent":"fish","state":"finished"}]}"#,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    fs::write(
+        home.join("get.out"),
+        r#"{"address":"aspen3/t5x","cols":120,"rows":42,"cwd":"/srv/kiln","foreground":{"name":"claude","cwd":"/srv/kiln/crates","pid":99},"labels":{"herdr.seen":"0","where":"kiln / remote"},"name":"kiln-aaaaaaaaaaaa","state":"live","status":{"app":"claude","state":"working"},"title":"\u001b]0;Running tests\u0007Claude Code"}"#,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    fs::write(
+        home.join("read.out"),
+        r#"{"complete":true,"how":"history","text":"\u001b[32mhello\u001b[0m\nworld\n"}"#,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    fs::write(
+        home.join("run.out"),
+        r#"{"address":"aspen3/t7q","state":"live"}"#,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    fs::write(home.join("send.out"), "").unwrap_or_else(|_| unreachable!());
+    fs::write(home.join("interrupt.out"), "").unwrap_or_else(|_| unreachable!());
+    fs::write(home.join("kill.out"), "").unwrap_or_else(|_| unreachable!());
+
+    let local_panes = client
+        .list_panes("britton-desktop")
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    assert_eq!(local_panes.len(), 1);
+    assert_eq!(local_panes.first().map(|p| p.pane_id.as_str()), Some("t2p"));
+
+    let (pane, size, ansi) = client
+        .read_observed_pane_ansi("aspen3", "t5x", 50)
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    assert_eq!(pane.pane_id, "t5x");
+    assert_eq!(pane.seen, Some(false));
+    assert_eq!(pane.foreground_cwd.as_deref(), Some("/srv/kiln/crates"));
+    assert_eq!(pane.terminal_title, None);
+    assert_eq!(pane.terminal_title_stripped.as_deref(), Some("Claude Code"));
+    assert_eq!(pane.agent_status, Some(AgentStatus::Working));
+    assert_eq!(
+        size,
+        Some(PaneSize {
+            columns: 120,
+            rows: 42
+        })
+    );
+    assert_eq!(ansi, "\u{1b}[32mhello\u{1b}[0m\nworld\n");
+
+    let started = client
+        .start_agent("aspen3", "/srv/kiln/worktrees/abc", NAME, AgentKind::Claude)
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    assert!(!started.replayed);
+    assert_eq!(started.agent.pane_id, "t7q");
+
+    client
+        .prompt("aspen3", NAME, "implement task")
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    assert_eq!(
+        client.status("aspen3", NAME),
+        Ok(AgentObservation::Status(AgentStatus::Working))
+    );
+    assert_eq!(
+        client.read("aspen3", NAME, 20).as_deref(),
+        Ok("\u{1b}[32mhello\u{1b}[0m\nworld\n")
+    );
+    client
+        .interrupt("aspen3", NAME)
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    client
+        .stop_agent("aspen3", NAME)
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    client
+        .close_workspace("aspen3", "t5x")
+        .unwrap_or_else(|err| unreachable!("{err}"));
+
+    let argv: Vec<String> = fs::read_to_string(home.join("hc-argv.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        argv.iter()
+            .all(|line| !line.contains("--session") && !line.contains("--machine")),
+        "hc must never receive legacy selectors: {argv:?}"
+    );
+    assert_eq!(
+        argv,
+        vec![
+            "ls --json".to_owned(),
+            "ls --json".to_owned(),
+            "get aspen3/t5x --json".to_owned(),
+            "read aspen3/t5x --lines 50 --json".to_owned(),
+            format!("run --bg --on aspen3 --cwd /srv/kiln/worktrees/abc --name {NAME} -- claude"),
+            format!("send aspen3/{NAME} implement task"),
+            format!("get aspen3/{NAME} --json"),
+            format!("read aspen3/{NAME} --lines 20 --json"),
+            format!("interrupt aspen3/{NAME}"),
+            format!("kill aspen3/{NAME}"),
+            "kill aspen3/t5x".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn hc_backend_fails_unsupported_and_missing_targets_cleanly() {
+    LazyLock::force(&HC_EXECUTABLE);
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let home = dir.path();
+    let client = HerdrClient::new(hc_inventory(home)).unwrap_or_else(|err| unreachable!("{err}"));
+
+    // Worktree operations are unsupported on hc and must fail before spawning.
+    assert_eq!(
+        failure(client.create_worktree(
+            "britton-desktop",
+            "OnixResearch/kiln",
+            BRANCH,
+            BASE,
+            &attempt()
+        ))
+        .class,
+        FailureClass::Rejected
+    );
+    assert_eq!(
+        failure(client.list_worktrees("britton-desktop", "OnixResearch/kiln")).class,
+        FailureClass::Rejected
+    );
+    assert!(!home.join("hc-argv.log").exists());
+
+    // Missing terminal on status maps to AgentObservation::Gone.
+    fs::write(home.join("get.err"), "error: terminal not found\n")
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        client.status("britton-desktop", NAME),
+        Ok(AgentObservation::Gone)
+    );
+
+    // Daemon down maps to Unavailable.
+    fs::write(home.join("hc.down"), "1").unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        failure(client.list_panes("britton-desktop")).class,
+        FailureClass::Unavailable
+    );
 }

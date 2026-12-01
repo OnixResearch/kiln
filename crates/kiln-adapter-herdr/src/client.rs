@@ -24,8 +24,13 @@ use kiln_core::ContentId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::hc::{
+    HC_LIVE_STATE, agent_from_hc_get, decode_hc_agent_list, decode_hc_get, decode_hc_pane_list,
+    decode_hc_read, decode_hc_run_output, enrich_pane_from_hc_get, hc_get_args, hc_interrupt_args,
+    hc_kill_args, hc_ls_args, hc_read_args, hc_run_args, hc_send_args, observation_from_hc_get,
+};
 use crate::inventory::{
-    AgentKind, HerdrInventory, HerdrMachine, MAX_PATH_BYTES, absolute_path, token,
+    AgentKind, HerdrBackend, HerdrInventory, HerdrMachine, MAX_PATH_BYTES, absolute_path, token,
 };
 use crate::placement::{
     AGENT_NAME_PREFIX, MachineLoad, Occupancy, attempt_short, count_occupancy, kiln_agent_name,
@@ -128,7 +133,7 @@ impl HerdrFailure {
         }
     }
 
-    fn rejected(detail: impl Into<String>) -> Self {
+    pub(crate) fn rejected(detail: impl Into<String>) -> Self {
         Self::new(FailureClass::Rejected, detail)
     }
 
@@ -433,12 +438,23 @@ impl HerdrClient {
     /// list.
     pub fn list_agents(&self, machine: &str) -> Result<Vec<HerdrAgent>, HerdrFailure> {
         let machine = self.machine(machine)?;
-        let stdout = self.execute(machine, &["agent", "list"], Effect::Read, self.timeout())?;
-        let list: AgentList = decode(&stdout, "agent_list", Effect::Read)?;
-        if list.agents.len() > MAX_LISTED_AGENTS {
-            return Err(HerdrFailure::rejected("herdr agent list exceeds its bound"));
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                let stdout =
+                    self.execute(machine, &["agent", "list"], Effect::Read, self.timeout())?;
+                let list: AgentList = decode(&stdout, "agent_list", Effect::Read)?;
+                if list.agents.len() > MAX_LISTED_AGENTS {
+                    return Err(HerdrFailure::rejected("herdr agent list exceeds its bound"));
+                }
+                Ok(list.agents.into_iter().map(HerdrAgent::from).collect())
+            }
+            HerdrBackend::Hc => {
+                let args = hc_ls_args();
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let stdout = self.execute(machine, &arg_refs, Effect::Read, self.timeout())?;
+                decode_hc_agent_list(&stdout, machine)
+            }
         }
-        Ok(list.agents.into_iter().map(HerdrAgent::from).collect())
     }
 
     /// List terminal panes, including panes with no agent or attempt.
@@ -450,8 +466,19 @@ impl HerdrClient {
     }
 
     fn panes(&self, machine: &HerdrMachine) -> Result<Vec<HerdrPane>, HerdrFailure> {
-        let stdout = self.execute(machine, &["pane", "list"], Effect::Read, self.timeout())?;
-        decode_and_sanitize_pane_list(&stdout)
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                let stdout =
+                    self.execute(machine, &["pane", "list"], Effect::Read, self.timeout())?;
+                decode_and_sanitize_pane_list(&stdout)
+            }
+            HerdrBackend::Hc => {
+                let args = hc_ls_args();
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let stdout = self.execute(machine, &arg_refs, Effect::Read, self.timeout())?;
+                decode_hc_pane_list(&stdout, machine)
+            }
+        }
     }
 
     /// Re-observe the selected host and read only a pane listed there by its
@@ -466,23 +493,35 @@ impl HerdrClient {
         pane_id: &str,
         lines: u32,
     ) -> Result<(HerdrPane, String), HerdrFailure> {
-        let (machine, pane) = self.observed_pane(machine, pane_id, lines)?;
-        let lines = lines.to_string();
-        let args = [
-            "pane",
-            "read",
-            &pane.pane_id,
-            "--source",
-            READ_SOURCE,
-            "--lines",
-            &lines,
-            "--format",
-            "text",
-        ];
-        let stdout = self.execute(machine, &args, Effect::Read, self.timeout())?;
-        let capture = String::from_utf8(stdout)
-            .map_err(|_| HerdrFailure::rejected("herdr pane output is not UTF-8"))?;
-        Ok((pane, capture))
+        let (machine, mut pane) = self.observed_pane(machine, pane_id, lines)?;
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                let lines = lines.to_string();
+                let args = [
+                    "pane",
+                    "read",
+                    &pane.pane_id,
+                    "--source",
+                    READ_SOURCE,
+                    "--lines",
+                    &lines,
+                    "--format",
+                    "text",
+                ];
+                let stdout = self.execute(machine, &args, Effect::Read, self.timeout())?;
+                let capture = String::from_utf8(stdout)
+                    .map_err(|_| HerdrFailure::rejected("herdr pane output is not UTF-8"))?;
+                Ok((pane, capture))
+            }
+            HerdrBackend::Hc => {
+                let _size = self.hc_enrich_observed_pane(machine, &mut pane)?;
+                let read_args = hc_read_args(machine, &pane.pane_id, lines);
+                let read_refs: Vec<&str> = read_args.iter().map(String::as_str).collect();
+                let stdout = self.execute(machine, &read_refs, Effect::Read, self.timeout())?;
+                let capture = decode_hc_read(&stdout)?;
+                Ok((pane, capture))
+            }
+        }
     }
 
     /// Re-observe the selected host like [`Self::read_observed_pane`], then
@@ -498,31 +537,66 @@ impl HerdrClient {
         pane_id: &str,
         lines: u32,
     ) -> Result<(HerdrPane, Option<PaneSize>, String), HerdrFailure> {
-        let (machine, pane) = self.observed_pane(machine, pane_id, lines)?;
-        let layout = self.execute(
-            machine,
-            &["pane", "layout", "--pane", &pane.pane_id],
-            Effect::Read,
-            self.timeout(),
-        )?;
-        let layout: PaneLayoutResult = decode(&layout, "pane_layout", Effect::Read)?;
-        let size = pane_size(&layout.layout, &pane.pane_id)?;
-        let lines = lines.to_string();
-        let args = [
-            "pane",
-            "read",
-            &pane.pane_id,
-            "--source",
-            ANSI_READ_SOURCE,
-            "--lines",
-            &lines,
-            "--format",
-            "ansi",
-        ];
-        let stdout = self.execute(machine, &args, Effect::Read, self.timeout())?;
-        let capture = String::from_utf8(stdout)
-            .map_err(|_| HerdrFailure::rejected("herdr pane output is not UTF-8"))?;
-        Ok((pane, size, capture))
+        let (machine, mut pane) = self.observed_pane(machine, pane_id, lines)?;
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                let layout = self.execute(
+                    machine,
+                    &["pane", "layout", "--pane", &pane.pane_id],
+                    Effect::Read,
+                    self.timeout(),
+                )?;
+                let layout: PaneLayoutResult = decode(&layout, "pane_layout", Effect::Read)?;
+                let size = pane_size(&layout.layout, &pane.pane_id)?;
+                let lines = lines.to_string();
+                let args = [
+                    "pane",
+                    "read",
+                    &pane.pane_id,
+                    "--source",
+                    ANSI_READ_SOURCE,
+                    "--lines",
+                    &lines,
+                    "--format",
+                    "ansi",
+                ];
+                let stdout = self.execute(machine, &args, Effect::Read, self.timeout())?;
+                let capture = String::from_utf8(stdout)
+                    .map_err(|_| HerdrFailure::rejected("herdr pane output is not UTF-8"))?;
+                Ok((pane, size, capture))
+            }
+            HerdrBackend::Hc => {
+                let size = self.hc_enrich_observed_pane(machine, &mut pane)?;
+                let read_args = hc_read_args(machine, &pane.pane_id, lines);
+                let read_refs: Vec<&str> = read_args.iter().map(String::as_str).collect();
+                let stdout = self.execute(machine, &read_refs, Effect::Read, self.timeout())?;
+                let capture = decode_hc_read(&stdout)?;
+                Ok((pane, size, capture))
+            }
+        }
+    }
+
+    fn hc_enrich_observed_pane(
+        &self,
+        machine: &HerdrMachine,
+        pane: &mut HerdrPane,
+    ) -> Result<Option<PaneSize>, HerdrFailure> {
+        let get_args = hc_get_args(machine, &pane.pane_id);
+        let get_refs: Vec<&str> = get_args.iter().map(String::as_str).collect();
+        let stdout = self.execute(machine, &get_refs, Effect::Read, self.timeout())?;
+        let detail = decode_hc_get(&stdout)?;
+        if detail
+            .state
+            .as_deref()
+            .is_some_and(|state| state != HC_LIVE_STATE)
+        {
+            return Err(HerdrFailure {
+                class: FailureClass::Rejected,
+                code: Some(codes::PANE_NOT_FOUND.to_owned()),
+                detail: "hc terminal is no longer live".to_owned(),
+            });
+        }
+        Ok(enrich_pane_from_hc_get(pane, &detail))
     }
 
     fn observed_pane(
@@ -600,6 +674,11 @@ impl HerdrClient {
         attempt: &ContentId,
     ) -> Result<CreatedWorktree, HerdrFailure> {
         let machine = self.machine(machine)?;
+        if self.inventory.effective_backend() == HerdrBackend::Hc {
+            return Err(HerdrFailure::rejected(
+                "hc backend does not support herdr worktree operations",
+            ));
+        }
         let checkout = machine.checkout(repository).ok_or_else(|| {
             HerdrFailure::rejected(format!(
                 "repository {} is not configured on machine {}",
@@ -669,6 +748,11 @@ impl HerdrClient {
         repository: &str,
     ) -> Result<Vec<WorktreeEntry>, HerdrFailure> {
         let machine = self.machine(machine)?;
+        if self.inventory.effective_backend() == HerdrBackend::Hc {
+            return Err(HerdrFailure::rejected(
+                "hc backend does not support herdr worktree operations",
+            ));
+        }
         let checkout = machine.checkout(repository).ok_or_else(|| {
             HerdrFailure::rejected(format!(
                 "repository {} is not configured on machine {}",
@@ -722,48 +806,118 @@ impl HerdrClient {
         if !kiln_agent_name(name) {
             return Err(HerdrFailure::rejected("agent name is invalid"));
         }
-        if !handle(pane) {
-            return Err(HerdrFailure::rejected("pane id is invalid"));
-        }
-        let start_timeout = self.inventory.start_timeout_ms.to_string();
-        let mut args = vec![
-            "agent",
-            "start",
-            name,
-            "--kind",
-            kind.as_str(),
-            "--pane",
-            pane,
-            "--timeout",
-            &start_timeout,
-        ];
-        if !configured.args.is_empty() {
-            args.push("--");
-            args.extend(configured.args.iter().map(String::as_str));
-        }
         let deadline = self
             .inventory
             .start_timeout_ms
             .saturating_add(self.inventory.timeout_ms);
-        match self.execute(machine, &args, Effect::Mutation, deadline) {
-            Ok(stdout) => {
-                let started: AgentResult = decode(&stdout, "agent_started", Effect::Mutation)?;
-                let agent = HerdrAgent::from(started.agent);
-                if agent.name.as_deref() != Some(name) || agent.pane_id != pane {
-                    return Err(HerdrFailure::new(
-                        FailureClass::Unknown,
-                        "herdr started an agent other than the one requested",
-                    ));
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                if !handle(pane) {
+                    return Err(HerdrFailure::rejected("pane id is invalid"));
                 }
-                Ok(StartedAgent {
-                    agent,
-                    replayed: false,
-                })
+                let start_timeout = self.inventory.start_timeout_ms.to_string();
+                let mut args = vec![
+                    "agent",
+                    "start",
+                    name,
+                    "--kind",
+                    kind.as_str(),
+                    "--pane",
+                    pane,
+                    "--timeout",
+                    &start_timeout,
+                ];
+                if !configured.args.is_empty() {
+                    args.push("--");
+                    args.extend(configured.args.iter().map(String::as_str));
+                }
+                match self.execute(machine, &args, Effect::Mutation, deadline) {
+                    Ok(stdout) => {
+                        let started: AgentResult =
+                            decode(&stdout, "agent_started", Effect::Mutation)?;
+                        let agent = HerdrAgent::from(started.agent);
+                        if agent.name.as_deref() != Some(name) || agent.pane_id != pane {
+                            return Err(HerdrFailure::new(
+                                FailureClass::Unknown,
+                                "herdr started an agent other than the one requested",
+                            ));
+                        }
+                        Ok(StartedAgent {
+                            agent,
+                            replayed: false,
+                        })
+                    }
+                    Err(failure) if failure.is_code(codes::AGENT_NAME_TAKEN) => {
+                        self.reconcile_start(machine, pane, name, kind, failure)
+                    }
+                    Err(failure) => Err(failure),
+                }
             }
-            Err(failure) if failure.is_code(codes::AGENT_NAME_TAKEN) => {
-                self.reconcile_start(machine, pane, name, kind, failure)
+            HerdrBackend::Hc => {
+                let cwd = if absolute_path(pane) {
+                    pane
+                } else if handle(pane) {
+                    let trimmed = machine.worktree_root.trim_end_matches('/');
+                    if trimmed.is_empty() { "/" } else { trimmed }
+                } else {
+                    return Err(HerdrFailure::rejected("pane id is invalid"));
+                };
+                let args = hc_run_args(machine, cwd, name, kind, &configured.args);
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                match self.execute(machine, &arg_refs, Effect::Mutation, deadline) {
+                    Ok(stdout) => {
+                        let agent = decode_hc_run_output(&stdout, machine, name, kind, pane)?;
+                        Ok(StartedAgent {
+                            agent,
+                            replayed: false,
+                        })
+                    }
+                    Err(failure) if failure.is_code(codes::AGENT_NAME_TAKEN) => {
+                        self.reconcile_hc_start(machine, name, kind, failure)
+                    }
+                    Err(failure) => Err(failure),
+                }
             }
-            Err(failure) => Err(failure),
+        }
+    }
+
+    fn reconcile_hc_start(
+        &self,
+        machine: &HerdrMachine,
+        name: &str,
+        kind: AgentKind,
+        taken: HerdrFailure,
+    ) -> Result<StartedAgent, HerdrFailure> {
+        let get_args = hc_get_args(machine, name);
+        let get_refs: Vec<&str> = get_args.iter().map(String::as_str).collect();
+        let stdout = self
+            .execute(machine, &get_refs, Effect::Read, self.timeout())
+            .map_err(|_| HerdrFailure {
+                class: FailureClass::Unknown,
+                code: taken.code.clone(),
+                detail: "agent name is taken and its holder could not be read".to_owned(),
+            })?;
+        let detail = decode_hc_get(&stdout).map_err(|_| HerdrFailure {
+            class: FailureClass::Unknown,
+            code: taken.code.clone(),
+            detail: "agent name is taken and its holder could not be read".to_owned(),
+        })?;
+        let agent = agent_from_hc_get(&detail, machine, name).map_err(|_| HerdrFailure {
+            class: FailureClass::Unknown,
+            code: taken.code.clone(),
+            detail: "agent name is taken and its holder could not be read".to_owned(),
+        })?;
+        if agent.admitted_kind() == Some(kind) {
+            Ok(StartedAgent {
+                agent,
+                replayed: true,
+            })
+        } else {
+            Err(HerdrFailure {
+                class: FailureClass::Rejected,
+                code: taken.code,
+                detail: "agent name is held by another pane or kind".to_owned(),
+            })
         }
     }
 
@@ -812,16 +966,26 @@ impl HerdrClient {
                 "prompt text is empty, too long or has controls",
             ));
         }
-        let args = ["agent", "prompt", agent, text];
-        let stdout = self.execute(machine, &args, Effect::Mutation, self.timeout())?;
-        let prompted: AgentResult = decode(&stdout, "agent_prompted", Effect::Mutation)?;
-        if prompted.agent.name.as_deref() != Some(agent) {
-            return Err(HerdrFailure::new(
-                FailureClass::Unknown,
-                "herdr prompted an agent other than the one requested",
-            ));
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                let args = ["agent", "prompt", agent, text];
+                let stdout = self.execute(machine, &args, Effect::Mutation, self.timeout())?;
+                let prompted: AgentResult = decode(&stdout, "agent_prompted", Effect::Mutation)?;
+                if prompted.agent.name.as_deref() != Some(agent) {
+                    return Err(HerdrFailure::new(
+                        FailureClass::Unknown,
+                        "herdr prompted an agent other than the one requested",
+                    ));
+                }
+                Ok(())
+            }
+            HerdrBackend::Hc => {
+                let args = hc_send_args(machine, agent, text);
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Observe one agent. A missing name, or a name whose agent exited, is
@@ -832,11 +996,33 @@ impl HerdrClient {
     pub fn status(&self, machine: &str, agent: &str) -> Result<AgentObservation, HerdrFailure> {
         let machine = self.machine(machine)?;
         agent_target(agent)?;
-        match self.agent_get(machine, agent) {
-            Ok(found) if found.kind.is_none() => Ok(AgentObservation::Gone),
-            Ok(found) => Ok(AgentObservation::Status(found.status)),
-            Err(failure) if failure.is_code(codes::AGENT_NOT_FOUND) => Ok(AgentObservation::Gone),
-            Err(failure) => Err(failure),
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => match self.agent_get(machine, agent) {
+                Ok(found) if found.kind.is_none() => Ok(AgentObservation::Gone),
+                Ok(found) => Ok(AgentObservation::Status(found.status)),
+                Err(failure) if failure.is_code(codes::AGENT_NOT_FOUND) => {
+                    Ok(AgentObservation::Gone)
+                }
+                Err(failure) => Err(failure),
+            },
+            HerdrBackend::Hc => {
+                let args = hc_get_args(machine, agent);
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                match self.execute(machine, &arg_refs, Effect::Read, self.timeout()) {
+                    Ok(stdout) => {
+                        let detail = decode_hc_get(&stdout)?;
+                        Ok(observation_from_hc_get(&detail))
+                    }
+                    Err(failure)
+                        if failure.is_code(codes::AGENT_NOT_FOUND)
+                            || failure.is_code("not_found")
+                            || failure.is_code("terminal_not_found") =>
+                    {
+                        Ok(AgentObservation::Gone)
+                    }
+                    Err(failure) => Err(failure),
+                }
+            }
         }
     }
 
@@ -852,18 +1038,28 @@ impl HerdrClient {
         if !(1..=MAX_READ_LINES).contains(&lines) {
             return Err(HerdrFailure::rejected("read line count is out of range"));
         }
-        let lines = lines.to_string();
-        let args = [
-            "agent",
-            "read",
-            agent,
-            "--source",
-            READ_SOURCE,
-            "--lines",
-            &lines,
-        ];
-        let stdout = self.execute(machine, &args, Effect::Read, self.timeout())?;
-        Ok(String::from_utf8_lossy(&stdout).into_owned())
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                let lines = lines.to_string();
+                let args = [
+                    "agent",
+                    "read",
+                    agent,
+                    "--source",
+                    READ_SOURCE,
+                    "--lines",
+                    &lines,
+                ];
+                let stdout = self.execute(machine, &args, Effect::Read, self.timeout())?;
+                Ok(String::from_utf8_lossy(&stdout).into_owned())
+            }
+            HerdrBackend::Hc => {
+                let args = hc_read_args(machine, agent, lines);
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let stdout = self.execute(machine, &arg_refs, Effect::Read, self.timeout())?;
+                decode_hc_read(&stdout)
+            }
+        }
     }
 
     /// Send `ctrl+c` to one agent.
@@ -874,12 +1070,47 @@ impl HerdrClient {
     pub fn interrupt(&self, machine: &str, agent: &str) -> Result<(), HerdrFailure> {
         let machine = self.machine(machine)?;
         agent_target(agent)?;
-        let args = ["agent", "send-keys", agent, INTERRUPT_KEY];
-        let stdout = self.execute(machine, &args, Effect::Mutation, self.timeout())?;
-        decode::<Empty>(&stdout, "ok", Effect::Mutation).map(|_| ())
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                let args = ["agent", "send-keys", agent, INTERRUPT_KEY];
+                let stdout = self.execute(machine, &args, Effect::Mutation, self.timeout())?;
+                decode::<Empty>(&stdout, "ok", Effect::Mutation).map(|_| ())
+            }
+            HerdrBackend::Hc => {
+                let args = hc_interrupt_args(machine, agent);
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
+                Ok(())
+            }
+        }
     }
 
-    /// Close one workspace and its panes.
+    /// Stop one live agent (maps to `hc kill <addr>` under `Hc`, or closing
+    /// the agent's workspace under legacy `Herdr`).
+    ///
+    /// # Errors
+    /// Returns a classified failure when the machine or agent is invalid or
+    /// the provider refuses or times out.
+    pub fn stop_agent(&self, machine: &str, agent: &str) -> Result<(), HerdrFailure> {
+        let machine = self.machine(machine)?;
+        agent_target(agent)?;
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                let found = self.agent_get(machine, agent)?;
+                let args = ["workspace", "close", &found.workspace_id];
+                let stdout = self.execute(machine, &args, Effect::Mutation, self.timeout())?;
+                decode::<Empty>(&stdout, "ok", Effect::Mutation).map(|_| ())
+            }
+            HerdrBackend::Hc => {
+                let args = hc_kill_args(machine, agent);
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Close one workspace and its panes (maps to `hc kill <addr>` under `Hc`).
     ///
     /// # Errors
     /// Returns a classified failure; a closed workspace is `rejected` with
@@ -889,9 +1120,19 @@ impl HerdrClient {
         if !handle(workspace) {
             return Err(HerdrFailure::rejected("workspace id is invalid"));
         }
-        let args = ["workspace", "close", workspace];
-        let stdout = self.execute(machine, &args, Effect::Mutation, self.timeout())?;
-        decode::<Empty>(&stdout, "ok", Effect::Mutation).map(|_| ())
+        match self.inventory.effective_backend() {
+            HerdrBackend::Herdr => {
+                let args = ["workspace", "close", workspace];
+                let stdout = self.execute(machine, &args, Effect::Mutation, self.timeout())?;
+                decode::<Empty>(&stdout, "ok", Effect::Mutation).map(|_| ())
+            }
+            HerdrBackend::Hc => {
+                let args = hc_kill_args(machine, workspace);
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
+                Ok(())
+            }
+        }
     }
 
     fn agent_get(&self, machine: &HerdrMachine, agent: &str) -> Result<HerdrAgent, HerdrFailure> {
@@ -937,9 +1178,10 @@ impl HerdrClient {
             None => run(request),
         };
         let remote = machine.herdr_machine.is_some();
+        let backend = self.inventory.effective_backend();
         match result {
             Ok(output) if output.disposition == Disposition::Succeeded => Ok(output.stdout.bytes),
-            Ok(output) => Err(classify_output(&output, effect, remote)),
+            Ok(output) => Err(classify_output(&output, effect, remote, backend)),
             Err(error) if spawn_failed(&error) => Err(HerdrFailure::new(
                 FailureClass::Unavailable,
                 "herdr executable could not be started",
@@ -957,14 +1199,7 @@ impl HerdrClient {
         args: &[&str],
         timeout_ms: u64,
     ) -> Result<RunRequest, HerdrFailure> {
-        let mut full = match &machine.herdr_machine {
-            Some(saved) => vec![OsString::from("--machine"), OsString::from(saved)],
-            None => vec![
-                OsString::from("--session"),
-                OsString::from(&self.inventory.session),
-            ],
-        };
-        full.extend(args.iter().map(OsString::from));
+        let full = build_argv(&self.inventory, machine, args);
         let policy = OutcomePolicy::new(vec![0], true, false).map_err(|_| {
             HerdrFailure::new(
                 FailureClass::Unavailable,
@@ -1000,6 +1235,29 @@ impl HerdrClient {
     }
 }
 
+/// Build the full argv for one child invocation.
+///
+/// Legacy `herdr` prepends `--machine <saved>` or `--session <session>`;
+/// Herdr Core (`hc`) invokes subcommands directly without global selectors.
+pub(crate) fn build_argv(
+    inventory: &HerdrInventory,
+    machine: &HerdrMachine,
+    args: &[&str],
+) -> Vec<OsString> {
+    let mut full = match inventory.effective_backend() {
+        HerdrBackend::Herdr => match &machine.herdr_machine {
+            Some(saved) => vec![OsString::from("--machine"), OsString::from(saved)],
+            None => vec![
+                OsString::from("--session"),
+                OsString::from(&inventory.session),
+            ],
+        },
+        HerdrBackend::Hc => Vec::with_capacity(args.len()),
+    };
+    full.extend(args.iter().map(OsString::from));
+    full
+}
+
 fn decode<T: DeserializeOwned>(
     stdout: &[u8],
     expected: &str,
@@ -1023,7 +1281,12 @@ fn decode<T: DeserializeOwned>(
     serde_json::from_value(envelope.result).map_err(|_| malformed("unexpected result shape"))
 }
 
-fn classify_output(output: &ExecutionOutput, effect: Effect, remote: bool) -> HerdrFailure {
+fn classify_output(
+    output: &ExecutionOutput,
+    effect: Effect,
+    remote: bool,
+    backend: HerdrBackend,
+) -> HerdrFailure {
     match (output.completion, output.disposition) {
         (Completion::TimedOut, _) | (_, Disposition::TimedOut) => {
             HerdrFailure::new(effect.uncertain(), "herdr command exceeded its deadline")
@@ -1034,8 +1297,83 @@ fn classify_output(output: &ExecutionOutput, effect: Effect, remote: bool) -> He
         (_, Disposition::OutputLimitExceeded(_)) => {
             HerdrFailure::new(effect.malformed(), "herdr response exceeds its bound")
         }
-        _ => classify_exit(output, effect, remote),
+        _ => match backend {
+            HerdrBackend::Herdr => classify_exit(output, effect, remote),
+            HerdrBackend::Hc => classify_hc_exit(output, effect, remote),
+        },
     }
+}
+
+/// Classify a nonzero exit from `hc`, checking structured JSON errors first and
+/// falling back to bounded stderr diagnostics.
+fn classify_hc_exit(output: &ExecutionOutput, effect: Effect, remote: bool) -> HerdrFailure {
+    let parsed = serde_json::from_slice::<ErrorEnvelope>(&output.stderr.bytes)
+        .or_else(|_| serde_json::from_slice::<ErrorEnvelope>(&output.stdout.bytes));
+    if let Ok(ErrorEnvelope { error }) = parsed {
+        return HerdrFailure {
+            class: class_for_code(&error.code, effect, remote),
+            detail: detail(error.message.as_bytes())
+                .unwrap_or_else(|| "hc refused the request".to_owned()),
+            code: Some(bounded(&error.code)),
+        };
+    }
+    let text = detail(&output.stderr.bytes).or_else(|| detail(&output.stdout.bytes));
+    if let Some(ref line) = text {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("not found")
+            || lower.contains("no such terminal")
+            || lower.contains("unknown terminal")
+        {
+            return HerdrFailure {
+                class: FailureClass::Rejected,
+                code: Some(codes::AGENT_NOT_FOUND.to_owned()),
+                detail: line.clone(),
+            };
+        }
+        if lower.contains("already")
+            && (lower.contains("name")
+                || lower.contains("in use")
+                || lower.contains("exists")
+                || lower.contains("taken"))
+        {
+            return HerdrFailure {
+                class: FailureClass::Rejected,
+                code: Some(codes::AGENT_NAME_TAKEN.to_owned()),
+                detail: line.clone(),
+            };
+        }
+        if lower.contains("unknown machine") {
+            return HerdrFailure::new(FailureClass::Unavailable, line.clone());
+        }
+        if [
+            "not running",
+            "connection refused",
+            "cannot connect",
+            "failed to connect",
+            "unreachable",
+            "server_not_running",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+        {
+            let class = if remote {
+                effect.uncertain()
+            } else {
+                FailureClass::Unavailable
+            };
+            return HerdrFailure::new(class, line.clone());
+        }
+    }
+    if output.exit_code == Some(CLI_USAGE_EXIT) {
+        return HerdrFailure::new(
+            FailureClass::Rejected,
+            text.unwrap_or_else(|| "hc refused the command line".to_owned()),
+        );
+    }
+    HerdrFailure::new(
+        effect.uncertain(),
+        text.unwrap_or_else(|| "hc failed without a diagnostic".to_owned()),
+    )
 }
 
 /// Classify a nonzero exit from herdr's stderr JSON error, falling back to
@@ -1153,15 +1491,23 @@ fn handle(value: &str) -> bool {
 }
 
 /// Path-safe native handle syntax; inventory membership, not syntax, admits a read.
+///
+/// Accepts legacy Herdr pane handles (`w1:p1`, `w1:pA`) and Herdr Core (`hc`)
+/// terminal addresses (`t2p`, `t1x`, `t5` — bounded pure ASCII alphanumeric).
 #[must_use]
 pub fn pane_handle(value: &str) -> bool {
-    handle(value)
+    if value.is_empty() || value.len() > MAX_HANDLE_BYTES {
+        return false;
+    }
+    let is_legacy = handle(value)
         && value.split_once(":p").is_some_and(|(workspace, pane)| {
             !workspace.is_empty()
                 && !workspace.contains(':')
                 && !pane.is_empty()
                 && pane.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        })
+        });
+    let is_hc = value.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    is_legacy || is_hc
 }
 
 fn branch_name(value: &str) -> bool {
@@ -1182,7 +1528,7 @@ fn commit_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn bounded(value: &str) -> String {
+pub(crate) fn bounded(value: &str) -> String {
     detail(value.as_bytes()).unwrap_or_default()
 }
 
@@ -1211,7 +1557,7 @@ fn decode_and_sanitize_pane_list(stdout: &[u8]) -> Result<Vec<HerdrPane>, HerdrF
     Ok(list.panes)
 }
 
-fn sanitize_pane(pane: &mut HerdrPane) {
+pub(crate) fn sanitize_pane(pane: &mut HerdrPane) {
     pane.agent = sanitize_optional_pane_text(pane.agent.take(), MAX_PANE_LABEL_BYTES);
     pane.name = sanitize_optional_pane_text(pane.name.take(), MAX_PANE_LABEL_BYTES);
     pane.pane_label = sanitize_optional_pane_text(pane.pane_label.take(), MAX_PANE_LABEL_BYTES);
@@ -1538,5 +1884,90 @@ mod tests {
                 .unwrap_or_else(|| unreachable!("invalid pane list must be rejected"));
             assert_eq!(err.class, FailureClass::Rejected);
         }
+    }
+
+    #[test]
+    fn pane_handle_accepts_legacy_and_hc_addresses_and_rejects_unsafe_inputs() {
+        for valid in ["w1:p1", "w12:pA", "t2p", "t1x", "t5", "abc123"] {
+            assert!(pane_handle(valid), "{valid:?} must be accepted");
+        }
+        let oversized = "t".repeat(MAX_HANDLE_BYTES + 1);
+        for invalid in [
+            "",
+            "bad-id",
+            "--all",
+            "..",
+            "../t1",
+            "aspen3/t2p",
+            "t2 p",
+            "t2p\n",
+            "t2p\u{7}",
+            "w1:t1",
+            "w1:p",
+            ":p1",
+            oversized.as_str(),
+        ] {
+            assert!(!pane_handle(invalid), "{invalid:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn build_argv_omits_global_selectors_for_hc_backend() {
+        use std::collections::BTreeMap;
+
+        use crate::inventory::{HerdrEnvironment, INVENTORY_SCHEMA};
+
+        let local = HerdrMachine {
+            label: "desktop".to_owned(),
+            herdr_machine: None,
+            ssh_target: None,
+            worktree_root: "/srv/wt".to_owned(),
+            repositories: BTreeMap::new(),
+            agents: Vec::new(),
+        };
+        let remote = HerdrMachine {
+            label: "aspen3".to_owned(),
+            herdr_machine: Some("aspen3".to_owned()),
+            ssh_target: None,
+            worktree_root: "/srv/wt".to_owned(),
+            repositories: BTreeMap::new(),
+            agents: Vec::new(),
+        };
+        let mut inv = HerdrInventory {
+            schema: INVENTORY_SCHEMA.to_owned(),
+            executable: PathBuf::from("/run/current-system/sw/bin/herdr"),
+            backend: None,
+            session: "kiln".to_owned(),
+            environment: HerdrEnvironment {
+                home: "/home/kiln".to_owned(),
+                path: "/bin".to_owned(),
+                xdg_runtime_dir: None,
+                xdg_config_home: None,
+                ssh_auth_sock: None,
+            },
+            timeout_ms: 1_000,
+            start_timeout_ms: 1_000,
+            max_output_bytes: 4_096,
+            machines: vec![local.clone(), remote.clone()],
+        };
+
+        assert_eq!(
+            build_argv(&inv, &local, &["pane", "list"]),
+            vec!["--session", "kiln", "pane", "list"]
+        );
+        assert_eq!(
+            build_argv(&inv, &remote, &["pane", "list"]),
+            vec!["--machine", "aspen3", "pane", "list"]
+        );
+
+        inv.executable = PathBuf::from("/run/current-system/sw/bin/hc");
+        assert_eq!(
+            build_argv(&inv, &local, &["ls", "--json"]),
+            vec!["ls", "--json"]
+        );
+        assert_eq!(
+            build_argv(&inv, &remote, &["get", "aspen3/t2p", "--json"]),
+            vec!["get", "aspen3/t2p", "--json"]
+        );
     }
 }

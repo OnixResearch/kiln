@@ -2259,6 +2259,7 @@ mod tests {
         HerdrInventory {
             schema: INVENTORY_SCHEMA.into(),
             executable: "/bin/herdr".into(),
+            backend: None,
             session: "kiln".into(),
             environment: HerdrEnvironment {
                 home: "/home/kiln".into(),
@@ -2337,6 +2338,7 @@ mod tests {
         let inventory = HerdrInventory {
             schema: kiln_adapter_herdr::INVENTORY_SCHEMA.to_owned(),
             executable: std::path::PathBuf::from("/bin/herdr"),
+            backend: None,
             session: "kiln".to_owned(),
             environment: kiln_adapter_herdr::HerdrEnvironment {
                 home: "/home/kiln".to_owned(),

@@ -135,7 +135,11 @@ impl Connection {
             complete: false,
         };
         let hello: Hello<'_> = connection.call(HELLO, 1)?;
-        if hello.generation != 1 || hello.version != version || hello.framed {
+        if hello.generation != 1
+            || !crate::config::valid_herdr_core_version(&hello.version)
+            || !crate::config::valid_herdr_core_version(version)
+            || hello.framed
+        {
             return Err("incompatible Core handshake");
         }
         Ok(connection)
@@ -559,7 +563,9 @@ mod tests {
     fn rejects_incompatible_hello_before_sending_any_other_rpc() {
         for (generation, version, framed) in [
             (2, VERSION, false),
-            (1, "0.1.18", false),
+            (1, "0.2.0", false),
+            (1, "", false),
+            (1, "0.1.bad", false),
             (1, VERSION, true),
         ] {
             let directory = tempfile::tempdir().unwrap();
@@ -580,6 +586,45 @@ mod tests {
             assert!(!published);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn accepts_generation_one_patch_versions_like_0_1_18_and_0_1_19() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("core");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            hello(&mut stream, 1, "0.1.18", false);
+            assert_eq!(
+                request(&mut stream),
+                json!({"jsonrpc":"2.0","id":3,"method":"events.subscribe","params":{}})
+            );
+            reply(&mut stream, 3, json!({"seq":1,"terminals":[]}));
+            let mut list_stream = accept(&listener);
+            hello(&mut list_stream, 1, "0.1.18", false);
+            assert_eq!(
+                request(&mut list_stream),
+                json!({"jsonrpc":"2.0","id":2,"method":"terminal.list","params":{"all":false}})
+            );
+            reply(
+                &mut list_stream,
+                2,
+                json!({"terminals":[{"address":"t2p","state":"live","status":{"state":"working"}}],"machines":[],"hidden_finished":0}),
+            );
+        });
+
+        let mut seen = Vec::new();
+        let labels = aliases(&[("local", "")]);
+        assert_eq!(
+            observe(&socket, "0.1.19", &labels, |value| seen.push(value)),
+            Err("Core socket closed")
+        );
+        server.join().unwrap();
+        assert_eq!(seen.len(), 1);
+        let first = seen.first().and_then(Option::as_ref).unwrap();
+        assert_eq!(first.get("local").and_then(|h| h.terminals), Some(1));
     }
 
     #[test]

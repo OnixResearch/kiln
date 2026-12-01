@@ -271,6 +271,99 @@ esac
 }
 
 #[test]
+fn hc_windows_list_and_capture_support_alphanumeric_terminal_addresses() -> TestResult {
+    let fixture = fixture()?;
+    let root = fixture._directory.path();
+    let local_windows = format!("/v1/machines/{COORDINATOR}/windows");
+    let remote_windows = format!("/v1/machines/{PEER}/windows");
+    let fake = executable(
+        "kiln-fleet-hc",
+        r##"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/hc-argv"
+case "$*" in
+  'ls --json')
+    printf '%s\n' '{"hidden_finished":0,"machines":[{"name":"saved-peer","state":"connected"}],"terminals":[{"address":"t2p","agent":"omp","cwd":"/repo","state":"live","status":"working","turn":0,"where":"kiln / fleet"},{"address":"saved-peer/t5x","agent":"claude","cwd":"/srv/kiln","state":"live","status":"idle","turn":1,"where":"kiln / peer"}]}' ;;
+  'get saved-peer/t5x --json')
+    printf '%s\n' '{"address":"saved-peer/t5x","cols":100,"rows":36,"cwd":"/srv/kiln","foreground":{"name":"claude","cwd":"/srv/kiln/crates","pid":7},"labels":{"herdr.seen":"0","where":"kiln / peer"},"name":null,"state":"live","status":{"app":"claude","state":"working"},"title":"Peer terminal"}' ;;
+  'read saved-peer/t5x --lines 2 --json')
+    printf '%s\n' '{"complete":true,"how":"history","text":"first\n\u001b[32msecond\u001b[0m\nthird\n"}' ;;
+  *) exit 2 ;;
+esac
+"##,
+    );
+    let inventory = json!({
+        "schema": "kiln.fleet-inventory.v1",
+        "executable": fake,
+        "environment": { "home": root, "path": "/bin:/usr/bin" },
+        "machines": [
+            { "label": COORDINATOR, "worktree_root": root },
+            { "label": PEER, "herdr_machine": "saved-peer", "worktree_root": root },
+        ],
+    });
+    fixture
+        .service
+        .set_herdr(kiln_adapter_herdr::HerdrClient::new(
+            kiln_adapter_herdr::HerdrInventory::from_json(&inventory.to_string())?,
+        )?);
+
+    // Invalid pane handle still fails before spawning hc.
+    let bad = fixture.call(
+        COORDINATOR,
+        "POST",
+        &format!("{remote_windows}/bad-id/capture?lines=2"),
+        Some(json!({})),
+    );
+    assert_eq!(bad.status, 400);
+    assert_eq!(text(&bad.body, "/code"), "fleet_herdr_window_invalid");
+    assert!(!root.join("hc-argv").exists());
+
+    // Local and remote listing via hc ls --json.
+    let local = fixture.call(COORDINATOR, "GET", &local_windows, None);
+    assert_eq!(local.status, 200);
+    assert_eq!(text(&local.body, "/windows/0/pane_id"), "t2p");
+    assert_eq!(text(&local.body, "/windows/0/terminal_id"), "t2p");
+
+    let remote = fixture.call(COORDINATOR, "GET", &remote_windows, None);
+    assert_eq!(remote.status, 200);
+    assert_eq!(text(&remote.body, "/windows/0/pane_id"), "t5x");
+    assert_eq!(
+        text(&remote.body, "/windows/0/terminal_id"),
+        "saved-peer/t5x"
+    );
+
+    // Plain-text capture of hc terminal address t5x.
+    let text_cap = fixture.call(
+        COORDINATOR,
+        "POST",
+        &format!("{remote_windows}/t5x/capture?lines=2"),
+        Some(json!({})),
+    );
+    assert_eq!(text_cap.status, 200);
+    assert_eq!(text(&text_cap.body, "/window/pane_id"), "t5x");
+    assert_eq!(text_cap.body.pointer("/window/seen"), Some(&json!(false)));
+    assert_eq!(text(&text_cap.body, "/text"), "second\nthird");
+
+    // ANSI capture returns cols/rows from hc get and raw ANSI bytes from hc read.
+    let ansi_cap = fixture.call(
+        COORDINATOR,
+        "POST",
+        &format!("{remote_windows}/t5x/capture?lines=2&format=ansi&source=visible"),
+        Some(json!({})),
+    );
+    assert_eq!(ansi_cap.status, 200);
+    assert_eq!(ansi_cap.body.pointer("/columns"), Some(&json!(100)));
+    assert_eq!(ansi_cap.body.pointer("/rows"), Some(&json!(36)));
+    assert_eq!(
+        text(&ansi_cap.body, "/ansi"),
+        "\u{1b}[32msecond\u{1b}[0m\r\nthird"
+    );
+
+    let argv = std::fs::read_to_string(root.join("hc-argv"))?;
+    assert!(!argv.contains("--session") && !argv.contains("--machine"));
+    Ok(())
+}
+
+#[test]
 // r[verify kiln.fleet.api.scenario.identity]
 fn peers_are_loopback_or_configured_tailnet_nodes() -> TestResult {
     let fixture = fixture()?;

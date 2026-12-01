@@ -700,6 +700,7 @@ mod tests {
         HerdrInventory {
             schema: INVENTORY_SCHEMA.to_owned(),
             executable: PathBuf::from("/bin/herdr"),
+            backend: None,
             session: "kiln".to_owned(),
             environment: HerdrEnvironment {
                 home: "/home/kiln".to_owned(),

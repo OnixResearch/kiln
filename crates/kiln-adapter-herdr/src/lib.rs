@@ -10,15 +10,17 @@
 //! Agent output is untrusted data.
 
 pub mod client;
+pub mod hc;
 pub mod inventory;
 pub mod placement;
 
 pub use client::{
     AgentObservation, AgentStatus, CreatedWorktree, FailureClass, HerdrAgent, HerdrClient,
-    HerdrFailure, HerdrPane, PaneScroll, StartedAgent, WorktreeEntry,
+    HerdrFailure, HerdrPane, PaneScroll, PaneSize, StartedAgent, WorktreeEntry,
 };
 pub use inventory::{
-    AgentKind, AgentSlots, HerdrEnvironment, HerdrInventory, HerdrMachine, INVENTORY_SCHEMA,
+    AgentKind, AgentSlots, HerdrBackend, HerdrEnvironment, HerdrInventory, HerdrMachine,
+    INVENTORY_SCHEMA, detect_backend_from_executable,
 };
 pub use placement::{
     AGENT_NAME_PREFIX, DEFAULT_MAX_CPU_PERMILLE, DEFAULT_MAX_GPU_PERMILLE,

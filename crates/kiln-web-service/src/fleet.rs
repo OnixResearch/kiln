@@ -516,16 +516,20 @@ fn machine_label(value: &str) -> bool {
 }
 
 fn pane_handle(value: &str) -> bool {
-    value.len() <= MAX_PANE_ID_BYTES
-        && !value.starts_with('-')
-        && value.split_once(":p").is_some_and(|(workspace, pane)| {
-            !workspace.is_empty()
-                && workspace
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-                && !pane.is_empty()
-                && pane.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        })
+    if value.is_empty() || value.len() > MAX_PANE_ID_BYTES || value.starts_with('-') {
+        return false;
+    }
+    let is_legacy = value.split_once(":p").is_some_and(|(workspace, pane)| {
+        !workspace.is_empty()
+            && !workspace.contains(':')
+            && workspace
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+            && !pane.is_empty()
+            && pane.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    });
+    let is_hc = value.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    is_legacy || is_hc
 }
 
 fn validated_claims_query(raw: &str) -> Option<String> {

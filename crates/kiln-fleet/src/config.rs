@@ -406,7 +406,7 @@ impl FleetConfig {
         if let Some(core) = &self.herdr_core {
             absolute(&core.socket, "herdr_core.socket")?;
             let mut aliases = BTreeSet::new();
-            if core.version != "0.1.19"
+            if !valid_herdr_core_version(&core.version)
                 || core.hosts.is_empty()
                 || core.hosts.iter().any(|(host, alias)| {
                     !machines.contains(host.as_str())
@@ -415,7 +415,7 @@ impl FleetConfig {
                 })
             {
                 return Err(
-                    "herdr_core requires version 0.1.19 and unique aliases for enrolled hosts"
+                    "herdr_core requires a generation-1 0.1.<patch> version and unique aliases for enrolled hosts"
                         .to_owned(),
                 );
             }
@@ -763,6 +763,20 @@ fn absolute(path: &Path, field: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Maximum ASCII digit count accepted for the patch component of a `0.1.<patch>` Core version.
+pub const MAX_HERDR_CORE_PATCH_DIGITS: usize = 6;
+
+/// Generation-1 Herdr Core protocol version: `0.1.<patch>` with bounded numeric patch.
+#[must_use]
+pub(crate) fn valid_herdr_core_version(version: &str) -> bool {
+    let Some(patch) = version.strip_prefix("0.1.") else {
+        return false;
+    };
+    !patch.is_empty()
+        && patch.len() <= MAX_HERDR_CORE_PATCH_DIGITS
+        && patch.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// `[a-z0-9][a-z0-9-]*`, bounded.
 #[must_use]
 pub fn machine_label(value: &str) -> bool {
@@ -902,17 +916,37 @@ mod tests {
     #[test]
     fn core_observation_pins_version_and_refuses_ambiguous_hosts() {
         let mut value = document();
-        value["herdr_core"] = json!({"socket":"/run/kiln/core.sock","version":"0.1.19","hosts":{"britton-desktop":"","aspen3":"west"}});
-        assert!(parse(&value).is_ok());
+        for accepted in ["0.1.18", "0.1.19", "0.1.20"] {
+            set(
+                &mut value,
+                "/herdr_core",
+                json!({"socket":"/run/kiln/core.sock","version":accepted,"hosts":{"britton-desktop":"","aspen3":"west"}}),
+            );
+            assert!(parse(&value).is_ok(), "{accepted}");
+        }
+        set(
+            &mut value,
+            "/herdr_core",
+            json!({"socket":"/run/kiln/core.sock","version":"0.1.19","hosts":{"britton-desktop":"","aspen3":"west"}}),
+        );
         for (field, invalid) in [
             ("socket", json!("relative.sock")),
-            ("version", json!("0.1.18")),
+            ("version", json!("0.2.0")),
+            ("version", json!("")),
+            ("version", json!("0.1.")),
+            ("version", json!("0.1.19-dev")),
+            ("version", json!("0.1.abc")),
+            ("version", json!("1.0.0")),
             ("hosts", json!({"britton-desktop":"west","aspen3":"west"})),
             ("hosts", json!({"not-enrolled":"west"})),
         ] {
             let mut rejected = value.clone();
-            rejected["herdr_core"][field] = invalid;
-            assert!(parse(&rejected).is_err(), "{field}");
+            set(
+                &mut rejected,
+                &format!("/herdr_core/{field}"),
+                invalid.clone(),
+            );
+            assert!(parse(&rejected).is_err(), "{field}={invalid}");
         }
     }
 
