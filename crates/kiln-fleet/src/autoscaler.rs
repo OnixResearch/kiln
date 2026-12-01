@@ -194,13 +194,13 @@ impl LocalMicroVmProvisioner {
                 "autoscaler_path: pool directory escaped root for '{pool_id}'"
             ));
         }
-        if let Ok(meta) = fs::symlink_metadata(&dir) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "autoscaler_path: pool directory {} must not be a symlink",
-                    dir.display()
-                ));
-            }
+        if let Ok(meta) = fs::symlink_metadata(&dir)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "autoscaler_path: pool directory {} must not be a symlink",
+                dir.display()
+            ));
         }
         Ok(dir)
     }

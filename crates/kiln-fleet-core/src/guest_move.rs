@@ -540,11 +540,12 @@ impl GuestMoveState {
                     | GuestMoveOutcome::RestoreFailedPaused
                     | GuestMoveOutcome::Aborted
             )
-            || self
-                .plan
-                .steps
-                .iter()
-                .any(|step| matches!(step.status, GuestMoveStepStatus::Requested | GuestMoveStepStatus::Failed))
+            || self.plan.steps.iter().any(|step| {
+                matches!(
+                    step.status,
+                    GuestMoveStepStatus::Requested | GuestMoveStepStatus::Failed
+                )
+            })
         {
             return None;
         }
@@ -724,10 +725,7 @@ impl GuestMoveState {
                 "another step is already requested and awaiting observation",
             ));
         }
-        for prior in GuestMoveStepKind::ORDERED
-            .into_iter()
-            .take(kind.index())
-        {
+        for prior in GuestMoveStepKind::ORDERED.into_iter().take(kind.index()) {
             if !self
                 .step(prior)
                 .is_some_and(|step| step.status == GuestMoveStepStatus::Observed)
@@ -837,11 +835,7 @@ impl GuestMoveState {
 
     /// Explicitly mark a step uncertain before or during an effect (e.g. Aspen grant
     /// or pre-step lost reply) so no later step can proceed without reconciliation.
-    pub fn mark_step_uncertain(
-        &mut self,
-        kind: GuestMoveStepKind,
-        cause: &str,
-    ) -> CoreResult<()> {
+    pub fn mark_step_uncertain(&mut self, kind: GuestMoveStepKind, cause: &str) -> CoreResult<()> {
         let cause = sanitize_diagnostic(cause)?;
         let step = self.step_mut(kind)?;
         if !matches!(
@@ -1022,7 +1016,10 @@ mod tests {
             GuestMoveStepKind::Transfer,
         ] {
             state.begin_step(step, src.fence, src.placement_version)?;
-            state.observe_step(step, GuestMoveStepObservation::Confirmed { evidence: id('e') })?;
+            state.observe_step(
+                step,
+                GuestMoveStepObservation::Confirmed { evidence: id('e') },
+            )?;
         }
 
         // Restore is blocked until Aspen placement grant is recorded.
@@ -1054,7 +1051,11 @@ mod tests {
         )?;
 
         assert_eq!(state.next_step(), Some(GuestMoveStepKind::Reconnect));
-        state.begin_step(GuestMoveStepKind::Reconnect, src.fence, src.placement_version)?;
+        state.begin_step(
+            GuestMoveStepKind::Reconnect,
+            src.fence,
+            src.placement_version,
+        )?;
         // RetireSource is blocked until reconnect is confirmed.
         assert!(
             state
@@ -1090,7 +1091,8 @@ mod tests {
 
     // r[verify kiln.sdlc.guest_move]
     #[test]
-    fn refuses_non_guest_non_running_duplicate_stale_and_incompatible_destination() -> CoreResult<()> {
+    fn refuses_non_guest_non_running_duplicate_stale_and_incompatible_destination() -> CoreResult<()>
+    {
         let src = source();
         let req = request(&src, "host-b");
         let dst = destination("host-b");
@@ -1114,7 +1116,7 @@ mod tests {
         );
 
         assert_eq!(
-            plan_guest_move(&src, &req, &dst, &[src.attempt.clone()])
+            plan_guest_move(&src, &req, &dst, core::slice::from_ref(&src.attempt))
                 .err()
                 .map(|d| d.code),
             Some("guest_move_duplicate_source".into())
@@ -1160,7 +1162,8 @@ mod tests {
 
     // r[verify kiln.sdlc.guest_move.scenario.uncertain]
     #[test]
-    fn lost_reply_enters_uncertain_blocks_progress_and_failed_restore_keeps_source() -> CoreResult<()> {
+    fn lost_reply_enters_uncertain_blocks_progress_and_failed_restore_keeps_source()
+    -> CoreResult<()> {
         let src = source();
         let req = request(&src, "host-b");
         let dst = destination("host-b");
@@ -1203,7 +1206,10 @@ mod tests {
 
         for step in [GuestMoveStepKind::Checkpoint, GuestMoveStepKind::Transfer] {
             state.begin_step(step, src.fence, src.placement_version)?;
-            state.observe_step(step, GuestMoveStepObservation::Confirmed { evidence: id('e') })?;
+            state.observe_step(
+                step,
+                GuestMoveStepObservation::Confirmed { evidence: id('e') },
+            )?;
         }
         state.record_aspen_grant(DestinationPlacementGrant {
             plan: state.plan.identity.clone(),

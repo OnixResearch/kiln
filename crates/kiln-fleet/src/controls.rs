@@ -147,7 +147,8 @@ impl FleetControls {
     pub fn draining_machines(&self) -> Vec<String> {
         self.drained_machines
             .iter()
-            .filter_map(|(machine, record)| record.draining.then(|| machine.clone()))
+            .filter(|(_, record)| record.draining)
+            .map(|(machine, _)| machine.clone())
             .collect()
     }
 
@@ -1355,7 +1356,7 @@ mod tests {
         assert!(ok);
         assert!(err.is_none());
         assert_eq!(
-            slots.unwrap().pointer("/omp"),
+            slots.as_ref().and_then(|value| value.pointer("/omp")),
             Some(&json!({ "used": 1, "capacity": 2, "free": 1 }))
         );
     }
@@ -1410,7 +1411,8 @@ mod tests {
     #[test]
     fn select_expired_claims_orders_newest_and_bounds() {
         let make = |ch: char, state: ClaimState, expires_ms: u64| FleetClaim {
-            identity: ContentId::from_blake3_hex(ch.to_string().repeat(64)).unwrap(),
+            identity: ContentId::from_blake3_hex(ch.to_string().repeat(64))
+                .unwrap_or_else(|error| unreachable!("{error:?}")),
             scope: FleetScope {
                 target: FleetTarget::Repository("onixresearch/kiln".into()),
                 path: ScopePath::Whole,
@@ -1443,8 +1445,8 @@ mod tests {
         let (rows, truncated) = select_expired_claims(&map, 1_000, 2);
         assert!(truncated);
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].identity, c_exp2.identity);
-        assert_eq!(rows[1].identity, c_overdue.identity);
+        assert_eq!(rows.first().map(|r| &r.identity), Some(&c_exp2.identity));
+        assert_eq!(rows.get(1).map(|r| &r.identity), Some(&c_overdue.identity));
     }
 
     #[test]

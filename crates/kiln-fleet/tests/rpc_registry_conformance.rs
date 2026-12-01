@@ -625,7 +625,8 @@ fn authority_fleet_map() -> BTreeMap<String, EntryClass> {
 #[test]
 fn registry_has_exact_bidirectional_parity_with_authority_entry_points() -> TestResult {
     validate_rpc_registry(FLEET_RPC_REGISTRY)?;
-    assert_eq!(FLEET_RPC_REGISTRY.len(), 97);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), FleetRpcId::COUNT);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 106);
     let authority = authority_fleet_map();
     assert_eq!(authority.len(), FLEET_RPC_REGISTRY.len());
     check_authority_parity(FLEET_RPC_REGISTRY, &authority)
@@ -765,6 +766,30 @@ fn match_rpc_endpoint_enforces_query_bounds_positive_and_negative() -> TestResul
             Some("repository=onixresearch/kiln&change=add-api&archived=false"),
             "fleet.cairn.detail",
         ),
+        (
+            "GET",
+            "/v1/watch",
+            Some("since=0&repo=onixresearch/kiln"),
+            "fleet.watch",
+        ),
+        (
+            "GET",
+            "/v1/work",
+            Some("repo=onixresearch/kiln&owner=alice&tenant=team-alpha&mine=true"),
+            "fleet.work.list",
+        ),
+        (
+            "GET",
+            "/v1/windows",
+            Some("machine=aspen3"),
+            "fleet.windows.list",
+        ),
+        (
+            "GET",
+            "/v1/machines/aspen3/windows/w1:p1/stream",
+            Some("history=500&observe=true"),
+            "fleet.machines.windows.stream",
+        ),
     ] {
         let matched = match_rpc_endpoint(method, path, query)
             .map_err(|(_, _, msg)| format!("unexpected query rejection for {path}: {msg}"))?;
@@ -808,6 +833,26 @@ fn match_rpc_endpoint_enforces_query_bounds_positive_and_negative() -> TestResul
         ("GET", "/v1/cairn/changes", Some("repository=../bad")),
         ("GET", "/v1/cairn/detail", Some("change=../bad")),
         ("GET", "/v1/cairn/detail", Some("unknown=1")),
+        ("GET", "/v1/watch", Some("repo=../escape")),
+        ("GET", "/v1/work", Some("repo=../escape")),
+        ("GET", "/v1/work", Some("tenant=BAD_TENANT!")),
+        ("GET", "/v1/work", Some("mine=maybe")),
+        ("GET", "/v1/work", Some("unknown=1")),
+        ("GET", "/v1/windows", Some("machine=Aspen3")),
+        ("GET", "/v1/windows", Some("unknown=1")),
+        (
+            "GET",
+            "/v1/machines/aspen3/windows/w1:p1/stream",
+            Some("history=5001"),
+        ),
+        (
+            "GET",
+            "/v1/machines/aspen3/windows/w1:p1/stream",
+            Some("observe=yes"),
+        ),
+        ("GET", "/v1/whoami", Some("unexpected=1")),
+        ("GET", "/v1/presence", Some("unexpected=1")),
+        ("GET", "/v1/fairness", Some("unexpected=1")),
     ] {
         let err = match_rpc_endpoint(method, path, query);
         assert!(

@@ -56,6 +56,7 @@ fn req(
         query: None,
         body: bytes,
         authorization: authorization.map(str::to_owned),
+        if_none_match: None,
     })
 }
 

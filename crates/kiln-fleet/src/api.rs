@@ -6,6 +6,8 @@
 //! through [`crate::store::classify`]. Returned text written by agents is
 //! data, never instructions.
 
+#![allow(clippy::result_large_err)]
+
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -20,11 +22,16 @@ use kiln_fleet_core::drift::{
     ConditionStatus, DEFAULT_STATUS_STALE_AFTER_MS, MachineCondition, MachineConditionKind,
     MachineObservedStatus, SpecUpdateRequest, classify_machine_drift,
 };
+use kiln_fleet_core::fairness::{
+    DEFAULT_MAX_ACTIVE_ATTEMPTS, FairWorkCandidate, FleetCapacity, TenantUsage,
+    rank_work_fair_share,
+};
 use kiln_fleet_core::finalizers::{FinalizerCommand, FinalizerKey};
 use kiln_fleet_core::live_policy::{
     LiveMachineSlotOverride, LivePolicyPatch, LivePolicyState, apply_live_policy_patch,
     validate_live_policy_patch,
 };
+use kiln_fleet_core::multi_user::{PaneControlConflict, PaneLeaseRegistry, PrincipalIdentity};
 use kiln_fleet_core::reconciler::{
     FinalizerBackoffPolicy, HostReconcileInput, RolloutPolicy, plan_drift_reconcile,
     plan_finalizer_reconcile,
@@ -40,16 +47,19 @@ use kiln_fleet_core::scheduling::{
 };
 use kiln_fleet_core::tokens::{
     API_TOKEN_PREFIX, ApiTokenAction, ApiTokenMintSpec, ApiTokenRecord, AuthorAssociation,
-    TokenRole, create_pr_approval, decide_pr_approval, mint_api_token_record, verify_api_token,
+    TokenRole, create_pr_approval, decide_pr_approval, mint_api_token_record, role_permits,
+    verify_api_token,
 };
 use kiln_fleet_core::watch::{WatchError, WatchEvent};
 use kiln_fleet_core::wire_types::{
-    CairnArchiveRequest, CairnArtifactKind as WireCairnArtifactKind, CairnArtifactRequest,
-    CairnCreateRequest, CairnDependAction as WireCairnDependAction, CairnDependRequest,
-    CairnPromoteRequest, CairnValidateRequest, MergeTrainDequeueRequest, MergeTrainPauseRequest,
-    MergeTrainResumeRequest, ProjectEnrollRequest, ProjectMode as WireProjectMode,
-    ProjectRemoveRequest, WindowSendKeysRequest, WindowSendTextRequest, WorkAdmitRequest,
-    WorkCancelRequest, WorkPriorityRequest, WorkPromoteFleetRequest, WorkResetBudgetRequest,
+    BulkWindowsResponse, CairnArchiveRequest, CairnArtifactKind as WireCairnArtifactKind,
+    CairnArtifactRequest, CairnCreateRequest, CairnDependAction as WireCairnDependAction,
+    CairnDependRequest, CairnPromoteRequest, CairnValidateRequest, MachineLabel,
+    MergeTrainDequeueRequest, MergeTrainPauseRequest, MergeTrainResumeRequest,
+    PaneControlAcquireRequest, PaneControlReleaseRequest, PresenceHeartbeatRequest,
+    ProjectEnrollRequest, ProjectMode as WireProjectMode, ProjectRemoveRequest, TenantId,
+    WindowSendKeysRequest, WindowSendTextRequest, WorkAdmitRequest, WorkCancelRequest,
+    WorkPriorityRequest, WorkPromoteFleetRequest, WorkResetBudgetRequest,
 };
 use kiln_fleet_core::workload_identity::{
     UcanCapability, WorkloadTokenFormat, WorkloadTokenRequest,
@@ -76,8 +86,8 @@ use serde_json::{Value, json};
 use crate::autoscaler::{FailClosedProvisioner, LocalMicroVmProvisioner, apply_compute_scale};
 use crate::cairn_lifecycle::{
     CairnArtifactKind, CairnDependAction, CairnError, MAX_CAIRN_CHANGE_ID_BYTES, archive_change,
-    create_change, extract_summary, get_detail, list_changes, update_artifact, update_dependency,
-    validate_change, validate_change_id,
+    create_change, extract_summary, get_detail, list_changes, update_artifact_cas,
+    update_dependency, validate_change, validate_change_id,
 };
 use crate::config::{FleetConfig, fleet_console_target, machine_label, validate_console_url};
 use crate::controls::{
@@ -91,6 +101,10 @@ use crate::http::{Request, Response};
 use crate::identity::PeerIdentity;
 use crate::log;
 use crate::merge_train::{MergeTrainStore, MergeTrainStoreError};
+use crate::pane_hub::{
+    PANE_STREAM_DEFAULT_HISTORY, PANE_STREAM_MAX_HISTORY, PaneAttachSpec, PaneCache,
+    PaneStreamBroker, build_hc_attach_spec, format_fallback_sse_data,
+};
 use crate::projects::{ProjectError, ProjectMode, ProjectRegistry, validate_repo_name};
 use crate::store::{Store, classify, error_code};
 use crate::swarm::SwarmLink;
@@ -113,6 +127,34 @@ pub const MAX_WATCH_WAIT_MS: u64 = 30_000;
 const MAX_WINDOW_TEXT_BYTES: usize = 24 * 1_024;
 /// Raw bound for a visible-screen ANSI snapshot sent to the browser viewer.
 const MAX_WINDOW_ANSI_BYTES: usize = 64 * 1_024;
+/// Bounded count of work tenant/owner attribution records cached in memory.
+const MAX_WORK_META_ENTRIES: usize = 4_096;
+/// Maximum byte length of a `POST /v1/presence` view label.
+const MAX_PRESENCE_VIEW_BYTES: usize = 64;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WorkMeta {
+    tenant: Option<String>,
+    owner: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct WorkFilter {
+    repo: Option<String>,
+    owner: Option<String>,
+    tenant: Option<String>,
+    mine_principal: Option<String>,
+}
+
+/// Verified parameters returned by [`Service::authorize_pane_stream`] for the
+/// async SSE PTY streamer in `server.rs`.
+#[derive(Clone, Debug)]
+pub struct AuthorizedPaneStream {
+    pub principal: String,
+    pub machine: String,
+    pub pane_id: String,
+    pub attach_spec: Result<PaneAttachSpec, String>,
+}
 
 #[derive(Debug, Default)]
 struct CoreObservations {
@@ -249,6 +291,10 @@ pub struct Service {
     live_policy: RwLock<LivePolicyState>,
     merge_train: MergeTrainStore,
     projects: ProjectRegistry,
+    pane_leases: Mutex<PaneLeaseRegistry>,
+    pane_cache: PaneCache,
+    pane_stream_broker: Arc<PaneStreamBroker>,
+    work_meta: Mutex<BTreeMap<String, WorkMeta>>,
 }
 
 #[derive(Deserialize)]
@@ -787,6 +833,10 @@ impl Service {
             live_policy: RwLock::new(initial_live_policy),
             merge_train,
             projects,
+            pane_leases: Mutex::new(PaneLeaseRegistry::new()),
+            pane_cache: PaneCache::default(),
+            pane_stream_broker: Arc::new(PaneStreamBroker::new()),
+            work_meta: Mutex::default(),
         })
     }
 
@@ -984,7 +1034,7 @@ impl Service {
     }
 
     // r[impl kiln.fleet.api]
-    /// Authenticate the peer, then route.
+    /// Authenticate the peer, resolve its [`PrincipalIdentity`], then route.
     #[must_use]
     pub fn handle(&self, peer: IpAddr, request: &Request) -> Response {
         if matches!(
@@ -1014,12 +1064,28 @@ impl Service {
             };
         }
         let now_ms = (self.clock)();
-        match self.identity.identify(peer, now_ms) {
-            Ok(machine) => self.route(&machine, request, now_ms),
+        match self.identity.identify_principal(peer, now_ms) {
+            Ok(peer_principal) => {
+                match self.resolve_principal(
+                    &peer_principal.machine,
+                    peer_principal.user_login.as_deref(),
+                    request,
+                    now_ms,
+                ) {
+                    Ok(principal) => self.route_with_principal(&principal, request, now_ms),
+                    Err(response) => {
+                        log::warn(
+                            "api.refused_token",
+                            json!({ "peer": peer.to_string(), "path": request.path }),
+                        );
+                        response
+                    }
+                }
+            }
             Err(error) => {
-                if let Some(bearer) = request.bearer_token() {
-                    match self.authenticate_bearer_token(bearer, request, now_ms) {
-                        Ok(machine) => self.route(&machine, request, now_ms),
+                if request.bearer_token().is_some() {
+                    match self.resolve_principal("", None, request, now_ms) {
+                        Ok(principal) => self.route_with_principal(&principal, request, now_ms),
                         Err(response) => {
                             log::warn(
                                 "api.refused_token",
@@ -1039,26 +1105,187 @@ impl Service {
         }
     }
 
-    fn authenticate_bearer_token(
+    /// Resolve a caller's [`PrincipalIdentity`] from either an explicit
+    /// `Authorization: Bearer kiln_...` token or the authenticated Tailscale/loopback
+    /// peer machine + optional Tailscale `UserProfile.LoginName`.
+    ///
+    /// # Errors
+    /// Returns `401 Unauthorized` when a Bearer token is supplied and fails
+    /// verification (invalid, expired, or revoked), or a store error if token
+    /// lookup fails.
+    pub fn resolve_principal(
         &self,
-        bearer: &str,
+        peer_machine: &str,
+        peer_user_login: Option<&str>,
         request: &Request,
         now_ms: u64,
-    ) -> Result<String, Response> {
-        let records = self
-            .open("GET /v1/tokens")?
-            .list_api_tokens()
-            .map_err(|error| store_error(&error))?;
-        let action = required_token_action(&request.method, &request.path);
-        let auth = verify_api_token(bearer, &records, action, None, now_ms, None)
-            .map_err(|diagnostic| Response::error(403, "fleet_token", diagnostic.message))?;
-        Ok(format!("token:{}", auth.owner))
+    ) -> Result<PrincipalIdentity, Response> {
+        if let Some(bearer) = request.bearer_token() {
+            let records = match self.store.list_api_tokens_read_only() {
+                Some(records) => records,
+                None => self
+                    .open("GET /v1/tokens")?
+                    .list_api_tokens()
+                    .map_err(|error| store_error(&error))?,
+            };
+            let auth = verify_api_token(
+                bearer,
+                &records,
+                ApiTokenAction::ReadFleet,
+                None,
+                now_ms,
+                None,
+            )
+            .map_err(|diagnostic| Response::error(401, &diagnostic.code, diagnostic.message))?;
+            let allowed_repos = records
+                .iter()
+                .find(|record| record.token_id == auth.token_id)
+                .map(|record| record.allowed_repos.clone())
+                .unwrap_or_default();
+            let machine = if peer_machine.is_empty() {
+                format!("token:{}", auth.owner)
+            } else {
+                peer_machine.to_owned()
+            };
+            return Ok(PrincipalIdentity {
+                machine,
+                user_login: Some(auth.owner),
+                token_id: Some(auth.token_id),
+                role: auth.role,
+                allowed_repos,
+            });
+        }
+
+        if self.config.is_operator(peer_machine) {
+            return Ok(PrincipalIdentity {
+                machine: peer_machine.to_owned(),
+                user_login: peer_user_login.map(ToOwned::to_owned),
+                token_id: None,
+                role: TokenRole::Admin,
+                allowed_repos: vec!["*".to_owned()],
+            });
+        }
+
+        Ok(PrincipalIdentity {
+            machine: peer_machine.to_owned(),
+            user_login: peer_user_login.map(ToOwned::to_owned),
+            token_id: None,
+            role: TokenRole::ReadOnly,
+            allowed_repos: Vec::new(),
+        })
+    }
+
+    /// Shared broker for live `GET /v1/machines/{name}/windows/{pane}/stream` SSE sessions.
+    #[must_use]
+    pub fn pane_stream_broker(&self) -> Arc<PaneStreamBroker> {
+        Arc::clone(&self.pane_stream_broker)
+    }
+
+    /// Shared coalesced per-host pane cache.
+    #[must_use]
+    pub const fn pane_cache(&self) -> &PaneCache {
+        &self.pane_cache
+    }
+
+    /// Record or refresh an active observer for `(machine, pane_id)`.
+    pub fn record_pane_observer(&self, machine: &str, pane_id: &str, principal: &str) {
+        let now_ms = (self.clock)();
+        if let Ok(mut registry) = self.pane_leases.lock() {
+            let _ = registry.record_observer(machine, pane_id, principal, now_ms);
+        }
+    }
+
+    /// Authenticate, authorize (`PaneObserve`), validate query/target, and record
+    /// observer presence for an async live `GET /v1/machines/{name}/windows/{pane}/stream`
+    /// connection before opening the shared `hc attach` stream.
+    ///
+    /// # Errors
+    /// Returns the exact HTTP error response (`400`, `401`, `403`, or `404`) when
+    /// authentication, authorization, or target validation fails.
+    pub fn authorize_pane_stream(
+        &self,
+        peer: IpAddr,
+        request: &Request,
+        host: &str,
+        pane_id: &str,
+    ) -> Result<AuthorizedPaneStream, Response> {
+        let now_ms = (self.clock)();
+        let principal = match self.identity.identify_principal(peer, now_ms) {
+            Ok(peer_principal) => self.resolve_principal(
+                &peer_principal.machine,
+                peer_principal.user_login.as_deref(),
+                request,
+                now_ms,
+            )?,
+            Err(error) => {
+                if request.bearer_token().is_some() {
+                    self.resolve_principal("", None, request, now_ms)?
+                } else {
+                    return Err(Response::error(403, "fleet_peer", error));
+                }
+            }
+        };
+        if let Err((status, code, message)) =
+            match_rpc_endpoint("GET", &request.path, request.query.as_deref())
+        {
+            return Err(Response::error(status, code, message));
+        }
+        self.authorize_principal(&principal, ApiTokenAction::PaneObserve, None)?;
+        if !machine_label(host) || !self.config.machines().contains(host) {
+            return Err(Response::error(
+                404,
+                "fleet_herdr_host_unknown",
+                "host is not configured for Herdr windows",
+            ));
+        }
+        if !pane_handle(pane_id) {
+            return Err(Response::error(
+                400,
+                "fleet_herdr_window_invalid",
+                "invalid native pane ID",
+            ));
+        }
+        let history = parse_pane_stream_history(request.query.as_deref())?;
+        let display = principal.display_name();
+        if let Ok(mut registry) = self.pane_leases.lock() {
+            let _ = registry.record_observer(host, pane_id, &display, now_ms);
+        }
+        let attach_spec = match self.window_host(host) {
+            Ok(herdr) => build_hc_attach_spec(herdr.inventory(), host, pane_id, history),
+            Err(resp) => Err(resp
+                .body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("herdr is unavailable on this host")
+                .to_owned()),
+        };
+        Ok(AuthorizedPaneStream {
+            principal: display,
+            machine: host.to_owned(),
+            pane_id: pane_id.to_owned(),
+            attach_spec,
+        })
     }
 
     // r[impl kiln.fleet.unified_console_surface]
     /// Route one request from an authenticated `machine`.
     #[must_use]
     pub fn route(&self, machine: &str, request: &Request, now_ms: u64) -> Response {
+        match self.resolve_principal(machine, None, request, now_ms) {
+            Ok(principal) => self.route_with_principal(&principal, request, now_ms),
+            Err(response) => response,
+        }
+    }
+
+    /// Route one request with an already-resolved [`PrincipalIdentity`].
+    #[must_use]
+    pub fn route_with_principal(
+        &self,
+        principal: &PrincipalIdentity,
+        request: &Request,
+        now_ms: u64,
+    ) -> Response {
+        let machine = principal.machine.as_str();
         if matches!(request.path.as_str(), "/" | "/ui") {
             if request.method != "GET" {
                 return Response::error(405, "fleet_method", "method not allowed on this route");
@@ -1070,8 +1297,21 @@ impl Service {
         };
         let segments: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
         let method = request.method.as_str();
+        if principal.token_id.is_some() {
+            let action = required_token_action(method, &request.path);
+            if !role_permits(principal.role, action) {
+                return Response::error(
+                    403,
+                    "fleet_token",
+                    format!(
+                        "api token role `{:?}` does not permit `{:?}`",
+                        principal.role, action
+                    ),
+                );
+            }
+        }
         if let Some(spec) = lookup_rpc_route(method, &request.path)
-            && let Err(response) = self.enforce_rpc_access_tier(spec, machine)
+            && let Err(response) = self.enforce_rpc_access_tier(spec, principal)
         {
             return response;
         }
@@ -1080,12 +1320,14 @@ impl Service {
         {
             return Response::error(status, code, message);
         }
+        let no_slash = !rest.ends_with('/');
         let outcome = match (method, segments.as_slice()) {
             ("GET", ["health"]) => Ok(Response::new(
                 200,
                 json!({ "machine": self.config.machine, "version": env!("CARGO_PKG_VERSION"), "api": API_VERSION, "peer": machine }),
             )),
-            ("GET", ["snapshot"]) => self.snapshot(machine, now_ms),
+            ("GET", ["whoami"]) => Ok(Response::new(200, json!(principal.to_whoami_dto()))),
+            ("GET", ["snapshot"]) => self.snapshot(principal, request, now_ms),
             ("GET", ["watch"]) => self.watch(request.query.as_deref(), now_ms),
             ("GET", ["machines"]) => self.machines(now_ms),
             ("GET", ["machines", "drift"]) => self.machines_drift(now_ms),
@@ -1115,21 +1357,37 @@ impl Service {
             ("POST", ["finalizers", id, "force-clear"]) => {
                 self.force_clear_finalizer(machine, id, &request.body, now_ms)
             }
+            ("GET", ["windows"]) => self.bulk_windows(principal, request, now_ms),
             ("GET", ["machines", name, "windows"]) if !rest.ends_with('/') => {
-                self.herdr_windows(name, request)
+                self.herdr_windows(principal, name, request, now_ms)
             }
             ("POST", ["machines", name, "windows", pane, "capture"]) if !rest.ends_with('/') => {
                 self.capture_herdr_window(machine, name, pane, request)
             }
             ("POST", ["machines", name, "windows", pane, "send"]) if !rest.ends_with('/') => {
-                self.send_herdr_window(machine, name, pane, request)
+                self.send_herdr_window(principal, name, pane, request, now_ms)
             }
             ("POST", ["machines", name, "windows", pane, "keys"]) if !rest.ends_with('/') => {
-                self.keys_herdr_window(machine, name, pane, request)
+                self.keys_herdr_window(principal, name, pane, request, now_ms)
             }
             ("POST", ["machines", name, "windows", pane, "interrupt"]) if !rest.ends_with('/') => {
-                self.interrupt_herdr_window(machine, name, pane, request)
+                self.interrupt_herdr_window(principal, name, pane, request, now_ms)
             }
+            ("GET", ["machines", name, "windows", pane, "control"]) if !rest.ends_with('/') => {
+                self.pane_control_get(principal, name, pane, now_ms)
+            }
+            ("POST", ["machines", name, "windows", pane, "control", "acquire"]) if no_slash => {
+                self.pane_control_acquire(principal, name, pane, &request.body, now_ms)
+            }
+            ("POST", ["machines", name, "windows", pane, "control", "release"]) if no_slash => {
+                self.pane_control_release(principal, name, pane, &request.body, now_ms)
+            }
+            ("GET", ["machines", name, "windows", pane, "stream"]) if !rest.ends_with('/') => {
+                self.pane_stream_sync_fallback(principal, name, pane, request, now_ms)
+            }
+            ("GET", ["presence"]) => self.presence_list(now_ms),
+            ("POST", ["presence"]) => self.presence_heartbeat(principal, &request.body, now_ms),
+            ("GET", ["fairness"]) => self.fairness_status(now_ms),
             ("GET", ["repositories"]) => self.repositories(request.query.as_deref(), now_ms),
             ("POST", ["machines", name, "drain"]) => {
                 self.drain_machine(machine, name, &request.body, now_ms)
@@ -1141,19 +1399,19 @@ impl Service {
             ("POST", ["claims", id, "release"]) => self.release(machine, id, &request.body, now_ms),
             ("POST", ["claims", id, "widen"]) => self.widen(machine, id, &request.body, now_ms),
             ("POST", ["claims", id, "narrow"]) => self.narrow(machine, id, &request.body, now_ms),
-            ("GET", ["work"]) => self.work(now_ms),
-            ("POST", ["work", "admit"]) => self.admit_work(machine, &request.body, now_ms),
+            ("GET", ["work"]) => self.work(principal, request, now_ms),
+            ("POST", ["work", "admit"]) => self.admit_work(principal, &request.body, now_ms),
             ("POST", ["work", id, "priority"]) => {
-                self.reprioritize_work(machine, id, &request.body, now_ms)
+                self.reprioritize_work(principal, id, &request.body, now_ms)
             }
             ("POST", ["work", id, "reset-budget"]) => {
-                self.reset_work_budget(machine, id, &request.body, now_ms)
+                self.reset_work_budget(principal, id, &request.body, now_ms)
             }
             ("POST", ["work", id, "promote-fleet"]) => {
-                self.promote_work_fleet(machine, id, &request.body, now_ms)
+                self.promote_work_fleet(principal, id, &request.body, now_ms)
             }
             ("POST", ["work", id, "cancel"]) => {
-                self.cancel_work(machine, id, &request.body, now_ms)
+                self.cancel_work(principal, id, &request.body, now_ms)
             }
             ("GET", ["attempts"]) => self.attempts(now_ms),
             ("GET", ["attempts", id, "pane"]) => self.attempt_pane(id, request.query.as_deref()),
@@ -1258,23 +1516,28 @@ impl Service {
             ("POST", ["merge-train", "reorder"]) => {
                 self.merge_train_reorder(machine, &request.body, now_ms)
             }
-            ("GET", ["projects"]) => self.list_projects(),
-            ("POST", ["projects", "enroll"]) => self.enroll_project(machine, &request.body, now_ms),
-            ("POST", ["projects", "remove"]) => self.remove_project(machine, &request.body, now_ms),
-            ("GET", ["cairn", "changes"]) => self.cairn_changes(request.query.as_deref()),
+            ("GET", ["projects"]) => self.list_projects(request),
+            ("POST", ["projects", "enroll"]) => {
+                self.enroll_project(principal, &request.body, now_ms)
+            }
+            ("POST", ["projects", "remove"]) => {
+                self.remove_project(principal, &request.body, now_ms)
+            }
+            ("GET", ["cairn", "changes"]) => self.cairn_changes(request),
             ("GET", ["cairn", "detail"]) => self.cairn_detail(request.query.as_deref()),
-            ("POST", ["cairn", "create"]) => self.cairn_create(machine, &request.body),
-            ("POST", ["cairn", "artifact"]) => self.cairn_artifact(machine, &request.body),
-            ("POST", ["cairn", "validate"]) => self.cairn_validate(machine, &request.body),
-            ("POST", ["cairn", "depend"]) => self.cairn_depend(machine, &request.body),
-            ("POST", ["cairn", "promote"]) => self.cairn_promote(machine, &request.body, now_ms),
-            ("POST", ["cairn", "archive"]) => self.cairn_archive(machine, &request.body, now_ms),
+            ("POST", ["cairn", "create"]) => self.cairn_create(principal, &request.body),
+            ("POST", ["cairn", "artifact"]) => self.cairn_artifact(principal, &request.body),
+            ("POST", ["cairn", "validate"]) => self.cairn_validate(principal, &request.body),
+            ("POST", ["cairn", "depend"]) => self.cairn_depend(principal, &request.body),
+            ("POST", ["cairn", "promote"]) => self.cairn_promote(principal, &request.body, now_ms),
+            ("POST", ["cairn", "archive"]) => self.cairn_archive(principal, &request.body, now_ms),
             (
                 _,
                 [
-                    "health" | "snapshot" | "watch" | "machines" | "repositories" | "version"
-                    | "claims" | "work" | "attempts" | "decisions" | "metrics" | "swarms"
-                    | "disruption-budgets" | "finalizers" | "tokens" | "approvals" | "projects",
+                    "health" | "whoami" | "snapshot" | "watch" | "machines" | "windows"
+                    | "presence" | "fairness" | "repositories" | "version" | "claims" | "work"
+                    | "attempts" | "decisions" | "metrics" | "swarms" | "disruption-budgets"
+                    | "finalizers" | "tokens" | "approvals" | "projects",
                 ]
                 | ["machines", "drift"]
                 | ["projects", "enroll" | "remove"]
@@ -1305,7 +1568,15 @@ impl Service {
                     _,
                     "windows",
                     _,
-                    "capture" | "send" | "keys" | "interrupt",
+                    "capture" | "send" | "keys" | "interrupt" | "control" | "stream",
+                ]
+                | [
+                    "machines",
+                    _,
+                    "windows",
+                    _,
+                    "control",
+                    "acquire" | "release",
                 ]
                 | ["work", "admit"]
                 | [
@@ -1825,11 +2096,20 @@ impl Service {
     }
 
     /// Single-transaction consistent snapshot replacing 7 sequential HTTP polls.
-    fn snapshot(&self, machine: &str, now_ms: u64) -> Handled {
+    fn snapshot(&self, principal: &PrincipalIdentity, request: &Request, now_ms: u64) -> Handled {
+        let machine = principal.machine.as_str();
         let mut implementer = self.open("GET /v1/snapshot")?;
         let snap = implementer
             .fleet_snapshot(now_ms)
             .map_err(|error| store_error(&error))?;
+        let etag = format!(
+            "\"rv-{}-{}\"",
+            snap.head_rv,
+            short_hex(&snap.observation_version)
+        );
+        if request.matches_etag(&etag) {
+            return Ok(Response::not_modified(etag));
+        }
         let state = &snap.fleet;
         let ledger = &snap.work;
         let attempts_ledger = &snap.attempts;
@@ -1986,7 +2266,8 @@ impl Service {
                 },
                 "finalizers": state.finalizers,
             }),
-        ))
+        )
+        .with_etag(etag))
     }
 
     // r[impl kiln.fleet.watch.monotonic]
@@ -1996,6 +2277,7 @@ impl Service {
         let mut since_rv: u64 = 0;
         let mut sse_format = false;
         let mut wait_ms: u64 = 0;
+        let mut repo_filter: Option<String> = None;
         if let Some(raw) = query {
             for pair in raw.split('&').filter(|part| !part.is_empty()) {
                 let (key, val) = pair.split_once('=').ok_or_else(|| {
@@ -2035,11 +2317,14 @@ impl Service {
                         }
                         wait_ms = parsed;
                     }
+                    "repo" if repo_filter.is_none() => {
+                        repo_filter = Some(decode_query_repo(val)?);
+                    }
                     _ => {
                         return Err(Response::error(
                             400,
                             "fleet_query",
-                            "watch accepts only since, format, and wait_ms parameters",
+                            "watch accepts only since, format, wait_ms, and repo parameters",
                         ));
                     }
                 }
@@ -2054,17 +2339,25 @@ impl Service {
                 .open("GET /v1/watch")?
                 .fleet_watch_since(since_rv)
                 .map_err(|error| store_error(&error))?;
-            if let Ok((_, ref events)) = outcome
-                && events.is_empty()
-                && let Some(deadline) = deadline
-                && self.wait_watch_change(epoch, deadline).is_some()
-            {
-                continue;
+            if let Ok((_, ref events)) = outcome {
+                let matched_any = match &repo_filter {
+                    Some(repo) => events.iter().any(|ev| watch_event_matches_repo(ev, repo)),
+                    None => !events.is_empty(),
+                };
+                if !matched_any
+                    && let Some(deadline) = deadline
+                    && self.wait_watch_change(epoch, deadline).is_some()
+                {
+                    continue;
+                }
             }
             break outcome;
         };
         match outcome {
-            Ok((head_rv, events)) => {
+            Ok((head_rv, mut events)) => {
+                if let Some(ref repo) = repo_filter {
+                    events.retain(|ev| watch_event_matches_repo(ev, repo));
+                }
                 let bookmark = WatchEvent {
                     rv: head_rv,
                     kind: kiln_fleet_core::watch::WatchEventKind::Bookmark,
@@ -2838,6 +3131,82 @@ impl Service {
         Ok(response)
     }
 
+    fn work_meta_for(&self, work_id: &str) -> Option<WorkMeta> {
+        self.work_meta
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(work_id).cloned())
+    }
+
+    fn record_work_meta(&self, work_id: &str, tenant: Option<String>, owner: String) {
+        if let Ok(mut guard) = self.work_meta.lock() {
+            if guard.len() >= MAX_WORK_META_ENTRIES
+                && !guard.contains_key(work_id)
+                && let Some(first_key) = guard.keys().next().cloned()
+            {
+                guard.remove(&first_key);
+            }
+            guard.insert(work_id.to_owned(), WorkMeta { tenant, owner });
+        }
+    }
+
+    fn propagate_work_meta(&self, old_work_id: &str, new_work_id: &str) {
+        if old_work_id == new_work_id {
+            return;
+        }
+        if let Ok(mut guard) = self.work_meta.lock()
+            && let Some(meta) = guard.get(old_work_id).cloned()
+        {
+            guard.insert(new_work_id.to_owned(), meta);
+        }
+    }
+
+    fn current_fleet_rv(&self) -> Result<u64, Response> {
+        if let Some(rv) = self.store.fleet_head_rv_read_only() {
+            return Ok(rv);
+        }
+        self.open("GET /v1/snapshot")?
+            .fleet_head_rv()
+            .map_err(|error| store_error(&error))
+    }
+
+    fn check_fleet_cas(&self, expected_rv: Option<u64>, current_rv: u64) -> Result<(), Response> {
+        let Some(expected) = expected_rv else {
+            return Ok(());
+        };
+        if expected == current_rv {
+            Ok(())
+        } else {
+            Err(Response::new(
+                409,
+                json!({
+                    "code": "fleet_cas_conflict",
+                    "error": format!(
+                        "fleet resource version conflict: expected rv {expected}, current rv {current_rv}"
+                    ),
+                    "expected_rv": expected,
+                    "current_rv": current_rv,
+                }),
+            ))
+        }
+    }
+
+    fn authorize_principal(
+        &self,
+        principal: &PrincipalIdentity,
+        action: ApiTokenAction,
+        repo: Option<&str>,
+    ) -> Result<(), Response> {
+        principal.authorize(action, repo).map_err(|message| {
+            let code = if principal.token_id.is_some() {
+                "fleet_token"
+            } else {
+                "fleet_operator"
+            };
+            Response::error(403, code, message)
+        })
+    }
+
     fn build_work_payload(
         &self,
         ledger: &WorkLedger,
@@ -2845,8 +3214,18 @@ impl Service {
         ready_unclaimed: u32,
         now_ms: u64,
     ) -> Value {
+        self.build_work_payload_filtered(ledger, attempts_ledger, ready_unclaimed, now_ms, None)
+    }
+
+    fn build_work_payload_filtered(
+        &self,
+        ledger: &WorkLedger,
+        attempts_ledger: &AttemptLedger,
+        ready_unclaimed: u32,
+        now_ms: u64,
+        filter: Option<&WorkFilter>,
+    ) -> Value {
         let ready = ledger.ranked();
-        let total_ranked = ready.len();
         let mut attempt_counts: BTreeMap<ContentId, usize> = BTreeMap::new();
         for attempt in attempts_ledger.attempts() {
             *attempt_counts
@@ -2866,11 +3245,23 @@ impl Service {
             }
         }
         let mut probe = attempts_ledger.clone();
-        let ranked: Vec<Value> = ready
+        let all_ranked: Vec<Value> = ready
             .iter()
-            .take(MAX_LISTED_WORK)
             .filter_map(|row| {
                 let work = ledger.get(&row.canonical_key)?;
+                let meta = self.work_meta_for(row.identity.as_str());
+                let owner = meta
+                    .as_ref()
+                    .map(|m| m.owner.clone())
+                    .unwrap_or_else(|| work.actor.clone());
+                let tenant = meta
+                    .and_then(|m| m.tenant)
+                    .unwrap_or_else(|| work.repository.to_ascii_lowercase());
+                if let Some(f) = filter
+                    && !work_matches_filter(f, &work.repository, &owner, &work.actor, &tenant)
+                {
+                    return None;
+                }
                 let interactive = work
                     .permitted_effects
                     .contains(kiln_impl_core::INTERACTIVE_AGENT_EFFECT);
@@ -2904,16 +3295,41 @@ impl Service {
                     "budget_attempts": work.budget.attempts,
                     "dispatch_target": dispatch_target,
                     "deferral_reason": deferral_reason,
+                    "tenant": tenant,
+                    "owner": owner,
                 }))
             })
             .collect();
+        let total_ranked = all_ranked.len();
+        let ranked: Vec<Value> = all_ranked.into_iter().take(MAX_LISTED_WORK).collect();
+
         let all_blocked: Vec<_> = ledger
             .current()
             .filter_map(|work| {
                 let key = work.canonical_key().ok()?;
                 match ledger.eligibility_of(&key)? {
                     Eligibility::Blocked { reasons } => {
-                        Some((work.identity().ok()?, work, reasons))
+                        let identity = work.identity().ok()?;
+                        let meta = self.work_meta_for(identity.as_str());
+                        let owner = meta
+                            .as_ref()
+                            .map(|m| m.owner.clone())
+                            .unwrap_or_else(|| work.actor.clone());
+                        let tenant = meta
+                            .and_then(|m| m.tenant)
+                            .unwrap_or_else(|| work.repository.to_ascii_lowercase());
+                        if let Some(f) = filter
+                            && !work_matches_filter(
+                                f,
+                                &work.repository,
+                                &owner,
+                                &work.actor,
+                                &tenant,
+                            )
+                        {
+                            return None;
+                        }
+                        Some((identity, work, reasons, owner, tenant))
                     }
                     Eligibility::Ready => None,
                 }
@@ -2923,7 +3339,7 @@ impl Service {
         let blocked_rows: Vec<Value> = all_blocked
             .into_iter()
             .take(MAX_LISTED_WORK)
-            .map(|(identity, work, reasons)| {
+            .map(|(identity, work, reasons, owner, tenant)| {
                 json!({
                     "identity": identity,
                     "priority": work.priority,
@@ -2934,6 +3350,8 @@ impl Service {
                     "permitted_paths": work.permitted_paths,
                     "sources": work.aliases,
                     "reasons": reasons,
+                    "tenant": tenant,
+                    "owner": owner,
                 })
             })
             .collect();
@@ -2948,8 +3366,12 @@ impl Service {
         })
     }
 
-    fn work(&self, now_ms: u64) -> Handled {
+    fn work(&self, principal: &PrincipalIdentity, request: &Request, now_ms: u64) -> Handled {
+        let filter = parse_work_list_query(request.query.as_deref(), principal)?;
         let mut implementer = self.open("GET /v1/work")?;
+        let head_rv = implementer
+            .fleet_head_rv()
+            .map_err(|error| store_error(&error))?;
         let ledger = implementer.work().map_err(|error| store_error(&error))?;
         let attempts = implementer
             .attempts()
@@ -2957,15 +3379,29 @@ impl Service {
         let ready_unclaimed = implementer
             .fleet_ready_work(now_ms)
             .map_err(|error| store_error(&error))?;
-        Ok(Response::new(
-            200,
-            self.build_work_payload(&ledger, &attempts, ready_unclaimed, now_ms),
-        ))
+        let payload = self.build_work_payload_filtered(
+            &ledger,
+            &attempts,
+            ready_unclaimed,
+            now_ms,
+            filter.as_ref(),
+        );
+        let etag = compute_json_etag("rv", head_rv, &payload);
+        if request.matches_etag(&etag) {
+            return Ok(Response::not_modified(etag));
+        }
+        Ok(Response::new(200, payload).with_etag(etag))
     }
 
-    fn admit_work(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
-        self.operator_or_token(machine)?;
+    fn admit_work(&self, principal: &PrincipalIdentity, body: &[u8], now_ms: u64) -> Handled {
         let parsed: WorkAdmitRequest = parse_body(body)?;
+        self.authorize_principal(
+            principal,
+            ApiTokenAction::WorkMutate,
+            Some(parsed.repository.as_str()),
+        )?;
+        let actor = principal.display_name();
+        let tenant = parsed.tenant.map(|t| t.into_inner());
         let spec = OperatorWorkSpec {
             repository: parsed.repository.into_inner(),
             title: parsed.title,
@@ -2977,8 +3413,12 @@ impl Service {
         };
         let mut implementer = self.open("POST /v1/work/admit")?;
         let (work_id, decision, work) = implementer
-            .admit_operator_work(&spec, machine, now_ms)
+            .admit_operator_work(&spec, &actor, now_ms)
             .map_err(|error| work_mutation_error(&error))?;
+        let effective_tenant = tenant
+            .clone()
+            .unwrap_or_else(|| work.repository.to_ascii_lowercase());
+        self.record_work_meta(work_id.as_str(), tenant, actor.clone());
         let outcome = match decision {
             AdmissionDecision::Admitted { .. } => "admitted",
             AdmissionDecision::Duplicate { .. } => "duplicate",
@@ -2989,9 +3429,10 @@ impl Service {
         log::info(
             "api.work_admitted",
             json!({
-                "actor": machine,
+                "actor": actor,
                 "work_id": work_id,
                 "repository": work.repository,
+                "tenant": effective_tenant,
                 "outcome": outcome,
                 "interactive": interactive,
             }),
@@ -3009,67 +3450,110 @@ impl Service {
                 "interactive": interactive,
                 "budget_attempts": work.budget.attempts,
                 "revision": work.revision,
+                "tenant": effective_tenant,
+                "owner": actor,
             }),
         ))
     }
 
-    fn reprioritize_work(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
-        self.operator_or_token(machine)?;
+    fn reprioritize_work(
+        &self,
+        principal: &PrincipalIdentity,
+        id: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
         let work_id = path_identity(id)?;
         let parsed: WorkPriorityRequest = parse_body(body)?;
         let mut implementer = self.open("POST /v1/work/{id}/priority")?;
+        let repo = find_work_repository(&mut implementer, &work_id)?;
+        self.authorize_principal(principal, ApiTokenAction::WorkMutate, repo.as_deref())?;
+        if parsed.expected_rv.is_some() {
+            let current_rv = implementer
+                .fleet_head_rv()
+                .map_err(|error| store_error(&error))?;
+            self.check_fleet_cas(parsed.expected_rv, current_rv)?;
+        }
+        let actor = principal.display_name();
         let out = implementer
             .reprioritize_work(&work_id, parsed.priority.as_u16(), now_ms)
             .map_err(|error| work_mutation_error(&error))?;
+        self.propagate_work_meta(out.work_id.as_str(), out.new_work_id.as_str());
         Ok(Self::work_mutation_response(
             "api.work_reprioritized",
-            machine,
+            &actor,
             out,
         ))
     }
 
-    fn reset_work_budget(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
-        self.operator_or_token(machine)?;
+    fn reset_work_budget(
+        &self,
+        principal: &PrincipalIdentity,
+        id: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
         let work_id = path_identity(id)?;
         let parsed: WorkResetBudgetRequest = parse_body(body)?;
         let mut implementer = self.open("POST /v1/work/{id}/reset-budget")?;
+        let repo = find_work_repository(&mut implementer, &work_id)?;
+        self.authorize_principal(principal, ApiTokenAction::WorkMutate, repo.as_deref())?;
+        let actor = principal.display_name();
         let out = implementer
             .reset_work_budget(&work_id, parsed.add_attempts.get(), now_ms)
             .map_err(|error| work_mutation_error(&error))?;
+        self.propagate_work_meta(out.work_id.as_str(), out.new_work_id.as_str());
         Ok(Self::work_mutation_response(
             "api.work_budget_reset",
-            machine,
+            &actor,
             out,
         ))
     }
 
-    fn promote_work_fleet(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
-        self.operator_or_token(machine)?;
+    fn promote_work_fleet(
+        &self,
+        principal: &PrincipalIdentity,
+        id: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
         let work_id = path_identity(id)?;
         let parsed: WorkPromoteFleetRequest = parse_body(body)?;
         let mut implementer = self.open("POST /v1/work/{id}/promote-fleet")?;
+        let repo = find_work_repository(&mut implementer, &work_id)?;
+        self.authorize_principal(principal, ApiTokenAction::WorkMutate, repo.as_deref())?;
+        let actor = principal.display_name();
         let out = implementer
             .promote_work_fleet(&work_id, parsed.interactive, parsed.permitted_paths, now_ms)
             .map_err(|error| work_mutation_error(&error))?;
+        self.propagate_work_meta(out.work_id.as_str(), out.new_work_id.as_str());
         Ok(Self::work_mutation_response(
             "api.work_promoted_fleet",
-            machine,
+            &actor,
             out,
         ))
     }
 
-    fn cancel_work(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
-        self.operator_or_token(machine)?;
+    fn cancel_work(
+        &self,
+        principal: &PrincipalIdentity,
+        id: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
         let work_id = path_identity(id)?;
         let parsed: WorkCancelRequest = parse_body(body)?;
         let mut implementer = self.open("POST /v1/work/{id}/cancel")?;
+        let repo = find_work_repository(&mut implementer, &work_id)?;
+        self.authorize_principal(principal, ApiTokenAction::WorkMutate, repo.as_deref())?;
+        let actor = principal.display_name();
         let retired = implementer
             .cancel_work(&work_id, &parsed.reason, now_ms)
             .map_err(|error| work_mutation_error(&error))?;
         log::info(
             "api.work_cancelled",
             json!({
-                "actor": machine,
+                "actor": actor,
                 "work_id": work_id,
                 "repository": retired.repository,
                 "reason": parsed.reason.trim(),
@@ -3514,7 +3998,14 @@ impl Service {
     }
 
     // r[impl kiln.sdlc.herdr_windows]
-    fn herdr_windows(&self, host: &str, request: &Request) -> Handled {
+    fn herdr_windows(
+        &self,
+        principal: &PrincipalIdentity,
+        host: &str,
+        request: &Request,
+        now_ms: u64,
+    ) -> Handled {
+        self.authorize_principal(principal, ApiTokenAction::PaneObserve, None)?;
         if request.query.is_some() || !request.body.is_empty() {
             return Err(Response::error(
                 400,
@@ -3522,14 +4013,119 @@ impl Service {
                 "window inventory does not accept parameters",
             ));
         }
-        let windows = self
-            .window_host(host)?
-            .list_panes(host)
+        let herdr = self.window_host(host)?;
+        let cached = self
+            .pane_cache
+            .get_or_fetch(host, now_ms, || herdr.list_panes(host))
             .map_err(window_read_error)?;
-        Ok(Response::new(
-            200,
-            json!({ "machine": host, "windows": windows }),
-        ))
+        let payload = json!({ "machine": host, "windows": cached.windows });
+        let etag = compute_json_etag("win", self.pane_cache.rv(), &payload);
+        if request.matches_etag(&etag) {
+            return Ok(Response::not_modified(etag));
+        }
+        Ok(Response::new(200, payload).with_etag(etag))
+    }
+
+    fn bulk_windows(
+        &self,
+        principal: &PrincipalIdentity,
+        request: &Request,
+        now_ms: u64,
+    ) -> Handled {
+        self.authorize_principal(principal, ApiTokenAction::PaneObserve, None)?;
+        let mut machine_filter: Option<String> = None;
+        if let Some(raw) = request.query.as_deref() {
+            for pair in raw.split('&').filter(|part| !part.is_empty()) {
+                let Some((key, value)) = pair.split_once('=') else {
+                    return Err(Response::error(
+                        400,
+                        "fleet_query",
+                        "malformed query parameter",
+                    ));
+                };
+                if key == "machine" && machine_filter.is_none() {
+                    let parsed = MachineLabel::parse(value)
+                        .map_err(|msg| Response::error(400, "fleet_query", msg))?;
+                    machine_filter = Some(parsed.into_inner());
+                } else {
+                    return Err(Response::error(
+                        400,
+                        "fleet_query",
+                        format!("duplicate or unknown query parameter `{key}`"),
+                    ));
+                }
+            }
+        }
+        let herdr = self.herdr_client();
+        let target_hosts: Vec<String> = if let Some(ref single) = machine_filter {
+            if !self.config.machines().contains(single.as_str()) {
+                return Err(Response::error(
+                    404,
+                    "fleet_herdr_host_unknown",
+                    "host is not configured for Herdr windows",
+                ));
+            }
+            vec![single.clone()]
+        } else if let Some(ref client) = herdr {
+            client
+                .inventory()
+                .machines
+                .iter()
+                .filter(|m| m.label == self.config.machine || m.herdr_machine.is_some())
+                .map(|m| m.label.clone())
+                .collect()
+        } else {
+            self.config
+                .machines()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        };
+
+        let mut hosts = Vec::with_capacity(target_hosts.len());
+        for host in &target_hosts {
+            let entry = match &herdr {
+                Some(client) => {
+                    let has_route = client
+                        .inventory()
+                        .machine(host)
+                        .is_some_and(|m| host == &self.config.machine || m.herdr_machine.is_some());
+                    if has_route {
+                        self.pane_cache
+                            .get_or_fetch_bulk(host, now_ms, || client.list_panes(host))
+                    } else {
+                        kiln_fleet_core::wire_types::BulkWindowsHostDto {
+                            machine: host.clone(),
+                            windows: Vec::new(),
+                            cached_at_ms: 0,
+                            stale: true,
+                            error: Some("no Herdr route is configured for this host".to_owned()),
+                        }
+                    }
+                }
+                None => kiln_fleet_core::wire_types::BulkWindowsHostDto {
+                    machine: host.clone(),
+                    windows: Vec::new(),
+                    cached_at_ms: 0,
+                    stale: true,
+                    error: Some("no Herdr inventory is attached".to_owned()),
+                },
+            };
+            hosts.push(entry);
+        }
+
+        let rv = self.pane_cache.rv();
+        let bulk = BulkWindowsResponse {
+            rv,
+            cached_at_ms: now_ms,
+            hosts,
+        };
+        let etag_payload = json!({ "rv": bulk.rv, "hosts": bulk.hosts });
+        let etag = compute_json_etag("win", bulk.rv, &etag_payload);
+        if request.matches_etag(&etag) {
+            return Ok(Response::not_modified(etag));
+        }
+        Ok(Response::new(200, json!(bulk)).with_etag(etag))
     }
 
     // POST deliberately uses the Web bridge's operator-only, same-origin JSON admission.
@@ -3608,12 +4204,12 @@ impl Service {
 
     fn validate_window_control_target(
         &self,
-        actor: &str,
+        principal: &PrincipalIdentity,
         host: &str,
         pane_id: &str,
         query: Option<&str>,
     ) -> Result<HerdrClient, Response> {
-        self.operator_or_token(actor)?;
+        self.authorize_principal(principal, ApiTokenAction::PaneControl, None)?;
         if query.is_some() {
             return Err(Response::error(
                 400,
@@ -3631,15 +4227,41 @@ impl Service {
         self.window_host(host)
     }
 
+    fn check_pane_floor_control(
+        &self,
+        principal: &PrincipalIdentity,
+        host: &str,
+        pane_id: &str,
+        now_ms: u64,
+    ) -> Result<(), Response> {
+        let actor = principal.display_name();
+        let mut registry = self.pane_leases.lock().map_err(|_| {
+            Response::error(
+                500,
+                "fleet_pane_lease_lock",
+                "pane lease registry lock is poisoned",
+            )
+        })?;
+        registry
+            .check_control(host, pane_id, &actor, &principal.machine, now_ms)
+            .map(|_| ())
+            .map_err(|conflict| pane_conflict_response(&conflict))
+    }
+
     fn send_herdr_window(
         &self,
-        actor: &str,
+        principal: &PrincipalIdentity,
         host: &str,
         pane_id: &str,
         request: &Request,
+        now_ms: u64,
     ) -> Handled {
-        let herdr =
-            self.validate_window_control_target(actor, host, pane_id, request.query.as_deref())?;
+        let herdr = self.validate_window_control_target(
+            principal,
+            host,
+            pane_id,
+            request.query.as_deref(),
+        )?;
         let body: WindowSendTextRequest = parse_body(&request.body)?;
         if let Err(failure) = validate_window_text(&body.text) {
             return Err(Response::error(
@@ -3648,9 +4270,12 @@ impl Service {
                 failure.detail,
             ));
         }
+        self.check_pane_floor_control(principal, host, pane_id, now_ms)?;
         herdr
             .send_window_text(host, pane_id, &body.text)
             .map_err(window_control_error)?;
+        self.pane_cache.invalidate(host);
+        let actor = principal.display_name();
         log::info(
             "api.herdr_window_sent",
             json!({ "actor": actor, "machine": host, "pane_id": pane_id, "bytes": body.text.len() }),
@@ -3667,13 +4292,18 @@ impl Service {
 
     fn keys_herdr_window(
         &self,
-        actor: &str,
+        principal: &PrincipalIdentity,
         host: &str,
         pane_id: &str,
         request: &Request,
+        now_ms: u64,
     ) -> Handled {
-        let herdr =
-            self.validate_window_control_target(actor, host, pane_id, request.query.as_deref())?;
+        let herdr = self.validate_window_control_target(
+            principal,
+            host,
+            pane_id,
+            request.query.as_deref(),
+        )?;
         let body: WindowSendKeysRequest = parse_body(&request.body)?;
         if let Err(failure) = validate_window_keys(&body.keys) {
             return Err(Response::error(
@@ -3682,9 +4312,12 @@ impl Service {
                 failure.detail,
             ));
         }
+        self.check_pane_floor_control(principal, host, pane_id, now_ms)?;
         herdr
             .send_window_keys(host, pane_id, &body.keys)
             .map_err(window_control_error)?;
+        self.pane_cache.invalidate(host);
+        let actor = principal.display_name();
         log::info(
             "api.herdr_window_keys",
             json!({ "actor": actor, "machine": host, "pane_id": pane_id, "count": body.keys.len() }),
@@ -3701,13 +4334,18 @@ impl Service {
 
     fn interrupt_herdr_window(
         &self,
-        actor: &str,
+        principal: &PrincipalIdentity,
         host: &str,
         pane_id: &str,
         request: &Request,
+        now_ms: u64,
     ) -> Handled {
-        let herdr =
-            self.validate_window_control_target(actor, host, pane_id, request.query.as_deref())?;
+        let herdr = self.validate_window_control_target(
+            principal,
+            host,
+            pane_id,
+            request.query.as_deref(),
+        )?;
         if !request.body.is_empty()
             && !matches!(parse_body::<Value>(&request.body)?, Value::Object(fields) if fields.is_empty())
         {
@@ -3717,9 +4355,12 @@ impl Service {
                 "interrupt expects an empty JSON object",
             ));
         }
+        self.check_pane_floor_control(principal, host, pane_id, now_ms)?;
         herdr
             .interrupt_window(host, pane_id)
             .map_err(window_control_error)?;
+        self.pane_cache.invalidate(host);
+        let actor = principal.display_name();
         log::info(
             "api.herdr_window_interrupted",
             json!({ "actor": actor, "machine": host, "pane_id": pane_id }),
@@ -3732,6 +4373,299 @@ impl Service {
                 "interrupted": true,
             }),
         ))
+    }
+
+    fn validate_pane_host_and_id(&self, host: &str, pane_id: &str) -> Result<(), Response> {
+        if !machine_label(host) || !self.config.machines().contains(host) {
+            return Err(Response::error(
+                404,
+                "fleet_herdr_host_unknown",
+                "host is not configured for Herdr windows",
+            ));
+        }
+        if !pane_handle(pane_id) {
+            return Err(Response::error(
+                400,
+                "fleet_herdr_window_invalid",
+                "invalid native pane ID",
+            ));
+        }
+        Ok(())
+    }
+
+    fn pane_control_get(
+        &self,
+        principal: &PrincipalIdentity,
+        host: &str,
+        pane_id: &str,
+        now_ms: u64,
+    ) -> Handled {
+        self.authorize_principal(principal, ApiTokenAction::PaneObserve, None)?;
+        self.validate_pane_host_and_id(host, pane_id)?;
+        let registry = self.pane_leases.lock().map_err(|_| {
+            Response::error(
+                500,
+                "fleet_pane_lease_lock",
+                "pane lease registry lock is poisoned",
+            )
+        })?;
+        Ok(Response::new(
+            200,
+            json!(registry.state(host, pane_id, now_ms)),
+        ))
+    }
+
+    fn pane_control_acquire(
+        &self,
+        principal: &PrincipalIdentity,
+        host: &str,
+        pane_id: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
+        self.authorize_principal(principal, ApiTokenAction::PaneControl, None)?;
+        self.validate_pane_host_and_id(host, pane_id)?;
+        let parsed: PaneControlAcquireRequest = if body.trim_ascii().is_empty() {
+            PaneControlAcquireRequest::default()
+        } else {
+            parse_body(body)?
+        };
+        if parsed.force && !principal.is_admin() {
+            return Err(Response::error(
+                403,
+                "fleet_pane_force_admin",
+                "only an admin may force-acquire pane control",
+            ));
+        }
+        let actor = principal.display_name();
+        let mut registry = self.pane_leases.lock().map_err(|_| {
+            Response::error(
+                500,
+                "fleet_pane_lease_lock",
+                "pane lease registry lock is poisoned",
+            )
+        })?;
+        let state = registry
+            .acquire(
+                host,
+                pane_id,
+                &actor,
+                &principal.machine,
+                parsed.ttl_ms,
+                parsed.force && principal.is_admin(),
+                now_ms,
+            )
+            .map_err(|conflict| pane_conflict_response(&conflict))?;
+        log::info(
+            "api.pane_control_acquired",
+            json!({
+                "actor": actor,
+                "machine": host,
+                "pane_id": pane_id,
+                "fence": state.fence,
+                "force": parsed.force,
+            }),
+        );
+        Ok(Response::new(200, json!(state)))
+    }
+
+    fn pane_control_release(
+        &self,
+        principal: &PrincipalIdentity,
+        host: &str,
+        pane_id: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
+        self.authorize_principal(principal, ApiTokenAction::PaneControl, None)?;
+        self.validate_pane_host_and_id(host, pane_id)?;
+        let parsed: PaneControlReleaseRequest = if body.trim_ascii().is_empty() {
+            PaneControlReleaseRequest::default()
+        } else {
+            parse_body(body)?
+        };
+        if parsed.force && !principal.is_admin() {
+            return Err(Response::error(
+                403,
+                "fleet_pane_force_admin",
+                "only an admin may force-release pane control",
+            ));
+        }
+        let actor = principal.display_name();
+        let mut registry = self.pane_leases.lock().map_err(|_| {
+            Response::error(
+                500,
+                "fleet_pane_lease_lock",
+                "pane lease registry lock is poisoned",
+            )
+        })?;
+        let state = registry
+            .release(
+                host,
+                pane_id,
+                &actor,
+                parsed.force && principal.is_admin(),
+                now_ms,
+            )
+            .map_err(|conflict| pane_conflict_response(&conflict))?;
+        log::info(
+            "api.pane_control_released",
+            json!({
+                "actor": actor,
+                "machine": host,
+                "pane_id": pane_id,
+                "force": parsed.force,
+            }),
+        );
+        Ok(Response::new(200, json!(state)))
+    }
+
+    fn pane_stream_sync_fallback(
+        &self,
+        principal: &PrincipalIdentity,
+        host: &str,
+        pane_id: &str,
+        request: &Request,
+        now_ms: u64,
+    ) -> Handled {
+        self.authorize_principal(principal, ApiTokenAction::PaneObserve, None)?;
+        self.validate_pane_host_and_id(host, pane_id)?;
+        let _ = parse_pane_stream_history(request.query.as_deref())?;
+        let actor = principal.display_name();
+        if let Ok(mut registry) = self.pane_leases.lock() {
+            let _ = registry.record_observer(host, pane_id, &actor, now_ms);
+        }
+        let data = format_fallback_sse_data(
+            "live PTY streaming requires the async HTTP server; fall back to snapshot polling",
+        );
+        Ok(Response::sse(format!("event: fallback\ndata: {data}\n\n")))
+    }
+
+    fn presence_list(&self, now_ms: u64) -> Handled {
+        let registry = self.pane_leases.lock().map_err(|_| {
+            Response::error(
+                500,
+                "fleet_pane_lease_lock",
+                "pane lease registry lock is poisoned",
+            )
+        })?;
+        Ok(Response::new(
+            200,
+            json!({ "entries": registry.all_presence(now_ms) }),
+        ))
+    }
+
+    fn presence_heartbeat(
+        &self,
+        principal: &PrincipalIdentity,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
+        let parsed: PresenceHeartbeatRequest = parse_body(body)?;
+        let view = parsed.view.trim();
+        if view.is_empty()
+            || view.len() > MAX_PRESENCE_VIEW_BYTES
+            || view.chars().any(char::is_control)
+        {
+            return Err(Response::error(
+                400,
+                "fleet_body",
+                format!(
+                    "presence view must be non-empty single-line text within {MAX_PRESENCE_VIEW_BYTES} bytes"
+                ),
+            ));
+        }
+        let actor = principal.display_name();
+        let mut registry = self.pane_leases.lock().map_err(|_| {
+            Response::error(
+                500,
+                "fleet_pane_lease_lock",
+                "pane lease registry lock is poisoned",
+            )
+        })?;
+        let entry = registry.record_presence(&actor, &principal.machine, &parsed, now_ms);
+        Ok(Response::new(200, json!(entry)))
+    }
+
+    fn fairness_status(&self, now_ms: u64) -> Handled {
+        let mut implementer = self.open("GET /v1/fairness")?;
+        let snap = implementer
+            .fleet_snapshot(now_ms)
+            .map_err(|error| store_error(&error))?;
+        let ledger = &snap.work;
+        let attempts_ledger = &snap.attempts;
+
+        let configured_slots: usize = self
+            .config
+            .machines()
+            .into_iter()
+            .map(|m| usize::try_from(self.effective_machine_slots(m)).unwrap_or(0))
+            .fold(0_usize, usize::saturating_add);
+        let total_attempt_slots = if configured_slots > 0 {
+            configured_slots
+        } else {
+            self.config
+                .machines()
+                .len()
+                .max(1)
+                .saturating_mul(DEFAULT_MAX_ACTIVE_ATTEMPTS)
+        };
+        let capacity = FleetCapacity {
+            total_attempt_slots,
+            total_gpu_slots: 0,
+        };
+
+        let mut active_by_tenant: BTreeMap<String, usize> = BTreeMap::new();
+        for view in &snap.attempt_views {
+            if !view.held_by_fleet {
+                continue;
+            }
+            let tenant = attempts_ledger
+                .get(&view.attempt)
+                .and_then(|attempt| {
+                    let meta = self.work_meta_for(attempt.work_identity.as_str());
+                    if let Some(t) = meta.and_then(|m| m.tenant) {
+                        return Some(t);
+                    }
+                    ledger
+                        .current()
+                        .chain(ledger.superseded())
+                        .find(|w| w.identity().is_ok_and(|id| id == attempt.work_identity))
+                        .map(|w| w.repository.to_ascii_lowercase())
+                })
+                .unwrap_or_else(|| "default".to_owned());
+            *active_by_tenant.entry(tenant).or_insert(0) += 1;
+        }
+        let usage: Vec<TenantUsage> = active_by_tenant
+            .into_iter()
+            .map(|(tenant, active_attempts)| TenantUsage {
+                tenant,
+                active_attempts,
+                active_gpu_slots: 0,
+            })
+            .collect();
+
+        let candidates: Vec<FairWorkCandidate> = ledger
+            .ranked()
+            .iter()
+            .filter_map(|row| {
+                let work = ledger.get(&row.canonical_key)?;
+                let tenant = self
+                    .work_meta_for(row.identity.as_str())
+                    .and_then(|m| m.tenant)
+                    .unwrap_or_else(|| work.repository.to_ascii_lowercase());
+                Some(FairWorkCandidate {
+                    work_id: row.identity.as_str().to_owned(),
+                    tenant,
+                    repository: work.repository.clone(),
+                    priority: row.priority,
+                    needs_gpu: false,
+                })
+            })
+            .collect();
+
+        let plan = rank_work_fair_share(&candidates, &[], &usage, capacity);
+        Ok(Response::new(200, json!(plan.status)))
     }
 
     // r[impl kiln.fleet.live_pane_and_machine_census]
@@ -4814,7 +5748,12 @@ impl Service {
     }
 
     // r[impl kiln.fleet.rpc_registry.surface_parity]
-    fn enforce_rpc_access_tier(&self, spec: &FleetRpcSpec, machine: &str) -> Result<(), Response> {
+    fn enforce_rpc_access_tier(
+        &self,
+        spec: &FleetRpcSpec,
+        principal: &PrincipalIdentity,
+    ) -> Result<(), Response> {
+        let machine = principal.machine.as_str();
         match spec.access {
             AccessTier::PublicRead | AccessTier::PeerWrite => Ok(()),
             AccessTier::OperatorWrite => {
@@ -4823,6 +5762,8 @@ impl Service {
                     "fleet.machines.windows.send"
                         | "fleet.machines.windows.keys"
                         | "fleet.machines.windows.interrupt"
+                        | "fleet.machines.windows.control.acquire"
+                        | "fleet.machines.windows.control.release"
                         | "fleet.work.admit"
                         | "fleet.work.priority"
                         | "fleet.work.reset_budget"
@@ -4849,9 +5790,14 @@ impl Service {
                         | "fleet.cairn.archive"
                 );
                 let allowed = if token_admitted {
-                    self.config.is_operator(machine) || machine.starts_with("token:")
+                    principal.is_admin()
+                        || (principal.token_id.is_some()
+                            && role_permits(
+                                principal.role,
+                                required_token_action(spec.method.as_str(), spec.path),
+                            ))
                 } else {
-                    self.config.is_operator(machine)
+                    self.config.is_operator(machine) && principal.token_id.is_none()
                 };
                 if allowed {
                     Ok(())
@@ -4861,7 +5807,7 @@ impl Service {
                         json!({
                             "rpc_id": spec.id,
                             "route": spec.authority_route,
-                            "actor": machine,
+                            "actor": principal.display_name(),
                         }),
                     );
                     if spec.id == "fleet.approvals.approve" {
@@ -4870,11 +5816,17 @@ impl Service {
                             "fleet_pr_approval_forbidden",
                             "approver role must be admin or repo_writer",
                         ))
+                    } else if principal.token_id.is_some() {
+                        Err(Response::error(
+                            403,
+                            "fleet_token",
+                            "api token role does not permit this route",
+                        ))
                     } else if token_admitted {
                         Err(Response::error(
                             403,
                             "fleet_operator",
-                            "only an operator machine or authorized admin token may use this route",
+                            "only an operator machine or authorized token may use this route",
                         ))
                     } else {
                         Err(Response::error(
@@ -5215,14 +6167,28 @@ impl Service {
         ))
     }
 
-    fn list_projects(&self) -> Handled {
+    fn list_projects(&self, request: &Request) -> Handled {
         let projects = self.projects.list().map_err(project_error_response)?;
-        Ok(Response::new(200, json!({ "projects": projects })))
+        let payload = json!({ "projects": projects });
+        let rv = self.current_fleet_rv().unwrap_or(0);
+        let etag = compute_json_etag("proj", rv, &payload);
+        if request.matches_etag(&etag) {
+            return Ok(Response::not_modified(etag));
+        }
+        Ok(Response::new(200, payload).with_etag(etag))
     }
 
-    fn enroll_project(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
-        self.operator_or_token(machine)?;
+    fn enroll_project(&self, principal: &PrincipalIdentity, body: &[u8], now_ms: u64) -> Handled {
         let parsed: ProjectEnrollRequest = parse_body(body)?;
+        self.authorize_principal(
+            principal,
+            ApiTokenAction::ProjectManage,
+            Some(parsed.repository.as_str()),
+        )?;
+        if parsed.expected_rv.is_some() {
+            let current_rv = self.current_fleet_rv()?;
+            self.check_fleet_cas(parsed.expected_rv, current_rv)?;
+        }
         let checkout = parsed.checkout.as_deref().map(std::path::Path::new);
         let project = self
             .projects
@@ -5234,10 +6200,11 @@ impl Service {
                 now_ms,
             )
             .map_err(project_error_response)?;
+        let actor = principal.display_name();
         log::info(
             "api.project_enrolled",
             json!({
-                "actor": machine,
+                "actor": actor,
                 "repository": project.repository,
                 "mode": project.mode,
                 "source": project.source,
@@ -5252,9 +6219,17 @@ impl Service {
         ))
     }
 
-    fn remove_project(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
-        self.operator_or_token(machine)?;
+    fn remove_project(&self, principal: &PrincipalIdentity, body: &[u8], now_ms: u64) -> Handled {
         let parsed: ProjectRemoveRequest = parse_body(body)?;
+        self.authorize_principal(
+            principal,
+            ApiTokenAction::ProjectManage,
+            Some(parsed.repository.as_str()),
+        )?;
+        if parsed.expected_rv.is_some() {
+            let current_rv = self.current_fleet_rv()?;
+            self.check_fleet_cas(parsed.expected_rv, current_rv)?;
+        }
         let canonical = parsed.repository.as_str();
         let mut cancelled_work: usize = 0;
         if parsed.cancel_queued_work {
@@ -5281,10 +6256,11 @@ impl Service {
             .projects
             .remove(canonical)
             .map_err(project_error_response)?;
+        let actor = principal.display_name();
         log::info(
             "api.project_removed",
             json!({
-                "actor": machine,
+                "actor": actor,
                 "repository": repository,
                 "cancelled_work": cancelled_work,
             }),
@@ -5299,7 +6275,8 @@ impl Service {
         ))
     }
 
-    fn cairn_changes(&self, query: Option<&str>) -> Handled {
+    fn cairn_changes(&self, request: &Request) -> Handled {
+        let query = request.query.as_deref();
         let mut repository: Option<String> = None;
         let mut include_archived = false;
         let mut seen_archived = false;
@@ -5347,13 +6324,15 @@ impl Service {
         let (changes, repositories) =
             list_changes(&projects, repository.as_deref(), include_archived)
                 .map_err(cairn_error_response)?;
-        Ok(Response::new(
-            200,
-            json!({
-                "changes": changes,
-                "repositories": repositories,
-            }),
-        ))
+        let payload = json!({
+            "changes": changes,
+            "repositories": repositories,
+        });
+        let etag = compute_json_etag("cairn", 0, &payload);
+        if request.matches_etag(&etag) {
+            return Ok(Response::not_modified(etag));
+        }
+        Ok(Response::new(200, payload).with_etag(etag))
     }
 
     fn cairn_detail(&self, query: Option<&str>) -> Handled {
@@ -5428,9 +6407,13 @@ impl Service {
         Ok(Response::new(200, json!(detail)))
     }
 
-    fn cairn_create(&self, machine: &str, body: &[u8]) -> Handled {
-        self.operator_or_token(machine)?;
+    fn cairn_create(&self, principal: &PrincipalIdentity, body: &[u8]) -> Handled {
         let parsed: CairnCreateRequest = parse_body(body)?;
+        self.authorize_principal(
+            principal,
+            ApiTokenAction::CairnWrite,
+            Some(parsed.repository.as_str()),
+        )?;
         let project = self
             .projects
             .get(parsed.repository.as_str())
@@ -5443,10 +6426,11 @@ impl Service {
             self.config.cairn_executable.as_deref(),
         )
         .map_err(cairn_error_response)?;
+        let actor = principal.display_name();
         log::info(
             "api.cairn_created",
             json!({
-                "actor": machine,
+                "actor": actor,
                 "repository": project.repository,
                 "change_id": change.change_id,
             }),
@@ -5460,25 +6444,31 @@ impl Service {
         ))
     }
 
-    fn cairn_artifact(&self, machine: &str, body: &[u8]) -> Handled {
-        self.operator_or_token(machine)?;
+    fn cairn_artifact(&self, principal: &PrincipalIdentity, body: &[u8]) -> Handled {
         let parsed: CairnArtifactRequest = parse_body(body)?;
+        self.authorize_principal(
+            principal,
+            ApiTokenAction::CairnWrite,
+            Some(parsed.repository.as_str()),
+        )?;
         let artifact = wire_cairn_artifact_kind(parsed.artifact);
         let project = self
             .projects
             .get(parsed.repository.as_str())
             .map_err(project_error_response)?;
-        let change = update_artifact(
+        let (change, content_blake3) = update_artifact_cas(
             &project,
             parsed.change_id.as_str(),
             artifact,
             &parsed.content,
+            parsed.expected_blake3.as_deref(),
         )
         .map_err(cairn_error_response)?;
+        let actor = principal.display_name();
         log::info(
             "api.cairn_artifact_updated",
             json!({
-                "actor": machine,
+                "actor": actor,
                 "repository": project.repository,
                 "change_id": change.change_id,
                 "artifact": artifact,
@@ -5489,14 +6479,19 @@ impl Service {
             200,
             json!({
                 "change": change,
+                "content_blake3": content_blake3,
                 "outcome": "updated",
             }),
         ))
     }
 
-    fn cairn_validate(&self, machine: &str, body: &[u8]) -> Handled {
-        self.operator_or_token(machine)?;
+    fn cairn_validate(&self, principal: &PrincipalIdentity, body: &[u8]) -> Handled {
         let parsed: CairnValidateRequest = parse_body(body)?;
+        self.authorize_principal(
+            principal,
+            ApiTokenAction::CairnWrite,
+            Some(parsed.repository.as_str()),
+        )?;
         let project = self
             .projects
             .get(parsed.repository.as_str())
@@ -5510,9 +6505,13 @@ impl Service {
         Ok(Response::new(200, json!(result)))
     }
 
-    fn cairn_depend(&self, machine: &str, body: &[u8]) -> Handled {
-        self.operator_or_token(machine)?;
+    fn cairn_depend(&self, principal: &PrincipalIdentity, body: &[u8]) -> Handled {
         let parsed: CairnDependRequest = parse_body(body)?;
+        self.authorize_principal(
+            principal,
+            ApiTokenAction::CairnWrite,
+            Some(parsed.repository.as_str()),
+        )?;
         let project = self
             .projects
             .get(parsed.repository.as_str())
@@ -5534,9 +6533,18 @@ impl Service {
         ))
     }
 
-    fn cairn_promote(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
-        self.operator_or_token(machine)?;
+    fn cairn_promote(&self, principal: &PrincipalIdentity, body: &[u8], now_ms: u64) -> Handled {
         let parsed: CairnPromoteRequest = parse_body(body)?;
+        self.authorize_principal(
+            principal,
+            ApiTokenAction::CairnWrite,
+            Some(parsed.repository.as_str()),
+        )?;
+        self.authorize_principal(
+            principal,
+            ApiTokenAction::WorkMutate,
+            Some(parsed.repository.as_str()),
+        )?;
         let project = self
             .projects
             .get(parsed.repository.as_str())
@@ -5582,15 +6590,17 @@ impl Service {
             interactive: parsed.interactive,
             budget_attempts: parsed.budget_attempts.get(),
         };
+        let actor = principal.display_name();
         let mut implementer = self.open("POST /v1/cairn/promote")?;
         let (work_id, _decision, work) = implementer
-            .admit_operator_work(&spec, machine, now_ms)
+            .admit_operator_work(&spec, &actor, now_ms)
             .map_err(|error| work_mutation_error(&error))?;
+        self.record_work_meta(work_id.as_str(), None, actor.clone());
         let interactive = work.permitted_effects.contains(INTERACTIVE_AGENT_EFFECT);
         log::info(
             "api.cairn_promoted",
             json!({
-                "actor": machine,
+                "actor": actor,
                 "repository": project.repository,
                 "change_id": detail.change_id,
                 "work_id": work_id,
@@ -5611,9 +6621,13 @@ impl Service {
         ))
     }
 
-    fn cairn_archive(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
-        self.operator_or_token(machine)?;
+    fn cairn_archive(&self, principal: &PrincipalIdentity, body: &[u8], now_ms: u64) -> Handled {
         let parsed: CairnArchiveRequest = parse_body(body)?;
+        self.authorize_principal(
+            principal,
+            ApiTokenAction::CairnWrite,
+            Some(parsed.repository.as_str()),
+        )?;
         let project = self
             .projects
             .get(parsed.repository.as_str())
@@ -5647,10 +6661,11 @@ impl Service {
         for work_id in &matching_ids {
             let _ = implementer.cancel_work(work_id, reason, now_ms);
         }
+        let actor = principal.display_name();
         log::info(
             "api.cairn_archived",
             json!({
-                "actor": machine,
+                "actor": actor,
                 "repository": project.repository,
                 "change_id": parsed.change_id,
                 "archived_id": archived_id,
@@ -5693,8 +6708,223 @@ fn cairn_error_response(error: CairnError) -> Response {
         CairnError::Invalid { code, message } => Response::error(400, code, message),
         CairnError::NotFound { code, message } => Response::error(404, code, message),
         CairnError::Conflict { code, message } => Response::error(409, code, message),
+        CairnError::CasConflict {
+            code,
+            message,
+            expected_blake3,
+            current_blake3,
+        } => Response::new(
+            409,
+            json!({
+                "code": code,
+                "error": message,
+                "expected_blake3": expected_blake3,
+                "current_blake3": current_blake3,
+            }),
+        ),
         CairnError::Internal { code, message } => Response::error(500, code, message),
     }
+}
+
+fn pane_conflict_response(conflict: &PaneControlConflict) -> Response {
+    Response::new(
+        409,
+        json!({
+            "code": "fleet_pane_control_conflict",
+            "error": conflict.message(),
+            "machine": conflict.machine,
+            "pane_id": conflict.pane_id,
+            "holder": conflict.holder,
+            "holder_machine": conflict.holder_machine,
+            "fence": conflict.fence,
+            "expires_ms": conflict.expires_ms,
+            "capacity_exhausted": conflict.capacity_exhausted,
+        }),
+    )
+}
+
+fn short_hex(hex: &str) -> &str {
+    hex.get(..16).unwrap_or(hex)
+}
+
+fn compute_json_etag(prefix: &str, rv: u64, payload: &Value) -> String {
+    let encoded = serde_json::to_vec(payload).unwrap_or_default();
+    let digest = blake3::hash(&encoded).to_hex().to_string();
+    format!("\"{prefix}-{rv}-{}\"", short_hex(&digest))
+}
+
+fn find_work_repository(
+    implementer: &mut kiln_implementer::Implementer,
+    work_id: &ContentId,
+) -> Result<Option<String>, Response> {
+    let ledger = implementer.work().map_err(|error| store_error(&error))?;
+    Ok(ledger
+        .current()
+        .find(|work| work.identity().is_ok_and(|id| &id == work_id))
+        .map(|work| work.repository.clone()))
+}
+
+fn parse_work_list_query(
+    query: Option<&str>,
+    principal: &PrincipalIdentity,
+) -> Result<Option<WorkFilter>, Response> {
+    let Some(raw) = query else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let mut filter = WorkFilter::default();
+    let mut seen_mine = false;
+    for pair in raw.split('&').filter(|part| !part.is_empty()) {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(Response::error(
+                400,
+                "fleet_query",
+                "malformed query parameter",
+            ));
+        };
+        match key {
+            "repo" if filter.repo.is_none() => {
+                filter.repo = Some(decode_query_repo(value)?);
+            }
+            "owner" if filter.owner.is_none() => {
+                if value.is_empty()
+                    || value.len() > 128
+                    || value.bytes().any(|b| b.is_ascii_control())
+                {
+                    return Err(Response::error(
+                        400,
+                        "fleet_query",
+                        "owner must be non-empty single-line text within 128 bytes",
+                    ));
+                }
+                filter.owner = Some(value.to_owned());
+            }
+            "tenant" if filter.tenant.is_none() => {
+                let parsed = TenantId::parse(value)
+                    .map_err(|msg| Response::error(400, "fleet_query", msg))?;
+                filter.tenant = Some(parsed.into_inner());
+            }
+            "mine" if !seen_mine => {
+                seen_mine = true;
+                match value {
+                    "true" => filter.mine_principal = Some(principal.display_name()),
+                    "false" => {}
+                    _ => {
+                        return Err(Response::error(
+                            400,
+                            "fleet_query",
+                            "mine must be true or false",
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(Response::error(
+                    400,
+                    "fleet_query",
+                    format!("duplicate or unknown query parameter `{key}`"),
+                ));
+            }
+        }
+    }
+    Ok(Some(filter))
+}
+
+fn work_matches_filter(
+    filter: &WorkFilter,
+    repository: &str,
+    owner: &str,
+    actor: &str,
+    tenant: &str,
+) -> bool {
+    if let Some(ref repo) = filter.repo
+        && !repository.eq_ignore_ascii_case(repo)
+    {
+        return false;
+    }
+    if let Some(ref wanted_owner) = filter.owner
+        && !owner.eq_ignore_ascii_case(wanted_owner)
+        && !actor.eq_ignore_ascii_case(wanted_owner)
+    {
+        return false;
+    }
+    if let Some(ref mine) = filter.mine_principal
+        && !owner.eq_ignore_ascii_case(mine)
+        && !actor.eq_ignore_ascii_case(mine)
+    {
+        return false;
+    }
+    if let Some(ref wanted_tenant) = filter.tenant
+        && !tenant.eq_ignore_ascii_case(wanted_tenant)
+    {
+        return false;
+    }
+    true
+}
+
+fn parse_pane_stream_history(query: Option<&str>) -> Result<u32, Response> {
+    let mut history = PANE_STREAM_DEFAULT_HISTORY;
+    let Some(raw) = query else {
+        return Ok(history);
+    };
+    let mut seen_history = false;
+    let mut seen_observe = false;
+    for pair in raw.split('&').filter(|part| !part.is_empty()) {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(Response::error(
+                400,
+                "fleet_query",
+                "malformed query parameter",
+            ));
+        };
+        match key {
+            "history" if !seen_history => {
+                seen_history = true;
+                let parsed = value.parse::<u32>().map_err(|_| {
+                    Response::error(400, "fleet_query", "history must be an unsigned integer")
+                })?;
+                if parsed > PANE_STREAM_MAX_HISTORY {
+                    return Err(Response::error(
+                        400,
+                        "fleet_query",
+                        format!("history must be within 0..={PANE_STREAM_MAX_HISTORY}"),
+                    ));
+                }
+                history = parsed;
+            }
+            "observe" if !seen_observe => {
+                seen_observe = true;
+                if value != "true" && value != "false" {
+                    return Err(Response::error(
+                        400,
+                        "fleet_query",
+                        "observe must be true or false",
+                    ));
+                }
+            }
+            _ => {
+                return Err(Response::error(
+                    400,
+                    "fleet_query",
+                    format!("duplicate or unknown query parameter `{key}`"),
+                ));
+            }
+        }
+    }
+    Ok(history)
+}
+
+fn watch_event_matches_repo(event: &WatchEvent, repo: &str) -> bool {
+    let needle = repo.to_ascii_lowercase();
+    if event.key.to_ascii_lowercase().contains(&needle) {
+        return true;
+    }
+    event
+        .payload_json
+        .as_deref()
+        .is_some_and(|payload| payload.to_ascii_lowercase().contains(&needle))
 }
 
 fn validate_merge_train_actor(raw: Option<&str>) -> Result<String, Response> {
@@ -5857,16 +7087,39 @@ fn plan_deploy_guard_remediation(
 }
 
 fn required_token_action(method: &str, path: &str) -> ApiTokenAction {
+    let trimmed = path.trim_end_matches('/');
     if method == "GET" {
+        if trimmed == "/v1/windows"
+            || (trimmed.starts_with("/v1/machines/") && trimmed.contains("/windows"))
+        {
+            return ApiTokenAction::PaneObserve;
+        }
         return ApiTokenAction::ReadFleet;
     }
-    let trimmed = path.trim_end_matches('/');
-    if trimmed == "/v1/tokens" || trimmed.starts_with("/v1/tokens/") {
+    if trimmed == "/v1/presence" {
+        ApiTokenAction::ReadFleet
+    } else if trimmed == "/v1/tokens" || trimmed.starts_with("/v1/tokens/") {
         ApiTokenAction::ManageTokens
     } else if trimmed.starts_with("/v1/approvals/") {
         ApiTokenAction::ApprovePr
     } else if trimmed == "/v1/claims" || trimmed.starts_with("/v1/claims/") {
         ApiTokenAction::ManageClaims
+    } else if trimmed == "/v1/work/admit" || trimmed.starts_with("/v1/work/") {
+        ApiTokenAction::WorkMutate
+    } else if trimmed == "/v1/projects/enroll" || trimmed == "/v1/projects/remove" {
+        ApiTokenAction::ProjectManage
+    } else if trimmed == "/v1/cairn/promote" {
+        ApiTokenAction::WorkMutate
+    } else if trimmed.starts_with("/v1/cairn/") {
+        ApiTokenAction::CairnWrite
+    } else if trimmed.starts_with("/v1/machines/")
+        && (trimmed.ends_with("/send")
+            || trimmed.ends_with("/keys")
+            || trimmed.ends_with("/interrupt")
+            || trimmed.ends_with("/control/acquire")
+            || trimmed.ends_with("/control/release"))
+    {
+        ApiTokenAction::PaneControl
     } else if trimmed == "/v1/workload-identity/token" || trimmed == "/v1/remediate/apply" {
         ApiTokenAction::ManageEffects
     } else if trimmed == "/v1/remediate/plan" || trimmed == "/v1/compute/scale/plan" {
@@ -6176,6 +7429,8 @@ pub enum QueryParamBound {
     NonEmptyText { max_bytes: usize },
     RepoSlug,
     ChangeId,
+    TenantId,
+    MachineLabel,
 }
 
 /// Named query parameter bound attached to a registered Fleet RPC endpoint.
@@ -6203,6 +7458,48 @@ const WATCH_QUERY_BOUNDS: &[QueryParamSpec] = &[
             min: 0,
             max: MAX_WATCH_WAIT_MS,
         },
+    },
+    QueryParamSpec {
+        key: "repo",
+        bound: QueryParamBound::RepoSlug,
+    },
+];
+
+const WORK_LIST_QUERY_BOUNDS: &[QueryParamSpec] = &[
+    QueryParamSpec {
+        key: "repo",
+        bound: QueryParamBound::RepoSlug,
+    },
+    QueryParamSpec {
+        key: "owner",
+        bound: QueryParamBound::NonEmptyText { max_bytes: 128 },
+    },
+    QueryParamSpec {
+        key: "tenant",
+        bound: QueryParamBound::TenantId,
+    },
+    QueryParamSpec {
+        key: "mine",
+        bound: QueryParamBound::Enum(&["true", "false"]),
+    },
+];
+
+const WINDOWS_LIST_QUERY_BOUNDS: &[QueryParamSpec] = &[QueryParamSpec {
+    key: "machine",
+    bound: QueryParamBound::MachineLabel,
+}];
+
+const WINDOWS_STREAM_QUERY_BOUNDS: &[QueryParamSpec] = &[
+    QueryParamSpec {
+        key: "history",
+        bound: QueryParamBound::UnsignedRange {
+            min: 0,
+            max: PANE_STREAM_MAX_HISTORY as u64,
+        },
+    },
+    QueryParamSpec {
+        key: "observe",
+        bound: QueryParamBound::Enum(&["true", "false"]),
     },
 ];
 
@@ -6322,8 +7619,11 @@ pub fn rpc_query_bounds(rpc_id: &str) -> &'static [QueryParamSpec] {
         QueryKind::Watch => WATCH_QUERY_BOUNDS,
         QueryKind::Version => VERSION_QUERY_BOUNDS,
         QueryKind::ClaimsList => CLAIMS_QUERY_BOUNDS,
+        QueryKind::WorkList => WORK_LIST_QUERY_BOUNDS,
         QueryKind::AttemptPane => PANE_QUERY_BOUNDS,
         QueryKind::WindowCapture => WINDOW_CAPTURE_QUERY_BOUNDS,
+        QueryKind::WindowsList => WINDOWS_LIST_QUERY_BOUNDS,
+        QueryKind::WindowsStream => WINDOWS_STREAM_QUERY_BOUNDS,
         QueryKind::SwarmBoard => SWARM_BOARD_QUERY_BOUNDS,
         QueryKind::SwarmGraph => SWARM_GRAPH_QUERY_BOUNDS,
         QueryKind::CairnChanges => CAIRN_CHANGES_QUERY_BOUNDS,
@@ -6353,7 +7653,15 @@ pub fn lookup_rpc_route(method: &str, path: &str) -> Option<&'static FleetRpcSpe
                     _,
                     "windows",
                     _,
-                    "capture" | "send" | "keys" | "interrupt",
+                    "capture" | "send" | "keys" | "interrupt" | "control" | "stream",
+                ]
+                | [
+                    "machines",
+                    _,
+                    "windows",
+                    _,
+                    "control",
+                    "acquire" | "release"
                 ]
         )
     {
@@ -6389,7 +7697,13 @@ pub fn validate_rpc_query(spec: &FleetRpcSpec, query: Option<&str>) -> Result<()
     }
     let allow_empty = matches!(
         spec.id,
-        "fleet.watch" | "fleet.version" | "fleet.swarms.board.read" | "fleet.swarms.graph"
+        "fleet.watch"
+            | "fleet.version"
+            | "fleet.swarms.board.read"
+            | "fleet.swarms.graph"
+            | "fleet.work.list"
+            | "fleet.windows.list"
+            | "fleet.machines.windows.stream"
     );
     if raw.is_empty() {
         if allow_empty {
@@ -6397,7 +7711,14 @@ pub fn validate_rpc_query(spec: &FleetRpcSpec, query: Option<&str>) -> Result<()
         }
         return Err("query must not be empty".to_owned());
     }
-    let skip_empty_pairs = matches!(spec.id, "fleet.watch" | "fleet.version");
+    let skip_empty_pairs = matches!(
+        spec.id,
+        "fleet.watch"
+            | "fleet.version"
+            | "fleet.work.list"
+            | "fleet.windows.list"
+            | "fleet.machines.windows.stream"
+    );
     for pair in raw.split('&') {
         if pair.is_empty() && skip_empty_pairs {
             continue;
@@ -6495,6 +7816,8 @@ fn validate_query_bound(key: &str, value: &str, bound: QueryParamBound) -> Resul
             }
             validate_change_id(value).map(|_| ())
         }
+        QueryParamBound::TenantId => TenantId::parse(value).map(|_| ()),
+        QueryParamBound::MachineLabel => MachineLabel::parse(value).map(|_| ()),
     }
 }
 

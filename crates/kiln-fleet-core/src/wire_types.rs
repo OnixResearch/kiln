@@ -15,6 +15,8 @@ use core::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::tokens::TokenRole;
+
 /// Default operator work priority (`1..=255`).
 pub const DEFAULT_OPERATOR_WORK_PRIORITY: u8 = 50;
 /// Default operator attempt budget (`1..=10`).
@@ -741,6 +743,100 @@ impl<'de> Deserialize<'de> for HexIdentity {
     }
 }
 
+/// Validated lowercase tenant identifier: `[a-z0-9][a-z0-9._@-]{0,95}`.
+///
+/// Canonicalizes ASCII uppercase to lowercase and rejects empty strings, `..`,
+/// path separators (`/`, `\`), whitespace, control characters, invalid leading
+/// punctuation, and lengths exceeding [`TenantId::MAX_BYTES`] (`96`).
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct TenantId(String);
+
+impl TenantId {
+    /// Maximum byte length of a tenant identifier.
+    pub const MAX_BYTES: usize = 96;
+
+    /// Validate and lowercase-normalize `raw` into a [`TenantId`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` does not match `[a-z0-9][a-z0-9._@-]{0,95}`
+    /// (after ASCII lowercasing) or contains `..`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() || raw.len() > Self::MAX_BYTES {
+            return Err(format!("tenant_id must be 1..={} bytes", Self::MAX_BYTES));
+        }
+        if raw.contains("..") || raw.contains('/') || raw.contains('\\') {
+            return Err("tenant_id must not contain path separators or `..`".to_string());
+        }
+        let normalized = raw.to_ascii_lowercase();
+        let first_ok = normalized
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+        let rest_ok = normalized.bytes().all(|byte| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'.' | b'_' | b'@' | b'-')
+        });
+        if !first_ok || !rest_ok {
+            return Err("tenant_id must match `[a-z0-9][a-z0-9._@-]{0,95}`".to_string());
+        }
+        Ok(Self(normalized))
+    }
+
+    /// Construct a validated [`TenantId`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` violates tenant identifier constraints.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, String> {
+        Self::parse(raw.as_ref())
+    }
+
+    /// Validated lowercase tenant identifier string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume this identifier and return the owned lowercase `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for TenantId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for TenantId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for TenantId {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for TenantId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for TenantId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared typed wire DTOs
 // ---------------------------------------------------------------------------
@@ -869,6 +965,8 @@ pub struct WorkAdmitRequest {
     pub interactive: bool,
     #[serde(default = "AttemptBudget::default_operator")]
     pub budget_attempts: AttemptBudget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<TenantId>,
 }
 
 /// Request payload for `POST /v1/work/{id}/priority`.
@@ -876,6 +974,8 @@ pub struct WorkAdmitRequest {
 #[serde(deny_unknown_fields)]
 pub struct WorkPriorityRequest {
     pub priority: WorkPriority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_rv: Option<u64>,
 }
 
 /// Request payload for `POST /v1/work/{id}/reset-budget`.
@@ -946,6 +1046,8 @@ pub struct ProjectEnrollRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout: Option<String>,
     pub mode: ProjectMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_rv: Option<u64>,
 }
 
 /// Request payload for `POST /v1/projects/remove`.
@@ -955,6 +1057,8 @@ pub struct ProjectRemoveRequest {
     pub repository: RepoSlug,
     #[serde(default)]
     pub cancel_queued_work: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_rv: Option<u64>,
 }
 
 // --- Cairn lifecycle DTOs ---
@@ -1091,6 +1195,8 @@ pub struct CairnArtifactRequest {
     pub change_id: CairnChangeId,
     pub artifact: CairnArtifactKind,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_blake3: Option<String>,
 }
 
 /// Request payload for `POST /v1/cairn/validate`.
@@ -1244,6 +1350,145 @@ pub struct WindowSendKeysRequest {
     pub keys: Vec<String>,
 }
 
+// --- Multi-user identity, bulk windows, pane floor control, presence & fairness DTOs ---
+
+/// Effective caller identity and capability flags returned by `GET /v1/whoami`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CallerWhoamiDto {
+    pub principal: String,
+    pub machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
+    pub role: TokenRole,
+    #[serde(default)]
+    pub allowed_repos: Vec<String>,
+    pub can_mutate_work: bool,
+    pub can_write_cairn: bool,
+    pub can_manage_projects: bool,
+    pub can_control_panes: bool,
+    pub is_admin: bool,
+}
+
+/// Cached terminal window listing for one fleet host inside [`BulkWindowsResponse`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BulkWindowsHostDto {
+    pub machine: String,
+    #[serde(default)]
+    pub windows: Vec<WireHerdrPane>,
+    #[serde(default)]
+    pub cached_at_ms: u64,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Multi-host terminal window snapshot returned by `GET /v1/windows`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BulkWindowsResponse {
+    #[serde(default)]
+    pub rv: u64,
+    #[serde(default)]
+    pub cached_at_ms: u64,
+    #[serde(default)]
+    pub hosts: Vec<BulkWindowsHostDto>,
+}
+
+/// Request payload for `POST /v1/machines/{name}/windows/{pane}/control/acquire`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaneControlAcquireRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Request payload for `POST /v1/machines/{name}/windows/{pane}/control/release`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaneControlReleaseRequest {
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Live pane floor-control state returned by pane control GET/acquire/release endpoints.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PaneControlStateDto {
+    pub machine: String,
+    pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_machine: Option<String>,
+    #[serde(default)]
+    pub fence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<u64>,
+    #[serde(default)]
+    pub observers: Vec<String>,
+    #[serde(default)]
+    pub observer_count: usize,
+}
+
+/// Request payload for `POST /v1/presence`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresenceHeartbeatRequest {
+    pub view: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
+}
+
+/// Active multi-user presence entry returned by `GET /v1/presence` and `POST /v1/presence`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PresenceEntryDto {
+    pub principal: String,
+    pub machine_of_caller: String,
+    pub view: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
+    pub expires_ms: u64,
+}
+
+/// Per-tenant active usage, quota, queue depth, and dominant share percentage.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TenantUsageDto {
+    pub tenant: String,
+    pub weight: u32,
+    pub active_attempts: usize,
+    pub max_active_attempts: usize,
+    pub active_gpu_slots: usize,
+    pub max_gpu_slots: usize,
+    pub queued_work: usize,
+    pub dominant_share_pct: u8,
+}
+
+/// Fleet-wide DRF fairness status snapshot returned by `GET /v1/fairness`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FairnessStatusDto {
+    pub total_attempt_slots: usize,
+    pub active_attempts: usize,
+    pub total_gpu_slots: usize,
+    pub active_gpu_slots: usize,
+    #[serde(default)]
+    pub tenants: Vec<TenantUsageDto>,
+}
+
 const _: () = {
     assert!(WorkPriority::MIN == 1);
     assert!(WorkPriority::MAX == 255);
@@ -1256,6 +1501,7 @@ const _: () = {
     assert!(PaneHandle::MAX_BYTES == 128);
     assert!(MachineLabel::MAX_BYTES == 63);
     assert!(HexIdentity::LEN == 64);
+    assert!(TenantId::MAX_BYTES == 96);
 };
 
 #[cfg(test)]
@@ -1557,6 +1803,148 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<WindowSendKeysRequest>(&encoded).ok(),
             Some(keys)
+        );
+    }
+
+    #[test]
+    fn tenant_id_normalizes_and_rejects_invalid_values() {
+        assert_eq!(
+            TenantId::parse("Alice.Smith_1@Onix-Research.dev")
+                .as_ref()
+                .map(TenantId::as_str),
+            Ok("alice.smith_1@onix-research.dev")
+        );
+        let parsed: Result<TenantId, _> = serde_json::from_str(r#""Bob-Team@Onix.io""#);
+        assert_eq!(
+            parsed.as_ref().map(TenantId::as_str).ok(),
+            Some("bob-team@onix.io")
+        );
+
+        let max_valid = "a".repeat(TenantId::MAX_BYTES);
+        assert!(TenantId::parse(&max_valid).is_ok());
+        let too_long = "a".repeat(TenantId::MAX_BYTES + 1);
+
+        for bad in [
+            "",
+            "-leading",
+            ".leading",
+            "_leading",
+            "@leading",
+            "alice..bob",
+            "alice/bob",
+            "alice\\bob",
+            "alice bob",
+            "alice\nbob",
+            "alice:bob",
+            too_long.as_str(),
+        ] {
+            assert!(
+                TenantId::parse(bad).is_err(),
+                "expected reject for `{bad:?}`"
+            );
+            let json = serde_json::to_string(bad).unwrap_or_default();
+            assert!(
+                serde_json::from_str::<TenantId>(&json).is_err(),
+                "expected serde reject for `{bad:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_user_optional_fields_and_dtos_roundtrip() {
+        let admit: Result<WorkAdmitRequest, _> = serde_json::from_str(
+            r#"{
+                "repository": "Onix/Kiln",
+                "title": "Fairness work",
+                "requested_outcome": "Scheduled",
+                "tenant": "Alice@Onix.dev"
+            }"#,
+        );
+        assert!(admit.is_ok());
+        if let Ok(req) = admit {
+            assert_eq!(
+                req.tenant.as_ref().map(TenantId::as_str),
+                Some("alice@onix.dev")
+            );
+        }
+
+        // Backward-compatible omission of optional multi-user CAS/tenant fields.
+        let prio: Result<WorkPriorityRequest, _> = serde_json::from_str(r#"{"priority": 10}"#);
+        assert_eq!(prio.ok().and_then(|r| r.expected_rv), None);
+        let prio_cas: Result<WorkPriorityRequest, _> =
+            serde_json::from_str(r#"{"priority": 10, "expected_rv": 42}"#);
+        assert_eq!(prio_cas.ok().and_then(|r| r.expected_rv), Some(42));
+
+        let enroll: Result<ProjectEnrollRequest, _> =
+            serde_json::from_str(r#"{"repository": "onix/kiln", "mode": "observed"}"#);
+        assert_eq!(enroll.ok().and_then(|r| r.expected_rv), None);
+
+        let remove: Result<ProjectRemoveRequest, _> =
+            serde_json::from_str(r#"{"repository": "onix/kiln", "expected_rv": 7}"#);
+        assert_eq!(remove.ok().and_then(|r| r.expected_rv), Some(7));
+
+        let artifact: Result<CairnArtifactRequest, _> = serde_json::from_str(
+            r#"{
+                "repository": "onix/kiln",
+                "change_id": "add-fairness",
+                "artifact": "design",
+                "content": "hello",
+                "expected_blake3": "abc"
+            }"#,
+        );
+        assert_eq!(
+            artifact.ok().and_then(|r| r.expected_blake3),
+            Some("abc".to_string())
+        );
+
+        let whoami = CallerWhoamiDto {
+            principal: "alice@onix.dev".to_string(),
+            machine: "dev-laptop".to_string(),
+            user_login: Some("alice@onix.dev".to_string()),
+            token_id: None,
+            role: TokenRole::RepoWriter,
+            allowed_repos: vec!["onixresearch/*".to_string()],
+            can_mutate_work: true,
+            can_write_cairn: true,
+            can_manage_projects: false,
+            can_control_panes: true,
+            is_admin: false,
+        };
+        let encoded = serde_json::to_string(&whoami).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<CallerWhoamiDto>(&encoded).ok(),
+            Some(whoami)
+        );
+
+        let acquire: Result<PaneControlAcquireRequest, _> = serde_json::from_str("{}");
+        assert_eq!(
+            acquire.ok(),
+            Some(PaneControlAcquireRequest {
+                ttl_ms: None,
+                force: false,
+            })
+        );
+        let release: Result<PaneControlReleaseRequest, _> = serde_json::from_str("{}");
+        assert_eq!(
+            release.ok(),
+            Some(PaneControlReleaseRequest { force: false })
+        );
+
+        let bulk = BulkWindowsResponse {
+            rv: 9,
+            cached_at_ms: 1_000,
+            hosts: vec![BulkWindowsHostDto {
+                machine: "aspen3".to_string(),
+                windows: Vec::new(),
+                cached_at_ms: 1_000,
+                stale: false,
+                error: None,
+            }],
+        };
+        let bulk_json = serde_json::to_string(&bulk).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<BulkWindowsResponse>(&bulk_json).ok(),
+            Some(bulk)
         );
     }
 }

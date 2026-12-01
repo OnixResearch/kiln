@@ -60,6 +60,8 @@ pub struct HttpRequest {
     pub body: Vec<u8>,
     /// Trimmed `Authorization` header value when present.
     pub authorization: Option<String>,
+    /// Trimmed `If-None-Match` header value when present.
+    pub if_none_match: Option<String>,
     /// Whether the client requested or defaults to HTTP/1.1 keep-alive.
     pub keep_alive: bool,
 }
@@ -73,6 +75,7 @@ pub struct HttpResponse {
     pub text: Option<String>,
     pub sse: Option<String>,
     pub location: Option<String>,
+    pub etag: Option<String>,
 }
 
 impl HttpResponse {
@@ -85,7 +88,27 @@ impl HttpResponse {
             text: None,
             sse: None,
             location: None,
+            etag: None,
         }
+    }
+
+    #[must_use]
+    pub const fn not_modified(etag: String) -> Self {
+        Self {
+            status: 304,
+            body: Value::Null,
+            html: None,
+            text: None,
+            sse: None,
+            location: None,
+            etag: Some(etag),
+        }
+    }
+
+    #[must_use]
+    pub fn with_etag(mut self, etag: String) -> Self {
+        self.etag = Some(etag);
+        self
     }
 
     #[must_use]
@@ -97,6 +120,7 @@ impl HttpResponse {
             text: None,
             sse: None,
             location: None,
+            etag: None,
         }
     }
 
@@ -109,6 +133,7 @@ impl HttpResponse {
             text: None,
             sse: None,
             location: Some(location),
+            etag: None,
         }
     }
 
@@ -121,6 +146,7 @@ impl HttpResponse {
             text: Some(body),
             sse: None,
             location: None,
+            etag: None,
         }
     }
 
@@ -133,6 +159,7 @@ impl HttpResponse {
             text: None,
             sse: Some(body),
             location: None,
+            etag: None,
         }
     }
 
@@ -251,6 +278,7 @@ pub fn read_request_buffered(
     };
     let mut content_length: Option<usize> = None;
     let mut authorization: Option<String> = None;
+    let mut if_none_match: Option<String> = None;
     let mut keep_alive = version == "HTTP/1.1";
     let mut count = 0_usize;
     for line in lines {
@@ -285,6 +313,14 @@ pub fn read_request_buffered(
                 return Err(HttpError::Malformed("malformed Authorization header"));
             }
             authorization = Some(value.to_owned());
+        }
+        if name.eq_ignore_ascii_case("if-none-match") {
+            if value.chars().any(char::is_control) {
+                return Err(HttpError::Malformed("malformed If-None-Match header"));
+            }
+            if !value.is_empty() {
+                if_none_match = Some(value.to_owned());
+            }
         }
         if name.eq_ignore_ascii_case("content-length") {
             let length = value
@@ -334,6 +370,7 @@ pub fn read_request_buffered(
         query,
         body: remaining_buf,
         authorization,
+        if_none_match,
         keep_alive,
     })
 }
@@ -341,13 +378,33 @@ pub fn read_request_buffered(
 /// Write one HTTP/1.1 response with explicit `Connection` semantics (`close` or `keep-alive`).
 ///
 /// # Errors
-/// Returns an I/O error if writing or flushing fails, or if `Location` contains
-/// illegal control/whitespace bytes.
+/// Returns an I/O error if writing or flushing fails, or if `Location` or `ETag` contains
+/// illegal control bytes.
 pub fn write_response(
     writer: &mut impl Write,
     response: &HttpResponse,
     keep_alive: bool,
 ) -> std::io::Result<()> {
+    let etag_header = match &response.etag {
+        Some(etag) => {
+            if etag.bytes().any(|byte| byte.is_ascii_control()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "response ETag header contains control characters",
+                ));
+            }
+            format!("ETag: {etag}\r\n")
+        }
+        None => String::new(),
+    };
+    let connection = if keep_alive { "keep-alive" } else { "close" };
+    if response.status == 304 {
+        write!(
+            writer,
+            "HTTP/1.1 304 Not Modified\r\n{etag_header}X-Content-Type-Options: nosniff\r\nConnection: {connection}\r\nCache-Control: no-store\r\n\r\n"
+        )?;
+        return writer.flush();
+    }
     let (content_type, body, policy) = match (&response.html, &response.text, &response.sse) {
         (Some(document), _, _) => (
             "text/html; charset=utf-8",
@@ -385,10 +442,9 @@ pub fn write_response(
         }
         None => String::new(),
     };
-    let connection = if keep_alive { "keep-alive" } else { "close" };
     write!(
         writer,
-        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\n{location_header}{policy}X-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: {connection}\r\nCache-Control: no-store\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\n{location_header}{etag_header}{policy}X-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: {connection}\r\nCache-Control: no-store\r\n\r\n",
         response.status,
         reason_phrase(response.status),
         body.len()
@@ -438,7 +494,9 @@ pub const fn reason_phrase(status: u16) -> &'static str {
         202 => "Accepted",
         302 => "Found",
         303 => "See Other",
+        304 => "Not Modified",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",

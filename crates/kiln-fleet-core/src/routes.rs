@@ -81,15 +81,52 @@ impl ParamValidator {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum QueryKind {
     None,
+    /// Optional `since`, `format`, `wait_ms`, `repo`.
     Watch,
+    /// Optional `after`, `wait_ms`.
     Version,
+    /// Optional `include`.
     ClaimsList,
+    /// Optional `repo`, `owner`, `tenant`, `mine`.
+    WorkList,
+    /// Optional `lines`.
     AttemptPane,
+    /// Optional `lines`, `format`, `source`.
     WindowCapture,
+    /// Optional `machine`.
+    WindowsList,
+    /// Optional `history`, `observe`.
+    WindowsStream,
+    /// Optional `since`, `limit`, `seqs`, `member`.
     SwarmBoard,
+    /// Optional `up_to_seq`.
     SwarmGraph,
+    /// Optional `repository`, `include_archived`.
     CairnChanges,
+    /// Optional `repository`, `change`, `archived`.
     CairnDetail,
+}
+
+impl QueryKind {
+    /// Canonical list of accepted query parameter keys for this route grammar.
+    #[must_use]
+    pub const fn allowed_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::None => &[],
+            Self::Watch => &["since", "format", "wait_ms", "repo"],
+            Self::Version => &["after", "wait_ms"],
+            Self::ClaimsList => &["include"],
+            Self::WorkList => &["repo", "owner", "tenant", "mine"],
+            Self::AttemptPane => &["lines"],
+            Self::WindowCapture => &["lines", "format", "source"],
+            Self::WindowsList => &["machine"],
+            Self::WindowsStream => &["history", "observe"],
+            Self::SwarmBoard => &["since", "limit", "seqs", "member"],
+            Self::SwarmGraph => &["up_to_seq"],
+            Self::CairnChanges => &["repository", "include_archived"],
+            Self::CairnDetail => &["repository", "change", "archived"],
+        }
+    }
 }
 
 /// Exhaustive compile-time identity for every registered Fleet `/v1/*` RPC.
@@ -192,6 +229,15 @@ pub enum FleetRpcId {
     CairnDepend,
     CairnPromote,
     CairnArchive,
+    Whoami,
+    WindowsList,
+    MachinesWindowsControlGet,
+    MachinesWindowsControlAcquire,
+    MachinesWindowsControlRelease,
+    MachinesWindowsStream,
+    PresenceList,
+    PresenceHeartbeat,
+    FairnessStatus,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -219,7 +265,7 @@ const fn rpc(
 
 impl FleetRpcId {
     /// Total number of registered Fleet `/v1/*` RPC routes.
-    pub const COUNT: usize = 97;
+    pub const COUNT: usize = 106;
 
     /// Canonical ordered list of every [`FleetRpcId`] variant.
     pub const ALL: [Self; Self::COUNT] = [
@@ -320,6 +366,15 @@ impl FleetRpcId {
         Self::CairnDepend,
         Self::CairnPromote,
         Self::CairnArchive,
+        Self::Whoami,
+        Self::WindowsList,
+        Self::MachinesWindowsControlGet,
+        Self::MachinesWindowsControlAcquire,
+        Self::MachinesWindowsControlRelease,
+        Self::MachinesWindowsStream,
+        Self::PresenceList,
+        Self::PresenceHeartbeat,
+        Self::FairnessStatus,
     ];
 
     /// Exhaustive declarative specification for this route.
@@ -1297,6 +1352,96 @@ impl FleetRpcId {
                 WebProxyPolicy::ExactPath,
                 "POST /v1/cairn/archive",
             ),
+            Self::Whoami => rpc(
+                "fleet.whoami",
+                HttpMethod::Get,
+                "/v1/whoami",
+                AccessTier::PublicRead,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "GET /v1/whoami",
+            ),
+            Self::WindowsList => rpc(
+                "fleet.windows.list",
+                HttpMethod::Get,
+                "/v1/windows",
+                AccessTier::PublicRead,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "GET /v1/windows",
+            ),
+            Self::MachinesWindowsControlGet => rpc(
+                "fleet.machines.windows.control.get",
+                HttpMethod::Get,
+                "/v1/machines/{name}/windows/{pane}/control",
+                AccessTier::PublicRead,
+                None,
+                None,
+                WebProxyPolicy::Parameterized,
+                "GET /v1/machines/{name}/windows/{pane}/control",
+            ),
+            Self::MachinesWindowsControlAcquire => rpc(
+                "fleet.machines.windows.control.acquire",
+                HttpMethod::Post,
+                "/v1/machines/{name}/windows/{pane}/control/acquire",
+                AccessTier::OperatorWrite,
+                None,
+                None,
+                WebProxyPolicy::Parameterized,
+                "POST /v1/machines/{name}/windows/{pane}/control/acquire",
+            ),
+            Self::MachinesWindowsControlRelease => rpc(
+                "fleet.machines.windows.control.release",
+                HttpMethod::Post,
+                "/v1/machines/{name}/windows/{pane}/control/release",
+                AccessTier::OperatorWrite,
+                None,
+                None,
+                WebProxyPolicy::Parameterized,
+                "POST /v1/machines/{name}/windows/{pane}/control/release",
+            ),
+            Self::MachinesWindowsStream => rpc(
+                "fleet.machines.windows.stream",
+                HttpMethod::Get,
+                "/v1/machines/{name}/windows/{pane}/stream",
+                AccessTier::PublicRead,
+                None,
+                None,
+                WebProxyPolicy::Parameterized,
+                "GET /v1/machines/{name}/windows/{pane}/stream",
+            ),
+            Self::PresenceList => rpc(
+                "fleet.presence.list",
+                HttpMethod::Get,
+                "/v1/presence",
+                AccessTier::PublicRead,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "GET /v1/presence",
+            ),
+            Self::PresenceHeartbeat => rpc(
+                "fleet.presence.heartbeat",
+                HttpMethod::Post,
+                "/v1/presence",
+                AccessTier::PeerWrite,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "POST /v1/presence",
+            ),
+            Self::FairnessStatus => rpc(
+                "fleet.fairness.status",
+                HttpMethod::Get,
+                "/v1/fairness",
+                AccessTier::PublicRead,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "GET /v1/fairness",
+            ),
         }
     }
 
@@ -1411,7 +1556,16 @@ impl FleetRpcId {
             | Self::CairnValidate
             | Self::CairnDepend
             | Self::CairnPromote
-            | Self::CairnArchive => IdParamKind::None,
+            | Self::CairnArchive
+            | Self::Whoami
+            | Self::WindowsList
+            | Self::MachinesWindowsControlGet
+            | Self::MachinesWindowsControlAcquire
+            | Self::MachinesWindowsControlRelease
+            | Self::MachinesWindowsStream
+            | Self::PresenceList
+            | Self::PresenceHeartbeat
+            | Self::FairnessStatus => IdParamKind::None,
         }
     }
 
@@ -1425,8 +1579,11 @@ impl FleetRpcId {
             Self::Watch => QueryKind::Watch,
             Self::Version => QueryKind::Version,
             Self::ClaimsList => QueryKind::ClaimsList,
+            Self::WorkList => QueryKind::WorkList,
             Self::AttemptsPane => QueryKind::AttemptPane,
             Self::MachinesWindowsCapture => QueryKind::WindowCapture,
+            Self::WindowsList => QueryKind::WindowsList,
+            Self::MachinesWindowsStream => QueryKind::WindowsStream,
             Self::SwarmsBoardRead => QueryKind::SwarmBoard,
             Self::SwarmsGraph => QueryKind::SwarmGraph,
             Self::CairnChanges => QueryKind::CairnChanges,
@@ -1457,7 +1614,6 @@ impl FleetRpcId {
             | Self::ClaimsRelease
             | Self::ClaimsWiden
             | Self::ClaimsNarrow
-            | Self::WorkList
             | Self::WorkAdmit
             | Self::WorkPriority
             | Self::WorkResetBudget
@@ -1519,7 +1675,14 @@ impl FleetRpcId {
             | Self::CairnValidate
             | Self::CairnDepend
             | Self::CairnPromote
-            | Self::CairnArchive => QueryKind::None,
+            | Self::CairnArchive
+            | Self::Whoami
+            | Self::MachinesWindowsControlGet
+            | Self::MachinesWindowsControlAcquire
+            | Self::MachinesWindowsControlRelease
+            | Self::PresenceList
+            | Self::PresenceHeartbeat
+            | Self::FairnessStatus => QueryKind::None,
         }
     }
 
@@ -1668,6 +1831,15 @@ pub const FLEET_RPC_SPECS: [FleetRpcSpec; FleetRpcId::COUNT] = [
     FleetRpcId::CairnDepend.spec(),
     FleetRpcId::CairnPromote.spec(),
     FleetRpcId::CairnArchive.spec(),
+    FleetRpcId::Whoami.spec(),
+    FleetRpcId::WindowsList.spec(),
+    FleetRpcId::MachinesWindowsControlGet.spec(),
+    FleetRpcId::MachinesWindowsControlAcquire.spec(),
+    FleetRpcId::MachinesWindowsControlRelease.spec(),
+    FleetRpcId::MachinesWindowsStream.spec(),
+    FleetRpcId::PresenceList.spec(),
+    FleetRpcId::PresenceHeartbeat.spec(),
+    FleetRpcId::FairnessStatus.spec(),
 ];
 
 const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1808,5 +1980,46 @@ mod tests {
             !FleetRpcId::MachinesWindowsSend
                 .validate_path_params("/v1/machines/aspen3/windows/--help/send")
         );
+
+        assert!(
+            FleetRpcId::MachinesWindowsControlAcquire
+                .validate_path_params("/v1/machines/aspen3/windows/t2p/control/acquire")
+        );
+        assert!(
+            FleetRpcId::MachinesWindowsStream
+                .validate_path_params("/v1/machines/aspen3/windows/w1:p1/stream")
+        );
+        assert!(
+            !FleetRpcId::MachinesWindowsControlGet
+                .validate_path_params("/v1/machines/ASPEN3/windows/t2p/control")
+        );
+    }
+
+    #[test]
+    fn multi_user_query_kinds_expose_expected_keys() {
+        assert_eq!(FleetRpcId::Whoami.query_kind(), QueryKind::None);
+        assert_eq!(FleetRpcId::WindowsList.query_kind(), QueryKind::WindowsList);
+        assert_eq!(QueryKind::WindowsList.allowed_keys(), &["machine"]);
+        assert_eq!(
+            FleetRpcId::MachinesWindowsStream.query_kind(),
+            QueryKind::WindowsStream
+        );
+        assert_eq!(
+            QueryKind::WindowsStream.allowed_keys(),
+            &["history", "observe"]
+        );
+        assert_eq!(FleetRpcId::WorkList.query_kind(), QueryKind::WorkList);
+        assert_eq!(
+            QueryKind::WorkList.allowed_keys(),
+            &["repo", "owner", "tenant", "mine"]
+        );
+        assert_eq!(FleetRpcId::Watch.query_kind(), QueryKind::Watch);
+        assert_eq!(
+            QueryKind::Watch.allowed_keys(),
+            &["since", "format", "wait_ms", "repo"]
+        );
+        assert_eq!(FleetRpcId::PresenceList.query_kind(), QueryKind::None);
+        assert_eq!(FleetRpcId::PresenceHeartbeat.query_kind(), QueryKind::None);
+        assert_eq!(FleetRpcId::FairnessStatus.query_kind(), QueryKind::None);
     }
 }

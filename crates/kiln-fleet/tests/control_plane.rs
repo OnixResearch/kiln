@@ -6,10 +6,10 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use common::{COORDINATOR, PEER, config, executable, write_enrollment};
-use kiln_fleet_core::finalizers::{FinalizerCommand, FinalizerKey, TargetOutcome};
 use kiln_fleet::api::Service;
 use kiln_fleet::config::FleetConfig;
 use kiln_fleet::http::Request;
+use kiln_fleet_core::finalizers::{FinalizerCommand, FinalizerKey, TargetOutcome};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -43,6 +43,7 @@ fn req(method: &str, path: &str, query: Option<&str>, body: Option<Value>) -> Re
             .map(|v| serde_json::to_vec(&v).unwrap_or_else(|_| unreachable!()))
             .unwrap_or_default(),
         authorization: None,
+        if_none_match: None,
     }
 }
 
@@ -149,7 +150,11 @@ fn drift_spec_cas_status_and_snapshot_work_end_to_end() {
     assert_eq!(status_ok.body["report"]["drift"]["state"], "in_sync");
 
     // 5. GET /v1/snapshot returns unified single-call snapshot with drift & head_rv.
-    let snap = service.route(COORDINATOR, &req("GET", "/v1/snapshot", None, None), now + 40);
+    let snap = service.route(
+        COORDINATOR,
+        &req("GET", "/v1/snapshot", None, None),
+        now + 40,
+    );
     assert_eq!(snap.status, 200, "{}", snap.body);
     assert_eq!(snap.body["drift"]["aspen3"]["drift"]["state"], "in_sync");
     assert!(snap.body["head_rv"].as_u64().unwrap_or(0) >= 3);
@@ -226,7 +231,10 @@ fn cordon_fdb_quorum_taints_and_degraded_uncordon_guard_work() {
         now + 25,
     );
     assert_eq!(claim_breach.status, 409, "{}", claim_breach.body);
-    assert_eq!(claim_breach.body["code"], "fleet_disruption_budget_exceeded");
+    assert_eq!(
+        claim_breach.body["code"],
+        "fleet_disruption_budget_exceeded"
+    );
 
     // Mark aspen3 Degraded -> uncordon MUST fail with 409!
     let _ = service.route(
@@ -455,7 +463,11 @@ fn store_pools_sqlite_connections_and_seeds_static_fdb_and_taints() {
         json!("core-pool")
     );
 
-    let snap = service.route(COORDINATOR, &req("GET", "/v1/snapshot", None, None), now + 1);
+    let snap = service.route(
+        COORDINATOR,
+        &req("GET", "/v1/snapshot", None, None),
+        now + 1,
+    );
     assert_eq!(snap.status, 200, "{}", snap.body);
     let aspen3 = snap.body["machines"]["machines"]
         .as_array()
@@ -494,7 +506,12 @@ fn watch_and_version_long_poll_wake_immediately_on_mutation() {
     assert_eq!(bad_wait.status, 400, "{}", bad_wait.body);
     let bad_after = service.route(
         COORDINATOR,
-        &req("GET", "/v1/version", Some("after=not-hex&wait_ms=100"), None),
+        &req(
+            "GET",
+            "/v1/version",
+            Some("after=not-hex&wait_ms=100"),
+            None,
+        ),
         now,
     );
     assert_eq!(bad_after.status, 400, "{}", bad_after.body);
@@ -611,7 +628,11 @@ fn reconcile_plan_is_read_only_plans_drifted_wave_and_halts_on_degraded() {
             .unwrap_or_else(|e| unreachable!("{e}"));
     }
 
-    let snap_before = service.route(COORDINATOR, &req("GET", "/v1/snapshot", None, None), now + 8);
+    let snap_before = service.route(
+        COORDINATOR,
+        &req("GET", "/v1/snapshot", None, None),
+        now + 8,
+    );
     assert_eq!(snap_before.status, 200, "{}", snap_before.body);
     let head_rv_before = snap_before.body["head_rv"].clone();
     let claims_before = snap_before.body["claims"]["claims"].clone();
@@ -636,7 +657,10 @@ fn reconcile_plan_is_read_only_plans_drifted_wave_and_halts_on_degraded() {
             }
         }])
     );
-    assert_eq!(plan.body["finalizer_plan"]["terminating_attempts"], json!(1));
+    assert_eq!(
+        plan.body["finalizer_plan"]["terminating_attempts"],
+        json!(1)
+    );
     assert_eq!(
         plan.body["finalizer_plan"]["actions"],
         json!([{
@@ -721,7 +745,10 @@ fn reconcile_plan_is_read_only_plans_drifted_wave_and_halts_on_degraded() {
         now + 20,
     );
     assert_eq!(halted.status, 200, "{}", halted.body);
-    assert_eq!(halted.body["drift_plan"]["degraded_hosts"], json!(["aspen1"]));
+    assert_eq!(
+        halted.body["drift_plan"]["degraded_hosts"],
+        json!(["aspen1"])
+    );
     assert_eq!(
         halted.body["drift_plan"]["actions"],
         json!([{
@@ -742,5 +769,8 @@ fn reconcile_plan_is_read_only_plans_drifted_wave_and_halts_on_degraded() {
     );
     assert_eq!(snap_degraded_after.status, 200);
     assert_eq!(snap_degraded_after.body["head_rv"], head_rv_degraded);
-    assert_eq!(snap_degraded_after.body["claims"]["claims"], claims_degraded);
+    assert_eq!(
+        snap_degraded_after.body["claims"]["claims"],
+        claims_degraded
+    );
 }

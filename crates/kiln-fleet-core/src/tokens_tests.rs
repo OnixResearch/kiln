@@ -334,12 +334,36 @@ fn role_permissions_and_repo_scope_wildcards_enforced() {
     assert!(role_permits(TokenRole::Admin, ApiTokenAction::AdminControl));
     assert!(role_permits(TokenRole::Admin, ApiTokenAction::ManageTokens));
     assert!(role_permits(
+        TokenRole::Admin,
+        ApiTokenAction::ProjectManage
+    ));
+    assert!(role_permits(
         TokenRole::RepoWriter,
         ApiTokenAction::ApprovePr
     ));
     assert!(role_permits(
         TokenRole::RepoWriter,
         ApiTokenAction::ManageEffects
+    ));
+    assert!(role_permits(
+        TokenRole::RepoWriter,
+        ApiTokenAction::WorkMutate
+    ));
+    assert!(role_permits(
+        TokenRole::RepoWriter,
+        ApiTokenAction::CairnWrite
+    ));
+    assert!(role_permits(
+        TokenRole::RepoWriter,
+        ApiTokenAction::PaneObserve
+    ));
+    assert!(role_permits(
+        TokenRole::RepoWriter,
+        ApiTokenAction::PaneControl
+    ));
+    assert!(!role_permits(
+        TokenRole::RepoWriter,
+        ApiTokenAction::ProjectManage
     ));
     assert!(!role_permits(
         TokenRole::RepoWriter,
@@ -353,18 +377,50 @@ fn role_permissions_and_repo_scope_wildcards_enforced() {
         TokenRole::PrAuthor,
         ApiTokenAction::TriggerBuild
     ));
-    assert!(!role_permits(
+    assert!(role_permits(
         TokenRole::PrAuthor,
         ApiTokenAction::ManageClaims
+    ));
+    assert!(role_permits(
+        TokenRole::PrAuthor,
+        ApiTokenAction::PaneObserve
+    ));
+    assert!(role_permits(
+        TokenRole::PrAuthor,
+        ApiTokenAction::CairnWrite
     ));
     assert!(!role_permits(
         TokenRole::PrAuthor,
         ApiTokenAction::ApprovePr
     ));
+    assert!(!role_permits(
+        TokenRole::PrAuthor,
+        ApiTokenAction::WorkMutate
+    ));
+    assert!(!role_permits(
+        TokenRole::PrAuthor,
+        ApiTokenAction::PaneControl
+    ));
+    assert!(!role_permits(
+        TokenRole::PrAuthor,
+        ApiTokenAction::ProjectManage
+    ));
     assert!(role_permits(TokenRole::ReadOnly, ApiTokenAction::ReadFleet));
+    assert!(role_permits(
+        TokenRole::ReadOnly,
+        ApiTokenAction::PaneObserve
+    ));
     assert!(!role_permits(
         TokenRole::ReadOnly,
         ApiTokenAction::TriggerBuild
+    ));
+    assert!(!role_permits(
+        TokenRole::ReadOnly,
+        ApiTokenAction::PaneControl
+    ));
+    assert!(!role_permits(
+        TokenRole::ReadOnly,
+        ApiTokenAction::CairnWrite
     ));
 
     // Repo scope checks.

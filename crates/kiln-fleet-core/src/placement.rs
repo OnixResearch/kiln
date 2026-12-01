@@ -415,8 +415,8 @@ mod tests {
     }
 
     #[test]
-    fn queued_move_source_allows_re_move_and_refuses_execution_or_unresolved_prior() -> CoreResult<()>
-    {
+    fn queued_move_source_allows_re_move_and_refuses_execution_or_unresolved_prior()
+    -> CoreResult<()> {
         use crate::implementation::{
             AcceptanceObligation, DEFAULT_LEASE_MS, DispatchControls, DispatchExecutionBindings,
             DispatchWorkspace, FailureClass, IMPLEMENTATION_WORK_SCHEMA, ImplementationWork,
@@ -462,7 +462,9 @@ mod tests {
             }],
         };
 
-        let make_plan = |attempt: &ImplementationAttempt, ws: &[u8]| -> CoreResult<ImplementationDispatchPlan> {
+        let make_plan = |attempt: &ImplementationAttempt,
+                         ws: &[u8]|
+         -> CoreResult<ImplementationDispatchPlan> {
             Ok(ImplementationDispatchPlan {
                 schema: crate::implementation::DISPATCH_PLAN_SCHEMA.into(),
                 work_identity: attempt.work_identity.clone(),
@@ -498,7 +500,8 @@ mod tests {
         let mut ledger = AttemptLedger::default();
         let attempt = ledger.claim(&work, 10, DEFAULT_LEASE_MS)?;
         let plan = make_plan(&attempt, b"ws-1")?;
-        let reservation = ledger.reserve_dispatch_plan(&work, &attempt.identity, attempt.fence, 11, &plan)?;
+        let reservation =
+            ledger.reserve_dispatch_plan(&work, &attempt.identity, attempt.fence, 11, &plan)?;
         ledger.bind_transport_start(&attempt.identity)?;
         let req = MoveRequest {
             attempt: attempt.identity.clone(),
@@ -583,15 +586,28 @@ mod tests {
         let a1 = prior_ledger.claim(&work, 10, DEFAULT_LEASE_MS)?;
         let p1 = make_plan(&a1, b"ws-3")?;
         let _r1 = prior_ledger.reserve_dispatch_plan(&work, &a1.identity, a1.fence, 11, &p1)?;
-        prior_ledger.fail(&a1.identity, a1.fence, 12, FailureClass::Infrastructure, "tmp")?;
+        prior_ledger.fail(
+            &a1.identity,
+            a1.fence,
+            12,
+            FailureClass::Infrastructure,
+            "tmp",
+        )?;
         let a2 = prior_ledger.claim(&work, 13, DEFAULT_LEASE_MS)?;
         let p2 = make_plan(&a2, b"ws-4")?;
         let r2 = prior_ledger.reserve_dispatch_plan(&work, &a2.identity, a2.fence, 14, &p2)?;
-        let mut ledger_json = serde_json::to_value(&prior_ledger).expect("serialize ledger");
-        ledger_json["attempts"][a1.identity.as_str()]["failure"] =
-            serde_json::to_value(FailureClass::Unknown).expect("serialize failure class");
-        let prior_ledger: AttemptLedger =
-            serde_json::from_value(ledger_json).expect("deserialize ledger");
+        let mut ledger_json = serde_json::to_value(&prior_ledger)
+            .unwrap_or_else(|err| unreachable!("serialize ledger: {err}"));
+        if let Some(failure_slot) = ledger_json
+            .get_mut("attempts")
+            .and_then(|attempts| attempts.get_mut(a1.identity.as_str()))
+            .and_then(|attempt| attempt.get_mut("failure"))
+        {
+            *failure_slot = serde_json::to_value(FailureClass::Unknown)
+                .unwrap_or_else(|err| unreachable!("serialize failure class: {err}"));
+        }
+        let prior_ledger: AttemptLedger = serde_json::from_value(ledger_json)
+            .unwrap_or_else(|err| unreachable!("deserialize ledger: {err}"));
         let req2 = MoveRequest {
             attempt: a2.identity,
             fence: a2.fence,

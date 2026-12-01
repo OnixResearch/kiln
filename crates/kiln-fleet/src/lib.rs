@@ -26,6 +26,7 @@ pub mod identity;
 pub mod log;
 pub mod mcp;
 pub mod merge_train;
+pub mod pane_hub;
 pub mod projects;
 pub mod reconcile_exec;
 pub mod repositories;

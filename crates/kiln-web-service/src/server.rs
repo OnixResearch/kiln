@@ -1165,6 +1165,9 @@ fn shell_request_to_internal(
     if let Some(auth) = http_req.authorization {
         headers.insert("authorization".to_owned(), auth);
     }
+    if let Some(if_none_match) = http_req.if_none_match {
+        headers.insert("if-none-match".to_owned(), if_none_match);
+    }
     if http_req.method == "POST" {
         headers.insert("origin".to_owned(), context.profile.origin.clone());
         headers.insert("content-type".to_owned(), "application/json".to_owned());
@@ -1183,6 +1186,22 @@ fn api_response_to_shell(response: ApiResponse) -> kiln_http_shell::HttpResponse
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("location"))
         .map(|(_, value)| value.clone());
+    let etag = response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+        .map(|(_, value)| value.clone());
+    if response.status == 304 {
+        return kiln_http_shell::HttpResponse {
+            status: 304,
+            body: serde_json::Value::Null,
+            html: None,
+            text: None,
+            sse: None,
+            location,
+            etag,
+        };
+    }
     if response.content_type.starts_with("application/json")
         && let Ok(value) = serde_json::from_slice(&response.body)
     {
@@ -1193,6 +1212,7 @@ fn api_response_to_shell(response: ApiResponse) -> kiln_http_shell::HttpResponse
             text: None,
             sse: None,
             location,
+            etag,
         };
     }
     let body_text = String::from_utf8_lossy(&response.body).into_owned();
@@ -1204,6 +1224,7 @@ fn api_response_to_shell(response: ApiResponse) -> kiln_http_shell::HttpResponse
             text: None,
             sse: None,
             location,
+            etag,
         };
     }
     if response.content_type.starts_with("text/event-stream") {
@@ -1214,6 +1235,7 @@ fn api_response_to_shell(response: ApiResponse) -> kiln_http_shell::HttpResponse
             text: None,
             sse: Some(body_text),
             location,
+            etag,
         };
     }
     kiln_http_shell::HttpResponse {
@@ -1223,6 +1245,7 @@ fn api_response_to_shell(response: ApiResponse) -> kiln_http_shell::HttpResponse
         text: Some(body_text),
         sse: None,
         location,
+        etag,
     }
 }
 
@@ -4181,13 +4204,15 @@ fn fleet_bridge_call(
         )?;
     }
     let placement = request.target.starts_with("/api/fleet/placement/");
-    let windows = request
-        .target
-        .strip_prefix("/api/fleet/machines/")
-        .is_some_and(|rest| {
-            let mut segments = rest.split('?').next().unwrap_or_default().split('/');
-            segments.next().is_some() && segments.next() == Some("windows")
-        });
+    let windows = request.target == "/api/fleet/windows"
+        || request.target.starts_with("/api/fleet/windows?")
+        || request
+            .target
+            .strip_prefix("/api/fleet/machines/")
+            .is_some_and(|rest| {
+                let mut segments = rest.split('?').next().unwrap_or_default().split('/');
+                segments.next().is_some() && segments.next() == Some("windows")
+            });
     if restricted_projection && (placement || windows) {
         return Err((403, "fleet_projection_forbidden"));
     }
@@ -4204,16 +4229,28 @@ fn fleet_bridge_call(
         return Ok(error_response(413, "fleet_request_too_large"));
     }
     let body = (!request.body.is_empty()).then_some(request.body.as_slice());
-    Ok(match client.call(&request.method, &path, body) {
-        Ok(reply) => ApiResponse {
-            status: reply.status,
-            content_type: reply.content_type,
-            body: reply.body,
-            download_name: None,
-            headers: vec![("Cache-Control", "no-store".to_owned())],
+    let forward_headers = crate::fleet::ForwardHeaders {
+        if_none_match: header(request, "if-none-match"),
+        authorization: header(request, "authorization"),
+    };
+    Ok(
+        match client.call_with_headers(&request.method, &path, body, forward_headers) {
+            Ok(reply) => {
+                let mut headers = vec![("Cache-Control", "no-store".to_owned())];
+                if let Some(etag) = reply.etag {
+                    headers.push(("ETag", etag));
+                }
+                ApiResponse {
+                    status: reply.status,
+                    content_type: reply.content_type,
+                    body: reply.body,
+                    download_name: None,
+                    headers,
+                }
+            }
+            Err(()) => error_response(503, "fleet_unavailable"),
         },
-        Err(()) => error_response(503, "fleet_unavailable"),
-    })
+    )
 }
 
 // r[impl kiln.fleet.swarm.console]
@@ -5302,5 +5339,112 @@ mod tests {
             fleet_bridge_call(&post_req, true, None, &operator).err(),
             Some((403, "fleet_projection_forbidden"))
         );
+    }
+
+    #[test]
+    fn fleet_bridge_call_forwards_if_none_match_authorization_etag_and_304() {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| unreachable!("listener"));
+        let address = listener
+            .local_addr()
+            .unwrap_or_else(|_| unreachable!("address"));
+        let upstream = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for step in 0..2 {
+                let (stream, _) = listener.accept().unwrap_or_else(|_| unreachable!("accept"));
+                let mut reader =
+                    BufReader::new(stream.try_clone().unwrap_or_else(|_| unreachable!("clone")));
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader
+                        .read_line(&mut line)
+                        .unwrap_or_else(|_| unreachable!("header"));
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    headers.push_str(&line);
+                }
+                captured.push(headers);
+                let response: &[u8] = if step == 0 {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"rv-9\"\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{\"rv\":9}"
+                } else {
+                    b"HTTP/1.1 304 Not Modified\r\nETag: \"rv-9\"\r\nConnection: close\r\n\r\n"
+                };
+                stream
+                    .try_clone()
+                    .unwrap_or_else(|_| unreachable!("response"))
+                    .write_all(response)
+                    .unwrap_or_else(|_| unreachable!("write"));
+            }
+            captured
+        });
+
+        let client = crate::fleet::Client::new(&crate::fleet::FleetProfile {
+            schema: crate::fleet::FLEET_PROFILE_SCHEMA.into(),
+            address: address.to_string(),
+            timeout_ms: 1_000,
+            max_response_bytes: crate::fleet::MIN_FLEET_RESPONSE_BYTES,
+        })
+        .unwrap_or_else(|_| unreachable!("fleet client"));
+        let viewer = Principal {
+            id: "viewer:v".into(),
+            label: "Viewer".into(),
+            role: crate::engine::Role::Viewer,
+            agent: None,
+        };
+
+        let req_initial = parse(
+            b"GET /api/fleet/whoami HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer kiln_abc\r\n\r\n",
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let resp_initial = fleet_bridge_call(&req_initial, false, Some(&client), &viewer)
+            .unwrap_or_else(|_| unreachable!("200 response"));
+        assert_eq!(resp_initial.status, 200);
+        assert!(
+            resp_initial
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("etag") && v == "\"rv-9\"")
+        );
+
+        let req_cached = parse(
+            b"GET /api/fleet/work?mine=true HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer kiln_abc\r\nIf-None-Match: \"rv-9\"\r\n\r\n",
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let resp_cached = fleet_bridge_call(&req_cached, false, Some(&client), &viewer)
+            .unwrap_or_else(|_| unreachable!("304 response"));
+        assert_eq!(resp_cached.status, 304);
+        assert!(resp_cached.body.is_empty());
+        assert!(
+            resp_cached
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("etag") && v == "\"rv-9\"")
+        );
+        let shell_resp = api_response_to_shell(resp_cached);
+        assert_eq!(shell_resp.status, 304);
+        assert_eq!(shell_resp.etag.as_deref(), Some("\"rv-9\""));
+
+        let windows_req =
+            parse(b"GET /api/fleet/windows?machine=aspen3 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            fleet_bridge_call(&windows_req, true, Some(&client), &viewer).err(),
+            Some((403, "fleet_projection_forbidden"))
+        );
+
+        let captured = upstream.join().unwrap_or_else(|_| unreachable!("upstream"));
+        let first = captured
+            .first()
+            .unwrap_or_else(|| unreachable!("first"))
+            .to_ascii_lowercase();
+        assert!(first.contains("authorization: bearer kiln_abc\r\n"));
+        let second = captured
+            .get(1)
+            .unwrap_or_else(|| unreachable!("second"))
+            .to_ascii_lowercase();
+        assert!(second.contains("authorization: bearer kiln_abc\r\n"));
+        assert!(second.contains("if-none-match: \"rv-9\"\r\n"));
     }
 }

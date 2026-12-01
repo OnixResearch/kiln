@@ -478,3 +478,104 @@ fn spawn_async_runtime_binds_serves_and_shuts_down_cleanly() -> TestResult {
     runtime.shutdown()?;
     Ok(())
 }
+
+#[tokio::test]
+async fn async_server_serves_etag_304_and_live_brokered_pane_sse_stream() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = wal_fixture()?;
+    let root = fixture._directory.path();
+    let fake_hc = root.join("fake-stream-hc");
+    std::fs::write(
+        &fake_hc,
+        "#!/bin/sh\nif [ \"$1\" = \"attach\" ]; then\n  printf 'live-pty-bytes'\n  sleep 10\n  exit 0\nfi\nexit 0\n",
+    )?;
+    let mut perms = std::fs::metadata(&fake_hc)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_hc, perms)?;
+
+    let path_env = std::env::var("PATH").unwrap_or_else(|_| "/bin:/usr/bin".to_owned());
+    let inventory = json!({
+        "schema": "kiln.fleet-inventory.v1",
+        "executable": fake_hc,
+        "backend": "hc",
+        "session": "fixture",
+        "environment": { "home": root, "path": path_env },
+        "machines": [
+            { "label": COORDINATOR, "worktree_root": root },
+        ],
+    });
+    fixture
+        .service
+        .set_herdr(kiln_adapter_herdr::HerdrClient::new(
+            kiln_adapter_herdr::HerdrInventory::from_json(&inventory.to_string())?,
+        )?);
+
+    let server = serve_async(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Arc::clone(&fixture.service),
+        AsyncHttpLimits::default(),
+    )
+    .await?;
+    let addr = server.local_addr();
+
+    // 1. ETag + If-None-Match -> 304 Not Modified over async hyper HTTP/1.1.
+    let mut conn1 = TcpStream::connect(addr).await?;
+    conn1
+        .write_all(b"GET /v1/snapshot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    conn1.flush().await?;
+    let mut raw1 = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut conn1, &mut raw1).await?;
+    let text1 = String::from_utf8_lossy(&raw1);
+    assert!(text1.starts_with("HTTP/1.1 200 OK"), "{text1}");
+    let etag = text1
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("etag")
+                .then(|| val.trim().to_owned())
+        })
+        .ok_or_else(|| format!("missing ETag header in async snapshot response: {text1}"))?;
+
+    let mut conn2 = TcpStream::connect(addr).await?;
+    let cond_req = format!(
+        "GET /v1/snapshot HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+    );
+    conn2.write_all(cond_req.as_bytes()).await?;
+    conn2.flush().await?;
+    let mut raw2 = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut conn2, &mut raw2).await?;
+    let text2 = String::from_utf8_lossy(&raw2);
+    assert!(text2.starts_with("HTTP/1.1 304 Not Modified"), "{text2}");
+    assert!(
+        text2.ends_with("\r\n\r\n"),
+        "304 body must be empty: {text2}"
+    );
+
+    // 2. Live brokered SSE PTY stream fans out base64 chunks to concurrent subscribers.
+    let mut sse = TcpStream::connect(addr).await?;
+    let stream_req = format!(
+        "GET /v1/machines/{COORDINATOR}/windows/t2p/stream?history=100&observe=true HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    );
+    sse.write_all(stream_req.as_bytes()).await?;
+    sse.flush().await?;
+    let mut sse_buf = String::new();
+    let expected_b64 = kiln_fleet::pane_hub::encode_base64(b"live-pty-bytes");
+    read_until_contains(
+        &mut sse,
+        &mut sse_buf,
+        &expected_b64,
+        Duration::from_secs(3),
+    )
+    .await?;
+    assert!(sse_buf.contains("event: chunk"), "{sse_buf}");
+    assert_eq!(
+        fixture.service.pane_stream_broker().active_stream_count(),
+        1
+    );
+
+    drop(sse);
+    server.shutdown().await?;
+    Ok(())
+}

@@ -10,14 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use kiln_fleet_core::guest_move::{
-    DestinationAdmission, DestinationPlacementGrant, GuestCompatibilityProfile, GuestMoveEffect,
-    GuestMoveOutcome, GuestMovePlan, GuestMoveReconcileObservation, GuestMoveRequest,
-    GuestMoveSource, GuestMoveStepKind, GuestMoveStepStatus, GuestMoveSubmit, GuestRunState,
-    GuestSourceKind, ReconnectConfirmation,
-};
-use kiln_impl_core::Enrollment;
-use kiln_types::ContentId;
 use kiln_fleet::api::Service;
 use kiln_fleet::config::FleetConfig;
 use kiln_fleet::guest_move::{
@@ -25,7 +17,15 @@ use kiln_fleet::guest_move::{
     ProviderStepReply, UnavailableGuestMoveProvider, guest_move_status, preview_with_provider,
     submit_with_provider,
 };
+use kiln_fleet_core::guest_move::{
+    DestinationAdmission, DestinationPlacementGrant, GuestCompatibilityProfile, GuestMoveEffect,
+    GuestMoveOutcome, GuestMovePlan, GuestMoveReconcileObservation, GuestMoveRequest,
+    GuestMoveSource, GuestMoveStepKind, GuestMoveStepStatus, GuestMoveSubmit, GuestRunState,
+    GuestSourceKind, ReconnectConfirmation,
+};
+use kiln_impl_core::Enrollment;
 use kiln_implementer::Implementer;
+use kiln_types::ContentId;
 
 const MAX_MOCK_REQUEST_BYTES: usize = 64 * 1_024;
 const MOCK_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -139,10 +139,10 @@ fn handle_mock_connection(
     let mut content_length: usize = 0;
 
     loop {
-        if let Some(end) = header_end {
-            if raw.len() >= end.saturating_add(content_length) {
-                break;
-            }
+        if let Some(end) = header_end
+            && raw.len() >= end.saturating_add(content_length)
+        {
+            break;
         }
         let n = stream
             .read(&mut chunk)
@@ -160,22 +160,22 @@ fn handle_mock_connection(
             );
             return Ok(());
         }
-        if header_end.is_none() {
-            if let Some(end) = find_header_end(&raw) {
-                let header_bytes = raw
-                    .get(..end)
-                    .ok_or_else(|| "mock CH header slice bounds error".to_owned())?;
-                let header_str = std::str::from_utf8(header_bytes)
-                    .map_err(|_| "mock CH request headers not UTF-8".to_owned())?;
-                for line in header_str.split("\r\n").skip(1) {
-                    if let Some((name, val)) = line.split_once(':') {
-                        if name.trim().eq_ignore_ascii_case("content-length") {
-                            content_length = val.trim().parse::<usize>().unwrap_or(0);
-                        }
-                    }
+        if header_end.is_none()
+            && let Some(end) = find_header_end(&raw)
+        {
+            let header_bytes = raw
+                .get(..end)
+                .ok_or_else(|| "mock CH header slice bounds error".to_owned())?;
+            let header_str = std::str::from_utf8(header_bytes)
+                .map_err(|_| "mock CH request headers not UTF-8".to_owned())?;
+            for line in header_str.split("\r\n").skip(1) {
+                if let Some((name, val)) = line.split_once(':')
+                    && name.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = val.trim().parse::<usize>().unwrap_or(0);
                 }
-                header_end = Some(end);
             }
+            header_end = Some(end);
         }
     }
 

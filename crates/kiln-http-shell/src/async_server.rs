@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderName,
-    HeaderValue, LOCATION,
+    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, ETAG, HeaderName,
+    HeaderValue, IF_NONE_MATCH, LOCATION,
 };
 use http::{Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -621,6 +621,28 @@ where
         authorization = Some(trimmed.to_owned());
     }
 
+    let mut if_none_match: Option<String> = None;
+    for value in req.headers().get_all(IF_NONE_MATCH) {
+        let Ok(raw) = value.to_str() else {
+            return build_hyper_response(
+                HttpError::Malformed("malformed If-None-Match header")
+                    .response()
+                    .into(),
+            );
+        };
+        let trimmed = raw.trim();
+        if trimmed.chars().any(char::is_control) {
+            return build_hyper_response(
+                HttpError::Malformed("malformed If-None-Match header")
+                    .response()
+                    .into(),
+            );
+        }
+        if !trimmed.is_empty() {
+            if_none_match = Some(trimmed.to_owned());
+        }
+    }
+
     let mut keep_alive = matches!(req.version(), Version::HTTP_2 | Version::HTTP_11);
     if req.version() != Version::HTTP_2 {
         for value in req.headers().get_all(CONNECTION) {
@@ -666,6 +688,7 @@ where
         query,
         body: collected.to_bytes().to_vec(),
         authorization,
+        if_none_match,
         keep_alive,
     };
 
@@ -696,6 +719,30 @@ fn build_hyper_response(response: AsyncHttpResponse) -> Response<ResponseBody> {
             .body(ResponseBody::Stream(stream.rx))
             .unwrap_or_else(|_| fallback_internal_error_response()),
         AsyncHttpResponse::Buffered(response) => {
+            if response.status == 304 {
+                let mut builder = Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(
+                        HEADER_X_CONTENT_TYPE_OPTIONS,
+                        HeaderValue::from_static("nosniff"),
+                    )
+                    .header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                if let Some(etag) = &response.etag {
+                    if etag.bytes().any(|byte| byte.is_ascii_control()) {
+                        return fallback_internal_error_response();
+                    }
+                    match HeaderValue::from_str(etag) {
+                        Ok(header_value) => {
+                            builder = builder.header(ETAG, header_value);
+                        }
+                        Err(_) => return fallback_internal_error_response(),
+                    }
+                }
+                return builder
+                    .body(ResponseBody::full(Bytes::new()))
+                    .unwrap_or_else(|_| fallback_internal_error_response());
+            }
+
             let (content_type, body, csp) = match (&response.html, &response.text, &response.sse) {
                 (Some(document), _, _) => (
                     HeaderValue::from_static("text/html; charset=utf-8"),
@@ -736,6 +783,18 @@ fn build_hyper_response(response: AsyncHttpResponse) -> Response<ResponseBody> {
 
             if let Some(policy) = csp {
                 builder = builder.header(HEADER_CONTENT_SECURITY_POLICY, policy);
+            }
+
+            if let Some(etag) = &response.etag {
+                if etag.bytes().any(|byte| byte.is_ascii_control()) {
+                    return fallback_internal_error_response();
+                }
+                match HeaderValue::from_str(etag) {
+                    Ok(header_value) => {
+                        builder = builder.header(ETAG, header_value);
+                    }
+                    Err(_) => return fallback_internal_error_response(),
+                }
             }
 
             if let Some(location) = &response.location {

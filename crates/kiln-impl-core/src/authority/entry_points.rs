@@ -507,6 +507,21 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     operator(FLEET_API, "POST /v1/cairn/depend"),
     operator(FLEET_API, "POST /v1/cairn/promote"),
     operator(FLEET_API, "POST /v1/cairn/archive"),
+    observe(FLEET_API, "GET /v1/whoami"),
+    observe(FLEET_API, "GET /v1/windows"),
+    observe(FLEET_API, "GET /v1/machines/{name}/windows/{pane}/control"),
+    operator(
+        FLEET_API,
+        "POST /v1/machines/{name}/windows/{pane}/control/acquire",
+    ),
+    operator(
+        FLEET_API,
+        "POST /v1/machines/{name}/windows/{pane}/control/release",
+    ),
+    observe(FLEET_API, "GET /v1/machines/{name}/windows/{pane}/stream"),
+    observe(FLEET_API, "GET /v1/presence"),
+    operator(FLEET_API, "POST /v1/presence"),
+    observe(FLEET_API, "GET /v1/fairness"),
     // ── Web campaign controls ──
     observe(CONTROLS, "GET /api/implementation/campaign-definitions"),
     observe(CONTROLS, "GET /api/implementation/campaigns/inbox"),

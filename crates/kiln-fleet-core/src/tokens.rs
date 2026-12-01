@@ -78,6 +78,11 @@ pub enum ApiTokenAction {
     ApprovePr,
     ManageTokens,
     AdminControl,
+    WorkMutate,
+    CairnWrite,
+    ProjectManage,
+    PaneObserve,
+    PaneControl,
 }
 
 /// Persisted metadata and BLAKE3 digest for one minted API token.
@@ -165,7 +170,7 @@ pub struct PrApprovalRecord {
 
 /// Return `true` when `role` permits `action`.
 #[must_use]
-pub fn role_permits(role: TokenRole, action: ApiTokenAction) -> bool {
+pub const fn role_permits(role: TokenRole, action: ApiTokenAction) -> bool {
     match role {
         TokenRole::Admin => true,
         TokenRole::RepoWriter => matches!(
@@ -175,14 +180,23 @@ pub fn role_permits(role: TokenRole, action: ApiTokenAction) -> bool {
                 | ApiTokenAction::TriggerBuild
                 | ApiTokenAction::ManageEffects
                 | ApiTokenAction::ApprovePr
+                | ApiTokenAction::WorkMutate
+                | ApiTokenAction::CairnWrite
+                | ApiTokenAction::PaneObserve
+                | ApiTokenAction::PaneControl
         ),
-        TokenRole::PrAuthor => {
-            matches!(
-                action,
-                ApiTokenAction::ReadFleet | ApiTokenAction::TriggerBuild
-            )
-        }
-        TokenRole::ReadOnly => matches!(action, ApiTokenAction::ReadFleet),
+        TokenRole::PrAuthor => matches!(
+            action,
+            ApiTokenAction::ReadFleet
+                | ApiTokenAction::ManageClaims
+                | ApiTokenAction::TriggerBuild
+                | ApiTokenAction::PaneObserve
+                | ApiTokenAction::CairnWrite
+        ),
+        TokenRole::ReadOnly => matches!(
+            action,
+            ApiTokenAction::ReadFleet | ApiTokenAction::PaneObserve
+        ),
     }
 }
 

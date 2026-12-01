@@ -7,7 +7,7 @@ use crate::implementation::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
 #[test]
 fn registry_validates_cleanly() {
     assert_eq!(validate_rpc_registry(FLEET_RPC_REGISTRY), Ok(()));
-    assert_eq!(FLEET_RPC_REGISTRY.len(), 97);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 106);
     assert_eq!(FLEET_RPC_REGISTRY.len(), crate::routes::FleetRpcId::COUNT);
     for (route, spec) in crate::routes::FleetRpcId::ALL
         .iter()
@@ -199,6 +199,50 @@ fn lookup_rpc_matches_exact_and_parameterized_routes() {
         lookup_rpc(HttpMethod::Post, "/v1/cairn/archive").map(|spec| spec.id),
         Some("fleet.cairn.archive")
     );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/whoami").map(|spec| spec.id),
+        Some("fleet.whoami")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/windows").map(|spec| spec.id),
+        Some("fleet.windows.list")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/machines/aspen3/windows/t2p/control").map(|spec| spec.id),
+        Some("fleet.machines.windows.control.get")
+    );
+    assert_eq!(
+        lookup_rpc(
+            HttpMethod::Post,
+            "/v1/machines/aspen3/windows/t2p/control/acquire"
+        )
+        .map(|spec| spec.id),
+        Some("fleet.machines.windows.control.acquire")
+    );
+    assert_eq!(
+        lookup_rpc(
+            HttpMethod::Post,
+            "/v1/machines/aspen3/windows/t2p/control/release"
+        )
+        .map(|spec| spec.id),
+        Some("fleet.machines.windows.control.release")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/machines/aspen3/windows/w1:p1/stream").map(|spec| spec.id),
+        Some("fleet.machines.windows.stream")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/presence").map(|spec| spec.id),
+        Some("fleet.presence.list")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/presence").map(|spec| spec.id),
+        Some("fleet.presence.heartbeat")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/fairness").map(|spec| spec.id),
+        Some("fleet.fairness.status")
+    );
 }
 
 #[test]
@@ -268,8 +312,20 @@ fn registry_matches_authority_entry_points_fleet_api() {
                 spec.authority_route, spec.access, entry.class
             );
         } else {
-            assert_eq!(
-                spec.authority_route, "GET /v1/reconcile/plan",
+            assert!(
+                matches!(
+                    spec.authority_route,
+                    "GET /v1/reconcile/plan"
+                        | "GET /v1/whoami"
+                        | "GET /v1/windows"
+                        | "GET /v1/machines/{name}/windows/{pane}/control"
+                        | "POST /v1/machines/{name}/windows/{pane}/control/acquire"
+                        | "POST /v1/machines/{name}/windows/{pane}/control/release"
+                        | "GET /v1/machines/{name}/windows/{pane}/stream"
+                        | "GET /v1/presence"
+                        | "POST /v1/presence"
+                        | "GET /v1/fairness"
+                ),
                 "missing ENTRY_POINTS row for `{}`",
                 spec.authority_route
             );
@@ -384,6 +440,27 @@ fn web_proxy_admission_matches_policy() {
     assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/cairn/depend"));
     assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/cairn/promote"));
     assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/cairn/archive"));
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/whoami"));
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/windows"));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/machines/aspen3/windows/t2p/control"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/machines/aspen3/windows/t2p/control/acquire"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/machines/aspen3/windows/t2p/control/release"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/machines/aspen3/windows/t2p/stream"
+    ));
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/presence"));
+    assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/presence"));
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/fairness"));
     assert!(!is_web_proxy_admitted(
         HttpMethod::Get,
         "/v1/machines/%2e%2e/cordon"

@@ -14,12 +14,12 @@ use std::process::Command;
 use std::sync::{Arc, LazyLock};
 
 use common::{COORDINATOR, PEER, REPOSITORY, TestResult, config, executable, write_enrollment};
-use kiln_fleet_core::{ClaimState, SessionState};
-use kiln_impl_core::{AttemptPhase, ImplementationWork, SupersessionRule};
 use kiln_fleet::api::Service;
 use kiln_fleet::config::FleetConfig;
 use kiln_fleet::dispatch::Dispatcher;
 use kiln_fleet::http::Request;
+use kiln_fleet_core::{ClaimState, SessionState};
+use kiln_impl_core::{AttemptPhase, ImplementationWork, SupersessionRule};
 use kiln_implementer::verification::{
     FrozenProgram, HerdrCandidateDisposition, HerdrCandidateReceipt, VerificationProfile,
     VerifierAuthority,
@@ -397,6 +397,7 @@ fn move_route(
                 body.to_string().into_bytes()
             },
             authorization: None,
+            if_none_match: None,
         },
         now(),
     )
@@ -718,12 +719,12 @@ fn queued_move_round_trip_never_reuses_old_cas_token() -> TestResult {
 fn queued_move_eligible_matches_admission_for_re_move_and_refused_states() -> TestResult {
     use kiln_ci_core::fair_admission::AdmissionPolicy;
     use kiln_ci_core::operations::FairnessStrategy;
-    use kiln_types::{Alias, ContentId};
     use kiln_fleet::dispatch::placement::{
         MoveSubmit, SplitSubmit, preview as preview_split, preview_move, submit as submit_split,
         submit_move,
     };
     use kiln_implementer::admission::AdmissionCommand;
+    use kiln_types::{Alias, ContentId};
     use std::collections::BTreeMap;
 
     // 1. Positive: an already-moved unstarted attempt remains eligible for re-moving.
@@ -1119,6 +1120,7 @@ impl Fleet {
                 .to_string()
                 .into_bytes(),
             authorization: None,
+            if_none_match: None,
         };
         self.service.route(machine, &request, now()).status
     }
@@ -1353,6 +1355,7 @@ fn work_without_interactive_agent_is_left_for_lattice() -> TestResult {
         query: None,
         body: Vec::new(),
         authorization: None,
+        if_none_match: None,
     };
     let listed = fleet.service.route(COORDINATOR, &request, now());
     assert_eq!(listed.status, 200);
@@ -1378,6 +1381,7 @@ fn work_without_interactive_agent_is_left_for_lattice() -> TestResult {
             query: None,
             body: Vec::new(),
             authorization: None,
+            if_none_match: None,
         },
         now(),
     );
@@ -1458,6 +1462,7 @@ fn enrolled_roster_reports_only_fresh_successful_herdr_counts() -> TestResult {
                 query: None,
                 body: Vec::new(),
                 authorization: None,
+                if_none_match: None,
             },
             now_ms,
         );
@@ -1717,6 +1722,7 @@ fn drain_and_dispatch_pause_prevent_new_dispatches_and_pane_steering_works() -> 
                         .map(|value| value.to_string().into_bytes())
                         .unwrap_or_default(),
                     authorization: None,
+                    if_none_match: None,
                 },
                 now(),
             )

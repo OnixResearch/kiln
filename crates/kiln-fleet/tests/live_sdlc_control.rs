@@ -10,12 +10,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 use common::{COORDINATOR, PEER, TestResult, config, executable, write_enrollment};
-use kiln_fleet_core::remediation::RemediationAttemptRecord;
 use kiln_fleet::api::Service;
 use kiln_fleet::autoscaler::LocalMicroVmProvisioner;
 use kiln_fleet::config::FleetConfig;
 use kiln_fleet::dispatch::Dispatcher;
 use kiln_fleet::http::{Request, Response};
+use kiln_fleet_core::remediation::RemediationAttemptRecord;
 use serde_json::{Value, json};
 
 const TAILSCALE: &str = r#"#!/bin/sh
@@ -35,6 +35,7 @@ fn request(method: &str, path: &str, body: Option<Value>) -> Request {
             .map(|value| value.to_string().into_bytes())
             .unwrap_or_default(),
         authorization: None,
+        if_none_match: None,
     }
 }
 
@@ -357,7 +358,9 @@ fn remediate_apply_enqueues_dedupes_defers_cooldown_and_escalates() -> TestResul
         Some(false)
     );
     assert_eq!(
-        dup.body.pointer("/decision/outcome").and_then(Value::as_str),
+        dup.body
+            .pointer("/decision/outcome")
+            .and_then(Value::as_str),
         Some("skip_active_duplicate")
     );
 

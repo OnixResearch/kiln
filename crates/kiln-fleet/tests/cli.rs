@@ -883,8 +883,8 @@ fn hold_sigint_and_sigterm_release_claim_kill_group_and_exit_130_143() -> TestRe
 
 #[test]
 fn hold_sigkill_leaves_claim_open_until_sweep_queues_release_mirror() -> TestResult {
-    use kiln_fleet_core::{ClaimEffect, ClaimState, MirrorStatus};
     use kiln_fleet::dispatch::Dispatcher;
+    use kiln_fleet_core::{ClaimEffect, ClaimState, MirrorStatus};
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
 
@@ -1314,10 +1314,24 @@ fn control_plane_cli_subcommands_round_trip() -> TestResult {
     );
 
     // Watch events since 0 returns the cordon + uncordon watch entries.
-    let events = kiln_fleet(&["events", "--since", "0", "--wait-ms", "0", "--server", &server])?;
+    let events = kiln_fleet(&[
+        "events",
+        "--since",
+        "0",
+        "--wait-ms",
+        "0",
+        "--server",
+        &server,
+    ])?;
     assert_eq!(events.status.code(), Some(0));
     let events_json = json(&events.stdout)?;
-    assert!(events_json["head_rv"].as_u64().unwrap_or(0) >= 2);
+    assert!(
+        events_json
+            .get("head_rv")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            >= 2
+    );
 
     // Negative: invalid machine label exits with usage code 2.
     let bad_machine = kiln_fleet(&[

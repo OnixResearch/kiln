@@ -107,6 +107,14 @@ pub struct CairnChangeDetail {
     pub task_items: Vec<TaskItem>,
     pub depends_on: Vec<String>,
     pub specs: Vec<String>,
+    #[serde(default)]
+    pub proposal_blake3: String,
+    #[serde(default)]
+    pub design_blake3: String,
+    #[serde(default)]
+    pub tasks_blake3: String,
+    #[serde(default)]
+    pub content_blake3: String,
 }
 
 /// Gate validation result returned by `POST /v1/cairn/validate`.
@@ -125,10 +133,28 @@ pub struct CairnValidationResult {
 /// Typed failure returned by Cairn lifecycle operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CairnError {
-    Invalid { code: &'static str, message: String },
-    NotFound { code: &'static str, message: String },
-    Conflict { code: &'static str, message: String },
-    Internal { code: &'static str, message: String },
+    Invalid {
+        code: &'static str,
+        message: String,
+    },
+    NotFound {
+        code: &'static str,
+        message: String,
+    },
+    Conflict {
+        code: &'static str,
+        message: String,
+    },
+    CasConflict {
+        code: &'static str,
+        message: String,
+        expected_blake3: String,
+        current_blake3: String,
+    },
+    Internal {
+        code: &'static str,
+        message: String,
+    },
 }
 
 impl CairnError {
@@ -747,6 +773,17 @@ fn read_change_dir(
         updated_ms,
     };
 
+    let proposal_blake3 = blake3::hash(proposal.as_bytes()).to_hex().to_string();
+    let design_blake3 = blake3::hash(design.as_bytes()).to_hex().to_string();
+    let tasks_blake3 = blake3::hash(tasks.as_bytes()).to_hex().to_string();
+    let mut combined = blake3::Hasher::new();
+    combined.update(proposal_blake3.as_bytes());
+    combined.update(b"\n");
+    combined.update(design_blake3.as_bytes());
+    combined.update(b"\n");
+    combined.update(tasks_blake3.as_bytes());
+    let content_blake3 = combined.finalize().to_hex().to_string();
+
     let detail = CairnChangeDetail {
         repository: repository.to_owned(),
         change_id: change_id.to_owned(),
@@ -758,6 +795,10 @@ fn read_change_dir(
         task_items,
         depends_on,
         specs,
+        proposal_blake3,
+        design_blake3,
+        tasks_blake3,
+        content_blake3,
     };
 
     Ok((summary, detail))
@@ -1121,6 +1162,23 @@ pub fn update_artifact(
     artifact: CairnArtifactKind,
     content: &str,
 ) -> Result<CairnChangeSummary, CairnError> {
+    update_artifact_cas(project, raw_change_id, artifact, content, None).map(|(summary, _)| summary)
+}
+
+/// Atomically write one markdown artifact with optional optimistic concurrency
+/// verification (`expected_blake3`), returning `(summary, new_content_blake3)`.
+///
+/// # Errors
+/// Returns `CasConflict` when `expected_blake3` is supplied and does not match
+/// the current on-disk BLAKE3 digest, `Invalid` for invalid inputs, `NotFound`
+/// when the change is missing, or `Internal` on I/O failure.
+pub fn update_artifact_cas(
+    project: &ProjectRecord,
+    raw_change_id: &str,
+    artifact: CairnArtifactKind,
+    content: &str,
+    expected_blake3: Option<&str>,
+) -> Result<(CairnChangeSummary, String), CairnError> {
     let change_id = validate_change_id(raw_change_id)
         .map_err(|msg| CairnError::invalid("cairn_change_id_invalid", msg))?;
     validate_artifact_content(content)
@@ -1128,9 +1186,27 @@ pub fn update_artifact(
     let checkout = require_checkout(project)?;
     let change_dir = resolve_change_dir(checkout, &change_id, false)?;
     let target = change_dir.join(artifact.filename());
+    if let Some(expected_raw) = expected_blake3 {
+        let expected = expected_raw.trim();
+        if let Some(existing) = read_optional_bounded(&target)? {
+            let current_blake3 = blake3::hash(existing.as_bytes()).to_hex().to_string();
+            if !current_blake3.eq_ignore_ascii_case(expected) {
+                return Err(CairnError::CasConflict {
+                    code: "cairn_cas_conflict",
+                    message: format!(
+                        "cairn artifact `{}` was modified concurrently (expected {expected}, current {current_blake3})",
+                        artifact.filename()
+                    ),
+                    expected_blake3: expected.to_owned(),
+                    current_blake3,
+                });
+            }
+        }
+    }
     write_file_atomic(&target, content.as_bytes())?;
+    let new_blake3 = blake3::hash(content.as_bytes()).to_hex().to_string();
     let (summary, _) = read_change_dir(&project.repository, &change_id, &change_dir, false)?;
-    Ok(summary)
+    Ok((summary, new_blake3))
 }
 
 /// Validate structural gates and dependency graph for a Cairn change.
@@ -1658,6 +1734,10 @@ mod tests {
             task_items,
             depends_on,
             specs: vec!["specs/core.md".to_owned()],
+            proposal_blake3: String::new(),
+            design_blake3: String::new(),
+            tasks_blake3: String::new(),
+            content_blake3: String::new(),
         }
     }
 

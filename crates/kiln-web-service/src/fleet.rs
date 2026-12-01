@@ -25,6 +25,13 @@ pub const MIN_FLEET_RESPONSE_BYTES: usize = 524_288;
 pub const MAX_FLEET_RESPONSE_BYTES: usize = 4_194_304;
 pub const MAX_MACHINE_LABEL_BYTES: usize = 63;
 pub const MAX_PANE_READ_LINES: u32 = 1_000;
+pub const MAX_WINDOW_STREAM_HISTORY: u32 = 5_000;
+pub const MAX_WORK_OWNER_QUERY_BYTES: usize = 128;
+pub const MAX_WATCH_WAIT_MS: u64 = 30_000;
+pub const MAX_WATCH_QUERY_BYTES: usize = 256;
+pub const MAX_WORK_LIST_QUERY_BYTES: usize = 512;
+pub const MAX_WINDOWS_STREAM_QUERY_BYTES: usize = 64;
+pub const MAX_FORWARDED_HEADER_BYTES: usize = 1_024;
 
 /// Runtime-only console projection policy. It is deliberately outside the
 /// canonical service profile: adding an observation endpoint must not change
@@ -77,11 +84,31 @@ pub(crate) struct Client {
 pub(crate) const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 pub(crate) const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 pub(crate) const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+pub(crate) const SSE_CONTENT_TYPE: &str = "text/event-stream; charset=utf-8";
+
+/// Bounded subset of incoming HTTP headers forwarded upstream to `kiln-fleet`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ForwardHeaders<'a> {
+    pub(crate) if_none_match: Option<&'a str>,
+    pub(crate) authorization: Option<&'a str>,
+}
 
 pub(crate) struct Reply {
     pub(crate) status: u16,
     pub(crate) content_type: &'static str,
+    pub(crate) etag: Option<String>,
     pub(crate) body: Vec<u8>,
+}
+
+fn sanitized_header_value(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_FORWARDED_HEADER_BYTES {
+        return None;
+    }
+    let valid = trimmed
+        .bytes()
+        .all(|byte| byte == b' ' || (0x21..=0x7e).contains(&byte));
+    valid.then_some(trimmed)
 }
 
 pub(crate) fn classify_content_type(header: Option<&str>) -> &'static str {
@@ -89,7 +116,9 @@ pub(crate) fn classify_content_type(header: Option<&str>) -> &'static str {
         return JSON_CONTENT_TYPE;
     };
     let normalized = raw.trim().to_ascii_lowercase();
-    if normalized.starts_with("text/plain") {
+    if normalized.starts_with("text/event-stream") {
+        SSE_CONTENT_TYPE
+    } else if normalized.starts_with("text/plain") {
         if normalized.contains("version=0.0.4") {
             PROMETHEUS_CONTENT_TYPE
         } else {
@@ -157,8 +186,24 @@ impl Client {
     }
 
     pub(crate) fn call(&self, method: &str, path: &str, body: Option<&[u8]>) -> Result<Reply, ()> {
+        self.call_with_headers(method, path, body, ForwardHeaders::default())
+    }
+
+    pub(crate) fn call_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        headers: ForwardHeaders<'_>,
+    ) -> Result<Reply, ()> {
         let url = format!("http://{}{path}", self.address);
         let mut request = self.http.request(method.parse().map_err(|_| ())?, &url);
+        if let Some(if_none_match) = headers.if_none_match.and_then(sanitized_header_value) {
+            request = request.header(reqwest::header::IF_NONE_MATCH, if_none_match);
+        }
+        if let Some(authorization) = headers.authorization.and_then(sanitized_header_value) {
+            request = request.header(reqwest::header::AUTHORIZATION, authorization);
+        }
         if let Some(body) = body {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -172,18 +217,30 @@ impl Client {
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok()),
         );
-        let mut bytes = Vec::new();
-        response
-            .take((self.max_response_bytes + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|_| ())?;
-        if bytes.len() > self.max_response_bytes {
-            return Err(());
-        }
+        let etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .and_then(sanitized_header_value)
+            .map(str::to_owned);
+        let body = if status == 304 {
+            Vec::new()
+        } else {
+            let mut bytes = Vec::new();
+            response
+                .take((self.max_response_bytes + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|_| ())?;
+            if bytes.len() > self.max_response_bytes {
+                return Err(());
+            }
+            bytes
+        };
         Ok(Reply {
             status,
             content_type,
-            body: bytes,
+            etag,
+            body,
         })
     }
 
@@ -410,7 +467,10 @@ fn validate_rpc_query(
     };
     let validated = match route.query_kind() {
         QueryKind::Watch => validated_watch_query(raw)?,
+        QueryKind::WorkList => validated_work_list_query(raw)?,
         QueryKind::WindowCapture => validated_window_capture_query(raw)?,
+        QueryKind::WindowsList => validated_windows_list_query(raw)?,
+        QueryKind::WindowsStream => validated_windows_stream_query(raw)?,
         QueryKind::ClaimsList => validated_claims_query(raw)?,
         QueryKind::AttemptPane => validated_pane_query(raw)?,
         QueryKind::SwarmBoard => validated_board_query(raw)?,
@@ -423,12 +483,13 @@ fn validate_rpc_query(
 }
 
 fn validated_watch_query(raw: &str) -> Option<String> {
-    if raw.is_empty() || raw.len() > 128 {
+    if raw.is_empty() || raw.len() > MAX_WATCH_QUERY_BYTES {
         return None;
     }
     let mut since: Option<u64> = None;
     let mut format: Option<&str> = None;
     let mut wait_ms: Option<u64> = None;
+    let mut repo: Option<String> = None;
     for pair in raw.split('&') {
         let (key, val) = pair.split_once('=')?;
         match key {
@@ -440,10 +501,13 @@ fn validated_watch_query(raw: &str) -> Option<String> {
             }
             "wait_ms" if wait_ms.is_none() => {
                 let parsed = val.parse::<u64>().ok()?;
-                if parsed > 30_000 {
+                if parsed > MAX_WATCH_WAIT_MS {
                     return None;
                 }
                 wait_ms = Some(parsed);
+            }
+            "repo" if repo.is_none() => {
+                repo = Some(validated_repo_slug_param(val)?);
             }
             _ => return None,
         }
@@ -457,6 +521,123 @@ fn validated_watch_query(raw: &str) -> Option<String> {
     }
     if let Some(wait) = wait_ms {
         parts.push(format!("wait_ms={wait}"));
+    }
+    if let Some(slug) = repo {
+        parts.push(format!("repo={slug}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("&"))
+}
+
+fn validated_work_owner_param(value: &str) -> Option<&str> {
+    if value.is_empty() || value.len() > MAX_WORK_OWNER_QUERY_BYTES {
+        return None;
+    }
+    if value.bytes().any(|byte| {
+        byte.is_ascii_control()
+            || byte.is_ascii_whitespace()
+            || matches!(byte, b'?' | b'#' | b'&' | b'=' | b'\\')
+    }) || value.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(value)
+}
+
+fn validated_tenant_param(value: &str) -> Option<String> {
+    let decoded = value.replace("%40", "@");
+    if decoded.contains('%') {
+        return None;
+    }
+    kiln_core::fleet::wire_types::TenantId::parse(&decoded)
+        .ok()
+        .map(kiln_core::fleet::wire_types::TenantId::into_inner)
+}
+
+fn validated_work_list_query(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_WORK_LIST_QUERY_BYTES {
+        return None;
+    }
+    let mut repo: Option<String> = None;
+    let mut owner: Option<&str> = None;
+    let mut tenant: Option<String> = None;
+    let mut mine: Option<&str> = None;
+    for pair in raw.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        match key {
+            "repo" if repo.is_none() => {
+                repo = Some(validated_repo_slug_param(value)?);
+            }
+            "owner" if owner.is_none() => {
+                owner = Some(validated_work_owner_param(value)?);
+            }
+            "tenant" if tenant.is_none() => {
+                tenant = Some(validated_tenant_param(value)?);
+            }
+            "mine" if mine.is_none() && matches!(value, "true" | "false") => {
+                mine = Some(value);
+            }
+            _ => return None,
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(slug) = repo {
+        parts.push(format!("repo={slug}"));
+    }
+    if let Some(owner) = owner {
+        parts.push(format!("owner={owner}"));
+    }
+    if let Some(tenant) = tenant {
+        parts.push(format!("tenant={tenant}"));
+    }
+    if let Some(flag) = mine {
+        parts.push(format!("mine={flag}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("&"))
+}
+
+fn validated_windows_list_query(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (key, value) = raw.split_once('=')?;
+    if key != "machine" || value.contains('&') {
+        return None;
+    }
+    let label = kiln_core::fleet::wire_types::MachineLabel::parse(value).ok()?;
+    Some(format!("machine={}", label.as_str()))
+}
+
+fn validated_windows_stream_query(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_WINDOWS_STREAM_QUERY_BYTES {
+        return None;
+    }
+    let mut history: Option<u32> = None;
+    let mut observe: Option<&str> = None;
+    for pair in raw.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        match key {
+            "history" if history.is_none() => {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let parsed = value.parse::<u32>().ok()?;
+                if parsed > MAX_WINDOW_STREAM_HISTORY {
+                    return None;
+                }
+                history = Some(parsed);
+            }
+            "observe" if observe.is_none() && matches!(value, "true" | "false") => {
+                observe = Some(value);
+            }
+            _ => return None,
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(lines) = history {
+        parts.push(format!("history={lines}"));
+    }
+    if let Some(flag) = observe {
+        parts.push(format!("observe={flag}"));
     }
     (!parts.is_empty()).then(|| parts.join("&"))
 }
@@ -590,7 +771,7 @@ fn validated_board_query(raw: &str) -> Option<String> {
     Some(parts.join("&"))
 }
 
-fn validated_cairn_repo_param(value: &str) -> Option<String> {
+fn validated_repo_slug_param(value: &str) -> Option<String> {
     let decoded = value.replace("%2F", "/").replace("%2f", "/");
     if decoded.contains('%') {
         return None;
@@ -616,7 +797,7 @@ fn validated_cairn_changes_query(raw: &str) -> Option<String> {
         let (key, value) = pair.split_once('=')?;
         match key {
             "repository" if repo.is_none() => {
-                repo = Some(validated_cairn_repo_param(value)?);
+                repo = Some(validated_repo_slug_param(value)?);
             }
             "include_archived"
                 if include_archived.is_none() && matches!(value, "true" | "false") =>
@@ -647,7 +828,7 @@ fn validated_cairn_detail_query(raw: &str) -> Option<String> {
         let (key, value) = pair.split_once('=')?;
         match key {
             "repository" if repo.is_none() => {
-                repo = Some(validated_cairn_repo_param(value)?);
+                repo = Some(validated_repo_slug_param(value)?);
             }
             "change" if change.is_none() => {
                 change = Some(validated_cairn_change_param(value)?);
@@ -1635,5 +1816,356 @@ mod tests {
                 "expected reject for {target}"
             );
         }
+    }
+
+    #[test]
+    fn multi_user_routes_are_strictly_allowlisted_and_validate_params() {
+        for (method, target, expected) in [
+            ("GET", "/api/fleet/whoami", "/v1/whoami"),
+            ("GET", "/api/fleet/windows", "/v1/windows"),
+            (
+                "GET",
+                "/api/fleet/windows?machine=aspen3",
+                "/v1/windows?machine=aspen3",
+            ),
+            (
+                "GET",
+                "/api/fleet/windows?machine=britton-desktop",
+                "/v1/windows?machine=britton-desktop",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/control",
+                "/v1/machines/aspen3/windows/w1:p1/control",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/control/acquire",
+                "/v1/machines/aspen3/windows/w1:p1/control/acquire",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/t2p/control/release",
+                "/v1/machines/aspen3/windows/t2p/control/release",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream",
+                "/v1/machines/aspen3/windows/w1:p1/stream",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?history=0&observe=true",
+                "/v1/machines/aspen3/windows/w1:p1/stream?history=0&observe=true",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?observe=false&history=05000",
+                "/v1/machines/aspen3/windows/w1:p1/stream?history=5000&observe=false",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?observe=true",
+                "/v1/machines/aspen3/windows/w1:p1/stream?observe=true",
+            ),
+            ("GET", "/api/fleet/presence", "/v1/presence"),
+            ("POST", "/api/fleet/presence", "/v1/presence"),
+            ("GET", "/api/fleet/fairness", "/v1/fairness"),
+        ] {
+            assert_eq!(
+                upstream_path(method, target).as_deref(),
+                Some(expected),
+                "{method} {target}"
+            );
+        }
+
+        for (method, target) in [
+            ("POST", "/api/fleet/whoami"),
+            ("GET", "/api/fleet/whoami?x=1"),
+            ("POST", "/api/fleet/windows"),
+            ("GET", "/api/fleet/windows?"),
+            ("GET", "/api/fleet/windows?machine="),
+            ("GET", "/api/fleet/windows?machine=ASPEN3"),
+            ("GET", "/api/fleet/windows?machine=-bad"),
+            ("GET", "/api/fleet/windows?machine=../etc"),
+            ("GET", "/api/fleet/windows?machine=aspen3&extra=1"),
+            ("GET", "/api/fleet/windows?machine=aspen3&machine=aspen3"),
+            ("GET", "/api/fleet/windows?host=aspen3"),
+            ("POST", "/api/fleet/machines/aspen3/windows/w1:p1/control"),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/control?x=1",
+            ),
+            ("GET", "/api/fleet/machines/ASPEN3/windows/w1:p1/control"),
+            ("GET", "/api/fleet/machines/aspen3/windows/--help/control"),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/control/acquire",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/control/acquire?x=1",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/ASPEN3/windows/w1:p1/control/acquire",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/control/release",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/w1:p1/control/release?x=1",
+            ),
+            (
+                "POST",
+                "/api/fleet/machines/aspen3/windows/--bad/control/release",
+            ),
+            ("POST", "/api/fleet/machines/aspen3/windows/w1:p1/stream"),
+            ("GET", "/api/fleet/machines/ASPEN3/windows/w1:p1/stream"),
+            ("GET", "/api/fleet/machines/aspen3/windows/--bad/stream"),
+            ("GET", "/api/fleet/machines/aspen3/windows/w1:p1/stream?"),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?history=5001",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?history=-1",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?history=+10",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?history=abc",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?history=",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?history=1&history=2",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?observe=1",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?observe=yes",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?observe=true&observe=false",
+            ),
+            (
+                "GET",
+                "/api/fleet/machines/aspen3/windows/w1:p1/stream?extra=1",
+            ),
+            ("DELETE", "/api/fleet/presence"),
+            ("GET", "/api/fleet/presence?x=1"),
+            ("POST", "/api/fleet/presence?x=1"),
+            ("POST", "/api/fleet/fairness"),
+            ("GET", "/api/fleet/fairness?x=1"),
+        ] {
+            assert_eq!(
+                upstream_path(method, target),
+                None,
+                "expected reject for {method} {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn work_list_and_watch_queries_validate_multi_user_filters() {
+        let max_owner = "a".repeat(MAX_WORK_OWNER_QUERY_BYTES);
+        let max_owner_target = format!("/api/fleet/work?owner={max_owner}");
+        let max_owner_expected = format!("/v1/work?owner={max_owner}");
+        for (target, expected) in [
+            ("/api/fleet/work", "/v1/work"),
+            (
+                "/api/fleet/work?repo=OnixResearch%2Fkiln&owner=alice@example.com&tenant=Team-Alpha&mine=true",
+                "/v1/work?repo=onixresearch/kiln&owner=alice@example.com&tenant=team-alpha&mine=true",
+            ),
+            (
+                "/api/fleet/work?mine=false&tenant=Alice%40Example.com&repo=onixresearch/kiln",
+                "/v1/work?repo=onixresearch/kiln&tenant=alice@example.com&mine=false",
+            ),
+            (max_owner_target.as_str(), max_owner_expected.as_str()),
+            (
+                "/api/fleet/watch?repo=OnixResearch%2Fkiln",
+                "/v1/watch?repo=onixresearch/kiln",
+            ),
+            (
+                "/api/fleet/watch?repo=onixresearch/kiln&since=42&format=sse&wait_ms=1000",
+                "/v1/watch?since=42&format=sse&wait_ms=1000&repo=onixresearch/kiln",
+            ),
+        ] {
+            assert_eq!(
+                upstream_path("GET", target).as_deref(),
+                Some(expected),
+                "GET {target}"
+            );
+        }
+
+        let oversized_owner = format!(
+            "/api/fleet/work?owner={}",
+            "a".repeat(MAX_WORK_OWNER_QUERY_BYTES + 1)
+        );
+        for target in [
+            "/api/fleet/work?",
+            "/api/fleet/work?repo=../bad",
+            "/api/fleet/work?repo=no-slash",
+            "/api/fleet/work?repo=a/b/c",
+            "/api/fleet/work?repo=a%20b/c",
+            "/api/fleet/work?repo=onixresearch/kiln&repo=onixresearch/kiln",
+            "/api/fleet/work?owner=",
+            oversized_owner.as_str(),
+            "/api/fleet/work?owner=alice=bob",
+            "/api/fleet/work?owner=alice?x=1",
+            "/api/fleet/work?owner=alice&owner=bob",
+            "/api/fleet/work?tenant=",
+            "/api/fleet/work?tenant=../bad",
+            "/api/fleet/work?tenant=.leading",
+            "/api/fleet/work?tenant=bad/slash",
+            "/api/fleet/work?tenant=bad%20space",
+            "/api/fleet/work?tenant=team-a&tenant=team-b",
+            "/api/fleet/work?mine=1",
+            "/api/fleet/work?mine=yes",
+            "/api/fleet/work?mine=true&mine=false",
+            "/api/fleet/work?unknown=1",
+            "/api/fleet/watch?repo=bad",
+            "/api/fleet/watch?repo=../escape",
+            "/api/fleet/watch?repo=onixresearch/kiln&repo=onixresearch/kiln",
+            "/api/fleet/watch?repo=onixresearch/kiln&unknown=1",
+        ] {
+            assert_eq!(
+                upstream_path("GET", target),
+                None,
+                "expected reject for GET {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn forwards_if_none_match_authorization_and_handles_etag_and_304() {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| unreachable!("listener"));
+        let address = listener
+            .local_addr()
+            .unwrap_or_else(|_| unreachable!("address"));
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for step in 0..3 {
+                let (stream, _) = listener.accept().unwrap_or_else(|_| unreachable!("accept"));
+                let mut reader =
+                    BufReader::new(stream.try_clone().unwrap_or_else(|_| unreachable!("clone")));
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader
+                        .read_line(&mut line)
+                        .unwrap_or_else(|_| unreachable!("header"));
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                seen.push(request);
+                let response: &[u8] = match step {
+                    0 => {
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"rv-42\"\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{\"rv\":42}"
+                    }
+                    1 => {
+                        b"HTTP/1.1 304 Not Modified\r\nETag: \"rv-42\"\r\nConnection: close\r\n\r\n"
+                    }
+                    _ => {
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 7\r\nConnection: close\r\n\r\n: ok\n\n\n"
+                    }
+                };
+                stream
+                    .try_clone()
+                    .unwrap_or_else(|_| unreachable!("response"))
+                    .write_all(response)
+                    .unwrap_or_else(|_| unreachable!("write"));
+            }
+            seen
+        });
+
+        let client = Client::new(&profile(address)).unwrap_or_else(|_| unreachable!("client"));
+
+        let initial = client
+            .call_with_headers(
+                "GET",
+                "/v1/snapshot",
+                None,
+                ForwardHeaders {
+                    if_none_match: None,
+                    authorization: Some("Bearer kiln_test_token_123"),
+                },
+            )
+            .unwrap_or_else(|()| unreachable!("initial 200 reply"));
+        assert_eq!(initial.status, 200);
+        assert_eq!(initial.content_type, JSON_CONTENT_TYPE);
+        assert_eq!(initial.etag.as_deref(), Some("\"rv-42\""));
+        assert_eq!(initial.body, br#"{"rv":42}"#);
+
+        let cached = client
+            .call_with_headers(
+                "GET",
+                "/v1/snapshot",
+                None,
+                ForwardHeaders {
+                    if_none_match: Some("\"rv-42\""),
+                    authorization: Some("Bearer kiln_test_token_123"),
+                },
+            )
+            .unwrap_or_else(|()| unreachable!("304 reply must not be treated as error"));
+        assert_eq!(cached.status, 304);
+        assert_eq!(cached.etag.as_deref(), Some("\"rv-42\""));
+        assert!(cached.body.is_empty());
+
+        let sanitized = client
+            .call_with_headers(
+                "GET",
+                "/v1/machines/aspen3/windows/w1:p1/stream",
+                None,
+                ForwardHeaders {
+                    if_none_match: Some("\"rv-1\"\r\nX-Injected: 1"),
+                    authorization: Some("Bearer bad\ntoken"),
+                },
+            )
+            .unwrap_or_else(|()| unreachable!("sanitized reply"));
+        assert_eq!(sanitized.status, 200);
+        assert_eq!(sanitized.content_type, SSE_CONTENT_TYPE);
+        assert_eq!(sanitized.etag, None);
+
+        let seen = server.join().unwrap_or_else(|_| unreachable!("server"));
+        assert_eq!(seen.len(), 3);
+        let req0 = seen
+            .first()
+            .unwrap_or_else(|| unreachable!("req0"))
+            .to_ascii_lowercase();
+        assert!(req0.contains("authorization: bearer kiln_test_token_123\r\n"));
+        assert!(!req0.contains("if-none-match:"));
+
+        let req1 = seen
+            .get(1)
+            .unwrap_or_else(|| unreachable!("req1"))
+            .to_ascii_lowercase();
+        assert!(req1.contains("if-none-match: \"rv-42\"\r\n"));
+        assert!(req1.contains("authorization: bearer kiln_test_token_123\r\n"));
+
+        let req2 = seen
+            .get(2)
+            .unwrap_or_else(|| unreachable!("req2"))
+            .to_ascii_lowercase();
+        assert!(!req2.contains("if-none-match:"));
+        assert!(!req2.contains("authorization:"));
+        assert!(!req2.contains("x-injected:"));
     }
 }

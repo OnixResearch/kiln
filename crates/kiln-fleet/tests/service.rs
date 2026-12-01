@@ -63,6 +63,7 @@ fn request(method: &str, target: &str, body: Option<Value>) -> Request {
             .map(|body| body.to_string().into_bytes())
             .unwrap_or_default(),
         authorization: None,
+        if_none_match: None,
     }
 }
 
@@ -259,6 +260,7 @@ esac
         2
     );
     std::fs::write(root.join("unavailable"), "")?;
+    fixture.service.pane_cache().invalidate(PEER);
     let unavailable = fixture.call(COORDINATOR, "GET", &remote_windows, None);
     assert_eq!(unavailable.status, 503);
     assert!(
@@ -4693,6 +4695,32 @@ esac
         json!({ "machine": PEER, "pane_id": "t5x", "keys": ["ctrl+c", "enter"] })
     );
 
+    // Coordinator cannot interrupt while cockpit-admin still holds floor control (409 Conflict).
+    let contested = fixture.call(
+        COORDINATOR,
+        "POST",
+        &format!("{remote_windows}/t5x/interrupt"),
+        Some(json!({})),
+    );
+    assert_eq!(contested.status, 409, "{}", contested.body);
+    assert_eq!(
+        text(&contested.body, "/code"),
+        "fleet_pane_control_conflict"
+    );
+    assert_eq!(text(&contested.body, "/holder"), "cockpit-admin");
+
+    // Once cockpit-admin releases floor control, coordinator interrupt succeeds.
+    let released = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &format!("{remote_windows}/t5x/control/release"),
+            Some(json!({})),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(released.status, 200, "{}", released.body);
+
     let interrupted = fixture.call(
         COORDINATOR,
         "POST",
@@ -5612,5 +5640,767 @@ exit 2
                 .as_str()
                 .is_some_and(|s| s.contains("strict check failed"))))
     );
+    Ok(())
+}
+
+fn mint_scoped_token(
+    service: &Service,
+    label: &str,
+    owner: &str,
+    role: &str,
+    allowed_repos: &[&str],
+) -> TestResult<(String, String)> {
+    let loopback: IpAddr = "127.0.0.1".parse()?;
+    let created = service.handle(
+        loopback,
+        &authed_request(
+            "POST",
+            "/v1/tokens",
+            Some(json!({
+                "label": label,
+                "owner": owner,
+                "role": role,
+                "allowed_repos": allowed_repos,
+                "ttl_secs": 3600
+            })),
+            None,
+        ),
+    );
+    assert_eq!(created.status, 201, "mint {role} token: {}", created.body);
+    let plaintext = created
+        .body
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or("missing plaintext bearer token")?
+        .to_owned();
+    let token_id = created
+        .body
+        .pointer("/record/token_id")
+        .and_then(Value::as_str)
+        .ok_or("missing token_id")?
+        .to_owned();
+    Ok((format!("Bearer {plaintext}"), token_id))
+}
+
+#[test]
+fn multi_user_whoami_rbac_repo_scoping_and_401_on_invalid_or_revoked_tokens() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    write_enrollment(directory.path())?;
+    let checkout_a = directory.path().join("kiln-repo");
+    let checkout_b = directory.path().join("other-repo");
+    std::fs::create_dir_all(checkout_a.join(".cairn"))?;
+    std::fs::create_dir_all(checkout_b.join(".cairn"))?;
+
+    let mut document = config(directory.path(), &FAKE_TAILSCALE);
+    document["cairn_roots"] = json!({
+        "onix/kiln": checkout_a,
+        "onix/other": checkout_b,
+    });
+    let cfg = FleetConfig::from_json(&serde_json::to_vec(&document)?)?;
+    let mut service = Service::new_with_wal(cfg, true)?;
+    service.clock = || 200_000;
+
+    // Enroll second dispatchable repo as coordinator admin.
+    let loopback: IpAddr = "127.0.0.1".parse()?;
+    let remote_ip: IpAddr = "203.0.113.55".parse()?;
+    let enrolled = service.handle(
+        loopback,
+        &request(
+            "POST",
+            "/v1/projects/enroll",
+            Some(json!({
+                "repository": "onix/other",
+                "project": "other",
+                "checkout": checkout_b,
+                "mode": "dispatchable"
+            })),
+        ),
+    );
+    assert_eq!(enrolled.status, 201, "{}", enrolled.body);
+
+    // Mint scoped tokens across all 4 roles.
+    let (writer_auth, writer_id) = mint_scoped_token(
+        &service,
+        "alice-rw",
+        "alice@onix.dev",
+        "repo_writer",
+        &["onix/kiln"],
+    )?;
+    let (pr_auth, _) = mint_scoped_token(
+        &service,
+        "bob-pr",
+        "bob@onix.dev",
+        "pr_author",
+        &["onix/kiln"],
+    )?;
+    let (ro_auth, _) =
+        mint_scoped_token(&service, "carol-ro", "carol@onix.dev", "read_only", &["*"])?;
+
+    // 1. GET /v1/whoami reflects role & capabilities accurately.
+    let who_admin = service.handle(loopback, &request("GET", "/v1/whoami", None));
+    assert_eq!(who_admin.status, 200, "{}", who_admin.body);
+    assert_eq!(who_admin.body.get("role"), Some(&json!("admin")));
+    assert_eq!(who_admin.body.get("is_admin"), Some(&json!(true)));
+    assert_eq!(
+        who_admin.body.get("can_manage_projects"),
+        Some(&json!(true))
+    );
+
+    let who_writer = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/whoami", None, Some(&writer_auth)),
+    );
+    assert_eq!(who_writer.status, 200, "{}", who_writer.body);
+    assert_eq!(
+        who_writer.body.get("principal"),
+        Some(&json!("alice@onix.dev"))
+    );
+    assert_eq!(who_writer.body.get("role"), Some(&json!("repo_writer")));
+    assert_eq!(who_writer.body.get("can_mutate_work"), Some(&json!(true)));
+    assert_eq!(who_writer.body.get("can_write_cairn"), Some(&json!(true)));
+    assert_eq!(who_writer.body.get("can_control_panes"), Some(&json!(true)));
+    assert_eq!(
+        who_writer.body.get("can_manage_projects"),
+        Some(&json!(false))
+    );
+    assert_eq!(who_writer.body.get("is_admin"), Some(&json!(false)));
+
+    let who_ro = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/whoami", None, Some(&ro_auth)),
+    );
+    assert_eq!(who_ro.status, 200);
+    assert_eq!(who_ro.body.get("role"), Some(&json!("read_only")));
+    assert_eq!(who_ro.body.get("can_mutate_work"), Some(&json!(false)));
+    assert_eq!(who_ro.body.get("can_write_cairn"), Some(&json!(false)));
+    assert_eq!(who_ro.body.get("can_control_panes"), Some(&json!(false)));
+
+    // 2. Invalid Bearer token returns 401 Unauthorized (even from loopback!).
+    let bad_tok = service.handle(
+        loopback,
+        &authed_request(
+            "GET",
+            "/v1/whoami",
+            None,
+            Some("Bearer kiln_not_a_real_token_1234567890"),
+        ),
+    );
+    assert_eq!(bad_tok.status, 401, "{}", bad_tok.body);
+
+    // 3. RepoWriter scoped to onix/kiln CAN admit work in onix/kiln, CANNOT admit in onix/other, CANNOT enroll projects.
+    let admit_ok = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/work/admit",
+            Some(json!({
+                "repository": "onix/kiln",
+                "title": "scoped work",
+                "requested_outcome": "allowed for alice",
+                "tenant": "team-alpha"
+            })),
+            Some(&writer_auth),
+        ),
+    );
+    assert_eq!(admit_ok.status, 201, "{}", admit_ok.body);
+    assert_eq!(admit_ok.body.get("owner"), Some(&json!("alice@onix.dev")));
+    assert_eq!(admit_ok.body.get("tenant"), Some(&json!("team-alpha")));
+
+    let admit_other_repo = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/work/admit",
+            Some(json!({
+                "repository": "onix/other",
+                "title": "cross-repo work",
+                "requested_outcome": "must fail"
+            })),
+            Some(&writer_auth),
+        ),
+    );
+    assert_eq!(admit_other_repo.status, 403, "{}", admit_other_repo.body);
+
+    let enroll_denied = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/projects/enroll",
+            Some(json!({
+                "repository": "onix/third",
+                "mode": "observed"
+            })),
+            Some(&writer_auth),
+        ),
+    );
+    assert_eq!(enroll_denied.status, 403, "{}", enroll_denied.body);
+
+    // 4. PrAuthor CAN write Cairn changes in onix/kiln, CANNOT admit work.
+    let cairn_ok = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/cairn/create",
+            Some(json!({
+                "repository": "onix/kiln",
+                "change_id": "bob-draft",
+                "request": "Draft proposal by PR author"
+            })),
+            Some(&pr_auth),
+        ),
+    );
+    assert_eq!(cairn_ok.status, 201, "{}", cairn_ok.body);
+
+    let pr_work_denied = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/work/admit",
+            Some(json!({
+                "repository": "onix/kiln",
+                "title": "denied",
+                "requested_outcome": "pr author cannot mutate work"
+            })),
+            Some(&pr_auth),
+        ),
+    );
+    assert_eq!(pr_work_denied.status, 403, "{}", pr_work_denied.body);
+
+    // 5. ReadOnly CAN post viewer presence heartbeats, CANNOT write Cairn.
+    let ro_presence = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/presence",
+            Some(json!({ "view": "cairn", "repository": "onix/kiln", "change_id": "bob-draft" })),
+            Some(&ro_auth),
+        ),
+    );
+    assert_eq!(ro_presence.status, 200, "{}", ro_presence.body);
+    assert_eq!(
+        ro_presence.body.get("principal"),
+        Some(&json!("carol@onix.dev"))
+    );
+
+    let ro_cairn_denied = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/cairn/create",
+            Some(json!({
+                "repository": "onix/kiln",
+                "change_id": "carol-denied",
+                "request": "must fail"
+            })),
+            Some(&ro_auth),
+        ),
+    );
+    assert_eq!(ro_cairn_denied.status, 403, "{}", ro_cairn_denied.body);
+
+    // 6. Revoking a token immediately returns 401 Unauthorized.
+    let revoked = service.handle(
+        loopback,
+        &request("POST", &format!("/v1/tokens/{writer_id}/revoke"), None),
+    );
+    assert_eq!(revoked.status, 200, "{}", revoked.body);
+    let after_revoke = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/whoami", None, Some(&writer_auth)),
+    );
+    assert_eq!(after_revoke.status, 401, "{}", after_revoke.body);
+    Ok(())
+}
+
+#[test]
+fn multi_user_bulk_windows_pane_cache_floor_control_presence_and_stream_fallback() -> TestResult {
+    let fixture = fixture()?;
+    let root = fixture._directory.path();
+    let fake = executable(
+        "mu-hc",
+        &format!(
+            r#"#!/bin/sh
+echo "$@" >> "{argv}"
+if [ "$1" = "ls" ]; then
+  cat <<'JSON'
+{{"terminals":[
+  {{"id":"t2p","name":"agent-a","state":"live","where":"ws1/t1","cwd":"/tmp"}},
+  {{"id":"t5x","machine":"saved-peer","name":"agent-b","state":"live","where":"ws2/t1","cwd":"/tmp"}}
+]}}
+JSON
+  exit 0
+fi
+if [ "$1" = "send" ]; then
+  exit 0
+fi
+exit 0
+"#,
+            argv = root.join("mu-hc-argv").display()
+        ),
+    );
+    let inventory = json!({
+        "schema": "kiln.fleet-inventory.v1",
+        "executable": fake,
+        "backend": "hc",
+        "session": "fixture",
+        "environment": { "home": root, "path": "/bin:/usr/bin" },
+        "machines": [
+            { "label": COORDINATOR, "worktree_root": root },
+            { "label": PEER, "herdr_machine": "saved-peer", "worktree_root": root },
+        ],
+    });
+    fixture
+        .service
+        .set_herdr(kiln_adapter_herdr::HerdrClient::new(
+            kiln_adapter_herdr::HerdrInventory::from_json(&inventory.to_string())?,
+        )?);
+
+    let remote_ip: IpAddr = "203.0.113.77".parse()?;
+    let (alice_auth, _) = mint_scoped_token(
+        &fixture.service,
+        "alice",
+        "alice@onix.dev",
+        "repo_writer",
+        &["*"],
+    )?;
+    let (bob_auth, _) = mint_scoped_token(
+        &fixture.service,
+        "bob",
+        "bob@onix.dev",
+        "repo_writer",
+        &["*"],
+    )?;
+    let (admin_auth, _) =
+        mint_scoped_token(&fixture.service, "admin", "admin@onix.dev", "admin", &["*"])?;
+
+    // 1. Bulk GET /v1/windows returns all hosts + ETag; repeated hit within TTL uses cache & returns 304 on If-None-Match.
+    let bulk1 = fixture.call(COORDINATOR, "GET", "/v1/windows", None);
+    assert_eq!(bulk1.status, 200, "{}", bulk1.body);
+    let etag1 = bulk1
+        .etag
+        .as_deref()
+        .map(str::to_owned)
+        .ok_or("missing ETag on /v1/windows")?;
+    let hosts = bulk1
+        .body
+        .get("hosts")
+        .and_then(Value::as_array)
+        .ok_or("missing hosts")?;
+    assert_eq!(hosts.len(), 2);
+
+    let mut req_304 = request("GET", "/v1/windows", None);
+    req_304.if_none_match = Some(etag1);
+    let bulk2 = fixture.service.route(COORDINATOR, &req_304, 1_000);
+    assert_eq!(bulk2.status, 304);
+
+    // Filtered ?machine=aspen3 returns single host; unknown machine returns 404.
+    let single = fixture.call(
+        COORDINATOR,
+        "GET",
+        &format!("/v1/windows?machine={PEER}"),
+        None,
+    );
+    assert_eq!(single.status, 200, "{}", single.body);
+    assert_eq!(
+        single
+            .body
+            .get("hosts")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    let unknown = fixture.call(COORDINATOR, "GET", "/v1/windows?machine=missing-host", None);
+    assert_eq!(unknown.status, 404);
+
+    // 2. Floor control: Alice acquires -> Bob gets 409 on acquire & send -> Bob gets 403 on force -> Admin steals with force.
+    let ctrl_path = format!("/v1/machines/{PEER}/windows/t5x/control");
+    let acquire_path = format!("{ctrl_path}/acquire");
+    let release_path = format!("{ctrl_path}/release");
+
+    let acq_alice = fixture.service.handle(
+        remote_ip,
+        &authed_request("POST", &acquire_path, Some(json!({})), Some(&alice_auth)),
+    );
+    assert_eq!(acq_alice.status, 200, "{}", acq_alice.body);
+    assert_eq!(
+        acq_alice.body.get("controller"),
+        Some(&json!("alice@onix.dev"))
+    );
+    assert_eq!(acq_alice.body.get("fence"), Some(&json!(1)));
+
+    let acq_bob = fixture.service.handle(
+        remote_ip,
+        &authed_request("POST", &acquire_path, Some(json!({})), Some(&bob_auth)),
+    );
+    assert_eq!(acq_bob.status, 409, "{}", acq_bob.body);
+    assert_eq!(
+        acq_bob.body.get("code"),
+        Some(&json!("fleet_pane_control_conflict"))
+    );
+    assert_eq!(acq_bob.body.get("holder"), Some(&json!("alice@onix.dev")));
+
+    let send_bob = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &format!("/v1/machines/{PEER}/windows/t5x/send"),
+            Some(json!({ "text": "echo hi\n" })),
+            Some(&bob_auth),
+        ),
+    );
+    assert_eq!(send_bob.status, 409, "{}", send_bob.body);
+
+    let force_bob = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &acquire_path,
+            Some(json!({ "force": true })),
+            Some(&bob_auth),
+        ),
+    );
+    assert_eq!(force_bob.status, 403, "{}", force_bob.body);
+    assert_eq!(
+        force_bob.body.get("code"),
+        Some(&json!("fleet_pane_force_admin"))
+    );
+
+    let force_admin = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &acquire_path,
+            Some(json!({ "force": true })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(force_admin.status, 200, "{}", force_admin.body);
+    assert_eq!(
+        force_admin.body.get("controller"),
+        Some(&json!("admin@onix.dev"))
+    );
+    assert_eq!(force_admin.body.get("fence"), Some(&json!(2)));
+
+    // Sync SSE fallback records observer in control state.
+    let stream_resp = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "GET",
+            &format!("/v1/machines/{PEER}/windows/t5x/stream?history=200&observe=true"),
+            None,
+            Some(&bob_auth),
+        ),
+    );
+    assert_eq!(stream_resp.status, 200);
+    assert!(
+        stream_resp
+            .sse
+            .as_deref()
+            .is_some_and(|s| s.contains("event: fallback")),
+        "{stream_resp:?}"
+    );
+
+    let state = fixture.service.handle(
+        remote_ip,
+        &authed_request("GET", &ctrl_path, None, Some(&bob_auth)),
+    );
+    assert_eq!(state.status, 200, "{}", state.body);
+    assert_eq!(state.body.get("observer_count"), Some(&json!(1)));
+    assert_eq!(state.body.get("observers"), Some(&json!(["bob@onix.dev"])));
+
+    // Non-holder release without admin force fails with 409; holder release succeeds.
+    let rel_bob = fixture.service.handle(
+        remote_ip,
+        &authed_request("POST", &release_path, Some(json!({})), Some(&bob_auth)),
+    );
+    assert_eq!(rel_bob.status, 409, "{}", rel_bob.body);
+
+    let rel_admin = fixture.service.handle(
+        remote_ip,
+        &authed_request("POST", &release_path, Some(json!({})), Some(&admin_auth)),
+    );
+    assert_eq!(rel_admin.status, 200, "{}", rel_admin.body);
+    assert!(rel_admin.body.get("controller").is_none_or(Value::is_null));
+
+    // 3. Presence list & heartbeat + invalid empty view -> 400.
+    let bad_presence = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/presence",
+            Some(json!({ "view": "   " })),
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(bad_presence.status, 400);
+
+    let hb = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/presence",
+            Some(json!({ "view": "terminals", "machine": PEER, "pane_id": "t5x" })),
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(hb.status, 200, "{}", hb.body);
+    let listed = fixture.service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/presence", None, Some(&bob_auth)),
+    );
+    assert_eq!(listed.status, 200, "{}", listed.body);
+    let entries = listed
+        .body
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or("missing presence entries")?;
+    assert!(
+        entries.iter().any(|entry| {
+            entry.get("principal") == Some(&json!("alice@onix.dev"))
+                && entry.get("pane_id") == Some(&json!("t5x"))
+        }),
+        "{entries:?}"
+    );
+    assert!(
+        entries.iter().any(|entry| {
+            entry.get("principal") == Some(&json!("bob@onix.dev"))
+                && entry.get("pane_id") == Some(&json!("t5x"))
+        }),
+        "{entries:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_user_cas_409_fairness_scoped_work_filters_and_etag_304() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    write_enrollment(directory.path())?;
+    let checkout = directory.path().join("kiln-repo");
+    std::fs::create_dir_all(checkout.join(".cairn"))?;
+    let mut document = config(directory.path(), &FAKE_TAILSCALE);
+    document["cairn_roots"] = json!({ "onix/kiln": checkout });
+    let cfg = FleetConfig::from_json(&serde_json::to_vec(&document)?)?;
+    let mut service = Service::new_with_wal(cfg, true)?;
+    service.clock = || 300_000;
+
+    let loopback: IpAddr = "127.0.0.1".parse()?;
+    let remote_ip: IpAddr = "203.0.113.88".parse()?;
+    let (alice_auth, _) =
+        mint_scoped_token(&service, "alice", "alice@onix.dev", "repo_writer", &["*"])?;
+    let (bob_auth, _) = mint_scoped_token(&service, "bob", "bob@onix.dev", "repo_writer", &["*"])?;
+
+    // 1. Admit two work items under different tenants & owners.
+    let w1 = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/work/admit",
+            Some(json!({
+                "repository": "onix/kiln",
+                "title": "alpha task",
+                "requested_outcome": "ship alpha",
+                "priority": 40,
+                "tenant": "team-alpha"
+            })),
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(w1.status, 201, "{}", w1.body);
+    let w1_id = text(&w1.body, "/work_id").to_owned();
+
+    let w2 = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/work/admit",
+            Some(json!({
+                "repository": "onix/kiln",
+                "title": "beta task",
+                "requested_outcome": "ship beta",
+                "priority": 60,
+                "tenant": "team-beta"
+            })),
+            Some(&bob_auth),
+        ),
+    );
+    assert_eq!(w2.status, 201, "{}", w2.body);
+
+    // 2. Scoped filters on GET /v1/work (?tenant=, ?owner=, ?mine=true, ?repo=).
+    let alpha_only = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/work?tenant=team-alpha", None, Some(&alice_auth)),
+    );
+    assert_eq!(alpha_only.status, 200, "{}", alpha_only.body);
+    assert_eq!(alpha_only.body.get("total_ranked"), Some(&json!(1)));
+    assert_eq!(
+        alpha_only.body.pointer("/ranked/0/tenant"),
+        Some(&json!("team-alpha"))
+    );
+
+    let mine_alice = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/work?mine=true", None, Some(&alice_auth)),
+    );
+    assert_eq!(mine_alice.status, 200, "{}", mine_alice.body);
+    assert_eq!(mine_alice.body.get("total_ranked"), Some(&json!(1)));
+    assert_eq!(
+        mine_alice.body.pointer("/ranked/0/owner"),
+        Some(&json!("alice@onix.dev"))
+    );
+
+    // 3. ETag / 304 Not Modified on /v1/snapshot, /v1/work, /v1/projects, /v1/cairn/changes.
+    for path in [
+        "/v1/snapshot",
+        "/v1/work",
+        "/v1/projects",
+        "/v1/cairn/changes",
+    ] {
+        let first = service.handle(loopback, &request("GET", path, None));
+        assert_eq!(first.status, 200, "{path}: {}", first.body);
+        let etag = first
+            .etag
+            .as_deref()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("missing ETag for {path}"))?;
+        let mut conditional = request("GET", path, None);
+        conditional.if_none_match = Some(etag);
+        let second = service.handle(loopback, &conditional);
+        assert_eq!(second.status, 304, "expected 304 for {path}");
+    }
+
+    // 4. CAS 409 on POST /v1/work/{id}/priority and POST /v1/projects/enroll.
+    let snap = service.handle(loopback, &request("GET", "/v1/snapshot", None));
+    let current_rv = snap
+        .body
+        .get("head_rv")
+        .and_then(Value::as_u64)
+        .ok_or("missing head_rv")?;
+
+    let stale_prio = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &format!("/v1/work/{w1_id}/priority"),
+            Some(json!({ "priority": 80, "expected_rv": current_rv + 99 })),
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(stale_prio.status, 409, "{}", stale_prio.body);
+    assert_eq!(
+        stale_prio.body.get("code"),
+        Some(&json!("fleet_cas_conflict"))
+    );
+    assert_eq!(stale_prio.body.get("current_rv"), Some(&json!(current_rv)));
+
+    let ok_prio = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &format!("/v1/work/{w1_id}/priority"),
+            Some(json!({ "priority": 80, "expected_rv": current_rv })),
+            Some(&alice_auth),
+        ),
+    );
+    assert_eq!(ok_prio.status, 200, "{}", ok_prio.body);
+
+    let stale_enroll = service.handle(
+        loopback,
+        &request(
+            "POST",
+            "/v1/projects/enroll",
+            Some(json!({
+                "repository": "onix/cas-test",
+                "mode": "observed",
+                "expected_rv": current_rv + 77
+            })),
+        ),
+    );
+    assert_eq!(stale_enroll.status, 409, "{}", stale_enroll.body);
+    assert_eq!(
+        stale_enroll.body.get("code"),
+        Some(&json!("fleet_cas_conflict"))
+    );
+
+    // 5. Cairn artifact CAS 409 using BLAKE3 digest.
+    let created = service.handle(
+        loopback,
+        &request(
+            "POST",
+            "/v1/cairn/create",
+            Some(json!({
+                "repository": "onix/kiln",
+                "change_id": "cas-change",
+                "request": "Initial proposal"
+            })),
+        ),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    let detail = service.handle(
+        loopback,
+        &request(
+            "GET",
+            "/v1/cairn/detail?repository=onix/kiln&change=cas-change",
+            None,
+        ),
+    );
+    assert_eq!(detail.status, 200, "{}", detail.body);
+    let initial_hash = text(&detail.body, "/proposal_blake3").to_owned();
+    assert_eq!(initial_hash.len(), 64);
+
+    let bad_cas = service.handle(
+        loopback,
+        &request(
+            "POST",
+            "/v1/cairn/artifact",
+            Some(json!({
+                "repository": "onix/kiln",
+                "change_id": "cas-change",
+                "artifact": "proposal",
+                "content": "# Conflicting write\n",
+                "expected_blake3": "0".repeat(64)
+            })),
+        ),
+    );
+    assert_eq!(bad_cas.status, 409, "{}", bad_cas.body);
+    assert_eq!(bad_cas.body.get("code"), Some(&json!("cairn_cas_conflict")));
+    assert_eq!(
+        bad_cas.body.get("current_blake3"),
+        Some(&json!(initial_hash))
+    );
+
+    let good_cas = service.handle(
+        loopback,
+        &request(
+            "POST",
+            "/v1/cairn/artifact",
+            Some(json!({
+                "repository": "onix/kiln",
+                "change_id": "cas-change",
+                "artifact": "proposal",
+                "content": "# Updated proposal\n",
+                "expected_blake3": initial_hash
+            })),
+        ),
+    );
+    assert_eq!(good_cas.status, 200, "{}", good_cas.body);
+    let updated_hash = text(&good_cas.body, "/content_blake3").to_owned();
+    assert_eq!(
+        updated_hash,
+        blake3::hash(b"# Updated proposal\n").to_hex().to_string()
+    );
+
+    // 6. GET /v1/fairness reports queued work for both tenants.
+    let fairness = service.handle(loopback, &request("GET", "/v1/fairness", None));
+    assert_eq!(fairness.status, 200, "{}", fairness.body);
+    let tenants = fairness
+        .body
+        .get("tenants")
+        .and_then(Value::as_array)
+        .ok_or("missing tenants")?;
+    assert!(tenants.iter().any(|t| {
+        t.get("tenant") == Some(&json!("team-alpha")) && t.get("queued_work") == Some(&json!(1))
+    }));
+    assert!(tenants.iter().any(|t| {
+        t.get("tenant") == Some(&json!("team-beta")) && t.get("queued_work") == Some(&json!(1))
+    }));
     Ok(())
 }

@@ -457,13 +457,13 @@ fn safe_move_subdir(snapshot_root: &Path, move_id: &str) -> Result<PathBuf, Stri
     if joined.parent() != Some(snapshot_root) {
         return Err("guest_move_path: resolved move directory escaped snapshot root".into());
     }
-    if let Ok(meta) = fs::symlink_metadata(&joined) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "guest_move_path: snapshot move directory {} must not be a symlink",
-                joined.display()
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(&joined)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "guest_move_path: snapshot move directory {} must not be a symlink",
+            joined.display()
+        ));
     }
     Ok(joined)
 }
@@ -1273,24 +1273,24 @@ fn parse_http_headers(header_bytes: &[u8]) -> Result<(u16, Option<usize>), Strin
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                let parsed = value.trim().parse::<usize>().map_err(|_| {
-                    format!(
-                        "Cloud Hypervisor HTTP response invalid Content-Length '{}'",
-                        value.trim()
-                    )
-                })?;
-                if let Some(prev) = content_length {
-                    if prev != parsed {
-                        return Err(
-                            "Cloud Hypervisor HTTP response has conflicting Content-Length headers"
-                                .to_owned(),
-                        );
-                    }
-                }
-                content_length = Some(parsed);
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            let parsed = value.trim().parse::<usize>().map_err(|_| {
+                format!(
+                    "Cloud Hypervisor HTTP response invalid Content-Length '{}'",
+                    value.trim()
+                )
+            })?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(
+                    "Cloud Hypervisor HTTP response has conflicting Content-Length headers"
+                        .to_owned(),
+                );
             }
+            content_length = Some(parsed);
         }
     }
     Ok((status, content_length))
@@ -1396,22 +1396,22 @@ fn send_unix_http_request(
                 "Cloud Hypervisor response for {method} {target_path} exceeded {max_response_bytes} bytes"
             )));
         }
-        if parsed_header.is_none() {
-            if let Some(header_end) = find_http_header_end(&raw) {
-                let header_bytes = raw.get(..header_end).ok_or_else(|| {
-                    UnixHttpError::AfterSend("response header bounds error".into())
-                })?;
-                let (status, content_length) =
-                    parse_http_headers(header_bytes).map_err(UnixHttpError::AfterSend)?;
-                if let Some(cl) = content_length {
-                    if header_end.saturating_add(cl) > max_response_bytes {
-                        return Err(UnixHttpError::AfterSend(format!(
-                            "Cloud Hypervisor Content-Length {cl} exceeds max {max_response_bytes} bytes"
-                        )));
-                    }
-                }
-                parsed_header = Some((header_end, status, content_length));
+        if parsed_header.is_none()
+            && let Some(header_end) = find_http_header_end(&raw)
+        {
+            let header_bytes = raw
+                .get(..header_end)
+                .ok_or_else(|| UnixHttpError::AfterSend("response header bounds error".into()))?;
+            let (status, content_length) =
+                parse_http_headers(header_bytes).map_err(UnixHttpError::AfterSend)?;
+            if let Some(cl) = content_length
+                && header_end.saturating_add(cl) > max_response_bytes
+            {
+                return Err(UnixHttpError::AfterSend(format!(
+                    "Cloud Hypervisor Content-Length {cl} exceeds max {max_response_bytes} bytes"
+                )));
             }
+            parsed_header = Some((header_end, status, content_length));
         }
     }
 
@@ -1973,10 +1973,10 @@ impl GuestMoveProvider for CloudHypervisorGuestMoveProvider {
                 Err(reply) => return Ok(reply),
             };
 
-        if let Ok(src_dir) = safe_move_subdir(&src_ep.snapshot_dir, plan.identity.as_str()) {
-            if src_dir.exists() {
-                let _ = fs::remove_dir_all(&src_dir);
-            }
+        if let Ok(src_dir) = safe_move_subdir(&src_ep.snapshot_dir, plan.identity.as_str())
+            && src_dir.exists()
+        {
+            let _ = fs::remove_dir_all(&src_dir);
         }
         self.checkpoints.remove(plan.identity.as_str());
 
@@ -2670,6 +2670,7 @@ mod tests {
                 query: None,
                 body: body.to_vec(),
                 authorization: None,
+                if_none_match: None,
             },
             1_000,
         )
@@ -2698,17 +2699,20 @@ mod tests {
         // Operator overview clearly reports unavailable prerequisites and ordered steps.
         let overview_res = route(&service, "coord", "GET", "/v1/placement/guest-move", b"");
         assert_eq!(overview_res.status, 200);
-        assert_eq!(overview_res.body["available"], false);
         assert_eq!(
-            overview_res.body["ordered_steps"],
-            serde_json::json!([
+            overview_res.body.get("available"),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(
+            overview_res.body.get("ordered_steps"),
+            Some(&serde_json::json!([
                 "pause",
                 "checkpoint",
                 "transfer",
                 "restore",
                 "reconnect",
                 "retire_source"
-            ])
+            ]))
         );
 
         // Preview and submit fail closed before any effect when external providers are absent.
@@ -2774,6 +2778,7 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Default)]
     struct MockFleetProvider {
         calls: Rc<RefCell<Vec<String>>>,
         lost_on_step: Option<GuestMoveStepKind>,
@@ -2782,20 +2787,6 @@ mod tests {
         non_guest: bool,
         non_running: bool,
         stale_fence: bool,
-    }
-
-    impl Default for MockFleetProvider {
-        fn default() -> Self {
-            Self {
-                calls: Rc::default(),
-                lost_on_step: None,
-                fail_restore: false,
-                incompatible_dst: false,
-                non_guest: false,
-                non_running: false,
-                stale_fence: false,
-            }
-        }
     }
 
     impl GuestMoveProvider for MockFleetProvider {

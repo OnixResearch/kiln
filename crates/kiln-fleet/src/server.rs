@@ -27,6 +27,9 @@ use tokio::sync::watch as tokio_watch;
 use crate::api::Service;
 use crate::http::{Request, Response, serve_stream, write_response};
 use crate::log;
+use crate::pane_hub::{
+    PANE_STREAM_KEEPALIVE_SECS, PaneStreamEvent, format_chunk_sse_data, format_fallback_sse_data,
+};
 
 /// Concurrent connections served by the sync fallback listener; more are
 /// answered `503` at once.
@@ -296,6 +299,18 @@ async fn dispatch_async_request(
     if is_live_sse_watch(&request) {
         return handle_live_sse_watch(service, pool, watch_hub, sse_shutdown, request, peer).await;
     }
+    if let Some((machine, pane_id)) = parse_pane_stream_target(&request) {
+        return handle_live_pane_stream(
+            service,
+            pool,
+            sse_shutdown,
+            request,
+            peer,
+            machine,
+            pane_id,
+        )
+        .await;
+    }
 
     let is_read = is_read_method(&request.method);
     let method = request.method.clone();
@@ -347,6 +362,7 @@ async fn handle_live_sse_watch(
         query: request.query.as_deref().map(rewrite_watch_replay_query),
         body: request.body,
         authorization: request.authorization,
+        if_none_match: request.if_none_match,
     };
     let peer_ip = peer.ip();
 
@@ -423,6 +439,119 @@ async fn handle_live_sse_watch(
     AsyncHttpResponse::SseStream(stream_handle)
 }
 
+#[allow(clippy::result_large_err)]
+async fn handle_live_pane_stream(
+    service: Arc<Service>,
+    pool: BlockingPool,
+    sse_shutdown: tokio_watch::Receiver<bool>,
+    request: Request,
+    peer: SocketAddr,
+    machine: String,
+    pane_id: String,
+) -> AsyncHttpResponse {
+    let peer_ip = peer.ip();
+    let svc_for_auth = Arc::clone(&service);
+    let machine_for_auth = machine.clone();
+    let pane_for_auth = pane_id.clone();
+
+    let authorized = match pool
+        .read(move || {
+            svc_for_auth.authorize_pane_stream(peer_ip, &request, &machine_for_auth, &pane_for_auth)
+        })
+        .await
+    {
+        Ok(Ok(auth)) => auth,
+        Ok(Err(err_resp)) => return AsyncHttpResponse::Buffered(into_shell_response(err_resp)),
+        Err(pool_error) => return AsyncHttpResponse::Buffered(pool_error.into_http_response()),
+    };
+
+    let (sender, stream_handle) = SseStreamHandle::channel(SSE_STREAM_CHANNEL_CAPACITY);
+    tokio::spawn(async move {
+        let spec = match authorized.attach_spec {
+            Ok(spec) => spec,
+            Err(reason) => {
+                let data = format_fallback_sse_data(&reason);
+                let _ = sender.send_event(Some("fallback"), &data).await;
+                return;
+            }
+        };
+        let broker = service.pane_stream_broker();
+        let mut subscription =
+            match broker.subscribe(&authorized.machine, &authorized.pane_id, &spec) {
+                Ok(sub) => sub,
+                Err(reason) => {
+                    let data = format_fallback_sse_data(&reason);
+                    let _ = sender.send_event(Some("fallback"), &data).await;
+                    return;
+                }
+            };
+
+        let mut shutdown = sse_shutdown;
+        let mut keepalive = tokio::time::interval(Duration::from_secs(PANE_STREAM_KEEPALIVE_SECS));
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let _ = keepalive.tick().await;
+
+        enum StreamStep {
+            Shutdown,
+            Keepalive,
+            Event(Option<PaneStreamEvent>),
+        }
+
+        loop {
+            let step = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|shutting_down| *shutting_down) => StreamStep::Shutdown,
+                _ = keepalive.tick() => StreamStep::Keepalive,
+                event = subscription.next_event() => StreamStep::Event(event),
+            };
+            match step {
+                StreamStep::Shutdown => break,
+                StreamStep::Keepalive => {
+                    service.record_pane_observer(
+                        &authorized.machine,
+                        &authorized.pane_id,
+                        &authorized.principal,
+                    );
+                    if sender.send_event(Some("keepalive"), "{}").await.is_err() {
+                        break;
+                    }
+                }
+                StreamStep::Event(Some(PaneStreamEvent::Chunk { seq, data })) => {
+                    let payload = format_chunk_sse_data(seq, &data);
+                    if sender.send_event(Some("chunk"), &payload).await.is_err() {
+                        break;
+                    }
+                }
+                StreamStep::Event(Some(PaneStreamEvent::Fallback { reason })) => {
+                    let payload = format_fallback_sse_data(&reason);
+                    let _ = sender.send_event(Some("fallback"), &payload).await;
+                    break;
+                }
+                StreamStep::Event(Some(PaneStreamEvent::Closed) | None) => break,
+            }
+        }
+    });
+
+    AsyncHttpResponse::SseStream(stream_handle)
+}
+
+fn parse_pane_stream_target(request: &Request) -> Option<(String, String)> {
+    if request.method != "GET" {
+        return None;
+    }
+    let rest = request.path.strip_prefix("/v1/")?;
+    if rest.ends_with('/') {
+        return None;
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    match segments.as_slice() {
+        ["machines", name, "windows", pane, "stream"] => {
+            Some(((*name).to_owned(), (*pane).to_owned()))
+        }
+        _ => None,
+    }
+}
+
 fn is_read_method(method: &str) -> bool {
     matches!(method, "GET" | "HEAD")
 }
@@ -461,14 +590,7 @@ fn rewrite_watch_replay_query(raw: &str) -> String {
 }
 
 fn into_shell_response(response: Response) -> HttpResponse {
-    HttpResponse {
-        status: response.status,
-        body: response.body,
-        html: response.html,
-        text: response.text,
-        sse: response.sse,
-        location: response.location,
-    }
+    response.to_shell()
 }
 
 /// Bind every address before serving any, so a bad address fails start-up.

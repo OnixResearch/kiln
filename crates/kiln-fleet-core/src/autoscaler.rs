@@ -237,12 +237,12 @@ pub fn plan_compute_scale(
     let clamped_desired = raw_desired.clamp(spec.min_workers, spec.max_workers);
 
     if clamped_desired > current_workers {
-        let max_affordable_workers = if spec.unit_cost_cents_per_hour == 0 {
-            spec.max_workers
-        } else {
-            let affordable = spec.max_hourly_budget_cents / spec.unit_cost_cents_per_hour;
-            u32::try_from(affordable).unwrap_or(u32::MAX)
-        };
+        let max_affordable_workers = spec
+            .max_hourly_budget_cents
+            .checked_div(spec.unit_cost_cents_per_hour)
+            .map_or(spec.max_workers, |affordable| {
+                u32::try_from(affordable).unwrap_or(u32::MAX)
+            });
 
         if spec.unit_cost_cents_per_hour > 0 && max_affordable_workers <= current_workers {
             return Ok(AutoscaleDecision::BudgetCapped {

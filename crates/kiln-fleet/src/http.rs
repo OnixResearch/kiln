@@ -25,10 +25,12 @@ pub struct Request {
     pub body: Vec<u8>,
     /// Trimmed `Authorization` header value, when present.
     pub authorization: Option<String>,
+    /// Trimmed `If-None-Match` header value, when present.
+    pub if_none_match: Option<String>,
 }
 
 impl Request {
-    /// Construct a request without an `Authorization` header.
+    /// Construct a request without `Authorization` or `If-None-Match` headers.
     #[must_use]
     pub const fn new(method: String, path: String, query: Option<String>, body: Vec<u8>) -> Self {
         Self {
@@ -37,6 +39,7 @@ impl Request {
             query,
             body,
             authorization: None,
+            if_none_match: None,
         }
     }
 
@@ -52,6 +55,36 @@ impl Request {
         let token = auth.get(7..)?.trim();
         if token.is_empty() { None } else { Some(token) }
     }
+
+    /// Return `true` when `If-None-Match` matches `etag` (supporting `*`,
+    /// weak `W/` validators, and comma-separated ETag lists per RFC 9110).
+    #[must_use]
+    pub fn matches_etag(&self, etag: &str) -> bool {
+        let Some(raw) = self.if_none_match.as_deref() else {
+            return false;
+        };
+        let target = strip_weak_etag(etag.trim());
+        if target.is_empty() {
+            return false;
+        }
+        for candidate in raw.split(',') {
+            let trimmed = candidate.trim();
+            if trimmed == "*" {
+                return true;
+            }
+            if strip_weak_etag(trimmed) == target {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn strip_weak_etag(raw: &str) -> &str {
+    raw.strip_prefix("W/")
+        .or_else(|| raw.strip_prefix("w/"))
+        .unwrap_or(raw)
+        .trim()
 }
 
 impl From<HttpRequest> for Request {
@@ -62,6 +95,7 @@ impl From<HttpRequest> for Request {
             query: req.query,
             body: req.body,
             authorization: req.authorization,
+            if_none_match: req.if_none_match,
         }
     }
 }
@@ -79,6 +113,10 @@ pub struct Response {
     pub sse: Option<String>,
     /// Optional `Location` header for redirect responses.
     pub location: Option<String>,
+    /// Optional `ETag` header for conditional caching (`304 Not Modified`).
+    pub etag: Option<String>,
+    /// Optional extra response headers.
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl Response {
@@ -91,7 +129,35 @@ impl Response {
             text: None,
             sse: None,
             location: None,
+            etag: None,
+            extra_headers: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn not_modified(etag: impl Into<String>) -> Self {
+        Self {
+            status: 304,
+            body: Value::Null,
+            html: None,
+            text: None,
+            sse: None,
+            location: None,
+            etag: Some(etag.into()),
+            extra_headers: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_etag(mut self, etag: impl Into<String>) -> Self {
+        self.etag = Some(etag.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
     }
 
     #[must_use]
@@ -103,6 +169,8 @@ impl Response {
             text: None,
             sse: None,
             location: None,
+            etag: None,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -115,6 +183,8 @@ impl Response {
             text: None,
             sse: None,
             location: Some(location),
+            etag: None,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -127,6 +197,8 @@ impl Response {
             text: Some(body),
             sse: None,
             location: None,
+            etag: None,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -139,6 +211,8 @@ impl Response {
             text: None,
             sse: Some(body),
             location: None,
+            etag: None,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -150,7 +224,8 @@ impl Response {
         )
     }
 
-    fn to_shell(&self) -> HttpResponse {
+    #[must_use]
+    pub(crate) fn to_shell(&self) -> HttpResponse {
         HttpResponse {
             status: self.status,
             body: self.body.clone(),
@@ -158,6 +233,7 @@ impl Response {
             text: self.text.clone(),
             sse: self.sse.clone(),
             location: self.location.clone(),
+            etag: self.etag.clone(),
         }
     }
 }
@@ -302,5 +378,31 @@ mod tests {
             r.authorization = Some(raw.to_owned());
             assert_eq!(r.bearer_token(), None, "unexpected token for {raw:?}");
         }
+    }
+
+    #[test]
+    fn if_none_match_and_304_etag_roundtrip_cleanly() {
+        let req =
+            parse(b"GET /v1/snapshot HTTP/1.1\r\nHost: a\r\niF-nOnE-mAtCh:  \"rv-42\" \r\n\r\n")
+                .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(req.if_none_match.as_deref(), Some("\"rv-42\""));
+        assert!(req.matches_etag("\"rv-42\""));
+        assert!(req.matches_etag("W/\"rv-42\""));
+        assert!(!req.matches_etag("\"rv-43\""));
+
+        let mut list_req = Request::new("GET".into(), "/v1/snapshot".into(), None, Vec::new());
+        list_req.if_none_match = Some("\"rv-1\", W/\"rv-42\"".to_owned());
+        assert!(list_req.matches_etag("\"rv-42\""));
+
+        let mut out = Vec::new();
+        write_response(&mut out, &Response::not_modified("\"rv-42\""))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let text = String::from_utf8(out).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(text.starts_with("HTTP/1.1 304 Not Modified\r\n"), "{text}");
+        assert!(text.contains("ETag: \"rv-42\"\r\n"), "{text}");
+        assert!(
+            text.ends_with("\r\n\r\n"),
+            "304 must have empty body: {text}"
+        );
     }
 }
