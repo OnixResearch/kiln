@@ -2129,9 +2129,16 @@ fn bisect_entries_fifo(bisect: BisectState) -> Vec<MergeTrainEntry> {
 }
 
 fn is_forbidden_main_branch(branch: &str) -> bool {
+    const REFS_HEADS_PREFIX: &[u8] = b"refs/heads/";
+    let normalized = match branch.as_bytes().get(..REFS_HEADS_PREFIX.len()) {
+        Some(prefix) if prefix.eq_ignore_ascii_case(REFS_HEADS_PREFIX) => {
+            branch.get(REFS_HEADS_PREFIX.len()..).unwrap_or(branch)
+        }
+        _ => branch,
+    };
     FORBIDDEN_MAIN_BRANCHES
         .iter()
-        .any(|forbidden| branch.eq_ignore_ascii_case(forbidden))
+        .any(|forbidden| normalized.eq_ignore_ascii_case(forbidden))
 }
 
 fn validate_actor(actor: &str) -> Result<(), MergeTrainError> {
@@ -3587,5 +3594,316 @@ mod tests {
                 .is_err()
         );
         assert_eq!(state, snapshot);
+    }
+
+    const fn const_eq_ascii_ignore_case(mut a: &[u8], mut b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        while let ([ha, ra @ ..], [hb, rb @ ..]) = (a, b) {
+            if ha.to_ascii_lowercase() != hb.to_ascii_lowercase() {
+                return false;
+            }
+            a = ra;
+            b = rb;
+        }
+        true
+    }
+
+    // Compile-time invariants for merge train bounds and forbidden branch policy.
+    const _: () = {
+        assert!(MERGE_TRAIN_STATE_VERSION >= 1);
+        assert!(MAX_TRAIN_ENTRIES > 0);
+        assert!(MAX_BATCH_SIZE > 0);
+        assert!(MAX_BATCH_SIZE <= MAX_BATCH_SIZE_CEILING);
+        assert!(MAX_BATCH_SIZE_CEILING <= MAX_TRAIN_ENTRIES);
+        assert!(DEFAULT_GREEN_WINDOW_MS > 0);
+        assert!(DEFAULT_BATCH_WAIT_MS > 0);
+        assert!(DEFAULT_MAX_CONFLICT_ITERATIONS > 0);
+        assert!(FORBIDDEN_MAIN_BRANCHES.len() == 2);
+        assert!(const_eq_ascii_ignore_case(
+            FORBIDDEN_MAIN_BRANCHES[0].as_bytes(),
+            b"main"
+        ));
+        assert!(const_eq_ascii_ignore_case(
+            FORBIDDEN_MAIN_BRANCHES[1].as_bytes(),
+            b"master"
+        ));
+        assert!(!const_eq_ascii_ignore_case(
+            DEFAULT_TARGET_BRANCH.as_bytes(),
+            FORBIDDEN_MAIN_BRANCHES[0].as_bytes()
+        ));
+        assert!(!const_eq_ascii_ignore_case(
+            DEFAULT_TARGET_BRANCH.as_bytes(),
+            FORBIDDEN_MAIN_BRANCHES[1].as_bytes()
+        ));
+    };
+
+    #[test]
+    fn invariant_never_admits_main_or_master_across_all_transitions() {
+        let forbidden_variants = [
+            "main",
+            "MAIN",
+            "Main",
+            "mAiN",
+            "master",
+            "MASTER",
+            "Master",
+            "mAsTeR",
+            "refs/heads/main",
+            "refs/heads/MAIN",
+            "REFS/HEADS/main",
+            "Refs/Heads/Main",
+            "refs/heads/master",
+            "refs/heads/MASTER",
+            "REFS/HEADS/Master",
+        ];
+
+        let state = test_state();
+        for variant in forbidden_variants {
+            assert!(
+                is_forbidden_main_branch(variant),
+                "expected {variant:?} to be classified as forbidden"
+            );
+
+            // 1. Custom policy with forbid_main_target=true refuses variant in allowed_targets.
+            let custom_policy = MergeTrainPolicy {
+                allowed_targets: BTreeSet::from([variant.to_string()]),
+                forbid_main_target: true,
+                ..MergeTrainPolicy::default()
+            };
+            assert!(
+                matches!(
+                    custom_policy.validate(),
+                    Err(MergeTrainError::TargetBranchForbidden { .. })
+                ),
+                "policy.validate must reject {variant:?}"
+            );
+            assert!(
+                matches!(
+                    MergeTrainPolicy::default().check_target_branch(variant),
+                    Err(MergeTrainError::TargetBranchForbidden { .. })
+                ),
+                "default policy must reject {variant:?}"
+            );
+
+            // 2. Constructors refuse variant.
+            assert!(
+                matches!(
+                    MergeTrainState::new(variant, MergeTrainPolicy::default()),
+                    Err(MergeTrainError::TargetBranchForbidden { .. })
+                ),
+                "new must reject {variant:?}"
+            );
+            assert!(
+                matches!(
+                    MergeTrainState::with_base(
+                        "OnixResearch/kiln",
+                        variant,
+                        "sha-0",
+                        MergeTrainPolicy::default(),
+                    ),
+                    Err(MergeTrainError::TargetBranchForbidden { .. })
+                ),
+                "with_base must reject {variant:?}"
+            );
+
+            // 3. Enqueue transition refuses variant and leaves state unchanged.
+            let mut enqueue_state = state.clone();
+            let err = enqueue_state.apply(MergeTrainCommand::Enqueue {
+                pr_number: 77,
+                repository: "OnixResearch/kiln".to_string(),
+                target_branch: variant.to_string(),
+                head_sha: "head-77".to_string(),
+                change_id: None,
+                author: "alice".to_string(),
+                reviewed: true,
+                last_green_ms: Some(9_000),
+                enqueued_at_ms: 10_000,
+            });
+            assert!(
+                matches!(err, Err(MergeTrainError::TargetBranchForbidden { .. })),
+                "Enqueue must reject {variant:?}"
+            );
+            assert_eq!(enqueue_state, state);
+
+            // 4. TargetMoved transition refuses variant and leaves state unchanged.
+            let mut move_state = state.clone();
+            let err = move_state.apply(MergeTrainCommand::TargetMoved {
+                target_branch: variant.to_string(),
+                new_base_sha: "sha-999".to_string(),
+                observed_at_ms: 10_500,
+            });
+            assert!(
+                matches!(err, Err(MergeTrainError::TargetBranchForbidden { .. })),
+                "TargetMoved must reject {variant:?}"
+            );
+            assert_eq!(move_state, state);
+        }
+
+        // Non-forbidden branches must not be false-positived.
+        for allowed in [
+            "dev",
+            "main-feature",
+            "masterclass",
+            "refs/heads/dev",
+            "refs/heads/main-v2",
+            "refs/tags/main",
+        ] {
+            assert!(
+                !is_forbidden_main_branch(allowed),
+                "{allowed:?} should not be flagged as forbidden main/master"
+            );
+        }
+    }
+
+    #[test]
+    fn invariant_queue_positions_strictly_contiguous_and_pause_preserves_queue() {
+        let mut state = test_state();
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_rng = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let assert_contiguous_invariants = |st: &MergeTrainState| {
+            let status = st.status();
+            assert_eq!(status.queue.len(), st.queued.len());
+            let mut seen_prs = BTreeSet::new();
+            for (idx, view) in status.queue.iter().enumerate() {
+                assert_eq!(view.position, idx + 1);
+                assert_eq!(st.queue_position(view.entry.pr_number), Some(idx + 1));
+                assert!(
+                    seen_prs.insert(view.entry.pr_number),
+                    "duplicate PR {} in queue",
+                    view.entry.pr_number
+                );
+            }
+            assert_eq!(
+                status.queue.iter().map(|v| v.position).collect::<Vec<_>>(),
+                (1..=st.queued.len()).collect::<Vec<_>>()
+            );
+        };
+
+        let mut next_pr: u64 = 1;
+        let mut now_ms: u64 = 10_000;
+
+        for step in 0..400_u64 {
+            now_ms = now_ms.saturating_add(100);
+            let op = next_rng() % 7;
+            match op {
+                // Enqueue
+                0 | 1 => {
+                    let pr = next_pr;
+                    next_pr = next_pr.saturating_add(1);
+                    let res = state.apply(enqueue_cmd(pr, now_ms));
+                    assert!(
+                        res.is_ok(),
+                        "enqueue PR {pr} failed at step {step}: {res:?}"
+                    );
+                }
+                // Reorder
+                2 => {
+                    if !state.queued.is_empty() {
+                        let pick = usize::try_from(next_rng()).unwrap_or(0) % state.queued.len();
+                        let new_pos =
+                            (usize::try_from(next_rng()).unwrap_or(0) % state.queued.len()) + 1;
+                        let pr = state.queued.get(pick).map(|e| e.pr_number).unwrap_or(0);
+                        let before_set: BTreeSet<u64> =
+                            state.queued.iter().map(|e| e.pr_number).collect();
+                        let res = state.apply(MergeTrainCommand::Reorder {
+                            pr_number: pr,
+                            new_position: new_pos,
+                            actor: "ops".to_string(),
+                            at_ms: now_ms,
+                        });
+                        assert!(res.is_ok(), "reorder failed at step {step}: {res:?}");
+                        let after_set: BTreeSet<u64> =
+                            state.queued.iter().map(|e| e.pr_number).collect();
+                        assert_eq!(before_set, after_set, "reorder must preserve exact PR set");
+                        assert_eq!(state.queue_position(pr), Some(new_pos));
+                    }
+                }
+                // Dequeue
+                3 => {
+                    if !state.queued.is_empty() {
+                        let pick = usize::try_from(next_rng()).unwrap_or(0) % state.queued.len();
+                        let pr = state.queued.get(pick).map(|e| e.pr_number).unwrap_or(0);
+                        let before_len = state.queued.len();
+                        let res = state.apply(MergeTrainCommand::Dequeue {
+                            pr_number: pr,
+                            actor: "ops".to_string(),
+                            reason: "cleanup".to_string(),
+                        });
+                        assert!(res.is_ok(), "dequeue failed at step {step}: {res:?}");
+                        assert_eq!(state.queued.len(), before_len - 1);
+                        assert!(!state.contains_pr(pr));
+                    }
+                }
+                // Pause (must NEVER drop queued entries)
+                4 => {
+                    let before_queue = state.queued.clone();
+                    let res = state.apply(MergeTrainCommand::Pause {
+                        actor: "ops".to_string(),
+                        reason: "freeze".to_string(),
+                        at_ms: now_ms,
+                    });
+                    assert!(res.is_ok(), "pause failed at step {step}: {res:?}");
+                    assert!(state.paused);
+                    assert_eq!(state.queued, before_queue, "pause dropped queued entries");
+
+                    // Tick and FlushBatch while paused must never drop queued entries.
+                    let tick_res = state.apply(MergeTrainCommand::Tick {
+                        now_ms: now_ms.saturating_add(DEFAULT_BATCH_WAIT_MS * 2),
+                    });
+                    assert_eq!(tick_res, Ok(CommandOutcome::default()));
+                    assert_eq!(
+                        state.queued, before_queue,
+                        "tick while paused altered queue"
+                    );
+
+                    let flush_res = state.apply(MergeTrainCommand::FlushBatch {
+                        actor: "ops".to_string(),
+                        at_ms: now_ms,
+                    });
+                    assert_eq!(flush_res, Err(MergeTrainError::TrainPaused));
+                    assert_eq!(
+                        state.queued, before_queue,
+                        "flush while paused altered queue"
+                    );
+                }
+                // Resume (must preserve exact queued entries and order)
+                5 => {
+                    let before_queue = state.queued.clone();
+                    let res = state.apply(MergeTrainCommand::Resume {
+                        actor: "ops".to_string(),
+                        at_ms: now_ms,
+                    });
+                    assert!(res.is_ok(), "resume failed at step {step}: {res:?}");
+                    assert!(!state.paused);
+                    assert_eq!(state.queued, before_queue, "resume altered queued entries");
+                }
+                // Invalid reorder bounds must fail atomically without touching queue
+                _ => {
+                    let before_state = state.clone();
+                    let bad_pos = if next_rng().is_multiple_of(2) {
+                        0
+                    } else {
+                        state.queued.len().saturating_add(1)
+                    };
+                    let err = state.apply(MergeTrainCommand::Reorder {
+                        pr_number: state.queued.first().map(|e| e.pr_number).unwrap_or(1),
+                        new_position: bad_pos,
+                        actor: "ops".to_string(),
+                        at_ms: now_ms,
+                    });
+                    assert!(err.is_err());
+                    assert_eq!(state, before_state);
+                }
+            }
+            assert_contiguous_invariants(&state);
+        }
     }
 }

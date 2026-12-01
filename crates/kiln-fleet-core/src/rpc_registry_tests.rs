@@ -8,6 +8,13 @@ use crate::implementation::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
 fn registry_validates_cleanly() {
     assert_eq!(validate_rpc_registry(FLEET_RPC_REGISTRY), Ok(()));
     assert_eq!(FLEET_RPC_REGISTRY.len(), 97);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), crate::routes::FleetRpcId::COUNT);
+    for (route, spec) in crate::routes::FleetRpcId::ALL
+        .iter()
+        .zip(FLEET_RPC_REGISTRY.iter())
+    {
+        assert_eq!(route.spec(), *spec);
+    }
 }
 
 #[test]

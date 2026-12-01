@@ -15,6 +15,7 @@ use kiln_fleet::api::{lookup_rpc_route, match_rpc_endpoint};
 use kiln_fleet::cli::USAGE;
 use kiln_fleet::client::ApiClient;
 use kiln_fleet::mcp::McpServer;
+use kiln_fleet_core::routes::{FleetRpcId, IdParamKind};
 use kiln_fleet_core::rpc_registry::{
     AccessTier, FLEET_RPC_REGISTRY, FleetRpcSpec, HttpMethod, WebProxyPolicy,
     is_web_proxy_admitted, lookup_mcp_tool, lookup_rpc, validate_rpc_registry,
@@ -317,31 +318,23 @@ fn extract_api_routes() -> Result<BTreeSet<NormalizedRoute>, String> {
 }
 
 fn extract_web_proxy_id_specs() -> Result<BTreeSet<String>, String> {
-    let start = WEB_FLEET_SOURCE
-        .find("fn validate_rpc_path_params(")
-        .ok_or_else(|| {
-            "missing validate_rpc_path_params in kiln-web-service/src/fleet.rs".to_owned()
-        })?;
-    let tail = WEB_FLEET_SOURCE
-        .get(start..)
-        .ok_or_else(|| "slice out of bounds in validate_rpc_path_params".to_owned())?;
-    let id_branch = tail.find("\"id\" => match spec_id {").ok_or_else(|| {
-        "missing `\"id\" => match spec_id` block in validate_rpc_path_params".to_owned()
-    })?;
-    let branch_tail = tail
-        .get(id_branch..)
-        .ok_or_else(|| "slice out of bounds in id branch".to_owned())?;
-    let branch_end = branch_tail
-        .find("_ => false,")
-        .ok_or_else(|| "missing `_ => false,` terminator in id branch".to_owned())?;
-    let block = branch_tail
-        .get(..branch_end)
-        .ok_or_else(|| "slice out of bounds before terminator".to_owned())?;
+    if !WEB_FLEET_SOURCE.contains("FleetRpcId::from_spec_id(spec.id)")
+        || !WEB_FLEET_SOURCE.contains("route.validate_path_params(concrete_path)")
+        || !WEB_FLEET_SOURCE.contains("match route.query_kind()")
+    {
+        return Err(
+            "kiln-web-service/src/fleet.rs must delegate path-param and query validation exhaustively to FleetRpcId"
+                .to_owned(),
+        );
+    }
 
     let mut ids = BTreeSet::new();
-    for token in extract_quoted_alternatives(block) {
-        if token.starts_with("fleet.") {
-            ids.insert(token);
+    for &route in &FleetRpcId::ALL {
+        let spec = route.spec();
+        if spec.web_proxy == WebProxyPolicy::Parameterized
+            && route.id_param_kind() != IdParamKind::None
+        {
+            ids.insert(spec.id.to_owned());
         }
     }
     Ok(ids)

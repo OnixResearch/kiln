@@ -22,6 +22,7 @@ pub mod placement;
 pub mod prompt;
 pub mod reconciler;
 pub mod remediation;
+pub mod routes;
 pub mod rpc_registry;
 pub mod scheduling;
 pub mod scope;
@@ -29,6 +30,7 @@ pub mod session;
 pub mod swarm;
 pub mod tokens;
 pub mod watch;
+pub mod wire_types;
 pub mod workload_identity;
 
 pub use claims::*;

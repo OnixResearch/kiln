@@ -1587,4 +1587,335 @@ mod tests {
 
         Ok(())
     }
+
+    const fn const_bytes_eq(mut a: &[u8], mut b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        while let ([ha, ra @ ..], [hb, rb @ ..]) = (a, b) {
+            if *ha != *hb {
+                return false;
+            }
+            a = ra;
+            b = rb;
+        }
+        true
+    }
+
+    const fn const_ends_with(mut haystack: &[u8], suffix: &[u8]) -> bool {
+        if haystack.len() < suffix.len() {
+            return false;
+        }
+        let mut skip = haystack.len() - suffix.len();
+        while skip > 0 {
+            if let [_, rest @ ..] = haystack {
+                haystack = rest;
+                skip -= 1;
+            } else {
+                return false;
+            }
+        }
+        const_bytes_eq(haystack, suffix)
+    }
+
+    // Compile-time invariants for Cairn lifecycle bounds and artifact filenames.
+    const _: () = {
+        assert!(MAX_CAIRN_CHANGE_ID_BYTES == 96);
+        assert!(MAX_CAIRN_ARTIFACT_BYTES == 256 * 1_024);
+        assert!(MAX_CAIRN_ARTIFACT_BYTES >= MAX_CAIRN_REQUEST_BYTES);
+        assert!(MAX_CAIRN_REQUEST_BYTES > 0);
+        assert!(MAX_CAIRN_DOMAIN_BYTES > 0);
+        assert!(MAX_CAIRN_SUMMARY_BYTES > 0);
+        assert!(MAX_CAIRN_CHANGES_SCAN > 0);
+        assert!(MAX_CAIRN_SPECS_SCAN > 0);
+        assert!(MAX_CAIRN_DEPS > 0);
+        assert!(CAIRN_EXEC_TIMEOUT_MS > 0);
+        assert!(CAIRN_EXEC_MAX_OUTPUT_BYTES > 0);
+        assert!(MS_PER_DAY == 86_400_000);
+
+        let proposal = CairnArtifactKind::Proposal.filename().as_bytes();
+        let design = CairnArtifactKind::Design.filename().as_bytes();
+        let tasks = CairnArtifactKind::Tasks.filename().as_bytes();
+        assert!(const_ends_with(proposal, b".md"));
+        assert!(const_ends_with(design, b".md"));
+        assert!(const_ends_with(tasks, b".md"));
+        assert!(!const_bytes_eq(proposal, design));
+        assert!(!const_bytes_eq(proposal, tasks));
+        assert!(!const_bytes_eq(design, tasks));
+    };
+
+    fn detail_with_deps(change_id: &str, depends_on: Vec<String>) -> CairnChangeDetail {
+        let tasks = "- [ ] Complete implementation\n".to_owned();
+        let task_items = parse_task_items(&tasks);
+        CairnChangeDetail {
+            repository: "onixresearch/kiln".to_owned(),
+            change_id: change_id.to_owned(),
+            stage: CairnStage::Ready,
+            archived: false,
+            proposal: "# Proposal\nValid proposal body.\n".to_owned(),
+            design: "# Design\nPure functional core.\n".to_owned(),
+            tasks,
+            task_items,
+            depends_on,
+            specs: vec!["specs/core.md".to_owned()],
+        }
+    }
+
+    #[test]
+    fn invariant_dependency_graph_rejects_all_cycles_and_unknown_targets() {
+        // Exhaustively verify all 2^9 = 512 directed graphs on 3 nodes {a, b, c}
+        // against an independent boolean-matrix reachability oracle (A | A^2 | A^3).
+        let nodes = ["a", "b", "c"];
+        for mask in 0_u16..512 {
+            let mut adj = [[false; 3]; 3];
+            let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (u, u_name) in nodes.iter().enumerate() {
+                let mut edges = Vec::new();
+                for (v, v_name) in nodes.iter().enumerate() {
+                    let bit = u * 3 + v;
+                    if (mask & (1_u16 << bit)) != 0 {
+                        if let Some(row) = adj.get_mut(u)
+                            && let Some(cell) = row.get_mut(v)
+                        {
+                            *cell = true;
+                        }
+                        edges.push((*v_name).to_owned());
+                    }
+                }
+                graph.insert((*u_name).to_owned(), edges);
+            }
+
+            // Compute transitive closure reach[i][j]: non-empty path from i to j.
+            let mut reach = adj;
+            for k in 0..3 {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let ik = reach
+                            .get(i)
+                            .and_then(|r| r.get(k))
+                            .copied()
+                            .unwrap_or(false);
+                        let kj = reach
+                            .get(k)
+                            .and_then(|r| r.get(j))
+                            .copied()
+                            .unwrap_or(false);
+                        if ik
+                            && kj
+                            && let Some(row) = reach.get_mut(i)
+                            && let Some(cell) = row.get_mut(j)
+                        {
+                            *cell = true;
+                        }
+                    }
+                }
+            }
+
+            // From start `s`, a cycle is reachable iff some vertex `x` (either `x == s`
+            // or reachable from `s`) lies on a directed cycle (`reach[x][x] == true`).
+            for (s, s_name) in nodes.iter().enumerate() {
+                let oracle_has_cycle = (0..3).any(|x| {
+                    let x_reachable = x == s
+                        || reach
+                            .get(s)
+                            .and_then(|r| r.get(x))
+                            .copied()
+                            .unwrap_or(false);
+                    let x_in_cycle = reach
+                        .get(x)
+                        .and_then(|r| r.get(x))
+                        .copied()
+                        .unwrap_or(false);
+                    x_reachable && x_in_cycle
+                });
+                assert_eq!(
+                    has_dependency_cycle(&graph, s_name),
+                    oracle_has_cycle,
+                    "cycle oracle mismatch for mask={mask:#05x} start={s_name} graph={graph:?}"
+                );
+            }
+        }
+
+        // Verify validate_change_gates explicitly catches self-cycle, 2-cycle, 3-cycle,
+        // and unknown targets while admitting valid active & archived DAG targets.
+        let archived = BTreeSet::from(["archived-base".to_owned()]);
+
+        // Self-cycle
+        let self_graph = BTreeMap::from([("a".to_owned(), vec!["a".to_owned()])]);
+        let (errs, _) = validate_change_gates(
+            &detail_with_deps("a", vec!["a".to_owned()]),
+            &self_graph,
+            &archived,
+        );
+        assert!(errs.iter().any(|e| e.contains("self-dependency")));
+        assert!(errs.iter().any(|e| e.contains("cycle")));
+
+        // 2-cycle
+        let two_cycle = BTreeMap::from([
+            ("a".to_owned(), vec!["b".to_owned()]),
+            ("b".to_owned(), vec!["a".to_owned()]),
+        ]);
+        let (errs, _) = validate_change_gates(
+            &detail_with_deps("a", vec!["b".to_owned()]),
+            &two_cycle,
+            &archived,
+        );
+        assert!(errs.iter().any(|e| e.contains("cycle")));
+
+        // 3-cycle
+        let three_cycle = BTreeMap::from([
+            ("a".to_owned(), vec!["b".to_owned()]),
+            ("b".to_owned(), vec!["c".to_owned()]),
+            ("c".to_owned(), vec!["a".to_owned()]),
+        ]);
+        let (errs, _) = validate_change_gates(
+            &detail_with_deps("a", vec!["b".to_owned()]),
+            &three_cycle,
+            &archived,
+        );
+        assert!(errs.iter().any(|e| e.contains("cycle")));
+
+        // Unknown target
+        let unknown_graph = BTreeMap::from([("a".to_owned(), vec!["ghost-change".to_owned()])]);
+        let (errs, _) = validate_change_gates(
+            &detail_with_deps("a", vec!["ghost-change".to_owned()]),
+            &unknown_graph,
+            &archived,
+        );
+        assert!(errs.iter().any(|e| e.contains("does not exist")));
+
+        // Valid diamond DAG + archived target passes with zero errors.
+        let diamond_graph = BTreeMap::from([
+            (
+                "a".to_owned(),
+                vec!["b".to_owned(), "c".to_owned(), "archived-base".to_owned()],
+            ),
+            ("b".to_owned(), vec!["d".to_owned()]),
+            ("c".to_owned(), vec!["d".to_owned()]),
+            ("d".to_owned(), Vec::new()),
+        ]);
+        let (errs, warnings) = validate_change_gates(
+            &detail_with_deps(
+                "a",
+                vec!["b".to_owned(), "c".to_owned(), "archived-base".to_owned()],
+            ),
+            &diamond_graph,
+            &archived,
+        );
+        assert!(errs.is_empty(), "expected clean DAG pass, got {errs:?}");
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn invariant_change_id_and_artifact_validators_block_all_path_traversal_and_control_vectors() {
+        // Exhaustively classify every single ASCII byte 0x00..=0x7F in position 0 and position 1.
+        for byte in 0_u8..=0x7F {
+            let ch = char::from(byte);
+            let single = ch.to_string();
+            let expected_first = byte.is_ascii_lowercase() || byte.is_ascii_digit();
+            assert_eq!(
+                validate_change_id(&single).is_ok(),
+                expected_first,
+                "position-0 byte {byte:#04x} ({ch:?})"
+            );
+
+            let second = format!("a{ch}");
+            let expected_rest = byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+            assert_eq!(
+                validate_change_id(&second).is_ok(),
+                expected_rest,
+                "position-1 byte {byte:#04x} ({ch:?})"
+            );
+        }
+
+        // Explicit path-traversal, separator, NUL, and control-character vectors.
+        let traversal_vectors = [
+            "",
+            ".",
+            "..",
+            "../",
+            "..\\",
+            "../secret",
+            "a/../b",
+            "a/..",
+            "/etc/passwd",
+            "a/b",
+            "a\\b",
+            "c:\\windows",
+            "foo\0bar",
+            "\0",
+            "a\x01b",
+            "a\x1fb",
+            "a\x7fb",
+            "a\rb",
+            "a\nb",
+            "a\tb",
+            "-leading-dash",
+            "Upper",
+            "foo bar",
+            "foo%2fbar",
+            "foo..bar",
+        ];
+        for bad in traversal_vectors {
+            assert!(
+                validate_change_id(bad).is_err(),
+                "validate_change_id must reject {bad:?}"
+            );
+        }
+
+        // Exact length boundary check.
+        assert!(validate_change_id(&"a".repeat(MAX_CAIRN_CHANGE_ID_BYTES)).is_ok());
+        assert!(validate_change_id(&"a".repeat(MAX_CAIRN_CHANGE_ID_BYTES + 1)).is_err());
+
+        // Artifact content blocks NUL at every position and rejects oversized payloads.
+        assert!(validate_artifact_content("").is_ok());
+        assert!(validate_artifact_content(&"x".repeat(MAX_CAIRN_ARTIFACT_BYTES)).is_ok());
+        assert!(validate_artifact_content(&"x".repeat(MAX_CAIRN_ARTIFACT_BYTES + 1)).is_err());
+        for bad_artifact in ["\0", "\0leading", "mid\0dle", "trailing\0"] {
+            assert!(
+                validate_artifact_content(bad_artifact).is_err(),
+                "validate_artifact_content must reject NUL in {bad_artifact:?}"
+            );
+        }
+
+        // Domain validator blocks traversal, separators, whitespace, and control chars.
+        for bad_domain in [
+            "",
+            "   ",
+            "..",
+            "../etc",
+            "a/b",
+            "a\\b",
+            "a\0b",
+            "a\nb",
+            "a\x1fb",
+            "a\x7fb",
+            "a b",
+            &"d".repeat(MAX_CAIRN_DOMAIN_BYTES + 1),
+        ] {
+            assert!(
+                validate_domain(Some(bad_domain)).is_err(),
+                "validate_domain must reject {bad_domain:?}"
+            );
+        }
+        assert_eq!(
+            validate_domain(Some("fleet.core_v1-a")),
+            Ok(Some("fleet.core_v1-a".to_owned()))
+        );
+
+        // Change request blocks all control chars except \n, \r, \t, plus empty and oversized.
+        for byte in 0_u8..=0x7F {
+            let ch = char::from(byte);
+            if ch.is_control() && !matches!(ch, '\n' | '\r' | '\t') {
+                let payload = format!("valid prefix {ch} suffix");
+                assert!(
+                    validate_change_request(&payload).is_err(),
+                    "validate_change_request must reject control byte {byte:#04x}"
+                );
+            }
+        }
+        assert!(validate_change_request("   \n\t  ").is_err());
+        assert!(validate_change_request(&"r".repeat(MAX_CAIRN_REQUEST_BYTES + 1)).is_err());
+        assert!(validate_change_request("Build\n\tclean\r\nrequest").is_ok());
+    }
 }

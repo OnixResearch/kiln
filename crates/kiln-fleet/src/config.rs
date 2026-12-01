@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use kiln_adapter_herdr::AgentKind;
+use kiln_adapter_herdr::{AgentKind, HerdrInventory};
 use kiln_adapter_swarm::SwarmConfig;
 use kiln_fleet_core::scheduling::{FleetDisruptionBudget, MachineTaint};
 use kiln_fleet_core::workload_identity::{
@@ -22,6 +22,7 @@ use kiln_fleet_core::{
     FleetPolicy, MAX_CLAIM_LEASE_MS, MIN_CLAIM_LEASE_MS,
 };
 use kiln_impl_core::swarm::from_address;
+use kiln_impl_core::{Enrollment, MAX_ACTOR_BYTES};
 use serde::{Deserialize, Serialize};
 
 pub const FLEET_CONFIG_SCHEMA: &str = "kiln.fleet.v1";
@@ -861,6 +862,137 @@ pub fn tailnet(address: IpAddr) -> bool {
     }
 }
 
+/// Structured output of zero-side-effect `kiln-fleet check-config` validation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ConfigCheckReport {
+    pub ok: bool,
+    pub valid: bool,
+    pub schema: String,
+    pub machine: String,
+    pub listen: Vec<String>,
+    pub dispatch: bool,
+    pub swarm: bool,
+    pub peers: usize,
+    pub cairn_roots: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub herdr_core_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory_machines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enrollment_repositories: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enrollment_actors: Option<usize>,
+    pub skip_path_existence: bool,
+}
+
+/// Purely parse and validate an `enrollment.json` document.
+///
+/// # Errors
+/// Returns a diagnostic for malformed JSON, unknown fields, or invalid repository/actor entries.
+pub fn validate_enrollment_json(bytes: &[u8]) -> Result<Enrollment, String> {
+    let enrollment: Enrollment = serde_json::from_slice(bytes)
+        .map_err(|error| format!("enrollment is malformed: {error}"))?;
+    for repo in &enrollment.repositories {
+        if !repository_name(repo) || repo.contains("..") {
+            return Err(format!(
+                "enrollment repository {repo:?} must be a valid owner/name"
+            ));
+        }
+    }
+    for actor in &enrollment.actors {
+        if actor.is_empty()
+            || actor.len() > MAX_ACTOR_BYTES
+            || actor
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err(format!("enrollment actor {actor:?} is invalid"));
+        }
+    }
+    Ok(enrollment)
+}
+
+/// Pure build-time validation of `fleet.json` together with optional
+/// `inventory.json` and `enrollment.json` payloads. Performs zero I/O.
+///
+/// # Errors
+/// Returns the first parse or schema-validation diagnostic.
+pub fn validate_config_bundle(
+    config_bytes: &[u8],
+    inventory_json: Option<&str>,
+    enrollment_bytes: Option<&[u8]>,
+    skip_path_existence: bool,
+) -> Result<ConfigCheckReport, String> {
+    let config = FleetConfig::from_json(config_bytes)?;
+    let inventory_machines = match inventory_json {
+        Some(text) => Some(HerdrInventory::from_json(text)?.machines.len()),
+        None => None,
+    };
+    let (enrollment_repositories, enrollment_actors) = match enrollment_bytes {
+        Some(bytes) => {
+            let enrollment = validate_enrollment_json(bytes)?;
+            (
+                Some(enrollment.repositories.len()),
+                Some(enrollment.actors.len()),
+            )
+        }
+        None => (None, None),
+    };
+    Ok(ConfigCheckReport {
+        ok: true,
+        valid: true,
+        schema: config.schema.clone(),
+        machine: config.machine.clone(),
+        listen: config.listen.clone(),
+        dispatch: config.dispatch.enabled,
+        swarm: config.active_swarm().is_some(),
+        peers: config.peers.len(),
+        cairn_roots: config.cairn_roots.len(),
+        herdr_core_version: config.herdr_core.as_ref().map(|core| core.version.clone()),
+        inventory_machines,
+        enrollment_repositories,
+        enrollment_actors,
+        skip_path_existence,
+    })
+}
+
+/// Thin filesystem shell for `kiln-fleet check-config`: reads bounded config
+/// and optional sidecar files, then delegates to [`validate_config_bundle`].
+///
+/// Never mutates state or probes referenced runtime paths (such as `/var/lib/kiln-fleet`),
+/// making it safe inside hermetic Nix build sandboxes.
+///
+/// # Errors
+/// Returns a bounded diagnostic if any explicitly provided file cannot be read
+/// or fails schema validation.
+pub fn check_config_files(
+    config_path: &Path,
+    inventory_path: Option<&Path>,
+    enrollment_path: Option<&Path>,
+    skip_path_existence: bool,
+) -> Result<ConfigCheckReport, String> {
+    let config_bytes = read_bounded(config_path, MAX_CONFIG_BYTES)?;
+    let inventory_text = match inventory_path {
+        Some(path) => {
+            let bytes = read_bounded(path, crate::dispatch::MAX_INVENTORY_BYTES)?;
+            let text = String::from_utf8(bytes)
+                .map_err(|error| format!("{} is not valid UTF-8: {error}", path.display()))?;
+            Some(text)
+        }
+        None => None,
+    };
+    let enrollment_bytes = match enrollment_path {
+        Some(path) => Some(read_bounded(path, crate::store::MAX_ENROLLMENT_BYTES)?),
+        None => None,
+    };
+    validate_config_bundle(
+        &config_bytes,
+        inventory_text.as_deref(),
+        enrollment_bytes.as_deref(),
+        skip_path_existence,
+    )
+}
+
 /// Read at most `maximum` bytes from one file; a larger file is refused.
 ///
 /// # Errors
@@ -877,6 +1009,11 @@ pub fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, String> {
         return Err(format!("{} exceeds {maximum} bytes", path.display()));
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn tests_fixture_for_cli() -> serde_json::Value {
+    tests::document()
 }
 
 #[cfg(test)]
@@ -1465,5 +1602,168 @@ mod tests {
             "/cairn_executable",
             json!("cairn")
         )));
+    }
+
+    fn valid_inventory_json() -> String {
+        json!({
+            "schema": "kiln.fleet-inventory.v1",
+            "executable": "/run/current-system/sw/bin/hc",
+            "session": "kiln",
+            "environment": {
+                "home": "/home/brittonr",
+                "path": "/run/current-system/sw/bin"
+            },
+            "machines": [{
+                "label": "britton-desktop",
+                "worktree_root": "/home/brittonr/.local/state/worktrees",
+                "repositories": {
+                    "OnixResearch/kiln": "/home/brittonr/git/OnixResearch/kiln"
+                },
+                "agents": [{
+                    "kind": "omp",
+                    "slots": 2
+                }]
+            }]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn validate_config_bundle_accepts_full_build_time_bundle() {
+        let mut cfg = document();
+        set(
+            &mut cfg,
+            "/herdr_core",
+            json!({
+                "socket": "/run/kiln/core.sock",
+                "version": "0.1.19",
+                "hosts": { "britton-desktop": "", "aspen3": "aspen3" }
+            }),
+        );
+        set(
+            &mut cfg,
+            "/cairn_roots",
+            json!({
+                "onixresearch/kiln": "/home/brittonr/git/OnixResearch/kiln",
+                "onixresearch/kiln-cockpit-gui": "/home/brittonr/git/OnixResearch/kiln-cockpit-gui"
+            }),
+        );
+        let cfg_bytes = serde_json::to_vec(&cfg).unwrap_or_else(|e| unreachable!("{e}"));
+        let inv_json = valid_inventory_json();
+        let enr_bytes = serde_json::to_vec(&json!({
+            "repositories": ["OnixResearch/kiln", "OnixResearch/kiln-cockpit-gui"],
+            "actors": ["britton-desktop", "aspen3"]
+        }))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+
+        let report = validate_config_bundle(&cfg_bytes, Some(&inv_json), Some(&enr_bytes), true)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(report.ok);
+        assert!(report.valid);
+        assert_eq!(report.machine, "britton-desktop");
+        assert_eq!(report.peers, 1);
+        assert_eq!(report.cairn_roots, 2);
+        assert_eq!(report.herdr_core_version.as_deref(), Some("0.1.19"));
+        assert_eq!(report.inventory_machines, Some(1));
+        assert_eq!(report.enrollment_repositories, Some(2));
+        assert_eq!(report.enrollment_actors, Some(2));
+        assert!(report.skip_path_existence);
+    }
+
+    #[test]
+    fn validate_config_bundle_rejects_bad_herdr_core_cairn_roots_inventory_and_enrollment() {
+        // 1. Invalid herdr_core.version
+        let mut bad_hc = document();
+        set(
+            &mut bad_hc,
+            "/herdr_core",
+            json!({
+                "socket": "/run/kiln/core.sock",
+                "version": "0.2.0",
+                "hosts": { "britton-desktop": "" }
+            }),
+        );
+        let bad_hc_bytes = serde_json::to_vec(&bad_hc).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(validate_config_bundle(&bad_hc_bytes, None, None, true).is_err());
+
+        // 2. Bad cairn_roots (non-canonical uppercase key + relative path)
+        for bad_roots in [
+            json!({ "OnixResearch/kiln": "/home/brittonr/git/OnixResearch/kiln" }),
+            json!({ "onixresearch/kiln": "relative/checkout" }),
+            json!({ "onixresearch/kiln": "/var/lib/../etc" }),
+            json!({ "bad-repo-no-slash": "/var/lib/kiln" }),
+        ] {
+            let mut bad_cfg = document();
+            set(&mut bad_cfg, "/cairn_roots", bad_roots);
+            let bytes = serde_json::to_vec(&bad_cfg).unwrap_or_else(|e| unreachable!("{e}"));
+            assert!(validate_config_bundle(&bytes, None, None, true).is_err());
+        }
+
+        let valid_cfg_bytes =
+            serde_json::to_vec(&document()).unwrap_or_else(|e| unreachable!("{e}"));
+
+        // 3. Bad inventory.json (malformed JSON, wrong schema, relative executable)
+        for bad_inv in [
+            "{not-json",
+            r#"{"schema":"wrong.v1","executable":"/bin/hc","session":"kiln","environment":{"home":"/h","path":"/bin"},"machines":[]}"#,
+            r#"{"schema":"kiln.fleet-inventory.v1","executable":"relative/hc","session":"kiln","environment":{"home":"/h","path":"/bin"},"machines":[]}"#,
+        ] {
+            assert!(
+                validate_config_bundle(&valid_cfg_bytes, Some(bad_inv), None, true).is_err(),
+                "expected bad inventory refusal for {bad_inv}"
+            );
+        }
+
+        // 4. Bad enrollment.json (malformed JSON, unknown field, invalid repo, bad actor)
+        for bad_enr in [
+            br#"{not-json"#.as_slice(),
+            br#"{"repositories":["OnixResearch/kiln"],"actors":["op"],"extra":1}"#.as_slice(),
+            br#"{"repositories":["not-a-repo"],"actors":["op"]}"#.as_slice(),
+            br#"{"repositories":["../evil"],"actors":["op"]}"#.as_slice(),
+            br#"{"repositories":["OnixResearch/kiln"],"actors":[""]}"#.as_slice(),
+            br#"{"repositories":["OnixResearch/kiln"],"actors":["bad actor"]}"#.as_slice(),
+        ] {
+            assert!(
+                validate_config_bundle(&valid_cfg_bytes, None, Some(bad_enr), true).is_err(),
+                "expected bad enrollment refusal"
+            );
+        }
+    }
+
+    #[test]
+    fn check_config_files_reads_bundle_without_requiring_runtime_state_dirs() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let cfg_path = dir.path().join("fleet.json");
+        let inv_path = dir.path().join("inventory.json");
+        let enr_path = dir.path().join("enrollment.json");
+
+        let mut cfg = document();
+        set(
+            &mut cfg,
+            "/cairn_roots",
+            json!({ "onixresearch/kiln": "/nonexistent/sandbox/kiln" }),
+        );
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_vec(&cfg).unwrap_or_else(|e| unreachable!("{e}")),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(&inv_path, valid_inventory_json()).unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(
+            &enr_path,
+            br#"{"repositories":["OnixResearch/kiln"],"actors":["britton-desktop"]}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+
+        let report = check_config_files(&cfg_path, Some(&inv_path), Some(&enr_path), true)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(report.ok);
+        assert_eq!(report.cairn_roots, 1);
+        assert_eq!(report.inventory_machines, Some(1));
+        assert_eq!(report.enrollment_repositories, Some(1));
+
+        // Missing explicit inventory file fails closed.
+        let missing = dir.path().join("missing-inventory.json");
+        assert!(check_config_files(&cfg_path, Some(&missing), None, true).is_err());
     }
 }

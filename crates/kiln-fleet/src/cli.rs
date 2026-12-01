@@ -21,7 +21,7 @@ pub const EXIT_USAGE: i32 = 2;
 
 pub const USAGE: &str = "usage:
   kiln-fleet run --config FILE [--console-url URL] [--legacy-sync] [--no-wal]
-  kiln-fleet check-config --config FILE
+  kiln-fleet check-config --config FILE [--inventory FILE] [--enrollment FILE] [--skip-path-existence]
   kiln-fleet mcp [--server URL] [--tool NAME]
   kiln-fleet claim --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N]
   kiln-fleet hold --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N] [--server URL] -- <command> [args...]
@@ -60,6 +60,14 @@ struct RunOptions {
     no_wal: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckConfigOptions {
+    config: PathBuf,
+    inventory: Option<PathBuf>,
+    enrollment: Option<PathBuf>,
+    skip_path_existence: bool,
+}
+
 #[derive(Debug, PartialEq)]
 struct ParsedRequest {
     server: Option<String>,
@@ -82,7 +90,7 @@ pub fn main_with(arguments: &[String]) -> i32 {
     }
     let outcome = match command.as_str() {
         "run" => parse_run_options(rest).map(|options| run(&options)),
-        "check-config" => flags(rest, &["--config"], &[]).map(|flags| check_config(&flags)),
+        "check-config" => parse_check_config_options(rest).map(|options| check_config(&options)),
         "mcp" => flags(rest, &[], &["--server", "--tool"]).and_then(|flags| mcp(&flags)),
         "claim" => flags(
             rest,
@@ -1034,6 +1042,38 @@ fn parse_run_options(arguments: &[String]) -> Result<RunOptions, Usage> {
     })
 }
 
+fn parse_check_config_options(arguments: &[String]) -> Result<CheckConfigOptions, Usage> {
+    let mut parsed = Flags::new();
+    let mut skip_path_existence = false;
+    let mut iterator = arguments.iter();
+    while let Some(arg) = iterator.next() {
+        match arg.as_str() {
+            "--skip-path-existence" => {
+                if skip_path_existence {
+                    return Err(Usage("--skip-path-existence is repeated".into()));
+                }
+                skip_path_existence = true;
+            }
+            "--config" | "--inventory" | "--enrollment" => {
+                let value = iterator
+                    .next()
+                    .ok_or_else(|| Usage(format!("{arg} needs a value")))?;
+                if parsed.insert(arg.clone(), value.clone()).is_some() {
+                    return Err(Usage(format!("{arg} is repeated")));
+                }
+            }
+            other => return Err(Usage(format!("unknown argument {other}"))),
+        }
+    }
+    let config = PathBuf::from(required(&parsed, "--config")?);
+    Ok(CheckConfigOptions {
+        config,
+        inventory: parsed.get("--inventory").map(PathBuf::from),
+        enrollment: parsed.get("--enrollment").map(PathBuf::from),
+        skip_path_existence,
+    })
+}
+
 const fn resolve_wal_mode(config_wal_mode: Option<bool>, no_wal: bool) -> bool {
     if no_wal {
         false
@@ -1857,24 +1897,25 @@ fn mcp(flags: &Flags) -> Result<i32, Usage> {
     })
 }
 
-fn check_config(flags: &Flags) -> i32 {
-    let path = PathBuf::from(flags.get("--config").cloned().unwrap_or_default());
-    match FleetConfig::load(&path) {
-        Ok(config) => {
-            println!(
-                "{}",
-                json!({
-                    "valid": true,
-                    "schema": config.schema,
-                    "machine": config.machine,
-                    "listen": config.listen,
-                    "dispatch": config.dispatch.enabled,
-                    "swarm": config.active_swarm().is_some(),
-                })
-            );
-            EXIT_OK
-        }
-        Err(error) => refused(&json!({ "valid": false, "error": error })),
+fn check_config(options: &CheckConfigOptions) -> i32 {
+    match crate::config::check_config_files(
+        &options.config,
+        options.inventory.as_deref(),
+        options.enrollment.as_deref(),
+        options.skip_path_existence,
+    ) {
+        Ok(report) => match serde_json::to_string(&report) {
+            Ok(encoded) => {
+                println!("{encoded}");
+                EXIT_OK
+            }
+            Err(error) => refused(&json!({
+                "ok": false,
+                "valid": false,
+                "error": format!("failed to serialize check-config report: {error}"),
+            })),
+        },
+        Err(error) => refused(&json!({ "ok": false, "valid": false, "error": error })),
     }
 }
 
@@ -2073,6 +2114,8 @@ mod tests {
             "config-reload",
             "scale-plan",
             "scale-apply",
+            "check-config",
+            "--skip-path-existence",
             "--legacy-sync",
             "--no-wal",
             "hosts.toml",
@@ -2903,5 +2946,130 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_check_config_options_and_validates_end_to_end() {
+        let parsed = parse_check_config_options(&args(&[
+            "--config",
+            "/etc/kiln/fleet.json",
+            "--inventory",
+            "/etc/kiln/inventory.json",
+            "--enrollment",
+            "/etc/kiln/enrollment.json",
+            "--skip-path-existence",
+        ]));
+        assert_eq!(
+            parsed,
+            Ok(CheckConfigOptions {
+                config: PathBuf::from("/etc/kiln/fleet.json"),
+                inventory: Some(PathBuf::from("/etc/kiln/inventory.json")),
+                enrollment: Some(PathBuf::from("/etc/kiln/enrollment.json")),
+                skip_path_existence: true,
+            })
+        );
+
+        let minimal = parse_check_config_options(&args(&["--config", "/etc/kiln/fleet.json"]));
+        assert_eq!(
+            minimal,
+            Ok(CheckConfigOptions {
+                config: PathBuf::from("/etc/kiln/fleet.json"),
+                inventory: None,
+                enrollment: None,
+                skip_path_existence: false,
+            })
+        );
+
+        // Negative parser cases
+        assert!(parse_check_config_options(&args(&[])).is_err());
+        assert!(parse_check_config_options(&args(&["--config"])).is_err());
+        assert!(
+            parse_check_config_options(&args(&[
+                "--config",
+                "/a.json",
+                "--skip-path-existence",
+                "--skip-path-existence",
+            ]))
+            .is_err()
+        );
+        assert!(parse_check_config_options(&args(&["--config", "/a.json", "--bogus"])).is_err());
+
+        // End-to-end main_with exit codes on temporary valid/invalid files
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let cfg_path = dir.path().join("fleet.json");
+        let inv_path = dir.path().join("inventory.json");
+        let enr_path = dir.path().join("enrollment.json");
+
+        let mut cfg = crate::config::tests_fixture_for_cli();
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert(
+                "cairn_roots".into(),
+                json!({ "onixresearch/kiln": "/nonexistent/sandbox/kiln" }),
+            );
+        }
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_vec(&cfg).unwrap_or_else(|e| unreachable!("{e}")),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(
+            &inv_path,
+            json!({
+                "schema": "kiln.fleet-inventory.v1",
+                "executable": "/run/current-system/sw/bin/hc",
+                "session": "kiln",
+                "environment": { "home": "/home/kiln", "path": "/run/current-system/sw/bin" },
+                "machines": [{
+                    "label": "britton-desktop",
+                    "worktree_root": "/home/kiln/worktrees",
+                    "repositories": { "OnixResearch/kiln": "/home/kiln/kiln" },
+                    "agents": [{ "kind": "omp", "slots": 1 }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        std::fs::write(
+            &enr_path,
+            br#"{"repositories":["OnixResearch/kiln"],"actors":["britton-desktop"]}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+
+        let cfg_s = cfg_path.to_string_lossy().into_owned();
+        let inv_s = inv_path.to_string_lossy().into_owned();
+        let enr_s = enr_path.to_string_lossy().into_owned();
+        assert_eq!(
+            main_with(&args(&[
+                "check-config",
+                "--config",
+                &cfg_s,
+                "--inventory",
+                &inv_s,
+                "--enrollment",
+                &enr_s,
+                "--skip-path-existence",
+            ])),
+            EXIT_OK
+        );
+
+        // Bad enrollment file returns EXIT_REFUSED (1)
+        let bad_enr = dir.path().join("bad-enrollment.json");
+        std::fs::write(&bad_enr, br#"{"repositories":["bad"],"actors":[]}"#)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        let bad_enr_s = bad_enr.to_string_lossy().into_owned();
+        assert_eq!(
+            main_with(&args(&[
+                "check-config",
+                "--config",
+                &cfg_s,
+                "--enrollment",
+                &bad_enr_s,
+                "--skip-path-existence",
+            ])),
+            EXIT_REFUSED
+        );
+
+        // Missing --config returns EXIT_USAGE (2)
+        assert_eq!(main_with(&args(&["check-config"])), EXIT_USAGE);
     }
 }

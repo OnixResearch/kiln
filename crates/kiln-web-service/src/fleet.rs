@@ -25,7 +25,6 @@ pub const MIN_FLEET_RESPONSE_BYTES: usize = 524_288;
 pub const MAX_FLEET_RESPONSE_BYTES: usize = 4_194_304;
 pub const MAX_MACHINE_LABEL_BYTES: usize = 63;
 pub const MAX_PANE_READ_LINES: u32 = 1_000;
-const MAX_PANE_ID_BYTES: usize = 64;
 
 /// Runtime-only console projection policy. It is deliberately outside the
 /// canonical service profile: adding an observation endpoint must not change
@@ -348,6 +347,7 @@ impl Client {
 // r[impl kiln.fleet.local_copy_census]
 // r[impl kiln.fleet.rpc_registry.proxy_parity]
 pub fn upstream_path(method: &str, target: &str) -> Option<String> {
+    use kiln_core::fleet::routes::FleetRpcId;
     use kiln_core::fleet::rpc_registry::{HttpMethod, WebProxyPolicy, lookup_rpc};
 
     let rest = target.strip_prefix("/api/fleet/")?;
@@ -369,95 +369,55 @@ pub fn upstream_path(method: &str, target: &str) -> Option<String> {
     };
     let v1_path = format!("/v1/{path}");
     let spec = lookup_rpc(http_method, &v1_path)?;
+    let route = FleetRpcId::from_spec_id(spec.id)?;
     match spec.web_proxy {
         WebProxyPolicy::Denied => return None,
         WebProxyPolicy::ExactPath => {}
         WebProxyPolicy::Parameterized => {
-            if !validate_rpc_path_params(spec.id, spec.path, &v1_path) {
+            if !validate_rpc_path_params(route, &v1_path) {
                 return None;
             }
         }
     }
-    if spec.id.starts_with("fleet.placement.guest_move.") {
+    if matches!(
+        route,
+        FleetRpcId::PlacementGuestMoveOverview
+            | FleetRpcId::PlacementGuestMovePlan
+            | FleetRpcId::PlacementGuestMoveSubmit
+            | FleetRpcId::PlacementGuestMoveStatus
+    ) {
         return crate::guest_move::upstream_path(method, target);
     }
-    let query_suffix = validate_rpc_query(spec.id, query)?;
+    let query_suffix = validate_rpc_query(route, query)?;
     Some(format!("{v1_path}{query_suffix}"))
 }
 
-fn is_hex_identity(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+fn validate_rpc_path_params(
+    route: kiln_core::fleet::routes::FleetRpcId,
+    concrete_path: &str,
+) -> bool {
+    route.validate_path_params(concrete_path)
 }
 
-fn validate_rpc_path_params(spec_id: &str, template_path: &str, concrete_path: &str) -> bool {
-    let mut template_segs = template_path.split('/');
-    let mut concrete_segs = concrete_path.split('/');
-    loop {
-        match (template_segs.next(), concrete_segs.next()) {
-            (Some(template_seg), Some(concrete_seg)) => {
-                if let Some(param_name) = template_seg
-                    .strip_prefix('{')
-                    .and_then(|rest| rest.strip_suffix('}'))
-                {
-                    let valid = match param_name {
-                        "name" => machine_label(concrete_seg),
-                        "pane" => pane_handle(concrete_seg),
-                        "id" => match spec_id {
-                            "fleet.finalizers.confirm"
-                            | "fleet.finalizers.force_clear"
-                            | "fleet.tokens.revoke"
-                            | "fleet.approvals.approve" => finalizer_attempt_id(concrete_seg),
-                            "fleet.claims.renew"
-                            | "fleet.claims.release"
-                            | "fleet.attempts.pane"
-                            | "fleet.attempts.prompt"
-                            | "fleet.attempts.interrupt"
-                            | "fleet.attempts.cancel"
-                            | "fleet.decisions.answer"
-                            | "fleet.placement.split.status"
-                            | "fleet.placement.move.status"
-                            | "fleet.placement.guest_move.status"
-                            | "fleet.swarms.get"
-                            | "fleet.swarms.board.read"
-                            | "fleet.swarms.graph"
-                            | "fleet.work.priority"
-                            | "fleet.work.reset_budget"
-                            | "fleet.work.promote_fleet"
-                            | "fleet.work.cancel" => is_hex_identity(concrete_seg),
-                            _ => false,
-                        },
-                        _ => false,
-                    };
-                    if !valid {
-                        return false;
-                    }
-                } else if template_seg != concrete_seg {
-                    return false;
-                }
-            }
-            (None, None) => return true,
-            _ => return false,
-        }
-    }
-}
+fn validate_rpc_query(
+    route: kiln_core::fleet::routes::FleetRpcId,
+    query: Option<&str>,
+) -> Option<String> {
+    use kiln_core::fleet::routes::QueryKind;
 
-fn validate_rpc_query(spec_id: &str, query: Option<&str>) -> Option<String> {
     let Some(raw) = query else {
         return Some(String::new());
     };
-    let validated = match spec_id {
-        "fleet.watch" => validated_watch_query(raw)?,
-        "fleet.machines.windows.capture" => validated_window_capture_query(raw)?,
-        "fleet.claims.list" => validated_claims_query(raw)?,
-        "fleet.attempts.pane" => validated_pane_query(raw)?,
-        "fleet.swarms.board.read" => validated_board_query(raw)?,
-        "fleet.swarms.graph" => validated_graph_query(raw)?,
-        "fleet.cairn.changes" => validated_cairn_changes_query(raw)?,
-        "fleet.cairn.detail" => validated_cairn_detail_query(raw)?,
-        _ => return None,
+    let validated = match route.query_kind() {
+        QueryKind::Watch => validated_watch_query(raw)?,
+        QueryKind::WindowCapture => validated_window_capture_query(raw)?,
+        QueryKind::ClaimsList => validated_claims_query(raw)?,
+        QueryKind::AttemptPane => validated_pane_query(raw)?,
+        QueryKind::SwarmBoard => validated_board_query(raw)?,
+        QueryKind::SwarmGraph => validated_graph_query(raw)?,
+        QueryKind::CairnChanges => validated_cairn_changes_query(raw)?,
+        QueryKind::CairnDetail => validated_cairn_detail_query(raw)?,
+        QueryKind::Version | QueryKind::None => return None,
     };
     Some(format!("?{validated}"))
 }
@@ -499,43 +459,6 @@ fn validated_watch_query(raw: &str) -> Option<String> {
         parts.push(format!("wait_ms={wait}"));
     }
     (!parts.is_empty()).then(|| parts.join("&"))
-}
-
-fn finalizer_attempt_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
-fn machine_label(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_MACHINE_LABEL_BYTES
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-}
-
-fn pane_handle(value: &str) -> bool {
-    if value.is_empty() || value.len() > MAX_PANE_ID_BYTES || value.starts_with('-') {
-        return false;
-    }
-    let is_legacy = value.split_once(":p").is_some_and(|(workspace, pane)| {
-        !workspace.is_empty()
-            && !workspace.contains(':')
-            && workspace
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
-            && !pane.is_empty()
-            && pane.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    });
-    let is_hc = value.bytes().all(|byte| byte.is_ascii_alphanumeric());
-    is_legacy || is_hc
 }
 
 fn validated_claims_query(raw: &str) -> Option<String> {
@@ -669,46 +592,18 @@ fn validated_board_query(raw: &str) -> Option<String> {
 
 fn validated_cairn_repo_param(value: &str) -> Option<String> {
     let decoded = value.replace("%2F", "/").replace("%2f", "/");
-    if decoded.is_empty() || decoded.len() > 128 || decoded.contains('%') || decoded.contains("..")
-    {
+    if decoded.contains('%') {
         return None;
     }
-    let (owner, repo) = decoded.split_once('/')?;
-    if repo.contains('/') {
-        return None;
-    }
-    let valid_seg = |seg: &str| {
-        !seg.is_empty()
-            && seg != "."
-            && seg != ".."
-            && !seg.starts_with('.')
-            && !seg.ends_with('.')
-            && seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    };
-    if !valid_seg(owner) || !valid_seg(repo) {
-        return None;
-    }
-    Some(format!(
-        "{}/{}",
-        owner.to_ascii_lowercase(),
-        repo.to_ascii_lowercase()
-    ))
+    kiln_core::fleet::wire_types::RepoSlug::parse(&decoded)
+        .ok()
+        .map(kiln_core::fleet::wire_types::RepoSlug::into_inner)
 }
 
 fn validated_cairn_change_param(value: &str) -> Option<&str> {
-    if value.is_empty() || value.len() > 96 || value.contains("..") {
-        return None;
-    }
-    let first_ok = value
-        .bytes()
-        .next()
-        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    let rest_ok = value
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    (first_ok && rest_ok).then_some(value)
+    kiln_core::fleet::wire_types::CairnChangeId::parse(value)
+        .ok()
+        .map(|_| value)
 }
 
 fn validated_cairn_changes_query(raw: &str) -> Option<String> {
@@ -1632,15 +1527,15 @@ mod tests {
     #[test]
     // r[verify kiln.fleet.rpc_registry.proxy_parity]
     fn upstream_path_delegates_to_fleet_rpc_registry_with_exact_parity() {
+        use kiln_core::fleet::routes::{FleetRpcId, IdParamKind};
         use kiln_core::fleet::rpc_registry::{FLEET_RPC_REGISTRY, WebProxyPolicy};
 
         for spec in FLEET_RPC_REGISTRY {
-            let id_sample = match spec.id {
-                "fleet.finalizers.confirm"
-                | "fleet.finalizers.force_clear"
-                | "fleet.tokens.revoke"
-                | "fleet.approvals.approve" => "att-1",
-                _ => ID,
+            let route = FleetRpcId::from_spec_id(spec.id)
+                .unwrap_or_else(|| unreachable!("every registry spec has a FleetRpcId variant"));
+            let id_sample = match route.id_param_kind() {
+                IdParamKind::FinalizerOrTokenId => "att-1",
+                IdParamKind::HexIdentity | IdParamKind::None => ID,
             };
             let concrete_v1 = spec
                 .path

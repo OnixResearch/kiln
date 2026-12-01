@@ -1522,4 +1522,230 @@ mod tests {
         assert!(ledger.find_current_by_identity(&ref_id).is_none());
         assert_eq!(ledger.superseded().len(), 1);
     }
+
+    // Compile-time invariants for WorkLedger admission bounds.
+    const _: () = {
+        assert!(!IMPLEMENTATION_WORK_SCHEMA.is_empty());
+        assert!(MAX_TITLE_BYTES > 0);
+        assert!(MAX_OUTCOME_BYTES >= MAX_TITLE_BYTES);
+        assert!(MAX_OBLIGATION_BYTES > 0);
+        assert!(MAX_ACCEPTANCE > 0);
+        assert!(MAX_DEPENDENCIES > 0);
+        assert!(MAX_PATHS > 0);
+        assert!(MAX_EFFECTS > 0);
+        assert!(MAX_ALIASES > 0);
+        assert!(MAX_ACTOR_BYTES > 0);
+        assert!(MAX_REPOSITORY_BYTES > 0);
+        assert!(MAX_PATH_BYTES > 0);
+        assert!(MAX_MINUTES_PER_ATTEMPT > 0);
+        assert!(MAX_MINUTES_PER_ATTEMPT <= 1_440);
+        assert!(MAX_ATTEMPTS_BOUND >= 1);
+        assert!(MAX_ATTEMPTS_BOUND <= 10);
+    };
+
+    #[test]
+    fn invariant_work_ledger_dedup_idempotence_and_revision_monotonicity() {
+        let env = enrollment();
+        let mut ledger = WorkLedger::default();
+
+        let kinds = [
+            (WorkSourceKind::GitHubIssue, "gh-101", 'a'),
+            (WorkSourceKind::CairnTask, "change/task:1", 'b'),
+            (WorkSourceKind::CairnArtifact, "change/proposal", 'c'),
+        ];
+
+        for (idx, (kind, native_id, digit)) in kinds.into_iter().enumerate() {
+            let mut item = work(vec![source(kind, native_id, digit)]);
+            item.revision = 5;
+            let key = item.canonical_key().unwrap_or_else(|_| unreachable!());
+            let initial_id = item.identity().unwrap_or_else(|_| unreachable!());
+
+            let admitted = ledger
+                .admit(&item, None, &env)
+                .unwrap_or_else(|_| unreachable!());
+            assert!(matches!(
+                admitted,
+                AdmissionDecision::Admitted { ref identity, .. } if identity == &initial_id
+            ));
+            let expected_active = idx + 1;
+            let superseded_before = ledger.superseded().len();
+
+            // 1. Re-admitting identical content at equal or strictly higher revisions is
+            //    strictly idempotent: returns Duplicate, adds zero active entries, adds zero superseded.
+            for rev in [5_u64, 6, 7, 42, 10_000] {
+                let mut replay = item.clone();
+                replay.revision = rev;
+                assert_eq!(
+                    ledger.admit(&replay, None, &env),
+                    Ok(AdmissionDecision::Duplicate {
+                        identity: initial_id.clone(),
+                    })
+                );
+                assert_eq!(ledger.current().count(), expected_active);
+                assert_eq!(ledger.superseded().len(), superseded_before);
+                assert_eq!(
+                    ledger.get(&key).and_then(|w| w.identity().ok()),
+                    Some(initial_id.clone())
+                );
+            }
+
+            // 2. Lower revision is always Stale (identical or changed content), never mutating state.
+            let snapshot = ledger.clone();
+            for stale_rev in [0_u64, 1, 4] {
+                let mut stale_same = item.clone();
+                stale_same.revision = stale_rev;
+                assert_eq!(
+                    ledger.admit(&stale_same, None, &env),
+                    Ok(AdmissionDecision::Stale {
+                        current: initial_id.clone(),
+                    })
+                );
+                let mut stale_changed = item.clone();
+                stale_changed.revision = stale_rev;
+                stale_changed.title = alloc::format!("stale change {stale_rev}");
+                assert_eq!(
+                    ledger.admit(&stale_changed, None, &env),
+                    Ok(AdmissionDecision::Stale {
+                        current: initial_id.clone(),
+                    })
+                );
+            }
+            assert_eq!(ledger, snapshot);
+
+            // 3. Equal revision with different content is refused as ambiguous and mutates nothing.
+            let mut ambiguous = item.clone();
+            ambiguous.title = "divergent title at same revision".to_string();
+            let err = ledger.admit(&ambiguous, None, &env);
+            assert!(err.is_err());
+            assert_eq!(ledger, snapshot);
+
+            // 4. Strictly higher revision with different content supersedes cleanly and advances
+            //    revision monotonically without creating duplicate active entries.
+            let mut prev_rev = ledger.get(&key).map(|w| w.revision).unwrap_or(0);
+            let mut prev_id = initial_id.clone();
+            for step in 1..=8_u64 {
+                let mut next = item.clone();
+                next.revision = prev_rev.saturating_add(step);
+                next.title = alloc::format!("evolved-{idx}-v{step}");
+                let next_id = next.identity().unwrap_or_else(|_| unreachable!());
+                assert_ne!(next_id, prev_id);
+
+                let decision = ledger
+                    .admit(&next, None, &env)
+                    .unwrap_or_else(|_| unreachable!());
+                assert_eq!(
+                    decision,
+                    AdmissionDecision::Superseded {
+                        previous: prev_id.clone(),
+                        identity: next_id.clone(),
+                    }
+                );
+                assert_eq!(ledger.current().count(), expected_active);
+                let retained = ledger.get(&key).unwrap_or_else(|| unreachable!());
+                let retained_rev = retained.revision;
+                assert!(retained_rev > prev_rev);
+                assert_eq!(retained_rev, next.revision);
+                assert_eq!(retained.identity().ok(), Some(next_id.clone()));
+
+                // Idempotence holds immediately after supersession as well.
+                let mut dup_higher = next.clone();
+                dup_higher.revision = next.revision.saturating_add(99);
+                assert_eq!(
+                    ledger.admit(&dup_higher, None, &env),
+                    Ok(AdmissionDecision::Duplicate {
+                        identity: next_id.clone(),
+                    })
+                );
+                assert_eq!(ledger.current().count(), expected_active);
+
+                prev_rev = retained_rev;
+                prev_id = next_id;
+            }
+        }
+    }
+
+    #[test]
+    fn invariant_retire_work_removes_exact_identity_without_affecting_sibling_repos() {
+        let repos = ["onix/alpha", "onix/beta", "onix/gamma", "onix/delta"];
+        let env = Enrollment {
+            repositories: repos.iter().map(|r| (*r).to_string()).collect(),
+            actors: BTreeSet::from(["operator".to_string()]),
+        };
+        let mut ledger = WorkLedger::default();
+        let mut items_by_repo: BTreeMap<&str, Vec<(ContentId, ImplementationWork)>> =
+            BTreeMap::new();
+
+        for (r_idx, repo) in repos.iter().enumerate() {
+            for (t_idx, kind) in [
+                WorkSourceKind::CairnTask,
+                WorkSourceKind::CairnArtifact,
+                WorkSourceKind::GitHubIssue,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let digit = char::from(b'1' + u8::try_from((r_idx * 3 + t_idx) % 9).unwrap_or(0));
+                let mut item = work(vec![source(
+                    kind,
+                    &alloc::format!("{repo}:task:{t_idx}"),
+                    digit,
+                )]);
+                item.repository = (*repo).to_string();
+                item.revision = u64::try_from(t_idx + 1).unwrap_or(1);
+                // Intentionally share identical title across sibling repos to prove isolation by exact identity.
+                item.title = alloc::format!("shared-title-{t_idx}");
+                let id = item.identity().unwrap_or_else(|_| unreachable!());
+                assert!(ledger.admit(&item, None, &env).is_ok());
+                items_by_repo.entry(*repo).or_default().push((id, item));
+            }
+        }
+        assert_eq!(ledger.current().count(), 12);
+
+        // Retire every entry of `onix/beta` (referencing only index 1) and verify
+        // `onix/alpha`, `onix/gamma`, `onix/delta` remain 100% untouched.
+        let beta_items = items_by_repo
+            .get("onix/beta")
+            .cloned()
+            .unwrap_or_else(|| unreachable!());
+        let referenced = beta_items
+            .get(1)
+            .map(|(id, w)| BTreeSet::from([(id.clone(), w.revision)]))
+            .unwrap_or_default();
+
+        for (target_id, expected_work) in &beta_items {
+            assert_eq!(
+                ledger.retire_work(target_id, &referenced),
+                Some(expected_work.clone())
+            );
+            assert!(ledger.find_current_by_identity(target_id).is_none());
+            // Re-retiring is a clean None no-op.
+            assert!(ledger.retire_work(target_id, &referenced).is_none());
+        }
+
+        // Only the 1 referenced beta item was preserved in superseded.
+        assert_eq!(ledger.superseded().len(), 1);
+        assert_eq!(ledger.current().count(), 9);
+
+        // Every item across all 3 sibling repos is completely intact.
+        for sibling in ["onix/alpha", "onix/gamma", "onix/delta"] {
+            for (id, expected) in items_by_repo.get(sibling).into_iter().flatten() {
+                assert_eq!(
+                    ledger.find_current_by_identity(id),
+                    Some(expected),
+                    "sibling repo {sibling} item was unexpectedly altered"
+                );
+            }
+        }
+
+        // Retiring missing cairn_task work for `onix/alpha` leaves `onix/gamma` and `onix/delta` untouched.
+        let retired_alpha =
+            ledger.retire_missing_cairn_work("ONIX/ALPHA", &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(retired_alpha.len(), 1);
+        assert_eq!(ledger.current().count(), 8);
+        for sibling in ["onix/gamma", "onix/delta"] {
+            for (id, expected) in items_by_repo.get(sibling).into_iter().flatten() {
+                assert_eq!(ledger.find_current_by_identity(id), Some(expected));
+            }
+        }
+    }
 }

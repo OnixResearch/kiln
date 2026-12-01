@@ -33,6 +33,7 @@ use kiln_fleet_core::remediation::{
     FailureSource, MAX_ERROR_SUMMARY_BYTES, MAX_REVISION_BYTES, RemediationAttemptRecord,
     RemediationFailureReport, RemediationPolicy, compute_failure_fingerprint, plan_remediation,
 };
+use kiln_fleet_core::routes::{FleetRpcId, QueryKind};
 use kiln_fleet_core::rpc_registry::{AccessTier, FleetRpcSpec, HttpMethod, lookup_rpc};
 use kiln_fleet_core::scheduling::{
     CordonState, DEFAULT_DRAIN_TIMEOUT_MS, FleetDisruptionBudget, MachineTaint,
@@ -42,6 +43,14 @@ use kiln_fleet_core::tokens::{
     TokenRole, create_pr_approval, decide_pr_approval, mint_api_token_record, verify_api_token,
 };
 use kiln_fleet_core::watch::{WatchError, WatchEvent};
+use kiln_fleet_core::wire_types::{
+    CairnArchiveRequest, CairnArtifactKind as WireCairnArtifactKind, CairnArtifactRequest,
+    CairnCreateRequest, CairnDependAction as WireCairnDependAction, CairnDependRequest,
+    CairnPromoteRequest, CairnValidateRequest, MergeTrainDequeueRequest, MergeTrainPauseRequest,
+    MergeTrainResumeRequest, ProjectEnrollRequest, ProjectMode as WireProjectMode,
+    ProjectRemoveRequest, WindowSendKeysRequest, WindowSendTextRequest, WorkAdmitRequest,
+    WorkCancelRequest, WorkPriorityRequest, WorkPromoteFleetRequest, WorkResetBudgetRequest,
+};
 use kiln_fleet_core::workload_identity::{
     UcanCapability, WorkloadTokenFormat, WorkloadTokenRequest,
 };
@@ -627,32 +636,6 @@ struct MergeTrainEnqueueBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MergeTrainDequeueBody {
-    pr_number: u64,
-    #[serde(default)]
-    actor: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MergeTrainPauseBody {
-    #[serde(default)]
-    actor: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MergeTrainResumeBody {
-    #[serde(default)]
-    actor: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct MergeTrainReorderBody {
     pr_number: u64,
     new_position: usize,
@@ -660,148 +643,26 @@ struct MergeTrainReorderBody {
     actor: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WindowSendBody {
-    text: String,
+const fn wire_project_mode(mode: WireProjectMode) -> ProjectMode {
+    match mode {
+        WireProjectMode::Observed => ProjectMode::Observed,
+        WireProjectMode::Dispatchable => ProjectMode::Dispatchable,
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WindowKeysBody {
-    keys: Vec<String>,
+const fn wire_cairn_artifact_kind(kind: WireCairnArtifactKind) -> CairnArtifactKind {
+    match kind {
+        WireCairnArtifactKind::Proposal => CairnArtifactKind::Proposal,
+        WireCairnArtifactKind::Design => CairnArtifactKind::Design,
+        WireCairnArtifactKind::Tasks => CairnArtifactKind::Tasks,
+    }
 }
 
-const fn default_operator_work_priority() -> u16 {
-    50
-}
-
-const fn default_operator_work_interactive() -> bool {
-    true
-}
-
-const fn default_operator_work_budget() -> u32 {
-    2
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkAdmitBody {
-    repository: String,
-    title: String,
-    requested_outcome: String,
-    #[serde(default = "default_operator_work_priority")]
-    priority: u16,
-    #[serde(default)]
-    permitted_paths: Vec<String>,
-    #[serde(default = "default_operator_work_interactive")]
-    interactive: bool,
-    #[serde(default = "default_operator_work_budget")]
-    budget_attempts: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkPriorityBody {
-    priority: u16,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkResetBudgetBody {
-    add_attempts: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkPromoteFleetBody {
-    interactive: bool,
-    #[serde(default)]
-    permitted_paths: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WorkCancelBody {
-    reason: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProjectEnrollBody {
-    repository: String,
-    #[serde(default)]
-    project: Option<String>,
-    #[serde(default)]
-    checkout: Option<PathBuf>,
-    mode: ProjectMode,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProjectRemoveBody {
-    repository: String,
-    #[serde(default)]
-    cancel_queued_work: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CairnCreateBody {
-    repository: String,
-    change_id: String,
-    request: String,
-    #[serde(default)]
-    domain: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CairnArtifactBody {
-    repository: String,
-    change_id: String,
-    artifact: CairnArtifactKind,
-    content: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CairnValidateBody {
-    repository: String,
-    change_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CairnDependBody {
-    repository: String,
-    change_id: String,
-    dependency: String,
-    action: CairnDependAction,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CairnPromoteBody {
-    repository: String,
-    change_id: String,
-    #[serde(default = "default_operator_work_priority")]
-    priority: u16,
-    #[serde(default = "default_operator_work_interactive")]
-    interactive: bool,
-    #[serde(default)]
-    permitted_paths: Vec<String>,
-    #[serde(default = "default_operator_work_budget")]
-    budget_attempts: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CairnArchiveBody {
-    repository: String,
-    change_id: String,
-    #[serde(default)]
-    reason: Option<String>,
+const fn wire_cairn_depend_action(action: WireCairnDependAction) -> CairnDependAction {
+    match action {
+        WireCairnDependAction::Add => CairnDependAction::Add,
+        WireCairnDependAction::Remove => CairnDependAction::Remove,
+    }
 }
 
 type Handled = Result<Response, Response>;
@@ -3104,15 +2965,15 @@ impl Service {
 
     fn admit_work(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
-        let parsed: WorkAdmitBody = parse_body(body)?;
+        let parsed: WorkAdmitRequest = parse_body(body)?;
         let spec = OperatorWorkSpec {
-            repository: parsed.repository,
+            repository: parsed.repository.into_inner(),
             title: parsed.title,
             requested_outcome: parsed.requested_outcome,
-            priority: parsed.priority,
+            priority: parsed.priority.as_u16(),
             permitted_paths: parsed.permitted_paths,
             interactive: parsed.interactive,
-            budget_attempts: parsed.budget_attempts,
+            budget_attempts: parsed.budget_attempts.get(),
         };
         let mut implementer = self.open("POST /v1/work/admit")?;
         let (work_id, decision, work) = implementer
@@ -3155,10 +3016,10 @@ impl Service {
     fn reprioritize_work(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
         let work_id = path_identity(id)?;
-        let parsed: WorkPriorityBody = parse_body(body)?;
+        let parsed: WorkPriorityRequest = parse_body(body)?;
         let mut implementer = self.open("POST /v1/work/{id}/priority")?;
         let out = implementer
-            .reprioritize_work(&work_id, parsed.priority, now_ms)
+            .reprioritize_work(&work_id, parsed.priority.as_u16(), now_ms)
             .map_err(|error| work_mutation_error(&error))?;
         Ok(Self::work_mutation_response(
             "api.work_reprioritized",
@@ -3170,10 +3031,10 @@ impl Service {
     fn reset_work_budget(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
         let work_id = path_identity(id)?;
-        let parsed: WorkResetBudgetBody = parse_body(body)?;
+        let parsed: WorkResetBudgetRequest = parse_body(body)?;
         let mut implementer = self.open("POST /v1/work/{id}/reset-budget")?;
         let out = implementer
-            .reset_work_budget(&work_id, parsed.add_attempts, now_ms)
+            .reset_work_budget(&work_id, parsed.add_attempts.get(), now_ms)
             .map_err(|error| work_mutation_error(&error))?;
         Ok(Self::work_mutation_response(
             "api.work_budget_reset",
@@ -3185,7 +3046,7 @@ impl Service {
     fn promote_work_fleet(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
         let work_id = path_identity(id)?;
-        let parsed: WorkPromoteFleetBody = parse_body(body)?;
+        let parsed: WorkPromoteFleetRequest = parse_body(body)?;
         let mut implementer = self.open("POST /v1/work/{id}/promote-fleet")?;
         let out = implementer
             .promote_work_fleet(&work_id, parsed.interactive, parsed.permitted_paths, now_ms)
@@ -3200,7 +3061,7 @@ impl Service {
     fn cancel_work(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
         let work_id = path_identity(id)?;
-        let parsed: WorkCancelBody = parse_body(body)?;
+        let parsed: WorkCancelRequest = parse_body(body)?;
         let mut implementer = self.open("POST /v1/work/{id}/cancel")?;
         let retired = implementer
             .cancel_work(&work_id, &parsed.reason, now_ms)
@@ -3779,7 +3640,7 @@ impl Service {
     ) -> Handled {
         let herdr =
             self.validate_window_control_target(actor, host, pane_id, request.query.as_deref())?;
-        let body: WindowSendBody = parse_body(&request.body)?;
+        let body: WindowSendTextRequest = parse_body(&request.body)?;
         if let Err(failure) = validate_window_text(&body.text) {
             return Err(Response::error(
                 400,
@@ -3813,7 +3674,7 @@ impl Service {
     ) -> Handled {
         let herdr =
             self.validate_window_control_target(actor, host, pane_id, request.query.as_deref())?;
-        let body: WindowKeysBody = parse_body(&request.body)?;
+        let body: WindowSendKeysRequest = parse_body(&request.body)?;
         if let Err(failure) = validate_window_keys(&body.keys) {
             return Err(Response::error(
                 400,
@@ -5218,7 +5079,7 @@ impl Service {
 
     fn merge_train_dequeue(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
-        let parsed: MergeTrainDequeueBody = parse_body(body)?;
+        let parsed: MergeTrainDequeueRequest = parse_body(body)?;
         let actor = validate_merge_train_actor(parsed.actor.as_deref())?;
         let reason = parsed
             .reason
@@ -5256,7 +5117,7 @@ impl Service {
 
     fn merge_train_pause(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
-        let parsed: MergeTrainPauseBody = parse_body(body)?;
+        let parsed: MergeTrainPauseRequest = parse_body(body)?;
         let actor = validate_merge_train_actor(parsed.actor.as_deref())?;
         let reason = parsed
             .reason
@@ -5292,7 +5153,7 @@ impl Service {
 
     fn merge_train_resume(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
-        let parsed: MergeTrainResumeBody = parse_body(body)?;
+        let parsed: MergeTrainResumeRequest = parse_body(body)?;
         let actor = validate_merge_train_actor(parsed.actor.as_deref())?;
         let command = MergeTrainCommand::Resume {
             actor: actor.clone(),
@@ -5361,14 +5222,15 @@ impl Service {
 
     fn enroll_project(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
-        let parsed: ProjectEnrollBody = parse_body(body)?;
+        let parsed: ProjectEnrollRequest = parse_body(body)?;
+        let checkout = parsed.checkout.as_deref().map(std::path::Path::new);
         let project = self
             .projects
             .enroll(
-                &parsed.repository,
+                parsed.repository.as_str(),
                 parsed.project.as_deref(),
-                parsed.checkout.as_deref(),
-                parsed.mode,
+                checkout,
+                wire_project_mode(parsed.mode),
                 now_ms,
             )
             .map_err(project_error_response)?;
@@ -5392,16 +5254,15 @@ impl Service {
 
     fn remove_project(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
-        let parsed: ProjectRemoveBody = parse_body(body)?;
+        let parsed: ProjectRemoveRequest = parse_body(body)?;
+        let canonical = parsed.repository.as_str();
         let mut cancelled_work: usize = 0;
         if parsed.cancel_queued_work {
-            let canonical = validate_repo_name(&parsed.repository)
-                .map_err(|msg| Response::error(400, "fleet_project_invalid", msg))?;
             let mut implementer = self.open("POST /v1/projects/remove")?;
             let ledger = implementer.work().map_err(|error| store_error(&error))?;
             let mut matching_ids = Vec::new();
             for work in ledger.current() {
-                if work.repository.eq_ignore_ascii_case(&canonical) {
+                if work.repository.eq_ignore_ascii_case(canonical) {
                     let work_id = work
                         .identity()
                         .map_err(|diag| store_error(&format!("{}: {}", diag.code, diag.message)))?;
@@ -5418,7 +5279,7 @@ impl Service {
         }
         let repository = self
             .projects
-            .remove(&parsed.repository)
+            .remove(canonical)
             .map_err(project_error_response)?;
         log::info(
             "api.project_removed",
@@ -5569,14 +5430,14 @@ impl Service {
 
     fn cairn_create(&self, machine: &str, body: &[u8]) -> Handled {
         self.operator_or_token(machine)?;
-        let parsed: CairnCreateBody = parse_body(body)?;
+        let parsed: CairnCreateRequest = parse_body(body)?;
         let project = self
             .projects
-            .get(&parsed.repository)
+            .get(parsed.repository.as_str())
             .map_err(project_error_response)?;
         let change = create_change(
             &project,
-            &parsed.change_id,
+            parsed.change_id.as_str(),
             &parsed.request,
             parsed.domain.as_deref(),
             self.config.cairn_executable.as_deref(),
@@ -5601,15 +5462,16 @@ impl Service {
 
     fn cairn_artifact(&self, machine: &str, body: &[u8]) -> Handled {
         self.operator_or_token(machine)?;
-        let parsed: CairnArtifactBody = parse_body(body)?;
+        let parsed: CairnArtifactRequest = parse_body(body)?;
+        let artifact = wire_cairn_artifact_kind(parsed.artifact);
         let project = self
             .projects
-            .get(&parsed.repository)
+            .get(parsed.repository.as_str())
             .map_err(project_error_response)?;
         let change = update_artifact(
             &project,
-            &parsed.change_id,
-            parsed.artifact,
+            parsed.change_id.as_str(),
+            artifact,
             &parsed.content,
         )
         .map_err(cairn_error_response)?;
@@ -5619,7 +5481,7 @@ impl Service {
                 "actor": machine,
                 "repository": project.repository,
                 "change_id": change.change_id,
-                "artifact": parsed.artifact,
+                "artifact": artifact,
                 "stage": change.stage,
             }),
         );
@@ -5634,14 +5496,14 @@ impl Service {
 
     fn cairn_validate(&self, machine: &str, body: &[u8]) -> Handled {
         self.operator_or_token(machine)?;
-        let parsed: CairnValidateBody = parse_body(body)?;
+        let parsed: CairnValidateRequest = parse_body(body)?;
         let project = self
             .projects
-            .get(&parsed.repository)
+            .get(parsed.repository.as_str())
             .map_err(project_error_response)?;
         let result = validate_change(
             &project,
-            &parsed.change_id,
+            parsed.change_id.as_str(),
             self.config.cairn_executable.as_deref(),
         )
         .map_err(cairn_error_response)?;
@@ -5650,16 +5512,16 @@ impl Service {
 
     fn cairn_depend(&self, machine: &str, body: &[u8]) -> Handled {
         self.operator_or_token(machine)?;
-        let parsed: CairnDependBody = parse_body(body)?;
+        let parsed: CairnDependRequest = parse_body(body)?;
         let project = self
             .projects
-            .get(&parsed.repository)
+            .get(parsed.repository.as_str())
             .map_err(project_error_response)?;
         let depends_on = update_dependency(
             &project,
-            &parsed.change_id,
-            &parsed.dependency,
-            parsed.action,
+            parsed.change_id.as_str(),
+            parsed.dependency.as_str(),
+            wire_cairn_depend_action(parsed.action),
         )
         .map_err(cairn_error_response)?;
         Ok(Response::new(
@@ -5674,10 +5536,10 @@ impl Service {
 
     fn cairn_promote(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
-        let parsed: CairnPromoteBody = parse_body(body)?;
+        let parsed: CairnPromoteRequest = parse_body(body)?;
         let project = self
             .projects
-            .get(&parsed.repository)
+            .get(parsed.repository.as_str())
             .map_err(project_error_response)?;
         if project.mode != ProjectMode::Dispatchable {
             return Err(Response::error(
@@ -5691,7 +5553,7 @@ impl Service {
         }
         let validation = validate_change(
             &project,
-            &parsed.change_id,
+            parsed.change_id.as_str(),
             self.config.cairn_executable.as_deref(),
         )
         .map_err(cairn_error_response)?;
@@ -5715,10 +5577,10 @@ impl Service {
             repository: project.repository.clone(),
             title,
             requested_outcome,
-            priority: parsed.priority,
+            priority: parsed.priority.as_u16(),
             permitted_paths: parsed.permitted_paths,
             interactive: parsed.interactive,
-            budget_attempts: parsed.budget_attempts,
+            budget_attempts: parsed.budget_attempts.get(),
         };
         let mut implementer = self.open("POST /v1/cairn/promote")?;
         let (work_id, _decision, work) = implementer
@@ -5751,20 +5613,20 @@ impl Service {
 
     fn cairn_archive(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
         self.operator_or_token(machine)?;
-        let parsed: CairnArchiveBody = parse_body(body)?;
+        let parsed: CairnArchiveRequest = parse_body(body)?;
         let project = self
             .projects
-            .get(&parsed.repository)
+            .get(parsed.repository.as_str())
             .map_err(project_error_response)?;
-        let archived_id =
-            archive_change(&project, &parsed.change_id, now_ms).map_err(cairn_error_response)?;
+        let archived_id = archive_change(&project, parsed.change_id.as_str(), now_ms)
+            .map_err(cairn_error_response)?;
         let reason = parsed
             .reason
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("cairn change archived");
-        let change_prefix = format!("cairn:{}", parsed.change_id);
+        let change_prefix = format!("cairn:{}", parsed.change_id.as_str());
         let mut implementer = self.open("POST /v1/cairn/archive")?;
         let ledger = implementer.work().map_err(|error| store_error(&error))?;
         let mut matching_ids = Vec::new();
@@ -5774,7 +5636,7 @@ impl Service {
                     || work
                         .aliases
                         .iter()
-                        .any(|alias| alias.native_id == parsed.change_id))
+                        .any(|alias| alias.native_id == parsed.change_id.as_str()))
             {
                 let work_id = work
                     .identity()
@@ -6453,17 +6315,20 @@ const CAIRN_DETAIL_QUERY_BOUNDS: &[QueryParamSpec] = &[
 /// Declarative query parameter bounds for one registered Fleet RPC identifier.
 #[must_use]
 pub fn rpc_query_bounds(rpc_id: &str) -> &'static [QueryParamSpec] {
-    match rpc_id {
-        "fleet.watch" => WATCH_QUERY_BOUNDS,
-        "fleet.version" => VERSION_QUERY_BOUNDS,
-        "fleet.claims.list" => CLAIMS_QUERY_BOUNDS,
-        "fleet.attempts.pane" => PANE_QUERY_BOUNDS,
-        "fleet.machines.windows.capture" => WINDOW_CAPTURE_QUERY_BOUNDS,
-        "fleet.swarms.board.read" => SWARM_BOARD_QUERY_BOUNDS,
-        "fleet.swarms.graph" => SWARM_GRAPH_QUERY_BOUNDS,
-        "fleet.cairn.changes" => CAIRN_CHANGES_QUERY_BOUNDS,
-        "fleet.cairn.detail" => CAIRN_DETAIL_QUERY_BOUNDS,
-        _ => &[],
+    let Some(route) = FleetRpcId::from_spec_id(rpc_id) else {
+        return &[];
+    };
+    match route.query_kind() {
+        QueryKind::Watch => WATCH_QUERY_BOUNDS,
+        QueryKind::Version => VERSION_QUERY_BOUNDS,
+        QueryKind::ClaimsList => CLAIMS_QUERY_BOUNDS,
+        QueryKind::AttemptPane => PANE_QUERY_BOUNDS,
+        QueryKind::WindowCapture => WINDOW_CAPTURE_QUERY_BOUNDS,
+        QueryKind::SwarmBoard => SWARM_BOARD_QUERY_BOUNDS,
+        QueryKind::SwarmGraph => SWARM_GRAPH_QUERY_BOUNDS,
+        QueryKind::CairnChanges => CAIRN_CHANGES_QUERY_BOUNDS,
+        QueryKind::CairnDetail => CAIRN_DETAIL_QUERY_BOUNDS,
+        QueryKind::None => &[],
     }
 }
 

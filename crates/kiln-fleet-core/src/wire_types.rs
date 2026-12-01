@@ -1,0 +1,1562 @@
+//! Shared `#![no_std]` + `alloc` typed wire DTOs and bounded parse-don't-validate
+//! newtypes for the Fleet `/v1/*` HTTP/JSON API.
+//!
+//! Both the `kiln-fleet` server and external clients (such as `kiln-cockpit-gui`
+//! and `kiln-web-service`) compile against these exact types so wire schemas,
+//! numeric/string bounds, and field omissions (such as never serializing raw
+//! `terminal_title`) are enforced at compile time rather than drifted at runtime.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+use core::num::NonZeroU8;
+use core::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Default operator work priority (`1..=255`).
+pub const DEFAULT_OPERATOR_WORK_PRIORITY: u8 = 50;
+/// Default operator attempt budget (`1..=10`).
+pub const DEFAULT_OPERATOR_ATTEMPT_BUDGET: u32 = 2;
+
+const fn default_true() -> bool {
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Bounded parse-don't-validate newtypes
+// ---------------------------------------------------------------------------
+
+/// Bounded work queue priority (`1..=255`), backed by [`NonZeroU8`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct WorkPriority(NonZeroU8);
+
+impl WorkPriority {
+    /// Minimum valid work priority.
+    pub const MIN: u8 = 1;
+    /// Maximum valid work priority.
+    pub const MAX: u8 = 255;
+
+    /// Construct a validated [`WorkPriority`] from a `u8` (`1..=255`).
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `value == 0`.
+    pub fn new(value: u8) -> Result<Self, String> {
+        NonZeroU8::new(value)
+            .map(Self)
+            .ok_or_else(|| format!("work priority must be within {}..={}", Self::MIN, Self::MAX))
+    }
+
+    /// Construct a validated [`WorkPriority`] from a `u16` (`1..=255`).
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `value` is outside `1..=255`.
+    pub fn from_u16(value: u16) -> Result<Self, String> {
+        let byte = u8::try_from(value).map_err(|_| {
+            format!(
+                "work priority {value} must be within {}..={}",
+                Self::MIN,
+                Self::MAX
+            )
+        })?;
+        Self::new(byte)
+    }
+
+    /// Parse a decimal string into a validated [`WorkPriority`] (`1..=255`).
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` is not an integer within `1..=255`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let parsed = raw.trim().parse::<u16>().map_err(|_| {
+            format!(
+                "work priority must be an integer within {}..={}",
+                Self::MIN,
+                Self::MAX
+            )
+        })?;
+        Self::from_u16(parsed)
+    }
+
+    /// Construct from a [`NonZeroU8`] without runtime failure.
+    #[must_use]
+    pub const fn from_non_zero(value: NonZeroU8) -> Self {
+        Self(value)
+    }
+
+    /// Default priority (`50`) for operator-admitted work items.
+    #[must_use]
+    pub const fn default_operator() -> Self {
+        match NonZeroU8::new(DEFAULT_OPERATOR_WORK_PRIORITY) {
+            Some(value) => Self(value),
+            None => Self(NonZeroU8::MIN),
+        }
+    }
+
+    /// Underlying priority value (`1..=255`).
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0.get()
+    }
+
+    /// Underlying priority value widened to `u16`.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self.0.get() as u16
+    }
+
+    /// Underlying [`NonZeroU8`].
+    #[must_use]
+    pub const fn into_non_zero(self) -> NonZeroU8 {
+        self.0
+    }
+}
+
+impl Default for WorkPriority {
+    fn default() -> Self {
+        Self::default_operator()
+    }
+}
+
+impl fmt::Display for WorkPriority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl FromStr for WorkPriority {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<u8> for WorkPriority {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<u16> for WorkPriority {
+    type Error = String;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        Self::from_u16(value)
+    }
+}
+
+impl Serialize for WorkPriority {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.0.get())
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkPriority {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u64::deserialize(deserializer)?;
+        let narrow = u16::try_from(raw).map_err(|_| {
+            serde::de::Error::custom(format!(
+                "work priority {raw} must be within {}..={}",
+                Self::MIN,
+                Self::MAX
+            ))
+        })?;
+        Self::from_u16(narrow).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Bounded attempt budget (`1..=10`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct AttemptBudget(u32);
+
+impl AttemptBudget {
+    /// Minimum valid attempt budget.
+    pub const MIN: u32 = 1;
+    /// Maximum valid attempt budget.
+    pub const MAX: u32 = 10;
+
+    /// Construct a validated [`AttemptBudget`] (`1..=10`).
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `value` is outside `1..=10`.
+    pub fn new(value: u32) -> Result<Self, String> {
+        if (Self::MIN..=Self::MAX).contains(&value) {
+            Ok(Self(value))
+        } else {
+            Err(format!(
+                "attempt budget {value} must be within {}..={}",
+                Self::MIN,
+                Self::MAX
+            ))
+        }
+    }
+
+    /// Parse a decimal string into a validated [`AttemptBudget`] (`1..=10`).
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` is not an integer within `1..=10`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let parsed = raw.trim().parse::<u32>().map_err(|_| {
+            format!(
+                "attempt budget must be an integer within {}..={}",
+                Self::MIN,
+                Self::MAX
+            )
+        })?;
+        Self::new(parsed)
+    }
+
+    /// Default attempt budget (`2`) for operator-admitted work items.
+    #[must_use]
+    pub const fn default_operator() -> Self {
+        Self(DEFAULT_OPERATOR_ATTEMPT_BUDGET)
+    }
+
+    /// Underlying attempt count (`1..=10`).
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for AttemptBudget {
+    fn default() -> Self {
+        Self::default_operator()
+    }
+}
+
+impl fmt::Display for AttemptBudget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl FromStr for AttemptBudget {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<u32> for AttemptBudget {
+    type Error = String;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl Serialize for AttemptBudget {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for AttemptBudget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u32::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Canonical lowercase `owner/repo` repository identifier.
+///
+/// Rejects empty strings, `..`, backslashes, whitespace, control characters,
+/// leading/trailing dots on either segment, multi-slash paths, and lengths
+/// exceeding [`RepoSlug::MAX_BYTES`] (`128`).
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct RepoSlug(String);
+
+impl RepoSlug {
+    /// Maximum byte length of a canonical repository slug.
+    pub const MAX_BYTES: usize = 128;
+
+    /// Validate and canonicalize `raw` into a lowercase `owner/repo` [`RepoSlug`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` violates repository slug constraints.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() || raw.len() > Self::MAX_BYTES {
+            return Err(format!("repository must be 1..={} bytes", Self::MAX_BYTES));
+        }
+        if raw
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace() || byte == b'\\')
+            || raw.chars().any(char::is_control)
+        {
+            return Err(
+                "repository must not contain whitespace, backslashes, or control characters"
+                    .to_string(),
+            );
+        }
+        if raw.contains("..") {
+            return Err("repository must not contain `..`".to_string());
+        }
+        let Some((owner, repo)) = raw.split_once('/') else {
+            return Err("repository must be formatted as `owner/repo`".to_string());
+        };
+        if repo.contains('/') {
+            return Err("repository must contain exactly one `/`".to_string());
+        }
+        if !is_valid_repo_segment(owner) || !is_valid_repo_segment(repo) {
+            return Err(
+                "repository owner and name must be non-empty ASCII segments `[a-z0-9._-]` without leading/trailing `.`"
+                    .to_string(),
+            );
+        }
+        Ok(Self(format!(
+            "{}/{}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        )))
+    }
+
+    /// Construct a validated [`RepoSlug`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` violates repository slug constraints.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, String> {
+        Self::parse(raw.as_ref())
+    }
+
+    /// Canonical lowercase `owner/repo` string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume this slug and return the owned canonical `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+fn is_valid_repo_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('.')
+        && !segment.ends_with('.')
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+impl AsRef<str> for RepoSlug {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for RepoSlug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for RepoSlug {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for RepoSlug {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for RepoSlug {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated Cairn change identifier: `[a-z0-9][a-z0-9-]{0,95}`.
+///
+/// Rejects path separators (`/`, `\`), `..`, uppercase ASCII, control
+/// characters, whitespace, and lengths exceeding [`CairnChangeId::MAX_BYTES`].
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct CairnChangeId(String);
+
+impl CairnChangeId {
+    /// Maximum byte length of a Cairn change identifier.
+    pub const MAX_BYTES: usize = 96;
+
+    /// Validate `raw` as a [`CairnChangeId`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` does not match `[a-z0-9][a-z0-9-]{0,95}`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() || raw.len() > Self::MAX_BYTES {
+            return Err(format!("change_id must be 1..={} bytes", Self::MAX_BYTES));
+        }
+        if raw.contains("..") || raw.contains('/') || raw.contains('\\') {
+            return Err("change_id must not contain path separators or `..`".to_string());
+        }
+        let first_ok = raw
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+        let rest_ok = raw
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        if !first_ok || !rest_ok {
+            return Err("change_id must match `[a-z0-9][a-z0-9-]{0,95}`".to_string());
+        }
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Construct a validated [`CairnChangeId`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` does not match `[a-z0-9][a-z0-9-]{0,95}`.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, String> {
+        Self::parse(raw.as_ref())
+    }
+
+    /// Validated identifier string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume this identifier and return the owned `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for CairnChangeId {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for CairnChangeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for CairnChangeId {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for CairnChangeId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for CairnChangeId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated native terminal pane handle: legacy `w1:p1` or `hc` ASCII
+/// alphanumeric handle (e.g. `t2p`).
+///
+/// Rejects leading `-`, `/`, `\`, `..`, whitespace, control characters, and
+/// lengths exceeding [`PaneHandle::MAX_BYTES`] (`128`).
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct PaneHandle(String);
+
+impl PaneHandle {
+    /// Maximum byte length of a pane handle.
+    pub const MAX_BYTES: usize = 128;
+
+    /// Validate `raw` as a [`PaneHandle`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` is not a valid legacy or `hc` pane handle.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() || raw.len() > Self::MAX_BYTES {
+            return Err(format!("pane handle must be 1..={} bytes", Self::MAX_BYTES));
+        }
+        if raw.starts_with('-')
+            || raw.contains('/')
+            || raw.contains('\\')
+            || raw.contains("..")
+            || raw
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        {
+            return Err(
+                "pane handle must not start with `-` or contain path separators, `..`, whitespace, or control characters"
+                    .to_string(),
+            );
+        }
+        let is_legacy = raw.split_once(":p").is_some_and(|(workspace, pane)| {
+            !workspace.is_empty()
+                && !workspace.contains(':')
+                && workspace
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                && !pane.is_empty()
+                && pane.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        });
+        let is_hc = raw.bytes().all(|byte| byte.is_ascii_alphanumeric());
+        if !is_legacy && !is_hc {
+            return Err(
+                "pane handle must be legacy `<workspace>:p<id>` or ASCII alphanumeric `hc` handle"
+                    .to_string(),
+            );
+        }
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Construct a validated [`PaneHandle`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` is not a valid pane handle.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, String> {
+        Self::parse(raw.as_ref())
+    }
+
+    /// Validated handle string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume this handle and return the owned `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for PaneHandle {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for PaneHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for PaneHandle {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for PaneHandle {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for PaneHandle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated lowercase fleet machine label: `[a-z0-9][a-z0-9-]{0,62}`.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct MachineLabel(String);
+
+impl MachineLabel {
+    /// Maximum byte length of a DNS/Tailscale-compatible machine label.
+    pub const MAX_BYTES: usize = 63;
+
+    /// Validate `raw` as a [`MachineLabel`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` does not match `[a-z0-9][a-z0-9-]{0,62}`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.is_empty() || raw.len() > Self::MAX_BYTES {
+            return Err(format!(
+                "machine label must be 1..={} bytes",
+                Self::MAX_BYTES
+            ));
+        }
+        let first_ok = raw
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+        let rest_ok = raw
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        if !first_ok || !rest_ok {
+            return Err("machine label must match `[a-z0-9][a-z0-9-]{0,62}`".to_string());
+        }
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Construct a validated [`MachineLabel`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` does not match `[a-z0-9][a-z0-9-]{0,62}`.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, String> {
+        Self::parse(raw.as_ref())
+    }
+
+    /// Validated label string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume this label and return the owned `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for MachineLabel {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for MachineLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for MachineLabel {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for MachineLabel {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for MachineLabel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated 64-character lowercase ASCII hexadecimal identity (BLAKE3 digest).
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct HexIdentity(String);
+
+impl HexIdentity {
+    /// Exact ASCII hex length of a BLAKE3 content identity.
+    pub const LEN: usize = 64;
+
+    /// Validate `raw` as a 64-character lowercase hexadecimal [`HexIdentity`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` is not exact 64-char lowercase hex.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.len() != Self::LEN
+            || !raw
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(format!(
+                "identity must be exactly {} lowercase hexadecimal characters",
+                Self::LEN
+            ));
+        }
+        Ok(Self(raw.to_string()))
+    }
+
+    /// Construct a validated [`HexIdentity`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `raw` is not exact 64-char lowercase hex.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, String> {
+        Self::parse(raw.as_ref())
+    }
+
+    /// Validated 64-character lowercase hex slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume this identity and return the owned `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for HexIdentity {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for HexIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for HexIdentity {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for HexIdentity {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for HexIdentity {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared typed wire DTOs
+// ---------------------------------------------------------------------------
+
+/// Scrollback position and viewport height for one Herdr pane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WirePaneScroll {
+    pub offset_from_bottom: u32,
+    pub max_offset_from_bottom: u32,
+    pub viewport_rows: u16,
+}
+
+/// Public wire representation of one Herdr terminal pane.
+///
+/// Deliberately omits raw `terminal_title` (exposing only
+/// `terminal_title_stripped`), making accidental private-title serialization
+/// impossible at compile time.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WireHerdrPane {
+    pub pane_id: String,
+    #[serde(default)]
+    pub workspace_id: String,
+    #[serde(default)]
+    pub tab_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, alias = "label", skip_serializing_if = "Option::is_none")]
+    pub pane_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_title_stripped: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll: Option<WirePaneScroll>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+}
+
+/// Coarse lifecycle classification for an attempt on the wire.
+///
+/// Prevents UI and API code from treating terminal or unrecognized attempts as
+/// active live work.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum AttemptLifecycleState {
+    Active,
+    Terminal,
+    #[default]
+    Unknown,
+}
+
+impl AttemptLifecycleState {
+    /// Classify a wire `state` / `phase` string from `/v1/attempts`.
+    #[must_use]
+    pub fn from_wire_state(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active" | "claimed" | "executing" | "candidate_produced" | "verifying" => Self::Active,
+            "terminal" | "verified" | "blocked" | "failed" | "cancelled" | "superseded" => {
+                Self::Terminal
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Returns `true` strictly for live non-terminal attempts.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    /// Returns `true` strictly for finished terminal attempts.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Terminal)
+    }
+
+    /// Canonical wire label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Terminal => "terminal",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl Serialize for AttemptLifecycleState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AttemptLifecycleState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_wire_state(&raw))
+    }
+}
+
+// --- Work queue requests ---
+
+/// Request payload for `POST /v1/work/admit`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkAdmitRequest {
+    pub repository: RepoSlug,
+    pub title: String,
+    pub requested_outcome: String,
+    #[serde(default = "WorkPriority::default_operator")]
+    pub priority: WorkPriority,
+    #[serde(default)]
+    pub permitted_paths: Vec<String>,
+    #[serde(default = "default_true")]
+    pub interactive: bool,
+    #[serde(default = "AttemptBudget::default_operator")]
+    pub budget_attempts: AttemptBudget,
+}
+
+/// Request payload for `POST /v1/work/{id}/priority`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkPriorityRequest {
+    pub priority: WorkPriority,
+}
+
+/// Request payload for `POST /v1/work/{id}/reset-budget`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkResetBudgetRequest {
+    pub add_attempts: AttemptBudget,
+}
+
+/// Request payload for `POST /v1/work/{id}/promote-fleet`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkPromoteFleetRequest {
+    pub interactive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permitted_paths: Option<Vec<String>>,
+}
+
+/// Request payload for `POST /v1/work/{id}/cancel`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkCancelRequest {
+    pub reason: String,
+}
+
+// --- Dynamic Projects DTOs ---
+
+/// Operational mode of an enrolled project in `kiln-fleet`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectMode {
+    Observed,
+    Dispatchable,
+}
+
+/// Origin of a project entry in the merged registry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSource {
+    Static,
+    Dynamic,
+}
+
+/// Effective project record returned by `GET /v1/projects` and `POST /v1/projects/enroll`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProjectRecordDto {
+    pub repository: String,
+    pub project: String,
+    #[serde(default)]
+    pub checkout: Option<String>,
+    pub mode: ProjectMode,
+    pub source: ProjectSource,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub cairn_detected: bool,
+    #[serde(default)]
+    pub added_at_ms: u64,
+}
+
+/// Request payload for `POST /v1/projects/enroll`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectEnrollRequest {
+    pub repository: RepoSlug,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<String>,
+    pub mode: ProjectMode,
+}
+
+/// Request payload for `POST /v1/projects/remove`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectRemoveRequest {
+    pub repository: RepoSlug,
+    #[serde(default)]
+    pub cancel_queued_work: bool,
+}
+
+// --- Cairn lifecycle DTOs ---
+
+/// Editable markdown artifact inside a Cairn change directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CairnArtifactKind {
+    Proposal,
+    Design,
+    Tasks,
+}
+
+impl CairnArtifactKind {
+    /// Canonical relative filename inside `.cairn/changes/<change_id>/`.
+    #[must_use]
+    pub const fn filename(self) -> &'static str {
+        match self {
+            Self::Proposal => "proposal.md",
+            Self::Design => "design.md",
+            Self::Tasks => "tasks.md",
+        }
+    }
+}
+
+/// Dependency mutation operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CairnDependAction {
+    Add,
+    Remove,
+}
+
+/// Lifecycle stage of a Cairn change package.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CairnStage {
+    Proposal,
+    Design,
+    Tasks,
+    Ready,
+    Archived,
+}
+
+/// Summary row returned by `GET /v1/cairn/changes` and mutation endpoints.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CairnChangeSummaryDto {
+    pub repository: String,
+    pub change_id: String,
+    pub stage: CairnStage,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub has_proposal: bool,
+    #[serde(default)]
+    pub has_design: bool,
+    #[serde(default)]
+    pub has_tasks: bool,
+    #[serde(default)]
+    pub task_done: u32,
+    #[serde(default)]
+    pub task_total: u32,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub updated_ms: u64,
+}
+
+/// One parsed markdown checklist item from `tasks.md`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CairnTaskItemDto {
+    pub index: usize,
+    pub done: bool,
+    pub text: String,
+}
+
+/// Full change inspection payload returned by `GET /v1/cairn/detail`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CairnChangeDetailDto {
+    pub repository: String,
+    pub change_id: String,
+    pub stage: CairnStage,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub proposal: String,
+    #[serde(default)]
+    pub design: String,
+    #[serde(default)]
+    pub tasks: String,
+    #[serde(default)]
+    pub task_items: Vec<CairnTaskItemDto>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub specs: Vec<String>,
+}
+
+/// Gate validation result returned by `POST /v1/cairn/validate`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CairnValidationResultDto {
+    pub repository: String,
+    pub change_id: String,
+    pub passed: bool,
+    pub stage: CairnStage,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub task_done: u32,
+    #[serde(default)]
+    pub task_total: u32,
+}
+
+/// Request payload for `POST /v1/cairn/create`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CairnCreateRequest {
+    pub repository: RepoSlug,
+    pub change_id: CairnChangeId,
+    pub request: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+}
+
+/// Request payload for `POST /v1/cairn/artifact`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CairnArtifactRequest {
+    pub repository: RepoSlug,
+    pub change_id: CairnChangeId,
+    pub artifact: CairnArtifactKind,
+    pub content: String,
+}
+
+/// Request payload for `POST /v1/cairn/validate`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CairnValidateRequest {
+    pub repository: RepoSlug,
+    pub change_id: CairnChangeId,
+}
+
+/// Request payload for `POST /v1/cairn/depend`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CairnDependRequest {
+    pub repository: RepoSlug,
+    pub change_id: CairnChangeId,
+    pub dependency: CairnChangeId,
+    pub action: CairnDependAction,
+}
+
+/// Request payload for `POST /v1/cairn/promote`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CairnPromoteRequest {
+    pub repository: RepoSlug,
+    pub change_id: CairnChangeId,
+    #[serde(default = "WorkPriority::default_operator")]
+    pub priority: WorkPriority,
+    #[serde(default = "default_true")]
+    pub interactive: bool,
+    #[serde(default)]
+    pub permitted_paths: Vec<String>,
+    #[serde(default = "AttemptBudget::default_operator")]
+    pub budget_attempts: AttemptBudget,
+}
+
+/// Request payload for `POST /v1/cairn/archive`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CairnArchiveRequest {
+    pub repository: RepoSlug,
+    pub change_id: CairnChangeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+// --- Merge Train DTOs ---
+
+/// Request payload for `POST /v1/merge-train/pause`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeTrainPauseRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Request payload for `POST /v1/merge-train/resume`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeTrainResumeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+/// Request payload for `POST /v1/merge-train/dequeue`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeTrainDequeueRequest {
+    pub pr_number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Cumulative merge train counters returned inside [`MergeTrainStatusDto`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainMetricsDto {
+    pub enqueued_total: u64,
+    pub landed_total: u64,
+    pub auto_dequeued_sync_total: u64,
+    pub mechanical_autofix_total: u64,
+    pub logic_kickback_total: u64,
+    pub batch_ci_runs_total: u64,
+    pub bisect_ejected_total: u64,
+    pub interacting_pair_ejected_total: u64,
+    pub target_drift_invalidations_total: u64,
+    pub total_wait_ms: u64,
+    pub conflict_iterations_total: u64,
+}
+
+/// One admitted pull request waiting in or being tested by the merge train.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MergeTrainEntryDto {
+    pub pr_number: u64,
+    pub repository: String,
+    pub target_branch: String,
+    pub head_sha: String,
+    #[serde(default)]
+    pub change_id: Option<String>,
+    pub author: String,
+    #[serde(default)]
+    pub reviewed: bool,
+    #[serde(default)]
+    pub last_green_ms: u64,
+    #[serde(default)]
+    pub enqueued_at_ms: u64,
+}
+
+/// One queued merge-train entry paired with its 1-based FIFO position.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MergeTrainQueuedEntryDto {
+    pub position: usize,
+    pub entry: MergeTrainEntryDto,
+}
+
+/// Read-only status summary snapshot returned by `GET /v1/merge-train/status`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainStatusDto {
+    pub schema_version: u16,
+    pub repository: Option<String>,
+    pub target_branch: String,
+    pub target_base_sha: Option<String>,
+    pub paused: bool,
+    pub paused_by: Option<String>,
+    pub paused_reason: Option<String>,
+    pub paused_at_ms: Option<u64>,
+    pub active_batch: Option<serde_json::Value>,
+    pub bisect: Option<serde_json::Value>,
+    pub queue: Vec<MergeTrainQueuedEntryDto>,
+    pub metrics: MergeTrainMetricsDto,
+}
+
+// --- Window control requests ---
+
+/// Request payload for `POST /v1/machines/{name}/windows/{pane}/send`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowSendTextRequest {
+    pub text: String,
+}
+
+/// Request payload for `POST /v1/machines/{name}/windows/{pane}/keys`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowSendKeysRequest {
+    pub keys: Vec<String>,
+}
+
+const _: () = {
+    assert!(WorkPriority::MIN == 1);
+    assert!(WorkPriority::MAX == 255);
+    assert!(WorkPriority::default_operator().get() == DEFAULT_OPERATOR_WORK_PRIORITY);
+    assert!(AttemptBudget::MIN == 1);
+    assert!(AttemptBudget::MAX == 10);
+    assert!(AttemptBudget::default_operator().get() == DEFAULT_OPERATOR_ATTEMPT_BUDGET);
+    assert!(RepoSlug::MAX_BYTES == 128);
+    assert!(CairnChangeId::MAX_BYTES == 96);
+    assert!(PaneHandle::MAX_BYTES == 128);
+    assert!(MachineLabel::MAX_BYTES == 63);
+    assert!(HexIdentity::LEN == 64);
+};
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    #[test]
+    fn work_priority_validates_bounds_and_deserialization() {
+        assert_eq!(WorkPriority::new(1).map(WorkPriority::get), Ok(1));
+        assert_eq!(WorkPriority::new(255).map(WorkPriority::get), Ok(255));
+        assert!(WorkPriority::new(0).is_err());
+        assert!(WorkPriority::from_u16(0).is_err());
+        assert!(WorkPriority::from_u16(256).is_err());
+        assert_eq!(WorkPriority::parse("42").map(WorkPriority::get), Ok(42));
+        assert!(WorkPriority::parse("0").is_err());
+        assert!(WorkPriority::parse("256").is_err());
+        assert!(WorkPriority::parse("abc").is_err());
+
+        let parsed: Result<WorkPriority, _> = serde_json::from_str("90");
+        assert_eq!(parsed.map(WorkPriority::get).ok(), Some(90));
+        assert!(serde_json::from_str::<WorkPriority>("0").is_err());
+        assert!(serde_json::from_str::<WorkPriority>("256").is_err());
+        assert!(serde_json::from_str::<WorkPriority>("-1").is_err());
+    }
+
+    #[test]
+    fn attempt_budget_validates_bounds_and_deserialization() {
+        assert_eq!(AttemptBudget::new(1).map(AttemptBudget::get), Ok(1));
+        assert_eq!(AttemptBudget::new(10).map(AttemptBudget::get), Ok(10));
+        assert!(AttemptBudget::new(0).is_err());
+        assert!(AttemptBudget::new(11).is_err());
+        assert_eq!(AttemptBudget::parse("3").map(AttemptBudget::get), Ok(3));
+        assert!(AttemptBudget::parse("0").is_err());
+        assert!(AttemptBudget::parse("11").is_err());
+
+        let parsed: Result<AttemptBudget, _> = serde_json::from_str("5");
+        assert_eq!(parsed.map(AttemptBudget::get).ok(), Some(5));
+        assert!(serde_json::from_str::<AttemptBudget>("0").is_err());
+        assert!(serde_json::from_str::<AttemptBudget>("11").is_err());
+        assert!(serde_json::from_str::<AttemptBudget>("-2").is_err());
+    }
+
+    #[test]
+    fn repo_slug_canonicalizes_and_rejects_malformed() {
+        let slug = RepoSlug::parse("OnixResearch/Kiln");
+        assert_eq!(slug.as_ref().map(RepoSlug::as_str), Ok("onixresearch/kiln"));
+        assert_eq!(
+            RepoSlug::parse("onix/my.repo_1-a")
+                .as_ref()
+                .map(RepoSlug::as_str),
+            Ok("onix/my.repo_1-a")
+        );
+
+        let oversized = format!("owner/{}", "a".repeat(RepoSlug::MAX_BYTES));
+        for bad in [
+            "",
+            "no-slash",
+            "a/b/c",
+            "../escape",
+            "owner/..repo",
+            ".hidden/repo",
+            "owner/.hidden",
+            "owner/repo.",
+            "owner/re po",
+            "owner/re\npo",
+            "owner\\repo",
+            "owner/\0repo",
+            oversized.as_str(),
+        ] {
+            assert!(
+                RepoSlug::parse(bad).is_err(),
+                "expected reject for `{bad:?}`"
+            );
+            let json = serde_json::to_string(bad).unwrap_or_default();
+            assert!(
+                serde_json::from_str::<RepoSlug>(&json).is_err(),
+                "expected serde reject for `{bad:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn cairn_change_id_rejects_traversal_uppercase_and_control() {
+        assert_eq!(
+            CairnChangeId::parse("add-router-2")
+                .as_ref()
+                .map(CairnChangeId::as_str),
+            Ok("add-router-2")
+        );
+        let max_valid = "a".repeat(CairnChangeId::MAX_BYTES);
+        assert!(CairnChangeId::parse(&max_valid).is_ok());
+        let too_long = "a".repeat(CairnChangeId::MAX_BYTES + 1);
+        for bad in [
+            "",
+            "-leading-dash",
+            "BadUpper",
+            "a/b",
+            "a\\b",
+            "..",
+            "a..b",
+            "a_b",
+            "a b",
+            "a\nb",
+            "a\0b",
+            too_long.as_str(),
+        ] {
+            assert!(
+                CairnChangeId::parse(bad).is_err(),
+                "expected reject for `{bad:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn pane_handle_accepts_legacy_and_hc_and_rejects_unsafe() {
+        assert_eq!(
+            PaneHandle::parse("w1:p1").as_ref().map(PaneHandle::as_str),
+            Ok("w1:p1")
+        );
+        assert_eq!(
+            PaneHandle::parse("ws_01-a:p99")
+                .as_ref()
+                .map(PaneHandle::as_str),
+            Ok("ws_01-a:p99")
+        );
+        assert_eq!(
+            PaneHandle::parse("t2p").as_ref().map(PaneHandle::as_str),
+            Ok("t2p")
+        );
+        let too_long = "t".repeat(PaneHandle::MAX_BYTES + 1);
+        for bad in [
+            "",
+            "-help",
+            "--flag",
+            "w1/p1",
+            "w1\\p1",
+            "w1..p1",
+            "w1:p",
+            ":p1",
+            "w1:p1:p2",
+            "t2 p",
+            "t2\np",
+            "t2\0p",
+            too_long.as_str(),
+        ] {
+            assert!(
+                PaneHandle::parse(bad).is_err(),
+                "expected reject for `{bad:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn machine_label_and_hex_identity_validate_strictly() {
+        assert_eq!(
+            MachineLabel::parse("britton-desktop")
+                .as_ref()
+                .map(MachineLabel::as_str),
+            Ok("britton-desktop")
+        );
+        assert_eq!(
+            MachineLabel::parse("aspen3")
+                .as_ref()
+                .map(MachineLabel::as_str),
+            Ok("aspen3")
+        );
+        let too_long = "a".repeat(MachineLabel::MAX_BYTES + 1);
+        for bad in ["", "-bad", "Aspen3", "a_b", "a/b", "a.b", too_long.as_str()] {
+            assert!(
+                MachineLabel::parse(bad).is_err(),
+                "expected reject for `{bad:?}`"
+            );
+        }
+
+        let valid_hex = "0123456789abcdef".repeat(4);
+        assert_eq!(
+            HexIdentity::parse(&valid_hex)
+                .as_ref()
+                .map(HexIdentity::as_str),
+            Ok(valid_hex.as_str())
+        );
+        let upper_hex = "0123456789ABCDEF".repeat(4);
+        let short_hex = "a".repeat(63);
+        let long_hex = "a".repeat(65);
+        for bad in [
+            "",
+            upper_hex.as_str(),
+            short_hex.as_str(),
+            long_hex.as_str(),
+            "g".repeat(64).as_str(),
+        ] {
+            assert!(
+                HexIdentity::parse(bad).is_err(),
+                "expected reject for `{bad:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn wire_herdr_pane_never_serializes_raw_terminal_title() {
+        let raw_json = r#"{
+            "pane_id": "t2p",
+            "workspace_id": "ws-1",
+            "tab_id": "tab-1",
+            "agent_status": "working",
+            "label": "build",
+            "terminal_title": "SECRET RAW TITLE",
+            "terminal_title_stripped": "safe title",
+            "scroll": { "offset_from_bottom": 4, "max_offset_from_bottom": 100, "viewport_rows": 40 }
+        }"#;
+        let pane: WireHerdrPane = match serde_json::from_str(raw_json) {
+            Ok(v) => v,
+            Err(err) => {
+                assert_eq!(err.to_string(), "");
+                return;
+            }
+        };
+        assert_eq!(pane.pane_id, "t2p");
+        assert_eq!(pane.pane_label.as_deref(), Some("build"));
+        assert_eq!(pane.terminal_title_stripped.as_deref(), Some("safe title"));
+
+        let serialized = serde_json::to_string(&pane).unwrap_or_default();
+        assert!(!serialized.contains("SECRET RAW TITLE"));
+        assert!(!serialized.contains("\"terminal_title\""));
+        assert!(serialized.contains("\"terminal_title_stripped\""));
+    }
+
+    #[test]
+    fn attempt_lifecycle_state_distinguishes_active_terminal_unknown() {
+        for active in [
+            "active",
+            "claimed",
+            "executing",
+            "candidate_produced",
+            "verifying",
+        ] {
+            let state = AttemptLifecycleState::from_wire_state(active);
+            assert_eq!(state, AttemptLifecycleState::Active);
+            assert!(state.is_active());
+            assert!(!state.is_terminal());
+        }
+        for terminal in [
+            "terminal",
+            "verified",
+            "blocked",
+            "failed",
+            "cancelled",
+            "superseded",
+        ] {
+            let state = AttemptLifecycleState::from_wire_state(terminal);
+            assert_eq!(state, AttemptLifecycleState::Terminal);
+            assert!(!state.is_active());
+            assert!(state.is_terminal());
+        }
+        for unknown in ["", "mystery", "unknown"] {
+            let state = AttemptLifecycleState::from_wire_state(unknown);
+            assert_eq!(state, AttemptLifecycleState::Unknown);
+            assert!(!state.is_active());
+            assert!(!state.is_terminal());
+        }
+    }
+
+    #[test]
+    fn request_dtos_roundtrip_and_enforce_newtype_invariants() {
+        let admit: Result<WorkAdmitRequest, _> = serde_json::from_str(
+            r#"{
+                "repository": "Onix/Kiln",
+                "title": "Fix bug",
+                "requested_outcome": "Bug fixed"
+            }"#,
+        );
+        assert!(admit.is_ok());
+        if let Ok(req) = admit {
+            assert_eq!(req.repository.as_str(), "onix/kiln");
+            assert_eq!(req.priority.get(), DEFAULT_OPERATOR_WORK_PRIORITY);
+            assert_eq!(req.budget_attempts.get(), DEFAULT_OPERATOR_ATTEMPT_BUDGET);
+            assert!(req.interactive);
+            assert_eq!(req.permitted_paths, Vec::<String>::new());
+        }
+
+        // Priority 0 and 256 fail deserialization before core logic runs.
+        assert!(serde_json::from_str::<WorkPriorityRequest>(r#"{"priority": 0}"#).is_err());
+        assert!(serde_json::from_str::<WorkPriorityRequest>(r#"{"priority": 256}"#).is_err());
+        assert!(serde_json::from_str::<WorkResetBudgetRequest>(r#"{"add_attempts": 0}"#).is_err());
+        assert!(serde_json::from_str::<WorkResetBudgetRequest>(r#"{"add_attempts": 11}"#).is_err());
+        assert!(
+            serde_json::from_str::<CairnValidateRequest>(
+                r#"{"repository": "onix/kiln", "change_id": "../bad"}"#
+            )
+            .is_err()
+        );
+
+        let keys = WindowSendKeysRequest {
+            keys: vec!["ctrl+c".to_string()],
+        };
+        let encoded = serde_json::to_string(&keys).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<WindowSendKeysRequest>(&encoded).ok(),
+            Some(keys)
+        );
+    }
+}
