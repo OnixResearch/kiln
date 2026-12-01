@@ -4684,6 +4684,40 @@ fn render_cockpit_page(
     )
 }
 
+fn fetch_fleet_json(fleet: Option<&crate::fleet::Client>, path: &str) -> Option<serde_json::Value> {
+    fleet.and_then(|client| {
+        client
+            .call("GET", path, None)
+            .ok()
+            .filter(|reply| (200..300).contains(&reply.status))
+            .and_then(|reply| serde_json::from_slice(&reply.body).ok())
+    })
+}
+
+fn fetch_cairn_projects_json(fleet: Option<&crate::fleet::Client>) -> Option<serde_json::Value> {
+    let client = fleet?;
+    let reply = client.call("GET", "/v1/cairn/projects", None).ok()?;
+    if (200..300).contains(&reply.status) {
+        return serde_json::from_slice(&reply.body).ok();
+    }
+    if reply.status == 404 {
+        let projects_val = fetch_fleet_json(Some(client), "/v1/projects")?;
+        let changes_val = fetch_fleet_json(Some(client), "/v1/cairn/changes");
+        let projects = projects_val
+            .get("projects")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        let changes = changes_val
+            .and_then(|v| v.get("changes").cloned())
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        return Some(serde_json::json!({
+            "projects": projects,
+            "changes": changes,
+        }));
+    }
+    None
+}
+
 fn render_cockpit_page_with_modules(
     context: &Context<'_>,
     modules: &crate::cockpit::CockpitModules,
@@ -4691,13 +4725,7 @@ fn render_cockpit_page_with_modules(
     egglog_result: Option<&str>,
 ) -> ApiResponse {
     // Fast path: fetch the unified `/v1/snapshot` in ONE round-trip.
-    let snapshot: Option<serde_json::Value> = context.fleet.and_then(|client| {
-        client
-            .call("GET", "/v1/snapshot", None)
-            .ok()
-            .filter(|reply| (200..300).contains(&reply.status))
-            .and_then(|reply| serde_json::from_slice(&reply.body).ok())
-    });
+    let snapshot = fetch_fleet_json(context.fleet, "/v1/snapshot");
     let (machines, claims, drift, finalizers, head_rv) = if let Some(snap) = snapshot {
         let head_rv = snap
             .get("head_rv")
@@ -4711,29 +4739,21 @@ fn render_cockpit_page_with_modules(
             head_rv,
         )
     } else {
-        let machines = context.fleet.and_then(|client| {
-            client
-                .call("GET", "/v1/machines", None)
-                .ok()
-                .filter(|reply| (200..300).contains(&reply.status))
-                .and_then(|reply| serde_json::from_slice(&reply.body).ok())
-        });
-        let claims = context.fleet.and_then(|client| {
-            client
-                .call("GET", "/v1/claims", None)
-                .ok()
-                .filter(|reply| (200..300).contains(&reply.status))
-                .and_then(|reply| serde_json::from_slice(&reply.body).ok())
-        });
+        let machines = fetch_fleet_json(context.fleet, "/v1/machines");
+        let claims = fetch_fleet_json(context.fleet, "/v1/claims");
         (machines, claims, None, None, 0)
     };
-    let dispatch = context.fleet.and_then(|client| {
-        client
-            .call("GET", "/v1/dispatch/status", None)
-            .ok()
-            .filter(|reply| (200..300).contains(&reply.status))
-            .and_then(|reply| serde_json::from_slice(&reply.body).ok())
-    });
+    let dispatch = fetch_fleet_json(context.fleet, "/v1/dispatch/status");
+    let slurm = if modules.is_enabled(crate::cockpit::CockpitModule::Slurm) {
+        fetch_fleet_json(context.fleet, "/v1/slurm/status")
+    } else {
+        None
+    };
+    let cairn = if modules.is_enabled(crate::cockpit::CockpitModule::Cairn) {
+        fetch_cairn_projects_json(context.fleet)
+    } else {
+        None
+    };
     let run_count = context
         .engine
         .lock()
@@ -4746,6 +4766,8 @@ fn render_cockpit_page_with_modules(
         dispatch.as_ref(),
         drift.as_ref(),
         finalizers.as_ref(),
+        slurm.as_ref(),
+        cairn.as_ref(),
         head_rv,
         run_count,
         notice,

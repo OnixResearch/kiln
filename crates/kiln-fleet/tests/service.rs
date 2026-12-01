@@ -4589,6 +4589,278 @@ fn merge_train_refuses_unauth_readonly_main_target_missing_actor_and_bad_reorder
 }
 
 #[test]
+fn merge_train_enqueue_touched_paths_persists_and_rolls_back_invalid_paths() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    write_enrollment(directory.path())?;
+    let document = config(directory.path(), &FAKE_TAILSCALE);
+    let cfg = FleetConfig::from_json(&serde_json::to_vec(&document)?)?;
+    let mut service = Service::new(cfg)?;
+    service.clock = || 200_000;
+
+    let remote_ip: IpAddr = "203.0.113.42".parse()?;
+    let admin_auth = mint_token(&service, "merge-admin", "merge-admin", "admin")?;
+    let ro_auth = mint_token(&service, "merge-ro", "merge-ro", "read_only")?;
+
+    // Valid enqueue with unsorted duplicate touched_paths persists sorted deduplicated paths.
+    let enq_ok = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/enqueue",
+            Some(json!({
+                "pr_number": 301,
+                "repository": "OnixResearch/kiln",
+                "target_branch": "dev",
+                "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "author": "alice",
+                "actor": "operator:alice",
+                "reviewed": true,
+                "last_green_ms": 195_000,
+                "touched_paths": [
+                    "crates/kiln-fleet/src/merge_train.rs",
+                    "crates/kiln-fleet/src/api.rs",
+                    "crates/kiln-fleet/src/api.rs"
+                ]
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(enq_ok.status, 200, "{}", enq_ok.body);
+    assert_eq!(
+        enq_ok.body.pointer("/outcome/queue_position"),
+        Some(&json!(1))
+    );
+    assert_eq!(
+        enq_ok.body.pointer("/status/queue/0/entry/touched_paths"),
+        Some(&json!([
+            "crates/kiln-fleet/src/api.rs",
+            "crates/kiln-fleet/src/merge_train.rs"
+        ]))
+    );
+
+    // Invalid path traversal rolls back the whole SQLite transaction so PR #302 is NOT enqueued.
+    let enq_bad = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/enqueue",
+            Some(json!({
+                "pr_number": 302,
+                "repository": "OnixResearch/kiln",
+                "target_branch": "dev",
+                "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "author": "bob",
+                "actor": "operator:bob",
+                "reviewed": true,
+                "last_green_ms": 196_000,
+                "touched_paths": ["crates/ok.rs", "../etc/passwd"]
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(enq_bad.status, 400, "{}", enq_bad.body);
+    assert_eq!(
+        enq_bad.body.get("code"),
+        Some(&json!("merge_train_invalid_input"))
+    );
+
+    let status = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/merge-train/status", None, Some(&ro_auth)),
+    );
+    assert_eq!(status.status, 200, "{}", status.body);
+    assert_eq!(
+        status
+            .body
+            .pointer("/queue")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        status.body.pointer("/queue/0/entry/pr_number"),
+        Some(&json!(301))
+    );
+    assert_eq!(
+        status.body.pointer("/queue/0/entry/touched_paths"),
+        Some(&json!([
+            "crates/kiln-fleet/src/api.rs",
+            "crates/kiln-fleet/src/merge_train.rs"
+        ]))
+    );
+    assert_eq!(
+        status.body.pointer("/metrics/enqueued_total"),
+        Some(&json!(1))
+    );
+
+    Ok(())
+}
+
+#[test]
+fn merge_train_event_hooks_invoke_matching_and_skip_filtered_events() -> TestResult {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir()?;
+    write_enrollment(directory.path())?;
+
+    let paused_payload = directory.path().join("paused-payload.json");
+    let paused_meta = directory.path().join("paused-meta.txt");
+    let enqueued_payload = directory.path().join("enqueued-payload.json");
+    let enqueued_meta = directory.path().join("enqueued-meta.txt");
+    let disabled_marker = directory.path().join("disabled-ran.txt");
+
+    let write_hook_script = |name: &str,
+                             payload_path: &Path,
+                             meta_path: &Path|
+     -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let script_path = directory.path().join(name);
+        let body = format!(
+            "#!/bin/sh\nset -eu\ntmp_payload='{}.tmp'\ncat > \"$tmp_payload\"\nmv \"$tmp_payload\" '{}'\ntmp_meta='{}.tmp'\nprintf '%s|%s|%s|%s|%s\\n' \"$KILN_MERGE_TRAIN_HOOK_ID\" \"$KILN_MERGE_TRAIN_EVENT_KIND\" \"$KILN_MERGE_TRAIN_REPO\" \"$KILN_MERGE_TRAIN_TARGET\" \"$*\" > \"$tmp_meta\"\nmv \"$tmp_meta\" '{}'\n",
+            payload_path.display(),
+            payload_path.display(),
+            meta_path.display(),
+            meta_path.display(),
+        );
+        fs::write(&script_path, body)?;
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))?;
+        Ok(script_path)
+    };
+
+    let paused_exec = write_hook_script("hook-paused.sh", &paused_payload, &paused_meta)?;
+    let enqueued_exec = write_hook_script("hook-enqueued.sh", &enqueued_payload, &enqueued_meta)?;
+    let disabled_exec = directory.path().join("hook-disabled.sh");
+    fs::write(
+        &disabled_exec,
+        format!("#!/bin/sh\necho ran > '{}'\n", disabled_marker.display()),
+    )?;
+    fs::set_permissions(&disabled_exec, fs::Permissions::from_mode(0o755))?;
+
+    let mut document = config(directory.path(), &FAKE_TAILSCALE);
+    if let Some(obj) = document.as_object_mut() {
+        obj.insert(
+            "merge_train_hooks".to_owned(),
+            json!([
+                {
+                    "id": "on-paused",
+                    "events": ["paused"],
+                    "executable": paused_exec,
+                    "args": ["--mode", "pause"],
+                    "timeout_ms": 5_000,
+                    "enabled": true
+                },
+                {
+                    "id": "on-enqueued",
+                    "events": ["enqueued"],
+                    "executable": enqueued_exec,
+                    "args": ["--mode", "enqueue"],
+                    "timeout_ms": 5_000
+                },
+                {
+                    "id": "off-hook",
+                    "executable": disabled_exec,
+                    "enabled": false
+                }
+            ]),
+        );
+    }
+
+    let cfg = FleetConfig::from_json(&serde_json::to_vec(&document)?)?;
+    let mut service = Service::new(cfg)?;
+    service.clock = || 300_000;
+
+    let remote_ip: IpAddr = "203.0.113.42".parse()?;
+    let admin_auth = mint_token(&service, "hook-admin", "hook-admin", "admin")?;
+
+    // 1. Enqueue triggers ONLY `on-enqueued`, NOT `on-paused` or `off-hook`.
+    let enq = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/enqueue",
+            Some(json!({
+                "pr_number": 401,
+                "repository": "OnixResearch/kiln",
+                "target_branch": "dev",
+                "head_sha": "dddddddddddddddddddddddddddddddddddddddd",
+                "author": "alice",
+                "actor": "operator:alice",
+                "reviewed": true,
+                "last_green_ms": 295_000
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(enq.status, 200, "{}", enq.body);
+
+    let wait_for_file = |path: &Path| -> Result<String, Box<dyn std::error::Error>> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if path.exists() {
+                return Ok(fs::read_to_string(path)?);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        Err(format!("timed out waiting for hook output {}", path.display()).into())
+    };
+
+    let enq_meta_text = wait_for_file(&enqueued_meta)?;
+    assert_eq!(
+        enq_meta_text.trim(),
+        "on-enqueued|enqueued|OnixResearch/kiln|dev|--mode enqueue"
+    );
+    let enq_event: Value = serde_json::from_str(&fs::read_to_string(&enqueued_payload)?)?;
+    assert_eq!(enq_event.get("kind"), Some(&json!("enqueued")));
+    assert_eq!(
+        enq_event.get("repository"),
+        Some(&json!("OnixResearch/kiln"))
+    );
+    assert_eq!(enq_event.get("target_branch"), Some(&json!("dev")));
+    assert_eq!(enq_event.get("pr_numbers"), Some(&json!([401])));
+    assert_eq!(enq_event.get("actor"), Some(&json!("operator:alice")));
+
+    // Filtered-out pause hook must not have executed on Enqueued.
+    assert!(
+        !paused_meta.exists(),
+        "filtered-out paused hook should not run"
+    );
+    assert!(!disabled_marker.exists(), "disabled hook should not run");
+
+    // 2. Pause triggers ONLY `on-paused`, with `KILN_MERGE_TRAIN_EVENT_KIND=paused`.
+    let paused = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/pause",
+            Some(json!({
+                "actor": "operator:britton",
+                "reason": "cut release"
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(paused.status, 200, "{}", paused.body);
+
+    let pause_meta_text = wait_for_file(&paused_meta)?;
+    assert_eq!(
+        pause_meta_text.trim(),
+        "on-paused|paused|OnixResearch/kiln|dev|--mode pause"
+    );
+    let pause_event: Value = serde_json::from_str(&fs::read_to_string(&paused_payload)?)?;
+    assert_eq!(pause_event.get("kind"), Some(&json!("paused")));
+    assert_eq!(
+        pause_event.get("repository"),
+        Some(&json!("OnixResearch/kiln"))
+    );
+    assert_eq!(pause_event.get("target_branch"), Some(&json!("dev")));
+    assert_eq!(pause_event.get("actor"), Some(&json!("operator:britton")));
+    assert_eq!(pause_event.get("details"), Some(&json!("cut release")));
+    assert!(!disabled_marker.exists(), "disabled hook should not run");
+
+    Ok(())
+}
+
+#[test]
 fn hc_window_send_keys_and_interrupt_support_operator_and_admin_tokens_and_reject_invalid_inputs()
 -> TestResult {
     let fixture = fixture()?;

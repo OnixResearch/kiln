@@ -24,6 +24,7 @@ use kiln_fleet_core::{
 };
 use kiln_impl_core::swarm::from_address;
 use kiln_impl_core::{Enrollment, MAX_ACTOR_BYTES};
+use kiln_review_core::merge_train::MergeTrainEventKind;
 use serde::{Deserialize, Serialize};
 
 pub const FLEET_CONFIG_SCHEMA: &str = "kiln.fleet.v1";
@@ -65,6 +66,11 @@ pub const MAX_HC_CONNECTION_ENV_VARS: usize = 16;
 pub const MAX_HC_CONNECTION_ENV_KEY_BYTES: usize = 64;
 pub const MAX_HC_CONNECTION_ENV_VALUE_BYTES: usize = 1_024;
 pub const MAX_HERDR_MACHINE_ALIAS_BYTES: usize = 128;
+pub const MAX_MERGE_TRAIN_HOOKS: usize = 16;
+pub const MAX_MERGE_TRAIN_HOOK_ID_BYTES: usize = 64;
+pub const MAX_MERGE_TRAIN_HOOK_ARGS: usize = 32;
+pub const DEFAULT_MERGE_TRAIN_HOOK_TIMEOUT_MS: u64 = 10_000;
+pub const MAX_MERGE_TRAIN_HOOK_TIMEOUT_MS: u64 = 60_000;
 /// Environment variable naming the unified `kiln-web-service` Factory Control Plane base URL.
 pub const CONSOLE_URL_ENVIRONMENT: &str = "KILN_CONSOLE_URL";
 /// Placeholders substituted as whole arguments in `verify_argv`/`publish_argv`.
@@ -163,9 +169,82 @@ pub struct FleetConfig {
     /// Optional static per-user `hc` terminal connections keyed by connection ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub user_hc_connections: BTreeMap<String, UserHcConnectionConfig>,
+    /// Optional provider-neutral merge-train event hooks invoked on state mutations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_train_hooks: Vec<MergeTrainHookConfig>,
     /// Source file path populated by [`FleetConfig::load`] for live disk reloads.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
+}
+
+/// Declarative operator configuration for one provider-neutral merge-train event hook (`kiln.fleet.v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeTrainHookConfig {
+    pub id: String,
+    /// Event kinds that trigger this hook; empty matches all merge-train events.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub events: BTreeSet<MergeTrainEventKind>,
+    /// Clean absolute executable path invoked with explicit `argv` (never `sh -c`).
+    pub executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default = "default_hook_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl MergeTrainHookConfig {
+    /// Returns `true` when this hook is enabled and subscribes to `kind` (empty set = all events).
+    #[must_use]
+    pub fn matches(&self, kind: MergeTrainEventKind) -> bool {
+        self.enabled && (self.events.is_empty() || self.events.contains(&kind))
+    }
+
+    /// Validate hook identifier, executable path, arguments, and timeout bounds.
+    ///
+    /// # Errors
+    /// Returns the first violated constraint.
+    pub fn validate(&self) -> Result<(), String> {
+        if !valid_merge_train_hook_id(&self.id) {
+            return Err(format!(
+                "merge_train_hooks id {:?} must be 1..={MAX_MERGE_TRAIN_HOOK_ID_BYTES} ASCII [a-zA-Z0-9._-] characters",
+                self.id
+            ));
+        }
+        let exec_field = format!("merge_train_hooks.{}.executable", self.id);
+        absolute(&self.executable, &exec_field)?;
+        if self
+            .executable
+            .to_string_lossy()
+            .chars()
+            .any(char::is_control)
+        {
+            return Err(format!("{exec_field} must not contain control characters"));
+        }
+        if self.args.len() > MAX_MERGE_TRAIN_HOOK_ARGS {
+            return Err(format!(
+                "merge_train_hooks.{}.args must contain at most {MAX_MERGE_TRAIN_HOOK_ARGS} arguments",
+                self.id
+            ));
+        }
+        for argument in &self.args {
+            if argument.len() > MAX_ARG_BYTES || argument.contains('\0') {
+                return Err(format!(
+                    "merge_train_hooks.{}.args contains an oversized or NUL-bearing argument",
+                    self.id
+                ));
+            }
+        }
+        if !(1..=MAX_MERGE_TRAIN_HOOK_TIMEOUT_MS).contains(&self.timeout_ms) {
+            return Err(format!(
+                "merge_train_hooks.{}.timeout_ms must lie within 1..={MAX_MERGE_TRAIN_HOOK_TIMEOUT_MS}",
+                self.id
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Static per-user `hc` terminal connection profile (`kiln.fleet.v1`).
@@ -536,6 +615,12 @@ const fn default_stale_keep_waiting_leases() -> u32 {
 fn default_decision_group() -> String {
     DEFAULT_DECISION_GROUP.to_owned()
 }
+const fn default_hook_timeout_ms() -> u64 {
+    DEFAULT_MERGE_TRAIN_HOOK_TIMEOUT_MS
+}
+const fn default_true() -> bool {
+    true
+}
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(value: &bool) -> bool {
     !*value
@@ -842,6 +927,18 @@ impl FleetConfig {
                 return Err(format!(
                     "user_hc_connections id `{canonical}` is duplicated"
                 ));
+            }
+        }
+        if self.merge_train_hooks.len() > MAX_MERGE_TRAIN_HOOKS {
+            return Err(format!(
+                "merge_train_hooks must name at most {MAX_MERGE_TRAIN_HOOKS} entries"
+            ));
+        }
+        let mut seen_hook_ids = BTreeSet::new();
+        for hook in &self.merge_train_hooks {
+            hook.validate()?;
+            if !seen_hook_ids.insert(hook.id.as_str()) {
+                return Err(format!("merge_train_hooks id {:?} is duplicated", hook.id));
             }
         }
         self.validate_policy()?;
@@ -1164,6 +1261,15 @@ fn valid_env_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
+fn valid_merge_train_hook_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_MERGE_TRAIN_HOOK_ID_BYTES
+        && !matches!(id, "." | "..")
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
 /// Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
 #[must_use]
 pub fn tailnet(address: IpAddr) -> bool {
@@ -1196,6 +1302,7 @@ pub struct ConfigCheckReport {
     pub peers: usize,
     pub cairn_roots: usize,
     pub user_hc_connections: usize,
+    pub merge_train_hooks: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub herdr_core_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1272,6 +1379,7 @@ pub fn validate_config_bundle(
         peers: config.peers.len(),
         cairn_roots: config.cairn_roots.len(),
         user_hc_connections: config.user_hc_connections.len(),
+        merge_train_hooks: config.merge_train_hooks.len(),
         herdr_core_version: config.herdr_core.as_ref().map(|core| core.version.clone()),
         inventory_machines,
         enrollment_repositories,
@@ -2289,6 +2397,108 @@ mod tests {
             assert!(
                 parse(&bad_cfg).is_err(),
                 "expected reject for user_hc_connections={bad_map}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_train_hooks_validates_bounds_and_reports_check_config_count() {
+        let base_bytes = serde_json::to_vec(&document()).unwrap_or_else(|e| unreachable!("{e}"));
+        let base_report = validate_config_bundle(&base_bytes, None, None, true)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(base_report.merge_train_hooks, 0);
+
+        let mut cfg = document();
+        set(
+            &mut cfg,
+            "/merge_train_hooks",
+            json!([
+                {
+                    "id": "notify.conflicts_v1",
+                    "events": ["paused", "culprit_ejected", "logic_conflict_kickback"],
+                    "executable": "/run/current-system/sw/bin/mt-notify",
+                    "args": ["--channel", "ops"]
+                },
+                {
+                    "id": "audit-all",
+                    "executable": "/run/current-system/sw/bin/mt-audit",
+                    "timeout_ms": 5_000,
+                    "enabled": false
+                }
+            ]),
+        );
+        let parsed = parse(&cfg).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(parsed.merge_train_hooks.len(), 2);
+        let first = parsed
+            .merge_train_hooks
+            .first()
+            .unwrap_or_else(|| unreachable!());
+        assert!(first.enabled);
+        assert_eq!(first.timeout_ms, DEFAULT_MERGE_TRAIN_HOOK_TIMEOUT_MS);
+        assert!(first.matches(MergeTrainEventKind::Paused));
+        assert!(!first.matches(MergeTrainEventKind::Enqueued));
+        let second = parsed
+            .merge_train_hooks
+            .get(1)
+            .unwrap_or_else(|| unreachable!());
+        assert!(!second.enabled);
+        assert!(!second.matches(MergeTrainEventKind::Paused));
+
+        let bytes = serde_json::to_vec(&cfg).unwrap_or_else(|e| unreachable!("{e}"));
+        let report = validate_config_bundle(&bytes, None, None, true)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(report.merge_train_hooks, 2);
+
+        let too_many_hooks: Vec<Value> = (0..=MAX_MERGE_TRAIN_HOOKS)
+            .map(|idx| {
+                json!({
+                    "id": format!("hook-{idx}"),
+                    "executable": "/usr/bin/true"
+                })
+            })
+            .collect();
+        let too_many_args: Vec<String> = (0..=MAX_MERGE_TRAIN_HOOK_ARGS)
+            .map(|idx| format!("--arg-{idx}"))
+            .collect();
+        let oversized_id = "a".repeat(MAX_MERGE_TRAIN_HOOK_ID_BYTES + 1);
+
+        for bad_hooks in [
+            // Duplicate IDs
+            json!([
+                { "id": "dup", "executable": "/usr/bin/true" },
+                { "id": "dup", "executable": "/usr/bin/false" }
+            ]),
+            // Too many hooks (> 16)
+            json!(too_many_hooks),
+            // Empty / oversized / invalid IDs
+            json!([{ "id": "", "executable": "/usr/bin/true" }]),
+            json!([{ "id": oversized_id, "executable": "/usr/bin/true" }]),
+            json!([{ "id": "bad id", "executable": "/usr/bin/true" }]),
+            json!([{ "id": "..", "executable": "/usr/bin/true" }]),
+            json!([{ "id": "slash/id", "executable": "/usr/bin/true" }]),
+            // Relative executable path
+            json!([{ "id": "rel", "executable": "bin/hook" }]),
+            // Parent-dir traversal in executable path
+            json!([{ "id": "trav", "executable": "/usr/local/../bin/hook" }]),
+            // Control character in executable path
+            json!([{ "id": "ctrl", "executable": "/usr/bin/hook\n" }]),
+            // Timeout out of bounds (0 and > 60s)
+            json!([{ "id": "zero", "executable": "/usr/bin/true", "timeout_ms": 0 }]),
+            json!([{ "id": "huge", "executable": "/usr/bin/true", "timeout_ms": MAX_MERGE_TRAIN_HOOK_TIMEOUT_MS + 1 }]),
+            // Too many args (> 32)
+            json!([{ "id": "args", "executable": "/usr/bin/true", "args": too_many_args }]),
+            // NUL byte in arg
+            json!([{ "id": "nul", "executable": "/usr/bin/true", "args": ["ok\0bad"] }]),
+            // Unknown event kind
+            json!([{ "id": "ev", "executable": "/usr/bin/true", "events": ["not_a_real_event"] }]),
+            // Unknown field rejected by deny_unknown_fields
+            json!([{ "id": "unk", "executable": "/usr/bin/true", "extra": 1 }]),
+        ] {
+            let mut bad_cfg = document();
+            set(&mut bad_cfg, "/merge_train_hooks", bad_hooks.clone());
+            assert!(
+                parse(&bad_cfg).is_err(),
+                "expected reject for merge_train_hooks={bad_hooks}"
             );
         }
     }

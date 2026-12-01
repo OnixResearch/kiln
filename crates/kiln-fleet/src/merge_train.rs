@@ -6,15 +6,21 @@
 //! zero unbounded table growth and clean restart replay.
 
 use std::fmt;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use kiln_review_core::merge_train::{
-    CommandOutcome, MERGE_TRAIN_STATE_VERSION, MergeTrainCommand, MergeTrainError, MergeTrainState,
-    MergeTrainStatus,
+    CommandOutcome, MERGE_TRAIN_STATE_VERSION, MergeTrainCommand, MergeTrainError, MergeTrainEvent,
+    MergeTrainEventKind, MergeTrainState, MergeTrainStatus,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::json;
+
+use crate::config::MergeTrainHookConfig;
 
 /// Persisted envelope schema tag stored alongside the serialized state.
 pub const MERGE_TRAIN_STORE_SCHEMA: &str = "kiln.merge-train-store.v1";
@@ -24,6 +30,25 @@ pub const MAX_MERGE_TRAIN_STATE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MERGE_TRAIN_DB_PAGES: u32 = 4_096;
 /// SQLite busy timeout when serializing concurrent writers.
 const MERGE_TRAIN_BUSY_TIMEOUT_MS: u64 = 5_000;
+
+/// Environment variable set to the matching hook identifier for command hooks.
+pub const ENV_MERGE_TRAIN_HOOK_ID: &str = "KILN_MERGE_TRAIN_HOOK_ID";
+/// Environment variable set to the event kind (`snake_case`) for command hooks.
+pub const ENV_MERGE_TRAIN_EVENT_KIND: &str = "KILN_MERGE_TRAIN_EVENT_KIND";
+/// Environment variable set to the repository slug for command hooks.
+pub const ENV_MERGE_TRAIN_REPO: &str = "KILN_MERGE_TRAIN_REPO";
+/// Environment variable set to the target branch for command hooks.
+pub const ENV_MERGE_TRAIN_TARGET: &str = "KILN_MERGE_TRAIN_TARGET";
+/// Upper bound on concurrent background merge-train hook execution threads.
+pub const MAX_CONCURRENT_HOOK_DISPATCHES: usize = 32;
+/// Maximum stderr bytes retained from a failing hook command for diagnostics.
+const MAX_HOOK_STDERR_BYTES: usize = 4_096;
+/// Chunk size used while draining hook stderr.
+const STDERR_READ_CHUNK_BYTES: usize = 1_024;
+/// Poll cadence while waiting on a hook process with a bounded timeout.
+const HOOK_POLL_INTERVAL_MS: u64 = 10;
+
+static IN_FLIGHT_HOOK_DISPATCHES: AtomicUsize = AtomicUsize::new(0);
 
 /// Error returned by [`MergeTrainStore`] mutations.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -159,6 +184,26 @@ impl MergeTrainStore {
         command: MergeTrainCommand,
         updated_ms: u64,
     ) -> Result<(MergeTrainStatus, CommandOutcome), MergeTrainStoreError> {
+        let (status, outcomes) = self.apply_sequence(vec![command], updated_ms)?;
+        let outcome = outcomes.into_iter().next().unwrap_or_default();
+        Ok((status, outcome))
+    }
+
+    /// Atomically apply an ordered sequence of [`MergeTrainCommand`]s inside ONE
+    /// `IMMEDIATE` SQLite transaction and persist the updated state before
+    /// returning the new status and per-command [`CommandOutcome`]s.
+    ///
+    /// If any command in `commands` fails validation or state transition, the
+    /// entire transaction rolls back cleanly and SQLite is unchanged.
+    ///
+    /// # Errors
+    /// Returns [`MergeTrainStoreError::Domain`] for domain refusals or
+    /// [`MergeTrainStoreError::Storage`] for persistence errors.
+    pub fn apply_sequence(
+        &self,
+        commands: Vec<MergeTrainCommand>,
+        updated_ms: u64,
+    ) -> Result<(MergeTrainStatus, Vec<CommandOutcome>), MergeTrainStoreError> {
         let mut guard = self.connection.lock().map_err(|_| {
             MergeTrainStoreError::Storage("merge train store lock is poisoned".to_owned())
         })?;
@@ -170,7 +215,14 @@ impl MergeTrainStore {
                 ))
             })?;
         let mut state = load_state_from_conn(&tx).map_err(MergeTrainStoreError::Storage)?;
-        let outcome = state.apply(command).map_err(MergeTrainStoreError::Domain)?;
+        if commands.is_empty() {
+            return Ok((state.status(), Vec::new()));
+        }
+        let mut outcomes = Vec::with_capacity(commands.len());
+        for command in commands {
+            let outcome = state.apply(command).map_err(MergeTrainStoreError::Domain)?;
+            outcomes.push(outcome);
+        }
         let encoded = serde_json::to_vec(&state).map_err(|error| {
             MergeTrainStoreError::Storage(format!("cannot encode merge train state: {error}"))
         })?;
@@ -196,7 +248,235 @@ impl MergeTrainStore {
         tx.commit().map_err(|error| {
             MergeTrainStoreError::Storage(format!("cannot commit merge train state: {error}"))
         })?;
-        Ok((state.status(), outcome))
+        Ok((state.status(), outcomes))
+    }
+}
+
+/// Pure filter returning enabled merge-train hooks subscribed to `kind`.
+#[must_use]
+pub fn matching_merge_train_hooks(
+    hooks: &[MergeTrainHookConfig],
+    kind: MergeTrainEventKind,
+) -> Vec<&MergeTrainHookConfig> {
+    hooks.iter().filter(|hook| hook.matches(kind)).collect()
+}
+
+struct InFlightHookGuard;
+
+impl InFlightHookGuard {
+    fn try_acquire() -> Option<Self> {
+        IN_FLIGHT_HOOK_DISPATCHES
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_CONCURRENT_HOOK_DISPATCHES).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for InFlightHookGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_HOOK_DISPATCHES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Best-effort, non-blocking dispatch of one provider-neutral [`MergeTrainEvent`]
+/// to every enabled hook in `hooks` matching `event.kind`.
+///
+/// Each matching hook executes on a bounded background thread using explicit
+/// `argv` (never a shell), receives the JSON-serialized [`MergeTrainEvent`] on
+/// stdin, sees `KILN_MERGE_TRAIN_{HOOK_ID,EVENT_KIND,REPO,TARGET}` in its
+/// environment, and is killed if it exceeds `timeout_ms`.
+pub fn dispatch_merge_train_event(hooks: &[MergeTrainHookConfig], event: &MergeTrainEvent) {
+    let matching = matching_merge_train_hooks(hooks, event.kind);
+    if matching.is_empty() {
+        return;
+    }
+    let payload = match serde_json::to_vec(event) {
+        Ok(bytes) => Arc::new(bytes),
+        Err(error) => {
+            crate::log::warn(
+                "merge_train.hook_encode_failed",
+                json!({
+                    "event_kind": event.kind.as_str(),
+                    "repository": event.repository,
+                    "target_branch": event.target_branch,
+                    "error": error.to_string(),
+                }),
+            );
+            return;
+        }
+    };
+
+    for hook in matching {
+        let Some(guard) = InFlightHookGuard::try_acquire() else {
+            crate::log::warn(
+                "merge_train.hook_dropped",
+                json!({
+                    "hook_id": hook.id,
+                    "event_kind": event.kind.as_str(),
+                    "repository": event.repository,
+                    "target_branch": event.target_branch,
+                    "reason": "concurrency_limit_reached",
+                }),
+            );
+            continue;
+        };
+        let hook_owned = hook.clone();
+        let event_owned = event.clone();
+        let payload_ref = Arc::clone(&payload);
+        let thread_name = format!("kiln-mt-hook-{}", hook.id);
+        let spawn_result = std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let _guard = guard;
+                let started = Instant::now();
+                match execute_merge_train_hook(&hook_owned, &event_owned, &payload_ref) {
+                    Ok(()) => {
+                        let duration_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        crate::log::info(
+                            "merge_train.hook_delivered",
+                            json!({
+                                "hook_id": hook_owned.id,
+                                "event_kind": event_owned.kind.as_str(),
+                                "repository": event_owned.repository,
+                                "target_branch": event_owned.target_branch,
+                                "duration_ms": duration_ms,
+                            }),
+                        );
+                    }
+                    Err(error) => {
+                        let duration_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        crate::log::warn(
+                            "merge_train.hook_failed",
+                            json!({
+                                "hook_id": hook_owned.id,
+                                "event_kind": event_owned.kind.as_str(),
+                                "repository": event_owned.repository,
+                                "target_branch": event_owned.target_branch,
+                                "duration_ms": duration_ms,
+                                "error": error,
+                            }),
+                        );
+                    }
+                }
+            });
+        if let Err(error) = spawn_result {
+            crate::log::warn(
+                "merge_train.hook_spawn_failed",
+                json!({
+                    "hook_id": hook.id,
+                    "event_kind": event.kind.as_str(),
+                    "repository": event.repository,
+                    "target_branch": event.target_branch,
+                    "error": error.to_string(),
+                }),
+            );
+        }
+    }
+}
+
+/// Synchronously execute one validated command hook with explicit `argv`, JSON
+/// event payload on stdin, `KILN_MERGE_TRAIN_*` env vars, and a hard timeout.
+pub(crate) fn execute_merge_train_hook(
+    hook: &MergeTrainHookConfig,
+    event: &MergeTrainEvent,
+    payload: &[u8],
+) -> Result<(), String> {
+    let mut child = Command::new(&hook.executable)
+        .args(&hook.args)
+        .env(ENV_MERGE_TRAIN_HOOK_ID, &hook.id)
+        .env(ENV_MERGE_TRAIN_EVENT_KIND, event.kind.as_str())
+        .env(ENV_MERGE_TRAIN_REPO, &event.repository)
+        .env(ENV_MERGE_TRAIN_TARGET, &event.target_branch)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to spawn hook command: {error}"))?;
+
+    let payload_owned = payload.to_vec();
+    let stdin_writer = child.stdin.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&payload_owned);
+            let _ = pipe.flush();
+        })
+    });
+
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; STDERR_READ_CHUNK_BYTES];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read_len) => {
+                        let remaining = MAX_HOOK_STDERR_BYTES.saturating_sub(captured.len());
+                        if remaining > 0 {
+                            let take = remaining.min(read_len);
+                            if let Some(chunk) = buf.get(..take) {
+                                captured.extend_from_slice(chunk);
+                            }
+                        }
+                    }
+                }
+            }
+            captured
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(hook.timeout_ms);
+    let wait_outcome = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(Some(status)),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Ok(None);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(HOOK_POLL_INTERVAL_MS)));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("failed waiting on hook command: {error}"));
+            }
+        }
+    };
+
+    match wait_outcome {
+        Err(reason) => Err(reason),
+        Ok(None) => Err(format!(
+            "hook command timed out after {}ms",
+            hook.timeout_ms
+        )),
+        Ok(Some(status)) => {
+            if let Some(handle) = stdin_writer {
+                let _ = handle.join();
+            }
+            let stderr_bytes = stderr_reader
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
+            if status.success() {
+                Ok(())
+            } else {
+                let code_desc = status
+                    .code()
+                    .map_or_else(|| "signal".to_owned(), |code| format!("exit code {code}"));
+                let snippet = String::from_utf8_lossy(&stderr_bytes);
+                let trimmed = snippet.trim();
+                if trimmed.is_empty() {
+                    Err(format!("hook command failed ({code_desc})"))
+                } else {
+                    Err(format!("hook command failed ({code_desc}): {trimmed}"))
+                }
+            }
+        }
     }
 }
 
@@ -322,6 +602,211 @@ mod tests {
             Some(42)
         );
         assert_eq!(status.metrics.enqueued_total, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_sequence_persists_touched_paths_and_rolls_back_atomically_on_invalid_paths()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let fleet_db = dir.path().join("fleet.sqlite");
+        let store = MergeTrainStore::open(&fleet_db)?;
+
+        let (status, outcomes) = store
+            .apply_sequence(
+                vec![
+                    MergeTrainCommand::Enqueue {
+                        pr_number: 51,
+                        repository: "OnixResearch/kiln".to_owned(),
+                        target_branch: "dev".to_owned(),
+                        head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                        change_id: None,
+                        author: "alice".to_owned(),
+                        reviewed: true,
+                        last_green_ms: Some(9_000),
+                        enqueued_at_ms: 10_000,
+                    },
+                    MergeTrainCommand::SetTouchedPaths {
+                        pr_number: 51,
+                        touched_paths: vec![
+                            "crates/z/src/lib.rs".to_owned(),
+                            "crates/a/src/lib.rs".to_owned(),
+                            "crates/a/src/lib.rs".to_owned(),
+                        ],
+                    },
+                ],
+                10_000,
+            )
+            .map_err(|error| error.to_string())?;
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(
+            outcomes.first().and_then(|outcome| outcome.queue_position),
+            Some(1)
+        );
+        assert_eq!(
+            status
+                .queue
+                .first()
+                .map(|entry| entry.entry.touched_paths.as_slice()),
+            Some(
+                [
+                    "crates/a/src/lib.rs".to_owned(),
+                    "crates/z/src/lib.rs".to_owned(),
+                ]
+                .as_slice()
+            )
+        );
+
+        // Invalid path traversal rolls back the whole sequence so PR 52 is NOT enqueued.
+        let bad_path_err = store.apply_sequence(
+            vec![
+                MergeTrainCommand::Enqueue {
+                    pr_number: 52,
+                    repository: "OnixResearch/kiln".to_owned(),
+                    target_branch: "dev".to_owned(),
+                    head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                    change_id: None,
+                    author: "bob".to_owned(),
+                    reviewed: true,
+                    last_green_ms: Some(9_500),
+                    enqueued_at_ms: 10_500,
+                },
+                MergeTrainCommand::SetTouchedPaths {
+                    pr_number: 52,
+                    touched_paths: vec!["../etc/passwd".to_owned()],
+                },
+            ],
+            10_500,
+        );
+        assert!(matches!(
+            bad_path_err,
+            Err(MergeTrainStoreError::Domain(
+                MergeTrainError::InvalidInput { ref field, .. }
+            )) if field == "touched_paths"
+        ));
+
+        // Oversized touched_paths (> 512) also rolls back atomically.
+        let too_many: Vec<String> = (0..513).map(|i| format!("crates/p{i}/lib.rs")).collect();
+        let too_many_err = store.apply_sequence(
+            vec![
+                MergeTrainCommand::Enqueue {
+                    pr_number: 53,
+                    repository: "OnixResearch/kiln".to_owned(),
+                    target_branch: "dev".to_owned(),
+                    head_sha: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+                    change_id: None,
+                    author: "carol".to_owned(),
+                    reviewed: true,
+                    last_green_ms: Some(9_600),
+                    enqueued_at_ms: 10_600,
+                },
+                MergeTrainCommand::SetTouchedPaths {
+                    pr_number: 53,
+                    touched_paths: too_many,
+                },
+            ],
+            10_600,
+        );
+        assert!(matches!(
+            too_many_err,
+            Err(MergeTrainStoreError::Domain(
+                MergeTrainError::InvalidInput { ref field, .. }
+            )) if field == "touched_paths"
+        ));
+
+        let persisted = store.status()?;
+        assert_eq!(persisted.queue.len(), 1);
+        assert_eq!(
+            persisted.queue.first().map(|entry| entry.entry.pr_number),
+            Some(51)
+        );
+        assert_eq!(persisted.metrics.enqueued_total, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn hook_filtering_and_execution_delivers_payload_and_enforces_timeout() -> Result<(), String> {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let out_payload = dir.path().join("payload.json");
+        let out_env = dir.path().join("env.txt");
+        let hook_script = dir.path().join("capture-hook.sh");
+        let script = format!(
+            "#!/bin/sh\nset -eu\ncat > '{}'\nprintf '%s|%s|%s|%s|%s\\n' \"$KILN_MERGE_TRAIN_HOOK_ID\" \"$KILN_MERGE_TRAIN_EVENT_KIND\" \"$KILN_MERGE_TRAIN_REPO\" \"$KILN_MERGE_TRAIN_TARGET\" \"$*\" > '{}'\n",
+            out_payload.display(),
+            out_env.display()
+        );
+        std::fs::write(&hook_script, script).map_err(|error| error.to_string())?;
+        std::fs::set_permissions(&hook_script, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| error.to_string())?;
+
+        let paused_hook = MergeTrainHookConfig {
+            id: "pause-only".to_owned(),
+            events: BTreeSet::from([MergeTrainEventKind::Paused]),
+            executable: hook_script,
+            args: vec!["--flag".to_owned(), "v1".to_owned()],
+            timeout_ms: 5_000,
+            enabled: true,
+        };
+        let disabled_hook = MergeTrainHookConfig {
+            id: "disabled-wildcard".to_owned(),
+            events: BTreeSet::new(),
+            executable: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            timeout_ms: 5_000,
+            enabled: false,
+        };
+
+        let hooks = vec![paused_hook.clone(), disabled_hook];
+        assert!(matching_merge_train_hooks(&hooks, MergeTrainEventKind::Enqueued).is_empty());
+        let matched = matching_merge_train_hooks(&hooks, MergeTrainEventKind::Paused);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(
+            matched.first().map(|hook| hook.id.as_str()),
+            Some("pause-only")
+        );
+
+        let event = MergeTrainEvent::new(
+            MergeTrainEventKind::Paused,
+            "OnixResearch/kiln",
+            "dev",
+            123_456,
+        )
+        .with_actor("operator:alice")
+        .with_details("maintenance window");
+        let payload = serde_json::to_vec(&event).map_err(|error| error.to_string())?;
+        execute_merge_train_hook(&paused_hook, &event, &payload)?;
+
+        let captured_payload = std::fs::read(&out_payload).map_err(|error| error.to_string())?;
+        let decoded: MergeTrainEvent =
+            serde_json::from_slice(&captured_payload).map_err(|error| error.to_string())?;
+        assert_eq!(decoded, event);
+        let captured_env = std::fs::read_to_string(&out_env).map_err(|error| error.to_string())?;
+        assert_eq!(
+            captured_env.trim(),
+            "pause-only|paused|OnixResearch/kiln|dev|--flag v1"
+        );
+
+        // Timeout kills long-running hook cleanly.
+        let slow_script = dir.path().join("slow-hook.sh");
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 10\n").map_err(|error| error.to_string())?;
+        std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| error.to_string())?;
+        let slow_hook = MergeTrainHookConfig {
+            id: "slow".to_owned(),
+            events: BTreeSet::new(),
+            executable: slow_script,
+            args: Vec::new(),
+            timeout_ms: 50,
+            enabled: true,
+        };
+        let timeout_err = execute_merge_train_hook(&slow_hook, &event, &payload);
+        assert!(
+            matches!(timeout_err, Err(ref msg) if msg.contains("timed out")),
+            "expected timeout error, got {timeout_err:?}"
+        );
         Ok(())
     }
 }

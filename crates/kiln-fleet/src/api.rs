@@ -79,7 +79,7 @@ use kiln_impl_core::{
 use kiln_implementer::{OperatorWorkSpec, WorkMutationOutcome};
 use kiln_review_core::merge_train::{
     DEFAULT_TARGET_BRANCH, MAX_IDENT_BYTES as MAX_MERGE_TRAIN_IDENT_BYTES, MergeTrainCommand,
-    MergeTrainError,
+    MergeTrainError, MergeTrainEvent, MergeTrainEventKind,
 };
 use kiln_types::{ContentId, Diagnostic};
 use serde::Deserialize;
@@ -107,7 +107,7 @@ use crate::hc_connections::{
 use crate::http::{Request, Response};
 use crate::identity::PeerIdentity;
 use crate::log;
-use crate::merge_train::{MergeTrainStore, MergeTrainStoreError};
+use crate::merge_train::{MergeTrainStore, MergeTrainStoreError, dispatch_merge_train_event};
 use crate::pane_hub::{
     PANE_STREAM_DEFAULT_HISTORY, PANE_STREAM_MAX_HISTORY, PaneAttachSpec, PaneCache,
     PaneStreamBroker, format_fallback_sse_data,
@@ -690,6 +690,8 @@ struct MergeTrainEnqueueBody {
     last_green_ms: Option<u64>,
     #[serde(default)]
     enqueued_at_ms: Option<u64>,
+    #[serde(default)]
+    touched_paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -6381,9 +6383,10 @@ impl Service {
             .target_branch
             .unwrap_or_else(|| DEFAULT_TARGET_BRANCH.to_owned());
         let enqueued_at_ms = parsed.enqueued_at_ms.unwrap_or(now_ms);
-        let command = MergeTrainCommand::Enqueue {
+        let repository = parsed.repository;
+        let enqueue_command = MergeTrainCommand::Enqueue {
             pr_number: parsed.pr_number,
-            repository: parsed.repository,
+            repository: repository.clone(),
             target_branch,
             head_sha: parsed.head_sha,
             change_id: parsed.change_id,
@@ -6392,10 +6395,42 @@ impl Service {
             last_green_ms: parsed.last_green_ms,
             enqueued_at_ms,
         };
-        let (status, outcome) = self
-            .merge_train
-            .apply(command, now_ms)
-            .map_err(merge_train_error_response)?;
+        let (status, outcome) = if parsed.touched_paths.is_empty() {
+            self.merge_train
+                .apply(enqueue_command, now_ms)
+                .map_err(merge_train_error_response)?
+        } else {
+            let commands = vec![
+                enqueue_command,
+                MergeTrainCommand::SetTouchedPaths {
+                    pr_number: parsed.pr_number,
+                    touched_paths: parsed.touched_paths,
+                },
+            ];
+            let (status, outcomes) = self
+                .merge_train
+                .apply_sequence(commands, now_ms)
+                .map_err(merge_train_error_response)?;
+            let outcome = outcomes.into_iter().next().unwrap_or_default();
+            (status, outcome)
+        };
+        if !self.config.merge_train_hooks.is_empty() {
+            let mut event = MergeTrainEvent::new(
+                MergeTrainEventKind::Enqueued,
+                status.repository.clone().unwrap_or(repository),
+                status.target_branch.clone(),
+                now_ms,
+            )
+            .with_pr_numbers(vec![parsed.pr_number])
+            .with_actor(actor.clone());
+            if let Some(base_sha) = &status.target_base_sha {
+                event = event.with_base_sha(base_sha.clone());
+            }
+            if let Some(position) = outcome.queue_position {
+                event = event.with_details(format!("enqueued at position {position}"));
+            }
+            dispatch_merge_train_event(&self.config.merge_train_hooks, &event);
+        }
         log::info(
             "api.merge_train_enqueued",
             json!({
@@ -6434,6 +6469,21 @@ impl Service {
             .merge_train
             .apply(command, now_ms)
             .map_err(merge_train_error_response)?;
+        if !self.config.merge_train_hooks.is_empty() {
+            let mut event = MergeTrainEvent::new(
+                MergeTrainEventKind::Dequeued,
+                status.repository.clone().unwrap_or_default(),
+                status.target_branch.clone(),
+                now_ms,
+            )
+            .with_pr_numbers(vec![parsed.pr_number])
+            .with_actor(actor.clone())
+            .with_details(reason.clone());
+            if let Some(base_sha) = &status.target_base_sha {
+                event = event.with_base_sha(base_sha.clone());
+            }
+            dispatch_merge_train_event(&self.config.merge_train_hooks, &event);
+        }
         log::info(
             "api.merge_train_dequeued",
             json!({
@@ -6471,6 +6521,22 @@ impl Service {
             .merge_train
             .apply(command, now_ms)
             .map_err(merge_train_error_response)?;
+        if !self.config.merge_train_hooks.is_empty() {
+            let mut event = MergeTrainEvent::new(
+                MergeTrainEventKind::Paused,
+                status.repository.clone().unwrap_or_default(),
+                status.target_branch.clone(),
+                now_ms,
+            )
+            .with_actor(actor.clone());
+            if !reason.is_empty() {
+                event = event.with_details(reason.clone());
+            }
+            if let Some(base_sha) = &status.target_base_sha {
+                event = event.with_base_sha(base_sha.clone());
+            }
+            dispatch_merge_train_event(&self.config.merge_train_hooks, &event);
+        }
         log::info(
             "api.merge_train_paused",
             json!({
@@ -6502,6 +6568,19 @@ impl Service {
             .merge_train
             .apply(command, now_ms)
             .map_err(merge_train_error_response)?;
+        if !self.config.merge_train_hooks.is_empty() {
+            let mut event = MergeTrainEvent::new(
+                MergeTrainEventKind::Resumed,
+                status.repository.clone().unwrap_or_default(),
+                status.target_branch.clone(),
+                now_ms,
+            )
+            .with_actor(actor.clone());
+            if let Some(base_sha) = &status.target_base_sha {
+                event = event.with_base_sha(base_sha.clone());
+            }
+            dispatch_merge_train_event(&self.config.merge_train_hooks, &event);
+        }
         log::info(
             "api.merge_train_resumed",
             json!({

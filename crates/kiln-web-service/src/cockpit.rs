@@ -32,6 +32,9 @@ pub const MAX_MODULE_TOKENS: usize = 16;
 
 const MAX_DISPLAYED_CONDITIONS: usize = 6;
 const MAX_DISPLAYED_CLAIMS: usize = 12;
+const MAX_DISPLAYED_SLURM_PARTITIONS: usize = 16;
+const MAX_DISPLAYED_SLURM_JOBS: usize = 24;
+const MAX_DISPLAYED_CAIRN_PROJECTS: usize = 24;
 
 const IDENTITY_CSS: &str = include_str!("../../kiln-dashboard/src/render/identity.css");
 
@@ -45,6 +48,8 @@ const DEFAULT_EGGLOG_SAMPLE: &str = r#"{
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum CockpitModule {
     Machines,
+    Slurm,
+    Cairn,
     Finalizers,
     Claims,
     Apis,
@@ -53,8 +58,10 @@ pub enum CockpitModule {
 
 impl CockpitModule {
     /// Canonical panel ordering for rendering and pure-HTML toggle links.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Machines,
+        Self::Slurm,
+        Self::Cairn,
         Self::Finalizers,
         Self::Claims,
         Self::Apis,
@@ -66,6 +73,8 @@ impl CockpitModule {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Machines => "machines",
+            Self::Slurm => "slurm",
+            Self::Cairn => "cairn",
             Self::Finalizers => "finalizers",
             Self::Claims => "claims",
             Self::Apis => "apis",
@@ -78,6 +87,8 @@ impl CockpitModule {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Machines => "Machines",
+            Self::Slurm => "Slurm",
+            Self::Cairn => "Cairn",
             Self::Finalizers => "Finalizers",
             Self::Claims => "Claims",
             Self::Apis => "APIs",
@@ -91,6 +102,10 @@ impl CockpitModule {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("machines") {
             Some(Self::Machines)
+        } else if trimmed.eq_ignore_ascii_case("slurm") {
+            Some(Self::Slurm)
+        } else if trimmed.eq_ignore_ascii_case("cairn") {
+            Some(Self::Cairn)
         } else if trimmed.eq_ignore_ascii_case("finalizers") {
             Some(Self::Finalizers)
         } else if trimmed.eq_ignore_ascii_case("claims") {
@@ -109,6 +124,8 @@ impl CockpitModule {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CockpitModules {
     machines: bool,
+    slurm: bool,
+    cairn: bool,
     finalizers: bool,
     claims: bool,
     apis: bool,
@@ -122,12 +139,14 @@ impl Default for CockpitModules {
 }
 
 impl CockpitModules {
-    /// Default cockpit layout: Machines, Finalizers, Claims, and APIs enabled;
-    /// Egglog Formal Proof Runner disabled by default.
+    /// Default cockpit layout: Machines, Slurm, Cairn, Finalizers, Claims, and
+    /// APIs enabled; Egglog Formal Proof Runner disabled by default.
     #[must_use]
     pub const fn default_enabled() -> Self {
         Self {
             machines: true,
+            slurm: true,
+            cairn: true,
             finalizers: true,
             claims: true,
             apis: true,
@@ -138,6 +157,8 @@ impl CockpitModules {
     const fn none() -> Self {
         Self {
             machines: false,
+            slurm: false,
+            cairn: false,
             finalizers: false,
             claims: false,
             apis: false,
@@ -194,6 +215,8 @@ impl CockpitModules {
     pub const fn is_enabled(&self, module: CockpitModule) -> bool {
         match module {
             CockpitModule::Machines => self.machines,
+            CockpitModule::Slurm => self.slurm,
+            CockpitModule::Cairn => self.cairn,
             CockpitModule::Finalizers => self.finalizers,
             CockpitModule::Claims => self.claims,
             CockpitModule::Apis => self.apis,
@@ -212,6 +235,8 @@ impl CockpitModules {
     pub const fn with_module(mut self, module: CockpitModule, enabled: bool) -> Self {
         match module {
             CockpitModule::Machines => self.machines = enabled,
+            CockpitModule::Slurm => self.slurm = enabled,
+            CockpitModule::Cairn => self.cairn = enabled,
             CockpitModule::Finalizers => self.finalizers = enabled,
             CockpitModule::Claims => self.claims = enabled,
             CockpitModule::Apis => self.apis = enabled,
@@ -221,7 +246,13 @@ impl CockpitModules {
     }
 
     const fn is_empty(&self) -> bool {
-        !(self.machines || self.finalizers || self.claims || self.apis || self.egglog)
+        !(self.machines
+            || self.slurm
+            || self.cairn
+            || self.finalizers
+            || self.claims
+            || self.apis
+            || self.egglog)
     }
 
     fn to_href(self) -> String {
@@ -520,6 +551,8 @@ pub fn render_html_with_control_plane(
         dispatch_json,
         drift_json,
         finalizers_json,
+        None,
+        None,
         head_rv,
         run_count,
         notice,
@@ -540,6 +573,8 @@ pub fn render_html_with_modules(
     dispatch_json: Option<&Value>,
     drift_json: Option<&Value>,
     finalizers_json: Option<&Value>,
+    slurm_json: Option<&Value>,
+    cairn_json: Option<&Value>,
     head_rv: u64,
     run_count: usize,
     notice: Option<&str>,
@@ -598,6 +633,14 @@ pub fn render_html_with_modules(
         sections_html.push_str(&render_machines_section(machines, drift_json));
         sections_html.push('\n');
     }
+    if effective_modules.is_enabled(CockpitModule::Slurm) {
+        sections_html.push_str(&render_slurm_section(slurm_json));
+        sections_html.push('\n');
+    }
+    if effective_modules.is_enabled(CockpitModule::Cairn) {
+        sections_html.push_str(&render_cairn_section(cairn_json));
+        sections_html.push('\n');
+    }
     if effective_modules.is_enabled(CockpitModule::Finalizers) {
         sections_html.push_str(&render_finalizers_section(finalizers_json));
         sections_html.push('\n');
@@ -618,7 +661,7 @@ pub fn render_html_with_modules(
     }
 
     let html = format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Kiln Factory Steering Cockpit</title>\n<style>\n{IDENTITY_CSS}\nbody{{margin:0;padding:18px;background:var(--background);color:var(--foreground);font-family:var(--sans);}}\n.shell{{max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:14px;}}\n.bar{{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid var(--foreground);padding-bottom:10px;flex-wrap:wrap;}}\n.modbar{{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}}\n.card{{border:1px solid var(--frame);background:var(--secondary);padding:12px;display:flex;flex-direction:column;gap:8px;}}\n.row{{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--border);flex-wrap:wrap;}}\n.row:first-child{{border-top:none;}}\n.actions{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}}\n.pill{{display:inline-block;padding:2px 6px;border:1px solid var(--border-emphasis);background:var(--muted);font:600 11px/1.3 var(--mono);text-transform:uppercase;}}\n.pill.ok{{color:var(--success);background:var(--success-background);}}\n.pill.warn{{color:var(--warning);background:var(--warning-background);}}\n.pill.danger{{color:var(--danger);background:var(--danger-background);}}\n.mono{{font-family:var(--mono);font-size:12px;}}\n.muted{{color:var(--muted-foreground);font-size:12.5px;}}\na.btn,button.btn{{display:inline-block;padding:6px 10px;border:1px solid var(--frame);background:var(--secondary);color:var(--foreground);text-decoration:none;font:600 12px/1 var(--mono);text-transform:uppercase;cursor:pointer;}}\na.btn:hover,button.btn:hover{{background:var(--muted);}}\na.btn.mod-on{{background:var(--foreground);color:var(--background);border-color:var(--foreground);}}\na.btn.mod-off{{opacity:0.75;border-style:dashed;}}\ntextarea.proof-in{{width:100%;min-height:105px;box-sizing:border-box;padding:8px;border:1px solid var(--frame);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono);}}\npre.proof-out{{margin:0;padding:10px;border:1px solid var(--border-emphasis);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono);overflow:auto;}}\n</style>\n</head>\n<body>\n<main class=\"shell\">\n<header class=\"bar\">\n<div><h1 style=\"margin:0;font-size:20px\">Kiln Factory Steering Cockpit</h1><div class=\"muted mono\">{} · RV:{} · kiln-ui-core 4-tier safety · freshness &le; {}ms · {} runs · {} claims</div></div>\n<div class=\"actions\"><span class=\"{dispatch_pill_cls}\">DISPATCH: {}</span>{dispatch_form}<a class=\"btn\" href=\"/\">Legacy Console</a><a class=\"btn\" href=\"/api/fleet/snapshot\">Snapshot JSON</a></div>\n</header>\n{module_bar_html}\n{notice_html}{sections_html}</main>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Kiln Factory Steering Cockpit</title>\n<style>\n{IDENTITY_CSS}\nbody{{margin:0;padding:18px;background:var(--background);color:var(--foreground);font-family:var(--sans);}}\n.shell{{max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:14px;}}\n.bar{{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid var(--foreground);padding-bottom:10px;flex-wrap:wrap;}}\n.modbar{{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}}\n.card{{border:1px solid var(--frame);background:var(--secondary);padding:12px;display:flex;flex-direction:column;gap:8px;}}\n.row{{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--border);flex-wrap:wrap;}}\n.row:first-child{{border-top:none;}}\n.actions{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}}\n.pill{{display:inline-block;padding:2px 6px;border:1px solid var(--border-emphasis);background:var(--muted);font:600 11px/1.3 var(--mono);text-transform:uppercase;}}\n.pill.ok{{color:var(--success);background:var(--success-background);}}\n.pill.warn{{color:var(--warning);background:var(--warning-background);}}\n.pill.danger{{color:var(--danger);background:var(--danger-background);}}\n.mono{{font-family:var(--mono);font-size:12px;}}\n.muted{{color:var(--muted-foreground);font-size:12.5px;}}\ntable.tbl{{width:100%;border-collapse:collapse;font:12px/1.4 var(--mono);}}\ntable.tbl th,table.tbl td{{text-align:left;padding:5px 8px;border-top:1px solid var(--border);vertical-align:top;}}\ntable.tbl th{{color:var(--muted-foreground);font-weight:700;text-transform:uppercase;font-size:11px;border-top:none;}}\na.btn,button.btn{{display:inline-block;padding:6px 10px;border:1px solid var(--frame);background:var(--secondary);color:var(--foreground);text-decoration:none;font:600 12px/1 var(--mono);text-transform:uppercase;cursor:pointer;}}\na.btn:hover,button.btn:hover{{background:var(--muted);}}\na.btn.mod-on{{background:var(--foreground);color:var(--background);border-color:var(--foreground);}}\na.btn.mod-off{{opacity:0.75;border-style:dashed;}}\ntextarea.proof-in{{width:100%;min-height:105px;box-sizing:border-box;padding:8px;border:1px solid var(--frame);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono);}}\npre.proof-out{{margin:0;padding:10px;border:1px solid var(--border-emphasis);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono);overflow:auto;}}\n</style>\n</head>\n<body>\n<main class=\"shell\">\n<header class=\"bar\">\n<div><h1 style=\"margin:0;font-size:20px\">Kiln Factory Steering Cockpit</h1><div class=\"muted mono\">{} · RV:{} · kiln-ui-core 4-tier safety · freshness &le; {}ms · {} runs · {} claims</div></div>\n<div class=\"actions\"><span class=\"{dispatch_pill_cls}\">DISPATCH: {}</span>{dispatch_form}<a class=\"btn\" href=\"/\">Legacy Console</a><a class=\"btn\" href=\"/api/fleet/snapshot\">Snapshot JSON</a></div>\n</header>\n{module_bar_html}\n{notice_html}{sections_html}</main>\n</body>\n</html>\n",
         escape_html(service_label),
         head_rv,
         CONTROL_FRESHNESS_MS,
@@ -778,6 +821,468 @@ fn render_machines_section(machines: Option<&[Value]>, drift_json: Option<&Value
     format!(
         "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">ENROLLED MACHINES, DRIFT &amp; LIVE RESOURCE PRESSURE</div>{machines_html}</section>"
     )
+}
+
+/// Render the Slurm Cluster & Queue cockpit panel (pure HTML, strict escaping,
+/// zero inline JS).
+#[must_use]
+pub fn render_slurm_section(slurm_json: Option<&Value>) -> String {
+    let Some(slurm) = slurm_json.and_then(Value::as_object) else {
+        return "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">SLURM CLUSTER &amp; QUEUE</div><div class=\"muted\">Slurm cluster not configured.</div></section>".to_owned();
+    };
+    let configured = slurm
+        .get("configured")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !configured {
+        return "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">SLURM CLUSTER &amp; QUEUE</div><div class=\"row\"><div><span class=\"pill\">UNCONFIGURED</span></div></div><div class=\"muted\">Slurm cluster not configured.</div></section>".to_owned();
+    }
+
+    let cluster = slurm
+        .get("cluster")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("slurm");
+    let enabled = slurm
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let enabled_cls = if enabled { "pill ok" } else { "pill warn" };
+    let enabled_txt = if enabled { "ENABLED" } else { "DISABLED" };
+    let default_partition_badge = slurm
+        .get("default_partition")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|p| format!(" <span class=\"pill\">DEFAULT: {}</span>", escape_html(p)))
+        .unwrap_or_default();
+
+    let jobs = slurm.get("jobs").and_then(Value::as_array);
+    let active_jobs = slurm
+        .get("active_jobs")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| jobs.map_or(0, |arr| arr.len() as u64));
+    let max_in_flight = slurm
+        .get("max_in_flight")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let jobs_cls = if max_in_flight > 0 && active_jobs >= max_in_flight {
+        "pill warn"
+    } else {
+        "pill ok"
+    };
+    let capacity_badge = if max_in_flight > 0 {
+        format!("<span class=\"{jobs_cls}\">ACTIVE JOBS {active_jobs}/{max_in_flight}</span>")
+    } else {
+        format!("<span class=\"{jobs_cls}\">ACTIVE JOBS {active_jobs}</span>")
+    };
+
+    let error_html = slurm
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|e| !e.trim().is_empty())
+        .map(|err| format!("<div class=\"pill danger\">{}</div>", escape_html(err)))
+        .unwrap_or_default();
+
+    let mut body = format!(
+        "<div class=\"row\"><div><strong>{}</strong> <span class=\"pill ok\">CONFIGURED</span> <span class=\"{enabled_cls}\">{enabled_txt}</span>{default_partition_badge}</div><div class=\"actions\">{capacity_badge}</div></div>{error_html}",
+        escape_html(cluster),
+    );
+
+    if let Some(partitions) = slurm.get("partitions").and_then(Value::as_array)
+        && !partitions.is_empty()
+    {
+        body.push_str(
+            "<table class=\"tbl\"><thead><tr><th>Partition</th><th>State</th><th>Nodes</th><th>CPUs</th><th>GPUs</th></tr></thead><tbody>",
+        );
+        for part in partitions.iter().take(MAX_DISPLAYED_SLURM_PARTITIONS) {
+            let pname = part
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let pstate = part
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let pstate_cls = slurm_partition_state_class(pstate);
+            let nodes_txt = format_slurm_nodes(part);
+            let cpus_txt = format_slurm_resource_pair(part, "cpus_idle", "cpus_total", "cpus");
+            let gpus_txt = format_slurm_resource_pair(part, "gpus_idle", "gpus_total", "gpus");
+            body.push_str(&format!(
+                "<tr><td><strong>{}</strong></td><td><span class=\"{pstate_cls}\">{}</span></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                escape_html(pname),
+                escape_html(pstate),
+                escape_html(&nodes_txt),
+                escape_html(&cpus_txt),
+                escape_html(&gpus_txt),
+            ));
+        }
+        body.push_str("</tbody></table>");
+    } else {
+        body.push_str("<div class=\"muted\">No Slurm partitions reported.</div>");
+    }
+
+    if let Some(job_rows) = jobs
+        && !job_rows.is_empty()
+    {
+        body.push_str(
+            "<table class=\"tbl\"><thead><tr><th>Job ID</th><th>Name</th><th>Partition</th><th>State</th><th>User</th><th>Elapsed / Limit</th></tr></thead><tbody>",
+        );
+        for job in job_rows.iter().take(MAX_DISPLAYED_SLURM_JOBS) {
+            let job_id = json_id_string(
+                job.get("external_ref")
+                    .or_else(|| job.get("job_id"))
+                    .or_else(|| job.get("id")),
+            );
+            let jname = job.get("name").and_then(Value::as_str).unwrap_or("-");
+            let jpart = job.get("partition").and_then(Value::as_str).unwrap_or("-");
+            let jstate = job
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let jstate_cls = slurm_job_state_class(jstate);
+            let juser = job
+                .get("user")
+                .or_else(|| job.get("tenant"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let elapsed = format_slurm_elapsed(job);
+            let limit = format_slurm_time_limit(job);
+            body.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td><span class=\"{jstate_cls}\">{}</span></td><td>{}</td><td>{} / {}</td></tr>",
+                escape_html(&job_id),
+                escape_html(jname),
+                escape_html(jpart),
+                escape_html(jstate),
+                escape_html(juser),
+                escape_html(&elapsed),
+                escape_html(&limit),
+            ));
+        }
+        body.push_str("</tbody></table>");
+    } else {
+        body.push_str("<div class=\"muted\">No active or recent Slurm jobs.</div>");
+    }
+
+    format!(
+        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">SLURM CLUSTER &amp; QUEUE</div>{body}</section>"
+    )
+}
+
+/// Render the Cairn Projects cockpit panel (pure HTML, strict escaping, zero
+/// inline JS).
+#[must_use]
+pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
+    let projects: Option<&[Value]> = cairn_json.and_then(|v| {
+        v.get("projects")
+            .and_then(Value::as_array)
+            .or_else(|| v.as_array())
+            .map(Vec::as_slice)
+    });
+    let changes: Option<&[Value]> = cairn_json
+        .and_then(|v| v.get("changes"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
+
+    let Some(rows) = projects.filter(|arr| !arr.is_empty()) else {
+        return "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">CAIRN PROJECTS (0)</div><div class=\"muted\">No Cairn projects reported.</div></section>".to_owned();
+    };
+
+    let project_count = rows.len();
+    let mut projects_html = String::new();
+    for proj in rows.iter().take(MAX_DISPLAYED_CAIRN_PROJECTS) {
+        let repository = proj
+            .get("repository")
+            .or_else(|| proj.get("repo"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let name = proj
+            .get("project")
+            .or_else(|| proj.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(if repository.is_empty() {
+                "project"
+            } else {
+                repository
+            });
+        let mode_badge = proj
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(|mode| {
+                let cls = if mode.eq_ignore_ascii_case("dispatchable") {
+                    "pill ok"
+                } else {
+                    "pill"
+                };
+                format!(" <span class=\"{cls}\">{}</span>", escape_html(mode))
+            })
+            .unwrap_or_default();
+
+        let (open_changes, spec_count, tasks_done, tasks_total) =
+            summarize_cairn_project(proj, repository, changes);
+        let open_cls = if open_changes > 0 { "pill ok" } else { "pill" };
+        let open_label = if open_changes == 1 {
+            "1 OPEN CHANGE".to_owned()
+        } else {
+            format!("{open_changes} OPEN CHANGES")
+        };
+
+        let progress_txt = proj
+            .get("progress_summary")
+            .or_else(|| proj.get("progress"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format_cairn_progress(spec_count, tasks_done, tasks_total));
+
+        let repo_html = if !repository.is_empty() && repository != name {
+            format!(
+                " <span class=\"muted mono\">{}</span>",
+                escape_html(repository)
+            )
+        } else {
+            String::new()
+        };
+
+        projects_html.push_str(&format!(
+            "<div class=\"row\"><div><strong>{}</strong>{repo_html}{mode_badge}</div><div class=\"actions\"><span class=\"{open_cls}\">{open_label}</span><span class=\"pill\">{}</span></div></div>",
+            escape_html(name),
+            escape_html(&progress_txt),
+        ));
+    }
+
+    format!(
+        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">CAIRN PROJECTS ({project_count})</div>{projects_html}</section>"
+    )
+}
+
+fn slurm_partition_state_class(state: &str) -> &'static str {
+    let lower = state.to_ascii_lowercase();
+    if lower.starts_with("up")
+        || lower.starts_with("idle")
+        || lower.starts_with("alloc")
+        || lower.starts_with("mix")
+    {
+        "pill ok"
+    } else if lower.contains("down") || lower.contains("drain") || lower.contains("fail") {
+        "pill danger"
+    } else {
+        "pill warn"
+    }
+}
+
+fn slurm_job_state_class(state: &str) -> &'static str {
+    let upper = state.to_ascii_uppercase();
+    if upper.starts_with("RUN") || upper.starts_with("COMPLET") {
+        "pill ok"
+    } else if upper.starts_with("PEND") || upper.starts_with("CONFIG") {
+        "pill warn"
+    } else if upper.starts_with("FAIL")
+        || upper.starts_with("CANCEL")
+        || upper.starts_with("TIME")
+        || upper.starts_with("NODE_FAIL")
+    {
+        "pill danger"
+    } else {
+        "pill"
+    }
+}
+
+fn format_slurm_nodes(part: &Value) -> String {
+    let idle = part.get("nodes_idle").and_then(Value::as_u64);
+    let allocated = part.get("nodes_allocated").and_then(Value::as_u64);
+    let total = part.get("nodes_total").and_then(Value::as_u64);
+    match (idle, allocated, total) {
+        (Some(i), Some(a), Some(t)) => format!("{i} idle / {a} alloc / {t} total"),
+        (Some(i), None, Some(t)) => format!("{i}/{t} idle"),
+        (None, None, Some(t)) => format!("{t} total"),
+        _ => part
+            .get("nodes")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .unwrap_or_else(|| "-".to_owned()),
+    }
+}
+
+fn format_slurm_resource_pair(
+    part: &Value,
+    idle_key: &str,
+    total_key: &str,
+    fallback_key: &str,
+) -> String {
+    let idle = part.get(idle_key).and_then(Value::as_u64);
+    let total = part.get(total_key).and_then(Value::as_u64);
+    match (idle, total) {
+        (Some(i), Some(t)) => format!("{i}/{t} idle"),
+        (None, Some(t)) => format!("{t}"),
+        _ => part
+            .get(fallback_key)
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .unwrap_or_else(|| "-".to_owned()),
+    }
+}
+
+fn json_id_string(val: Option<&Value>) -> String {
+    match val {
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => "-".to_owned(),
+    }
+}
+
+fn format_slurm_elapsed(job: &Value) -> String {
+    if let Some(raw) = job.get("elapsed").and_then(Value::as_str)
+        && !raw.is_empty()
+    {
+        return raw.to_owned();
+    }
+    if let Some(secs) = job.get("elapsed_secs").and_then(Value::as_u64) {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        let rem = secs % 60;
+        return format!("{hours:02}:{mins:02}:{rem:02}");
+    }
+    "-".to_owned()
+}
+
+fn format_slurm_time_limit(job: &Value) -> String {
+    if let Some(raw) = job.get("time_limit").and_then(Value::as_str)
+        && !raw.is_empty()
+    {
+        return raw.to_owned();
+    }
+    if let Some(mins) = job.get("time_limit_minutes").and_then(Value::as_u64) {
+        let hours = mins / 60;
+        let rem = mins % 60;
+        return format!("{hours:02}:{rem:02}:00");
+    }
+    "-".to_owned()
+}
+
+fn summarize_cairn_project(
+    proj: &Value,
+    repository: &str,
+    top_changes: Option<&[Value]>,
+) -> (u64, Option<u64>, Option<u64>, Option<u64>) {
+    let direct_open = proj
+        .get("open_changes")
+        .or_else(|| proj.get("open_change_count"))
+        .or_else(|| proj.get("active_changes"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            proj.get("changes").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter(|c| !c.get("archived").and_then(Value::as_bool).unwrap_or(false))
+                    .count() as u64
+            })
+        });
+
+    let direct_specs = proj
+        .get("spec_count")
+        .or_else(|| proj.get("specs_count"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            proj.get("specs").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_array().map(|arr| arr.len() as u64))
+            })
+        });
+
+    let direct_done = proj
+        .get("tasks_done")
+        .or_else(|| proj.get("task_done"))
+        .and_then(Value::as_u64);
+    let direct_total = proj
+        .get("tasks_total")
+        .or_else(|| proj.get("task_total"))
+        .and_then(Value::as_u64);
+
+    if direct_open.is_some() || direct_specs.is_some() || direct_total.is_some() {
+        return (
+            direct_open.unwrap_or(0),
+            direct_specs,
+            direct_done,
+            direct_total,
+        );
+    }
+
+    if let Some(all_changes) = top_changes
+        && !repository.is_empty()
+    {
+        let mut open = 0u64;
+        let mut specs = 0u64;
+        let mut done = 0u64;
+        let mut total = 0u64;
+        for ch in all_changes {
+            let repo_matches = ch
+                .get("repository")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.eq_ignore_ascii_case(repository));
+            if !repo_matches {
+                continue;
+            }
+            if ch.get("archived").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            open = open.saturating_add(1);
+            if ch
+                .get("has_proposal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || ch
+                    .get("has_design")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                specs = specs.saturating_add(1);
+            }
+            done = done.saturating_add(ch.get("task_done").and_then(Value::as_u64).unwrap_or(0));
+            total = total.saturating_add(ch.get("task_total").and_then(Value::as_u64).unwrap_or(0));
+        }
+        return (open, Some(specs), Some(done), Some(total));
+    }
+
+    (0, None, None, None)
+}
+
+fn format_cairn_progress(
+    spec_count: Option<u64>,
+    tasks_done: Option<u64>,
+    tasks_total: Option<u64>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(specs) = spec_count {
+        parts.push(if specs == 1 {
+            "1 spec".to_owned()
+        } else {
+            format!("{specs} specs")
+        });
+    }
+    match (tasks_done, tasks_total) {
+        (Some(done), Some(total)) if total > 0 => {
+            let pct = done.saturating_mul(100) / total;
+            parts.push(format!("{done}/{total} tasks ({pct}%)"));
+        }
+        (Some(done), Some(total)) => {
+            parts.push(format!("{done}/{total} tasks"));
+        }
+        (None, Some(total)) => {
+            parts.push(format!("0/{total} tasks"));
+        }
+        _ => {}
+    }
+    if parts.is_empty() {
+        "no tasks reported".to_owned()
+    } else {
+        parts.join(" · ")
+    }
 }
 
 fn render_finalizers_section(finalizers_json: Option<&Value>) -> String {
@@ -1181,6 +1686,8 @@ mod tests {
         assert_eq!(page.status, 200);
         let text = String::from_utf8(page.body).unwrap_or_default();
         assert!(text.contains("ENROLLED MACHINES, DRIFT &amp; LIVE RESOURCE PRESSURE"));
+        assert!(text.contains("SLURM CLUSTER &amp; QUEUE"));
+        assert!(text.contains("CAIRN PROJECTS (0)"));
         assert!(text.contains("LIFECYCLE FINALIZERS (1 ACTIVE)"));
         assert!(text.contains("ACTIVE FLEET CLAIMS (1)"));
         assert!(text.contains("LIVE CONTROL APIS"));
@@ -1188,7 +1695,9 @@ mod tests {
         assert!(!text.contains("Run Formal Proof"));
         assert!(!text.contains("FORMAL VERIFICATION APIS"));
         assert!(!text.contains("cordon/drain/pause/finalizer/egglog"));
-        assert!(text.contains("/cockpit?modules=machines,finalizers,claims,apis,egglog"));
+        assert!(
+            text.contains("/cockpit?modules=machines,slurm,cairn,finalizers,claims,apis,egglog")
+        );
         assert!(!text.contains("<script"));
     }
 
@@ -1197,6 +1706,8 @@ mod tests {
         let modules = CockpitModules::from_query(Some("modules=MACHINES,egglog"));
         assert!(modules.is_enabled(CockpitModule::Machines));
         assert!(modules.is_enabled(CockpitModule::Egglog));
+        assert!(!modules.is_enabled(CockpitModule::Slurm));
+        assert!(!modules.is_enabled(CockpitModule::Cairn));
         assert!(!modules.is_enabled(CockpitModule::Finalizers));
         assert!(!modules.is_enabled(CockpitModule::Claims));
         assert!(!modules.is_enabled(CockpitModule::Apis));
@@ -1229,6 +1740,8 @@ mod tests {
             None,
             None,
             Some(&finalizers),
+            None,
+            None,
             7,
             1,
             None,
@@ -1241,6 +1754,8 @@ mod tests {
         assert!(text.contains("aspen3"));
         assert!(text.contains("EGGLOG FORMAL PROOF RUNNER"));
         assert!(text.contains("Run Formal Proof"));
+        assert!(!text.contains("SLURM CLUSTER &amp; QUEUE"));
+        assert!(!text.contains("CAIRN PROJECTS"));
         assert!(!text.contains("LIFECYCLE FINALIZERS"));
         assert!(!text.contains("att-hidden"));
         assert!(!text.contains("ACTIVE FLEET CLAIMS"));
@@ -1254,6 +1769,8 @@ mod tests {
     fn cockpit_modules_query_invalid_empty_and_oversized_fall_back_to_default() {
         let default = CockpitModules::default_enabled();
         assert!(default.is_enabled(CockpitModule::Machines));
+        assert!(default.is_enabled(CockpitModule::Slurm));
+        assert!(default.is_enabled(CockpitModule::Cairn));
         assert!(default.is_enabled(CockpitModule::Finalizers));
         assert!(default.is_enabled(CockpitModule::Claims));
         assert!(default.is_enabled(CockpitModule::Apis));
@@ -1278,11 +1795,15 @@ mod tests {
         let mixed = CockpitModules::from_query(Some("modules=claims,unknown"));
         assert!(mixed.is_enabled(CockpitModule::Claims));
         assert!(!mixed.is_enabled(CockpitModule::Machines));
+        assert!(!mixed.is_enabled(CockpitModule::Slurm));
+        assert!(!mixed.is_enabled(CockpitModule::Cairn));
         assert!(!mixed.is_enabled(CockpitModule::Egglog));
 
         let fallback = CockpitModules::from_query(Some("modules=invalid,unknown"));
         let page = render_html_with_modules(
             "kiln-desktop",
+            None,
+            None,
             None,
             None,
             None,
@@ -1296,6 +1817,8 @@ mod tests {
         );
         let text = String::from_utf8(page.body).unwrap_or_default();
         assert!(text.contains("ENROLLED MACHINES, DRIFT &amp; LIVE RESOURCE PRESSURE"));
+        assert!(text.contains("SLURM CLUSTER &amp; QUEUE"));
+        assert!(text.contains("CAIRN PROJECTS (0)"));
         assert!(text.contains("LIFECYCLE FINALIZERS (0 ACTIVE)"));
         assert!(text.contains("ACTIVE FLEET CLAIMS (0)"));
         assert!(text.contains("LIVE CONTROL APIS"));
@@ -1319,6 +1842,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             12,
             2,
             None,
@@ -1333,5 +1858,200 @@ mod tests {
         assert!(text.contains("&lt;ok&gt;"));
         assert!(text.contains("LIVE CONTROL &amp; FORMAL VERIFICATION APIS"));
         assert!(text.contains("POST /api/verify/egglog"));
+    }
+
+    #[test]
+    fn cockpit_slurm_and_cairn_only_subset_renders_and_escapes_xss() {
+        let modules = CockpitModules::from_query(Some("modules=slurm,cairn"));
+        assert!(modules.is_enabled(CockpitModule::Slurm));
+        assert!(modules.is_enabled(CockpitModule::Cairn));
+        assert!(!modules.is_enabled(CockpitModule::Machines));
+        assert!(!modules.is_enabled(CockpitModule::Finalizers));
+        assert!(!modules.is_enabled(CockpitModule::Claims));
+        assert!(!modules.is_enabled(CockpitModule::Apis));
+        assert!(!modules.is_enabled(CockpitModule::Egglog));
+
+        let machines = serde_json::json!({
+            "machines": [{ "machine": "hidden-host", "health": "available", "draining": false }]
+        });
+        let claims = serde_json::json!({
+            "claims": [{
+                "scope": { "target": { "repository": "hidden/repo" } },
+                "holder": { "tool": "antigravity", "host": "hidden-host" },
+                "fence": 77,
+                "purpose": "hidden-claim"
+            }]
+        });
+        let finalizers = serde_json::json!({
+            "att-hidden": {
+                "phase": { "phase": "finalizer_stuck" },
+                "pending": ["worktree_pruned"]
+            }
+        });
+        let slurm = serde_json::json!({
+            "configured": true,
+            "enabled": true,
+            "cluster": "onix-fleet",
+            "default_partition": "batch",
+            "active_jobs": 2,
+            "max_in_flight": 16,
+            "partitions": [
+                {
+                    "name": "batch<script>alert('p')</script>",
+                    "state": "UP",
+                    "nodes_idle": 2,
+                    "nodes_allocated": 1,
+                    "nodes_total": 3,
+                    "cpus_idle": 48,
+                    "cpus_total": 64,
+                    "gpus_idle": 1,
+                    "gpus_total": 2
+                }
+            ],
+            "jobs": [
+                {
+                    "external_ref": "4201",
+                    "name": "train<script>alert('j')</script>",
+                    "partition": "batch",
+                    "state": "RUNNING",
+                    "tenant": "brittonr",
+                    "elapsed_secs": 3725,
+                    "time_limit_minutes": 120
+                }
+            ]
+        });
+        let cairn = serde_json::json!({
+            "projects": [
+                {
+                    "project": "kiln<script>alert('c')</script>",
+                    "repository": "onixresearch/kiln",
+                    "open_changes": 3,
+                    "spec_count": 2,
+                    "tasks_done": 5,
+                    "tasks_total": 10
+                },
+                {
+                    "project": "onix-core",
+                    "repository": "onixcomputer/onix-core",
+                    "mode": "dispatchable"
+                }
+            ],
+            "changes": [
+                {
+                    "repository": "onixcomputer/onix-core",
+                    "change_id": "slurm-rollout",
+                    "archived": false,
+                    "has_proposal": true,
+                    "has_design": true,
+                    "task_done": 2,
+                    "task_total": 4
+                },
+                {
+                    "repository": "onixcomputer/onix-core",
+                    "change_id": "old-done",
+                    "archived": true,
+                    "has_proposal": true,
+                    "task_done": 3,
+                    "task_total": 3
+                }
+            ]
+        });
+
+        let page = render_html_with_modules(
+            "kiln-desktop",
+            Some(&machines),
+            Some(&claims),
+            None,
+            None,
+            Some(&finalizers),
+            Some(&slurm),
+            Some(&cairn),
+            88,
+            4,
+            None,
+            None,
+            &modules,
+        );
+        assert_eq!(page.status, 200);
+        let text = String::from_utf8(page.body).unwrap_or_default();
+
+        // Only Slurm and Cairn panels rendered.
+        assert!(text.contains("SLURM CLUSTER &amp; QUEUE"));
+        assert!(text.contains("onix-fleet"));
+        assert!(text.contains("CONFIGURED"));
+        assert!(text.contains("ENABLED"));
+        assert!(text.contains("ACTIVE JOBS 2/16"));
+        assert!(text.contains("2 idle / 1 alloc / 3 total"));
+        assert!(text.contains("48/64 idle"));
+        assert!(text.contains("1/2 idle"));
+        assert!(text.contains("4201"));
+        assert!(text.contains("RUNNING"));
+        assert!(text.contains("brittonr"));
+        assert!(text.contains("01:02:05 / 02:00:00"));
+
+        assert!(text.contains("CAIRN PROJECTS (2)"));
+        assert!(text.contains("onixresearch/kiln"));
+        assert!(text.contains("3 OPEN CHANGES"));
+        assert!(text.contains("2 specs · 5/10 tasks (50%)"));
+        assert!(text.contains("onix-core"));
+        assert!(text.contains("1 OPEN CHANGE"));
+        assert!(text.contains("1 spec · 2/4 tasks (50%)"));
+
+        // Omitted modules are strictly absent.
+        assert!(!text.contains("ENROLLED MACHINES"));
+        assert!(!text.contains("hidden-host"));
+        assert!(!text.contains("LIFECYCLE FINALIZERS"));
+        assert!(!text.contains("att-hidden"));
+        assert!(!text.contains("ACTIVE FLEET CLAIMS"));
+        assert!(!text.contains("hidden-claim"));
+        assert!(!text.contains("LIVE CONTROL APIS"));
+        assert!(!text.contains("EGGLOG FORMAL PROOF RUNNER"));
+
+        // XSS payloads strictly escaped and zero raw `<script` tags anywhere.
+        assert!(!text.contains("<script"));
+        assert!(text.contains("batch&lt;script&gt;alert(&#x27;p&#x27;)&lt;/script&gt;"));
+        assert!(text.contains("train&lt;script&gt;alert(&#x27;j&#x27;)&lt;/script&gt;"));
+        assert!(text.contains("kiln&lt;script&gt;alert(&#x27;c&#x27;)&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn cockpit_slurm_unconfigured_and_empty_cairn_render_cleanly() {
+        let unconfigured = serde_json::json!({
+            "configured": false,
+            "enabled": false,
+            "active_jobs": 0,
+            "max_in_flight": 0,
+            "partitions": [],
+            "jobs": []
+        });
+        let slurm_html = render_slurm_section(Some(&unconfigured));
+        assert!(slurm_html.contains("SLURM CLUSTER &amp; QUEUE"));
+        assert!(slurm_html.contains("Slurm cluster not configured"));
+        assert!(slurm_html.contains("UNCONFIGURED"));
+
+        let slurm_none_html = render_slurm_section(None);
+        assert!(slurm_none_html.contains("Slurm cluster not configured"));
+
+        // Malformed Slurm payload does not panic.
+        let slurm_malformed = serde_json::json!({
+            "configured": true,
+            "partitions": "not-an-array",
+            "jobs": 12345
+        });
+        let slurm_malformed_html = render_slurm_section(Some(&slurm_malformed));
+        assert!(slurm_malformed_html.contains("No Slurm partitions reported."));
+        assert!(slurm_malformed_html.contains("No active or recent Slurm jobs."));
+
+        let cairn_empty = serde_json::json!({ "projects": [] });
+        let cairn_empty_html = render_cairn_section(Some(&cairn_empty));
+        assert!(cairn_empty_html.contains("CAIRN PROJECTS (0)"));
+        assert!(cairn_empty_html.contains("No Cairn projects reported"));
+
+        let cairn_none_html = render_cairn_section(None);
+        assert!(cairn_none_html.contains("No Cairn projects reported"));
+
+        // Malformed Cairn payload does not panic.
+        let cairn_bad = serde_json::json!("not-an-object");
+        assert!(render_cairn_section(Some(&cairn_bad)).contains("No Cairn projects reported"));
     }
 }
