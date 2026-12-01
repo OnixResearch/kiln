@@ -39,6 +39,9 @@ pub const MAX_PROMPT_BYTES: usize = 32 * 1_024;
 pub const MAX_READ_LINES: u32 = 1_000;
 pub const MAX_HANDLE_BYTES: usize = 64;
 pub const MAX_BRANCH_BYTES: usize = 200;
+pub const MAX_PANE_TITLE_BYTES: usize = 512;
+pub const MAX_PANE_PATH_BYTES: usize = 1_024;
+pub const MAX_PANE_LABEL_BYTES: usize = 128;
 pub const POLL_INTERVAL_MS: u64 = 20;
 pub const TEARDOWN_TIMEOUT_MS: u64 = 2_000;
 /// No stdin is sent (`Input::Null`), but `bounded-exec` requires a nonzero bound.
@@ -281,12 +284,48 @@ struct WirePane {
     pane_id: String,
 }
 
-/// One native terminal pane's public identity; no terminal contents.
-#[derive(Debug, Deserialize, Serialize)]
+/// Scrollback position and viewport height for one Herdr pane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct PaneScroll {
+    pub offset_from_bottom: u32,
+    pub max_offset_from_bottom: u32,
+    pub viewport_rows: u16,
+}
+
+/// One native terminal pane's public identity and sanitized Herdr metadata;
+/// raw terminal contents are never included, and raw `terminal_title` is
+/// omitted when serializing public window inventories.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct HerdrPane {
     pub pane_id: String,
     pub workspace_id: String,
     pub tab_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_status: Option<AgentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, alias = "label", skip_serializing_if = "Option::is_none")]
+    pub pane_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<bool>,
+    #[serde(default, skip_serializing)]
+    pub terminal_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_title_stripped: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll: Option<PaneScroll>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -412,22 +451,7 @@ impl HerdrClient {
 
     fn panes(&self, machine: &HerdrMachine) -> Result<Vec<HerdrPane>, HerdrFailure> {
         let stdout = self.execute(machine, &["pane", "list"], Effect::Read, self.timeout())?;
-        let list: PaneList = decode(&stdout, "pane_list", Effect::Read)?;
-        if list.panes.len() > MAX_LISTED_PANES {
-            return Err(HerdrFailure::rejected("herdr pane list exceeds its bound"));
-        }
-        let mut seen = BTreeSet::new();
-        if list.panes.iter().any(|pane| {
-            !handle(&pane.workspace_id)
-                || !handle(&pane.tab_id)
-                || !pane_handle(&pane.pane_id)
-                || !seen.insert(pane.pane_id.as_str())
-        }) {
-            return Err(HerdrFailure::rejected(
-                "herdr pane list has invalid or duplicate identities",
-            ));
-        }
-        Ok(list.panes)
+        decode_and_sanitize_pane_list(&stdout)
     }
 
     /// Re-observe the selected host and read only a pane listed there by its
@@ -1162,6 +1186,68 @@ fn bounded(value: &str) -> String {
     detail(value.as_bytes()).unwrap_or_default()
 }
 
+/// Decode a `herdr pane list` result envelope, enforce strict identity
+/// validation and list bounds, and sanitize/bound optional metadata fields
+/// without rejecting valid panes for long titles or paths.
+fn decode_and_sanitize_pane_list(stdout: &[u8]) -> Result<Vec<HerdrPane>, HerdrFailure> {
+    let mut list: PaneList = decode(stdout, "pane_list", Effect::Read)?;
+    if list.panes.len() > MAX_LISTED_PANES {
+        return Err(HerdrFailure::rejected("herdr pane list exceeds its bound"));
+    }
+    let mut seen = BTreeSet::new();
+    if list.panes.iter().any(|pane| {
+        !handle(&pane.workspace_id)
+            || !handle(&pane.tab_id)
+            || !pane_handle(&pane.pane_id)
+            || !seen.insert(pane.pane_id.as_str())
+    }) {
+        return Err(HerdrFailure::rejected(
+            "herdr pane list has invalid or duplicate identities",
+        ));
+    }
+    for pane in &mut list.panes {
+        sanitize_pane(pane);
+    }
+    Ok(list.panes)
+}
+
+fn sanitize_pane(pane: &mut HerdrPane) {
+    pane.agent = sanitize_optional_pane_text(pane.agent.take(), MAX_PANE_LABEL_BYTES);
+    pane.name = sanitize_optional_pane_text(pane.name.take(), MAX_PANE_LABEL_BYTES);
+    pane.pane_label = sanitize_optional_pane_text(pane.pane_label.take(), MAX_PANE_LABEL_BYTES);
+    pane.cwd = sanitize_optional_pane_text(pane.cwd.take(), MAX_PANE_PATH_BYTES);
+    pane.foreground_cwd =
+        sanitize_optional_pane_text(pane.foreground_cwd.take(), MAX_PANE_PATH_BYTES);
+    pane.terminal_title =
+        sanitize_optional_pane_text(pane.terminal_title.take(), MAX_PANE_TITLE_BYTES);
+    pane.terminal_title_stripped =
+        sanitize_optional_pane_text(pane.terminal_title_stripped.take(), MAX_PANE_TITLE_BYTES);
+    pane.terminal_id = sanitize_optional_pane_text(pane.terminal_id.take(), MAX_PANE_LABEL_BYTES);
+}
+
+/// Strip Unicode control characters and bound UTF-8 byte length cleanly.
+fn sanitize_optional_pane_text(value: Option<String>, max_bytes: usize) -> Option<String> {
+    let raw = value?;
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for character in raw.chars() {
+        if character.is_control() {
+            continue;
+        }
+        if out.len().saturating_add(character.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(character);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == out.len() {
+        Some(out)
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 /// Keep only a bounded, control-free first line of diagnostics.
 fn detail(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
@@ -1266,7 +1352,7 @@ mod tests {
             {"pane_id":"w1:p4","rect":{"width":500,"height":500,"x":0,"y":0}}]}}}"#;
         let decoded: Result<PaneLayoutResult, _> = decode(layout, "pane_layout", Effect::Read);
         let Ok(decoded) = decoded else {
-            panic!("layout must decode");
+            unreachable!("layout must decode");
         };
         assert_eq!(
             pane_size(&decoded.layout, "w1:p1").ok().flatten(),
@@ -1287,5 +1373,170 @@ mod tests {
         assert_eq!(pane_size(&decoded.layout, "w1:p9").ok().flatten(), None);
         let wrong = br#"{"result":{"type":"pane_list","panes":[]}}"#;
         assert!(decode::<PaneLayoutResult>(wrong, "pane_layout", Effect::Read).is_err());
+    }
+
+    #[test]
+    fn pane_list_decodes_full_herdr_payload_and_omits_raw_terminal_title_on_wire() {
+        let live = br#"{"id":"cli:pane:list","result":{"type":"pane_list","panes":[
+            {
+                "pane_id":"w1:p1",
+                "workspace_id":"w1",
+                "tab_id":"w1:t1",
+                "agent_status":"working",
+                "agent":"claude",
+                "name":"kiln-0123456789ab",
+                "label":"backend-pane",
+                "cwd":"/srv/kiln",
+                "foreground_cwd":"/srv/kiln/crates/kiln-adapter-herdr",
+                "focused":true,
+                "seen":false,
+                "terminal_title":"\u001b]0;private raw title\u0007",
+                "terminal_title_stripped":"Running cargo test",
+                "scroll":{"offset_from_bottom":12,"max_offset_from_bottom":240,"viewport_rows":40},
+                "revision":42,
+                "terminal_id":"term_7"
+            },
+            {
+                "pane_id":"w2:p2",
+                "workspace_id":"w2",
+                "tab_id":"w2:t1",
+                "agent_status":"done",
+                "pane_label":"explicit-label"
+            }
+        ]}}"#;
+        let panes = decode_and_sanitize_pane_list(live)
+            .unwrap_or_else(|failure| unreachable!("live pane list must decode: {failure}"));
+        assert_eq!(panes.len(), 2);
+        let first = panes.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(first.pane_id, "w1:p1");
+        assert_eq!(first.workspace_id, "w1");
+        assert_eq!(first.tab_id, "w1:t1");
+        assert_eq!(first.agent_status, Some(AgentStatus::Working));
+        assert_eq!(first.agent.as_deref(), Some("claude"));
+        assert_eq!(first.name.as_deref(), Some("kiln-0123456789ab"));
+        assert_eq!(first.pane_label.as_deref(), Some("backend-pane"));
+        assert_eq!(first.cwd.as_deref(), Some("/srv/kiln"));
+        assert_eq!(
+            first.foreground_cwd.as_deref(),
+            Some("/srv/kiln/crates/kiln-adapter-herdr")
+        );
+        assert_eq!(first.focused, Some(true));
+        assert_eq!(first.seen, Some(false));
+        assert_eq!(
+            first.terminal_title.as_deref(),
+            Some("]0;private raw title")
+        );
+        assert_eq!(
+            first.terminal_title_stripped.as_deref(),
+            Some("Running cargo test")
+        );
+        assert_eq!(
+            first.scroll,
+            Some(PaneScroll {
+                offset_from_bottom: 12,
+                max_offset_from_bottom: 240,
+                viewport_rows: 40,
+            })
+        );
+        assert_eq!(first.revision, Some(42));
+        assert_eq!(first.terminal_id.as_deref(), Some("term_7"));
+
+        let wire = serde_json::to_value(first)
+            .unwrap_or_else(|err| unreachable!("pane must serialize: {err}"));
+        assert!(wire.get("terminal_title").is_none());
+        assert_eq!(
+            wire.get("terminal_title_stripped")
+                .and_then(serde_json::Value::as_str),
+            Some("Running cargo test")
+        );
+        assert_eq!(
+            wire.get("pane_label").and_then(serde_json::Value::as_str),
+            Some("backend-pane")
+        );
+
+        let second = panes.get(1).unwrap_or_else(|| unreachable!());
+        assert_eq!(second.agent_status, Some(AgentStatus::Done));
+        assert_eq!(second.pane_label.as_deref(), Some("explicit-label"));
+    }
+
+    #[test]
+    fn pane_list_preserves_legacy_three_field_wire_shape() {
+        let legacy = br#"{"result":{"type":"pane_list","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1"}]}}"#;
+        let panes = decode_and_sanitize_pane_list(legacy)
+            .unwrap_or_else(|failure| unreachable!("legacy pane list must decode: {failure}"));
+        let serialized = serde_json::to_string(&panes)
+            .unwrap_or_else(|err| unreachable!("legacy pane must serialize: {err}"));
+        assert_eq!(
+            serialized,
+            r#"[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1"}]"#
+        );
+    }
+
+    #[test]
+    fn pane_list_sanitizes_control_chars_and_bounds_long_metadata_without_rejecting() {
+        let long_title = "🔥".repeat(200);
+        let long_path = format!("/{}", "a".repeat(MAX_PANE_PATH_BYTES + 200));
+        let long_label = format!("\u{0000}\u{0007}lbl-{}\n\r\u{001b}", "b".repeat(300));
+        let payload = serde_json::json!({
+            "result": {
+                "type": "pane_list",
+                "panes": [{
+                    "pane_id": "w1:p1",
+                    "workspace_id": "w1",
+                    "tab_id": "w1:t1",
+                    "agent": "\u{001b}[31mclaude\u{0007}\n",
+                    "name": "   \u{0000}\u{0007}\n  ",
+                    "pane_label": long_label,
+                    "cwd": long_path,
+                    "foreground_cwd": "/tmp/\u{0000}ok\u{009b}",
+                    "terminal_title": long_title,
+                    "terminal_title_stripped": long_title,
+                    "terminal_id": "term_\u{0001}9"
+                }]
+            }
+        });
+        let bytes = serde_json::to_vec(&payload)
+            .unwrap_or_else(|err| unreachable!("fixture must serialize: {err}"));
+        let panes = decode_and_sanitize_pane_list(&bytes).unwrap_or_else(|failure| {
+            unreachable!("long/control metadata must sanitize: {failure}")
+        });
+        let pane = panes.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(pane.agent.as_deref(), Some("[31mclaude"));
+        assert_eq!(pane.name, None);
+        assert_eq!(
+            pane.pane_label.as_ref().map(String::len),
+            Some(MAX_PANE_LABEL_BYTES)
+        );
+        assert!(
+            pane.pane_label
+                .as_deref()
+                .is_some_and(|v| v.starts_with("lbl-") && !v.chars().any(char::is_control))
+        );
+        assert_eq!(
+            pane.cwd.as_ref().map(String::len),
+            Some(MAX_PANE_PATH_BYTES)
+        );
+        assert_eq!(pane.foreground_cwd.as_deref(), Some("/tmp/ok"));
+        assert_eq!(
+            pane.terminal_title_stripped.as_ref().map(String::len),
+            Some(MAX_PANE_TITLE_BYTES)
+        );
+        assert_eq!(pane.terminal_id.as_deref(), Some("term_9"));
+    }
+
+    #[test]
+    fn pane_list_still_rejects_invalid_duplicate_or_oversized_identities() {
+        for bad in [
+            br#"{"result":{"type":"pane_list","panes":[{"pane_id":"bad-id","workspace_id":"w1","tab_id":"w1:t1"}]}}"#.as_slice(),
+            br#"{"result":{"type":"pane_list","panes":[{"pane_id":"w1:p1","workspace_id":"--bad","tab_id":"w1:t1"}]}}"#.as_slice(),
+            br#"{"result":{"type":"pane_list","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"bad tab"}]}}"#.as_slice(),
+            br#"{"result":{"type":"pane_list","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1"},{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1"}]}}"#.as_slice(),
+            br#"{"result":{"type":"pane_list","panes":[{"pane_id":"w1:p1","workspace_id":"w1","tab_id":"w1:t1","agent_status":"sleeping"}]}}"#.as_slice(),
+        ] {
+            let err = decode_and_sanitize_pane_list(bad)
+                .err()
+                .unwrap_or_else(|| unreachable!("invalid pane list must be rejected"));
+            assert_eq!(err.class, FailureClass::Rejected);
+        }
     }
 }

@@ -15,7 +15,7 @@ pub mod placement;
 
 pub use client::{
     AgentObservation, AgentStatus, CreatedWorktree, FailureClass, HerdrAgent, HerdrClient,
-    HerdrFailure, StartedAgent, WorktreeEntry,
+    HerdrFailure, HerdrPane, PaneScroll, StartedAgent, WorktreeEntry,
 };
 pub use inventory::{
     AgentKind, AgentSlots, HerdrEnvironment, HerdrInventory, HerdrMachine, INVENTORY_SCHEMA,

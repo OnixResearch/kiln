@@ -10,7 +10,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{CanvasRenderingContext2d, Element, HtmlCanvasElement};
 
-use crate::grid::{BACKGROUND, Cell, Rgb, Snapshot};
+use crate::grid::{BACKGROUND, CURSOR_COLOR, Cell, Rgb, Snapshot};
 
 const FONT_PX: f64 = 13.0;
 const LINE_HEIGHT: f64 = 1.25;
@@ -19,6 +19,9 @@ const FONT_FAMILY: &str = "ui-monospace, SFMono-Regular, Menlo, Consolas, monosp
 const RULE_PX: f64 = 1.0;
 const UNDERLINE_AT: f64 = 0.9;
 const STRIKEOUT_AT: f64 = 0.55;
+/// Subtle visible-cursor outline thickness (CSS pixels) and opacity.
+const CURSOR_OUTLINE_PX: f64 = 1.0;
+const CURSOR_OUTLINE_ALPHA: f64 = 0.65;
 const MIN_PIXEL_RATIO: f64 = 1.0;
 const MAX_PIXEL_RATIO: f64 = 3.0;
 /// Cap canvas backing store dimensions so 500x500 grids cannot exceed browser 2D canvas limits.
@@ -28,7 +31,10 @@ const MAX_CANVAS_AREA_PX: f64 = 67_108_864.0;
 fn bounded_pixel_ratio(device_ratio: f64, width: f64, height: f64) -> f64 {
     let side_cap = MAX_CANVAS_SIDE_PX / width.max(height).max(1.0);
     let area_cap = (MAX_CANVAS_AREA_PX / (width * height).max(1.0)).sqrt();
-    let cap = MAX_PIXEL_RATIO.min(side_cap).min(area_cap).max(MIN_PIXEL_RATIO);
+    let cap = MAX_PIXEL_RATIO
+        .min(side_cap)
+        .min(area_cap)
+        .max(MIN_PIXEL_RATIO);
     device_ratio.clamp(MIN_PIXEL_RATIO, cap)
 }
 
@@ -39,6 +45,11 @@ fn failure(message: &str) -> JsError {
 fn css(color: Rgb, out: &mut String) {
     out.clear();
     let _ = write!(out, "#{:02x}{:02x}{:02x}", color.r, color.g, color.b);
+}
+
+fn css_rgba(color: Rgb, alpha: f64, out: &mut String) {
+    out.clear();
+    let _ = write!(out, "rgba({}, {}, {}, {alpha})", color.r, color.g, color.b);
 }
 
 fn font(bold: bool, italic: bool) -> String {
@@ -96,8 +107,8 @@ impl HerdrViewer {
     /// drawing.
     pub fn render(&self, bytes: &[u8], columns: u16, rows: u16) -> Result<bool, JsError> {
         let snapshot = Snapshot::parse(bytes, columns, rows).map_err(|error| failure(&error))?;
-        let device_ratio = web_sys::window()
-            .map_or(MIN_PIXEL_RATIO, |window| window.device_pixel_ratio());
+        let device_ratio =
+            web_sys::window().map_or(MIN_PIXEL_RATIO, |window| window.device_pixel_ratio());
         let context = &self.context;
         context.set_font(&font(false, false));
         let cell_width = context
@@ -162,6 +173,7 @@ impl HerdrViewer {
                 paint_rules(context, cell, x, y, geometry, &mut color);
             }
         }
+        paint_cursor(context, &snapshot, geometry, &mut color);
         // Fallback content for assistive technology, as text, never markup.
         self.canvas.set_text_content(Some(&snapshot.plain_text()));
         Ok(snapshot.clipped)
@@ -230,5 +242,34 @@ fn paint_rules(
     }
     if cell.strikeout {
         context.fill_rect(x, y + geometry.cell_height * STRIKEOUT_AT, span, RULE_PX);
+    }
+}
+
+/// Paint a subtle, non-overlapping outline around the visible cursor cell.
+fn paint_cursor(
+    context: &CanvasRenderingContext2d,
+    snapshot: &Snapshot,
+    geometry: Geometry,
+    color: &mut String,
+) {
+    let Some((row, column)) = snapshot.cursor else {
+        return;
+    };
+    let Some(cell) = snapshot.cell(row, column) else {
+        return;
+    };
+    let span = if cell.wide { 2.0 } else { 1.0 } * geometry.cell_width;
+    let x = f64::from(column) * geometry.cell_width;
+    let y = f64::from(row) * geometry.cell_height;
+    let height = geometry.cell_height;
+    let thickness = CURSOR_OUTLINE_PX.min(span / 2.0).min(height / 2.0);
+    let inner_height = (height - 2.0 * thickness).max(0.0);
+    css_rgba(CURSOR_COLOR, CURSOR_OUTLINE_ALPHA, color);
+    context.set_fill_style_str(color);
+    context.fill_rect(x, y, span, thickness);
+    context.fill_rect(x, y + height - thickness, span, thickness);
+    if inner_height > 0.0 {
+        context.fill_rect(x, y + thickness, thickness, inner_height);
+        context.fill_rect(x + span - thickness, y + thickness, thickness, inner_height);
     }
 }

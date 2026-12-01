@@ -15,6 +15,16 @@ pub const MAX_JSON_DEPTH: usize = 64;
 pub const PERMILLE_DIVISOR: u64 = 10;
 /// Upper bound applied when clamping percentage telemetry.
 pub const MAX_PRESSURE_PCT: u64 = 100;
+/// Herdr sidebar attention rank for a blocked pane (highest urgency).
+pub const HERDR_ATTENTION_RANK_BLOCKED: u8 = 0;
+/// Herdr sidebar attention rank for an actively working pane.
+pub const HERDR_ATTENTION_RANK_WORKING: u8 = 1;
+/// Herdr sidebar attention rank for a finished/unseen idle pane.
+pub const HERDR_ATTENTION_RANK_DONE: u8 = 2;
+/// Herdr sidebar attention rank for a seen idle pane.
+pub const HERDR_ATTENTION_RANK_IDLE: u8 = 3;
+/// Herdr sidebar attention rank for an unknown or shell pane (lowest urgency).
+pub const HERDR_ATTENTION_RANK_SHELL: u8 = 4;
 
 /// Active section / view inside the Kiln Steering Cockpit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -196,16 +206,132 @@ pub struct PaneSnapshot {
     pub pane_id: String,
     pub title: String,
     pub command: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub tab_id: Option<String>,
+    #[serde(default)]
+    pub agent_status: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub pane_label: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub seen: Option<bool>,
+    #[serde(default)]
+    pub terminal_title_stripped: Option<String>,
+    #[serde(default)]
+    pub scroll_offset_from_bottom: Option<u32>,
+    #[serde(default)]
+    pub scroll_max_offset: Option<u32>,
+    #[serde(default)]
+    pub viewport_rows: Option<u16>,
+}
+
+/// Map Herdr pane status (`blocked`/`working`/`done`/`idle`/`unknown`) and
+/// optional `seen` flag to Herdr's canonical `(dot, label)` status pair.
+#[must_use]
+pub fn herdr_state_dot_and_label(
+    agent_status: Option<&str>,
+    seen: Option<bool>,
+) -> (&'static str, &'static str) {
+    let Some(status) = agent_status.map(str::trim) else {
+        return ("·", "idle");
+    };
+    if status.eq_ignore_ascii_case("blocked") {
+        ("●", "blocked")
+    } else if status.eq_ignore_ascii_case("working") {
+        ("●", "working")
+    } else if status.eq_ignore_ascii_case("done") {
+        ("●", "done")
+    } else if status.eq_ignore_ascii_case("idle") {
+        if seen == Some(false) {
+            ("●", "done")
+        } else {
+            ("○", "idle")
+        }
+    } else {
+        ("·", "idle")
+    }
+}
+
+/// Map Herdr pane status and optional `seen` flag to ascending attention rank
+/// (`blocked -> working -> done -> idle -> shell`).
+#[must_use]
+pub fn herdr_attention_rank(agent_status: Option<&str>, seen: Option<bool>) -> u8 {
+    let Some(status) = agent_status.map(str::trim) else {
+        return HERDR_ATTENTION_RANK_SHELL;
+    };
+    if status.eq_ignore_ascii_case("blocked") {
+        HERDR_ATTENTION_RANK_BLOCKED
+    } else if status.eq_ignore_ascii_case("working") {
+        HERDR_ATTENTION_RANK_WORKING
+    } else if status.eq_ignore_ascii_case("done") {
+        HERDR_ATTENTION_RANK_DONE
+    } else if status.eq_ignore_ascii_case("idle") {
+        if seen == Some(false) {
+            HERDR_ATTENTION_RANK_DONE
+        } else {
+            HERDR_ATTENTION_RANK_IDLE
+        }
+    } else {
+        HERDR_ATTENTION_RANK_SHELL
+    }
 }
 
 impl PaneSnapshot {
-    /// Returns `true` when `filter` matches this pane's host, id, title, or command.
+    /// Returns `true` when `filter` matches this pane's host, identifiers,
+    /// title, command, status, agent, label, cwd, or stripped terminal title.
     #[must_use]
     pub fn matches(&self, filter: &str) -> bool {
         matches_filter(&self.machine, filter)
             || matches_filter(&self.pane_id, filter)
             || matches_filter(&self.title, filter)
             || matches_filter(&self.command, filter)
+            || self
+                .workspace_id
+                .as_deref()
+                .is_some_and(|v| matches_filter(v, filter))
+            || self
+                .tab_id
+                .as_deref()
+                .is_some_and(|v| matches_filter(v, filter))
+            || self
+                .agent_status
+                .as_deref()
+                .is_some_and(|v| matches_filter(v, filter))
+            || self
+                .agent
+                .as_deref()
+                .is_some_and(|v| matches_filter(v, filter))
+            || self
+                .pane_label
+                .as_deref()
+                .is_some_and(|v| matches_filter(v, filter))
+            || self
+                .cwd
+                .as_deref()
+                .is_some_and(|v| matches_filter(v, filter))
+            || self
+                .terminal_title_stripped
+                .as_deref()
+                .is_some_and(|v| matches_filter(v, filter))
+    }
+
+    /// Herdr canonical `(dot, label)` status indicator for this pane.
+    #[must_use]
+    pub fn herdr_state_dot_and_label(&self) -> (&'static str, &'static str) {
+        herdr_state_dot_and_label(self.agent_status.as_deref(), self.seen)
+    }
+
+    /// Herdr attention sort rank (`blocked -> working -> done -> idle -> shell`).
+    #[must_use]
+    pub fn herdr_attention_rank(&self) -> u8 {
+        herdr_attention_rank(self.agent_status.as_deref(), self.seen)
     }
 }
 
@@ -675,15 +801,70 @@ pub fn parse_windows_json(machine: &str, raw: &str) -> Vec<PaneSnapshot> {
                 .and_then(JsonValue::as_str)
                 .unwrap_or("pane")
                 .to_string();
+            let workspace_id = w
+                .get("workspace_id")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let tab_id = w
+                .get("tab_id")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let agent_status = w
+                .get("agent_status")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let agent = w
+                .get("agent")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let pane_label = w
+                .get("pane_label")
+                .or_else(|| w.get("label"))
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let cwd = w
+                .get("cwd")
+                .or_else(|| w.get("foreground_cwd"))
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let focused = w
+                .get("focused")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let seen = w.get("seen").and_then(JsonValue::as_bool);
+            let terminal_title_stripped = w
+                .get("terminal_title_stripped")
+                .and_then(JsonValue::as_str)
+                .map(ToString::to_string);
+            let scroll = w.get("scroll").filter(|s| s.as_object().is_some());
+            let scroll_offset_from_bottom = scroll
+                .and_then(|s| s.get("offset_from_bottom"))
+                .or_else(|| w.get("scroll_offset_from_bottom"))
+                .and_then(JsonValue::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            let scroll_max_offset = scroll
+                .and_then(|s| s.get("max_offset_from_bottom"))
+                .or_else(|| w.get("scroll_max_offset"))
+                .and_then(JsonValue::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            let viewport_rows = scroll
+                .and_then(|s| s.get("viewport_rows"))
+                .or_else(|| w.get("viewport_rows"))
+                .and_then(JsonValue::as_u64)
+                .and_then(|n| u16::try_from(n).ok());
             let title = w
                 .get("title")
                 .or_else(|| w.get("name"))
+                .or_else(|| w.get("terminal_title_stripped"))
+                .or_else(|| w.get("pane_label"))
+                .or_else(|| w.get("label"))
                 .and_then(JsonValue::as_str)
                 .unwrap_or("")
                 .to_string();
             let command = w
                 .get("command")
                 .or_else(|| w.get("current_command"))
+                .or_else(|| w.get("agent"))
                 .and_then(JsonValue::as_str)
                 .unwrap_or("")
                 .to_string();
@@ -692,6 +873,18 @@ pub fn parse_windows_json(machine: &str, raw: &str) -> Vec<PaneSnapshot> {
                 pane_id,
                 title,
                 command,
+                workspace_id,
+                tab_id,
+                agent_status,
+                agent,
+                pane_label,
+                cwd,
+                focused,
+                seen,
+                terminal_title_stripped,
+                scroll_offset_from_bottom,
+                scroll_max_offset,
+                viewport_rows,
             }
         })
         .collect()
@@ -1171,12 +1364,14 @@ mod tests {
                     pane_id: "%4".into(),
                     title: "kiln-ui".into(),
                     command: "cargo".into(),
+                    ..PaneSnapshot::default()
                 },
                 PaneSnapshot {
                     machine: "aspen3".into(),
                     pane_id: "%9".into(),
                     title: "shell".into(),
                     command: "zsh".into(),
+                    ..PaneSnapshot::default()
                 },
             ]
         );
@@ -1246,6 +1441,7 @@ mod tests {
                 pane_id: "%1".into(),
                 title: "Build".into(),
                 command: "cargo".into(),
+                ..PaneSnapshot::default()
             }],
             dispatch_state: "running".into(),
             error: None,
@@ -1455,5 +1651,200 @@ mod tests {
         assert_eq!(item.deferral_reason, None);
         assert_eq!(item.permitted_paths, vec!["ok".to_string()]);
         assert_eq!(item.source_kind, "");
+    }
+
+    #[test]
+    fn parses_rich_herdr_windows_and_handles_legacy_and_malformed_fields() {
+        let rich = r#"{
+            "machine": "aspen3",
+            "windows": [
+                {
+                    "pane_id": "w1:p1",
+                    "workspace_id": "w1",
+                    "tab_id": "w1:t1",
+                    "agent_status": "working",
+                    "agent": "claude",
+                    "pane_label": "backend",
+                    "cwd": "/srv/kiln",
+                    "focused": true,
+                    "seen": false,
+                    "terminal_title_stripped": "cargo test --offline",
+                    "scroll": {
+                        "offset_from_bottom": 18,
+                        "max_offset_from_bottom": 300,
+                        "viewport_rows": 42
+                    }
+                },
+                {
+                    "pane_id": "w2:p2",
+                    "workspace_id": "w2",
+                    "tab_id": "w2:t2",
+                    "agent_status": "blocked",
+                    "agent": "omp",
+                    "label": "legacy-label-key",
+                    "foreground_cwd": "/srv/herdr"
+                },
+                {
+                    "pane_id": "w3:p3",
+                    "workspace_id": 123,
+                    "tab_id": false,
+                    "agent_status": 99,
+                    "agent": null,
+                    "pane_label": [],
+                    "cwd": {},
+                    "focused": "yes",
+                    "seen": "no",
+                    "terminal_title_stripped": 42,
+                    "scroll": {
+                        "offset_from_bottom": 99999999999999,
+                        "max_offset_from_bottom": -1,
+                        "viewport_rows": 70000
+                    }
+                }
+            ]
+        }"#;
+        let panes = parse_windows_json("aspen3", rich);
+        assert_eq!(panes.len(), 3);
+
+        let first = panes.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(first.machine, "aspen3");
+        assert_eq!(first.pane_id, "w1:p1");
+        assert_eq!(first.workspace_id.as_deref(), Some("w1"));
+        assert_eq!(first.tab_id.as_deref(), Some("w1:t1"));
+        assert_eq!(first.agent_status.as_deref(), Some("working"));
+        assert_eq!(first.agent.as_deref(), Some("claude"));
+        assert_eq!(first.pane_label.as_deref(), Some("backend"));
+        assert_eq!(first.cwd.as_deref(), Some("/srv/kiln"));
+        assert!(first.focused);
+        assert_eq!(first.seen, Some(false));
+        assert_eq!(
+            first.terminal_title_stripped.as_deref(),
+            Some("cargo test --offline")
+        );
+        assert_eq!(first.title, "cargo test --offline");
+        assert_eq!(first.command, "claude");
+        assert_eq!(first.scroll_offset_from_bottom, Some(18));
+        assert_eq!(first.scroll_max_offset, Some(300));
+        assert_eq!(first.viewport_rows, Some(42));
+        assert!(first.matches("w1:t1"));
+        assert!(first.matches("CLAUDE"));
+        assert!(first.matches("WORKING"));
+        assert!(first.matches("backend"));
+        assert!(first.matches("/srv/kiln"));
+        assert!(first.matches("cargo test"));
+        assert!(!first.matches("nonexistent"));
+
+        let second = panes.get(1).unwrap_or_else(|| unreachable!());
+        assert_eq!(second.pane_label.as_deref(), Some("legacy-label-key"));
+        assert_eq!(second.cwd.as_deref(), Some("/srv/herdr"));
+        assert_eq!(second.title, "legacy-label-key");
+        assert_eq!(second.command, "omp");
+        assert!(!second.focused);
+        assert_eq!(second.seen, None);
+
+        let third = panes.get(2).unwrap_or_else(|| unreachable!());
+        assert_eq!(third.pane_id, "w3:p3");
+        assert_eq!(third.workspace_id, None);
+        assert_eq!(third.tab_id, None);
+        assert_eq!(third.agent_status, None);
+        assert_eq!(third.agent, None);
+        assert_eq!(third.pane_label, None);
+        assert_eq!(third.cwd, None);
+        assert!(!third.focused);
+        assert_eq!(third.seen, None);
+        assert_eq!(third.terminal_title_stripped, None);
+        assert_eq!(third.scroll_offset_from_bottom, None);
+        assert_eq!(third.scroll_max_offset, None);
+        assert_eq!(third.viewport_rows, None);
+    }
+
+    #[test]
+    fn herdr_state_indicators_and_attention_ordering_match_herdr_contract() {
+        assert_eq!(
+            herdr_state_dot_and_label(Some("blocked"), Some(true)),
+            ("●", "blocked")
+        );
+        assert_eq!(
+            herdr_state_dot_and_label(Some("WORKING"), None),
+            ("●", "working")
+        );
+        assert_eq!(
+            herdr_state_dot_and_label(Some("done"), Some(true)),
+            ("●", "done")
+        );
+        assert_eq!(
+            herdr_state_dot_and_label(Some("idle"), Some(false)),
+            ("●", "done")
+        );
+        assert_eq!(
+            herdr_state_dot_and_label(Some("idle"), Some(true)),
+            ("○", "idle")
+        );
+        assert_eq!(herdr_state_dot_and_label(Some("idle"), None), ("○", "idle"));
+        assert_eq!(
+            herdr_state_dot_and_label(Some("unknown"), Some(false)),
+            ("·", "idle")
+        );
+        assert_eq!(herdr_state_dot_and_label(None, None), ("·", "idle"));
+        assert_eq!(
+            herdr_state_dot_and_label(Some("unexpected"), None),
+            ("·", "idle")
+        );
+
+        let mut rows = [
+            PaneSnapshot {
+                pane_id: "shell".into(),
+                agent_status: Some("unknown".into()),
+                ..PaneSnapshot::default()
+            },
+            PaneSnapshot {
+                pane_id: "idle-seen".into(),
+                agent_status: Some("idle".into()),
+                seen: Some(true),
+                ..PaneSnapshot::default()
+            },
+            PaneSnapshot {
+                pane_id: "done-unseen".into(),
+                agent_status: Some("idle".into()),
+                seen: Some(false),
+                ..PaneSnapshot::default()
+            },
+            PaneSnapshot {
+                pane_id: "done-explicit".into(),
+                agent_status: Some("done".into()),
+                ..PaneSnapshot::default()
+            },
+            PaneSnapshot {
+                pane_id: "working".into(),
+                agent_status: Some("working".into()),
+                ..PaneSnapshot::default()
+            },
+            PaneSnapshot {
+                pane_id: "blocked".into(),
+                agent_status: Some("blocked".into()),
+                ..PaneSnapshot::default()
+            },
+        ];
+        rows.sort_by_key(PaneSnapshot::herdr_attention_rank);
+        let ordered: Vec<&str> = rows.iter().map(|r| r.pane_id.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "blocked",
+                "working",
+                "done-unseen",
+                "done-explicit",
+                "idle-seen",
+                "shell"
+            ]
+        );
+        assert_eq!(
+            rows.first().map(PaneSnapshot::herdr_state_dot_and_label),
+            Some(("●", "blocked"))
+        );
+        assert_eq!(
+            rows.last().map(PaneSnapshot::herdr_state_dot_and_label),
+            Some(("·", "idle"))
+        );
     }
 }
