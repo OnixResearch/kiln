@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use kiln_adapter_herdr::client::{MAX_PROMPT_BYTES, codes, pane_handle};
+use kiln_adapter_herdr::hc::{validate_window_keys, validate_window_text};
 use kiln_adapter_herdr::{FailureClass, HerdrClient, HerdrFailure, HerdrInventory, MachineLoad};
 use kiln_fleet_core::autoscaler::{AutoscaleObservation, AutoscalePoolSpec, plan_compute_scale};
 use kiln_fleet_core::drift::{
@@ -50,7 +51,10 @@ use kiln_fleet_core::{
     ScopePath, SessionState, SpawnMemberRequest, SwarmEnvelope, SwarmMemberState, SwarmRole,
     SwarmRunConfig, VerdictDecision, max_lease_for, parse_scope_text,
 };
-use kiln_impl_core::{AttemptLedger, Eligibility, WorkLedger};
+use kiln_impl_core::{
+    AdmissionDecision, AttemptLedger, Eligibility, INTERACTIVE_AGENT_EFFECT, WorkLedger,
+};
+use kiln_implementer::{OperatorWorkSpec, WorkMutationOutcome};
 use kiln_review_core::merge_train::{
     DEFAULT_TARGET_BRANCH, MAX_IDENT_BYTES as MAX_MERGE_TRAIN_IDENT_BYTES, MergeTrainCommand,
     MergeTrainError,
@@ -61,6 +65,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::autoscaler::{FailClosedProvisioner, LocalMicroVmProvisioner, apply_compute_scale};
+use crate::cairn_lifecycle::{
+    CairnArtifactKind, CairnDependAction, CairnError, MAX_CAIRN_CHANGE_ID_BYTES, archive_change,
+    create_change, extract_summary, get_detail, list_changes, update_artifact, update_dependency,
+    validate_change, validate_change_id,
+};
 use crate::config::{FleetConfig, fleet_console_target, machine_label, validate_console_url};
 use crate::controls::{
     ControlStore, FleetControls, MAX_EXPIRED_CLAIMS, MAX_PANE_TEXT_BYTES, RequestIdConflict,
@@ -73,6 +82,7 @@ use crate::http::{Request, Response};
 use crate::identity::PeerIdentity;
 use crate::log;
 use crate::merge_train::{MergeTrainStore, MergeTrainStoreError};
+use crate::projects::{ProjectError, ProjectMode, ProjectRegistry, validate_repo_name};
 use crate::store::{Store, classify, error_code};
 use crate::swarm::SwarmLink;
 use crate::workload_identity::{DEFAULT_WORKLOAD_AUDIENCES, WorkloadIdentityIssuer};
@@ -229,6 +239,7 @@ pub struct Service {
     workload_identity_key_path: Option<PathBuf>,
     live_policy: RwLock<LivePolicyState>,
     merge_train: MergeTrainStore,
+    projects: ProjectRegistry,
 }
 
 #[derive(Deserialize)]
@@ -649,6 +660,150 @@ struct MergeTrainReorderBody {
     actor: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowSendBody {
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowKeysBody {
+    keys: Vec<String>,
+}
+
+const fn default_operator_work_priority() -> u16 {
+    50
+}
+
+const fn default_operator_work_interactive() -> bool {
+    true
+}
+
+const fn default_operator_work_budget() -> u32 {
+    2
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkAdmitBody {
+    repository: String,
+    title: String,
+    requested_outcome: String,
+    #[serde(default = "default_operator_work_priority")]
+    priority: u16,
+    #[serde(default)]
+    permitted_paths: Vec<String>,
+    #[serde(default = "default_operator_work_interactive")]
+    interactive: bool,
+    #[serde(default = "default_operator_work_budget")]
+    budget_attempts: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkPriorityBody {
+    priority: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkResetBudgetBody {
+    add_attempts: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkPromoteFleetBody {
+    interactive: bool,
+    #[serde(default)]
+    permitted_paths: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkCancelBody {
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectEnrollBody {
+    repository: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    checkout: Option<PathBuf>,
+    mode: ProjectMode,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectRemoveBody {
+    repository: String,
+    #[serde(default)]
+    cancel_queued_work: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CairnCreateBody {
+    repository: String,
+    change_id: String,
+    request: String,
+    #[serde(default)]
+    domain: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CairnArtifactBody {
+    repository: String,
+    change_id: String,
+    artifact: CairnArtifactKind,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CairnValidateBody {
+    repository: String,
+    change_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CairnDependBody {
+    repository: String,
+    change_id: String,
+    dependency: String,
+    action: CairnDependAction,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CairnPromoteBody {
+    repository: String,
+    change_id: String,
+    #[serde(default = "default_operator_work_priority")]
+    priority: u16,
+    #[serde(default = "default_operator_work_interactive")]
+    interactive: bool,
+    #[serde(default)]
+    permitted_paths: Vec<String>,
+    #[serde(default = "default_operator_work_budget")]
+    budget_attempts: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CairnArchiveBody {
+    repository: String,
+    change_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 type Handled = Result<Response, Response>;
 
 impl Service {
@@ -684,6 +839,7 @@ impl Service {
         };
         let controls = ControlStore::load(&config.implementer.database)?;
         let merge_train = MergeTrainStore::open(&config.implementer.database)?;
+        let projects = ProjectRegistry::load(&config, &store.enrollment)?;
         // Seed static disruption_budgets and taints from config on first startup
         // without clobbering any runtime operator updates already persisted.
         if (!config.disruption_budgets.is_empty() || !config.taints.is_empty())
@@ -769,6 +925,7 @@ impl Service {
             workload_identity_key_path,
             live_policy: RwLock::new(initial_live_policy),
             merge_train,
+            projects,
         })
     }
 
@@ -1103,6 +1260,15 @@ impl Service {
             ("POST", ["machines", name, "windows", pane, "capture"]) if !rest.ends_with('/') => {
                 self.capture_herdr_window(machine, name, pane, request)
             }
+            ("POST", ["machines", name, "windows", pane, "send"]) if !rest.ends_with('/') => {
+                self.send_herdr_window(machine, name, pane, request)
+            }
+            ("POST", ["machines", name, "windows", pane, "keys"]) if !rest.ends_with('/') => {
+                self.keys_herdr_window(machine, name, pane, request)
+            }
+            ("POST", ["machines", name, "windows", pane, "interrupt"]) if !rest.ends_with('/') => {
+                self.interrupt_herdr_window(machine, name, pane, request)
+            }
             ("GET", ["repositories"]) => self.repositories(request.query.as_deref(), now_ms),
             ("POST", ["machines", name, "drain"]) => {
                 self.drain_machine(machine, name, &request.body, now_ms)
@@ -1115,6 +1281,19 @@ impl Service {
             ("POST", ["claims", id, "widen"]) => self.widen(machine, id, &request.body, now_ms),
             ("POST", ["claims", id, "narrow"]) => self.narrow(machine, id, &request.body, now_ms),
             ("GET", ["work"]) => self.work(now_ms),
+            ("POST", ["work", "admit"]) => self.admit_work(machine, &request.body, now_ms),
+            ("POST", ["work", id, "priority"]) => {
+                self.reprioritize_work(machine, id, &request.body, now_ms)
+            }
+            ("POST", ["work", id, "reset-budget"]) => {
+                self.reset_work_budget(machine, id, &request.body, now_ms)
+            }
+            ("POST", ["work", id, "promote-fleet"]) => {
+                self.promote_work_fleet(machine, id, &request.body, now_ms)
+            }
+            ("POST", ["work", id, "cancel"]) => {
+                self.cancel_work(machine, id, &request.body, now_ms)
+            }
             ("GET", ["attempts"]) => self.attempts(now_ms),
             ("GET", ["attempts", id, "pane"]) => self.attempt_pane(id, request.query.as_deref()),
             ("POST", ["attempts", id, "prompt"]) => {
@@ -1218,14 +1397,31 @@ impl Service {
             ("POST", ["merge-train", "reorder"]) => {
                 self.merge_train_reorder(machine, &request.body, now_ms)
             }
+            ("GET", ["projects"]) => self.list_projects(),
+            ("POST", ["projects", "enroll"]) => self.enroll_project(machine, &request.body, now_ms),
+            ("POST", ["projects", "remove"]) => self.remove_project(machine, &request.body, now_ms),
+            ("GET", ["cairn", "changes"]) => self.cairn_changes(request.query.as_deref()),
+            ("GET", ["cairn", "detail"]) => self.cairn_detail(request.query.as_deref()),
+            ("POST", ["cairn", "create"]) => self.cairn_create(machine, &request.body),
+            ("POST", ["cairn", "artifact"]) => self.cairn_artifact(machine, &request.body),
+            ("POST", ["cairn", "validate"]) => self.cairn_validate(machine, &request.body),
+            ("POST", ["cairn", "depend"]) => self.cairn_depend(machine, &request.body),
+            ("POST", ["cairn", "promote"]) => self.cairn_promote(machine, &request.body, now_ms),
+            ("POST", ["cairn", "archive"]) => self.cairn_archive(machine, &request.body, now_ms),
             (
                 _,
                 [
                     "health" | "snapshot" | "watch" | "machines" | "repositories" | "version"
                     | "claims" | "work" | "attempts" | "decisions" | "metrics" | "swarms"
-                    | "disruption-budgets" | "finalizers" | "tokens" | "approvals",
+                    | "disruption-budgets" | "finalizers" | "tokens" | "approvals" | "projects",
                 ]
                 | ["machines", "drift"]
+                | ["projects", "enroll" | "remove"]
+                | [
+                    "cairn",
+                    "changes" | "detail" | "create" | "artifact" | "validate" | "depend"
+                    | "promote" | "archive",
+                ]
                 | ["reconcile", "plan"]
                 | ["workload-identity", "token"]
                 | ["remediate", "plan" | "apply"]
@@ -1243,7 +1439,19 @@ impl Service {
                     "drain" | "spec" | "status" | "cordon" | "uncordon" | "taints",
                 ]
                 | ["machines", _, "windows"]
-                | ["machines", _, "windows", _, "capture"]
+                | [
+                    "machines",
+                    _,
+                    "windows",
+                    _,
+                    "capture" | "send" | "keys" | "interrupt",
+                ]
+                | ["work", "admit"]
+                | [
+                    "work",
+                    _,
+                    "priority" | "reset-budget" | "promote-fleet" | "cancel",
+                ]
                 | ["finalizers", _, "confirm" | "force-clear"]
                 | ["dispatch", "status" | "pause" | "resume"]
                 | [
@@ -1281,6 +1489,8 @@ impl Service {
     /// Attach the live `HerdrClient` and initialize machine observation slots.
     pub fn set_herdr(&self, client: HerdrClient) {
         self.configure_machine_observations(client.inventory());
+        self.projects
+            .refresh_from_inventory(client.inventory(), &self.config.machine);
         if let Ok(mut guard) = self.herdr.lock() {
             *guard = Some(client);
         }
@@ -1636,11 +1846,12 @@ impl Service {
         Ok(Response::new(200, response_json))
     }
 
-    /// Open only the holder seeds admitted for this route.
+    /// Open only the holder seeds admitted for this route, merging active dynamic
+    /// enrolled repositories into the effective `Enrollment`.
     fn open(&self, route: &str) -> Result<crate::store::PooledImplementer, Response> {
-        self.store
-            .open_route(route)
-            .map_err(|error| store_error(&error))
+        let mut store = self.store.clone();
+        store.enrollment = self.projects.effective_enrollment(&self.store.enrollment);
+        store.open_route(route).map_err(|error| store_error(&error))
     }
 
     fn foreign(&self, now_ms: u64) -> Result<Vec<ForeignClaim>, Response> {
@@ -2822,6 +3033,8 @@ impl Service {
                     "priority": row.priority,
                     "repository": work.repository,
                     "title": work.title,
+                    "requested_outcome": work.requested_outcome,
+                    "revision": work.revision,
                     "permitted_paths": work.permitted_paths,
                     "sources": work.aliases,
                     "interactive": interactive,
@@ -2852,8 +3065,12 @@ impl Service {
             .map(|(identity, work, reasons)| {
                 json!({
                     "identity": identity,
+                    "priority": work.priority,
                     "repository": work.repository,
                     "title": work.title,
+                    "requested_outcome": work.requested_outcome,
+                    "revision": work.revision,
+                    "permitted_paths": work.permitted_paths,
                     "sources": work.aliases,
                     "reasons": reasons,
                 })
@@ -2883,6 +3100,160 @@ impl Service {
             200,
             self.build_work_payload(&ledger, &attempts, ready_unclaimed, now_ms),
         ))
+    }
+
+    fn admit_work(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: WorkAdmitBody = parse_body(body)?;
+        let spec = OperatorWorkSpec {
+            repository: parsed.repository,
+            title: parsed.title,
+            requested_outcome: parsed.requested_outcome,
+            priority: parsed.priority,
+            permitted_paths: parsed.permitted_paths,
+            interactive: parsed.interactive,
+            budget_attempts: parsed.budget_attempts,
+        };
+        let mut implementer = self.open("POST /v1/work/admit")?;
+        let (work_id, decision, work) = implementer
+            .admit_operator_work(&spec, machine, now_ms)
+            .map_err(|error| work_mutation_error(&error))?;
+        let outcome = match decision {
+            AdmissionDecision::Admitted { .. } => "admitted",
+            AdmissionDecision::Duplicate { .. } => "duplicate",
+            AdmissionDecision::Superseded { .. } => "superseded",
+            AdmissionDecision::Stale { .. } => "stale",
+        };
+        let interactive = work.permitted_effects.contains(INTERACTIVE_AGENT_EFFECT);
+        log::info(
+            "api.work_admitted",
+            json!({
+                "actor": machine,
+                "work_id": work_id,
+                "repository": work.repository,
+                "outcome": outcome,
+                "interactive": interactive,
+            }),
+        );
+        Ok(Response::new(
+            201,
+            json!({
+                "work_id": work_id,
+                "outcome": outcome,
+                "repository": work.repository,
+                "title": work.title,
+                "requested_outcome": work.requested_outcome,
+                "priority": work.priority,
+                "permitted_paths": work.permitted_paths,
+                "interactive": interactive,
+                "budget_attempts": work.budget.attempts,
+                "revision": work.revision,
+            }),
+        ))
+    }
+
+    fn reprioritize_work(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let work_id = path_identity(id)?;
+        let parsed: WorkPriorityBody = parse_body(body)?;
+        let mut implementer = self.open("POST /v1/work/{id}/priority")?;
+        let out = implementer
+            .reprioritize_work(&work_id, parsed.priority, now_ms)
+            .map_err(|error| work_mutation_error(&error))?;
+        Ok(Self::work_mutation_response(
+            "api.work_reprioritized",
+            machine,
+            out,
+        ))
+    }
+
+    fn reset_work_budget(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let work_id = path_identity(id)?;
+        let parsed: WorkResetBudgetBody = parse_body(body)?;
+        let mut implementer = self.open("POST /v1/work/{id}/reset-budget")?;
+        let out = implementer
+            .reset_work_budget(&work_id, parsed.add_attempts, now_ms)
+            .map_err(|error| work_mutation_error(&error))?;
+        Ok(Self::work_mutation_response(
+            "api.work_budget_reset",
+            machine,
+            out,
+        ))
+    }
+
+    fn promote_work_fleet(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let work_id = path_identity(id)?;
+        let parsed: WorkPromoteFleetBody = parse_body(body)?;
+        let mut implementer = self.open("POST /v1/work/{id}/promote-fleet")?;
+        let out = implementer
+            .promote_work_fleet(&work_id, parsed.interactive, parsed.permitted_paths, now_ms)
+            .map_err(|error| work_mutation_error(&error))?;
+        Ok(Self::work_mutation_response(
+            "api.work_promoted_fleet",
+            machine,
+            out,
+        ))
+    }
+
+    fn cancel_work(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let work_id = path_identity(id)?;
+        let parsed: WorkCancelBody = parse_body(body)?;
+        let mut implementer = self.open("POST /v1/work/{id}/cancel")?;
+        let retired = implementer
+            .cancel_work(&work_id, &parsed.reason, now_ms)
+            .map_err(|error| work_mutation_error(&error))?;
+        log::info(
+            "api.work_cancelled",
+            json!({
+                "actor": machine,
+                "work_id": work_id,
+                "repository": retired.repository,
+                "reason": parsed.reason.trim(),
+            }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "work_id": work_id,
+                "outcome": "cancelled",
+                "repository": retired.repository,
+                "title": retired.title,
+            }),
+        ))
+    }
+
+    fn work_mutation_response(event: &str, actor: &str, out: WorkMutationOutcome) -> Response {
+        let interactive = out
+            .work
+            .permitted_effects
+            .contains(INTERACTIVE_AGENT_EFFECT);
+        log::info(
+            event,
+            json!({
+                "actor": actor,
+                "work_id": out.work_id,
+                "new_work_id": out.new_work_id,
+                "priority": out.work.priority,
+                "budget_attempts": out.work.budget.attempts,
+                "interactive": interactive,
+                "revision": out.work.revision,
+            }),
+        );
+        Response::new(
+            200,
+            json!({
+                "work_id": out.work_id,
+                "new_work_id": out.new_work_id,
+                "priority": out.work.priority,
+                "budget_attempts": out.work.budget.attempts,
+                "interactive": interactive,
+                "permitted_paths": out.work.permitted_paths,
+                "revision": out.work.revision,
+            }),
+        )
     }
 
     fn attempts(&self, now_ms: u64) -> Handled {
@@ -3370,6 +3741,134 @@ impl Service {
                 "line_count": pane.line_count,
                 "truncated": pane.truncated,
                 "text": pane.text,
+            }),
+        ))
+    }
+
+    fn validate_window_control_target(
+        &self,
+        actor: &str,
+        host: &str,
+        pane_id: &str,
+        query: Option<&str>,
+    ) -> Result<HerdrClient, Response> {
+        self.operator_or_token(actor)?;
+        if query.is_some() {
+            return Err(Response::error(
+                400,
+                "fleet_query",
+                "window control does not accept query parameters",
+            ));
+        }
+        if !pane_handle(pane_id) {
+            return Err(Response::error(
+                400,
+                "fleet_herdr_window_invalid",
+                "invalid native pane ID",
+            ));
+        }
+        self.window_host(host)
+    }
+
+    fn send_herdr_window(
+        &self,
+        actor: &str,
+        host: &str,
+        pane_id: &str,
+        request: &Request,
+    ) -> Handled {
+        let herdr =
+            self.validate_window_control_target(actor, host, pane_id, request.query.as_deref())?;
+        let body: WindowSendBody = parse_body(&request.body)?;
+        if let Err(failure) = validate_window_text(&body.text) {
+            return Err(Response::error(
+                400,
+                "fleet_herdr_window_invalid",
+                failure.detail,
+            ));
+        }
+        herdr
+            .send_window_text(host, pane_id, &body.text)
+            .map_err(window_control_error)?;
+        log::info(
+            "api.herdr_window_sent",
+            json!({ "actor": actor, "machine": host, "pane_id": pane_id, "bytes": body.text.len() }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "machine": host,
+                "pane_id": pane_id,
+                "sent": true,
+            }),
+        ))
+    }
+
+    fn keys_herdr_window(
+        &self,
+        actor: &str,
+        host: &str,
+        pane_id: &str,
+        request: &Request,
+    ) -> Handled {
+        let herdr =
+            self.validate_window_control_target(actor, host, pane_id, request.query.as_deref())?;
+        let body: WindowKeysBody = parse_body(&request.body)?;
+        if let Err(failure) = validate_window_keys(&body.keys) {
+            return Err(Response::error(
+                400,
+                "fleet_herdr_window_invalid",
+                failure.detail,
+            ));
+        }
+        herdr
+            .send_window_keys(host, pane_id, &body.keys)
+            .map_err(window_control_error)?;
+        log::info(
+            "api.herdr_window_keys",
+            json!({ "actor": actor, "machine": host, "pane_id": pane_id, "count": body.keys.len() }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "machine": host,
+                "pane_id": pane_id,
+                "keys": body.keys,
+            }),
+        ))
+    }
+
+    fn interrupt_herdr_window(
+        &self,
+        actor: &str,
+        host: &str,
+        pane_id: &str,
+        request: &Request,
+    ) -> Handled {
+        let herdr =
+            self.validate_window_control_target(actor, host, pane_id, request.query.as_deref())?;
+        if !request.body.is_empty()
+            && !matches!(parse_body::<Value>(&request.body)?, Value::Object(fields) if fields.is_empty())
+        {
+            return Err(Response::error(
+                400,
+                "fleet_body",
+                "interrupt expects an empty JSON object",
+            ));
+        }
+        herdr
+            .interrupt_window(host, pane_id)
+            .map_err(window_control_error)?;
+        log::info(
+            "api.herdr_window_interrupted",
+            json!({ "actor": actor, "machine": host, "pane_id": pane_id }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "machine": host,
+                "pane_id": pane_id,
+                "interrupted": true,
             }),
         ))
     }
@@ -4460,7 +4959,15 @@ impl Service {
             AccessTier::OperatorWrite => {
                 let token_admitted = matches!(
                     spec.id,
-                    "fleet.tokens.create"
+                    "fleet.machines.windows.send"
+                        | "fleet.machines.windows.keys"
+                        | "fleet.machines.windows.interrupt"
+                        | "fleet.work.admit"
+                        | "fleet.work.priority"
+                        | "fleet.work.reset_budget"
+                        | "fleet.work.promote_fleet"
+                        | "fleet.work.cancel"
+                        | "fleet.tokens.create"
                         | "fleet.tokens.revoke"
                         | "fleet.approvals.approve"
                         | "fleet.config.reload"
@@ -4471,6 +4978,14 @@ impl Service {
                         | "fleet.merge_train.pause"
                         | "fleet.merge_train.resume"
                         | "fleet.merge_train.reorder"
+                        | "fleet.projects.enroll"
+                        | "fleet.projects.remove"
+                        | "fleet.cairn.create"
+                        | "fleet.cairn.artifact"
+                        | "fleet.cairn.validate"
+                        | "fleet.cairn.depend"
+                        | "fleet.cairn.promote"
+                        | "fleet.cairn.archive"
                 );
                 let allowed = if token_admitted {
                     self.config.is_operator(machine) || machine.starts_with("token:")
@@ -4838,6 +5353,486 @@ impl Service {
             }),
         ))
     }
+
+    fn list_projects(&self) -> Handled {
+        let projects = self.projects.list().map_err(project_error_response)?;
+        Ok(Response::new(200, json!({ "projects": projects })))
+    }
+
+    fn enroll_project(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: ProjectEnrollBody = parse_body(body)?;
+        let project = self
+            .projects
+            .enroll(
+                &parsed.repository,
+                parsed.project.as_deref(),
+                parsed.checkout.as_deref(),
+                parsed.mode,
+                now_ms,
+            )
+            .map_err(project_error_response)?;
+        log::info(
+            "api.project_enrolled",
+            json!({
+                "actor": machine,
+                "repository": project.repository,
+                "mode": project.mode,
+                "source": project.source,
+            }),
+        );
+        Ok(Response::new(
+            201,
+            json!({
+                "project": project,
+                "outcome": "enrolled",
+            }),
+        ))
+    }
+
+    fn remove_project(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: ProjectRemoveBody = parse_body(body)?;
+        let mut cancelled_work: usize = 0;
+        if parsed.cancel_queued_work {
+            let canonical = validate_repo_name(&parsed.repository)
+                .map_err(|msg| Response::error(400, "fleet_project_invalid", msg))?;
+            let mut implementer = self.open("POST /v1/projects/remove")?;
+            let ledger = implementer.work().map_err(|error| store_error(&error))?;
+            let mut matching_ids = Vec::new();
+            for work in ledger.current() {
+                if work.repository.eq_ignore_ascii_case(&canonical) {
+                    let work_id = work
+                        .identity()
+                        .map_err(|diag| store_error(&format!("{}: {}", diag.code, diag.message)))?;
+                    matching_ids.push(work_id);
+                }
+            }
+            for work_id in &matching_ids {
+                match implementer.cancel_work(work_id, "project removed", now_ms) {
+                    Ok(_) => cancelled_work = cancelled_work.saturating_add(1),
+                    Err(err) if error_code(&err) == Some("work_not_found") => {}
+                    Err(err) => return Err(work_mutation_error(&err)),
+                }
+            }
+        }
+        let repository = self
+            .projects
+            .remove(&parsed.repository)
+            .map_err(project_error_response)?;
+        log::info(
+            "api.project_removed",
+            json!({
+                "actor": machine,
+                "repository": repository,
+                "cancelled_work": cancelled_work,
+            }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "repository": repository,
+                "outcome": "removed",
+                "cancelled_work": cancelled_work,
+            }),
+        ))
+    }
+
+    fn cairn_changes(&self, query: Option<&str>) -> Handled {
+        let mut repository: Option<String> = None;
+        let mut include_archived = false;
+        let mut seen_archived = false;
+        if let Some(raw) = query {
+            for pair in raw.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let Some((key, value)) = pair.split_once('=') else {
+                    return Err(Response::error(
+                        400,
+                        "fleet_query",
+                        "malformed query parameter",
+                    ));
+                };
+                match key {
+                    "repository" if repository.is_none() => {
+                        repository = Some(decode_query_repo(value)?);
+                    }
+                    "include_archived" if !seen_archived => {
+                        seen_archived = true;
+                        include_archived = match value {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(Response::error(
+                                    400,
+                                    "fleet_query",
+                                    "include_archived must be true or false",
+                                ));
+                            }
+                        };
+                    }
+                    _ => {
+                        return Err(Response::error(
+                            400,
+                            "fleet_query",
+                            format!("duplicate or unknown query parameter `{key}`"),
+                        ));
+                    }
+                }
+            }
+        }
+        let projects = self.projects.list().map_err(project_error_response)?;
+        let (changes, repositories) =
+            list_changes(&projects, repository.as_deref(), include_archived)
+                .map_err(cairn_error_response)?;
+        Ok(Response::new(
+            200,
+            json!({
+                "changes": changes,
+                "repositories": repositories,
+            }),
+        ))
+    }
+
+    fn cairn_detail(&self, query: Option<&str>) -> Handled {
+        let mut repository: Option<String> = None;
+        let mut change_id: Option<String> = None;
+        let mut archived = false;
+        let mut seen_archived = false;
+        if let Some(raw) = query {
+            for pair in raw.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let Some((key, value)) = pair.split_once('=') else {
+                    return Err(Response::error(
+                        400,
+                        "fleet_query",
+                        "malformed query parameter",
+                    ));
+                };
+                match key {
+                    "repository" if repository.is_none() => {
+                        repository = Some(decode_query_repo(value)?);
+                    }
+                    "change" if change_id.is_none() => {
+                        let valid = validate_change_id(value)
+                            .map_err(|msg| Response::error(400, "fleet_query", msg))?;
+                        change_id = Some(valid);
+                    }
+                    "archived" if !seen_archived => {
+                        seen_archived = true;
+                        archived = match value {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(Response::error(
+                                    400,
+                                    "fleet_query",
+                                    "archived must be true or false",
+                                ));
+                            }
+                        };
+                    }
+                    _ => {
+                        return Err(Response::error(
+                            400,
+                            "fleet_query",
+                            format!("duplicate or unknown query parameter `{key}`"),
+                        ));
+                    }
+                }
+            }
+        }
+        let repository = repository.ok_or_else(|| {
+            Response::error(
+                400,
+                "fleet_query",
+                "missing required `repository` query parameter",
+            )
+        })?;
+        let change_id = change_id.ok_or_else(|| {
+            Response::error(
+                400,
+                "fleet_query",
+                "missing required `change` query parameter",
+            )
+        })?;
+        let project = self
+            .projects
+            .get(&repository)
+            .map_err(project_error_response)?;
+        let detail = get_detail(&project, &change_id, archived).map_err(cairn_error_response)?;
+        Ok(Response::new(200, json!(detail)))
+    }
+
+    fn cairn_create(&self, machine: &str, body: &[u8]) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: CairnCreateBody = parse_body(body)?;
+        let project = self
+            .projects
+            .get(&parsed.repository)
+            .map_err(project_error_response)?;
+        let change = create_change(
+            &project,
+            &parsed.change_id,
+            &parsed.request,
+            parsed.domain.as_deref(),
+            self.config.cairn_executable.as_deref(),
+        )
+        .map_err(cairn_error_response)?;
+        log::info(
+            "api.cairn_created",
+            json!({
+                "actor": machine,
+                "repository": project.repository,
+                "change_id": change.change_id,
+            }),
+        );
+        Ok(Response::new(
+            201,
+            json!({
+                "change": change,
+                "outcome": "created",
+            }),
+        ))
+    }
+
+    fn cairn_artifact(&self, machine: &str, body: &[u8]) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: CairnArtifactBody = parse_body(body)?;
+        let project = self
+            .projects
+            .get(&parsed.repository)
+            .map_err(project_error_response)?;
+        let change = update_artifact(
+            &project,
+            &parsed.change_id,
+            parsed.artifact,
+            &parsed.content,
+        )
+        .map_err(cairn_error_response)?;
+        log::info(
+            "api.cairn_artifact_updated",
+            json!({
+                "actor": machine,
+                "repository": project.repository,
+                "change_id": change.change_id,
+                "artifact": parsed.artifact,
+                "stage": change.stage,
+            }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "change": change,
+                "outcome": "updated",
+            }),
+        ))
+    }
+
+    fn cairn_validate(&self, machine: &str, body: &[u8]) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: CairnValidateBody = parse_body(body)?;
+        let project = self
+            .projects
+            .get(&parsed.repository)
+            .map_err(project_error_response)?;
+        let result = validate_change(
+            &project,
+            &parsed.change_id,
+            self.config.cairn_executable.as_deref(),
+        )
+        .map_err(cairn_error_response)?;
+        Ok(Response::new(200, json!(result)))
+    }
+
+    fn cairn_depend(&self, machine: &str, body: &[u8]) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: CairnDependBody = parse_body(body)?;
+        let project = self
+            .projects
+            .get(&parsed.repository)
+            .map_err(project_error_response)?;
+        let depends_on = update_dependency(
+            &project,
+            &parsed.change_id,
+            &parsed.dependency,
+            parsed.action,
+        )
+        .map_err(cairn_error_response)?;
+        Ok(Response::new(
+            200,
+            json!({
+                "repository": project.repository,
+                "change_id": parsed.change_id,
+                "depends_on": depends_on,
+            }),
+        ))
+    }
+
+    fn cairn_promote(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: CairnPromoteBody = parse_body(body)?;
+        let project = self
+            .projects
+            .get(&parsed.repository)
+            .map_err(project_error_response)?;
+        if project.mode != ProjectMode::Dispatchable {
+            return Err(Response::error(
+                400,
+                "cairn_project_observed",
+                format!(
+                    "project `{}` is in observed mode; enroll as dispatchable to promote work",
+                    project.repository
+                ),
+            ));
+        }
+        let validation = validate_change(
+            &project,
+            &parsed.change_id,
+            self.config.cairn_executable.as_deref(),
+        )
+        .map_err(cairn_error_response)?;
+        if !validation.passed {
+            return Err(Response::error(
+                400,
+                "cairn_gates_failed",
+                format!(
+                    "cairn change `{}` failed validation gates: {}",
+                    validation.change_id,
+                    validation.errors.join("; ")
+                ),
+            ));
+        }
+        let detail =
+            get_detail(&project, &validation.change_id, false).map_err(cairn_error_response)?;
+        let title = format!("cairn:{}", detail.change_id);
+        let summary = extract_summary(&detail.proposal, &detail.change_id);
+        let requested_outcome = format!("cairn:{}: {summary}", detail.change_id);
+        let spec = OperatorWorkSpec {
+            repository: project.repository.clone(),
+            title,
+            requested_outcome,
+            priority: parsed.priority,
+            permitted_paths: parsed.permitted_paths,
+            interactive: parsed.interactive,
+            budget_attempts: parsed.budget_attempts,
+        };
+        let mut implementer = self.open("POST /v1/cairn/promote")?;
+        let (work_id, _decision, work) = implementer
+            .admit_operator_work(&spec, machine, now_ms)
+            .map_err(|error| work_mutation_error(&error))?;
+        let interactive = work.permitted_effects.contains(INTERACTIVE_AGENT_EFFECT);
+        log::info(
+            "api.cairn_promoted",
+            json!({
+                "actor": machine,
+                "repository": project.repository,
+                "change_id": detail.change_id,
+                "work_id": work_id,
+                "interactive": interactive,
+                "priority": work.priority,
+            }),
+        );
+        Ok(Response::new(
+            201,
+            json!({
+                "work_id": work_id,
+                "repository": project.repository,
+                "change_id": detail.change_id,
+                "interactive": interactive,
+                "priority": work.priority,
+                "outcome": "promoted",
+            }),
+        ))
+    }
+
+    fn cairn_archive(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        self.operator_or_token(machine)?;
+        let parsed: CairnArchiveBody = parse_body(body)?;
+        let project = self
+            .projects
+            .get(&parsed.repository)
+            .map_err(project_error_response)?;
+        let archived_id =
+            archive_change(&project, &parsed.change_id, now_ms).map_err(cairn_error_response)?;
+        let reason = parsed
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("cairn change archived");
+        let change_prefix = format!("cairn:{}", parsed.change_id);
+        let mut implementer = self.open("POST /v1/cairn/archive")?;
+        let ledger = implementer.work().map_err(|error| store_error(&error))?;
+        let mut matching_ids = Vec::new();
+        for work in ledger.current() {
+            if work.repository.eq_ignore_ascii_case(&project.repository)
+                && (work.title == change_prefix
+                    || work
+                        .aliases
+                        .iter()
+                        .any(|alias| alias.native_id == parsed.change_id))
+            {
+                let work_id = work
+                    .identity()
+                    .map_err(|diag| store_error(&format!("{}: {}", diag.code, diag.message)))?;
+                matching_ids.push(work_id);
+            }
+        }
+        for work_id in &matching_ids {
+            let _ = implementer.cancel_work(work_id, reason, now_ms);
+        }
+        log::info(
+            "api.cairn_archived",
+            json!({
+                "actor": machine,
+                "repository": project.repository,
+                "change_id": parsed.change_id,
+                "archived_id": archived_id,
+            }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "repository": project.repository,
+                "change_id": parsed.change_id,
+                "archived_id": archived_id,
+                "outcome": "archived",
+            }),
+        ))
+    }
+}
+
+fn decode_query_repo(raw: &str) -> Result<String, Response> {
+    let decoded = raw.replace("%2F", "/").replace("%2f", "/");
+    if decoded.contains('%') {
+        return Err(Response::error(
+            400,
+            "fleet_query",
+            "repository query parameter contains unsupported percent encoding",
+        ));
+    }
+    validate_repo_name(&decoded).map_err(|msg| Response::error(400, "fleet_query", msg))
+}
+
+fn project_error_response(error: ProjectError) -> Response {
+    match error {
+        ProjectError::Invalid { code, message } => Response::error(400, code, message),
+        ProjectError::NotFound { code, message } => Response::error(404, code, message),
+        ProjectError::Internal { code, message } => Response::error(500, code, message),
+    }
+}
+
+fn cairn_error_response(error: CairnError) -> Response {
+    match error {
+        CairnError::Invalid { code, message } => Response::error(400, code, message),
+        CairnError::NotFound { code, message } => Response::error(404, code, message),
+        CairnError::Conflict { code, message } => Response::error(409, code, message),
+        CairnError::Internal { code, message } => Response::error(500, code, message),
+    }
 }
 
 fn validate_merge_train_actor(raw: Option<&str>) -> Result<String, Response> {
@@ -5155,6 +6150,52 @@ fn window_read_error(failure: HerdrFailure) -> Response {
     }
 }
 
+fn window_control_error(failure: HerdrFailure) -> Response {
+    if failure.is_code(codes::PANE_NOT_FOUND) {
+        Response::error(
+            404,
+            "fleet_herdr_window_unknown",
+            "window is not present on this host",
+        )
+    } else if failure.class == FailureClass::Unavailable {
+        Response::error(
+            503,
+            "fleet_herdr_unavailable",
+            "Herdr is unavailable on this host",
+        )
+    } else if failure.class == FailureClass::Rejected {
+        Response::error(
+            400,
+            "fleet_herdr_window_rejected",
+            "Herdr rejected the window control request",
+        )
+    } else {
+        Response::error(
+            502,
+            "fleet_herdr_window_control",
+            "Herdr returned an uncertain or invalid window control outcome",
+        )
+    }
+}
+
+fn work_mutation_error(error: &str) -> Response {
+    let code = error_code(error);
+    match code {
+        Some("work_not_found") => Response::error(404, "fleet_work_not_found", error),
+        Some("work_budget_maxed" | "work_revision_overflow") => {
+            Response::error(409, code.unwrap_or("fleet_work_conflict"), error)
+        }
+        Some(
+            "work_priority_invalid"
+            | "work_budget_invalid"
+            | "work_cancel_reason_invalid"
+            | "work_invalid",
+        ) => Response::error(400, code.unwrap_or("fleet_work_invalid"), error),
+        Some(other) if other.starts_with("implementation_") => Response::error(400, other, error),
+        _ => store_error(error),
+    }
+}
+
 fn parse_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
     serde_json::from_slice(body).map_err(|error| {
         Response::error(
@@ -5271,6 +6312,8 @@ pub enum QueryParamBound {
     CommaSet(&'static [&'static str]),
     CommaU64List,
     NonEmptyText { max_bytes: usize },
+    RepoSlug,
+    ChangeId,
 }
 
 /// Named query parameter bound attached to a registered Fleet RPC endpoint.
@@ -5381,6 +6424,32 @@ const SWARM_GRAPH_QUERY_BOUNDS: &[QueryParamSpec] = &[QueryParamSpec {
     },
 }];
 
+const CAIRN_CHANGES_QUERY_BOUNDS: &[QueryParamSpec] = &[
+    QueryParamSpec {
+        key: "repository",
+        bound: QueryParamBound::RepoSlug,
+    },
+    QueryParamSpec {
+        key: "include_archived",
+        bound: QueryParamBound::Enum(&["true", "false"]),
+    },
+];
+
+const CAIRN_DETAIL_QUERY_BOUNDS: &[QueryParamSpec] = &[
+    QueryParamSpec {
+        key: "repository",
+        bound: QueryParamBound::RepoSlug,
+    },
+    QueryParamSpec {
+        key: "change",
+        bound: QueryParamBound::ChangeId,
+    },
+    QueryParamSpec {
+        key: "archived",
+        bound: QueryParamBound::Enum(&["true", "false"]),
+    },
+];
+
 /// Declarative query parameter bounds for one registered Fleet RPC identifier.
 #[must_use]
 pub fn rpc_query_bounds(rpc_id: &str) -> &'static [QueryParamSpec] {
@@ -5392,6 +6461,8 @@ pub fn rpc_query_bounds(rpc_id: &str) -> &'static [QueryParamSpec] {
         "fleet.machines.windows.capture" => WINDOW_CAPTURE_QUERY_BOUNDS,
         "fleet.swarms.board.read" => SWARM_BOARD_QUERY_BOUNDS,
         "fleet.swarms.graph" => SWARM_GRAPH_QUERY_BOUNDS,
+        "fleet.cairn.changes" => CAIRN_CHANGES_QUERY_BOUNDS,
+        "fleet.cairn.detail" => CAIRN_DETAIL_QUERY_BOUNDS,
         _ => &[],
     }
 }
@@ -5411,7 +6482,14 @@ pub fn lookup_rpc_route(method: &str, path: &str) -> Option<&'static FleetRpcSpe
     if rest.ends_with('/')
         && matches!(
             segments.as_slice(),
-            ["machines", _, "windows"] | ["machines", _, "windows", _, "capture"]
+            ["machines", _, "windows"]
+                | [
+                    "machines",
+                    _,
+                    "windows",
+                    _,
+                    "capture" | "send" | "keys" | "interrupt",
+                ]
         )
     {
         return None;
@@ -5538,6 +6616,19 @@ fn validate_query_bound(key: &str, value: &str, bound: QueryParamBound) -> Resul
                 ));
             }
             Ok(())
+        }
+        QueryParamBound::RepoSlug => {
+            let decoded = value.replace("%2F", "/").replace("%2f", "/");
+            if decoded.contains('%') {
+                return Err(format!("{key} contains unsupported percent encoding"));
+            }
+            validate_repo_name(&decoded).map(|_| ())
+        }
+        QueryParamBound::ChangeId => {
+            if value.len() > MAX_CAIRN_CHANGE_ID_BYTES {
+                return Err(format!("{key} exceeds {MAX_CAIRN_CHANGE_ID_BYTES} bytes"));
+            }
+            validate_change_id(value).map(|_| ())
         }
     }
 }

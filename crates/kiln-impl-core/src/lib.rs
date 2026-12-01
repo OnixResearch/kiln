@@ -345,6 +345,14 @@ impl WorkLedger {
         self.current.get(canonical_key.as_str())
     }
 
+    /// Find the active current work entry matching `work_id` (`work.identity()`).
+    #[must_use]
+    pub fn find_current_by_identity(&self, work_id: &ContentId) -> Option<&ImplementationWork> {
+        self.current
+            .values()
+            .find(|work| work.identity().ok().as_ref() == Some(work_id))
+    }
+
     /// Admit one source observation.
     ///
     /// Duplicate and out-of-order observations never dispatch: they either
@@ -457,6 +465,31 @@ impl WorkLedger {
             }
         }
         retired
+    }
+
+    /// Retire one active work entry matching `work_id` (`work.identity()`) from
+    /// `current`, preserving its exact `(identity, revision)` in `superseded`
+    /// when referenced by a retained attempt. Returns `None` if `work_id` is
+    /// not active in `current`.
+    pub fn retire_work(
+        &mut self,
+        work_id: &ContentId,
+        referenced_work: &BTreeSet<(ContentId, u64)>,
+    ) -> Option<ImplementationWork> {
+        let key_text = self.current.iter().find_map(|(key, work)| {
+            (work.identity().ok().as_ref() == Some(work_id)).then(|| key.clone())
+        })?;
+        let work = self.current.remove(&key_text)?;
+        if referenced_work.contains(&(work_id.clone(), work.revision)) {
+            let already_retained = self.superseded.iter().any(|existing| {
+                existing.revision == work.revision
+                    && existing.identity().is_ok_and(|id| &id == work_id)
+            });
+            if !already_retained {
+                self.superseded.push(work.clone());
+            }
+        }
+        Some(work)
     }
 
     /// Compact `superseded` by removing redundant entries while preserving every
@@ -1453,5 +1486,40 @@ mod tests {
 
         // Second compaction is a zero-removal no-op.
         assert_eq!(ledger.compact_superseded(&referenced), 0);
+    }
+
+    #[test]
+    fn retire_work_removes_active_entry_and_preserves_referenced_history() {
+        let mut ledger = WorkLedger::default();
+        let unreferenced = work(vec![source(WorkSourceKind::CairnArtifact, "op:1", '1')]);
+        let referenced_item = work(vec![source(WorkSourceKind::GitHubIssue, "gh:2", '2')]);
+        let unref_id = unreferenced.identity().unwrap_or_else(|_| unreachable!());
+        let ref_id = referenced_item
+            .identity()
+            .unwrap_or_else(|_| unreachable!());
+
+        assert!(ledger.admit(&unreferenced, None, &enrollment()).is_ok());
+        assert!(ledger.admit(&referenced_item, None, &enrollment()).is_ok());
+        assert_eq!(
+            ledger.find_current_by_identity(&unref_id),
+            Some(&unreferenced)
+        );
+
+        let referenced = BTreeSet::from([(ref_id.clone(), referenced_item.revision)]);
+        assert_eq!(
+            ledger.retire_work(&unref_id, &referenced),
+            Some(unreferenced)
+        );
+        assert!(ledger.find_current_by_identity(&unref_id).is_none());
+        // Retiring an already-retired item returns None.
+        assert!(ledger.retire_work(&unref_id, &referenced).is_none());
+
+        // Referenced item is retired from current and preserved in superseded.
+        assert_eq!(
+            ledger.retire_work(&ref_id, &referenced),
+            Some(referenced_item)
+        );
+        assert!(ledger.find_current_by_identity(&ref_id).is_none());
+        assert_eq!(ledger.superseded().len(), 1);
     }
 }

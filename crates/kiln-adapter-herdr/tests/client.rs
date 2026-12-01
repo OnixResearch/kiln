@@ -1053,3 +1053,56 @@ fn hc_backend_fails_unsupported_and_missing_targets_cleanly() {
         FailureClass::Unavailable
     );
 }
+
+#[test]
+fn hc_window_controls_verify_observed_pane_and_invoke_send_keys_interrupt() {
+    LazyLock::force(&HC_EXECUTABLE);
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let home = dir.path();
+    let client = HerdrClient::new(hc_inventory(home)).unwrap_or_else(|err| unreachable!("{err}"));
+
+    fs::write(
+        home.join("ls.out"),
+        r#"{"hidden_finished":0,"machines":[{"name":"aspen3","state":"connected"}],"terminals":[{"address":"t2p","agent":"omp","state":"live"},{"address":"aspen3/t5x","agent":"claude","state":"live"}]}"#,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    fs::write(home.join("send.out"), "").unwrap_or_else(|_| unreachable!());
+    fs::write(home.join("keys.out"), "").unwrap_or_else(|_| unreachable!());
+    fs::write(home.join("interrupt.out"), "").unwrap_or_else(|_| unreachable!());
+
+    client
+        .send_window_text("britton-desktop", "t2p", "cargo test")
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    client
+        .send_window_keys("aspen3", "t5x", &["ctrl+c".to_owned(), "enter".to_owned()])
+        .unwrap_or_else(|err| unreachable!("{err}"));
+    client
+        .interrupt_window("aspen3", "t5x")
+        .unwrap_or_else(|err| unreachable!("{err}"));
+
+    // Unobserved pane must fail with PANE_NOT_FOUND without running mutation commands.
+    let missing = client
+        .send_window_text("aspen3", "t99z", "echo hi")
+        .err()
+        .unwrap_or_else(|| unreachable!("unobserved pane must fail"));
+    assert_eq!(missing.class, FailureClass::Rejected);
+    assert!(missing.is_code(kiln_adapter_herdr::client::codes::PANE_NOT_FOUND));
+
+    let argv: Vec<String> = fs::read_to_string(home.join("hc-argv.log"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        argv,
+        vec![
+            "ls --json".to_owned(),
+            "send t2p cargo test".to_owned(),
+            "ls --json".to_owned(),
+            "keys aspen3/t5x ctrl+c enter".to_owned(),
+            "ls --json".to_owned(),
+            "interrupt aspen3/t5x".to_owned(),
+            "ls --json".to_owned(),
+        ]
+    );
+}

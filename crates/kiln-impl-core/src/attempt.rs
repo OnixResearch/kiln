@@ -403,6 +403,15 @@ impl AttemptLedger {
         self.attempts.get(identity)
     }
 
+    /// Number of attempts already consumed against `canonical_key`'s budget.
+    #[must_use]
+    pub fn consumed_attempts(&self, canonical_key: &ContentId) -> u8 {
+        self.consumed
+            .get(canonical_key.as_str())
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Claim eligible work exactly once. A second scheduler receives no claim.
     ///
     /// A claim is admitted only when the work is complete, no lease is active,
@@ -624,8 +633,7 @@ impl AttemptLedger {
         now_ms: u64,
         workspace: ContentId,
     ) -> CoreResult<DispatchReservation> {
-        let (attempt, old) =
-            crate::fleet_move::queued_move_source(self, work, request, now_ms)?;
+        let (attempt, old) = crate::fleet_move::queued_move_source(self, work, request, now_ms)?;
         if old.workspace.identity == workspace {
             return Err(refusal(
                 "fleet_placement_source",

@@ -26,8 +26,8 @@ use kiln_fleet_core::guest_move::{
     GuestMoveStepStatus, GuestMoveSubmit, GuestRunState, GuestSourceKind, PlannedGuestMoveStep,
     ReconnectConfirmation, plan_guest_move,
 };
-use kiln_types::ContentId;
 use kiln_implementer::Implementer;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 use crate::api::Service;

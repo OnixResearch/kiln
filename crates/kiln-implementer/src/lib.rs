@@ -53,14 +53,17 @@ use kiln_core::implementation::authority::{
     NO_EXPECTED_TARGET, ProtectedAuthority, ProtectedOperation,
 };
 use kiln_core::implementation::{
-    AdmissionDecision, AttemptLedger, AttemptMetrics, AttemptUsage, CandidateHandoff,
-    CandidateVerification, DispatchReservation, Enrollment, ImplementationAttempt,
-    ImplementationDispatchPlan, ImplementationWork, IntegrationReceipt, PlanFeedback,
-    PlanReviewCommand, PlanReviewResult, PublicationPlan, PublicationRecord, SourceMapping,
-    SourceStatusPlan, SourceStatusReceipt, VerificationOutcome, WorkLedger, WorkerObservation,
+    AcceptanceObligation, AdmissionDecision, AttemptLedger, AttemptMetrics, AttemptUsage,
+    CandidateHandoff, CandidateVerification, DispatchReservation, Enrollment,
+    IMPLEMENTATION_WORK_SCHEMA, INTERACTIVE_AGENT_EFFECT, ImplementationAttempt,
+    ImplementationDispatchPlan, ImplementationWork, IntegrationReceipt, MAX_ATTEMPTS_BOUND,
+    MAX_OBLIGATION_BYTES, MAX_OUTCOME_BYTES, MAX_TITLE_BYTES, PlanFeedback, PlanReviewCommand,
+    PlanReviewResult, PublicationPlan, PublicationRecord, SourceMapping, SourceRef,
+    SourceStatusPlan, SourceStatusReceipt, TerminalPolicy, VerificationOutcome, WorkBudget,
+    WorkLedger, WorkSourceKind, WorkerObservation,
 };
 use kiln_core::nix_ci::CachedBuildHit;
-use kiln_core::types::ContentId;
+use kiln_core::types::{ContentId, ExternalRef};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 const WORK_KIND: &str = "work";
@@ -85,6 +88,33 @@ const SQLITE_READ_VERSION_OFFSET: usize = 19;
 const SQLITE_WAL_VERSION: u8 = 2;
 /// Domain tag for deterministic closed-loop remediation work identities.
 const REMEDIATION_WORK_IDENTITY_DOMAIN: &str = "kiln.remediation.work.v1";
+/// Domain tag for deterministic operator-admitted work identities.
+const OPERATOR_WORK_IDENTITY_DOMAIN: &str = "kiln.operator.work.v1";
+/// Default wall-clock budget per attempt (minutes) for operator-admitted work.
+const OPERATOR_WORK_MINUTES_PER_ATTEMPT: u32 = 30;
+/// Maximum allowed priority value (`ImplementationWork.priority` is `u8`).
+pub const MAX_WORK_PRIORITY: u16 = u8::MAX as u16;
+
+/// Specification for admitting one operator-created work item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperatorWorkSpec {
+    pub repository: String,
+    pub title: String,
+    pub requested_outcome: String,
+    pub priority: u16,
+    pub permitted_paths: Vec<String>,
+    pub interactive: bool,
+    pub budget_attempts: u32,
+}
+
+/// Outcome of an operator-initiated work queue mutation (`priority`,
+/// `reset-budget`, or `promote-fleet`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkMutationOutcome {
+    pub work_id: ContentId,
+    pub new_work_id: ContentId,
+    pub work: ImplementationWork,
+}
 /// Maximum total rows retained in `fleet_remediation_attempts`.
 const MAX_REMEDIATION_ATTEMPT_ROWS: usize = 10_000;
 /// Maximum UTF-8 bytes accepted for a remediation failure fingerprint.
@@ -920,6 +950,298 @@ impl Implementer {
             after_superseded,
             removed,
             vacuumed: true,
+        })
+    }
+
+    /// Admit an operator-created work item through the work ledger in a single
+    /// immediate transaction.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string when repository enrollment, text bounds,
+    /// priority (`1..=255`), budget (`1..=10`), permitted paths, or SQLite fail.
+    pub fn admit_operator_work(
+        &mut self,
+        spec: &OperatorWorkSpec,
+        caller_actor: &str,
+        _now_ms: u64,
+    ) -> Result<(ContentId, AdmissionDecision, ImplementationWork), String> {
+        if !self.enrollment.repositories.contains(&spec.repository) {
+            return Err(format!(
+                "implementation_unenrolled: repository `{}` is not enrolled for implementation",
+                spec.repository
+            ));
+        }
+        if spec.title.trim().is_empty()
+            || spec.title.len() > MAX_TITLE_BYTES
+            || spec.title.contains('\0')
+        {
+            return Err(
+                "work_invalid: title must be non-empty, within bounds, and free of NUL bytes"
+                    .to_owned(),
+            );
+        }
+        if spec.requested_outcome.trim().is_empty()
+            || spec.requested_outcome.len() > MAX_OUTCOME_BYTES
+            || spec.requested_outcome.contains('\0')
+        {
+            return Err(
+                "work_invalid: requested_outcome must be non-empty, within bounds, and free of NUL bytes"
+                    .to_owned(),
+            );
+        }
+        let priority = validate_work_priority(spec.priority)?;
+        let budget_attempts = u8::try_from(spec.budget_attempts)
+            .ok()
+            .filter(|attempts| (1..=MAX_ATTEMPTS_BOUND).contains(attempts))
+            .ok_or_else(|| {
+                format!(
+                    "work_budget_invalid: budget_attempts must be between 1 and {MAX_ATTEMPTS_BOUND}"
+                )
+            })?;
+        let actor = if self.enrollment.actors.contains(caller_actor) {
+            caller_actor.to_owned()
+        } else if self.enrollment.actors.contains("operator") {
+            "operator".to_owned()
+        } else {
+            self.enrollment
+                .actors
+                .iter()
+                .next()
+                .cloned()
+                .ok_or_else(|| {
+                    "implementation_unenrolled: no enrolled actor is configured".to_owned()
+                })?
+        };
+        let native_id =
+            operator_work_native_id(&spec.repository, &spec.title, &spec.requested_outcome);
+        let source_version = ContentId::from_blake3_hex(&native_id)
+            .map_err(|err| format!("work_invalid: {}: {}", err.code, err.message))?;
+        let source_ref = SourceRef {
+            kind: WorkSourceKind::CairnArtifact,
+            source: ExternalRef::new("kiln", "operator_work", &native_id).map_err(diagnostic)?,
+            native_id,
+            version: source_version,
+        };
+        let mut permitted_effects = std::collections::BTreeSet::from(["write_source".to_owned()]);
+        if spec.interactive {
+            permitted_effects.insert(INTERACTIVE_AGENT_EFFECT.to_owned());
+        }
+        let project = spec
+            .repository
+            .rsplit('/')
+            .find(|segment| !segment.is_empty())
+            .unwrap_or(&spec.repository)
+            .chars()
+            .take(100)
+            .collect();
+        let acceptance_statement =
+            truncate_utf8_bytes(&spec.requested_outcome, MAX_OBLIGATION_BYTES);
+
+        let enrollment = self.enrollment.clone();
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        let (mut ledger, work_version) = load::<WorkLedger>(&transaction, WORK_KIND)?;
+        let verification_profile = ledger
+            .current()
+            .find(|existing| existing.repository == spec.repository)
+            .map(|existing| existing.verification_profile.clone())
+            .unwrap_or_else(default_operator_verification_profile);
+
+        let work = ImplementationWork {
+            schema: IMPLEMENTATION_WORK_SCHEMA.to_owned(),
+            revision: 1,
+            actor,
+            repository: spec.repository.clone(),
+            project,
+            base: None,
+            title: spec.title.clone(),
+            requested_outcome: spec.requested_outcome.clone(),
+            acceptance: vec![AcceptanceObligation {
+                id: "operator_outcome".to_owned(),
+                statement: acceptance_statement,
+            }],
+            dependencies: Vec::new(),
+            permitted_paths: spec.permitted_paths.clone(),
+            permitted_effects,
+            verification_profile,
+            budget: WorkBudget {
+                attempts: budget_attempts,
+                minutes_per_attempt: OPERATOR_WORK_MINUTES_PER_ATTEMPT,
+            },
+            terminal_policy: TerminalPolicy::VerifiedPullRequest,
+            priority,
+            aliases: vec![source_ref],
+        };
+        let identity = work.identity().map_err(diagnostic)?;
+        let decision = ledger.admit(&work, None, &enrollment).map_err(diagnostic)?;
+        if matches!(
+            decision,
+            AdmissionDecision::Admitted { .. } | AdmissionDecision::Superseded { .. }
+        ) {
+            save(&transaction, WORK_KIND, work_version, &ledger)?;
+        }
+        transaction.commit().map_err(text)?;
+        Ok((identity, decision, work))
+    }
+
+    /// Update the priority (`1..=255`) of an active work item by bumping
+    /// `revision + 1` and admitting it through `WorkLedger`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `priority` is out of range, `work_id` is not
+    /// active, or SQLite fails to commit.
+    pub fn reprioritize_work(
+        &mut self,
+        work_id: &ContentId,
+        priority: u16,
+        _now_ms: u64,
+    ) -> Result<WorkMutationOutcome, String> {
+        let priority = validate_work_priority(priority)?;
+        self.mutate_active_work(work_id, |work, _| {
+            work.priority = priority;
+            Ok(())
+        })
+    }
+
+    /// Increase an active work item's attempt budget (`budget.attempts`) by
+    /// `add_attempts` above `max(consumed_attempts, current_budget)`, capped at
+    /// `MAX_ATTEMPTS_BOUND` (`10`), on `revision + 1`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `add_attempts == 0`, the budget is already at
+    /// `MAX_ATTEMPTS_BOUND`, `work_id` is not active, or SQLite fails to commit.
+    pub fn reset_work_budget(
+        &mut self,
+        work_id: &ContentId,
+        add_attempts: u32,
+        _now_ms: u64,
+    ) -> Result<WorkMutationOutcome, String> {
+        if add_attempts == 0 {
+            return Err("work_budget_invalid: add_attempts must be at least 1".to_owned());
+        }
+        self.mutate_active_work(work_id, |work, attempts| {
+            let key = work.canonical_key().map_err(diagnostic)?;
+            let consumed = attempts.consumed_attempts(&key);
+            let base = u32::from(consumed).max(u32::from(work.budget.attempts));
+            let max_attempts = u32::from(MAX_ATTEMPTS_BOUND);
+            if base >= max_attempts {
+                return Err(format!(
+                    "work_budget_maxed: work item is already at maximum attempt budget ({MAX_ATTEMPTS_BOUND})"
+                ));
+            }
+            let next = base.saturating_add(add_attempts).min(max_attempts);
+            work.budget.attempts = u8::try_from(next).map_err(text)?;
+            Ok(())
+        })
+    }
+
+    /// Toggle `interactive_agent` in `permitted_effects` (and optionally
+    /// replace `permitted_paths`) for an active work item on `revision + 1`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `work_id` is not active, `permitted_paths`
+    /// fails validation, or SQLite fails to commit.
+    pub fn promote_work_fleet(
+        &mut self,
+        work_id: &ContentId,
+        interactive: bool,
+        permitted_paths: Option<Vec<String>>,
+        _now_ms: u64,
+    ) -> Result<WorkMutationOutcome, String> {
+        self.mutate_active_work(work_id, |work, _| {
+            if interactive {
+                work.permitted_effects
+                    .insert(INTERACTIVE_AGENT_EFFECT.to_owned());
+            } else {
+                work.permitted_effects.remove(INTERACTIVE_AGENT_EFFECT);
+            }
+            if let Some(paths) = permitted_paths {
+                work.permitted_paths = paths;
+            }
+            Ok(())
+        })
+    }
+
+    /// Retire an active work item from `WorkLedger` while preserving referenced
+    /// attempt history in `superseded`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `reason` is empty/invalid, `work_id` is not
+    /// active in `WorkLedger`, or SQLite fails to commit.
+    pub fn cancel_work(
+        &mut self,
+        work_id: &ContentId,
+        reason: &str,
+        _now_ms: u64,
+    ) -> Result<ImplementationWork, String> {
+        if reason.trim().is_empty()
+            || reason.len() > MAX_TITLE_BYTES
+            || reason.chars().any(char::is_control)
+        {
+            return Err(
+                "work_cancel_reason_invalid: reason must be non-empty, within bounds, and free of control characters"
+                    .to_owned(),
+            );
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        let (mut ledger, work_version) = load::<WorkLedger>(&transaction, WORK_KIND)?;
+        let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
+        let referenced_work: std::collections::BTreeSet<(ContentId, u64)> = attempts
+            .attempts()
+            .map(|attempt| (attempt.work_identity.clone(), attempt.work_revision))
+            .collect();
+        let retired = ledger
+            .retire_work(work_id, &referenced_work)
+            .ok_or_else(|| "work_not_found: work item is not active in the ledger".to_owned())?;
+        save(&transaction, WORK_KIND, work_version, &ledger)?;
+        transaction.commit().map_err(text)?;
+        Ok(retired)
+    }
+
+    fn mutate_active_work(
+        &mut self,
+        work_id: &ContentId,
+        mutate: impl FnOnce(&mut ImplementationWork, &AttemptLedger) -> Result<(), String>,
+    ) -> Result<WorkMutationOutcome, String> {
+        let enrollment = self.enrollment.clone();
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(text)?;
+        let (mut ledger, work_version) = load::<WorkLedger>(&transaction, WORK_KIND)?;
+        let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
+        let existing = ledger
+            .find_current_by_identity(work_id)
+            .cloned()
+            .ok_or_else(|| "work_not_found: work item is not active in the ledger".to_owned())?;
+        let mut updated = existing.clone();
+        updated.revision = existing
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| "work_revision_overflow: work revision overflow".to_owned())?;
+        mutate(&mut updated, &attempts)?;
+        let decision = ledger
+            .admit(&updated, None, &enrollment)
+            .map_err(diagnostic)?;
+        let (new_work_id, resulting_work) = match &decision {
+            AdmissionDecision::Admitted { identity, .. }
+            | AdmissionDecision::Superseded { identity, .. } => {
+                save(&transaction, WORK_KIND, work_version, &ledger)?;
+                (identity.clone(), updated)
+            }
+            AdmissionDecision::Duplicate { identity } => (identity.clone(), existing),
+            AdmissionDecision::Stale { current } => (current.clone(), existing),
+        };
+        transaction.commit().map_err(text)?;
+        Ok(WorkMutationOutcome {
+            work_id: work_id.clone(),
+            new_work_id,
+            work: resulting_work,
         })
     }
 
@@ -2898,6 +3220,48 @@ fn validate_remediation_attempt_row(row: &RemediationAttemptRow<'_>) -> Result<(
     Ok(())
 }
 
+fn validate_work_priority(priority: u16) -> Result<u8, String> {
+    u8::try_from(priority)
+        .ok()
+        .filter(|value| *value >= 1)
+        .ok_or_else(|| {
+            format!("work_priority_invalid: priority must be between 1 and {MAX_WORK_PRIORITY}")
+        })
+}
+
+fn operator_work_native_id(repository: &str, title: &str, requested_outcome: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for field in [
+        OPERATOR_WORK_IDENTITY_DOMAIN,
+        repository,
+        title,
+        requested_outcome,
+    ] {
+        let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
+        hasher.update(&len.to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn default_operator_verification_profile() -> ContentId {
+    let hex = blake3::hash(b"kiln.operator.verification-profile.v1")
+        .to_hex()
+        .to_string();
+    ContentId::from_blake3_hex(hex).unwrap_or_else(|_| unreachable!())
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while !value.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    value.get(..end).unwrap_or_default().to_owned()
+}
+
 fn remediation_attempt_key(fingerprint: &str, attempt_number: u32) -> String {
     format!("{fingerprint}:{attempt_number}")
 }
@@ -3414,6 +3778,145 @@ mod normalized_table_tests {
         assert_eq!(query_only, 1);
         assert_eq!(foreign_keys, 1);
         assert_eq!(temp_store, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn operator_work_admit_reprioritize_reset_budget_promote_and_cancel_lifecycle()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(text)?;
+        let db_path = dir.path().join("operator-work.sqlite");
+        let enrollment = Enrollment {
+            repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
+            actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+        };
+        let mut implementer =
+            Implementer::open_with_local_operator(&db_path, enrollment, "operator")?;
+
+        // Invalid priority, budget, unenrolled repo, and escaping paths fail cleanly.
+        assert!(
+            implementer
+                .admit_operator_work(
+                    &OperatorWorkSpec {
+                        repository: "unknown/repo".to_owned(),
+                        title: "fix".to_owned(),
+                        requested_outcome: "fix it".to_owned(),
+                        priority: 50,
+                        permitted_paths: vec![],
+                        interactive: true,
+                        budget_attempts: 2,
+                    },
+                    "operator",
+                    1_000,
+                )
+                .is_err()
+        );
+        assert!(
+            implementer
+                .admit_operator_work(
+                    &OperatorWorkSpec {
+                        repository: "onix/kiln".to_owned(),
+                        title: "fix".to_owned(),
+                        requested_outcome: "fix it".to_owned(),
+                        priority: 256,
+                        permitted_paths: vec![],
+                        interactive: true,
+                        budget_attempts: 2,
+                    },
+                    "operator",
+                    1_000,
+                )
+                .is_err()
+        );
+        assert!(
+            implementer
+                .admit_operator_work(
+                    &OperatorWorkSpec {
+                        repository: "onix/kiln".to_owned(),
+                        title: "fix".to_owned(),
+                        requested_outcome: "fix it".to_owned(),
+                        priority: 50,
+                        permitted_paths: vec![],
+                        interactive: true,
+                        budget_attempts: 11,
+                    },
+                    "operator",
+                    1_000,
+                )
+                .is_err()
+        );
+
+        let (work_id, decision, work) = implementer.admit_operator_work(
+            &OperatorWorkSpec {
+                repository: "onix/kiln".to_owned(),
+                title: "Operator task".to_owned(),
+                requested_outcome: "Make the queue actionable".to_owned(),
+                priority: 40,
+                permitted_paths: vec!["crates/kiln-fleet".to_owned()],
+                interactive: false,
+                budget_attempts: 1,
+            },
+            "britton-desktop",
+            1_000,
+        )?;
+        assert!(matches!(decision, AdmissionDecision::Admitted { .. }));
+        assert!(!work.permitted_effects.contains(INTERACTIVE_AGENT_EFFECT));
+
+        // Exhaust the budget by claiming and blocking one attempt.
+        let claimed = implementer
+            .claim_next(2_000, 10_000)?
+            .ok_or("missing claim")?;
+        implementer.block(&claimed.identity, claimed.fence, 2_100, "failed")?;
+        assert!(implementer.claim_next(2_200, 10_000)?.is_none());
+
+        // Reset budget (+2 attempts above 1 consumed -> budget = 3), reprioritize, promote to fleet.
+        let budget_out = implementer.reset_work_budget(&work_id, 2, 3_000)?;
+        assert_eq!(budget_out.work.budget.attempts, 3);
+        assert_eq!(budget_out.work.revision, 2);
+
+        let prio_out = implementer.reprioritize_work(&budget_out.new_work_id, 95, 3_100)?;
+        assert_eq!(prio_out.work.priority, 95);
+        assert_eq!(prio_out.work.revision, 3);
+
+        let promo_out = implementer.promote_work_fleet(
+            &prio_out.new_work_id,
+            true,
+            Some(vec![
+                "crates/kiln-fleet".to_owned(),
+                "crates/kiln-implementer".to_owned(),
+            ]),
+            3_200,
+        )?;
+        assert!(
+            promo_out
+                .work
+                .permitted_effects
+                .contains(INTERACTIVE_AGENT_EFFECT)
+        );
+        assert_eq!(promo_out.work.permitted_paths.len(), 2);
+        assert_eq!(promo_out.work.revision, 4);
+
+        // Old work_id is no longer active; mutating it must fail.
+        assert!(implementer.reprioritize_work(&work_id, 10, 3_300).is_err());
+
+        // Now it is eligible for claim again.
+        let claimed_again = implementer.claim_next(3_400, 10_000)?;
+        assert!(claimed_again.is_some());
+
+        // Cancel work retires it from WorkLedger while keeping referenced attempt history.
+        let retired = implementer.cancel_work(&promo_out.new_work_id, "no longer needed", 3_500)?;
+        assert_eq!(retired.title, "Operator task");
+        assert!(
+            implementer
+                .work()?
+                .find_current_by_identity(&promo_out.new_work_id)
+                .is_none()
+        );
+        assert!(
+            implementer
+                .cancel_work(&promo_out.new_work_id, "repeat", 3_600)
+                .is_err()
+        );
         Ok(())
     }
 }

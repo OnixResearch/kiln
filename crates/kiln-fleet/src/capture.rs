@@ -13,12 +13,12 @@ use kiln_fleet_core::{GIT_AI_NOTES_REF, GitAiAuthorshipLog, GitAiNoteOutcome, pa
 use kiln_impl_core::{
     CandidateHandoff, ImplementationAttempt, ImplementationDispatchPlan, ImplementationWork,
 };
-use kiln_types::ContentId;
 use kiln_implementer::verification::{
     HerdrCandidateDisposition, HerdrCandidateReceipt, VerificationProfile, VerifierAuthority,
     attach_git_ai_note_if_tree_matches, export_commit_tree, materialize_candidate,
     read_git_ai_note_bounded,
 };
+use kiln_types::ContentId;
 use serde_json::json;
 
 use crate::config::{CaptureConfig, FleetConfig, read_bounded};
@@ -538,8 +538,8 @@ mod tests {
         INTERACTIVE_PROVIDER_PROFILE, SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind,
         WorkspaceIsolation,
     };
-    use kiln_types::{ExternalRef, ProviderProfileId};
     use kiln_implementer::Implementer;
+    use kiln_types::{ExternalRef, ProviderProfileId};
     use std::collections::{BTreeMap, BTreeSet};
     use std::process::Command;
 

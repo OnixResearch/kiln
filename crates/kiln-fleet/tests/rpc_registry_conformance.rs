@@ -632,7 +632,7 @@ fn authority_fleet_map() -> BTreeMap<String, EntryClass> {
 #[test]
 fn registry_has_exact_bidirectional_parity_with_authority_entry_points() -> TestResult {
     validate_rpc_registry(FLEET_RPC_REGISTRY)?;
-    assert_eq!(FLEET_RPC_REGISTRY.len(), 78);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 97);
     let authority = authority_fleet_map();
     assert_eq!(authority.len(), FLEET_RPC_REGISTRY.len());
     check_authority_parity(FLEET_RPC_REGISTRY, &authority)
@@ -760,6 +760,18 @@ fn match_rpc_endpoint_enforces_query_bounds_positive_and_negative() -> TestResul
             Some("up_to_seq=5"),
             "fleet.swarms.graph",
         ),
+        (
+            "GET",
+            "/v1/cairn/changes",
+            Some("repository=onixresearch/kiln&include_archived=true"),
+            "fleet.cairn.changes",
+        ),
+        (
+            "GET",
+            "/v1/cairn/detail",
+            Some("repository=onixresearch/kiln&change=add-api&archived=false"),
+            "fleet.cairn.detail",
+        ),
     ] {
         let matched = match_rpc_endpoint(method, path, query)
             .map_err(|(_, _, msg)| format!("unexpected query rejection for {path}: {msg}"))?;
@@ -798,6 +810,11 @@ fn match_rpc_endpoint_enforces_query_bounds_positive_and_negative() -> TestResul
             "/v1/swarms/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/graph",
             Some("unknown=1"),
         ),
+        ("GET", "/v1/projects", Some("unexpected=1")),
+        ("GET", "/v1/cairn/changes", Some("include_archived=maybe")),
+        ("GET", "/v1/cairn/changes", Some("repository=../bad")),
+        ("GET", "/v1/cairn/detail", Some("change=../bad")),
+        ("GET", "/v1/cairn/detail", Some("unknown=1")),
     ] {
         let err = match_rpc_endpoint(method, path, query);
         assert!(

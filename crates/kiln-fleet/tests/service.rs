@@ -4584,3 +4584,1033 @@ fn merge_train_refuses_unauth_readonly_main_target_missing_actor_and_bad_reorder
 
     Ok(())
 }
+
+#[test]
+fn hc_window_send_keys_and_interrupt_support_operator_and_admin_tokens_and_reject_invalid_inputs()
+-> TestResult {
+    let fixture = fixture()?;
+    let root = fixture._directory.path();
+    let remote_windows = format!("/v1/machines/{PEER}/windows");
+    let fake = executable(
+        "kiln-fleet-hc-controls",
+        r##"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/hc-argv"
+case "$*" in
+  'ls --json')
+    printf '%s\n' '{"hidden_finished":0,"machines":[{"name":"saved-peer","state":"connected"}],"terminals":[{"address":"t2p","agent":"omp","cwd":"/repo","state":"live"},{"address":"saved-peer/t5x","agent":"claude","cwd":"/srv/kiln","state":"live"}]}' ;;
+  'send '*) exit 0 ;;
+  'keys '*) exit 0 ;;
+  'interrupt '*) exit 0 ;;
+  *) exit 2 ;;
+esac
+"##,
+    );
+    let inventory = json!({
+        "schema": "kiln.fleet-inventory.v1",
+        "executable": fake,
+        "environment": { "home": root, "path": "/bin:/usr/bin" },
+        "machines": [
+            { "label": COORDINATOR, "worktree_root": root },
+            { "label": PEER, "herdr_machine": "saved-peer", "worktree_root": root },
+        ],
+    });
+    fixture
+        .service
+        .set_herdr(kiln_adapter_herdr::HerdrClient::new(
+            kiln_adapter_herdr::HerdrInventory::from_json(&inventory.to_string())?,
+        )?);
+
+    let remote_ip: IpAddr = "203.0.113.42".parse()?;
+    let admin_auth = mint_token(&fixture.service, "cockpit-admin", "cockpit-admin", "admin")?;
+    let ro_auth = mint_token(&fixture.service, "observer", "observer", "read_only")?;
+
+    // Non-operator peer and read-only token are refused with 403.
+    let peer_denied = fixture.call(
+        PEER,
+        "POST",
+        &format!("{remote_windows}/t5x/send"),
+        Some(json!({ "text": "ls\n" })),
+    );
+    assert_eq!(peer_denied.status, 403);
+    let ro_denied = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &format!("{remote_windows}/t5x/keys"),
+            Some(json!({ "keys": ["ctrl+c"] })),
+            Some(&ro_auth),
+        ),
+    );
+    assert_eq!(ro_denied.status, 403);
+
+    // Invalid payloads fail with 400 before spawning hc.
+    for (path, body) in [
+        (format!("{remote_windows}/t5x/send"), json!({ "text": "" })),
+        (
+            format!("{remote_windows}/t5x/send"),
+            json!({ "text": "bad\0text" }),
+        ),
+        (format!("{remote_windows}/t5x/keys"), json!({ "keys": [] })),
+        (
+            format!("{remote_windows}/t5x/keys"),
+            json!({ "keys": ["-rf"] }),
+        ),
+        (format!("{remote_windows}/bad-id/interrupt"), json!({})),
+    ] {
+        let resp = fixture.call(COORDINATOR, "POST", &path, Some(body));
+        assert_eq!(resp.status, 400, "{path}: {}", resp.body);
+    }
+    assert!(!root.join("hc-argv").exists());
+
+    // Admin bearer token succeeds for send, keys, and interrupt on observed pane.
+    let sent = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &format!("{remote_windows}/t5x/send"),
+            Some(json!({ "text": "cargo test\n" })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(sent.status, 200, "{}", sent.body);
+    assert_eq!(
+        sent.body,
+        json!({ "machine": PEER, "pane_id": "t5x", "sent": true })
+    );
+
+    let keyed = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &format!("{remote_windows}/t5x/keys"),
+            Some(json!({ "keys": ["ctrl+c", "enter"] })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(keyed.status, 200, "{}", keyed.body);
+    assert_eq!(
+        keyed.body,
+        json!({ "machine": PEER, "pane_id": "t5x", "keys": ["ctrl+c", "enter"] })
+    );
+
+    let interrupted = fixture.call(
+        COORDINATOR,
+        "POST",
+        &format!("{remote_windows}/t5x/interrupt"),
+        Some(json!({})),
+    );
+    assert_eq!(interrupted.status, 200, "{}", interrupted.body);
+    assert_eq!(
+        interrupted.body,
+        json!({ "machine": PEER, "pane_id": "t5x", "interrupted": true })
+    );
+
+    // Unobserved pane returns 404 fleet_herdr_window_unknown.
+    let missing = fixture.call(
+        COORDINATOR,
+        "POST",
+        &format!("{remote_windows}/t99z/interrupt"),
+        Some(json!({})),
+    );
+    assert_eq!(missing.status, 404, "{}", missing.body);
+    assert_eq!(text(&missing.body, "/code"), "fleet_herdr_window_unknown");
+
+    let argv = std::fs::read_to_string(root.join("hc-argv"))?;
+    assert!(argv.contains("send saved-peer/t5x cargo test\n"));
+    assert!(argv.contains("keys saved-peer/t5x ctrl+c enter"));
+    assert!(argv.contains("interrupt saved-peer/t5x"));
+    Ok(())
+}
+
+#[test]
+fn work_queue_operator_endpoints_admit_reprioritize_reset_budget_promote_and_cancel() -> TestResult
+{
+    let fixture = fixture()?;
+    let remote_ip: IpAddr = "203.0.113.42".parse()?;
+    let admin_auth = mint_token(&fixture.service, "cockpit-admin", "cockpit-admin", "admin")?;
+    let ro_auth = mint_token(&fixture.service, "observer", "observer", "read_only")?;
+
+    // Non-operator peer and read-only token are refused with 403.
+    let peer_denied = fixture.call(
+        PEER,
+        "POST",
+        "/v1/work/admit",
+        Some(json!({
+            "repository": common::REPOSITORY,
+            "title": "unauth",
+            "requested_outcome": "denied",
+            "priority": 50,
+            "permitted_paths": ["crates/kiln-fleet"],
+            "interactive": true,
+            "budget_attempts": 2
+        })),
+    );
+    assert_eq!(peer_denied.status, 403);
+    let ro_denied = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/work/admit",
+            Some(json!({
+                "repository": common::REPOSITORY,
+                "title": "unauth",
+                "requested_outcome": "denied"
+            })),
+            Some(&ro_auth),
+        ),
+    );
+    assert_eq!(ro_denied.status, 403);
+
+    // Invalid inputs return 400.
+    for bad_body in [
+        json!({
+            "repository": "unknown/repo",
+            "title": "bad repo",
+            "requested_outcome": "x",
+            "priority": 50,
+            "permitted_paths": [],
+            "interactive": true,
+            "budget_attempts": 2
+        }),
+        json!({
+            "repository": common::REPOSITORY,
+            "title": "bad prio",
+            "requested_outcome": "x",
+            "priority": 256,
+            "permitted_paths": [],
+            "interactive": true,
+            "budget_attempts": 2
+        }),
+        json!({
+            "repository": common::REPOSITORY,
+            "title": "bad path",
+            "requested_outcome": "x",
+            "priority": 50,
+            "permitted_paths": ["../escape"],
+            "interactive": true,
+            "budget_attempts": 2
+        }),
+    ] {
+        let resp = fixture.service.handle(
+            remote_ip,
+            &authed_request("POST", "/v1/work/admit", Some(bad_body), Some(&admin_auth)),
+        );
+        assert_eq!(resp.status, 400, "{}", resp.body);
+    }
+
+    // Admit a new operator work item (initially non-interactive Lattice item, budget 1).
+    let admitted = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/work/admit",
+            Some(json!({
+                "repository": common::REPOSITORY,
+                "title": "Fix operator queue",
+                "requested_outcome": "Wire actionable controls",
+                "priority": 40,
+                "permitted_paths": ["crates/kiln-fleet"],
+                "interactive": false,
+                "budget_attempts": 1
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(admitted.status, 201, "{}", admitted.body);
+    assert_eq!(text(&admitted.body, "/outcome"), "admitted");
+    let work_id_1 = text(&admitted.body, "/work_id").to_owned();
+
+    // GET /v1/work & GET /v1/snapshot include requested_outcome, permitted_paths, revision, identity.
+    let work_list = fixture.call(COORDINATOR, "GET", "/v1/work", None);
+    assert_eq!(work_list.status, 200);
+    assert_eq!(
+        text(&work_list.body, "/ranked/0/identity"),
+        work_id_1.as_str()
+    );
+    assert_eq!(
+        text(&work_list.body, "/ranked/0/requested_outcome"),
+        "Wire actionable controls"
+    );
+    assert_eq!(
+        work_list.body.pointer("/ranked/0/revision"),
+        Some(&json!(1))
+    );
+    assert_eq!(
+        work_list.body.pointer("/ranked/0/permitted_paths"),
+        Some(&json!(["crates/kiln-fleet"]))
+    );
+    let snapshot = fixture.call(COORDINATOR, "GET", "/v1/snapshot", None);
+    assert_eq!(snapshot.status, 200);
+    assert_eq!(
+        text(&snapshot.body, "/work/ranked/0/requested_outcome"),
+        "Wire actionable controls"
+    );
+    assert_eq!(
+        snapshot.body.pointer("/work/ranked/0/revision"),
+        Some(&json!(1))
+    );
+
+    // Exhaust the 1-attempt budget via Implementer claim + block, then reset-budget (+2 -> 3).
+    {
+        let mut implementer = fixture.service.store.open_coordinator()?;
+        let claimed = implementer
+            .claim_next(2_000, 10_000)?
+            .ok_or("expected claim")?;
+        implementer.block(&claimed.identity, claimed.fence, 2_100, "failed")?;
+    }
+    let exhausted_view = fixture.call(COORDINATOR, "GET", "/v1/work", None);
+    assert_eq!(
+        exhausted_view.body.pointer("/ranked/0/exhausted"),
+        Some(&json!(true))
+    );
+
+    let reset = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &format!("/v1/work/{work_id_1}/reset-budget"),
+            Some(json!({ "add_attempts": 2 })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(reset.status, 200, "{}", reset.body);
+    assert_eq!(reset.body.get("budget_attempts"), Some(&json!(3)));
+    let work_id_2 = text(&reset.body, "/new_work_id").to_owned();
+
+    // Reprioritize to 90.
+    let reprio = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &format!("/v1/work/{work_id_2}/priority"),
+            Some(json!({ "priority": 90 })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(reprio.status, 200, "{}", reprio.body);
+    assert_eq!(reprio.body.get("priority"), Some(&json!(90)));
+    let work_id_3 = text(&reprio.body, "/new_work_id").to_owned();
+
+    // Promote to fleet (interactive = true) with updated permitted_paths.
+    let promoted = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &format!("/v1/work/{work_id_3}/promote-fleet"),
+            Some(json!({
+                "interactive": true,
+                "permitted_paths": ["crates/kiln-fleet", "crates/kiln-implementer"]
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(promoted.status, 200, "{}", promoted.body);
+    assert_eq!(promoted.body.get("interactive"), Some(&json!(true)));
+    let work_id_4 = text(&promoted.body, "/new_work_id").to_owned();
+
+    let updated_work = fixture.call(COORDINATOR, "GET", "/v1/work", None);
+    assert_eq!(
+        updated_work.body.pointer("/ranked/0/exhausted"),
+        Some(&json!(false))
+    );
+    assert_eq!(
+        updated_work.body.pointer("/ranked/0/priority"),
+        Some(&json!(90))
+    );
+    assert_eq!(
+        updated_work.body.pointer("/ranked/0/interactive"),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        updated_work.body.pointer("/ranked/0/revision"),
+        Some(&json!(4))
+    );
+
+    // Cancel work cleanly (empty reason fails 400; valid reason cancels and removes from ranked).
+    let bad_cancel = fixture.call(
+        COORDINATOR,
+        "POST",
+        &format!("/v1/work/{work_id_4}/cancel"),
+        Some(json!({ "reason": "   " })),
+    );
+    assert_eq!(bad_cancel.status, 400, "{}", bad_cancel.body);
+
+    let cancelled = fixture.service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            &format!("/v1/work/{work_id_4}/cancel"),
+            Some(json!({ "reason": "superseded by operator" })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    assert_eq!(text(&cancelled.body, "/outcome"), "cancelled");
+
+    let after_cancel = fixture.call(COORDINATOR, "GET", "/v1/work", None);
+    assert_eq!(after_cancel.body.pointer("/total_ranked"), Some(&json!(0)));
+
+    // Cancelling again returns 404.
+    let repeat_cancel = fixture.call(
+        COORDINATOR,
+        "POST",
+        &format!("/v1/work/{work_id_4}/cancel"),
+        Some(json!({ "reason": "twice" })),
+    );
+    assert_eq!(repeat_cancel.status, 404, "{}", repeat_cancel.body);
+    assert_eq!(text(&repeat_cancel.body, "/code"), "fleet_work_not_found");
+    Ok(())
+}
+
+#[test]
+fn dynamic_project_management_enrolls_persists_admits_work_and_removes() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    write_enrollment(directory.path())?;
+    let static_cairn_repo = directory.path().join("static-cairn-repo");
+    std::fs::create_dir_all(static_cairn_repo.join(".cairn/changes"))?;
+
+    let mut document = config(directory.path(), &FAKE_TAILSCALE);
+    document["cairn_roots"] = json!({
+        "onix/observed-static": static_cairn_repo,
+    });
+    let cfg = FleetConfig::from_json(&serde_json::to_vec(&document)?)?;
+    let service = Service::new(cfg.clone())?;
+
+    let admin_auth = mint_token(&service, "proj-admin", "britton", "admin")?;
+    let read_auth = mint_token(&service, "proj-read", "viewer", "read_only")?;
+    let remote_ip: IpAddr = "203.0.113.21".parse()?;
+
+    // Read-only token & peer machine can read GET /v1/projects.
+    let listed_read = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/projects", None, Some(&read_auth)),
+    );
+    assert_eq!(listed_read.status, 200, "{}", listed_read.body);
+    let initial_projects = listed_read.body["projects"]
+        .as_array()
+        .ok_or("missing projects array")?;
+    assert_eq!(initial_projects.len(), 2);
+
+    // Peer machine and read-only token are refused on POST /v1/projects/enroll.
+    let dynamic_repo = directory.path().join("dynamic-repo");
+    std::fs::create_dir_all(dynamic_repo.join(".cairn"))?;
+    let peer_denied = service.route(
+        PEER,
+        &request(
+            "POST",
+            "/v1/projects/enroll",
+            Some(json!({
+                "repository": "onix/dynamic",
+                "project": "dynamic",
+                "checkout": dynamic_repo,
+                "mode": "dispatchable",
+            })),
+        ),
+        1_000,
+    );
+    assert_eq!(peer_denied.status, 403);
+    let read_denied = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/projects/enroll",
+            Some(json!({
+                "repository": "onix/dynamic",
+                "project": "dynamic",
+                "checkout": dynamic_repo,
+                "mode": "dispatchable",
+            })),
+            Some(&read_auth),
+        ),
+    );
+    assert_eq!(read_denied.status, 403);
+
+    // Negative validation: invalid repo and relative checkout path return 400.
+    let bad_repo = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/projects/enroll",
+            Some(json!({
+                "repository": "../escape",
+                "project": "bad",
+                "checkout": dynamic_repo,
+                "mode": "dispatchable",
+            })),
+        ),
+        1_000,
+    );
+    assert_eq!(bad_repo.status, 400);
+    let rel_checkout = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/projects/enroll",
+            Some(json!({
+                "repository": "onix/badpath",
+                "project": "badpath",
+                "checkout": "relative/checkout",
+                "mode": "observed",
+            })),
+        ),
+        1_000,
+    );
+    assert_eq!(rel_checkout.status, 400);
+
+    // Admin Bearer token enrolls a new dispatchable project.
+    let enrolled = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/projects/enroll",
+            Some(json!({
+                "repository": "Onix/Dynamic",
+                "project": "dynamic",
+                "checkout": dynamic_repo,
+                "mode": "dispatchable",
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(enrolled.status, 201, "{}", enrolled.body);
+    assert_eq!(text(&enrolled.body, "/outcome"), "enrolled");
+    assert_eq!(text(&enrolled.body, "/project/repository"), "onix/dynamic");
+    assert_eq!(text(&enrolled.body, "/project/mode"), "dispatchable");
+    assert_eq!(text(&enrolled.body, "/project/source"), "dynamic");
+    assert_eq!(enrolled.body["project"]["cairn_detected"], json!(true));
+    assert!(directory.path().join("projects-overlay.json").is_file());
+
+    // Immediately admit work for the newly enrolled repository without restarting Service!
+    let admitted = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/work/admit",
+            Some(json!({
+                "repository": "onix/dynamic",
+                "title": "Dynamic work item",
+                "requested_outcome": "work item admitted for dynamic project",
+            })),
+        ),
+        2_000,
+    );
+    assert_eq!(admitted.status, 201, "{}", admitted.body);
+
+    // Reloading Service from disk preserves the dynamic project in projects-overlay.json.
+    drop(service);
+    let reloaded = Service::new(cfg)?;
+    let reloaded_list = reloaded.route(COORDINATOR, &request("GET", "/v1/projects", None), 3_000);
+    assert_eq!(reloaded_list.status, 200);
+    assert!(
+        reloaded_list.body["projects"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|p| p["repository"] == "onix/dynamic"))
+    );
+
+    // Removing the project with cancel_queued_work=true retires its active WorkLedger entry.
+    let removed = reloaded.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/projects/remove",
+            Some(json!({
+                "repository": "onix/dynamic",
+                "cancel_queued_work": true,
+            })),
+        ),
+        4_000,
+    );
+    assert_eq!(removed.status, 200, "{}", removed.body);
+    assert_eq!(text(&removed.body, "/outcome"), "removed");
+    assert_eq!(removed.body["cancelled_work"], json!(1));
+
+    let work_after = reloaded.route(COORDINATOR, &request("GET", "/v1/work", None), 4_500);
+    assert_eq!(work_after.body.pointer("/total_ranked"), Some(&json!(0)));
+
+    // Removing again returns 404.
+    let missing_remove = reloaded.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/projects/remove",
+            Some(json!({
+                "repository": "onix/dynamic",
+                "cancel_queued_work": false,
+            })),
+        ),
+        5_000,
+    );
+    assert_eq!(missing_remove.status, 404);
+    Ok(())
+}
+
+#[test]
+fn cairn_lifecycle_routes_create_edit_validate_depend_promote_and_archive() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    write_enrollment(directory.path())?;
+    let dispatch_repo = directory.path().join("dispatch-repo");
+    let observed_repo = directory.path().join("observed-repo");
+    std::fs::create_dir_all(&dispatch_repo)?;
+    std::fs::create_dir_all(&observed_repo)?;
+
+    let document = config(directory.path(), &FAKE_TAILSCALE);
+    let cfg = FleetConfig::from_json(&serde_json::to_vec(&document)?)?;
+    let service = Service::new(cfg)?;
+
+    let admin_auth = mint_token(&service, "cairn-admin", "britton", "admin")?;
+    let read_auth = mint_token(&service, "cairn-read", "viewer", "read_only")?;
+    let remote_ip: IpAddr = "203.0.113.22".parse()?;
+
+    // Enroll a dispatchable repo and an observed repo.
+    assert_eq!(
+        service
+            .route(
+                COORDINATOR,
+                &request(
+                    "POST",
+                    "/v1/projects/enroll",
+                    Some(json!({
+                        "repository": "onix/cairn-app",
+                        "project": "cairn-app",
+                        "checkout": dispatch_repo,
+                        "mode": "dispatchable",
+                    })),
+                ),
+                1_000,
+            )
+            .status,
+        201
+    );
+    assert_eq!(
+        service
+            .route(
+                COORDINATOR,
+                &request(
+                    "POST",
+                    "/v1/projects/enroll",
+                    Some(json!({
+                        "repository": "onix/cairn-obs",
+                        "project": "cairn-obs",
+                        "checkout": observed_repo,
+                        "mode": "observed",
+                    })),
+                ),
+                1_000,
+            )
+            .status,
+        201
+    );
+
+    // Create a change in dispatchable repo via Admin Bearer token.
+    let created = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/cairn/create",
+            Some(json!({
+                "repository": "onix/cairn-app",
+                "change_id": "add-router",
+                "request": "Add typed HTTP router",
+                "domain": "fleet",
+            })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    assert_eq!(text(&created.body, "/outcome"), "created");
+    assert_eq!(text(&created.body, "/change/stage"), "proposal");
+
+    // Read-only token can list and inspect, but cannot mutate artifacts.
+    let list_read = service.handle(
+        remote_ip,
+        &authed_request(
+            "GET",
+            "/v1/cairn/changes?repository=onix/cairn-app",
+            None,
+            Some(&read_auth),
+        ),
+    );
+    assert_eq!(list_read.status, 200, "{}", list_read.body);
+    assert_eq!(list_read.body["changes"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        service
+            .handle(
+                remote_ip,
+                &authed_request(
+                    "POST",
+                    "/v1/cairn/artifact",
+                    Some(json!({
+                        "repository": "onix/cairn-app",
+                        "change_id": "add-router",
+                        "artifact": "design",
+                        "content": "forbidden",
+                    })),
+                    Some(&read_auth),
+                ),
+            )
+            .status,
+        403
+    );
+
+    // Promote fails with 400 while gates fail (design + tasks missing).
+    let gate_fail_promote = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/promote",
+            Some(json!({
+                "repository": "onix/cairn-app",
+                "change_id": "add-router",
+                "priority": 75,
+                "interactive": true,
+                "permitted_paths": ["crates/kiln-fleet"],
+                "budget_attempts": 2,
+            })),
+        ),
+        2_000,
+    );
+    assert_eq!(gate_fail_promote.status, 400, "{}", gate_fail_promote.body);
+    assert_eq!(text(&gate_fail_promote.body, "/code"), "cairn_gates_failed");
+
+    // Update design.md -> stage becomes design; update tasks.md -> stage becomes ready.
+    let design_up = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/artifact",
+            Some(json!({
+                "repository": "onix/cairn-app",
+                "change_id": "add-router",
+                "artifact": "design",
+                "content": "# Design\nPure router core.",
+            })),
+        ),
+        2_100,
+    );
+    assert_eq!(design_up.status, 200);
+    assert_eq!(text(&design_up.body, "/change/stage"), "design");
+
+    let tasks_up = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/artifact",
+            Some(json!({
+                "repository": "onix/cairn-app",
+                "change_id": "add-router",
+                "artifact": "tasks",
+                "content": "- [x] Design\n- [ ] Implement router\n",
+            })),
+        ),
+        2_200,
+    );
+    assert_eq!(tasks_up.status, 200);
+    assert_eq!(text(&tasks_up.body, "/change/stage"), "ready");
+    assert_eq!(tasks_up.body["change"]["task_done"], json!(1));
+    assert_eq!(tasks_up.body["change"]["task_total"], json!(2));
+
+    // Validate passes cleanly.
+    let validated = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/validate",
+            Some(json!({
+                "repository": "onix/cairn-app",
+                "change_id": "add-router",
+            })),
+        ),
+        2_300,
+    );
+    assert_eq!(validated.status, 200);
+    assert_eq!(validated.body["passed"], json!(true));
+
+    // Inspect detail via GET /v1/cairn/detail.
+    let detail = service.handle(
+        remote_ip,
+        &authed_request(
+            "GET",
+            "/v1/cairn/detail?repository=onix/cairn-app&change=add-router",
+            None,
+            Some(&read_auth),
+        ),
+    );
+    assert_eq!(detail.status, 200, "{}", detail.body);
+    assert_eq!(detail.body["task_items"].as_array().map(Vec::len), Some(2));
+
+    // Dependency add/remove + cycle rejection.
+    assert_eq!(
+        service
+            .route(
+                COORDINATOR,
+                &request(
+                    "POST",
+                    "/v1/cairn/create",
+                    Some(json!({
+                        "repository": "onix/cairn-app",
+                        "change_id": "base-core",
+                        "request": "Base core",
+                    })),
+                ),
+                2_400,
+            )
+            .status,
+        201
+    );
+    let dep_add = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/depend",
+            Some(json!({
+                "repository": "onix/cairn-app",
+                "change_id": "add-router",
+                "dependency": "base-core",
+                "action": "add",
+            })),
+        ),
+        2_500,
+    );
+    assert_eq!(dep_add.status, 200, "{}", dep_add.body);
+    assert_eq!(dep_add.body["depends_on"], json!(["base-core"]));
+
+    let dep_cycle = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/depend",
+            Some(json!({
+                "repository": "onix/cairn-app",
+                "change_id": "base-core",
+                "dependency": "add-router",
+                "action": "add",
+            })),
+        ),
+        2_600,
+    );
+    assert_eq!(dep_cycle.status, 409);
+
+    // Promote into WorkLedger succeeds (201) and appears in GET /v1/work.
+    let promoted = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/promote",
+            Some(json!({
+                "repository": "onix/cairn-app",
+                "change_id": "add-router",
+                "priority": 80,
+                "interactive": true,
+                "permitted_paths": ["crates/kiln-fleet"],
+                "budget_attempts": 2,
+            })),
+        ),
+        2_700,
+    );
+    assert_eq!(promoted.status, 201, "{}", promoted.body);
+    assert_eq!(text(&promoted.body, "/outcome"), "promoted");
+
+    let work_list = service.route(COORDINATOR, &request("GET", "/v1/work", None), 2_800);
+    assert_eq!(work_list.body.pointer("/total_ranked"), Some(&json!(1)));
+
+    // Observed project cannot promote.
+    assert_eq!(
+        service
+            .route(
+                COORDINATOR,
+                &request(
+                    "POST",
+                    "/v1/cairn/create",
+                    Some(json!({
+                        "repository": "onix/cairn-obs",
+                        "change_id": "obs-change",
+                        "request": "Observed only",
+                    })),
+                ),
+                2_850,
+            )
+            .status,
+        201
+    );
+    let obs_promote = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/promote",
+            Some(json!({
+                "repository": "onix/cairn-obs",
+                "change_id": "obs-change",
+                "priority": 50,
+                "interactive": true,
+                "permitted_paths": [],
+                "budget_attempts": 2,
+            })),
+        ),
+        2_900,
+    );
+    assert_eq!(obs_promote.status, 400);
+    assert_eq!(text(&obs_promote.body, "/code"), "cairn_project_observed");
+
+    // Archive add-router retires its promoted WorkLedger item and moves it to .cairn/archive/.
+    let archived = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/archive",
+            Some(json!({
+                "repository": "onix/cairn-app",
+                "change_id": "add-router",
+                "reason": "shipped",
+            })),
+        ),
+        3_000,
+    );
+    assert_eq!(archived.status, 200, "{}", archived.body);
+    assert_eq!(text(&archived.body, "/outcome"), "archived");
+    assert!(text(&archived.body, "/archived_id").ends_with("-add-router"));
+
+    let work_after_archive = service.route(COORDINATOR, &request("GET", "/v1/work", None), 3_100);
+    assert_eq!(
+        work_after_archive.body.pointer("/total_ranked"),
+        Some(&json!(0))
+    );
+
+    let archived_detail = service.route(
+        COORDINATOR,
+        &request(
+            "GET",
+            "/v1/cairn/detail?repository=onix/cairn-app&change=add-router&archived=true",
+            None,
+        ),
+        3_200,
+    );
+    assert_eq!(archived_detail.status, 200, "{}", archived_detail.body);
+    assert_eq!(text(&archived_detail.body, "/stage"), "archived");
+    assert_eq!(archived_detail.body["archived"], json!(true));
+    Ok(())
+}
+
+#[test]
+fn cairn_executable_hook_runs_scaffold_and_strict_validate() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    write_enrollment(directory.path())?;
+    let repo_dir = directory.path().join("exec-repo");
+    std::fs::create_dir_all(&repo_dir)?;
+
+    let fake_cairn = executable(
+        "fake-cairn",
+        r#"#!/bin/sh
+if [ "$1" = "scaffold" ] && [ "$2" = "change" ]; then
+  change_id="$3"
+  root=""
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--root" ]; then
+      root="$2"
+      shift 2
+    else
+      shift
+    fi
+  done
+  mkdir -p "$root/.cairn/changes/$change_id/specs"
+  printf '# Proposal: %s\n\n## Why\nScaffolded by cairn CLI\n' "$change_id" > "$root/.cairn/changes/$change_id/proposal.md"
+  : > "$root/.cairn/changes/$change_id/design.md"
+  : > "$root/.cairn/changes/$change_id/tasks.md"
+  exit 0
+fi
+if [ "$1" = "validate" ]; then
+  echo "strict check failed: missing RFD link" >&2
+  exit 1
+fi
+exit 2
+"#,
+    );
+
+    let mut document = config(directory.path(), &FAKE_TAILSCALE);
+    document["cairn_executable"] = json!(fake_cairn);
+    document["cairn_roots"] = json!({
+        "onix/kiln": repo_dir,
+    });
+    let cfg = FleetConfig::from_json(&serde_json::to_vec(&document)?)?;
+    let service = Service::new(cfg)?;
+
+    let created = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/create",
+            Some(json!({
+                "repository": "onix/kiln",
+                "change_id": "cli-scaffolded",
+                "request": "Run scaffold CLI",
+            })),
+        ),
+        1_000,
+    );
+    assert_eq!(created.status, 201, "{}", created.body);
+    assert_eq!(
+        text(&created.body, "/change/summary"),
+        "Scaffolded by cairn CLI"
+    );
+
+    // Fill design and tasks so structural gates pass, then verify strict cairn CLI failure propagates.
+    assert_eq!(
+        service
+            .route(
+                COORDINATOR,
+                &request(
+                    "POST",
+                    "/v1/cairn/artifact",
+                    Some(json!({
+                        "repository": "onix/kiln",
+                        "change_id": "cli-scaffolded",
+                        "artifact": "design",
+                        "content": "# Design\nOk.",
+                    })),
+                ),
+                1_100,
+            )
+            .status,
+        200
+    );
+    assert_eq!(
+        service
+            .route(
+                COORDINATOR,
+                &request(
+                    "POST",
+                    "/v1/cairn/artifact",
+                    Some(json!({
+                        "repository": "onix/kiln",
+                        "change_id": "cli-scaffolded",
+                        "artifact": "tasks",
+                        "content": "- [ ] Done\n",
+                    })),
+                ),
+                1_200,
+            )
+            .status,
+        200
+    );
+    let strict_res = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/validate",
+            Some(json!({
+                "repository": "onix/kiln",
+                "change_id": "cli-scaffolded",
+            })),
+        ),
+        1_300,
+    );
+    assert_eq!(strict_res.status, 200);
+    assert_eq!(strict_res.body["passed"], json!(false));
+    assert!(
+        strict_res.body["errors"]
+            .as_array()
+            .is_some_and(|errs| errs.iter().any(|e| e
+                .as_str()
+                .is_some_and(|s| s.contains("strict check failed"))))
+    );
+    Ok(())
+}

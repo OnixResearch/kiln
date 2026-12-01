@@ -7,7 +7,7 @@ use crate::implementation::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
 #[test]
 fn registry_validates_cleanly() {
     assert_eq!(validate_rpc_registry(FLEET_RPC_REGISTRY), Ok(()));
-    assert_eq!(FLEET_RPC_REGISTRY.len(), 78);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 97);
 }
 
 #[test]
@@ -43,6 +43,42 @@ fn lookup_rpc_matches_exact_and_parameterized_routes() {
         )
         .map(|spec| spec.id),
         Some("fleet.machines.windows.capture")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/machines/aspen3/windows/t2p/send").map(|spec| spec.id),
+        Some("fleet.machines.windows.send")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/machines/aspen3/windows/t2p/keys").map(|spec| spec.id),
+        Some("fleet.machines.windows.keys")
+    );
+    assert_eq!(
+        lookup_rpc(
+            HttpMethod::Post,
+            "/v1/machines/aspen3/windows/t2p/interrupt"
+        )
+        .map(|spec| spec.id),
+        Some("fleet.machines.windows.interrupt")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/work/admit").map(|spec| spec.id),
+        Some("fleet.work.admit")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/work/abc123/priority").map(|spec| spec.id),
+        Some("fleet.work.priority")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/work/abc123/reset-budget").map(|spec| spec.id),
+        Some("fleet.work.reset_budget")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/work/abc123/promote-fleet").map(|spec| spec.id),
+        Some("fleet.work.promote_fleet")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/work/abc123/cancel").map(|spec| spec.id),
+        Some("fleet.work.cancel")
     );
     assert_eq!(
         lookup_rpc(HttpMethod::Post, "/v1/workload-identity/token").map(|spec| spec.id),
@@ -111,6 +147,50 @@ fn lookup_rpc_matches_exact_and_parameterized_routes() {
     assert_eq!(
         lookup_rpc(HttpMethod::Post, "/v1/merge-train/reorder").map(|spec| spec.id),
         Some("fleet.merge_train.reorder")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/projects").map(|spec| spec.id),
+        Some("fleet.projects.list")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/projects/enroll").map(|spec| spec.id),
+        Some("fleet.projects.enroll")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/projects/remove").map(|spec| spec.id),
+        Some("fleet.projects.remove")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/cairn/changes").map(|spec| spec.id),
+        Some("fleet.cairn.changes")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/cairn/detail").map(|spec| spec.id),
+        Some("fleet.cairn.detail")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/cairn/create").map(|spec| spec.id),
+        Some("fleet.cairn.create")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/cairn/artifact").map(|spec| spec.id),
+        Some("fleet.cairn.artifact")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/cairn/validate").map(|spec| spec.id),
+        Some("fleet.cairn.validate")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/cairn/depend").map(|spec| spec.id),
+        Some("fleet.cairn.depend")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/cairn/promote").map(|spec| spec.id),
+        Some("fleet.cairn.promote")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/cairn/archive").map(|spec| spec.id),
+        Some("fleet.cairn.archive")
     );
 }
 
@@ -274,6 +354,29 @@ fn web_proxy_admission_matches_policy() {
         HttpMethod::Post,
         "/v1/merge-train/reorder"
     ));
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/projects"));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/projects/enroll"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/projects/remove"
+    ));
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/cairn/changes"));
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/cairn/detail"));
+    assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/cairn/create"));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/cairn/artifact"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/cairn/validate"
+    ));
+    assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/cairn/depend"));
+    assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/cairn/promote"));
+    assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/cairn/archive"));
     assert!(!is_web_proxy_admitted(
         HttpMethod::Get,
         "/v1/machines/%2e%2e/cordon"

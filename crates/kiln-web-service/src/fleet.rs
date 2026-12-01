@@ -422,7 +422,11 @@ fn validate_rpc_path_params(spec_id: &str, template_path: &str, concrete_path: &
                             | "fleet.placement.guest_move.status"
                             | "fleet.swarms.get"
                             | "fleet.swarms.board.read"
-                            | "fleet.swarms.graph" => is_hex_identity(concrete_seg),
+                            | "fleet.swarms.graph"
+                            | "fleet.work.priority"
+                            | "fleet.work.reset_budget"
+                            | "fleet.work.promote_fleet"
+                            | "fleet.work.cancel" => is_hex_identity(concrete_seg),
                             _ => false,
                         },
                         _ => false,
@@ -451,6 +455,8 @@ fn validate_rpc_query(spec_id: &str, query: Option<&str>) -> Option<String> {
         "fleet.attempts.pane" => validated_pane_query(raw)?,
         "fleet.swarms.board.read" => validated_board_query(raw)?,
         "fleet.swarms.graph" => validated_graph_query(raw)?,
+        "fleet.cairn.changes" => validated_cairn_changes_query(raw)?,
+        "fleet.cairn.detail" => validated_cairn_detail_query(raw)?,
         _ => return None,
     };
     Some(format!("?{validated}"))
@@ -659,6 +665,115 @@ fn validated_board_query(raw: &str) -> Option<String> {
         }
     }
     Some(parts.join("&"))
+}
+
+fn validated_cairn_repo_param(value: &str) -> Option<String> {
+    let decoded = value.replace("%2F", "/").replace("%2f", "/");
+    if decoded.is_empty() || decoded.len() > 128 || decoded.contains('%') || decoded.contains("..")
+    {
+        return None;
+    }
+    let (owner, repo) = decoded.split_once('/')?;
+    if repo.contains('/') {
+        return None;
+    }
+    let valid_seg = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && !seg.starts_with('.')
+            && !seg.ends_with('.')
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if !valid_seg(owner) || !valid_seg(repo) {
+        return None;
+    }
+    Some(format!(
+        "{}/{}",
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    ))
+}
+
+fn validated_cairn_change_param(value: &str) -> Option<&str> {
+    if value.is_empty() || value.len() > 96 || value.contains("..") {
+        return None;
+    }
+    let first_ok = value
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let rest_ok = value
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    (first_ok && rest_ok).then_some(value)
+}
+
+fn validated_cairn_changes_query(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 256 {
+        return None;
+    }
+    let mut repo: Option<String> = None;
+    let mut include_archived: Option<&str> = None;
+    for pair in raw.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        match key {
+            "repository" if repo.is_none() => {
+                repo = Some(validated_cairn_repo_param(value)?);
+            }
+            "include_archived"
+                if include_archived.is_none() && matches!(value, "true" | "false") =>
+            {
+                include_archived = Some(value);
+            }
+            _ => return None,
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(repo) = repo {
+        parts.push(format!("repository={repo}"));
+    }
+    if let Some(flag) = include_archived {
+        parts.push(format!("include_archived={flag}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("&"))
+}
+
+fn validated_cairn_detail_query(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 256 {
+        return None;
+    }
+    let mut repo: Option<String> = None;
+    let mut change: Option<&str> = None;
+    let mut archived: Option<&str> = None;
+    for pair in raw.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        match key {
+            "repository" if repo.is_none() => {
+                repo = Some(validated_cairn_repo_param(value)?);
+            }
+            "change" if change.is_none() => {
+                change = Some(validated_cairn_change_param(value)?);
+            }
+            "archived" if archived.is_none() && matches!(value, "true" | "false") => {
+                archived = Some(value);
+            }
+            _ => return None,
+        }
+    }
+    let mut parts = Vec::new();
+    if let Some(repo) = repo {
+        parts.push(format!("repository={repo}"));
+    }
+    if let Some(change) = change {
+        parts.push(format!("change={change}"));
+    }
+    if let Some(flag) = archived {
+        parts.push(format!("archived={flag}"));
+    }
+    (!parts.is_empty()).then(|| parts.join("&"))
 }
 
 #[cfg(test)]
@@ -1577,6 +1692,53 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn projects_and_cairn_routes_enforce_strict_query_bounds() {
+        assert_eq!(
+            upstream_path("GET", "/api/fleet/projects").as_deref(),
+            Some("/v1/projects")
+        );
+        assert_eq!(
+            upstream_path("POST", "/api/fleet/projects/enroll").as_deref(),
+            Some("/v1/projects/enroll")
+        );
+        assert_eq!(
+            upstream_path("POST", "/api/fleet/projects/remove").as_deref(),
+            Some("/v1/projects/remove")
+        );
+        assert_eq!(
+            upstream_path(
+                "GET",
+                "/api/fleet/cairn/changes?repository=OnixResearch%2Fkiln&include_archived=true"
+            )
+            .as_deref(),
+            Some("/v1/cairn/changes?repository=onixresearch/kiln&include_archived=true")
+        );
+        assert_eq!(
+            upstream_path(
+                "GET",
+                "/api/fleet/cairn/detail?repository=onixresearch/kiln&change=add-api&archived=false"
+            )
+            .as_deref(),
+            Some("/v1/cairn/detail?repository=onixresearch/kiln&change=add-api&archived=false")
+        );
+        for target in [
+            "/api/fleet/projects?foo=bar",
+            "/api/fleet/cairn/changes?include_archived=maybe",
+            "/api/fleet/cairn/changes?repository=../bad",
+            "/api/fleet/cairn/changes?unknown=1",
+            "/api/fleet/cairn/detail?repository=onixresearch/kiln&change=../bad",
+            "/api/fleet/cairn/detail?repository=onixresearch/kiln&change=BadUpper",
+            "/api/fleet/cairn/detail?archived=1",
+        ] {
+            assert_eq!(
+                upstream_path("GET", target),
+                None,
+                "expected reject for {target}"
+            );
         }
     }
 }

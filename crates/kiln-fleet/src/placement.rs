@@ -4,9 +4,9 @@
 use kiln_adapter_herdr::{HerdrInventory, MachineLoad, Occupancy, place};
 use kiln_fleet_core::ClaimContext;
 use kiln_fleet_core::placement::{MovePlan, SplitPlan};
-use kiln_types::ContentId;
 use kiln_implementer::Implementer;
 use kiln_implementer::admission::{MoveStatus, SplitStatus};
+use kiln_types::ContentId;
 use serde::Serialize;
 
 use crate::api::Service;

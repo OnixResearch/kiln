@@ -27,8 +27,10 @@ use serde::{Deserialize, Serialize};
 use crate::hc::{
     HC_LIVE_STATE, agent_from_hc_get, decode_hc_agent_list, decode_hc_get, decode_hc_pane_list,
     decode_hc_read, decode_hc_run_output, enrich_pane_from_hc_get, hc_get_args, hc_interrupt_args,
-    hc_kill_args, hc_ls_args, hc_read_args, hc_run_args, hc_send_args, observation_from_hc_get,
+    hc_keys_args, hc_kill_args, hc_ls_args, hc_read_args, hc_run_args, hc_send_args,
+    observation_from_hc_get, validate_window_keys, validate_window_text,
 };
+pub use crate::hc::{MAX_WINDOW_KEY_BYTES, MAX_WINDOW_KEYS, MAX_WINDOW_TEXT_BYTES};
 use crate::inventory::{
     AgentKind, HerdrBackend, HerdrInventory, HerdrMachine, MAX_PATH_BYTES, absolute_path, token,
 };
@@ -599,14 +601,94 @@ impl HerdrClient {
         Ok(enrich_pane_from_hc_get(pane, &detail))
     }
 
+    /// Verify `pane_id` is currently observed in the host's live `hc` inventory
+    /// and send literal text to it via `hc send <addr> <text>`.
+    ///
+    /// # Errors
+    /// Returns `FailureClass::Rejected` on legacy `herdr` backends, invalid
+    /// machine/pane/text bounds, or unobserved panes. Provider failures propagate.
+    pub fn send_window_text(
+        &self,
+        machine: &str,
+        pane_id: &str,
+        text: &str,
+    ) -> Result<(), HerdrFailure> {
+        if self.inventory.effective_backend() != HerdrBackend::Hc {
+            return Err(HerdrFailure::rejected(
+                "interactive window send requires the hc backend",
+            ));
+        }
+        validate_window_text(text)?;
+        let (machine, pane) = self.observed_pane_handle(machine, pane_id)?;
+        let args = hc_send_args(machine, &pane.pane_id, text);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
+        Ok(())
+    }
+
+    /// Verify `pane_id` is currently observed in the host's live `hc` inventory
+    /// and send validated key tokens to it via `hc keys <addr> <keys...>`.
+    ///
+    /// # Errors
+    /// Returns `FailureClass::Rejected` on legacy `herdr` backends, invalid
+    /// machine/pane/key tokens, or unobserved panes. Provider failures propagate.
+    pub fn send_window_keys(
+        &self,
+        machine: &str,
+        pane_id: &str,
+        keys: &[String],
+    ) -> Result<(), HerdrFailure> {
+        if self.inventory.effective_backend() != HerdrBackend::Hc {
+            return Err(HerdrFailure::rejected(
+                "interactive window keys require the hc backend",
+            ));
+        }
+        validate_window_keys(keys)?;
+        let (machine, pane) = self.observed_pane_handle(machine, pane_id)?;
+        let args = hc_keys_args(machine, &pane.pane_id, keys);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
+        Ok(())
+    }
+
+    /// Verify `pane_id` is currently observed in the host's live `hc` inventory
+    /// and send an interrupt signal via `hc interrupt <addr>`.
+    ///
+    /// # Errors
+    /// Returns `FailureClass::Rejected` on legacy `herdr` backends, invalid
+    /// machine/pane IDs, or unobserved panes. Provider failures propagate.
+    pub fn interrupt_window(&self, machine: &str, pane_id: &str) -> Result<(), HerdrFailure> {
+        if self.inventory.effective_backend() != HerdrBackend::Hc {
+            return Err(HerdrFailure::rejected(
+                "interactive window interrupt requires the hc backend",
+            ));
+        }
+        let (machine, pane) = self.observed_pane_handle(machine, pane_id)?;
+        let args = hc_interrupt_args(machine, &pane.pane_id);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
+        Ok(())
+    }
+
     fn observed_pane(
         &self,
         machine: &str,
         pane_id: &str,
         lines: u32,
     ) -> Result<(&HerdrMachine, HerdrPane), HerdrFailure> {
+        if !(1..=MAX_READ_LINES).contains(&lines) {
+            return Err(HerdrFailure::rejected("pane id or line bound is invalid"));
+        }
+        self.observed_pane_handle(machine, pane_id)
+    }
+
+    fn observed_pane_handle(
+        &self,
+        machine: &str,
+        pane_id: &str,
+    ) -> Result<(&HerdrMachine, HerdrPane), HerdrFailure> {
         let machine = self.machine(machine)?;
-        if !pane_handle(pane_id) || !(1..=MAX_READ_LINES).contains(&lines) {
+        if !pane_handle(pane_id) {
             return Err(HerdrFailure::rejected("pane id or line bound is invalid"));
         }
         let pane = self
@@ -1969,5 +2051,86 @@ mod tests {
             build_argv(&inv, &remote, &["get", "aspen3/t2p", "--json"]),
             vec!["get", "aspen3/t2p", "--json"]
         );
+    }
+
+    #[test]
+    fn window_control_methods_reject_legacy_backend_and_invalid_inputs() {
+        use std::collections::BTreeMap;
+
+        use crate::inventory::{HerdrEnvironment, INVENTORY_SCHEMA};
+
+        let local = HerdrMachine {
+            label: "desktop".to_owned(),
+            herdr_machine: None,
+            ssh_target: None,
+            worktree_root: "/srv/wt".to_owned(),
+            repositories: BTreeMap::new(),
+            agents: Vec::new(),
+        };
+        let legacy_inv = HerdrInventory {
+            schema: INVENTORY_SCHEMA.to_owned(),
+            executable: PathBuf::from("/run/current-system/sw/bin/herdr"),
+            backend: Some(HerdrBackend::Herdr),
+            session: "kiln".to_owned(),
+            environment: HerdrEnvironment {
+                home: "/home/kiln".to_owned(),
+                path: "/bin".to_owned(),
+                xdg_runtime_dir: None,
+                xdg_config_home: None,
+                ssh_auth_sock: None,
+            },
+            timeout_ms: 1_000,
+            start_timeout_ms: 1_000,
+            max_output_bytes: 4_096,
+            machines: vec![local.clone()],
+        };
+        let legacy = HerdrClient::new(legacy_inv)
+            .unwrap_or_else(|err| unreachable!("legacy inventory must build: {err}"));
+
+        for failure in [
+            legacy.send_window_text("desktop", "t2p", "hi"),
+            legacy.send_window_keys("desktop", "t2p", &["ctrl+c".to_owned()]),
+            legacy.interrupt_window("desktop", "t2p"),
+        ] {
+            let err = failure
+                .err()
+                .unwrap_or_else(|| unreachable!("legacy backend must reject hc window controls"));
+            assert_eq!(err.class, FailureClass::Rejected);
+        }
+
+        let hc_inv = HerdrInventory {
+            schema: INVENTORY_SCHEMA.to_owned(),
+            executable: PathBuf::from("/run/current-system/sw/bin/hc"),
+            backend: Some(HerdrBackend::Hc),
+            session: "kiln".to_owned(),
+            environment: HerdrEnvironment {
+                home: "/home/kiln".to_owned(),
+                path: "/bin".to_owned(),
+                xdg_runtime_dir: None,
+                xdg_config_home: None,
+                ssh_auth_sock: None,
+            },
+            timeout_ms: 1_000,
+            start_timeout_ms: 1_000,
+            max_output_bytes: 4_096,
+            machines: vec![local],
+        };
+        let hc = HerdrClient::new(hc_inv)
+            .unwrap_or_else(|err| unreachable!("hc inventory must build: {err}"));
+
+        for failure in [
+            hc.send_window_text("desktop", "t2p", ""),
+            hc.send_window_text("desktop", "t2p", "a\0b"),
+            hc.send_window_text("desktop", "bad-id", "hello"),
+            hc.send_window_keys("desktop", "t2p", &[]),
+            hc.send_window_keys("desktop", "t2p", &["-c".to_owned()]),
+            hc.interrupt_window("desktop", "../bad"),
+            hc.interrupt_window("unknown", "t2p"),
+        ] {
+            let err = failure
+                .err()
+                .unwrap_or_else(|| unreachable!("invalid window control input must be rejected"));
+            assert_eq!(err.class, FailureClass::Rejected);
+        }
     }
 }

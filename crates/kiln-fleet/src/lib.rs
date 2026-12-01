@@ -10,6 +10,7 @@
 
 pub mod api;
 pub mod autoscaler;
+pub mod cairn_lifecycle;
 pub mod capture;
 pub mod cli;
 pub mod client;
@@ -25,6 +26,7 @@ pub mod identity;
 pub mod log;
 pub mod mcp;
 pub mod merge_train;
+pub mod projects;
 pub mod reconcile_exec;
 pub mod repositories;
 pub mod server;

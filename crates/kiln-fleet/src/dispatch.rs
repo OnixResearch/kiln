@@ -42,9 +42,9 @@ use kiln_impl_core::{
     INTERACTIVE_AGENT_EFFECT, INTERACTIVE_PROVIDER_PROFILE, ImplementationAttempt,
     ImplementationDispatchPlan, ImplementationWork, MAX_DISPATCH_TOKENS, WorkspaceIsolation,
 };
-use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
 use kiln_implementer::Implementer;
 use kiln_implementer::verification::HERDR_CANDIDATE_RECEIPT_SCHEMA;
+use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
 use serde_json::json;
 
 use crate::api::Service;
@@ -1670,8 +1670,9 @@ impl Dispatcher {
         );
         if let Some(workspace) = &session.workspace {
             let closure = herdr.close_workspace(&session.machine, &workspace.herdr_workspace);
-            let close_result = if explicit_unknown {
-                closure.map_err(|failure| failure.to_string()).and_then(|()| {
+            let close_result =
+                if explicit_unknown {
+                    closure.map_err(|failure| failure.to_string()).and_then(|()| {
                     let agents = herdr
                         .list_agents(&session.machine)
                         .map_err(|failure| failure.to_string())?;
@@ -1685,9 +1686,9 @@ impl Dispatcher {
                         Ok(())
                     }
                 })
-            } else {
-                tolerated(closure)
-            };
+                } else {
+                    tolerated(closure)
+                };
             if let Err(error) = close_result {
                 let _ = self.store.fleet_step_finalizer(
                     &attempt_key,

@@ -25,6 +25,12 @@ pub const HC_MAX_SLUG_BYTES: usize = 31;
 pub const HC_LIVE_STATE: &str = "live";
 /// Machine state string for connected remote `hc` machines.
 pub const HC_CONNECTED_STATE: &str = "connected";
+/// Maximum payload bytes sent to a window via `hc send`.
+pub const MAX_WINDOW_TEXT_BYTES: usize = 8 * 1_024;
+/// Maximum key tokens sent in one `hc keys` call.
+pub const MAX_WINDOW_KEYS: usize = 32;
+/// Maximum byte length of a single key token sent via `hc keys`.
+pub const MAX_WINDOW_KEY_BYTES: usize = 64;
 
 /// Resolve the full `hc` terminal address for one target on `machine`.
 ///
@@ -98,6 +104,54 @@ pub fn hc_send_args(machine: &HerdrMachine, target: &str, text: &str) -> Vec<Str
         hc_address(machine, target),
         text.to_owned(),
     ]
+}
+
+/// Build `hc keys <addr> <keys...>` arguments.
+#[must_use]
+pub fn hc_keys_args(machine: &HerdrMachine, target: &str, keys: &[String]) -> Vec<String> {
+    let mut args = Vec::with_capacity(2 + keys.len());
+    args.push("keys".to_owned());
+    args.push(hc_address(machine, target));
+    args.extend(keys.iter().cloned());
+    args
+}
+
+/// Validate interactive text bound for `hc send`: non-empty, `<= MAX_WINDOW_TEXT_BYTES`, no NUL.
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` when the text is empty, oversized, or contains NUL.
+pub fn validate_window_text(text: &str) -> Result<(), HerdrFailure> {
+    if text.is_empty() || text.len() > MAX_WINDOW_TEXT_BYTES || text.contains('\0') {
+        return Err(HerdrFailure::rejected(
+            "window text is empty, oversized, or contains NUL",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate key tokens for `hc keys`: 1..=`MAX_WINDOW_KEYS` non-empty ASCII graphic tokens
+/// without control characters, whitespace, or a leading `-`.
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` when the list or any token is invalid.
+pub fn validate_window_keys(keys: &[String]) -> Result<(), HerdrFailure> {
+    if keys.is_empty() || keys.len() > MAX_WINDOW_KEYS {
+        return Err(HerdrFailure::rejected(
+            "window key list must contain between 1 and 32 tokens",
+        ));
+    }
+    for key in keys {
+        if key.is_empty()
+            || key.len() > MAX_WINDOW_KEY_BYTES
+            || key.starts_with('-')
+            || !key.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(HerdrFailure::rejected(
+                "window key token must be non-empty ASCII without controls or leading '-'",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Build `hc interrupt <addr>` arguments.
@@ -831,10 +885,48 @@ mod tests {
             vec!["send", "aspen3/kiln-0123456789ab", "hello"]
         );
         assert_eq!(
+            hc_keys_args(&remote, "t2p", &["ctrl+c".to_owned(), "enter".to_owned()]),
+            vec!["keys", "aspen3/t2p", "ctrl+c", "enter"]
+        );
+        assert_eq!(
             hc_interrupt_args(&local, "kiln-0123456789ab"),
             vec!["interrupt", "kiln-0123456789ab"]
         );
         assert_eq!(hc_kill_args(&remote, "t2p"), vec!["kill", "aspen3/t2p"]);
+    }
+
+    #[test]
+    fn window_text_and_keys_validation_accepts_valid_and_rejects_unsafe() {
+        assert!(validate_window_text("echo hello\n").is_ok());
+        for bad_text in [
+            String::new(),
+            "abc\0def".to_owned(),
+            "x".repeat(MAX_WINDOW_TEXT_BYTES + 1),
+        ] {
+            let err = validate_window_text(&bad_text)
+                .err()
+                .unwrap_or_else(|| unreachable!("invalid text must fail"));
+            assert_eq!(err.class, FailureClass::Rejected);
+        }
+
+        assert!(validate_window_keys(&["ctrl+c".to_owned(), "enter".to_owned()]).is_ok());
+        let too_many = vec!["a".to_owned(); MAX_WINDOW_KEYS + 1];
+        let too_long = vec!["k".repeat(MAX_WINDOW_KEY_BYTES + 1)];
+        for bad_keys in [
+            Vec::new(),
+            vec!["".to_owned()],
+            vec!["-flag".to_owned()],
+            vec!["ctrl c".to_owned()],
+            vec!["ctrl\nc".to_owned()],
+            vec!["\u{0003}".to_owned()],
+            too_many,
+            too_long,
+        ] {
+            let err = validate_window_keys(&bad_keys)
+                .err()
+                .unwrap_or_else(|| unreachable!("invalid keys must fail"));
+            assert_eq!(err.class, FailureClass::Rejected);
+        }
     }
 
     #[test]

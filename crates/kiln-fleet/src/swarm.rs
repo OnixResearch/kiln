@@ -14,9 +14,7 @@ use kiln_fleet_core::{
     ClaimEffect, ClaimState, ClaimVerb, FOREIGN_CLAIM_STALE_MS, FleetClaimRegistry, ForeignClaim,
     MirrorStatus, parse_scope, scope_subject,
 };
-use kiln_impl_core::swarm::{
-    ClaimArticle, from_address, parse_rfc2822_ms, parse_subject,
-};
+use kiln_impl_core::swarm::{ClaimArticle, from_address, parse_rfc2822_ms, parse_subject};
 use kiln_types::ContentId;
 
 use crate::exec::Child;
@@ -174,11 +172,7 @@ impl SwarmLink {
 /// `own_address`, younger than the stale bound and not referenced by a
 /// `RELEASE`, whose scope parses as a fleet scope.
 #[must_use]
-pub fn foreign_claims(
-    articles: &[Article],
-    own_address: &str,
-    now_ms: u64,
-) -> Vec<ForeignClaim> {
+pub fn foreign_claims(articles: &[Article], own_address: &str, now_ms: u64) -> Vec<ForeignClaim> {
     let released: BTreeSet<&str> = articles
         .iter()
         .filter(|article| matches!(parse_subject(&article.subject), ClaimArticle::Release(_)))

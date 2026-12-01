@@ -131,6 +131,12 @@ pub struct FleetConfig {
     /// Optional Cloud Hypervisor runtime endpoints for fleet machines.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cloud_hypervisor_endpoints: Vec<crate::guest_move::CloudHypervisorEndpoint>,
+    /// Optional explicit Cairn repository checkouts keyed by lowercase `owner/repo`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) cairn_roots: BTreeMap<String, PathBuf>,
+    /// Optional absolute path to the `cairn` CLI executable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cairn_executable: Option<PathBuf>,
     /// Source file path populated by [`FleetConfig::load`] for live disk reloads.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
@@ -552,6 +558,22 @@ impl FleetConfig {
                     kiln_fleet_core::live_policy::MAX_MACHINE_SLOT_CAP
                 ));
             }
+        }
+        if self.cairn_roots.len() > MAX_CAPTURE_REPOSITORIES {
+            return Err(format!(
+                "cairn_roots must name at most {MAX_CAPTURE_REPOSITORIES} repositories"
+            ));
+        }
+        for (repo, root) in &self.cairn_roots {
+            if repo != &repo.to_ascii_lowercase() || !repository_name(repo) || repo.contains("..") {
+                return Err(format!(
+                    "cairn_roots repository {repo:?} must be canonical lowercase owner/repo"
+                ));
+            }
+            absolute(root, "cairn_roots")?;
+        }
+        if let Some(cairn_bin) = &self.cairn_executable {
+            absolute(cairn_bin, "cairn_executable")?;
         }
         self.validate_policy()?;
         self.validate_dispatch()
@@ -1397,6 +1419,51 @@ mod tests {
                     "max_slots": 4
                 }
             ])
+        )));
+    }
+
+    #[test]
+    fn cairn_roots_and_cairn_executable_validate_strictly() {
+        let mut positive = document();
+        set(
+            &mut positive,
+            "/cairn_roots",
+            json!({ "onixresearch/kiln": "/home/brittonr/git/OnixResearch/kiln" }),
+        );
+        set(
+            &mut positive,
+            "/cairn_executable",
+            json!("/run/current-system/sw/bin/cairn"),
+        );
+        let parsed = parse(&positive).unwrap_or_else(|error| unreachable!("{error}"));
+        assert_eq!(
+            parsed.cairn_roots.get("onixresearch/kiln"),
+            Some(&PathBuf::from("/home/brittonr/git/OnixResearch/kiln"))
+        );
+        assert_eq!(
+            parsed.cairn_executable,
+            Some(PathBuf::from("/run/current-system/sw/bin/cairn"))
+        );
+
+        assert!(refused(|value| set(
+            value,
+            "/cairn_roots",
+            json!({ "OnixResearch/kiln": "/home/brittonr/git/OnixResearch/kiln" })
+        )));
+        assert!(refused(|value| set(
+            value,
+            "/cairn_roots",
+            json!({ "onixresearch/kiln": "relative/kiln" })
+        )));
+        assert!(refused(|value| set(
+            value,
+            "/cairn_roots",
+            json!({ "../evil": "/home/brittonr/git/OnixResearch/kiln" })
+        )));
+        assert!(refused(|value| set(
+            value,
+            "/cairn_executable",
+            json!("cairn")
         )));
     }
 }
