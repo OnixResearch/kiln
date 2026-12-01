@@ -4861,6 +4861,371 @@ fn merge_train_event_hooks_invoke_matching_and_skip_filtered_events() -> TestRes
 }
 
 #[test]
+fn merge_train_snapshot_embedding_etag_invalidation_and_flush_positive_and_negative() -> TestResult
+{
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir()?;
+    write_enrollment(directory.path())?;
+
+    let batch_planned_payload = directory.path().join("batch-planned.json");
+    let hook_script = directory.path().join("hook-batch-planned.sh");
+    fs::write(
+        &hook_script,
+        format!(
+            "#!/bin/sh\nset -eu\ntmp='{}.tmp'\ncat > \"$tmp\"\nmv \"$tmp\" '{}'\n",
+            batch_planned_payload.display(),
+            batch_planned_payload.display(),
+        ),
+    )?;
+    fs::set_permissions(&hook_script, fs::Permissions::from_mode(0o755))?;
+
+    let mut document = config(directory.path(), &FAKE_TAILSCALE);
+    if let Some(obj) = document.as_object_mut() {
+        obj.insert(
+            "merge_train_hooks".to_owned(),
+            json!([
+                {
+                    "id": "on-batch-planned",
+                    "events": ["batch_planned"],
+                    "executable": hook_script,
+                    "timeout_ms": 5_000,
+                    "enabled": true
+                }
+            ]),
+        );
+    }
+
+    let cfg = FleetConfig::from_json(&serde_json::to_vec(&document)?)?;
+    let fleet_db = cfg.implementer.database.clone();
+    let mut service = Service::new(cfg)?;
+    service.clock = || 500_000;
+
+    let remote_ip: IpAddr = "203.0.113.77".parse()?;
+    let admin_auth = mint_token(&service, "herdr-zulip", "herdr-zulip", "admin")?;
+    let ro_auth = mint_token(&service, "observer", "observer", "read_only")?;
+
+    // 1. Unauthorized / read-only / non-operator / wrong-method flush requests are refused.
+    let unauth_flush = service.handle(
+        remote_ip,
+        &authed_request("POST", "/v1/merge-train/flush", Some(json!({})), None),
+    );
+    assert_eq!(unauth_flush.status, 403, "{}", unauth_flush.body);
+    assert_eq!(unauth_flush.body.get("code"), Some(&json!("fleet_peer")));
+
+    let ro_flush = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/flush",
+            Some(json!({})),
+            Some(&ro_auth),
+        ),
+    );
+    assert_eq!(ro_flush.status, 403, "{}", ro_flush.body);
+    assert_eq!(ro_flush.body.get("code"), Some(&json!("fleet_token")));
+
+    let peer_flush = service.route(
+        PEER,
+        &request("POST", "/v1/merge-train/flush", Some(json!({}))),
+        500_000,
+    );
+    assert_eq!(peer_flush.status, 403, "{}", peer_flush.body);
+    assert_eq!(peer_flush.body.get("code"), Some(&json!("fleet_operator")));
+
+    let wrong_method = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/merge-train/flush", None, Some(&admin_auth)),
+    );
+    assert_eq!(wrong_method.status, 405, "{}", wrong_method.body);
+
+    let anon_actor = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/flush",
+            Some(json!({ "actor": "anonymous" })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(anon_actor.status, 400, "{}", anon_actor.body);
+    assert_eq!(
+        anon_actor.body.get("code"),
+        Some(&json!("merge_train_empty_actor"))
+    );
+
+    // 2. Initial GET /v1/merge-train/status emits ETag and returns 304 on matching If-None-Match.
+    let status0 = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/merge-train/status", None, Some(&ro_auth)),
+    );
+    assert_eq!(status0.status, 200, "{}", status0.body);
+    assert!(
+        status0.body.pointer("/policy/max_batch_size").is_some(),
+        "expected policy summary: {}",
+        status0.body
+    );
+    assert_eq!(status0.body.get("next_batch_preview"), Some(&Value::Null));
+    assert_eq!(status0.body.get("recent_events"), Some(&json!([])));
+    let mt_etag0 = status0
+        .etag
+        .clone()
+        .ok_or("missing ETag on GET /v1/merge-train/status")?;
+
+    let mut cond_status0 = authed_request("GET", "/v1/merge-train/status", None, Some(&ro_auth));
+    cond_status0.if_none_match = Some(mt_etag0.clone());
+    let status0_304 = service.handle(remote_ip, &cond_status0);
+    assert_eq!(status0_304.status, 304);
+    assert_eq!(status0_304.etag.as_deref(), Some(mt_etag0.as_str()));
+
+    // 3. GET /v1/snapshot embeds merge_train with policy, next_batch_preview, and recent_events.
+    let snap0 = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/snapshot", None, Some(&ro_auth)),
+    );
+    assert_eq!(snap0.status, 200, "{}", snap0.body);
+    assert!(
+        snap0
+            .body
+            .pointer("/merge_train/policy/max_batch_size")
+            .is_some(),
+        "snapshot missing /merge_train/policy: {}",
+        snap0.body
+    );
+    assert_eq!(
+        snap0.body.pointer("/merge_train/next_batch_preview"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        snap0.body.pointer("/merge_train/recent_events"),
+        Some(&json!([]))
+    );
+    let snap_etag0 = snap0.etag.clone().ok_or("missing ETag on /v1/snapshot")?;
+
+    let mut cond_snap0 = authed_request("GET", "/v1/snapshot", None, Some(&ro_auth));
+    cond_snap0.if_none_match = Some(snap_etag0.clone());
+    let snap0_304 = service.handle(remote_ip, &cond_snap0);
+    assert_eq!(snap0_304.status, 304);
+
+    // 4. Enqueue PR #501 and PR #502 -> invalidates both /v1/merge-train/status and /v1/snapshot ETags.
+    for (pr_number, sha, author) in [
+        (501_u64, "1111111111111111111111111111111111111111", "alice"),
+        (502_u64, "2222222222222222222222222222222222222222", "bob"),
+    ] {
+        let enq = service.handle(
+            remote_ip,
+            &authed_request(
+                "POST",
+                "/v1/merge-train/enqueue",
+                Some(json!({
+                    "pr_number": pr_number,
+                    "repository": "OnixResearch/kiln",
+                    "target_branch": "dev",
+                    "head_sha": sha,
+                    "author": author,
+                    "actor": "zulip:britton",
+                    "reviewed": true,
+                    "last_green_ms": 499_000
+                })),
+                Some(&admin_auth),
+            ),
+        );
+        assert_eq!(enq.status, 200, "enqueue #{pr_number}: {}", enq.body);
+        assert!(
+            enq.body
+                .pointer("/status/next_batch_preview/planned_prs")
+                .is_some(),
+            "enqueue response missing live next_batch_preview: {}",
+            enq.body
+        );
+    }
+
+    let mut cond_status_after_enq =
+        authed_request("GET", "/v1/merge-train/status", None, Some(&ro_auth));
+    cond_status_after_enq.if_none_match = Some(mt_etag0.clone());
+    let status1 = service.handle(remote_ip, &cond_status_after_enq);
+    assert_eq!(status1.status, 200, "ETag must invalidate after enqueue");
+    let mt_etag1 = status1.etag.clone().ok_or("missing updated mt ETag")?;
+    assert_ne!(mt_etag1, mt_etag0);
+    assert_eq!(
+        status1.body.pointer("/next_batch_preview/planned_prs"),
+        Some(&json!([501, 502]))
+    );
+    assert_eq!(
+        status1
+            .body
+            .pointer("/recent_events")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+
+    let mut cond_snap_after_enq = authed_request("GET", "/v1/snapshot", None, Some(&ro_auth));
+    cond_snap_after_enq.if_none_match = Some(snap_etag0.clone());
+    let snap1 = service.handle(remote_ip, &cond_snap_after_enq);
+    assert_eq!(
+        snap1.status, 200,
+        "snapshot ETag must invalidate after merge-train enqueue"
+    );
+    assert_eq!(
+        snap1
+            .body
+            .pointer("/merge_train/next_batch_preview/planned_prs"),
+        Some(&json!([501, 502]))
+    );
+    assert_eq!(
+        snap1
+            .body
+            .pointer("/merge_train/recent_events")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+
+    // 5. Flush while paused is rejected with 409 merge_train_train_paused.
+    let paused = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/pause",
+            Some(json!({ "actor": "zulip:britton", "reason": "hold flush" })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(paused.status, 200, "{}", paused.body);
+
+    let paused_flush = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/flush",
+            Some(json!({})),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(paused_flush.status, 409, "{}", paused_flush.body);
+    assert_eq!(
+        paused_flush.body.get("code"),
+        Some(&json!("merge_train_train_paused"))
+    );
+
+    // Resume, verify flush fails closed while target_base_sha is unknown, then seed target_base_sha
+    // and flush with empty body -> defaults actor from principal and plans immediate batch!
+    let resumed = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/resume",
+            Some(json!({ "actor": "zulip:britton" })),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+
+    let no_base_flush = service.handle(
+        remote_ip,
+        &authed_request("POST", "/v1/merge-train/flush", None, Some(&admin_auth)),
+    );
+    assert_eq!(no_base_flush.status, 400, "{}", no_base_flush.body);
+    assert_eq!(
+        no_base_flush.body.get("code"),
+        Some(&json!("merge_train_invalid_input"))
+    );
+
+    let mt_store = kiln_fleet::merge_train::MergeTrainStore::open(&fleet_db)?;
+    mt_store
+        .apply(
+            kiln_review_core::merge_train::MergeTrainCommand::TargetMoved {
+                target_branch: "dev".to_owned(),
+                new_base_sha: "0000000000000000000000000000000000000001".to_owned(),
+                observed_at_ms: 500_500,
+            },
+            500_500,
+        )
+        .map_err(|error| error.to_string())?;
+
+    let pre_flush_status = service.handle(
+        remote_ip,
+        &authed_request("GET", "/v1/merge-train/status", None, Some(&ro_auth)),
+    );
+    let mt_etag_pre_flush = pre_flush_status
+        .etag
+        .clone()
+        .ok_or("missing pre-flush ETag")?;
+
+    service.clock = || 501_000;
+    let flushed = service.handle(
+        remote_ip,
+        &authed_request("POST", "/v1/merge-train/flush", None, Some(&admin_auth)),
+    );
+    assert_eq!(flushed.status, 200, "{}", flushed.body);
+    assert_eq!(flushed.body.get("actor"), Some(&json!("herdr-zulip")));
+    assert_eq!(
+        flushed.body.get("authenticated_as"),
+        Some(&json!("token:herdr-zulip"))
+    );
+    assert_eq!(
+        flushed
+            .body
+            .pointer("/outcome/planned_batch/entries/0/pr_number"),
+        Some(&json!(501))
+    );
+    assert_eq!(
+        flushed
+            .body
+            .pointer("/outcome/planned_batch/entries/1/pr_number"),
+        Some(&json!(502))
+    );
+    assert_eq!(
+        flushed
+            .body
+            .pointer("/status/active_batch/entries/0/pr_number"),
+        Some(&json!(501))
+    );
+    assert_eq!(flushed.body.pointer("/status/queue"), Some(&json!([])));
+
+    // 6. Status ETag invalidates after flush, and second flush while batch is active returns 409.
+    let mut cond_after_flush =
+        authed_request("GET", "/v1/merge-train/status", None, Some(&ro_auth));
+    cond_after_flush.if_none_match = Some(mt_etag_pre_flush.clone());
+    let status2 = service.handle(remote_ip, &cond_after_flush);
+    assert_eq!(status2.status, 200, "ETag must invalidate after flush");
+    assert_ne!(status2.etag.as_deref(), Some(mt_etag_pre_flush.as_str()));
+
+    let second_flush = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/merge-train/flush",
+            Some(json!({})),
+            Some(&admin_auth),
+        ),
+    );
+    assert_eq!(second_flush.status, 409, "{}", second_flush.body);
+    assert_eq!(
+        second_flush.body.get("code"),
+        Some(&json!("merge_train_batch_already_in_flight"))
+    );
+
+    // 7. BatchPlanned hook received the flushed batch payload.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !batch_planned_payload.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let hook_json: Value = serde_json::from_str(&fs::read_to_string(&batch_planned_payload)?)?;
+    assert_eq!(hook_json.get("kind"), Some(&json!("batch_planned")));
+    assert_eq!(hook_json.get("pr_numbers"), Some(&json!([501, 502])));
+    assert_eq!(hook_json.get("actor"), Some(&json!("herdr-zulip")));
+    assert_eq!(
+        hook_json.get("base_sha"),
+        Some(&json!("0000000000000000000000000000000000000001"))
+    );
+
+    Ok(())
+}
+
+#[test]
 fn hc_window_send_keys_and_interrupt_support_operator_and_admin_tokens_and_reject_invalid_inputs()
 -> TestResult {
     let fixture = fixture()?;

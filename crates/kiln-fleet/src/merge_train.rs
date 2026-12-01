@@ -170,6 +170,28 @@ impl MergeTrainStore {
         Ok(self.load_state()?.status())
     }
 
+    /// Return the read-only [`MergeTrainStatus`] summary evaluated at `now_ms`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if loading state fails.
+    pub fn status_at(&self, now_ms: u64) -> Result<MergeTrainStatus, String> {
+        Ok(self.load_state()?.status_at(now_ms))
+    }
+
+    /// Return the live [`MergeTrainStatus`] evaluated at `now_ms` together with
+    /// the persisted SQLite `updated_ms` timestamp (`0` when no row exists yet).
+    ///
+    /// # Errors
+    /// Returns a diagnostic if the lock is poisoned or SQLite read/decode fails.
+    pub fn status_with_updated_ms(&self, now_ms: u64) -> Result<(MergeTrainStatus, u64), String> {
+        let guard = self
+            .connection
+            .lock()
+            .map_err(|_| "merge train store lock is poisoned".to_owned())?;
+        let (state, updated_ms) = load_state_with_updated_ms_from_conn(&guard)?;
+        Ok((state.status_at(now_ms), updated_ms))
+    }
+
     /// Atomically apply one [`MergeTrainCommand`] inside an `IMMEDIATE` SQLite
     /// transaction and persist the updated state before returning the new status
     /// and [`CommandOutcome`].
@@ -216,7 +238,7 @@ impl MergeTrainStore {
             })?;
         let mut state = load_state_from_conn(&tx).map_err(MergeTrainStoreError::Storage)?;
         if commands.is_empty() {
-            return Ok((state.status(), Vec::new()));
+            return Ok((state.status_at(updated_ms), Vec::new()));
         }
         let mut outcomes = Vec::with_capacity(commands.len());
         for command in commands {
@@ -248,7 +270,7 @@ impl MergeTrainStore {
         tx.commit().map_err(|error| {
             MergeTrainStoreError::Storage(format!("cannot commit merge train state: {error}"))
         })?;
-        Ok((state.status(), outcomes))
+        Ok((state.status_at(updated_ms), outcomes))
     }
 }
 
@@ -481,16 +503,22 @@ pub(crate) fn execute_merge_train_hook(
 }
 
 fn load_state_from_conn(conn: &Connection) -> Result<MergeTrainState, String> {
-    let row: Option<(String, Vec<u8>)> = conn
+    Ok(load_state_with_updated_ms_from_conn(conn)?.0)
+}
+
+fn load_state_with_updated_ms_from_conn(
+    conn: &Connection,
+) -> Result<(MergeTrainState, u64), String> {
+    let row: Option<(String, Vec<u8>, i64)> = conn
         .query_row(
-            "SELECT schema, document FROM merge_train_state WHERE id = 1",
+            "SELECT schema, document, updated_ms FROM merge_train_state WHERE id = 1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(|error| format!("cannot read merge train state: {error}"))?;
-    let Some((schema, bytes)) = row else {
-        return Ok(MergeTrainState::default());
+    let Some((schema, bytes, updated_i64)) = row else {
+        return Ok((MergeTrainState::default(), 0));
     };
     if schema != MERGE_TRAIN_STORE_SCHEMA {
         return Err(format!(
@@ -515,7 +543,8 @@ fn load_state_from_conn(conn: &Connection) -> Result<MergeTrainState, String> {
         .policy
         .validate()
         .map_err(|error| format!("persisted merge train policy is invalid: {error}"))?;
-    Ok(state)
+    let updated_ms = u64::try_from(updated_i64).unwrap_or(0);
+    Ok((state, updated_ms))
 }
 
 #[cfg(test)]
@@ -807,6 +836,49 @@ mod tests {
             matches!(timeout_err, Err(ref msg) if msg.contains("timed out")),
             "expected timeout error, got {timeout_err:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn status_at_and_status_with_updated_ms_track_live_preview_events_and_timestamp()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let fleet_db = dir.path().join("fleet.sqlite");
+        let store = MergeTrainStore::open(&fleet_db)?;
+
+        let (initial, initial_updated_ms) = store.status_with_updated_ms(5_000)?;
+        assert_eq!(initial_updated_ms, 0);
+        assert!(initial.next_batch_preview.is_none());
+        assert!(initial.recent_events.is_empty());
+        assert!(initial.policy.max_batch_size > 0);
+
+        let (after_enq, _) = store
+            .apply(
+                MergeTrainCommand::Enqueue {
+                    pr_number: 77,
+                    repository: "OnixResearch/kiln".to_owned(),
+                    target_branch: "dev".to_owned(),
+                    head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                    change_id: None,
+                    author: "alice".to_owned(),
+                    reviewed: true,
+                    last_green_ms: Some(9_000),
+                    enqueued_at_ms: 10_000,
+                },
+                10_000,
+            )
+            .map_err(|error| error.to_string())?;
+        assert!(after_enq.next_batch_preview.is_some());
+        assert_eq!(after_enq.recent_events.len(), 1);
+
+        let (live, updated_ms) = store.status_with_updated_ms(12_000)?;
+        assert_eq!(updated_ms, 10_000);
+        let preview = live
+            .next_batch_preview
+            .as_ref()
+            .ok_or_else(|| "expected next_batch_preview".to_owned())?;
+        assert_eq!(preview.planned_prs, vec![77]);
+        assert_eq!(store.status_at(12_000)?, live);
         Ok(())
     }
 }

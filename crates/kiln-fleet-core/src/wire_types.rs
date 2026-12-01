@@ -1372,6 +1372,14 @@ pub struct MergeTrainResumeRequest {
     pub actor: Option<String>,
 }
 
+/// Request payload for `POST /v1/merge-train/flush`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeTrainFlushRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
 /// Request payload for `POST /v1/merge-train/dequeue`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1398,6 +1406,115 @@ pub struct MergeTrainMetricsDto {
     pub target_drift_invalidations_total: u64,
     pub total_wait_ms: u64,
     pub conflict_iterations_total: u64,
+    #[serde(default)]
+    pub conflict_aware_reorders_total: u64,
+}
+
+/// Path matcher for deterministic allowlisting of mechanically regenerable files.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "pattern", rename_all = "snake_case")]
+pub enum MergeTrainPathMatchRuleDto {
+    /// Matches one exact repository-relative path (e.g. `"Cargo.lock"`).
+    Exact(String),
+    /// Matches paths ending with the given suffix (e.g. `"*.lock"`).
+    GlobSuffix(String),
+    /// Matches paths inside a directory prefix.
+    Prefix(String),
+}
+
+/// One mechanical conflict allowlist rule returned inside [`MergeTrainPolicySummaryDto`].
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct MergeTrainAllowlistRuleDto {
+    pub matcher: MergeTrainPathMatchRuleDto,
+    pub regenerator_id: String,
+}
+
+/// Read-only merge train policy summary returned inside [`MergeTrainStatusDto`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainPolicySummaryDto {
+    #[serde(default)]
+    pub grouping_mode: String,
+    #[serde(default)]
+    pub max_batch_size: usize,
+    #[serde(default)]
+    pub batch_wait_ms: u64,
+    #[serde(default)]
+    pub green_window_ms: u64,
+    #[serde(default)]
+    pub max_conflict_iterations: u32,
+    #[serde(default)]
+    pub max_fifo_skips: u32,
+    #[serde(default)]
+    pub allowlist_rules_count: usize,
+    #[serde(default)]
+    pub allowlist_rules: Vec<MergeTrainAllowlistRuleDto>,
+}
+
+/// One queued PR skipped during conflict-aware next-batch selection preview.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MergeTrainSkippedPrPreviewDto {
+    pub pr_number: u64,
+    #[serde(default)]
+    pub overlapping_paths: Vec<String>,
+    #[serde(default)]
+    pub overlapping_prs: Vec<u64>,
+    #[serde(default)]
+    pub fifo_skips: u32,
+    #[serde(default)]
+    pub is_barrier: bool,
+}
+
+/// Pure preview of the next speculative batch that would be selected from the queue.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainNextBatchPreviewDto {
+    #[serde(default)]
+    pub planned_prs: Vec<u64>,
+    #[serde(default)]
+    pub skipped_prs: Vec<MergeTrainSkippedPrPreviewDto>,
+    #[serde(default)]
+    pub barrier_pr: Option<u64>,
+    #[serde(default)]
+    pub wait_remaining_ms: u64,
+    #[serde(default)]
+    pub flush_ready: bool,
+}
+
+/// One conflicted file location reported inside [`MergeTrainEventDto`].
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct MergeTrainConflictLocationDto {
+    pub path: String,
+    #[serde(default)]
+    pub line: Option<u32>,
+}
+
+/// One structured merge train lifecycle event returned inside [`MergeTrainStatusDto`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MergeTrainEventDto {
+    #[serde(default)]
+    pub schema_version: u16,
+    pub kind: String,
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub target_branch: String,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub pr_numbers: Vec<u64>,
+    #[serde(default)]
+    pub landed_sha: Option<String>,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub conflicts: Vec<MergeTrainConflictLocationDto>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub details: Option<String>,
 }
 
 /// One admitted pull request waiting in or being tested by the merge train.
@@ -1416,6 +1533,10 @@ pub struct MergeTrainEntryDto {
     pub last_green_ms: u64,
     #[serde(default)]
     pub enqueued_at_ms: u64,
+    #[serde(default)]
+    pub touched_paths: Vec<String>,
+    #[serde(default)]
+    pub fifo_skips: u32,
 }
 
 /// One queued merge-train entry paired with its 1-based FIFO position.
@@ -1441,6 +1562,12 @@ pub struct MergeTrainStatusDto {
     pub bisect: Option<serde_json::Value>,
     pub queue: Vec<MergeTrainQueuedEntryDto>,
     pub metrics: MergeTrainMetricsDto,
+    #[serde(default)]
+    pub policy: Option<MergeTrainPolicySummaryDto>,
+    #[serde(default)]
+    pub next_batch_preview: Option<MergeTrainNextBatchPreviewDto>,
+    #[serde(default)]
+    pub recent_events: Vec<MergeTrainEventDto>,
 }
 
 // --- Window control requests ---

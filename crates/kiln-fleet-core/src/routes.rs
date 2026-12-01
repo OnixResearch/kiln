@@ -222,6 +222,7 @@ pub enum FleetRpcId {
     MergeTrainPause,
     MergeTrainResume,
     MergeTrainReorder,
+    MergeTrainFlush,
     ProjectsList,
     ProjectsEnroll,
     ProjectsRemove,
@@ -276,7 +277,7 @@ const fn rpc(
 
 impl FleetRpcId {
     /// Total number of registered Fleet `/v1/*` RPC routes.
-    pub const COUNT: usize = 114;
+    pub const COUNT: usize = 115;
 
     /// Canonical ordered list of every [`FleetRpcId`] variant.
     pub const ALL: [Self; Self::COUNT] = [
@@ -367,6 +368,7 @@ impl FleetRpcId {
         Self::MergeTrainPause,
         Self::MergeTrainResume,
         Self::MergeTrainReorder,
+        Self::MergeTrainFlush,
         Self::ProjectsList,
         Self::ProjectsEnroll,
         Self::ProjectsRemove,
@@ -1271,6 +1273,16 @@ impl FleetRpcId {
                 WebProxyPolicy::ExactPath,
                 "POST /v1/merge-train/reorder",
             ),
+            Self::MergeTrainFlush => rpc(
+                "fleet.merge_train.flush",
+                HttpMethod::Post,
+                "/v1/merge-train/flush",
+                AccessTier::OperatorWrite,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "POST /v1/merge-train/flush",
+            ),
             Self::ProjectsList => rpc(
                 "fleet.projects.list",
                 HttpMethod::Get,
@@ -1648,6 +1660,7 @@ impl FleetRpcId {
             | Self::MergeTrainPause
             | Self::MergeTrainResume
             | Self::MergeTrainReorder
+            | Self::MergeTrainFlush
             | Self::ProjectsList
             | Self::ProjectsEnroll
             | Self::ProjectsRemove
@@ -1775,6 +1788,7 @@ impl FleetRpcId {
             | Self::MergeTrainPause
             | Self::MergeTrainResume
             | Self::MergeTrainReorder
+            | Self::MergeTrainFlush
             | Self::ProjectsList
             | Self::ProjectsEnroll
             | Self::ProjectsRemove
@@ -1936,6 +1950,7 @@ pub const FLEET_RPC_SPECS: [FleetRpcSpec; FleetRpcId::COUNT] = [
     FleetRpcId::MergeTrainPause.spec(),
     FleetRpcId::MergeTrainResume.spec(),
     FleetRpcId::MergeTrainReorder.spec(),
+    FleetRpcId::MergeTrainFlush.spec(),
     FleetRpcId::ProjectsList.spec(),
     FleetRpcId::ProjectsEnroll.spec(),
     FleetRpcId::ProjectsRemove.spec(),
@@ -2209,6 +2224,11 @@ mod tests {
                 FleetRpcId::HcConnectionsRemove,
                 "/v1/hc/connections/remove",
                 "/v1/hc/connections/delete",
+            ),
+            (
+                FleetRpcId::MergeTrainFlush,
+                "/v1/merge-train/flush",
+                "/v1/merge-train/flush/extra",
             ),
         ] {
             assert_eq!(route.query_kind(), QueryKind::None);

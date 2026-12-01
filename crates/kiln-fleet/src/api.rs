@@ -57,12 +57,13 @@ use kiln_fleet_core::wire_types::{
     CairnArtifactRequest, CairnCreateRequest, CairnDependAction as WireCairnDependAction,
     CairnDependRequest, CairnPromoteRequest, CairnValidateRequest, HcConnectionId,
     HcConnectionRegisterRequest, HcConnectionRemoveRequest, HexIdentity, MachineLabel,
-    MergeTrainDequeueRequest, MergeTrainPauseRequest, MergeTrainResumeRequest,
-    PaneControlAcquireRequest, PaneControlReleaseRequest, PresenceHeartbeatRequest,
-    ProjectEnrollRequest, ProjectMode as WireProjectMode, ProjectRemoveRequest,
-    RenewSessionRequest, RenewSessionResponse, RenewedClaimSummaryDto, SlurmCancelRequest,
-    SlurmSubmitRequest, TenantId, WindowSendKeysRequest, WindowSendTextRequest, WorkAdmitRequest,
-    WorkCancelRequest, WorkPriorityRequest, WorkPromoteFleetRequest, WorkResetBudgetRequest,
+    MergeTrainDequeueRequest, MergeTrainFlushRequest, MergeTrainPauseRequest,
+    MergeTrainResumeRequest, PaneControlAcquireRequest, PaneControlReleaseRequest,
+    PresenceHeartbeatRequest, ProjectEnrollRequest, ProjectMode as WireProjectMode,
+    ProjectRemoveRequest, RenewSessionRequest, RenewSessionResponse, RenewedClaimSummaryDto,
+    SlurmCancelRequest, SlurmSubmitRequest, TenantId, WindowSendKeysRequest, WindowSendTextRequest,
+    WorkAdmitRequest, WorkCancelRequest, WorkPriorityRequest, WorkPromoteFleetRequest,
+    WorkResetBudgetRequest,
 };
 use kiln_fleet_core::workload_identity::{
     UcanCapability, WorkloadTokenFormat, WorkloadTokenRequest,
@@ -78,8 +79,8 @@ use kiln_impl_core::{
 };
 use kiln_implementer::{OperatorWorkSpec, WorkMutationOutcome};
 use kiln_review_core::merge_train::{
-    DEFAULT_TARGET_BRANCH, MAX_IDENT_BYTES as MAX_MERGE_TRAIN_IDENT_BYTES, MergeTrainCommand,
-    MergeTrainError, MergeTrainEvent, MergeTrainEventKind,
+    DEFAULT_TARGET_BRANCH, MAX_IDENT_BYTES as MAX_MERGE_TRAIN_IDENT_BYTES, MergeTrainBatch,
+    MergeTrainCommand, MergeTrainError, MergeTrainEvent, MergeTrainEventKind,
 };
 use kiln_types::{ContentId, Diagnostic};
 use serde::Deserialize;
@@ -1545,7 +1546,7 @@ impl Service {
             ("POST", ["compute", "scale", "apply"]) => {
                 self.compute_scale_apply(machine, &request.body, now_ms)
             }
-            ("GET", ["merge-train", "status"]) => self.merge_train_status(),
+            ("GET", ["merge-train", "status"]) => self.merge_train_status(request, now_ms),
             ("POST", ["merge-train", "enqueue"]) => {
                 self.merge_train_enqueue(machine, &request.body, now_ms)
             }
@@ -1560,6 +1561,9 @@ impl Service {
             }
             ("POST", ["merge-train", "reorder"]) => {
                 self.merge_train_reorder(machine, &request.body, now_ms)
+            }
+            ("POST", ["merge-train", "flush"]) => {
+                self.merge_train_flush(principal, &request.body, now_ms)
             }
             ("GET", ["projects"]) => self.list_projects(request),
             ("POST", ["projects", "enroll"]) => {
@@ -1611,7 +1615,7 @@ impl Service {
                 | ["compute", "scale", "plan" | "apply"]
                 | [
                     "merge-train",
-                    "status" | "enqueue" | "dequeue" | "pause" | "resume" | "reorder",
+                    "status" | "enqueue" | "dequeue" | "pause" | "resume" | "reorder" | "flush",
                 ]
                 | ["tokens", _, "revoke"]
                 | ["approvals", _, "approve"]
@@ -2166,10 +2170,22 @@ impl Service {
         let snap = implementer
             .fleet_snapshot(now_ms)
             .map_err(|error| store_error(&error))?;
+        let (merge_train_status, merge_train_updated_ms) =
+            match self.merge_train.status_with_updated_ms(now_ms) {
+                Ok((status, updated_ms)) => (Some(status), updated_ms),
+                Err(_) => (None, 0),
+            };
+        let mt_digest = merge_train_status
+            .as_ref()
+            .and_then(|status| serde_json::to_vec(status).ok())
+            .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
+            .unwrap_or_default();
         let etag = format!(
-            "\"rv-{}-{}\"",
+            "\"rv-{}-{}-mt-{}-{}\"",
             snap.head_rv,
-            short_hex(&snap.observation_version)
+            short_hex(&snap.observation_version),
+            merge_train_updated_ms,
+            short_hex(&mt_digest),
         );
         if request.matches_etag(&etag) {
             return Ok(Response::not_modified(etag));
@@ -2329,6 +2345,7 @@ impl Service {
                     "disruption_budgets": state.disruption_budgets,
                 },
                 "finalizers": state.finalizers,
+                "merge_train": merge_train_status,
             }),
         )
         .with_etag(etag))
@@ -6113,6 +6130,7 @@ impl Service {
                         | "fleet.merge_train.pause"
                         | "fleet.merge_train.resume"
                         | "fleet.merge_train.reorder"
+                        | "fleet.merge_train.flush"
                         | "fleet.projects.enroll"
                         | "fleet.projects.remove"
                         | "fleet.cairn.create"
@@ -6367,12 +6385,17 @@ impl Service {
         Ok(Response::new(200, json!(summary)))
     }
 
-    fn merge_train_status(&self) -> Handled {
-        let status = self
+    fn merge_train_status(&self, request: &Request, now_ms: u64) -> Handled {
+        let (status, updated_ms) = self
             .merge_train
-            .status()
+            .status_with_updated_ms(now_ms)
             .map_err(|error| Response::error(500, "fleet_merge_train_store", error))?;
-        Ok(Response::new(200, json!(status)))
+        let payload = json!(status);
+        let etag = compute_json_etag("mt", updated_ms, &payload);
+        if request.matches_etag(&etag) {
+            return Ok(Response::not_modified(etag));
+        }
+        Ok(Response::new(200, payload).with_etag(etag))
     }
 
     fn merge_train_enqueue(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
@@ -6620,6 +6643,79 @@ impl Service {
                 "authenticated_as": machine,
                 "pr_number": parsed.pr_number,
                 "new_position": parsed.new_position,
+            }),
+        );
+        Ok(Response::new(
+            200,
+            json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "status": status,
+                "outcome": outcome,
+            }),
+        ))
+    }
+
+    fn merge_train_flush(
+        &self,
+        principal: &PrincipalIdentity,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
+        let machine = principal.machine.as_str();
+        self.operator_or_token(machine)?;
+        let parsed: MergeTrainFlushRequest = if body.is_empty() {
+            MergeTrainFlushRequest::default()
+        } else {
+            parse_body(body)?
+        };
+        let fallback_actor;
+        let raw_actor = match parsed.actor.as_deref() {
+            Some(explicit) => Some(explicit),
+            None => {
+                fallback_actor = principal.display_name();
+                Some(fallback_actor.as_str())
+            }
+        };
+        let actor = validate_merge_train_actor(raw_actor)?;
+        let command = MergeTrainCommand::FlushBatch {
+            actor: actor.clone(),
+            at_ms: now_ms,
+        };
+        let (status, outcome) = self
+            .merge_train
+            .apply(command, now_ms)
+            .map_err(merge_train_error_response)?;
+        if !self.config.merge_train_hooks.is_empty()
+            && let Some(batch) = &outcome.planned_batch
+        {
+            let mut event = MergeTrainEvent::new(
+                MergeTrainEventKind::BatchPlanned,
+                batch.repository.clone(),
+                batch.target_branch.clone(),
+                now_ms,
+            )
+            .with_batch_id(batch.batch_id.clone())
+            .with_pr_numbers(batch.pr_numbers())
+            .with_actor(actor.clone())
+            .with_details(format!(
+                "operator flushed batch of {} PR(s)",
+                batch.entries.len()
+            ));
+            if !batch.base_sha.is_empty() {
+                event = event.with_base_sha(batch.base_sha.clone());
+            } else if let Some(base_sha) = &status.target_base_sha {
+                event = event.with_base_sha(base_sha.clone());
+            }
+            dispatch_merge_train_event(&self.config.merge_train_hooks, &event);
+        }
+        log::info(
+            "api.merge_train_flushed",
+            json!({
+                "actor": actor,
+                "authenticated_as": machine,
+                "batch_id": outcome.planned_batch.as_ref().map(|batch| &batch.batch_id),
+                "pr_numbers": outcome.planned_batch.as_ref().map(MergeTrainBatch::pr_numbers),
             }),
         );
         Ok(Response::new(

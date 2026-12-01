@@ -2119,6 +2119,109 @@ fn route(
                     ),
                 }
             }
+            Ok(crate::cockpit::CockpitAction::MergeTrainPause { reason }) => {
+                let actor = cockpit_merge_train_actor(&principal);
+                let body = match reason {
+                    Some(reason) => serde_json::json!({ "actor": actor, "reason": reason }),
+                    None => serde_json::json!({ "actor": actor }),
+                }
+                .to_string();
+                match context
+                    .fleet
+                    .map(|client| client.call("POST", "/v1/merge-train/pause", Some(body.as_bytes())))
+                {
+                    Some(Ok(reply)) if (200..300).contains(&reply.status) => {
+                        crate::cockpit::redirect_to_cockpit()
+                    }
+                    _ => render_cockpit_page(
+                        context,
+                        Some("Fleet coordinator rejected merge train pause"),
+                        None,
+                    ),
+                }
+            }
+            Ok(crate::cockpit::CockpitAction::MergeTrainResume) => {
+                let body =
+                    serde_json::json!({ "actor": cockpit_merge_train_actor(&principal) })
+                        .to_string();
+                match context.fleet.map(|client| {
+                    client.call("POST", "/v1/merge-train/resume", Some(body.as_bytes()))
+                }) {
+                    Some(Ok(reply)) if (200..300).contains(&reply.status) => {
+                        crate::cockpit::redirect_to_cockpit()
+                    }
+                    _ => render_cockpit_page(
+                        context,
+                        Some("Fleet coordinator rejected merge train resume"),
+                        None,
+                    ),
+                }
+            }
+            Ok(crate::cockpit::CockpitAction::MergeTrainFlush) => {
+                let body =
+                    serde_json::json!({ "actor": cockpit_merge_train_actor(&principal) })
+                        .to_string();
+                match context
+                    .fleet
+                    .map(|client| client.call("POST", "/v1/merge-train/flush", Some(body.as_bytes())))
+                {
+                    Some(Ok(reply)) if (200..300).contains(&reply.status) => {
+                        crate::cockpit::redirect_to_cockpit()
+                    }
+                    _ => render_cockpit_page(
+                        context,
+                        Some("Fleet coordinator rejected merge train flush"),
+                        None,
+                    ),
+                }
+            }
+            Ok(crate::cockpit::CockpitAction::MergeTrainDequeue { pr_number, reason }) => {
+                let actor = cockpit_merge_train_actor(&principal);
+                let body = match reason {
+                    Some(reason) => serde_json::json!({
+                        "pr_number": pr_number,
+                        "actor": actor,
+                        "reason": reason,
+                    }),
+                    None => serde_json::json!({
+                        "pr_number": pr_number,
+                        "actor": actor,
+                    }),
+                }
+                .to_string();
+                match context.fleet.map(|client| {
+                    client.call("POST", "/v1/merge-train/dequeue", Some(body.as_bytes()))
+                }) {
+                    Some(Ok(reply)) if (200..300).contains(&reply.status) => {
+                        crate::cockpit::redirect_to_cockpit()
+                    }
+                    _ => render_cockpit_page(
+                        context,
+                        Some("Fleet coordinator rejected merge train dequeue"),
+                        None,
+                    ),
+                }
+            }
+            Ok(crate::cockpit::CockpitAction::MergeTrainMoveTop { pr_number }) => {
+                let body = serde_json::json!({
+                    "pr_number": pr_number,
+                    "new_position": 1,
+                    "actor": cockpit_merge_train_actor(&principal),
+                })
+                .to_string();
+                match context.fleet.map(|client| {
+                    client.call("POST", "/v1/merge-train/reorder", Some(body.as_bytes()))
+                }) {
+                    Some(Ok(reply)) if (200..300).contains(&reply.status) => {
+                        crate::cockpit::redirect_to_cockpit()
+                    }
+                    _ => render_cockpit_page(
+                        context,
+                        Some("Fleet coordinator rejected merge train reorder"),
+                        None,
+                    ),
+                }
+            }
             Ok(crate::cockpit::CockpitAction::EgglogVerify { payload }) => {
                 let verify = crate::egglog_verify::response("POST", payload.as_bytes());
                 let pretty = serde_json::from_slice::<serde_json::Value>(&verify.body)
@@ -4671,6 +4774,31 @@ fn feed_api(
     error_response(404, "feed_route_invalid")
 }
 
+fn cockpit_merge_train_actor(principal: &Principal) -> String {
+    const MAX_ACTOR_SUFFIX_CHARS: usize = 100;
+    let sanitized = |raw: &str| -> Option<String> {
+        let trimmed: String = raw
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(MAX_ACTOR_SUFFIX_CHARS)
+            .collect();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("anonymous")
+            || trimmed.eq_ignore_ascii_case("anon")
+            || trimmed.eq_ignore_ascii_case("unknown")
+        {
+            None
+        } else {
+            Some(trimmed)
+        }
+    };
+    let ident = sanitized(&principal.label)
+        .or_else(|| sanitized(&principal.id))
+        .unwrap_or_else(|| "operator".to_owned());
+    format!("cockpit:{ident}")
+}
+
 fn render_cockpit_page(
     context: &Context<'_>,
     notice: Option<&str>,
@@ -4754,6 +4882,11 @@ fn render_cockpit_page_with_modules(
     } else {
         None
     };
+    let merge_train = if modules.is_enabled(crate::cockpit::CockpitModule::MergeQueue) {
+        fetch_fleet_json(context.fleet, "/v1/merge-train/status")
+    } else {
+        None
+    };
     let run_count = context
         .engine
         .lock()
@@ -4768,6 +4901,7 @@ fn render_cockpit_page_with_modules(
         finalizers.as_ref(),
         slurm.as_ref(),
         cairn.as_ref(),
+        merge_train.as_ref(),
         head_rv,
         run_count,
         notice,

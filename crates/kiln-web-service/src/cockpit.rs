@@ -35,6 +35,13 @@ const MAX_DISPLAYED_CLAIMS: usize = 12;
 const MAX_DISPLAYED_SLURM_PARTITIONS: usize = 16;
 const MAX_DISPLAYED_SLURM_JOBS: usize = 24;
 const MAX_DISPLAYED_CAIRN_PROJECTS: usize = 24;
+const MAX_DISPLAYED_MERGE_QUEUE_PRS: usize = 32;
+const MAX_DISPLAYED_MERGE_QUEUE_SKIPPED: usize = 16;
+const MAX_DISPLAYED_MERGE_QUEUE_EVENTS: usize = 5;
+const MAX_DISPLAYED_MERGE_QUEUE_PATHS_PER_ROW: usize = 2;
+const MAX_DISPLAYED_MERGE_QUEUE_CONFLICTS_PER_EVENT: usize = 3;
+const MAX_MERGE_TRAIN_REASON_BYTES: usize = 256;
+const MAX_DISPLAYED_SHA_CHARS: usize = 12;
 
 const IDENTITY_CSS: &str = include_str!("../../kiln-dashboard/src/render/identity.css");
 
@@ -50,6 +57,7 @@ pub enum CockpitModule {
     Machines,
     Slurm,
     Cairn,
+    MergeQueue,
     Finalizers,
     Claims,
     Apis,
@@ -58,10 +66,11 @@ pub enum CockpitModule {
 
 impl CockpitModule {
     /// Canonical panel ordering for rendering and pure-HTML toggle links.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Machines,
         Self::Slurm,
         Self::Cairn,
+        Self::MergeQueue,
         Self::Finalizers,
         Self::Claims,
         Self::Apis,
@@ -75,6 +84,7 @@ impl CockpitModule {
             Self::Machines => "machines",
             Self::Slurm => "slurm",
             Self::Cairn => "cairn",
+            Self::MergeQueue => "merge_queue",
             Self::Finalizers => "finalizers",
             Self::Claims => "claims",
             Self::Apis => "apis",
@@ -89,6 +99,7 @@ impl CockpitModule {
             Self::Machines => "Machines",
             Self::Slurm => "Slurm",
             Self::Cairn => "Cairn",
+            Self::MergeQueue => "Merge Queue",
             Self::Finalizers => "Finalizers",
             Self::Claims => "Claims",
             Self::Apis => "APIs",
@@ -106,6 +117,8 @@ impl CockpitModule {
             Some(Self::Slurm)
         } else if trimmed.eq_ignore_ascii_case("cairn") {
             Some(Self::Cairn)
+        } else if trimmed.eq_ignore_ascii_case("merge_queue") {
+            Some(Self::MergeQueue)
         } else if trimmed.eq_ignore_ascii_case("finalizers") {
             Some(Self::Finalizers)
         } else if trimmed.eq_ignore_ascii_case("claims") {
@@ -126,6 +139,7 @@ pub struct CockpitModules {
     machines: bool,
     slurm: bool,
     cairn: bool,
+    merge_queue: bool,
     finalizers: bool,
     claims: bool,
     apis: bool,
@@ -139,14 +153,15 @@ impl Default for CockpitModules {
 }
 
 impl CockpitModules {
-    /// Default cockpit layout: Machines, Slurm, Cairn, Finalizers, Claims, and
-    /// APIs enabled; Egglog Formal Proof Runner disabled by default.
+    /// Default cockpit layout: Machines, Slurm, Cairn, Merge Queue, Finalizers,
+    /// Claims, and APIs enabled; Egglog Formal Proof Runner disabled by default.
     #[must_use]
     pub const fn default_enabled() -> Self {
         Self {
             machines: true,
             slurm: true,
             cairn: true,
+            merge_queue: true,
             finalizers: true,
             claims: true,
             apis: true,
@@ -159,6 +174,7 @@ impl CockpitModules {
             machines: false,
             slurm: false,
             cairn: false,
+            merge_queue: false,
             finalizers: false,
             claims: false,
             apis: false,
@@ -217,6 +233,7 @@ impl CockpitModules {
             CockpitModule::Machines => self.machines,
             CockpitModule::Slurm => self.slurm,
             CockpitModule::Cairn => self.cairn,
+            CockpitModule::MergeQueue => self.merge_queue,
             CockpitModule::Finalizers => self.finalizers,
             CockpitModule::Claims => self.claims,
             CockpitModule::Apis => self.apis,
@@ -237,6 +254,7 @@ impl CockpitModules {
             CockpitModule::Machines => self.machines = enabled,
             CockpitModule::Slurm => self.slurm = enabled,
             CockpitModule::Cairn => self.cairn = enabled,
+            CockpitModule::MergeQueue => self.merge_queue = enabled,
             CockpitModule::Finalizers => self.finalizers = enabled,
             CockpitModule::Claims => self.claims = enabled,
             CockpitModule::Apis => self.apis = enabled,
@@ -249,6 +267,7 @@ impl CockpitModules {
         !(self.machines
             || self.slurm
             || self.cairn
+            || self.merge_queue
             || self.finalizers
             || self.claims
             || self.apis
@@ -287,6 +306,18 @@ pub enum CockpitAction {
     },
     DispatchPause,
     DispatchResume,
+    MergeTrainPause {
+        reason: Option<String>,
+    },
+    MergeTrainResume,
+    MergeTrainFlush,
+    MergeTrainDequeue {
+        pr_number: u64,
+        reason: Option<String>,
+    },
+    MergeTrainMoveTop {
+        pr_number: u64,
+    },
     EgglogVerify {
         payload: String,
     },
@@ -401,6 +432,23 @@ pub fn parse_action(body: &[u8]) -> Result<CockpitAction, &'static str> {
         }
         "dispatch_pause" => Ok(CockpitAction::DispatchPause),
         "dispatch_resume" => Ok(CockpitAction::DispatchResume),
+        "merge_train_pause" => {
+            let reason =
+                parse_optional_merge_train_reason(fields.get("reason").map(String::as_str))?;
+            Ok(CockpitAction::MergeTrainPause { reason })
+        }
+        "merge_train_resume" => Ok(CockpitAction::MergeTrainResume),
+        "merge_train_flush" => Ok(CockpitAction::MergeTrainFlush),
+        "merge_train_dequeue" => {
+            let pr_number = parse_positive_pr_number(fields.get("pr_number").map(String::as_str))?;
+            let reason =
+                parse_optional_merge_train_reason(fields.get("reason").map(String::as_str))?;
+            Ok(CockpitAction::MergeTrainDequeue { pr_number, reason })
+        }
+        "merge_train_move_top" => {
+            let pr_number = parse_positive_pr_number(fields.get("pr_number").map(String::as_str))?;
+            Ok(CockpitAction::MergeTrainMoveTop { pr_number })
+        }
         "egglog_verify" => {
             let payload = fields.get("payload").cloned().unwrap_or_default();
             if payload.trim().is_empty() {
@@ -410,6 +458,31 @@ pub fn parse_action(body: &[u8]) -> Result<CockpitAction, &'static str> {
         }
         _ => Err("unknown_action"),
     }
+}
+
+fn parse_positive_pr_number(raw: Option<&str>) -> Result<u64, &'static str> {
+    let value = raw.map(str::trim).unwrap_or("");
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("invalid_pr_number");
+    }
+    match value.parse::<u64>() {
+        Ok(pr) if pr > 0 => Ok(pr),
+        _ => Err("invalid_pr_number"),
+    }
+}
+
+fn parse_optional_merge_train_reason(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_MERGE_TRAIN_REASON_BYTES || trimmed.chars().any(char::is_control) {
+        return Err("invalid_merge_train_reason");
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 /// Build a `303 See Other` redirect back to `/cockpit`.
@@ -553,6 +626,7 @@ pub fn render_html_with_control_plane(
         finalizers_json,
         None,
         None,
+        None,
         head_rv,
         run_count,
         notice,
@@ -575,6 +649,7 @@ pub fn render_html_with_modules(
     finalizers_json: Option<&Value>,
     slurm_json: Option<&Value>,
     cairn_json: Option<&Value>,
+    merge_train_json: Option<&Value>,
     head_rv: u64,
     run_count: usize,
     notice: Option<&str>,
@@ -639,6 +714,10 @@ pub fn render_html_with_modules(
     }
     if effective_modules.is_enabled(CockpitModule::Cairn) {
         sections_html.push_str(&render_cairn_section(cairn_json));
+        sections_html.push('\n');
+    }
+    if effective_modules.is_enabled(CockpitModule::MergeQueue) {
+        sections_html.push_str(&render_merge_queue_section(merge_train_json));
         sections_html.push('\n');
     }
     if effective_modules.is_enabled(CockpitModule::Finalizers) {
@@ -1056,6 +1135,500 @@ pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
     )
 }
 
+/// Render the Merge Queue cockpit panel (pure HTML, strict escaping, bounded
+/// display limits, zero inline JS).
+#[must_use]
+pub fn render_merge_queue_section(merge_train_json: Option<&Value>) -> String {
+    let Some(mt) = merge_train_json.and_then(Value::as_object) else {
+        return "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">MERGE QUEUE</div><div class=\"muted\">Merge train status unavailable.</div></section>".to_owned();
+    };
+
+    let repository = mt
+        .get("repository")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("(unbound)");
+    let target_branch = mt
+        .get("target_branch")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("dev");
+    let base_sha = mt
+        .get("target_base_sha")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(truncate_sha)
+        .unwrap_or_else(|| "none".to_owned());
+
+    let paused = mt.get("paused").and_then(Value::as_bool).unwrap_or(false);
+    let status_badge = if paused {
+        "<span class=\"pill warn\">PAUSED</span>"
+    } else {
+        "<span class=\"pill ok\">ACTIVE</span>"
+    };
+
+    let grouping_mode = mt
+        .get("policy")
+        .and_then(|p| p.get("grouping_mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("strict_fifo");
+    let grouping_badge = if grouping_mode.eq_ignore_ascii_case("conflict_aware") {
+        "<span class=\"pill ok\">CONFLICT-AWARE</span>".to_owned()
+    } else if grouping_mode.is_empty() || grouping_mode.eq_ignore_ascii_case("strict_fifo") {
+        "<span class=\"pill\">STRICT FIFO</span>".to_owned()
+    } else {
+        format!("<span class=\"pill\">{}</span>", escape_html(grouping_mode))
+    };
+
+    let active_batch = mt.get("active_batch").and_then(Value::as_object);
+    let bisect = mt.get("bisect").and_then(Value::as_object);
+    let mut phase_badges = String::new();
+    if let Some(bisect_obj) = bisect {
+        let phase_kind = bisect_obj
+            .get("phase")
+            .and_then(|p| p.get("kind"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("bisecting");
+        phase_badges.push_str(&format!(
+            " <span class=\"pill danger\">BISECT: {}</span>",
+            escape_html(phase_kind),
+        ));
+    }
+    if let Some(batch_obj) = active_batch {
+        let batch_id = batch_obj
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("active");
+        let batch_count = batch_obj
+            .get("entries")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let is_probe = batch_obj
+            .get("is_bisect_probe")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let (cls, label) = if is_probe {
+            ("pill warn", "PROBE BATCH")
+        } else {
+            ("pill ok", "ACTIVE BATCH")
+        };
+        phase_badges.push_str(&format!(
+            " <span class=\"{cls}\">{label} {} ({batch_count} PRs)</span>",
+            escape_html(batch_id),
+        ));
+    } else if bisect.is_none() {
+        phase_badges.push_str(" <span class=\"pill\">IDLE</span>");
+    }
+
+    let paused_note = if paused {
+        let paused_by = mt
+            .get("paused_by")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        let paused_reason = mt
+            .get("paused_reason")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        match (paused_by, paused_reason) {
+            (Some(by), Some(reason)) => format!(
+                "<div class=\"muted mono\">paused by {} · {}</div>",
+                escape_html(by),
+                escape_html(reason),
+            ),
+            (Some(by), None) => {
+                format!(
+                    "<div class=\"muted mono\">paused by {}</div>",
+                    escape_html(by)
+                )
+            }
+            (None, Some(reason)) => {
+                format!(
+                    "<div class=\"muted mono\">paused: {}</div>",
+                    escape_html(reason)
+                )
+            }
+            (None, None) => String::new(),
+        }
+    } else {
+        String::new()
+    };
+
+    let pause_resume_form = if paused {
+        format!(
+            "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"merge_train_resume\"><button class=\"btn\" type=\"submit\">Resume Queue</button></form>"
+        )
+    } else {
+        format!(
+            "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"merge_train_pause\"><input type=\"text\" name=\"reason\" placeholder=\"pause reason\" style=\"padding:4px 6px;font:12px var(--mono)\"><button class=\"btn\" type=\"submit\">Pause Queue</button></form>"
+        )
+    };
+    let flush_form = format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"merge_train_flush\"><button class=\"btn\" type=\"submit\">Flush Batch</button></form>"
+    );
+
+    let mut body = format!(
+        "<div class=\"row\"><div><strong class=\"mono\">{} -&gt; {} @ {}</strong> {status_badge} {grouping_badge}{phase_badges}{paused_note}</div><div class=\"actions\">{pause_resume_form}{flush_form}</div></div>",
+        escape_html(repository),
+        escape_html(target_branch),
+        escape_html(&base_sha),
+    );
+
+    let barrier_pr = mt
+        .get("next_batch_preview")
+        .and_then(|p| p.get("barrier_pr"))
+        .and_then(Value::as_u64);
+    if let Some(preview) = mt.get("next_batch_preview").and_then(Value::as_object) {
+        body.push_str(&render_merge_queue_preview(preview));
+    }
+
+    body.push_str(&render_merge_queue_metrics(mt));
+    body.push_str(&render_merge_queue_table(mt, active_batch, barrier_pr));
+    body.push_str(&render_merge_queue_events(mt));
+
+    format!(
+        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">MERGE QUEUE</div>{body}</section>"
+    )
+}
+
+fn truncate_sha(sha: &str) -> String {
+    sha.chars().take(MAX_DISPLAYED_SHA_CHARS).collect()
+}
+
+fn format_pr_list(prs: &[Value]) -> String {
+    let items: Vec<String> = prs
+        .iter()
+        .filter_map(Value::as_u64)
+        .map(|pr| format!("#{pr}"))
+        .collect();
+    if items.is_empty() {
+        "none".to_owned()
+    } else {
+        items.join(", ")
+    }
+}
+
+fn format_touched_paths_summary(paths: Option<&[Value]>) -> String {
+    let Some(paths) = paths else {
+        return "0".to_owned();
+    };
+    let total = paths.len();
+    if total == 0 {
+        return "0".to_owned();
+    }
+    let sample: Vec<String> = paths
+        .iter()
+        .take(MAX_DISPLAYED_MERGE_QUEUE_PATHS_PER_ROW)
+        .filter_map(Value::as_str)
+        .map(escape_html)
+        .collect();
+    if sample.is_empty() {
+        return format!("{total}");
+    }
+    let remainder = total.saturating_sub(sample.len());
+    if remainder > 0 {
+        format!("{total} ({}, +{remainder})", sample.join(", "))
+    } else {
+        format!("{total} ({})", sample.join(", "))
+    }
+}
+
+fn render_merge_queue_preview(preview: &serde_json::Map<String, Value>) -> String {
+    let planned_txt = preview
+        .get("planned_prs")
+        .and_then(Value::as_array)
+        .map_or_else(|| "none".to_owned(), |arr| format_pr_list(arr));
+    let skipped = preview
+        .get("skipped_prs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let barrier_badge = preview
+        .get("barrier_pr")
+        .and_then(Value::as_u64)
+        .map(|pr| format!(" <span class=\"pill warn\">BARRIER: #{pr}</span>"))
+        .unwrap_or_default();
+    let flush_ready = preview
+        .get("flush_ready")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let wait_ms = preview
+        .get("wait_remaining_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let readiness_badge = if flush_ready {
+        "<span class=\"pill ok\">FLUSH READY</span>".to_owned()
+    } else if wait_ms > 0 {
+        let secs = wait_ms.div_ceil(1_000);
+        format!("<span class=\"pill\">WAIT {secs}s</span>")
+    } else {
+        String::new()
+    };
+
+    let skipped_html = if skipped.is_empty() {
+        String::new()
+    } else {
+        let mut items = Vec::new();
+        for item in skipped.iter().take(MAX_DISPLAYED_MERGE_QUEUE_SKIPPED) {
+            let pr = item.get("pr_number").and_then(Value::as_u64).unwrap_or(0);
+            let skips = item.get("fifo_skips").and_then(Value::as_u64).unwrap_or(0);
+            let paths = item
+                .get("overlapping_paths")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .take(MAX_DISPLAYED_MERGE_QUEUE_PATHS_PER_ROW)
+                        .filter_map(Value::as_str)
+                        .map(escape_html)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            if paths.is_empty() {
+                items.push(format!("#{pr} (skips:{skips})"));
+            } else {
+                items.push(format!("#{pr} (skips:{skips}, overlap: {paths})"));
+            }
+        }
+        format!(
+            "<div class=\"muted mono\">skipped ({}): {}</div>",
+            skipped.len(),
+            items.join(" · "),
+        )
+    };
+
+    format!(
+        "<div class=\"row\"><div><span class=\"mono\" style=\"font-weight:700\">NEXT BATCH PREVIEW</span> <span class=\"mono\">planned: {planned_txt}</span>{barrier_badge}{skipped_html}</div><div class=\"actions\">{readiness_badge}</div></div>"
+    )
+}
+
+fn render_merge_queue_metrics(mt: &serde_json::Map<String, Value>) -> String {
+    let m = mt.get("metrics").and_then(Value::as_object);
+    let metric = |key: &str| -> u64 {
+        m.and_then(|obj| obj.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let enqueued = metric("enqueued_total");
+    let landed = metric("landed_total");
+    let ci_runs = metric("batch_ci_runs_total");
+    let reorders = metric("conflict_aware_reorders_total");
+    let autofix = metric("mechanical_autofix_total");
+    let kickbacks = metric("logic_kickback_total");
+    let ejected =
+        metric("bisect_ejected_total").saturating_add(metric("interacting_pair_ejected_total"));
+    let drift = metric("target_drift_invalidations_total");
+
+    let policy_note = mt
+        .get("policy")
+        .and_then(Value::as_object)
+        .map(|pol| {
+            let max_batch = pol
+                .get("max_batch_size")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let max_skips = pol
+                .get("max_fifo_skips")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let allowlist = pol
+                .get("allowlist_rules_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            format!(" · max_batch:{max_batch} · max_skips:{max_skips} · allowlist:{allowlist}")
+        })
+        .unwrap_or_default();
+
+    format!(
+        "<div class=\"row\"><div class=\"muted mono\">METRICS: enqueued:{enqueued} · landed:{landed} · ci_runs:{ci_runs} · reorders:{reorders} · autofix:{autofix} · kickbacks:{kickbacks} · ejected:{ejected} · drift:{drift}{policy_note}</div></div>"
+    )
+}
+
+fn render_merge_queue_table(
+    mt: &serde_json::Map<String, Value>,
+    active_batch: Option<&serde_json::Map<String, Value>>,
+    barrier_pr: Option<u64>,
+) -> String {
+    let mut rows_html = String::new();
+    let mut displayed = 0usize;
+
+    if let Some(batch) = active_batch
+        && let Some(entries) = batch.get("entries").and_then(Value::as_array)
+    {
+        let is_probe = batch
+            .get("is_bisect_probe")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let state_badge = if is_probe {
+            "<span class=\"pill warn\">BISECTING</span>"
+        } else {
+            "<span class=\"pill ok\">IN-FLIGHT</span>"
+        };
+        for entry in entries {
+            if displayed >= MAX_DISPLAYED_MERGE_QUEUE_PRS {
+                break;
+            }
+            displayed += 1;
+            let pr = entry.get("pr_number").and_then(Value::as_u64).unwrap_or(0);
+            let author = entry
+                .get("author")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let skips = entry.get("fifo_skips").and_then(Value::as_u64).unwrap_or(0);
+            let paths = format_touched_paths_summary(
+                entry
+                    .get("touched_paths")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice),
+            );
+            let dequeue_form = if pr > 0 {
+                format!(
+                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\"><button class=\"btn\" type=\"submit\">Dequeue</button></form>"
+                )
+            } else {
+                String::new()
+            };
+            rows_html.push_str(&format!(
+                "<tr><td>{state_badge}</td><td>-</td><td><strong>#{pr}</strong></td><td>{}</td><td>{skips}</td><td>{paths}</td><td><div class=\"actions\">{dequeue_form}</div></td></tr>",
+                escape_html(author),
+            ));
+        }
+    }
+
+    if let Some(queue) = mt.get("queue").and_then(Value::as_array) {
+        for item in queue {
+            if displayed >= MAX_DISPLAYED_MERGE_QUEUE_PRS {
+                break;
+            }
+            let pos = item.get("position").and_then(Value::as_u64).unwrap_or(0);
+            let entry = item.get("entry").unwrap_or(item);
+            let pr = entry.get("pr_number").and_then(Value::as_u64).unwrap_or(0);
+            let author = entry
+                .get("author")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let skips = entry.get("fifo_skips").and_then(Value::as_u64).unwrap_or(0);
+            let paths = format_touched_paths_summary(
+                entry
+                    .get("touched_paths")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice),
+            );
+            let state_badge = if barrier_pr == Some(pr) && pr > 0 {
+                "<span class=\"pill warn\">BARRIER</span>"
+            } else {
+                "<span class=\"pill\">QUEUED</span>"
+            };
+            let skips_html = if skips > 0 {
+                format!("<span class=\"pill warn\">{skips}</span>")
+            } else {
+                "0".to_owned()
+            };
+            let move_top_form = if pr > 0 && pos > 1 {
+                format!(
+                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"merge_train_move_top\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\"><button class=\"btn\" type=\"submit\">Move Top</button></form>"
+                )
+            } else {
+                String::new()
+            };
+            let dequeue_form = if pr > 0 {
+                format!(
+                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\"><button class=\"btn\" type=\"submit\">Dequeue</button></form>"
+                )
+            } else {
+                String::new()
+            };
+            displayed += 1;
+            rows_html.push_str(&format!(
+                "<tr><td>{state_badge}</td><td>{pos}</td><td><strong>#{pr}</strong></td><td>{}</td><td>{skips_html}</td><td>{paths}</td><td><div class=\"actions\">{move_top_form}{dequeue_form}</div></td></tr>",
+                escape_html(author),
+            ));
+        }
+    }
+
+    if rows_html.is_empty() {
+        "<div class=\"muted\">Merge queue is empty.</div>".to_owned()
+    } else {
+        format!(
+            "<table class=\"tbl\"><thead><tr><th>State</th><th>Pos</th><th>PR</th><th>Author</th><th>Skips</th><th>Paths</th><th>Actions</th></tr></thead><tbody>{rows_html}</tbody></table>"
+        )
+    }
+}
+
+fn merge_train_event_class(kind: &str) -> &'static str {
+    match kind {
+        "batch_landed" | "resumed" | "mechanical_regenerated" => "pill ok",
+        "paused" | "batch_planned" | "target_moved" | "auto_dequeued" | "dequeued" => "pill warn",
+        "batch_failed_bisecting" | "culprit_ejected" | "logic_conflict_kickback" => "pill danger",
+        _ => "pill",
+    }
+}
+
+fn render_merge_queue_events(mt: &serde_json::Map<String, Value>) -> String {
+    let Some(events) = mt.get("recent_events").and_then(Value::as_array) else {
+        return "<div class=\"muted\">No recent merge train events.</div>".to_owned();
+    };
+    if events.is_empty() {
+        return "<div class=\"muted\">No recent merge train events.</div>".to_owned();
+    }
+    let mut rows = String::new();
+    for event in events.iter().rev().take(MAX_DISPLAYED_MERGE_QUEUE_EVENTS) {
+        let kind = event.get("kind").and_then(Value::as_str).unwrap_or("event");
+        let cls = merge_train_event_class(kind);
+        let prs = event
+            .get("pr_numbers")
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty())
+            .map(|arr| format!(" {}", format_pr_list(arr)))
+            .unwrap_or_default();
+        let actor = event
+            .get("actor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|a| format!(" · by {}", escape_html(a)))
+            .unwrap_or_default();
+        let details = event
+            .get("details")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|d| format!(" · {}", escape_html(d)))
+            .unwrap_or_default();
+        let conflicts = event
+            .get("conflicts")
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty())
+            .map(|arr| {
+                let items: Vec<String> = arr
+                    .iter()
+                    .take(MAX_DISPLAYED_MERGE_QUEUE_CONFLICTS_PER_EVENT)
+                    .filter_map(|c| {
+                        let path = c.get("path").and_then(Value::as_str)?;
+                        let escaped = escape_html(path);
+                        match c.get("line").and_then(Value::as_u64) {
+                            Some(line) => Some(format!("{escaped}:{line}")),
+                            None => Some(escaped),
+                        }
+                    })
+                    .collect();
+                if items.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · conflicts: {}", items.join(", "))
+                }
+            })
+            .unwrap_or_default();
+        rows.push_str(&format!(
+            "<div class=\"muted mono\"><span class=\"{cls}\">{}</span>{prs}{actor}{details}{conflicts}</div>",
+            escape_html(kind),
+        ));
+    }
+    format!(
+        "<div class=\"row\"><div style=\"width:100%\"><div class=\"mono\" style=\"font-weight:700;margin-bottom:4px\">RECENT EVENTS (LAST {})</div>{rows}</div></div>",
+        events.len().min(MAX_DISPLAYED_MERGE_QUEUE_EVENTS),
+    )
+}
+
 fn slurm_partition_state_class(state: &str) -> &'static str {
     let lower = state.to_ascii_lowercase();
     if lower.starts_with("up")
@@ -1389,9 +1962,9 @@ fn render_egglog_section(egglog_result: Option<&str>) -> String {
 
 fn render_apis_section(egglog_enabled: bool) -> String {
     if egglog_enabled {
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIVE CONTROL &amp; FORMAL VERIFICATION APIS</div><div class=\"muted mono\">POST /cockpit/action (cordon/drain/pause/finalizer/egglog) · POST /api/verify/egglog · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
+        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIVE CONTROL &amp; FORMAL VERIFICATION APIS</div><div class=\"muted mono\">POST /cockpit/action (cordon/drain/pause/finalizer/merge-train/egglog) · POST /api/verify/egglog · GET /api/fleet/merge-train/status · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
     } else {
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIVE CONTROL APIS</div><div class=\"muted mono\">POST /cockpit/action (cordon/drain/pause/finalizer) · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
+        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIVE CONTROL APIS</div><div class=\"muted mono\">POST /cockpit/action (cordon/drain/pause/finalizer/merge-train) · GET /api/fleet/merge-train/status · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
     }
 }
 
@@ -1688,6 +2261,7 @@ mod tests {
         assert!(text.contains("ENROLLED MACHINES, DRIFT &amp; LIVE RESOURCE PRESSURE"));
         assert!(text.contains("SLURM CLUSTER &amp; QUEUE"));
         assert!(text.contains("CAIRN PROJECTS (0)"));
+        assert!(text.contains("MERGE QUEUE"));
         assert!(text.contains("LIFECYCLE FINALIZERS (1 ACTIVE)"));
         assert!(text.contains("ACTIVE FLEET CLAIMS (1)"));
         assert!(text.contains("LIVE CONTROL APIS"));
@@ -1695,9 +2269,9 @@ mod tests {
         assert!(!text.contains("Run Formal Proof"));
         assert!(!text.contains("FORMAL VERIFICATION APIS"));
         assert!(!text.contains("cordon/drain/pause/finalizer/egglog"));
-        assert!(
-            text.contains("/cockpit?modules=machines,slurm,cairn,finalizers,claims,apis,egglog")
-        );
+        assert!(text.contains(
+            "/cockpit?modules=machines,slurm,cairn,merge_queue,finalizers,claims,apis,egglog"
+        ));
         assert!(!text.contains("<script"));
     }
 
@@ -1708,6 +2282,7 @@ mod tests {
         assert!(modules.is_enabled(CockpitModule::Egglog));
         assert!(!modules.is_enabled(CockpitModule::Slurm));
         assert!(!modules.is_enabled(CockpitModule::Cairn));
+        assert!(!modules.is_enabled(CockpitModule::MergeQueue));
         assert!(!modules.is_enabled(CockpitModule::Finalizers));
         assert!(!modules.is_enabled(CockpitModule::Claims));
         assert!(!modules.is_enabled(CockpitModule::Apis));
@@ -1742,6 +2317,7 @@ mod tests {
             Some(&finalizers),
             None,
             None,
+            None,
             7,
             1,
             None,
@@ -1756,6 +2332,7 @@ mod tests {
         assert!(text.contains("Run Formal Proof"));
         assert!(!text.contains("SLURM CLUSTER &amp; QUEUE"));
         assert!(!text.contains("CAIRN PROJECTS"));
+        assert!(!text.contains("MERGE QUEUE"));
         assert!(!text.contains("LIFECYCLE FINALIZERS"));
         assert!(!text.contains("att-hidden"));
         assert!(!text.contains("ACTIVE FLEET CLAIMS"));
@@ -1771,6 +2348,7 @@ mod tests {
         assert!(default.is_enabled(CockpitModule::Machines));
         assert!(default.is_enabled(CockpitModule::Slurm));
         assert!(default.is_enabled(CockpitModule::Cairn));
+        assert!(default.is_enabled(CockpitModule::MergeQueue));
         assert!(default.is_enabled(CockpitModule::Finalizers));
         assert!(default.is_enabled(CockpitModule::Claims));
         assert!(default.is_enabled(CockpitModule::Apis));
@@ -1797,11 +2375,13 @@ mod tests {
         assert!(!mixed.is_enabled(CockpitModule::Machines));
         assert!(!mixed.is_enabled(CockpitModule::Slurm));
         assert!(!mixed.is_enabled(CockpitModule::Cairn));
+        assert!(!mixed.is_enabled(CockpitModule::MergeQueue));
         assert!(!mixed.is_enabled(CockpitModule::Egglog));
 
         let fallback = CockpitModules::from_query(Some("modules=invalid,unknown"));
         let page = render_html_with_modules(
             "kiln-desktop",
+            None,
             None,
             None,
             None,
@@ -1819,6 +2399,7 @@ mod tests {
         assert!(text.contains("ENROLLED MACHINES, DRIFT &amp; LIVE RESOURCE PRESSURE"));
         assert!(text.contains("SLURM CLUSTER &amp; QUEUE"));
         assert!(text.contains("CAIRN PROJECTS (0)"));
+        assert!(text.contains("MERGE QUEUE"));
         assert!(text.contains("LIFECYCLE FINALIZERS (0 ACTIVE)"));
         assert!(text.contains("ACTIVE FLEET CLAIMS (0)"));
         assert!(text.contains("LIVE CONTROL APIS"));
@@ -1837,6 +2418,7 @@ mod tests {
 
         let page_from_result = render_html_with_modules(
             "kiln-desktop",
+            None,
             None,
             None,
             None,
@@ -1866,6 +2448,7 @@ mod tests {
         assert!(modules.is_enabled(CockpitModule::Slurm));
         assert!(modules.is_enabled(CockpitModule::Cairn));
         assert!(!modules.is_enabled(CockpitModule::Machines));
+        assert!(!modules.is_enabled(CockpitModule::MergeQueue));
         assert!(!modules.is_enabled(CockpitModule::Finalizers));
         assert!(!modules.is_enabled(CockpitModule::Claims));
         assert!(!modules.is_enabled(CockpitModule::Apis));
@@ -1966,6 +2549,7 @@ mod tests {
             Some(&finalizers),
             Some(&slurm),
             Some(&cairn),
+            None,
             88,
             4,
             None,
@@ -2053,5 +2637,299 @@ mod tests {
         // Malformed Cairn payload does not panic.
         let cairn_bad = serde_json::json!("not-an-object");
         assert!(render_cairn_section(Some(&cairn_bad)).contains("No Cairn projects reported"));
+    }
+
+    #[test]
+    fn cockpit_merge_queue_only_subset_renders_rich_status_and_escapes_xss() {
+        let modules = CockpitModules::from_query(Some("modules=merge_queue"));
+        assert!(modules.is_enabled(CockpitModule::MergeQueue));
+        assert!(!modules.is_enabled(CockpitModule::Machines));
+        assert!(!modules.is_enabled(CockpitModule::Slurm));
+        assert!(!modules.is_enabled(CockpitModule::Cairn));
+        assert!(!modules.is_enabled(CockpitModule::Finalizers));
+        assert!(!modules.is_enabled(CockpitModule::Claims));
+        assert!(!modules.is_enabled(CockpitModule::Apis));
+        assert!(!modules.is_enabled(CockpitModule::Egglog));
+
+        let machines = serde_json::json!({
+            "machines": [{ "machine": "hidden-host", "health": "available", "draining": false }]
+        });
+        let merge_train = serde_json::json!({
+            "schema_version": 1,
+            "repository": "onixresearch/kiln",
+            "target_branch": "dev",
+            "target_base_sha": "0123456789abcdef9999",
+            "paused": true,
+            "paused_by": "ops<script>alert('by')</script>",
+            "paused_reason": "deploy<script>alert('reason')</script>",
+            "paused_at_ms": 12345,
+            "active_batch": {
+                "batch_id": "mtb-42",
+                "repository": "onixresearch/kiln",
+                "target_branch": "dev",
+                "base_sha": "0123456789abcdef",
+                "is_bisect_probe": true,
+                "conflict_iterations": 1,
+                "entries": [
+                    {
+                        "pr_number": 99,
+                        "author": "alice<script>alert('inflight')</script>",
+                        "fifo_skips": 0,
+                        "touched_paths": ["crates/a/<script>x</script>.rs"]
+                    }
+                ]
+            },
+            "bisect": {
+                "root_batch_id": "mtb-41",
+                "base_sha": "0123456789abcdef",
+                "phase": { "kind": "probing_left" },
+                "deferred": []
+            },
+            "queue": [
+                {
+                    "position": 1,
+                    "entry": {
+                        "pr_number": 101,
+                        "author": "bob<script>alert('author')</script>",
+                        "fifo_skips": 0,
+                        "touched_paths": ["Cargo.lock", "crates/foo/src/<script>path</script>.rs", "README.md"]
+                    }
+                },
+                {
+                    "position": 2,
+                    "entry": {
+                        "pr_number": 102,
+                        "author": "carol",
+                        "fifo_skips": 3,
+                        "touched_paths": ["crates/bar/src/lib.rs"]
+                    }
+                }
+            ],
+            "metrics": {
+                "enqueued_total": 14,
+                "landed_total": 9,
+                "batch_ci_runs_total": 6,
+                "conflict_aware_reorders_total": 4,
+                "mechanical_autofix_total": 2,
+                "logic_kickback_total": 1,
+                "bisect_ejected_total": 1,
+                "interacting_pair_ejected_total": 1,
+                "target_drift_invalidations_total": 3
+            },
+            "policy": {
+                "grouping_mode": "conflict_aware",
+                "max_batch_size": 5,
+                "max_fifo_skips": 3,
+                "allowlist_rules_count": 2
+            },
+            "next_batch_preview": {
+                "planned_prs": [101, 103],
+                "skipped_prs": [
+                    {
+                        "pr_number": 102,
+                        "overlapping_paths": ["crates/<script>overlap</script>.rs"],
+                        "overlapping_prs": [101],
+                        "fifo_skips": 3,
+                        "is_barrier": true
+                    }
+                ],
+                "barrier_pr": 102,
+                "wait_remaining_ms": 0,
+                "flush_ready": true
+            },
+            "recent_events": [
+                { "kind": "enqueued", "pr_numbers": [90], "details": "event-1-dropped" },
+                { "kind": "enqueued", "pr_numbers": [91], "details": "event-2-kept" },
+                { "kind": "batch_planned", "pr_numbers": [99], "details": "event-3-kept" },
+                { "kind": "paused", "actor": "ops", "details": "event-4-kept" },
+                { "kind": "batch_landed", "pr_numbers": [95], "details": "event-5-kept" },
+                {
+                    "kind": "logic_conflict_kickback",
+                    "pr_numbers": [101, 102],
+                    "actor": "kiln-fleet",
+                    "details": "conflict<script>alert('ev')</script>",
+                    "conflicts": [{ "path": "src/<script>c</script>.rs", "line": 42 }]
+                }
+            ]
+        });
+
+        let page = render_html_with_modules(
+            "kiln-desktop",
+            Some(&machines),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&merge_train),
+            77,
+            2,
+            None,
+            None,
+            &modules,
+        );
+        assert_eq!(page.status, 200);
+        let text = String::from_utf8(page.body).unwrap_or_default();
+
+        // Only Merge Queue panel rendered.
+        assert!(text.contains("MERGE QUEUE"));
+        assert!(text.contains("onixresearch/kiln -&gt; dev @ 0123456789ab"));
+        assert!(text.contains("PAUSED"));
+        assert!(text.contains("CONFLICT-AWARE"));
+        assert!(text.contains("BISECT: probing_left"));
+        assert!(text.contains("PROBE BATCH mtb-42 (1 PRs)"));
+        assert!(text.contains("NEXT BATCH PREVIEW"));
+        assert!(text.contains("planned: #101, #103"));
+        assert!(text.contains("BARRIER: #102"));
+        assert!(text.contains("FLUSH READY"));
+        assert!(text.contains("enqueued:14 · landed:9 · ci_runs:6 · reorders:4"));
+        assert!(text.contains("ejected:2 · drift:3"));
+        assert!(text.contains("BISECTING"));
+        assert!(text.contains("#99"));
+        assert!(text.contains("#101"));
+        assert!(text.contains("#102"));
+        assert!(
+            text.contains(
+                "3 (Cargo.lock, crates/foo/src/&lt;script&gt;path&lt;/script&gt;.rs, +1)"
+            )
+        );
+        assert!(text.contains("value=\"merge_train_resume\""));
+        assert!(text.contains("value=\"merge_train_flush\""));
+        assert!(text.contains("value=\"merge_train_dequeue\""));
+        assert!(text.contains("value=\"merge_train_move_top\""));
+
+        // Bounded recent events: last 5 kept, 6th oldest omitted.
+        assert!(text.contains("RECENT EVENTS (LAST 5)"));
+        assert!(text.contains("event-2-kept"));
+        assert!(text.contains("event-5-kept"));
+        assert!(!text.contains("event-1-dropped"));
+
+        // Omitted modules are strictly absent.
+        assert!(!text.contains("ENROLLED MACHINES"));
+        assert!(!text.contains("hidden-host"));
+        assert!(!text.contains("SLURM CLUSTER &amp; QUEUE"));
+        assert!(!text.contains("CAIRN PROJECTS"));
+        assert!(!text.contains("LIFECYCLE FINALIZERS"));
+        assert!(!text.contains("ACTIVE FLEET CLAIMS"));
+        assert!(!text.contains("LIVE CONTROL APIS"));
+        assert!(!text.contains("EGGLOG FORMAL PROOF RUNNER"));
+
+        // XSS payloads strictly escaped and zero raw `<script` tags anywhere.
+        assert!(!text.contains("<script"));
+        assert!(text.contains("ops&lt;script&gt;alert(&#x27;by&#x27;)&lt;/script&gt;"));
+        assert!(text.contains("deploy&lt;script&gt;alert(&#x27;reason&#x27;)&lt;/script&gt;"));
+        assert!(text.contains("alice&lt;script&gt;alert(&#x27;inflight&#x27;)&lt;/script&gt;"));
+        assert!(text.contains("bob&lt;script&gt;alert(&#x27;author&#x27;)&lt;/script&gt;"));
+        assert!(text.contains("crates/&lt;script&gt;overlap&lt;/script&gt;.rs"));
+        assert!(text.contains("conflict&lt;script&gt;alert(&#x27;ev&#x27;)&lt;/script&gt;"));
+        assert!(text.contains("src/&lt;script&gt;c&lt;/script&gt;.rs:42"));
+    }
+
+    #[test]
+    fn cockpit_merge_queue_active_strict_fifo_empty_and_malformed_render_cleanly() {
+        let active_empty = serde_json::json!({
+            "repository": "onixresearch/kiln",
+            "target_branch": "dev",
+            "target_base_sha": null,
+            "paused": false,
+            "active_batch": null,
+            "bisect": null,
+            "queue": [],
+            "metrics": {},
+            "policy": { "grouping_mode": "strict_fifo", "max_batch_size": 4, "max_fifo_skips": 2 },
+            "recent_events": []
+        });
+        let html = render_merge_queue_section(Some(&active_empty));
+        assert!(html.contains("MERGE QUEUE"));
+        assert!(html.contains("ACTIVE"));
+        assert!(html.contains("STRICT FIFO"));
+        assert!(html.contains("IDLE"));
+        assert!(html.contains("value=\"merge_train_pause\""));
+        assert!(html.contains("value=\"merge_train_flush\""));
+        assert!(html.contains("Merge queue is empty."));
+        assert!(html.contains("No recent merge train events."));
+
+        assert!(render_merge_queue_section(None).contains("Merge train status unavailable."));
+        let malformed = serde_json::json!("not-an-object");
+        assert!(
+            render_merge_queue_section(Some(&malformed))
+                .contains("Merge train status unavailable.")
+        );
+    }
+
+    #[test]
+    fn cockpit_action_parser_validates_merge_train_actions_and_rejects_invalid_inputs() {
+        assert_eq!(
+            parse_action(b"action=merge_train_pause&reason=release+cut"),
+            Ok(CockpitAction::MergeTrainPause {
+                reason: Some("release cut".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_action(b"action=merge_train_pause"),
+            Ok(CockpitAction::MergeTrainPause { reason: None })
+        );
+        assert_eq!(
+            parse_action(b"action=merge_train_resume"),
+            Ok(CockpitAction::MergeTrainResume)
+        );
+        assert_eq!(
+            parse_action(b"action=merge_train_flush"),
+            Ok(CockpitAction::MergeTrainFlush)
+        );
+        assert_eq!(
+            parse_action(b"action=merge_train_dequeue&pr_number=101&reason=flaky+test"),
+            Ok(CockpitAction::MergeTrainDequeue {
+                pr_number: 101,
+                reason: Some("flaky test".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse_action(b"action=merge_train_dequeue&pr_number=42"),
+            Ok(CockpitAction::MergeTrainDequeue {
+                pr_number: 42,
+                reason: None,
+            })
+        );
+        assert_eq!(
+            parse_action(b"action=merge_train_move_top&pr_number=102"),
+            Ok(CockpitAction::MergeTrainMoveTop { pr_number: 102 })
+        );
+
+        // Negative: invalid PR numbers (0, missing, negative, non-numeric)
+        for bad in [
+            "action=merge_train_dequeue&pr_number=0",
+            "action=merge_train_dequeue",
+            "action=merge_train_dequeue&pr_number=-5",
+            "action=merge_train_dequeue&pr_number=abc",
+            "action=merge_train_move_top&pr_number=0",
+            "action=merge_train_move_top",
+            "action=merge_train_move_top&pr_number=12x",
+        ] {
+            assert_eq!(
+                parse_action(bad.as_bytes()),
+                Err("invalid_pr_number"),
+                "expected invalid_pr_number for {bad:?}"
+            );
+        }
+
+        // Negative: oversized reasons or control characters
+        let oversized_reason = "r".repeat(MAX_MERGE_TRAIN_REASON_BYTES + 1);
+        let pause_oversized = format!("action=merge_train_pause&reason={oversized_reason}");
+        assert_eq!(
+            parse_action(pause_oversized.as_bytes()),
+            Err("invalid_merge_train_reason")
+        );
+        let dequeue_oversized =
+            format!("action=merge_train_dequeue&pr_number=101&reason={oversized_reason}");
+        assert_eq!(
+            parse_action(dequeue_oversized.as_bytes()),
+            Err("invalid_merge_train_reason")
+        );
+        assert_eq!(
+            parse_action(b"action=merge_train_pause&reason=bad%0Aline"),
+            Err("invalid_merge_train_reason")
+        );
     }
 }

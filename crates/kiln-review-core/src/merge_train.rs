@@ -10,7 +10,7 @@
 //! command execution, clocks, and durable storage. Core never performs I/O,
 //! never reads wall clocks, and never stores or executes shell commands.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -54,6 +54,8 @@ pub const DEFAULT_MAX_FIFO_SKIPS: u32 = 3;
 pub const MAX_FIFO_SKIPS_CEILING: u32 = 32;
 /// Schema version for provider-neutral [`MergeTrainEvent`] payloads.
 pub const MERGE_TRAIN_EVENT_SCHEMA_VERSION: u16 = 1;
+/// Maximum number of recent [`MergeTrainEvent`] entries retained in [`MergeTrainState`].
+pub const MAX_RECENT_MERGE_TRAIN_EVENTS: usize = 64;
 
 const BATCH_ID_DOMAIN: &[u8] = b"kiln.merge-train.batch-id.v1\0";
 const BATCH_ID_DIGEST_BYTES: usize = 16;
@@ -644,6 +646,35 @@ impl MergeTrainPolicy {
         }
         Ok(())
     }
+
+    /// Returns a read-only policy summary snapshot for status responses.
+    #[must_use]
+    pub fn summary(&self) -> MergeTrainPolicySummary {
+        MergeTrainPolicySummary {
+            grouping_mode: self.grouping_mode,
+            max_batch_size: self.max_batch_size,
+            batch_wait_ms: self.batch_wait_ms,
+            green_window_ms: self.green_window_ms,
+            max_conflict_iterations: self.max_conflict_iterations,
+            max_fifo_skips: self.max_fifo_skips,
+            allowlist_rules_count: self.mechanical_allowlist.rules.len(),
+            allowlist_rules: self.mechanical_allowlist.rules.clone(),
+        }
+    }
+}
+
+/// Read-only summary of active [`MergeTrainPolicy`] configuration for status views.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeTrainPolicySummary {
+    pub grouping_mode: BatchGroupingMode,
+    pub max_batch_size: usize,
+    pub batch_wait_ms: u64,
+    pub green_window_ms: u64,
+    pub max_conflict_iterations: u32,
+    pub max_fifo_skips: u32,
+    pub allowlist_rules_count: usize,
+    pub allowlist_rules: Vec<AllowlistRule>,
 }
 
 /// One admitted pull request waiting in or being tested by the merge train.
@@ -1038,6 +1069,28 @@ pub struct QueuedEntryView {
     pub entry: MergeTrainEntry,
 }
 
+/// Preview of one queued PR skipped during conflict-aware next-batch selection.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkippedPrPreview {
+    pub pr_number: u64,
+    pub overlapping_paths: Vec<String>,
+    pub overlapping_prs: Vec<u64>,
+    pub fifo_skips: u32,
+    pub is_barrier: bool,
+}
+
+/// Read-only preview of the next speculative batch that would be selected from `queued`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NextBatchPreview {
+    pub planned_prs: Vec<u64>,
+    pub skipped_prs: Vec<SkippedPrPreview>,
+    pub barrier_pr: Option<u64>,
+    pub wait_remaining_ms: u64,
+    pub flush_ready: bool,
+}
+
 /// Read-only status summary snapshot suitable for `GET /v1/merge-train/status`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MergeTrainStatus {
@@ -1053,6 +1106,12 @@ pub struct MergeTrainStatus {
     pub bisect: Option<BisectState>,
     pub queue: Vec<QueuedEntryView>,
     pub metrics: MergeTrainMetrics,
+    #[serde(default)]
+    pub policy: MergeTrainPolicySummary,
+    #[serde(default)]
+    pub next_batch_preview: Option<NextBatchPreview>,
+    #[serde(default)]
+    pub recent_events: Vec<MergeTrainEvent>,
 }
 
 /// Durable pure state for a single target-branch merge train.
@@ -1074,6 +1133,8 @@ pub struct MergeTrainState {
     pub active_batch: Option<MergeTrainBatch>,
     pub bisect: Option<BisectState>,
     pub metrics: MergeTrainMetrics,
+    #[serde(default)]
+    pub recent_events: Vec<MergeTrainEvent>,
 }
 
 impl Default for MergeTrainState {
@@ -1095,6 +1156,7 @@ impl Default for MergeTrainState {
             active_batch: None,
             bisect: None,
             metrics: MergeTrainMetrics::default(),
+            recent_events: Vec::new(),
         }
     }
 }
@@ -1132,9 +1194,9 @@ impl MergeTrainState {
         Ok(state)
     }
 
-    /// Returns a read-only status summary snapshot.
+    /// Returns a read-only status summary snapshot evaluated at `now_ms`.
     #[must_use]
-    pub fn status(&self) -> MergeTrainStatus {
+    pub fn status_at(&self, now_ms: u64) -> MergeTrainStatus {
         let queue = self
             .queued
             .iter()
@@ -1157,7 +1219,59 @@ impl MergeTrainState {
             bisect: self.bisect.clone(),
             queue,
             metrics: self.metrics,
+            policy: self.policy.summary(),
+            next_batch_preview: self.preview_next_batch(now_ms),
+            recent_events: self.recent_events.clone(),
         }
+    }
+
+    /// Returns a read-only status summary snapshot.
+    #[must_use]
+    pub fn status(&self) -> MergeTrainStatus {
+        self.status_at(0)
+    }
+
+    /// Appends one structured [`MergeTrainEvent`] to the bounded audit ring buffer,
+    /// dropping the oldest entries when capacity exceeds [`MAX_RECENT_MERGE_TRAIN_EVENTS`].
+    pub fn record_event(&mut self, event: MergeTrainEvent) {
+        self.recent_events.push(event);
+        if self.recent_events.len() > MAX_RECENT_MERGE_TRAIN_EVENTS {
+            let overflow = self.recent_events.len() - MAX_RECENT_MERGE_TRAIN_EVENTS;
+            self.recent_events.drain(..overflow);
+        }
+    }
+
+    /// Returns a pure read-only preview of the next speculative batch that would be
+    /// selected from `queued` at `now_ms`, or `None` when the queue is empty.
+    #[must_use]
+    pub fn preview_next_batch(&self, now_ms: u64) -> Option<NextBatchPreview> {
+        let oldest = self.queued.first()?;
+        let plan = self.compute_batch_selection();
+        let planned_prs = plan
+            .selected_indices
+            .iter()
+            .filter_map(|&idx| self.queued.get(idx).map(|entry| entry.pr_number))
+            .collect();
+        let elapsed = now_ms.saturating_sub(oldest.enqueued_at_ms);
+        let batch_full = self.queued.len() >= self.policy.max_batch_size;
+        let waited_enough = elapsed >= self.policy.batch_wait_ms;
+        let flush_ready = batch_full || waited_enough;
+        let wait_remaining_ms = if flush_ready {
+            0
+        } else {
+            self.policy.batch_wait_ms.saturating_sub(elapsed)
+        };
+        Some(NextBatchPreview {
+            planned_prs,
+            skipped_prs: plan.skipped_prs,
+            barrier_pr: plan.barrier_pr,
+            wait_remaining_ms,
+            flush_ready,
+        })
+    }
+
+    fn event_repository(&self) -> String {
+        self.repository.clone().unwrap_or_default()
     }
 
     /// Returns total active PRs across queued, in-flight batch, and bisection pools.
@@ -1257,82 +1371,130 @@ impl MergeTrainState {
         Ok(Some((batch, vec![effect])))
     }
 
-    fn select_batch_entries(&mut self) -> Vec<MergeTrainEntry> {
+    fn compute_batch_selection(&self) -> BatchSelectionPlan {
+        if self.queued.is_empty() || self.policy.max_batch_size == 0 {
+            return BatchSelectionPlan::default();
+        }
         match self.policy.grouping_mode {
             BatchGroupingMode::StrictFifo => {
                 let take_count = self.queued.len().min(self.policy.max_batch_size);
-                self.queued.drain(..take_count).collect()
+                BatchSelectionPlan {
+                    selected_indices: (0..take_count).collect(),
+                    skipped_prs: Vec::new(),
+                    barrier_pr: None,
+                    reordered_count: 0,
+                }
             }
-            BatchGroupingMode::ConflictAware => self.select_conflict_aware_batch(),
+            BatchGroupingMode::ConflictAware => {
+                let max_batch_size = self.policy.max_batch_size;
+                let mut selected_indices = BTreeSet::new();
+                let mut batch_non_mechanical: BTreeMap<&str, u64> = BTreeMap::new();
+                let mut has_skipped = false;
+                let mut reordered_count: u64 = 0;
+                let mut skipped_prs = Vec::new();
+                let mut barrier_pr = None;
+
+                // Always select index 0 (FIFO head-of-line anchor so front never starves).
+                if let Some(head) = self.queued.first() {
+                    selected_indices.insert(0usize);
+                    for path in &head.touched_paths {
+                        if self.policy.mechanical_allowlist.match_path(path).is_none() {
+                            batch_non_mechanical.insert(path.as_str(), head.pr_number);
+                        }
+                    }
+                }
+
+                for (idx, candidate) in self.queued.iter().enumerate().skip(1) {
+                    if selected_indices.len() >= max_batch_size {
+                        break;
+                    }
+
+                    let (is_compatible, overlapping_paths, overlapping_prs) =
+                        if candidate.touched_paths.is_empty() {
+                            // If the batch also has no known non-mechanical paths (caller did not
+                            // supply touched_paths), degrade smoothly to FIFO; otherwise treat
+                            // unknown diff as potentially overlapping.
+                            (batch_non_mechanical.is_empty(), Vec::new(), Vec::new())
+                        } else {
+                            let mut ov_paths = BTreeSet::new();
+                            let mut ov_prs = BTreeSet::new();
+                            for path in &candidate.touched_paths {
+                                if self.policy.mechanical_allowlist.match_path(path).is_none()
+                                    && let Some(&owner_pr) = batch_non_mechanical.get(path.as_str())
+                                {
+                                    ov_paths.insert(path.clone());
+                                    ov_prs.insert(owner_pr);
+                                }
+                            }
+                            (
+                                ov_paths.is_empty(),
+                                ov_paths.into_iter().collect(),
+                                ov_prs.into_iter().collect(),
+                            )
+                        };
+
+                    if is_compatible {
+                        selected_indices.insert(idx);
+                        for path in &candidate.touched_paths {
+                            if self.policy.mechanical_allowlist.match_path(path).is_none() {
+                                batch_non_mechanical.insert(path.as_str(), candidate.pr_number);
+                            }
+                        }
+                        if has_skipped {
+                            reordered_count = reordered_count.saturating_add(1);
+                        }
+                    } else {
+                        has_skipped = true;
+                        // Anti-starvation barrier: once a skipped entry reaches max_fifo_skips,
+                        // stop scanning so no newer PR can jump past it.
+                        let is_barrier = candidate.fifo_skips >= self.policy.max_fifo_skips;
+                        skipped_prs.push(SkippedPrPreview {
+                            pr_number: candidate.pr_number,
+                            overlapping_paths,
+                            overlapping_prs,
+                            fifo_skips: candidate.fifo_skips,
+                            is_barrier,
+                        });
+                        if is_barrier {
+                            barrier_pr = Some(candidate.pr_number);
+                            break;
+                        }
+                    }
+                }
+
+                BatchSelectionPlan {
+                    selected_indices,
+                    skipped_prs,
+                    barrier_pr,
+                    reordered_count,
+                }
+            }
         }
     }
 
-    fn select_conflict_aware_batch(&mut self) -> Vec<MergeTrainEntry> {
+    fn select_batch_entries(&mut self) -> Vec<MergeTrainEntry> {
         if self.queued.is_empty() {
             return Vec::new();
         }
-        let max_batch_size = self.policy.max_batch_size;
-        let mut selected_indices = BTreeSet::new();
-        let mut batch_non_mechanical: BTreeSet<&str> = BTreeSet::new();
-        let mut has_skipped = false;
-        let mut reordered_count: u64 = 0;
-
-        // Always select index 0 (FIFO head-of-line anchor so front never starves).
-        if let Some(head) = self.queued.first() {
-            selected_indices.insert(0usize);
-            for path in &head.touched_paths {
-                if self.policy.mechanical_allowlist.match_path(path).is_none() {
-                    batch_non_mechanical.insert(path.as_str());
-                }
-            }
+        let plan = self.compute_batch_selection();
+        if matches!(self.policy.grouping_mode, BatchGroupingMode::StrictFifo) {
+            let take_count = plan.selected_indices.len();
+            return self.queued.drain(..take_count).collect();
         }
 
-        for (idx, candidate) in self.queued.iter().enumerate().skip(1) {
-            if selected_indices.len() >= max_batch_size {
-                break;
-            }
-
-            let is_compatible = if candidate.touched_paths.is_empty() {
-                // If the batch also has no known non-mechanical paths (caller did not supply
-                // touched_paths), degrade smoothly to FIFO; otherwise treat unknown diff as
-                // potentially overlapping.
-                batch_non_mechanical.is_empty()
-            } else {
-                candidate
-                    .touched_paths
-                    .iter()
-                    .filter(|p| self.policy.mechanical_allowlist.match_path(p).is_none())
-                    .all(|p| !batch_non_mechanical.contains(p.as_str()))
-            };
-
-            if is_compatible {
-                selected_indices.insert(idx);
-                for path in &candidate.touched_paths {
-                    if self.policy.mechanical_allowlist.match_path(path).is_none() {
-                        batch_non_mechanical.insert(path.as_str());
-                    }
-                }
-                if has_skipped {
-                    reordered_count = reordered_count.saturating_add(1);
-                }
-            } else {
-                has_skipped = true;
-                // Anti-starvation barrier: once a skipped entry reaches max_fifo_skips,
-                // stop scanning so no newer PR can jump past it.
-                if candidate.fifo_skips >= self.policy.max_fifo_skips {
-                    break;
-                }
-            }
-        }
-
-        let max_selected_idx = selected_indices.iter().next_back().copied().unwrap_or(0);
-        let selected_count = selected_indices.len();
+        let max_selected_idx = plan
+            .selected_indices
+            .iter()
+            .next_back()
+            .copied()
+            .unwrap_or(0);
+        let selected_count = plan.selected_indices.len();
         let remaining_cap = self.queued.len().saturating_sub(selected_count);
         let mut selected_entries = Vec::with_capacity(selected_count);
         let mut remaining_entries = Vec::with_capacity(remaining_cap);
 
         for (idx, mut entry) in core::mem::take(&mut self.queued).into_iter().enumerate() {
-            if selected_indices.contains(&idx) {
+            if plan.selected_indices.contains(&idx) {
                 selected_entries.push(entry);
             } else {
                 if idx < max_selected_idx {
@@ -1346,7 +1508,7 @@ impl MergeTrainState {
         self.metrics.conflict_aware_reorders_total = self
             .metrics
             .conflict_aware_reorders_total
-            .saturating_add(reordered_count);
+            .saturating_add(plan.reordered_count);
 
         selected_entries
     }
@@ -1392,8 +1554,8 @@ impl MergeTrainState {
             MergeTrainCommand::PrSynchronized {
                 pr_number,
                 new_head_sha,
-                observed_at_ms: _,
-            } => self.handle_pr_synchronized(pr_number, new_head_sha),
+                observed_at_ms,
+            } => self.handle_pr_synchronized(pr_number, new_head_sha, observed_at_ms),
             MergeTrainCommand::Dequeue {
                 pr_number,
                 actor,
@@ -1441,8 +1603,10 @@ impl MergeTrainState {
                 batch_id,
                 pr_number,
                 locations,
-                observed_at_ms: _,
-            } => self.handle_report_batch_conflicts(batch_id, pr_number, &locations),
+                observed_at_ms,
+            } => {
+                self.handle_report_batch_conflicts(batch_id, pr_number, &locations, observed_at_ms)
+            }
             MergeTrainCommand::SetTouchedPaths {
                 pr_number,
                 touched_paths,
@@ -1518,6 +1682,9 @@ impl MergeTrainState {
             self.repository = Some(repository.clone());
         }
 
+        let event_repo = repository.clone();
+        let event_actor = author.clone();
+
         self.queued.push(MergeTrainEntry {
             pr_number,
             repository,
@@ -1534,6 +1701,20 @@ impl MergeTrainState {
         let position = self.queued.len();
         self.metrics.enqueued_total = self.metrics.enqueued_total.saturating_add(1);
 
+        let mut event = MergeTrainEvent::new(
+            MergeTrainEventKind::Enqueued,
+            event_repo,
+            self.target_branch.clone(),
+            enqueued_at_ms,
+        )
+        .with_pr_numbers(vec![pr_number])
+        .with_actor(event_actor)
+        .with_details(format!("enqueued at position {position}"));
+        if let Some(ref base_sha) = self.target_base_sha {
+            event = event.with_base_sha(base_sha.clone());
+        }
+        self.record_event(event);
+
         Ok(CommandOutcome {
             effects: vec![MergeTrainEffect::CommentPosition {
                 pr_number,
@@ -1549,6 +1730,7 @@ impl MergeTrainState {
         &mut self,
         pr_number: u64,
         new_head_sha: String,
+        observed_at_ms: u64,
     ) -> Result<CommandOutcome, MergeTrainError> {
         validate_ident("new_head_sha", &new_head_sha)?;
         let Some(existing_sha) = self.find_head_sha(pr_number) else {
@@ -1563,6 +1745,16 @@ impl MergeTrainState {
             self.remove_pr_and_unwind_in_flight(pr_number, "pr_synchronized_head_changed");
         self.metrics.auto_dequeued_sync_total =
             self.metrics.auto_dequeued_sync_total.saturating_add(1);
+        self.record_event(
+            MergeTrainEvent::new(
+                MergeTrainEventKind::AutoDequeued,
+                self.event_repository(),
+                self.target_branch.clone(),
+                observed_at_ms,
+            )
+            .with_pr_numbers(vec![pr_number])
+            .with_details(reason.clone()),
+        );
         effects.push(MergeTrainEffect::RemoveMergeTrainLabel { pr_number, reason });
 
         Ok(CommandOutcome {
@@ -1584,6 +1776,17 @@ impl MergeTrainState {
             return Err(MergeTrainError::EntryNotFound { pr_number });
         }
         let mut effects = self.remove_pr_and_unwind_in_flight(pr_number, "operator_dequeued");
+        self.record_event(
+            MergeTrainEvent::new(
+                MergeTrainEventKind::Dequeued,
+                self.event_repository(),
+                self.target_branch.clone(),
+                0,
+            )
+            .with_pr_numbers(vec![pr_number])
+            .with_actor(actor.clone())
+            .with_details(reason.clone()),
+        );
         effects.push(MergeTrainEffect::RemoveMergeTrainLabel {
             pr_number,
             reason: format!("dequeued by {actor}: {reason}"),
@@ -1604,9 +1807,19 @@ impl MergeTrainState {
         validate_actor(&actor)?;
         validate_reason(&reason)?;
         self.paused = true;
-        self.paused_by = Some(actor);
-        self.paused_reason = Some(reason);
+        self.paused_by = Some(actor.clone());
+        self.paused_reason = Some(reason.clone());
         self.paused_at_ms = Some(at_ms);
+        self.record_event(
+            MergeTrainEvent::new(
+                MergeTrainEventKind::Paused,
+                self.event_repository(),
+                self.target_branch.clone(),
+                at_ms,
+            )
+            .with_actor(actor)
+            .with_details(reason),
+        );
         Ok(CommandOutcome::default())
     }
 
@@ -1620,8 +1833,17 @@ impl MergeTrainState {
         self.paused_by = None;
         self.paused_reason = None;
         self.paused_at_ms = None;
-        self.last_resumed_by = Some(actor);
+        self.last_resumed_by = Some(actor.clone());
         self.last_resumed_at_ms = Some(at_ms);
+        self.record_event(
+            MergeTrainEvent::new(
+                MergeTrainEventKind::Resumed,
+                self.event_repository(),
+                self.target_branch.clone(),
+                at_ms,
+            )
+            .with_actor(actor),
+        );
         Ok(CommandOutcome::default())
     }
 
@@ -1684,12 +1906,14 @@ impl MergeTrainState {
             return Ok(CommandOutcome::default());
         }
 
-        self.target_base_sha = Some(new_base_sha);
+        let previous_base_sha = self.target_base_sha.replace(new_base_sha.clone());
         let mut effects = Vec::new();
         let had_in_flight = self.active_batch.is_some() || self.bisect.is_some();
+        let mut cancelled_batch_id = None;
 
         if had_in_flight {
             if let Some(batch) = self.active_batch.take() {
+                cancelled_batch_id = Some(batch.batch_id.clone());
                 effects.push(MergeTrainEffect::CancelBatchCi {
                     batch_id: batch.batch_id,
                     reason: "target_branch_moved".to_string(),
@@ -1708,6 +1932,28 @@ impl MergeTrainState {
                 .target_drift_invalidations_total
                 .saturating_add(1);
         }
+
+        let target_details = match previous_base_sha {
+            Some(old_sha) if had_in_flight => {
+                format!(
+                    "target moved from {old_sha} to {new_base_sha} (invalidated in-flight batch)"
+                )
+            }
+            Some(old_sha) => format!("target moved from {old_sha} to {new_base_sha}"),
+            None => format!("target base set to {new_base_sha}"),
+        };
+        let mut target_event = MergeTrainEvent::new(
+            MergeTrainEventKind::TargetMoved,
+            self.event_repository(),
+            self.target_branch.clone(),
+            observed_at_ms,
+        )
+        .with_base_sha(new_base_sha)
+        .with_details(target_details);
+        if let Some(batch_id) = cancelled_batch_id {
+            target_event = target_event.with_batch_id(batch_id);
+        }
+        self.record_event(target_event);
 
         let mut planned_batch = None;
         if had_in_flight
@@ -1741,6 +1987,12 @@ impl MergeTrainState {
             });
         }
         if let Some((batch, effects)) = self.plan_next_batch(at_ms, true)? {
+            if let Some(last) = self.recent_events.last_mut()
+                && last.kind == MergeTrainEventKind::BatchPlanned
+                && last.batch_id.as_ref() == Some(&batch.batch_id)
+            {
+                last.actor = Some(actor);
+            }
             Ok(CommandOutcome {
                 effects,
                 queue_position: None,
@@ -1756,6 +2008,7 @@ impl MergeTrainState {
         batch_id: BatchId,
         pr_number: u64,
         locations: &[ConflictLocation],
+        observed_at_ms: u64,
     ) -> Result<CommandOutcome, MergeTrainError> {
         let Some(ref batch) = self.active_batch else {
             return Err(MergeTrainError::NoActiveBatch);
@@ -1766,6 +2019,9 @@ impl MergeTrainState {
         if !batch.entries.iter().any(|e| e.pr_number == pr_number) {
             return Err(MergeTrainError::EntryNotFound { pr_number });
         }
+        let batch_repository = batch.repository.clone();
+        let batch_base_sha = batch.base_sha.clone();
+        let conflict_iterations = batch.conflict_iterations;
 
         match classify_conflicts(&self.policy.mechanical_allowlist, locations)? {
             ConflictTriage::Clean => Ok(CommandOutcome::default()),
@@ -1773,20 +2029,34 @@ impl MergeTrainState {
                 regenerator_ids,
                 paths,
             } => {
-                if batch.conflict_iterations >= self.policy.max_conflict_iterations {
+                if conflict_iterations >= self.policy.max_conflict_iterations {
                     self.metrics.logic_kickback_total =
                         self.metrics.logic_kickback_total.saturating_add(1);
+                    let details = format!(
+                        "exceeded {} mechanical conflict iterations",
+                        self.policy.max_conflict_iterations
+                    );
                     let mut effects = self.remove_pr_and_unwind_in_flight(
                         pr_number,
                         "mechanical_conflict_iteration_limit_exceeded",
                     );
+                    self.record_event(
+                        MergeTrainEvent::new(
+                            MergeTrainEventKind::CulpritEjected,
+                            batch_repository,
+                            self.target_branch.clone(),
+                            observed_at_ms,
+                        )
+                        .with_batch_id(batch_id)
+                        .with_pr_numbers(vec![pr_number])
+                        .with_base_sha(batch_base_sha)
+                        .with_conflicts(locations.to_vec())
+                        .with_details(details.clone()),
+                    );
                     effects.push(MergeTrainEffect::EjectCulprit {
                         pr_number,
                         reason: EjectionReason::ConflictIterationLimitExceeded,
-                        details: format!(
-                            "exceeded {} mechanical conflict iterations",
-                            self.policy.max_conflict_iterations
-                        ),
+                        details,
                     });
                     effects.push(MergeTrainEffect::RemoveMergeTrainLabel {
                         pr_number,
@@ -1807,6 +2077,21 @@ impl MergeTrainState {
                 self.metrics.conflict_iterations_total =
                     self.metrics.conflict_iterations_total.saturating_add(1);
 
+                let regen_list: Vec<&str> = regenerator_ids.iter().map(String::as_str).collect();
+                self.record_event(
+                    MergeTrainEvent::new(
+                        MergeTrainEventKind::MechanicalRegenerated,
+                        batch_repository,
+                        self.target_branch.clone(),
+                        observed_at_ms,
+                    )
+                    .with_batch_id(batch_id.clone())
+                    .with_pr_numbers(vec![pr_number])
+                    .with_base_sha(batch_base_sha)
+                    .with_conflicts(locations.to_vec())
+                    .with_details(format!("regenerators: {}", regen_list.join(", "))),
+                );
+
                 Ok(CommandOutcome {
                     effects: vec![MergeTrainEffect::RunMechanicalRegenerators {
                         batch_id,
@@ -1820,12 +2105,27 @@ impl MergeTrainState {
             ConflictTriage::LogicKickback { locations } => {
                 self.metrics.logic_kickback_total =
                     self.metrics.logic_kickback_total.saturating_add(1);
+                let details =
+                    "non-mechanical merge conflict requires author resolution".to_string();
                 let mut effects =
                     self.remove_pr_and_unwind_in_flight(pr_number, "logic_conflict_kickback");
+                self.record_event(
+                    MergeTrainEvent::new(
+                        MergeTrainEventKind::LogicConflictKickback,
+                        batch_repository,
+                        self.target_branch.clone(),
+                        observed_at_ms,
+                    )
+                    .with_batch_id(batch_id)
+                    .with_pr_numbers(vec![pr_number])
+                    .with_base_sha(batch_base_sha)
+                    .with_conflicts(locations.clone())
+                    .with_details(details.clone()),
+                );
                 effects.push(MergeTrainEffect::KickbackConflict {
                     pr_number,
                     locations,
-                    details: "non-mechanical merge conflict requires author resolution".to_string(),
+                    details,
                 });
                 effects.push(MergeTrainEffect::RemoveMergeTrainLabel {
                     pr_number,
@@ -1934,6 +2234,7 @@ impl MergeTrainState {
                     )
                 } else {
                     let effect = self.land_entries(
+                        Some(batch.batch_id),
                         &batch.entries,
                         tested_base_sha,
                         landed_sha,
@@ -1969,7 +2270,7 @@ impl MergeTrainState {
                     .ok_or(MergeTrainError::NoActiveBatch)?;
 
                 if let Some(bisect) = self.bisect.take() {
-                    self.handle_bisect_fail(bisect, completed_at_ms, reason)
+                    self.handle_bisect_fail(bisect, batch.batch_id, completed_at_ms, reason)
                 } else {
                     self.begin_bisect_or_eject(batch, completed_at_ms, reason)
                 }
@@ -1992,6 +2293,18 @@ impl MergeTrainState {
                 };
                 self.metrics.bisect_ejected_total =
                     self.metrics.bisect_ejected_total.saturating_add(1);
+                self.record_event(
+                    MergeTrainEvent::new(
+                        MergeTrainEventKind::CulpritEjected,
+                        self.event_repository(),
+                        self.target_branch.clone(),
+                        at_ms,
+                    )
+                    .with_batch_id(batch.batch_id)
+                    .with_pr_numbers(vec![culprit.pr_number])
+                    .with_base_sha(batch.base_sha)
+                    .with_details(details.clone()),
+                );
                 Ok(vec![
                     MergeTrainEffect::EjectCulprit {
                         pr_number: culprit.pr_number,
@@ -2005,10 +2318,23 @@ impl MergeTrainState {
                 ])
             }
             2 => {
+                let pr_numbers = batch.pr_numbers();
                 let mut iter = batch.entries.into_iter();
                 let (Some(first), Some(second)) = (iter.next(), iter.next()) else {
                     return Ok(Vec::new());
                 };
+                self.record_event(
+                    MergeTrainEvent::new(
+                        MergeTrainEventKind::BatchFailedBisecting,
+                        self.event_repository(),
+                        self.target_branch.clone(),
+                        at_ms,
+                    )
+                    .with_batch_id(batch.batch_id.clone())
+                    .with_pr_numbers(pr_numbers)
+                    .with_base_sha(batch.base_sha.clone())
+                    .with_details(details),
+                );
                 let probe = vec![first.clone()];
                 self.bisect = Some(BisectState {
                     root_batch_id: batch.batch_id,
@@ -2019,9 +2345,22 @@ impl MergeTrainState {
                 self.maybe_launch_probe(probe, batch.base_sha, at_ms)
             }
             len => {
+                let pr_numbers = batch.pr_numbers();
                 let mid = len / 2;
                 let mut left = batch.entries;
                 let right = left.split_off(mid);
+                self.record_event(
+                    MergeTrainEvent::new(
+                        MergeTrainEventKind::BatchFailedBisecting,
+                        self.event_repository(),
+                        self.target_branch.clone(),
+                        at_ms,
+                    )
+                    .with_batch_id(batch.batch_id.clone())
+                    .with_pr_numbers(pr_numbers)
+                    .with_base_sha(batch.base_sha.clone())
+                    .with_details(details),
+                );
                 let probe = left.clone();
                 self.bisect = Some(BisectState {
                     root_batch_id: batch.batch_id,
@@ -2037,7 +2376,7 @@ impl MergeTrainState {
     fn handle_bisect_pass(
         &mut self,
         bisect: BisectState,
-        _batch: MergeTrainBatch,
+        batch: MergeTrainBatch,
         tested_base_sha: String,
         landed_sha: String,
         completed_at_ms: u64,
@@ -2046,6 +2385,7 @@ impl MergeTrainState {
         match bisect.phase {
             BisectPhase::ProbingLeft { left, right } => {
                 let land_effect = self.land_entries(
+                    Some(batch.batch_id),
                     &left,
                     tested_base_sha,
                     landed_sha.clone(),
@@ -2065,6 +2405,7 @@ impl MergeTrainState {
             }
             BisectPhase::ProbingRight { right } => {
                 let land_effect = self.land_entries(
+                    Some(batch.batch_id),
                     &right,
                     tested_base_sha,
                     landed_sha,
@@ -2114,7 +2455,20 @@ impl MergeTrainState {
                     "interacting pair with PR #{}: both passed individually but failed together",
                     first.pr_number
                 );
+                self.record_event(
+                    MergeTrainEvent::new(
+                        MergeTrainEventKind::CulpritEjected,
+                        self.event_repository(),
+                        self.target_branch.clone(),
+                        completed_at_ms,
+                    )
+                    .with_batch_id(batch.batch_id.clone())
+                    .with_pr_numbers(vec![second.pr_number])
+                    .with_base_sha(tested_base_sha.clone())
+                    .with_details(details.clone()),
+                );
                 let land_effect = self.land_entries(
+                    Some(batch.batch_id),
                     core::slice::from_ref(&first),
                     tested_base_sha,
                     first_landed_sha,
@@ -2144,6 +2498,7 @@ impl MergeTrainState {
     fn handle_bisect_fail(
         &mut self,
         bisect: BisectState,
+        failed_batch_id: BatchId,
         at_ms: u64,
         reason: Option<String>,
     ) -> Result<Vec<MergeTrainEffect>, MergeTrainError> {
@@ -2154,6 +2509,7 @@ impl MergeTrainState {
                 deferred.extend(bisect.deferred);
                 self.narrow_failed_slice(
                     bisect.root_batch_id,
+                    failed_batch_id,
                     bisect.base_sha,
                     left,
                     deferred,
@@ -2163,6 +2519,7 @@ impl MergeTrainState {
             }
             BisectPhase::ProbingRight { right } => self.narrow_failed_slice(
                 bisect.root_batch_id,
+                failed_batch_id,
                 bisect.base_sha,
                 right,
                 bisect.deferred,
@@ -2173,6 +2530,18 @@ impl MergeTrainState {
                 // `[first]` failed individually: single culprit.
                 self.metrics.bisect_ejected_total =
                     self.metrics.bisect_ejected_total.saturating_add(1);
+                self.record_event(
+                    MergeTrainEvent::new(
+                        MergeTrainEventKind::CulpritEjected,
+                        self.event_repository(),
+                        self.target_branch.clone(),
+                        at_ms,
+                    )
+                    .with_batch_id(failed_batch_id)
+                    .with_pr_numbers(vec![first.pr_number])
+                    .with_base_sha(bisect.base_sha)
+                    .with_details(details.clone()),
+                );
                 let mut restored = vec![second];
                 restored.extend(bisect.deferred);
                 self.prepend_to_queue(restored);
@@ -2199,7 +2568,20 @@ impl MergeTrainState {
                 // `second` is a single culprit; land `first` cleanly.
                 self.metrics.bisect_ejected_total =
                     self.metrics.bisect_ejected_total.saturating_add(1);
+                self.record_event(
+                    MergeTrainEvent::new(
+                        MergeTrainEventKind::CulpritEjected,
+                        self.event_repository(),
+                        self.target_branch.clone(),
+                        at_ms,
+                    )
+                    .with_batch_id(failed_batch_id.clone())
+                    .with_pr_numbers(vec![second.pr_number])
+                    .with_base_sha(bisect.base_sha.clone())
+                    .with_details(details.clone()),
+                );
                 let land_effect = self.land_entries(
+                    Some(failed_batch_id),
                     core::slice::from_ref(&first),
                     bisect.base_sha,
                     first_landed_sha,
@@ -2223,9 +2605,11 @@ impl MergeTrainState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn narrow_failed_slice(
         &mut self,
         root_batch_id: BatchId,
+        failed_batch_id: BatchId,
         base_sha: String,
         failed_slice: Vec<MergeTrainEntry>,
         deferred: Vec<MergeTrainEntry>,
@@ -2244,6 +2628,18 @@ impl MergeTrainState {
                 };
                 self.metrics.bisect_ejected_total =
                     self.metrics.bisect_ejected_total.saturating_add(1);
+                self.record_event(
+                    MergeTrainEvent::new(
+                        MergeTrainEventKind::CulpritEjected,
+                        self.event_repository(),
+                        self.target_branch.clone(),
+                        at_ms,
+                    )
+                    .with_batch_id(failed_batch_id)
+                    .with_pr_numbers(vec![culprit.pr_number])
+                    .with_base_sha(base_sha)
+                    .with_details(details.clone()),
+                );
                 self.prepend_to_queue(deferred);
                 Ok(vec![
                     MergeTrainEffect::EjectCulprit {
@@ -2258,11 +2654,24 @@ impl MergeTrainState {
                 ])
             }
             2 => {
+                let pr_numbers: Vec<u64> = failed_slice.iter().map(|e| e.pr_number).collect();
                 let mut iter = failed_slice.into_iter();
                 let (Some(first), Some(second)) = (iter.next(), iter.next()) else {
                     self.prepend_to_queue(deferred);
                     return Ok(Vec::new());
                 };
+                self.record_event(
+                    MergeTrainEvent::new(
+                        MergeTrainEventKind::BatchFailedBisecting,
+                        self.event_repository(),
+                        self.target_branch.clone(),
+                        at_ms,
+                    )
+                    .with_batch_id(failed_batch_id)
+                    .with_pr_numbers(pr_numbers)
+                    .with_base_sha(base_sha.clone())
+                    .with_details(details),
+                );
                 let probe = vec![first.clone()];
                 self.bisect = Some(BisectState {
                     root_batch_id,
@@ -2273,9 +2682,22 @@ impl MergeTrainState {
                 self.maybe_launch_probe(probe, base_sha, at_ms)
             }
             len => {
+                let pr_numbers: Vec<u64> = failed_slice.iter().map(|e| e.pr_number).collect();
                 let mid = len / 2;
                 let mut left = failed_slice;
                 let right = left.split_off(mid);
+                self.record_event(
+                    MergeTrainEvent::new(
+                        MergeTrainEventKind::BatchFailedBisecting,
+                        self.event_repository(),
+                        self.target_branch.clone(),
+                        at_ms,
+                    )
+                    .with_batch_id(failed_batch_id)
+                    .with_pr_numbers(pr_numbers)
+                    .with_base_sha(base_sha.clone())
+                    .with_details(details),
+                );
                 let probe = left.clone();
                 self.bisect = Some(BisectState {
                     root_batch_id,
@@ -2336,11 +2758,25 @@ impl MergeTrainState {
         };
         self.metrics.batch_ci_runs_total = self.metrics.batch_ci_runs_total.saturating_add(1);
         self.active_batch = Some(batch.clone());
+        let mut event = MergeTrainEvent::new(
+            MergeTrainEventKind::BatchPlanned,
+            batch.repository.clone(),
+            batch.target_branch.clone(),
+            batch.planned_at_ms,
+        )
+        .with_batch_id(batch.batch_id.clone())
+        .with_pr_numbers(batch.pr_numbers())
+        .with_base_sha(batch.base_sha.clone());
+        if batch.is_bisect_probe {
+            event = event.with_details("bisect probe batch planned");
+        }
+        self.record_event(event);
         Ok(batch)
     }
 
     fn land_entries(
         &mut self,
+        batch_id: Option<BatchId>,
         entries: &[MergeTrainEntry],
         expected_base_sha: String,
         landed_sha: String,
@@ -2364,6 +2800,20 @@ impl MergeTrainState {
                 .conflict_iterations_total
                 .saturating_add(u64::from(conflict_iterations));
         }
+
+        let mut event = MergeTrainEvent::new(
+            MergeTrainEventKind::BatchLanded,
+            self.event_repository(),
+            self.target_branch.clone(),
+            completed_at_ms,
+        )
+        .with_pr_numbers(pr_numbers.clone())
+        .with_base_sha(expected_base_sha.clone())
+        .with_landed_sha(landed_sha.clone());
+        if let Some(batch_id) = batch_id {
+            event = event.with_batch_id(batch_id);
+        }
+        self.record_event(event);
 
         MergeTrainEffect::FastForwardAndMarkMerged {
             target_branch: self.target_branch.clone(),
@@ -2431,6 +2881,14 @@ impl MergeTrainState {
         entries.append(&mut self.queued);
         self.queued = entries;
     }
+}
+
+#[derive(Default)]
+struct BatchSelectionPlan {
+    selected_indices: BTreeSet<usize>,
+    skipped_prs: Vec<SkippedPrPreview>,
+    barrier_pr: Option<u64>,
+    reordered_count: u64,
 }
 
 fn bisect_entries_fifo(bisect: BisectState) -> Vec<MergeTrainEntry> {
@@ -4724,6 +5182,7 @@ mod tests {
         assert_eq!(entry.pr_number, 42);
         assert!(entry.touched_paths.is_empty());
         assert_eq!(entry.fifo_skips, 0);
+        assert!(decoded.recent_events.is_empty());
         assert!(decoded.policy.validate().is_ok());
     }
 
@@ -4808,5 +5267,479 @@ mod tests {
             Err(err) => unreachable!("deserialize MergeTrainEvent failed: {err}"),
         };
         assert_eq!(round_tripped, event);
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 1 + Phase 2: policy summary, next-batch preview, recent_events
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn policy_summary_and_status_expose_rich_policy_metadata() {
+        let allowlist = must_ok(MechanicalAllowlist::new(vec![
+            AllowlistRule {
+                matcher: PathMatchRule::Exact("Cargo.lock".to_string()),
+                regenerator_id: "cargo_lock".to_string(),
+            },
+            AllowlistRule {
+                matcher: PathMatchRule::GlobSuffix("*.snap".to_string()),
+                regenerator_id: "insta_snap".to_string(),
+            },
+        ]));
+        let policy = MergeTrainPolicy {
+            grouping_mode: BatchGroupingMode::ConflictAware,
+            max_batch_size: 4,
+            batch_wait_ms: 90_000,
+            green_window_ms: 600_000,
+            max_conflict_iterations: 2,
+            max_fifo_skips: 5,
+            mechanical_allowlist: allowlist.clone(),
+            ..MergeTrainPolicy::default()
+        };
+        let summary = policy.summary();
+        assert_eq!(summary.grouping_mode, BatchGroupingMode::ConflictAware);
+        assert_eq!(summary.max_batch_size, 4);
+        assert_eq!(summary.batch_wait_ms, 90_000);
+        assert_eq!(summary.green_window_ms, 600_000);
+        assert_eq!(summary.max_conflict_iterations, 2);
+        assert_eq!(summary.max_fifo_skips, 5);
+        assert_eq!(summary.allowlist_rules_count, 2);
+        assert_eq!(summary.allowlist_rules, allowlist.rules);
+
+        let state = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "base-sum-0",
+            policy,
+        ));
+        let status = state.status_at(10_000);
+        assert_eq!(status.policy, summary);
+        assert_eq!(status.next_batch_preview, None);
+        assert!(status.recent_events.is_empty());
+    }
+
+    #[test]
+    fn preview_next_batch_matches_plan_next_batch_for_strict_fifo_and_wait_windows() {
+        let policy = MergeTrainPolicy {
+            grouping_mode: BatchGroupingMode::StrictFifo,
+            max_batch_size: 3,
+            batch_wait_ms: 60_000,
+            ..MergeTrainPolicy::default()
+        };
+        let mut state = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "base-prev-fifo",
+            policy,
+        ));
+
+        // Empty queue -> None.
+        assert_eq!(state.preview_next_batch(10_000), None);
+
+        must_ok(state.apply(enqueue_cmd(1, 10_000)));
+        must_ok(state.apply(enqueue_cmd(2, 15_000)));
+        must_ok(state.apply(set_paths_cmd(1, &["src/a.rs"])));
+        must_ok(state.apply(set_paths_cmd(2, &["src/a.rs"])));
+
+        // Partial batch before wait window expires.
+        let p_early = must_some(state.preview_next_batch(25_000));
+        assert_eq!(p_early.planned_prs, vec![1, 2]);
+        assert!(p_early.skipped_prs.is_empty());
+        assert_eq!(p_early.barrier_pr, None);
+        assert!(!p_early.flush_ready);
+        assert_eq!(p_early.wait_remaining_ms, 45_000);
+
+        // status() at now_ms == 0 never underflows and falls back cleanly to batch_wait_ms.
+        let status_zero = state.status();
+        let p_zero = must_some(status_zero.next_batch_preview);
+        assert_eq!(p_zero.planned_prs, vec![1, 2]);
+        assert!(!p_zero.flush_ready);
+        assert_eq!(p_zero.wait_remaining_ms, 60_000);
+
+        // Once batch_wait_ms has elapsed, flush_ready is true and wait_remaining_ms == 0.
+        let p_ready = must_some(state.preview_next_batch(70_000));
+        assert!(p_ready.flush_ready);
+        assert_eq!(p_ready.wait_remaining_ms, 0);
+
+        // Adding a 3rd PR reaches max_batch_size -> immediately flush_ready even at t=20_000.
+        must_ok(state.apply(enqueue_cmd(3, 18_000)));
+        must_ok(state.apply(enqueue_cmd(4, 19_000)));
+        let p_full = must_some(state.preview_next_batch(20_000));
+        assert_eq!(p_full.planned_prs, vec![1, 2, 3]);
+        assert!(p_full.flush_ready);
+        assert_eq!(p_full.wait_remaining_ms, 0);
+
+        // Preview remains available while paused (helps operators inspect queued batch).
+        must_ok(state.apply(MergeTrainCommand::Pause {
+            actor: "ops".to_string(),
+            reason: "check".to_string(),
+            at_ms: 20_500,
+        }));
+        assert_eq!(
+            state
+                .preview_next_batch(20_500)
+                .map(|preview| preview.planned_prs),
+            Some(vec![1, 2, 3])
+        );
+        must_ok(state.apply(MergeTrainCommand::Resume {
+            actor: "ops".to_string(),
+            at_ms: 20_600,
+        }));
+
+        // Actual plan_next_batch selects identical PRs.
+        let (batch, _) = must_some(must_ok(state.plan_next_batch(21_000, false)));
+        assert_eq!(batch.pr_numbers(), p_full.planned_prs);
+
+        // Even while active_batch is in flight, preview shows remaining queued PRs.
+        let p_while_active = must_some(state.preview_next_batch(21_000));
+        assert_eq!(p_while_active.planned_prs, vec![4]);
+    }
+
+    #[test]
+    fn preview_next_batch_matches_conflict_aware_with_overlaps_allowlist_unknown_and_barrier() {
+        let allowlist = must_ok(MechanicalAllowlist::new(vec![AllowlistRule {
+            matcher: PathMatchRule::Exact("Cargo.lock".to_string()),
+            regenerator_id: "cargo_lock".to_string(),
+        }]));
+        let policy = MergeTrainPolicy {
+            grouping_mode: BatchGroupingMode::ConflictAware,
+            max_batch_size: 3,
+            batch_wait_ms: 60_000,
+            max_fifo_skips: 2,
+            mechanical_allowlist: allowlist,
+            ..MergeTrainPolicy::default()
+        };
+        let mut state = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "base-prev-ca-0",
+            policy,
+        ));
+
+        for pr in 1..=6 {
+            must_ok(state.apply(enqueue_cmd(pr, 10_000 + pr * 100)));
+        }
+        // PR 1: head anchor on src/a.rs + allowlisted Cargo.lock.
+        must_ok(state.apply(set_paths_cmd(1, &["src/a.rs", "Cargo.lock"])));
+        // PR 2: disjoint non-mechanical src/b.rs + allowlisted Cargo.lock -> selected!
+        must_ok(state.apply(set_paths_cmd(2, &["src/b.rs", "Cargo.lock"])));
+        // PR 3: overlaps BOTH PR 1 (src/a.rs) and PR 2 (src/b.rs), plus Cargo.lock (ignored).
+        must_ok(state.apply(set_paths_cmd(3, &["src/b.rs", "src/a.rs", "Cargo.lock"])));
+        // PR 4: unknown touched_paths (empty) -> skipped with empty overlapping_paths/prs.
+        // PR 5: disjoint src/c.rs -> selected (fills batch to max_batch_size == 3).
+        must_ok(state.apply(set_paths_cmd(5, &["src/c.rs"])));
+        // PR 6: disjoint src/d.rs -> not scanned because batch is already full.
+        must_ok(state.apply(set_paths_cmd(6, &["src/d.rs"])));
+
+        let preview = must_some(state.preview_next_batch(15_000));
+        assert_eq!(preview.planned_prs, vec![1, 2, 5]);
+        assert_eq!(preview.barrier_pr, None);
+        assert!(preview.flush_ready);
+        assert_eq!(preview.wait_remaining_ms, 0);
+        assert_eq!(
+            preview.skipped_prs,
+            vec![
+                SkippedPrPreview {
+                    pr_number: 3,
+                    overlapping_paths: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+                    overlapping_prs: vec![1, 2],
+                    fifo_skips: 0,
+                    is_barrier: false,
+                },
+                SkippedPrPreview {
+                    pr_number: 4,
+                    overlapping_paths: Vec::new(),
+                    overlapping_prs: Vec::new(),
+                    fifo_skips: 0,
+                    is_barrier: false,
+                },
+            ]
+        );
+
+        // Verify plan_next_batch selects the exact same PRs!
+        let mut plan_clone = state.clone();
+        let (batch, _) = must_some(must_ok(plan_clone.plan_next_batch(15_000, false)));
+        assert_eq!(batch.pr_numbers(), preview.planned_prs);
+
+        // Now test anti-starvation barrier: set PR 3's fifo_skips == max_fifo_skips (2).
+        if let Some(entry3) = state.queued.get_mut(2) {
+            entry3.fifo_skips = 2;
+        }
+        let barrier_preview = must_some(state.preview_next_batch(15_000));
+        assert_eq!(barrier_preview.planned_prs, vec![1, 2]);
+        assert_eq!(barrier_preview.barrier_pr, Some(3));
+        assert_eq!(
+            barrier_preview.skipped_prs,
+            vec![SkippedPrPreview {
+                pr_number: 3,
+                overlapping_paths: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+                overlapping_prs: vec![1, 2],
+                fifo_skips: 2,
+                is_barrier: true,
+            }]
+        );
+
+        let (barrier_batch, _) = must_some(must_ok(state.plan_next_batch(15_000, false)));
+        assert_eq!(barrier_batch.pr_numbers(), barrier_preview.planned_prs);
+    }
+
+    #[test]
+    fn recent_events_records_all_lifecycle_transitions_and_caps_at_ring_limit() {
+        let allowlist = must_ok(MechanicalAllowlist::new(vec![AllowlistRule {
+            matcher: PathMatchRule::Exact("Cargo.lock".to_string()),
+            regenerator_id: "cargo_lock".to_string(),
+        }]));
+        let policy = MergeTrainPolicy {
+            max_batch_size: 2,
+            max_conflict_iterations: 1,
+            mechanical_allowlist: allowlist,
+            ..MergeTrainPolicy::default()
+        };
+        let mut state = must_ok(MergeTrainState::with_base(
+            "OnixResearch/kiln",
+            "dev",
+            "sha-0",
+            policy,
+        ));
+
+        // 1. Enqueue + PrSynchronized (same SHA no-op, then changed SHA -> AutoDequeued).
+        must_ok(state.apply(enqueue_cmd(1, 10_000)));
+        must_ok(state.apply(MergeTrainCommand::PrSynchronized {
+            pr_number: 1,
+            new_head_sha: "head-sha-1".to_string(),
+            observed_at_ms: 10_100,
+        }));
+        assert_eq!(state.recent_events.len(), 1);
+        must_ok(state.apply(MergeTrainCommand::PrSynchronized {
+            pr_number: 1,
+            new_head_sha: "head-sha-1-new".to_string(),
+            observed_at_ms: 10_200,
+        }));
+
+        // 2. Enqueue + Dequeue + Pause + Resume.
+        must_ok(state.apply(enqueue_cmd(2, 10_300)));
+        must_ok(state.apply(MergeTrainCommand::Dequeue {
+            pr_number: 2,
+            actor: "ops".to_string(),
+            reason: "manual drop".to_string(),
+        }));
+        must_ok(state.apply(MergeTrainCommand::Pause {
+            actor: "ops".to_string(),
+            reason: "maintenance".to_string(),
+            at_ms: 10_400,
+        }));
+        must_ok(state.apply(MergeTrainCommand::Resume {
+            actor: "ops".to_string(),
+            at_ms: 10_500,
+        }));
+
+        // 3. TargetMoved (changed SHA -> TargetMoved, same SHA -> no-op).
+        must_ok(state.apply(MergeTrainCommand::TargetMoved {
+            target_branch: "dev".to_string(),
+            new_base_sha: "sha-1".to_string(),
+            observed_at_ms: 10_600,
+        }));
+        let len_after_move = state.recent_events.len();
+        must_ok(state.apply(MergeTrainCommand::TargetMoved {
+            target_branch: "dev".to_string(),
+            new_base_sha: "sha-1".to_string(),
+            observed_at_ms: 10_650,
+        }));
+        assert_eq!(state.recent_events.len(), len_after_move);
+
+        // 4. FlushBatch -> BatchPlanned (with operator actor), MechanicalRegenerated,
+        //    exceeding conflict iteration limit -> CulpritEjected.
+        must_ok(state.apply(enqueue_cmd(3, 10_700)));
+        let flush_out = must_ok(state.apply(MergeTrainCommand::FlushBatch {
+            actor: "ops-flush".to_string(),
+            at_ms: 10_800,
+        }));
+        let b1 = must_some(flush_out.planned_batch);
+        assert_eq!(
+            state.recent_events.last().and_then(|e| e.actor.as_deref()),
+            Some("ops-flush")
+        );
+        must_ok(state.apply(MergeTrainCommand::ReportBatchConflicts {
+            batch_id: b1.batch_id.clone(),
+            pr_number: 3,
+            locations: vec![ConflictLocation {
+                path: "Cargo.lock".to_string(),
+                line: Some(10),
+            }],
+            observed_at_ms: 10_900,
+        }));
+        must_ok(state.apply(MergeTrainCommand::ReportBatchConflicts {
+            batch_id: b1.batch_id,
+            pr_number: 3,
+            locations: vec![ConflictLocation {
+                path: "Cargo.lock".to_string(),
+                line: Some(20),
+            }],
+            observed_at_ms: 11_000,
+        }));
+
+        // 5. LogicConflictKickback.
+        must_ok(state.apply(enqueue_cmd(4, 11_100)));
+        let (b2, _) = must_some(must_ok(state.plan_next_batch(11_200, true)));
+        must_ok(state.apply(MergeTrainCommand::ReportBatchConflicts {
+            batch_id: b2.batch_id,
+            pr_number: 4,
+            locations: vec![ConflictLocation {
+                path: "src/lib.rs".to_string(),
+                line: Some(42),
+            }],
+            observed_at_ms: 11_300,
+        }));
+
+        // 6. BatchFailedBisecting -> bisect probe BatchPlanned -> BatchLanded + CulpritEjected.
+        must_ok(state.apply(enqueue_cmd(5, 11_400)));
+        must_ok(state.apply(enqueue_cmd(6, 11_500)));
+        let (b3, _) = must_some(must_ok(state.plan_next_batch(11_600, false)));
+        must_ok(state.record_batch_ci_result(BatchCiResult::Failed {
+            batch_id: b3.batch_id,
+            tested_base_sha: "sha-1".to_string(),
+            reason: Some("combined tests failed".to_string()),
+            completed_at_ms: 11_700,
+        }));
+        let probe1 = must_some(state.active_batch.clone());
+        must_ok(state.record_batch_ci_result(BatchCiResult::Passed {
+            batch_id: probe1.batch_id,
+            tested_base_sha: "sha-1".to_string(),
+            landed_sha: "sha-2".to_string(),
+            completed_at_ms: 11_800,
+            conflict_iterations: 0,
+        }));
+        let probe2 = must_some(state.active_batch.clone());
+        must_ok(state.record_batch_ci_result(BatchCiResult::Failed {
+            batch_id: probe2.batch_id,
+            tested_base_sha: "sha-1".to_string(),
+            reason: Some("pr 6 broken".to_string()),
+            completed_at_ms: 11_900,
+        }));
+
+        // Rejected command must NOT mutate recent_events.
+        let events_before_err = state.recent_events.clone();
+        assert!(
+            state
+                .apply(MergeTrainCommand::Dequeue {
+                    pr_number: 999,
+                    actor: "ops".to_string(),
+                    reason: "missing".to_string(),
+                })
+                .is_err()
+        );
+        assert_eq!(state.recent_events, events_before_err);
+
+        let kinds: Vec<MergeTrainEventKind> = state.recent_events.iter().map(|e| e.kind).collect();
+        for expected_kind in [
+            MergeTrainEventKind::Enqueued,
+            MergeTrainEventKind::AutoDequeued,
+            MergeTrainEventKind::Dequeued,
+            MergeTrainEventKind::Paused,
+            MergeTrainEventKind::Resumed,
+            MergeTrainEventKind::TargetMoved,
+            MergeTrainEventKind::BatchPlanned,
+            MergeTrainEventKind::MechanicalRegenerated,
+            MergeTrainEventKind::LogicConflictKickback,
+            MergeTrainEventKind::BatchFailedBisecting,
+            MergeTrainEventKind::CulpritEjected,
+            MergeTrainEventKind::BatchLanded,
+        ] {
+            assert!(
+                kinds.contains(&expected_kind),
+                "expected event kind {expected_kind:?} in {kinds:?}"
+            );
+        }
+
+        // Verify strict ring-buffer cap at MAX_RECENT_MERGE_TRAIN_EVENTS (64), dropping oldest.
+        let mut capped = test_state();
+        let total = (MAX_RECENT_MERGE_TRAIN_EVENTS as u64) + 20;
+        for seq in 1..=total {
+            capped.record_event(
+                MergeTrainEvent::new(
+                    MergeTrainEventKind::Enqueued,
+                    "OnixResearch/kiln",
+                    "dev",
+                    seq * 100,
+                )
+                .with_pr_numbers(vec![seq]),
+            );
+        }
+        assert_eq!(capped.recent_events.len(), MAX_RECENT_MERGE_TRAIN_EVENTS);
+        assert_eq!(
+            capped
+                .recent_events
+                .first()
+                .map(|e| e.pr_numbers.as_slice()),
+            Some(&[21][..])
+        );
+        assert_eq!(
+            capped.recent_events.last().map(|e| e.pr_numbers.as_slice()),
+            Some(&[total][..])
+        );
+        assert_eq!(capped.status_at(99_999).recent_events, capped.recent_events);
+    }
+
+    #[test]
+    fn legacy_merge_train_status_json_deserializes_and_new_status_round_trips() {
+        let legacy_status_json = r#"{
+            "schema_version": 1,
+            "repository": "OnixResearch/kiln",
+            "target_branch": "dev",
+            "target_base_sha": "base-legacy-1",
+            "paused": false,
+            "paused_by": null,
+            "paused_reason": null,
+            "paused_at_ms": null,
+            "active_batch": null,
+            "bisect": null,
+            "queue": [],
+            "metrics": {
+                "enqueued_total": 3,
+                "landed_total": 2,
+                "auto_dequeued_sync_total": 0,
+                "mechanical_autofix_total": 0,
+                "logic_kickback_total": 0,
+                "batch_ci_runs_total": 1,
+                "bisect_ejected_total": 0,
+                "interacting_pair_ejected_total": 0,
+                "target_drift_invalidations_total": 0,
+                "total_wait_ms": 1000,
+                "conflict_iterations_total": 0
+            }
+        }"#;
+
+        let decoded: MergeTrainStatus = match serde_json::from_str(legacy_status_json) {
+            Ok(v) => v,
+            Err(err) => unreachable!("legacy MergeTrainStatus JSON must deserialize: {err}"),
+        };
+        assert_eq!(decoded.policy, MergeTrainPolicySummary::default());
+        assert_eq!(decoded.next_batch_preview, None);
+        assert!(decoded.recent_events.is_empty());
+
+        // Round-trip a populated MergeTrainStatus with policy, next_batch_preview, and recent_events.
+        let mut state = test_state();
+        state.policy.grouping_mode = BatchGroupingMode::ConflictAware;
+        must_ok(state.apply(enqueue_cmd(11, 10_000)));
+        must_ok(state.apply(enqueue_cmd(12, 10_500)));
+        must_ok(state.apply(set_paths_cmd(11, &["src/a.rs"])));
+        must_ok(state.apply(set_paths_cmd(12, &["src/a.rs"])));
+
+        let status = state.status_at(12_000);
+        assert_eq!(
+            status.policy.grouping_mode,
+            BatchGroupingMode::ConflictAware
+        );
+        assert!(status.next_batch_preview.is_some());
+        assert_eq!(status.recent_events.len(), 2);
+
+        let encoded = match serde_json::to_string(&status) {
+            Ok(v) => v,
+            Err(err) => unreachable!("serialize MergeTrainStatus failed: {err}"),
+        };
+        let round_tripped: MergeTrainStatus = match serde_json::from_str(&encoded) {
+            Ok(v) => v,
+            Err(err) => unreachable!("deserialize MergeTrainStatus failed: {err}"),
+        };
+        assert_eq!(round_tripped, status);
     }
 }

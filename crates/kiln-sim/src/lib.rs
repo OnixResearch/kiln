@@ -7,11 +7,27 @@
 pub mod diff;
 pub mod rng;
 pub mod runner;
+pub mod workflow_lifecycle;
 pub mod world;
 
 pub use diff::{DifferentialParityReport, detect_synthetic_divergence, run_differential_parity};
 pub use rng::{DEFAULT_FALLBACK_SEED, SimRng};
 pub use runner::{run_simulation, run_simulation_with_faults};
+pub use workflow_lifecycle::{
+    ALLOWED_MERGE_TARGET_BRANCH, ActiveMergeBatch, CairnGateStage, DEFAULT_MAX_BATCH_SIZE,
+    DEFAULT_MAX_FIFO_SKIPS, DEFAULT_PIPELINE_REV, DEFAULT_TENANT_ACTIVE_CAP,
+    DEFAULT_WORKFLOW_MAX_STEP_ADVANCE_MS, DEFAULT_WORKFLOW_REPO, DEFAULT_WORKFLOW_SIM_SEED,
+    DEFAULT_WORKFLOW_SIM_STEPS, EjectionReason, ExecutionBackend, GREEN_FRESHNESS_WINDOW_MS,
+    GateVerdict, LandingReceipt, MECHANICAL_REGEN_ALLOWLIST, PlannedTerminalOutcome,
+    TerminalSnapshot, WorkflowAction, WorkflowAuditRecord, WorkflowEvent, WorkflowFaultConfig,
+    WorkflowInvariantKind, WorkflowInvariantViolation, WorkflowItem, WorkflowMetrics,
+    WorkflowPhase, WorkflowSimConfig, WorkflowSimReport, WorkflowSimWorld, WorkflowTraceEntry,
+    apply_workflow_event, check_workflow_invariants, compute_candidate_set_id,
+    compute_candidate_sha, compute_head_sha, compute_workflow_trace_digest_hex,
+    compute_workflow_world_digest_hex, is_forbidden_merge_target, is_mechanical_regen_path,
+    run_workflow_lifecycle_sim, run_workflow_lifecycle_sim_with_faults,
+    verify_deterministic_replay,
+};
 pub use world::{
     DEFAULT_FDB_MAX_UNAVAILABLE, DEFAULT_MAX_STEP_ADVANCE_MS, DEFAULT_SIM_SEED, DEFAULT_SIM_STEPS,
     DEFAULT_WATCH_RING_CAPACITY, InvariantKind, InvariantViolation, SIM_EPOCH_MS, SimConfig,

@@ -2709,4 +2709,87 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn merge_train_flush_route_is_strictly_allowlisted() {
+        use kiln_core::fleet::routes::{FLEET_RPC_SPECS, FleetRpcId, IdParamKind, QueryKind};
+        use kiln_core::fleet::rpc_registry::{FLEET_RPC_REGISTRY, WebProxyPolicy};
+
+        assert_eq!(FLEET_RPC_SPECS.len(), 115);
+        assert_eq!(FLEET_RPC_REGISTRY.len(), 115);
+
+        let flush_spec = FleetRpcId::MergeTrainFlush.spec();
+        assert_eq!(flush_spec.path, "/v1/merge-train/flush");
+        assert_eq!(flush_spec.web_proxy, WebProxyPolicy::ExactPath);
+        assert_eq!(
+            FleetRpcId::MergeTrainFlush.id_param_kind(),
+            IdParamKind::None
+        );
+        assert_eq!(FleetRpcId::MergeTrainFlush.query_kind(), QueryKind::None);
+
+        for (method, target, expected) in [
+            (
+                "GET",
+                "/api/fleet/merge-train/status",
+                "/v1/merge-train/status",
+            ),
+            (
+                "POST",
+                "/api/fleet/merge-train/enqueue",
+                "/v1/merge-train/enqueue",
+            ),
+            (
+                "POST",
+                "/api/fleet/merge-train/dequeue",
+                "/v1/merge-train/dequeue",
+            ),
+            (
+                "POST",
+                "/api/fleet/merge-train/pause",
+                "/v1/merge-train/pause",
+            ),
+            (
+                "POST",
+                "/api/fleet/merge-train/resume",
+                "/v1/merge-train/resume",
+            ),
+            (
+                "POST",
+                "/api/fleet/merge-train/reorder",
+                "/v1/merge-train/reorder",
+            ),
+            (
+                "POST",
+                "/api/fleet/merge-train/flush",
+                "/v1/merge-train/flush",
+            ),
+        ] {
+            assert_eq!(
+                upstream_path(method, target).as_deref(),
+                Some(expected),
+                "{method} {target}"
+            );
+        }
+
+        for (method, target) in [
+            ("GET", "/api/fleet/merge-train/flush"),
+            ("PUT", "/api/fleet/merge-train/flush"),
+            ("DELETE", "/api/fleet/merge-train/flush"),
+            ("POST", "/api/fleet/merge-train/flush?"),
+            ("POST", "/api/fleet/merge-train/flush?force=true"),
+            ("POST", "/api/fleet/merge-train/flush?actor=operator"),
+            ("POST", "/api/fleet/merge-train/flush/"),
+            ("POST", "/api/fleet/merge-train/flush/extra"),
+            ("POST", "/api/fleet/merge-train/flush#frag"),
+            ("POST", "/api/fleet/merge-train/flush\r\n"),
+            ("POST", "/api/fleet/merge-train/../claims"),
+            ("POST", "/api/fleet/merge-train/..%2fflush"),
+        ] {
+            assert_eq!(
+                upstream_path(method, target),
+                None,
+                "expected reject for {method} {target:?}"
+            );
+        }
+    }
 }

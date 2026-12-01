@@ -496,6 +496,7 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     operator(FLEET_API, "POST /v1/merge-train/pause"),
     operator(FLEET_API, "POST /v1/merge-train/resume"),
     operator(FLEET_API, "POST /v1/merge-train/reorder"),
+    operator(FLEET_API, "POST /v1/merge-train/flush"),
     observe(FLEET_API, "GET /v1/projects"),
     operator(FLEET_API, "POST /v1/projects/enroll"),
     operator(FLEET_API, "POST /v1/projects/remove"),
