@@ -19,9 +19,10 @@ use kiln_provider_api::{
 };
 
 use crate::protocol::{
-    SLURM_JOB_NATIVE_KIND, SLURM_PROVIDER_NAMESPACE, SlurmCorrelation, SlurmJobPhase, SlurmProfile,
-    SlurmSubmissionSpec, admit_profile, admit_submission, build_sbatch_args, build_scancel_args,
-    build_squeue_args, parse_sbatch_output, parse_squeue_output, validate_slurm_operation_ref,
+    SLURM_JOB_NATIVE_KIND, SLURM_PROVIDER_NAMESPACE, SlurmCorrelation, SlurmJobPhase,
+    SlurmPartitionInfo, SlurmProfile, SlurmSubmissionSpec, admit_profile, admit_submission,
+    build_sbatch_args, build_scancel_args, build_sinfo_args, build_squeue_args,
+    parse_sbatch_output, parse_sinfo_output, parse_squeue_output, validate_slurm_operation_ref,
 };
 
 const SUCCESS_EXIT_CODE: i32 = 0;
@@ -73,7 +74,9 @@ impl SlurmAdapter {
     }
 
     pub fn remote_profile(&self) -> PortResult<RemoteProfile> {
-        self.profile.to_remote_profile().map_err(PortFailure::Domain)
+        self.profile
+            .to_remote_profile()
+            .map_err(PortFailure::Domain)
     }
 
     /// Validates and stages a concrete Slurm submission for a `RemoteAction`.
@@ -101,14 +104,15 @@ impl SlurmAdapter {
         let active_count = self
             .staged
             .values()
-            .filter(|entry| {
-                match &entry.submission {
-                    SubmissionState::Ambiguous => true,
-                    SubmissionState::Submitted {
-                        last_observation, ..
-                    } => matches!(last_observation.outcome, Outcome::Pending | Outcome::Unknown),
-                    SubmissionState::NotSubmitted | SubmissionState::Failed { .. } => false,
-                }
+            .filter(|entry| match &entry.submission {
+                SubmissionState::Ambiguous => true,
+                SubmissionState::Submitted {
+                    last_observation, ..
+                } => matches!(
+                    last_observation.outcome,
+                    Outcome::Pending | Outcome::Unknown
+                ),
+                SubmissionState::NotSubmitted | SubmissionState::Failed { .. } => false,
             })
             .count();
         if active_count >= self.profile.bounds.max_in_flight {
@@ -208,23 +212,22 @@ impl SlurmAdapter {
     }
 
     /// Returns the Slurm job phase classification by invoking `squeue` for a tracked operation.
-    pub fn poll_phase(&mut self, operation: &ExternalRef) -> PortResult<(SlurmJobPhase, RemoteTransportObservation)> {
+    pub fn poll_phase(
+        &mut self,
+        operation: &ExternalRef,
+    ) -> PortResult<(SlurmJobPhase, RemoteTransportObservation)> {
         admit_profile(&self.profile).map_err(PortFailure::Domain)?;
         self.require_capability(RemoteCapability::Poll)?;
         let job_id = validate_slurm_operation_ref(operation)
             .map_err(PortFailure::Domain)?
             .to_string();
-        let effect_id = self
-            .operations
-            .get(operation)
-            .cloned()
-            .ok_or_else(|| {
-                domain(
-                    "slurm_unknown_operation",
-                    "slurm.operation",
-                    "operation reference does not match any known Slurm submission",
-                )
-            })?;
+        let effect_id = self.operations.get(operation).cloned().ok_or_else(|| {
+            domain(
+                "slurm_unknown_operation",
+                "slurm.operation",
+                "operation reference does not match any known Slurm submission",
+            )
+        })?;
         let action_ref = self
             .staged
             .get(&effect_id)
@@ -255,8 +258,7 @@ impl SlurmAdapter {
                         "squeue output is not valid UTF-8",
                     )
                 })?;
-                let record =
-                    parse_squeue_output(&job_id, stdout).map_err(PortFailure::Domain)?;
+                let record = parse_squeue_output(&job_id, stdout).map_err(PortFailure::Domain)?;
                 let outcome = record.phase.to_kiln_outcome();
                 let entry = self.staged.get_mut(&effect_id).ok_or_else(|| {
                     domain(
@@ -295,12 +297,12 @@ impl SlurmAdapter {
                     RemoteTransportObservation::Observation(Box::new(observation)),
                 ))
             }
-            CliOutcome::ExitedNonZero { code, stderr } => Err(PortFailure::Infrastructure(
-                infrastructure(
+            CliOutcome::ExitedNonZero { code, stderr } => {
+                Err(PortFailure::Infrastructure(infrastructure(
                     "slurm_squeue_failed",
                     &format!("squeue exited with status {code:?}: {stderr}"),
-                ),
-            )),
+                )))
+            }
             CliOutcome::Ambiguous => Ok((
                 SlurmJobPhase::Unknown { raw_state: None },
                 RemoteTransportObservation::DisconnectedAfterAcceptance {
@@ -308,6 +310,49 @@ impl SlurmAdapter {
                     operation: Some(operation.clone()),
                 },
             )),
+        }
+    }
+
+    /// Observes partition and GPU capacity by invoking the configured `sinfo`
+    /// binary under `bounded_exec` limits (`profile.bounds.command_timeout_ms`).
+    pub fn observe_partitions(&self) -> PortResult<Vec<SlurmPartitionInfo>> {
+        admit_profile(&self.profile).map_err(PortFailure::Domain)?;
+        let sinfo_path = self.profile.executables.sinfo.as_deref().ok_or_else(|| {
+            domain(
+                "slurm_sinfo_unconfigured",
+                "slurm.executables.sinfo",
+                "sinfo executable path is not configured on this Slurm profile",
+            )
+        })?;
+        let partitions: Vec<String> = self.profile.allowed_partitions.iter().cloned().collect();
+        let args = build_sinfo_args(&partitions);
+        let exec_result = run_bounded_cli(
+            Path::new(sinfo_path),
+            &args,
+            Path::new("/"),
+            self.profile.bounds.execution_limits(),
+        );
+        match classify_cli_result(exec_result, "slurm_sinfo")? {
+            CliOutcome::ExitedZero(stdout_bytes) => {
+                let stdout = std::str::from_utf8(&stdout_bytes).map_err(|_| {
+                    domain(
+                        "slurm_malformed_sinfo_output",
+                        "sinfo.stdout",
+                        "sinfo output is not valid UTF-8",
+                    )
+                })?;
+                parse_sinfo_output(stdout).map_err(PortFailure::Domain)
+            }
+            CliOutcome::ExitedNonZero { code, stderr } => {
+                Err(PortFailure::Infrastructure(infrastructure(
+                    "slurm_sinfo_failed",
+                    &format!("sinfo exited with status {code:?}: {stderr}"),
+                )))
+            }
+            CliOutcome::Ambiguous => Err(PortFailure::Infrastructure(infrastructure(
+                "slurm_sinfo_ambiguous",
+                "sinfo output exceeded configured bounds or terminated ambiguously",
+            ))),
         }
     }
 
@@ -395,7 +440,12 @@ impl RemoteExecutionPort for SlurmAdapter {
             }
             SubmissionState::NotSubmitted => {}
         }
-        if self.profile.capabilities.contains(&RemoteCapability::CasUpload) && !entry.uploaded {
+        if self
+            .profile
+            .capabilities
+            .contains(&RemoteCapability::CasUpload)
+            && !entry.uploaded
+        {
             return Err(domain(
                 "slurm_upload_required",
                 "slurm.execute",
@@ -405,7 +455,12 @@ impl RemoteExecutionPort for SlurmAdapter {
 
         let action_ref = entry.correlation.action_ref.clone();
         let working_dir = entry.spec.working_dir.clone();
-        let args = build_sbatch_args(&entry.spec, &entry.correlation).map_err(PortFailure::Domain)?;
+        let args = build_sbatch_args(
+            &entry.spec,
+            &entry.correlation,
+            self.profile.gres_gpu_prefix.as_deref(),
+        )
+        .map_err(PortFailure::Domain)?;
         let limits = self.profile.bounds.execution_limits();
         let exec_result = run_bounded_cli(
             &self.profile.executables.sbatch_path,
@@ -435,10 +490,8 @@ impl RemoteExecutionPort for SlurmAdapter {
                         "sbatch output is not valid UTF-8",
                     )
                 })?;
-                let parsed = match parse_sbatch_output(
-                    stdout,
-                    self.profile.cluster_name.as_deref(),
-                ) {
+                let parsed = match parse_sbatch_output(stdout, self.profile.cluster_name.as_deref())
+                {
                     Ok(parsed) => parsed,
                     Err(diag) => {
                         if let Some(entry) = self.staged.get_mut(&action.effect_id) {
@@ -506,7 +559,9 @@ impl RemoteExecutionPort for SlurmAdapter {
                         message: message.clone(),
                     };
                 }
-                Err(PortFailure::Infrastructure(infrastructure(&code_str, &message)))
+                Err(PortFailure::Infrastructure(infrastructure(
+                    &code_str, &message,
+                )))
             }
             CliOutcome::Ambiguous => {
                 if let Some(entry) = self.staged.get_mut(&action.effect_id) {
@@ -526,17 +581,13 @@ impl RemoteExecutionPort for SlurmAdapter {
         let job_id = validate_slurm_operation_ref(operation)
             .map_err(PortFailure::Domain)?
             .to_string();
-        let effect_id = self
-            .operations
-            .get(operation)
-            .cloned()
-            .ok_or_else(|| {
-                domain(
-                    "slurm_unknown_operation",
-                    "slurm.operation",
-                    "cancel operation does not match any known Slurm submission",
-                )
-            })?;
+        let effect_id = self.operations.get(operation).cloned().ok_or_else(|| {
+            domain(
+                "slurm_unknown_operation",
+                "slurm.operation",
+                "cancel operation does not match any known Slurm submission",
+            )
+        })?;
         let action_ref = self
             .staged
             .get(&effect_id)
@@ -586,18 +637,16 @@ impl RemoteExecutionPort for SlurmAdapter {
                     observation,
                 )))
             }
-            CliOutcome::ExitedNonZero { code, stderr } => Err(PortFailure::Infrastructure(
-                infrastructure(
+            CliOutcome::ExitedNonZero { code, stderr } => {
+                Err(PortFailure::Infrastructure(infrastructure(
                     "slurm_scancel_failed",
                     &format!("scancel exited with status {code:?}: {stderr}"),
-                ),
-            )),
-            CliOutcome::Ambiguous => {
-                Ok(RemoteTransportObservation::DisconnectedAfterAcceptance {
-                    action: action_ref,
-                    operation: Some(operation.clone()),
-                })
+                )))
             }
+            CliOutcome::Ambiguous => Ok(RemoteTransportObservation::DisconnectedAfterAcceptance {
+                action: action_ref,
+                operation: Some(operation.clone()),
+            }),
         }
     }
 }
@@ -616,9 +665,7 @@ impl RemoteLifecyclePort for SlurmAdapter {
         for attempt in 0..max_polls {
             let (_phase, observation) = self.poll_phase(operation)?;
             match &observation {
-                RemoteTransportObservation::Observation(obs)
-                    if obs.outcome == Outcome::Pending =>
-                {
+                RemoteTransportObservation::Observation(obs) if obs.outcome == Outcome::Pending => {
                     if attempt.saturating_add(1) < max_polls {
                         thread::sleep(interval);
                     }
@@ -720,7 +767,9 @@ fn classify_cli_result(
     match output.disposition {
         Disposition::Succeeded => Ok(CliOutcome::ExitedZero(output.stdout.bytes)),
         Disposition::ExitFailed => {
-            let stderr = String::from_utf8_lossy(&output.stderr.bytes).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr.bytes)
+                .trim()
+                .to_string();
             Ok(CliOutcome::ExitedNonZero {
                 code: output.exit_code,
                 stderr,
@@ -849,15 +898,13 @@ fn resolve_log_path(
             } else {
                 entry.spec.stderr_path.as_ref()
             };
-            maybe_path
-                .cloned()
-                .ok_or_else(|| {
-                    domain(
-                        "slurm_log_not_configured",
-                        "slurm.read_log",
-                        "requested Slurm job stream path was not configured on submission",
-                    )
-                })?
+            maybe_path.cloned().ok_or_else(|| {
+                domain(
+                    "slurm_log_not_configured",
+                    "slurm.read_log",
+                    "requested Slurm job stream path was not configured on submission",
+                )
+            })?
         }
         "log" => {
             let rel = Path::new(log.native_id.as_str());
@@ -926,14 +973,12 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> PortResult<Vec<u8>> {
     }
     let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     let mut buffer = Vec::new();
-    file.take(limit)
-        .read_to_end(&mut buffer)
-        .map_err(|_| {
-            PortFailure::Infrastructure(infrastructure(
-                "slurm_log_read",
-                "Slurm log file could not be read",
-            ))
-        })?;
+    file.take(limit).read_to_end(&mut buffer).map_err(|_| {
+        PortFailure::Infrastructure(infrastructure(
+            "slurm_log_read",
+            "Slurm log file could not be read",
+        ))
+    })?;
     Ok(buffer)
 }
 

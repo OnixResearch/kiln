@@ -31,6 +31,7 @@ pub mod projects;
 pub mod reconcile_exec;
 pub mod repositories;
 pub mod server;
+pub mod slurm;
 pub mod store;
 pub mod swarm;
 pub mod telemetry;

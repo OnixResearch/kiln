@@ -7,8 +7,8 @@ use kiln_adapter_remote::{
     ObservationMode, cancel_operation, dispatch, observe_operation, read_bounded_log,
 };
 use kiln_adapter_slurm::{
-    SLURM_PROFILE_SCHEMA, SlurmAdapter, SlurmExecutablePaths, SlurmJobPhase, SlurmPolicyBounds,
-    SlurmProfile, SlurmRequestedFeature, SlurmResources, SlurmSubmissionSpec,
+    SLURM_PROFILE_SCHEMA, SlurmAdapter, SlurmExecutablePaths, SlurmJobPhase, SlurmPartitionInfo,
+    SlurmPolicyBounds, SlurmProfile, SlurmRequestedFeature, SlurmResources, SlurmSubmissionSpec,
 };
 use kiln_core::domain::Outcome;
 use kiln_core::provider::ProviderFailureDisposition;
@@ -29,10 +29,12 @@ struct MockSlurmCluster {
     sbatch_path: PathBuf,
     squeue_path: PathBuf,
     scancel_path: PathBuf,
+    sinfo_path: PathBuf,
     sbatch_count_file: PathBuf,
     sbatch_argv_file: PathBuf,
     squeue_invoked_file: PathBuf,
     scancel_invoked_file: PathBuf,
+    sinfo_argv_file: PathBuf,
 }
 
 impl MockSlurmCluster {
@@ -49,10 +51,12 @@ impl MockSlurmCluster {
             sbatch_path: bin_dir.join("sbatch"),
             squeue_path: bin_dir.join("squeue"),
             scancel_path: bin_dir.join("scancel"),
+            sinfo_path: bin_dir.join("sinfo"),
             sbatch_count_file: root.join("sbatch_count"),
             sbatch_argv_file: root.join("sbatch_argv"),
             squeue_invoked_file: root.join("squeue_invoked"),
             scancel_invoked_file: root.join("scancel_invoked"),
+            sinfo_argv_file: root.join("sinfo_argv"),
             work_dir,
             log_dir,
             dir,
@@ -61,8 +65,7 @@ impl MockSlurmCluster {
 
     fn write_script(&self, path: &Path, body: &str) {
         fs::write(path, body).unwrap_or_else(|_| unreachable!());
-        fs::set_permissions(path, Permissions::from_mode(0o755))
-            .unwrap_or_else(|_| unreachable!());
+        fs::set_permissions(path, Permissions::from_mode(0o755)).unwrap_or_else(|_| unreachable!());
     }
 
     fn install_happy_scripts(&self) {
@@ -115,20 +118,33 @@ impl MockSlurmCluster {
                 self.scancel_invoked_file.display(),
             ),
         );
+        self.write_script(
+            &self.sinfo_path,
+            &format!(
+                "#!/bin/sh\n\
+                 : > \"{}\"\n\
+                 for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\n\
+                 printf 'ci-batch*|up|1/3/0/4|16/48/0/64|1-00:00:00|(null)\\n'\n\
+                 printf 'gpu-a100|up|2/2/0/4|32/32/0/64|infinite|gpu:a100:8(S:0-1)\\n'\n",
+                self.sinfo_argv_file.display(),
+                self.sinfo_argv_file.display(),
+            ),
+        );
     }
 
     fn profile(&self) -> SlurmProfile {
         SlurmProfile {
             schema: SLURM_PROFILE_SCHEMA.to_string(),
             enabled: true,
-            provider: ProviderProfileId::new("slurm-remote-v1")
-                .unwrap_or_else(|_| unreachable!()),
+            provider: ProviderProfileId::new("slurm-remote-v1").unwrap_or_else(|_| unreachable!()),
             cluster_name: Some("cluster-a".to_string()),
+            gres_gpu_prefix: None,
             executables: SlurmExecutablePaths {
                 sbatch_path: self.sbatch_path.clone(),
                 squeue_path: self.squeue_path.clone(),
                 scancel_path: self.scancel_path.clone(),
                 sacct_path: None,
+                sinfo: Some(self.sinfo_path.to_string_lossy().into_owned()),
             },
             allowed_partitions: BTreeSet::from(["ci-batch".to_string()]),
             allowed_accounts: BTreeSet::from(["kiln-ci".to_string()]),
@@ -165,6 +181,7 @@ impl MockSlurmCluster {
                 time_limit_minutes: 15,
                 nodes: 1,
                 ntasks: 1,
+                gpus: 0,
                 gres: None,
                 array_spec: None,
             },
@@ -226,8 +243,14 @@ fn valid_submit_poll_complete_and_bounded_log_read() {
         .stage_action(&action, spec)
         .unwrap_or_else(|_| unreachable!());
 
-    let obs = dispatch(&remote_profile, &action, &required_digest(), 256, &mut adapter)
-        .unwrap_or_else(|_| unreachable!());
+    let obs = dispatch(
+        &remote_profile,
+        &action,
+        &required_digest(),
+        256,
+        &mut adapter,
+    )
+    .unwrap_or_else(|_| unreachable!());
     assert_eq!(obs.outcome, Outcome::Pending);
     let op = obs.operation.clone().unwrap_or_else(|| unreachable!());
     assert_eq!(op.provider_namespace.as_str(), "slurm");
@@ -284,8 +307,14 @@ fn wait_polls_until_terminal_success() {
     adapter
         .stage_action(&action, cluster.spec())
         .unwrap_or_else(|_| unreachable!());
-    let submitted = dispatch(&remote_profile, &action, &required_digest(), 256, &mut adapter)
-        .unwrap_or_else(|_| unreachable!());
+    let submitted = dispatch(
+        &remote_profile,
+        &action,
+        &required_digest(),
+        256,
+        &mut adapter,
+    )
+    .unwrap_or_else(|_| unreachable!());
     let op = submitted.operation.unwrap_or_else(|| unreachable!());
 
     let waited = observe_operation(&remote_profile, &op, ObservationMode::Wait, &mut adapter)
@@ -306,8 +335,14 @@ fn cancel_invokes_scancel_and_returns_cancelled() {
     adapter
         .stage_action(&action, cluster.spec())
         .unwrap_or_else(|_| unreachable!());
-    let submitted = dispatch(&remote_profile, &action, &required_digest(), 256, &mut adapter)
-        .unwrap_or_else(|_| unreachable!());
+    let submitted = dispatch(
+        &remote_profile,
+        &action,
+        &required_digest(),
+        256,
+        &mut adapter,
+    )
+    .unwrap_or_else(|_| unreachable!());
     let op = submitted.operation.unwrap_or_else(|| unreachable!());
 
     let cancelled =
@@ -403,7 +438,10 @@ fn stale_and_mismatched_job_identities_are_rejected() {
         RemoteTransportObservation::Observation(o) => o.operation.unwrap_or_else(|| unreachable!()),
         RemoteTransportObservation::DisconnectedAfterAcceptance { .. } => unreachable!(),
     };
-    cluster.write_script(&cluster.squeue_path, "#!/bin/sh\nprintf '1234|COMPLETED|0:0|node|None\\n'\n");
+    cluster.write_script(
+        &cluster.squeue_path,
+        "#!/bin/sh\nprintf '1234|COMPLETED|0:0|node|None\\n'\n",
+    );
     assert!(matches!(adapter.poll(&op), Err(PortFailure::Domain(_))));
 }
 
@@ -411,7 +449,10 @@ fn stale_and_mismatched_job_identities_are_rejected() {
 fn malformed_sbatch_and_squeue_outputs_fail_closed() {
     let cluster = MockSlurmCluster::new();
     cluster.install_happy_scripts();
-    cluster.write_script(&cluster.sbatch_path, "#!/bin/sh\nprintf 'not-a-job-id\\n'\n");
+    cluster.write_script(
+        &cluster.sbatch_path,
+        "#!/bin/sh\nprintf 'not-a-job-id\\n'\n",
+    );
 
     let mut adapter = SlurmAdapter::new(cluster.profile()).unwrap_or_else(|_| unreachable!());
     let action = sample_action("eff-malformed-sbatch", "att-1");
@@ -419,7 +460,10 @@ fn malformed_sbatch_and_squeue_outputs_fail_closed() {
         .stage_action(&action, cluster.spec())
         .unwrap_or_else(|_| unreachable!());
     adapter.upload(&action).unwrap_or_else(|_| unreachable!());
-    assert!(matches!(adapter.execute(&action), Err(PortFailure::Domain(_))));
+    assert!(matches!(
+        adapter.execute(&action),
+        Err(PortFailure::Domain(_))
+    ));
 
     // Valid submit, then malformed squeue output
     cluster.install_happy_scripts();
@@ -432,7 +476,10 @@ fn malformed_sbatch_and_squeue_outputs_fail_closed() {
         RemoteTransportObservation::Observation(o) => o.operation.unwrap_or_else(|| unreachable!()),
         RemoteTransportObservation::DisconnectedAfterAcceptance { .. } => unreachable!(),
     };
-    cluster.write_script(&cluster.squeue_path, "#!/bin/sh\nprintf 'garbage-without-delimiter\\n'\n");
+    cluster.write_script(
+        &cluster.squeue_path,
+        "#!/bin/sh\nprintf 'garbage-without-delimiter\\n'\n",
+    );
     assert!(matches!(adapter.poll(&op), Err(PortFailure::Domain(_))));
 }
 
@@ -510,7 +557,8 @@ fn explicit_failure_classifications_and_unknown_outcomes() {
     // Output limit exceeded -> ambiguous DisconnectedAfterAcceptance (Unknown)
     let mut tiny_stdout_profile = cluster.profile();
     tiny_stdout_profile.bounds.max_stdout_bytes = 8;
-    let mut tiny_adapter = SlurmAdapter::new(tiny_stdout_profile).unwrap_or_else(|_| unreachable!());
+    let mut tiny_adapter =
+        SlurmAdapter::new(tiny_stdout_profile).unwrap_or_else(|_| unreachable!());
     let op2 = ExternalRef::new("slurm", "job", "9001").unwrap_or_else(|_| unreachable!());
     tiny_adapter
         .restore_operation(&action, cluster.spec(), &op2, Outcome::Pending)
@@ -546,7 +594,10 @@ fn timeout_and_provider_failure_preserve_failure_dispositions() {
     let sleep_bin = find_sleep_bin();
     cluster.write_script(
         &cluster.sbatch_path,
-        &format!("#!/bin/sh\n\"{}\" 1\nprintf '9001\\n'\n", sleep_bin.display()),
+        &format!(
+            "#!/bin/sh\n\"{}\" 1\nprintf '9001\\n'\n",
+            sleep_bin.display()
+        ),
     );
     let mut adapter = SlurmAdapter::new(profile.clone()).unwrap_or_else(|_| unreachable!());
     let action = sample_action("eff-timeout", "att-1");
@@ -554,7 +605,10 @@ fn timeout_and_provider_failure_preserve_failure_dispositions() {
         .stage_action(&action, cluster.spec())
         .unwrap_or_else(|_| unreachable!());
     adapter.upload(&action).unwrap_or_else(|_| unreachable!());
-    let err = adapter.execute(&action).err().unwrap_or_else(|| unreachable!());
+    let err = adapter
+        .execute(&action)
+        .err()
+        .unwrap_or_else(|| unreachable!());
     assert_eq!(err.disposition(), ProviderFailureDisposition::TimedOut);
 
     // Non-zero exit provider failure on sbatch and squeue
@@ -567,8 +621,14 @@ fn timeout_and_provider_failure_preserve_failure_dispositions() {
         .stage_action(&action2, cluster.spec())
         .unwrap_or_else(|_| unreachable!());
     adapter.upload(&action2).unwrap_or_else(|_| unreachable!());
-    let err2 = adapter.execute(&action2).err().unwrap_or_else(|| unreachable!());
-    assert_eq!(err2.disposition(), ProviderFailureDisposition::ProviderFailure);
+    let err2 = adapter
+        .execute(&action2)
+        .err()
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        err2.disposition(),
+        ProviderFailureDisposition::ProviderFailure
+    );
 
     cluster.write_script(
         &cluster.squeue_path,
@@ -580,5 +640,187 @@ fn timeout_and_provider_failure_preserve_failure_dispositions() {
         .restore_operation(&action3, cluster.spec(), &op, Outcome::Pending)
         .unwrap_or_else(|_| unreachable!());
     let err3 = adapter.poll(&op).err().unwrap_or_else(|| unreachable!());
-    assert_eq!(err3.disposition(), ProviderFailureDisposition::ProviderFailure);
+    assert_eq!(
+        err3.disposition(),
+        ProviderFailureDisposition::ProviderFailure
+    );
+}
+
+#[test]
+fn gpu_gres_submission_emits_gres_flag_and_enforces_max_gpus_before_sbatch() {
+    let cluster = MockSlurmCluster::new();
+    cluster.install_happy_scripts();
+
+    // Default prefix ("gpu") -> --gres=gpu:2
+    let mut profile = cluster.profile();
+    profile.bounds.max_gpus = 4;
+    let mut adapter = SlurmAdapter::new(profile).unwrap_or_else(|_| unreachable!());
+    let remote_profile = adapter.remote_profile().unwrap_or_else(|_| unreachable!());
+
+    // Over max_gpus fails before invoking sbatch
+    let over_action = sample_action("eff-gpu-over", "att-1");
+    let mut over_spec = cluster.spec();
+    over_spec.resources.gpus = 5;
+    assert!(matches!(
+        adapter.stage_action(&over_action, over_spec),
+        Err(PortFailure::Domain(ref d)) if d.code == "slurm_gpu_bound"
+    ));
+    assert!(!cluster.sbatch_count_file.exists());
+
+    // Valid GPU request emits --gres=gpu:2
+    let action = sample_action("eff-gpu-default", "att-1");
+    let mut gpu_spec = cluster.spec();
+    gpu_spec.resources.gpus = 2;
+    gpu_spec
+        .requested_features
+        .insert(SlurmRequestedFeature::GpuGres);
+    adapter
+        .stage_action(&action, gpu_spec)
+        .unwrap_or_else(|_| unreachable!());
+    dispatch(
+        &remote_profile,
+        &action,
+        &required_digest(),
+        256,
+        &mut adapter,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let recorded_argv =
+        fs::read_to_string(&cluster.sbatch_argv_file).unwrap_or_else(|_| unreachable!());
+    assert!(recorded_argv.lines().any(|line| line == "--gres=gpu:2"));
+
+    // Custom typed prefix ("gpu:a100") -> --gres=gpu:a100:4
+    let mut typed_profile = cluster.profile();
+    typed_profile.gres_gpu_prefix = Some("gpu:a100".to_string());
+    let mut typed_adapter = SlurmAdapter::new(typed_profile).unwrap_or_else(|_| unreachable!());
+    let typed_remote = typed_adapter
+        .remote_profile()
+        .unwrap_or_else(|_| unreachable!());
+    let typed_action = sample_action("eff-gpu-a100", "att-1");
+    let mut typed_spec = cluster.spec();
+    typed_spec.resources.gpus = 4;
+    typed_adapter
+        .stage_action(&typed_action, typed_spec)
+        .unwrap_or_else(|_| unreachable!());
+    dispatch(
+        &typed_remote,
+        &typed_action,
+        &required_digest(),
+        256,
+        &mut typed_adapter,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let recorded_typed =
+        fs::read_to_string(&cluster.sbatch_argv_file).unwrap_or_else(|_| unreachable!());
+    assert!(
+        recorded_typed
+            .lines()
+            .any(|line| line == "--gres=gpu:a100:4")
+    );
+}
+
+#[test]
+fn observe_partitions_reads_sinfo_and_handles_unconfigured_malformed_and_failures() {
+    let cluster = MockSlurmCluster::new();
+    cluster.install_happy_scripts();
+
+    // Unconfigured sinfo fails closed before executing any binary
+    let mut no_sinfo_profile = cluster.profile();
+    no_sinfo_profile.executables.sinfo = None;
+    let no_sinfo_adapter = SlurmAdapter::new(no_sinfo_profile).unwrap_or_else(|_| unreachable!());
+    assert!(matches!(
+        no_sinfo_adapter.observe_partitions(),
+        Err(PortFailure::Domain(ref d)) if d.code == "slurm_sinfo_unconfigured"
+    ));
+    assert!(!cluster.sinfo_argv_file.exists());
+
+    // Happy multi-partition observation
+    let mut profile = cluster.profile();
+    profile.allowed_partitions.insert("gpu-a100".to_string());
+    let adapter = SlurmAdapter::new(profile).unwrap_or_else(|_| unreachable!());
+    let partitions = adapter
+        .observe_partitions()
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        partitions,
+        vec![
+            SlurmPartitionInfo {
+                name: "ci-batch".to_string(),
+                state: "up".to_string(),
+                nodes_idle: 3,
+                nodes_allocated: 1,
+                nodes_total: 4,
+                cpus_idle: 48,
+                cpus_total: 64,
+                gpus_idle: 0,
+                gpus_total: 0,
+                max_time_minutes: Some(1_440),
+            },
+            SlurmPartitionInfo {
+                name: "gpu-a100".to_string(),
+                state: "up".to_string(),
+                nodes_idle: 2,
+                nodes_allocated: 2,
+                nodes_total: 4,
+                cpus_idle: 32,
+                cpus_total: 64,
+                gpus_idle: 16,
+                gpus_total: 32,
+                max_time_minutes: None,
+            },
+        ]
+    );
+    let recorded_sinfo_argv =
+        fs::read_to_string(&cluster.sinfo_argv_file).unwrap_or_else(|_| unreachable!());
+    let argv_lines: Vec<&str> = recorded_sinfo_argv.lines().collect();
+    assert_eq!(
+        argv_lines,
+        vec![
+            "--noheader",
+            "-o",
+            "%P|%a|%F|%C|%l|%G",
+            "--partition=ci-batch,gpu-a100",
+        ]
+    );
+
+    // Malformed sinfo output -> Domain failure
+    cluster.write_script(&cluster.sinfo_path, "#!/bin/sh\nprintf 'corrupt-line\\n'\n");
+    assert!(matches!(
+        adapter.observe_partitions(),
+        Err(PortFailure::Domain(ref d)) if d.code == "slurm_malformed_sinfo_output"
+    ));
+
+    // Non-zero exit -> ProviderFailure
+    cluster.write_script(
+        &cluster.sinfo_path,
+        "#!/bin/sh\nprintf 'slurm_load_partitions failed\\n' >&2\nexit 1\n",
+    );
+    let err = adapter
+        .observe_partitions()
+        .err()
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        err.disposition(),
+        ProviderFailureDisposition::ProviderFailure
+    );
+
+    // Timeout -> TimedOut
+    let mut fast_timeout_profile = cluster.profile();
+    fast_timeout_profile.bounds.command_timeout_ms = 50;
+    fast_timeout_profile.bounds.poll_interval_ms = 10;
+    let sleep_bin = find_sleep_bin();
+    cluster.write_script(
+        &cluster.sinfo_path,
+        &format!("#!/bin/sh\n\"{}\" 1\n", sleep_bin.display()),
+    );
+    let timeout_adapter =
+        SlurmAdapter::new(fast_timeout_profile).unwrap_or_else(|_| unreachable!());
+    let timeout_err = timeout_adapter
+        .observe_partitions()
+        .err()
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        timeout_err.disposition(),
+        ProviderFailureDisposition::TimedOut
+    );
 }

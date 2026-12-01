@@ -161,6 +161,7 @@ pub enum FleetRpcId {
     ClaimsRelease,
     ClaimsWiden,
     ClaimsNarrow,
+    ClaimsRenewSession,
     WorkList,
     WorkAdmit,
     WorkPriority,
@@ -238,6 +239,10 @@ pub enum FleetRpcId {
     PresenceList,
     PresenceHeartbeat,
     FairnessStatus,
+    SlurmStatus,
+    SlurmSubmit,
+    SlurmJobGet,
+    SlurmJobCancel,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -265,7 +270,7 @@ const fn rpc(
 
 impl FleetRpcId {
     /// Total number of registered Fleet `/v1/*` RPC routes.
-    pub const COUNT: usize = 106;
+    pub const COUNT: usize = 111;
 
     /// Canonical ordered list of every [`FleetRpcId`] variant.
     pub const ALL: [Self; Self::COUNT] = [
@@ -298,6 +303,7 @@ impl FleetRpcId {
         Self::ClaimsRelease,
         Self::ClaimsWiden,
         Self::ClaimsNarrow,
+        Self::ClaimsRenewSession,
         Self::WorkList,
         Self::WorkAdmit,
         Self::WorkPriority,
@@ -375,6 +381,10 @@ impl FleetRpcId {
         Self::PresenceList,
         Self::PresenceHeartbeat,
         Self::FairnessStatus,
+        Self::SlurmStatus,
+        Self::SlurmSubmit,
+        Self::SlurmJobGet,
+        Self::SlurmJobCancel,
     ];
 
     /// Exhaustive declarative specification for this route.
@@ -671,6 +681,16 @@ impl FleetRpcId {
                 None,
                 WebProxyPolicy::Denied,
                 "POST /v1/claims/{id}/narrow",
+            ),
+            Self::ClaimsRenewSession => rpc(
+                "fleet.claims.renew_session",
+                HttpMethod::Post,
+                "/v1/claims/renew-session",
+                AccessTier::PeerWrite,
+                Some("renew-session"),
+                Some("kiln_renew_session"),
+                WebProxyPolicy::ExactPath,
+                "POST /v1/claims/renew-session",
             ),
             Self::WorkList => rpc(
                 "fleet.work.list",
@@ -1442,6 +1462,46 @@ impl FleetRpcId {
                 WebProxyPolicy::ExactPath,
                 "GET /v1/fairness",
             ),
+            Self::SlurmStatus => rpc(
+                "fleet.slurm.status",
+                HttpMethod::Get,
+                "/v1/slurm/status",
+                AccessTier::PublicRead,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "GET /v1/slurm/status",
+            ),
+            Self::SlurmSubmit => rpc(
+                "fleet.slurm.submit",
+                HttpMethod::Post,
+                "/v1/slurm/submit",
+                AccessTier::OperatorWrite,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "POST /v1/slurm/submit",
+            ),
+            Self::SlurmJobGet => rpc(
+                "fleet.slurm.jobs.get",
+                HttpMethod::Get,
+                "/v1/slurm/jobs/{id}",
+                AccessTier::PublicRead,
+                None,
+                None,
+                WebProxyPolicy::Parameterized,
+                "GET /v1/slurm/jobs/{id}",
+            ),
+            Self::SlurmJobCancel => rpc(
+                "fleet.slurm.jobs.cancel",
+                HttpMethod::Post,
+                "/v1/slurm/jobs/{id}/cancel",
+                AccessTier::OperatorWrite,
+                None,
+                None,
+                WebProxyPolicy::Parameterized,
+                "POST /v1/slurm/jobs/{id}/cancel",
+            ),
         }
     }
 
@@ -1461,7 +1521,9 @@ impl FleetRpcId {
             Self::FinalizersConfirm
             | Self::FinalizersForceClear
             | Self::TokensRevoke
-            | Self::ApprovalsApprove => IdParamKind::FinalizerOrTokenId,
+            | Self::ApprovalsApprove
+            | Self::SlurmJobGet
+            | Self::SlurmJobCancel => IdParamKind::FinalizerOrTokenId,
 
             Self::ClaimsRenew
             | Self::ClaimsRelease
@@ -1512,6 +1574,7 @@ impl FleetRpcId {
             | Self::Version
             | Self::ClaimsList
             | Self::ClaimsAcquire
+            | Self::ClaimsRenewSession
             | Self::WorkList
             | Self::WorkAdmit
             | Self::AttemptsList
@@ -1565,7 +1628,9 @@ impl FleetRpcId {
             | Self::MachinesWindowsStream
             | Self::PresenceList
             | Self::PresenceHeartbeat
-            | Self::FairnessStatus => IdParamKind::None,
+            | Self::FairnessStatus
+            | Self::SlurmStatus
+            | Self::SlurmSubmit => IdParamKind::None,
         }
     }
 
@@ -1614,6 +1679,7 @@ impl FleetRpcId {
             | Self::ClaimsRelease
             | Self::ClaimsWiden
             | Self::ClaimsNarrow
+            | Self::ClaimsRenewSession
             | Self::WorkAdmit
             | Self::WorkPriority
             | Self::WorkResetBudget
@@ -1682,7 +1748,11 @@ impl FleetRpcId {
             | Self::MachinesWindowsControlRelease
             | Self::PresenceList
             | Self::PresenceHeartbeat
-            | Self::FairnessStatus => QueryKind::None,
+            | Self::FairnessStatus
+            | Self::SlurmStatus
+            | Self::SlurmSubmit
+            | Self::SlurmJobGet
+            | Self::SlurmJobCancel => QueryKind::None,
         }
     }
 
@@ -1763,6 +1833,7 @@ pub const FLEET_RPC_SPECS: [FleetRpcSpec; FleetRpcId::COUNT] = [
     FleetRpcId::ClaimsRelease.spec(),
     FleetRpcId::ClaimsWiden.spec(),
     FleetRpcId::ClaimsNarrow.spec(),
+    FleetRpcId::ClaimsRenewSession.spec(),
     FleetRpcId::WorkList.spec(),
     FleetRpcId::WorkAdmit.spec(),
     FleetRpcId::WorkPriority.spec(),
@@ -1840,6 +1911,10 @@ pub const FLEET_RPC_SPECS: [FleetRpcSpec; FleetRpcId::COUNT] = [
     FleetRpcId::PresenceList.spec(),
     FleetRpcId::PresenceHeartbeat.spec(),
     FleetRpcId::FairnessStatus.spec(),
+    FleetRpcId::SlurmStatus.spec(),
+    FleetRpcId::SlurmSubmit.spec(),
+    FleetRpcId::SlurmJobGet.spec(),
+    FleetRpcId::SlurmJobCancel.spec(),
 ];
 
 const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -2021,5 +2096,35 @@ mod tests {
         assert_eq!(FleetRpcId::PresenceList.query_kind(), QueryKind::None);
         assert_eq!(FleetRpcId::PresenceHeartbeat.query_kind(), QueryKind::None);
         assert_eq!(FleetRpcId::FairnessStatus.query_kind(), QueryKind::None);
+        assert_eq!(FleetRpcId::ClaimsRenewSession.query_kind(), QueryKind::None);
+        assert_eq!(
+            FleetRpcId::ClaimsRenewSession.id_param_kind(),
+            IdParamKind::None
+        );
+        assert!(FleetRpcId::ClaimsRenewSession.validate_path_params("/v1/claims/renew-session"));
+        assert!(!FleetRpcId::ClaimsRenewSession.validate_path_params("/v1/claims/other"));
+        assert_eq!(FleetRpcId::SlurmStatus.query_kind(), QueryKind::None);
+        assert_eq!(FleetRpcId::SlurmSubmit.query_kind(), QueryKind::None);
+        assert_eq!(FleetRpcId::SlurmJobGet.query_kind(), QueryKind::None);
+        assert_eq!(FleetRpcId::SlurmJobCancel.query_kind(), QueryKind::None);
+        assert_eq!(FleetRpcId::SlurmStatus.id_param_kind(), IdParamKind::None);
+        assert_eq!(FleetRpcId::SlurmSubmit.id_param_kind(), IdParamKind::None);
+        assert_eq!(
+            FleetRpcId::SlurmJobGet.id_param_kind(),
+            IdParamKind::FinalizerOrTokenId
+        );
+        assert_eq!(
+            FleetRpcId::SlurmJobCancel.id_param_kind(),
+            IdParamKind::FinalizerOrTokenId
+        );
+        let valid_hex = "0123456789abcdef".repeat(4);
+        assert!(
+            FleetRpcId::SlurmJobGet
+                .validate_path_params(&alloc::format!("/v1/slurm/jobs/{valid_hex}"))
+        );
+        assert!(FleetRpcId::SlurmJobGet.validate_path_params("/v1/slurm/jobs/job-42_ok"));
+        assert!(!FleetRpcId::SlurmJobGet.validate_path_params("/v1/slurm/jobs/bad!id"));
+        assert!(FleetRpcId::SlurmJobCancel.validate_path_params("/v1/slurm/jobs/job-42/cancel"));
+        assert!(!FleetRpcId::SlurmJobCancel.validate_path_params("/v1/slurm/jobs/bad!id/cancel"));
     }
 }

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 ONIX_DEPLOY_PATH = str(Path(__file__).resolve().parents[1] / "onix-deploy")
@@ -56,17 +57,40 @@ class MockKilnState:
         conflict_payload: dict | None = None,
         enable_control_plane: bool = False,
         cordon_conflict_payload: dict | None = None,
+        strict_fence: bool = False,
+        renew_responses: list[object] | None = None,
+        renew_hook: object | None = None,
     ) -> None:
         self.conflict_payload = conflict_payload
         self.enable_control_plane = enable_control_plane
         self.cordon_conflict_payload = cordon_conflict_payload
+        self.strict_fence = strict_fence
+        self.renew_responses: list[object] = list(renew_responses) if renew_responses else []
+        self.renew_hook = renew_hook
+        self.lock = threading.Lock()
+        self.renew_cond = threading.Condition(self.lock)
         self.acquire_requests: list[dict] = []
+        self.renew_requests: list[tuple[str, dict]] = []
+        self.successful_renewals: int = 0
         self.release_requests: list[tuple[str, dict]] = []
         self.cordon_requests: list[tuple[str, dict]] = []
         self.uncordon_requests: list[str] = []
         self.status_reports: list[tuple[str, dict]] = []
         self.identity = "a" * 64
         self.fence = 42
+        self.expires_ms = int(time.time() * 1000) + 30 * 60 * 1000
+
+    def wait_for_renew_attempts(self, count: int, timeout: float = 5.0) -> bool:
+        with self.renew_cond:
+            return self.renew_cond.wait_for(
+                lambda: len(self.renew_requests) >= count, timeout=timeout
+            )
+
+    def wait_for_successful_renewals(self, count: int, timeout: float = 5.0) -> bool:
+        with self.renew_cond:
+            return self.renew_cond.wait_for(
+                lambda: self.successful_renewals >= count, timeout=timeout
+            )
 
 
 class MockKilnServer:
@@ -82,18 +106,74 @@ class MockKilnServer:
                 raw = self.rfile.read(length).decode("utf-8")
                 body = json.loads(raw) if raw else {}
                 if self.path == "/v1/claims":
-                    state.acquire_requests.append(body)
-                    if state.conflict_payload is not None:
-                        self._send(409, state.conflict_payload)
+                    with state.lock:
+                        state.acquire_requests.append(body)
+                        conflict_payload = state.conflict_payload
+                        identity = state.identity
+                        fence = state.fence
+                        expires_ms = state.expires_ms
+                    if conflict_payload is not None:
+                        self._send(409, conflict_payload)
                         return
                     self._send(
                         201,
                         {
                             "outcome": "granted",
                             "claim": {
-                                "identity": state.identity,
-                                "fence": state.fence,
+                                "identity": identity,
+                                "fence": fence,
                                 "scope": body["scope"],
+                                "expires_ms": expires_ms,
+                            },
+                        },
+                    )
+                    return
+
+                m_renew = re.fullmatch(r"/v1/claims/([^/]+)/renew", self.path)
+                if m_renew:
+                    claim_id = m_renew.group(1)
+                    if callable(state.renew_hook):
+                        state.renew_hook(claim_id, body)
+                    with state.renew_cond:
+                        state.renew_requests.append((claim_id, body))
+                        scripted = state.renew_responses.pop(0) if state.renew_responses else None
+                        if scripted == "drop":
+                            state.renew_cond.notify_all()
+                            self.close_connection = True
+                            return
+                        if isinstance(scripted, tuple):
+                            status_code, payload = scripted
+                            state.renew_cond.notify_all()
+                            if isinstance(payload, str):
+                                self._send_raw(status_code, payload, "text/plain")
+                            else:
+                                self._send(status_code, payload)
+                            return
+                        if state.strict_fence and body.get("fence") != state.fence:
+                            state.renew_cond.notify_all()
+                            self._send(
+                                409,
+                                {
+                                    "code": "fleet_claim_stale_fence",
+                                    "error": f"stale fence {body.get('fence')} != {state.fence}",
+                                },
+                            )
+                            return
+                        state.fence += 1
+                        lease_mins = int(body.get("lease_minutes", 30))
+                        state.expires_ms = int(time.time() * 1000) + lease_mins * 60 * 1000
+                        new_fence = state.fence
+                        new_expires = state.expires_ms
+                        state.successful_renewals += 1
+                        state.renew_cond.notify_all()
+                    self._send(
+                        200,
+                        {
+                            "outcome": "renewed",
+                            "claim": {
+                                "identity": claim_id,
+                                "fence": new_fence,
+                                "expires_ms": new_expires,
                             },
                         },
                     )
@@ -102,14 +182,26 @@ class MockKilnServer:
                 m = re.fullmatch(r"/v1/claims/([^/]+)/release", self.path)
                 if m:
                     claim_id = m.group(1)
-                    state.release_requests.append((claim_id, body))
+                    with state.lock:
+                        state.release_requests.append((claim_id, body))
+                        expected_fence = state.fence
+                        strict = state.strict_fence
+                    if strict and body.get("fence") != expected_fence:
+                        self._send(
+                            409,
+                            {
+                                "code": "fleet_claim_stale_fence",
+                                "error": f"stale release fence {body.get('fence')} != {expected_fence}",
+                            },
+                        )
+                        return
                     self._send(
                         200,
                         {
                             "outcome": "released",
                             "claim": {
                                 "identity": claim_id,
-                                "fence": body.get("fence", state.fence),
+                                "fence": body.get("fence", expected_fence),
                             },
                         },
                     )
@@ -119,22 +211,26 @@ class MockKilnServer:
                     m_cordon = re.fullmatch(r"/v1/machines/([^/]+)/cordon", self.path)
                     if m_cordon:
                         host = m_cordon.group(1)
-                        state.cordon_requests.append((host, body))
-                        if state.cordon_conflict_payload is not None:
-                            self._send(409, state.cordon_conflict_payload)
+                        with state.lock:
+                            state.cordon_requests.append((host, body))
+                            cordon_conflict = state.cordon_conflict_payload
+                        if cordon_conflict is not None:
+                            self._send(409, cordon_conflict)
                             return
                         self._send(200, {"machine": host, "cordon": "Cordoned", "rv": 1})
                         return
                     m_uncordon = re.fullmatch(r"/v1/machines/([^/]+)/uncordon", self.path)
                     if m_uncordon:
                         host = m_uncordon.group(1)
-                        state.uncordon_requests.append(host)
+                        with state.lock:
+                            state.uncordon_requests.append(host)
                         self._send(200, {"machine": host, "cordon": "Active", "rv": 3})
                         return
                     m_status = re.fullmatch(r"/v1/machines/([^/]+)/status", self.path)
                     if m_status:
                         host = m_status.group(1)
-                        state.status_reports.append((host, body))
+                        with state.lock:
+                            state.status_reports.append((host, body))
                         self._send(200, {"report": {"machine": host}, "rv": 2})
                         return
 
@@ -144,6 +240,14 @@ class MockKilnServer:
                 encoded = json.dumps(payload).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def _send_raw(self, status: int, body_text: str, content_type: str) -> None:
+                encoded = body_text.encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(encoded)))
                 self.end_headers()
                 self.wfile.write(encoded)
@@ -961,6 +1065,455 @@ class OnixDeployTests(unittest.TestCase):
                 self.assertIn("deploy-guard confirmation failed", err_fail.getvalue())
                 self.assertEqual(state_fail.uncordon_requests, [])
                 self.assertEqual(len(state_fail.release_requests), 1)
+
+    def test_compute_renew_interval_is_at_most_one_third_lease(self) -> None:
+        self.assertEqual(onix_deploy.compute_renew_interval_seconds(30), 600.0)
+        for lease_minutes in range(onix_deploy.MIN_LEASE_MINUTES, onix_deploy.MAX_LEASE_MINUTES + 1):
+            interval = onix_deploy.compute_renew_interval_seconds(lease_minutes)
+            self.assertGreaterEqual(interval, 1.0)
+            self.assertLessEqual(interval, (lease_minutes * 60.0) / 3.0)
+
+        client = onix_deploy.ClaimsClient("http://127.0.0.1:9")
+        handle = onix_deploy.ClaimHandle(identity="a" * 64, fence=1)
+        renewer = onix_deploy.ClaimRenewer(
+            client,
+            host="britton-desktop",
+            handle=handle,
+            lease_minutes=30,
+            out=io.StringIO(),
+            err=io.StringIO(),
+        )
+        self.assertEqual(renewer.renew_interval_seconds, 600.0)
+        self.assertEqual(renewer.current_handle(), handle)
+
+        with self.assertRaises(ValueError):
+            onix_deploy.ClaimRenewer(
+                client,
+                host="britton-desktop",
+                handle=handle,
+                lease_minutes=30,
+                out=io.StringIO(),
+                err=io.StringIO(),
+                renew_interval_seconds=0.0,
+            )
+        with self.assertRaises(ValueError):
+            onix_deploy.ClaimRenewer(
+                client,
+                host="britton-desktop",
+                handle=handle,
+                lease_minutes=30,
+                out=io.StringIO(),
+                err=io.StringIO(),
+                retry_delay_seconds=-1.0,
+            )
+
+    def test_claims_client_renew_positive_and_negative(self) -> None:
+        state = MockKilnState(
+            strict_fence=True,
+            renew_responses=[
+                # 1st call: scripted 503 JSON
+                (503, {"error": "coordinator restarting"}),
+                # 2nd call: scripted 502 plain text
+                (502, "Bad Gateway"),
+                # 3rd call: scripted 409 stale fence
+                (409, {"code": "fleet_claim_stale_fence", "error": "stale fence"}),
+                # 4th call: scripted 404 unknown claim
+                (404, {"code": "fleet_claim_unknown", "error": "no such fleet claim"}),
+                # 5th call: scripted malformed 200 (missing fence)
+                (200, {"outcome": "renewed", "claim": {"identity": "a" * 64}}),
+            ],
+        )
+        with MockKilnServer(state) as srv:
+            client = onix_deploy.ClaimsClient(srv.url, timeout=2.0)
+            handle = onix_deploy.ClaimHandle(identity=state.identity, fence=42, expires_ms=1000)
+
+            with self.assertRaises(onix_deploy.ClaimTransientError):
+                client.renew(handle, 30)
+            with self.assertRaises(onix_deploy.ClaimTransientError):
+                client.renew(handle, 30)
+            with self.assertRaises(onix_deploy.ClaimConflictError) as ctx_409:
+                client.renew(handle, 30)
+            self.assertNotIsInstance(ctx_409.exception, onix_deploy.ClaimTransientError)
+            with self.assertRaises(onix_deploy.DeployError) as ctx_404:
+                client.renew(handle, 30)
+            self.assertNotIsInstance(ctx_404.exception, onix_deploy.ClaimConflictError)
+            self.assertNotIsInstance(ctx_404.exception, onix_deploy.ClaimTransientError)
+            with self.assertRaises(onix_deploy.DeployError):
+                client.renew(handle, 30)
+
+            # 6th call: default happy path bumps fence 42 -> 43 and returns refreshed expires_ms
+            updated = client.renew(handle, 30)
+            self.assertEqual(updated.identity, state.identity)
+            self.assertEqual(updated.fence, 43)
+            self.assertIsNotNone(updated.expires_ms)
+            self.assertEqual(state.renew_requests[-1], (state.identity, {"fence": 42, "lease_minutes": 30}))
+
+        # Unreachable endpoint raises ClaimTransientError
+        dead_client = onix_deploy.ClaimsClient("http://127.0.0.1:1", timeout=0.5)
+        with self.assertRaises(onix_deploy.ClaimTransientError):
+            dead_client.renew(onix_deploy.ClaimHandle(identity="a" * 64, fence=1), 30)
+
+    def test_background_renewal_bumps_fence_multiple_times_and_releases_latest_fence(self) -> None:
+        state = MockKilnState(strict_fence=True)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+
+            def wait_for_three_renewals() -> None:
+                self.assertTrue(
+                    state.wait_for_successful_renewals(3, timeout=5.0),
+                    "expected at least 3 background claim renewals during build",
+                )
+
+            runner = FakeRunner(on_build=wait_for_three_renewals)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--lease-minutes",
+                    "30",
+                    "--session",
+                    "test-renew-multi",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+                renew_interval_seconds=0.02,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            self.assertGreaterEqual(len(state.renew_requests), 3)
+            # Each renewal sent the monotonically bumped fence
+            expected_fence = 42
+            for req_id, req_body in state.renew_requests:
+                self.assertEqual(req_id, state.identity)
+                self.assertEqual(req_body["fence"], expected_fence)
+                self.assertEqual(req_body["lease_minutes"], 30)
+                expected_fence += 1
+
+            # Final release MUST pass the latest bumped fence (and strict_fence server accepted it)
+            self.assertEqual(len(state.release_requests), 1)
+            rel_id, rel_body = state.release_requests[0]
+            self.assertEqual(rel_id, state.identity)
+            self.assertEqual(rel_body["fence"], state.fence)
+            self.assertGreaterEqual(rel_body["fence"], 45)
+
+            stdout_text = out.getvalue()
+            self.assertIn(f"CLAIMED britton-desktop system (identity={state.identity}, fence=42)", stdout_text)
+            self.assertIn(
+                f"RENEWED britton-desktop system (identity={state.identity}, fence=43, lease_minutes=30)",
+                stdout_text,
+            )
+            self.assertIn(
+                f"RENEWED britton-desktop system (identity={state.identity}, fence=45, lease_minutes=30)",
+                stdout_text,
+            )
+            self.assertIn(
+                f"RELEASED britton-desktop system (identity={state.identity}, fence={state.fence})",
+                stdout_text,
+            )
+
+    def test_background_renewal_transient_5xx_and_transport_error_retries_then_succeeds(self) -> None:
+        state = MockKilnState(
+            strict_fence=True,
+            renew_responses=[
+                (503, {"error": "temporary overload"}),
+                "drop",
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+
+            def wait_for_recovery() -> None:
+                self.assertTrue(
+                    state.wait_for_successful_renewals(1, timeout=5.0),
+                    "expected renewer to retry transient 503 + transport drop and succeed",
+                )
+
+            runner = FakeRunner(on_build=wait_for_recovery)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+                renew_interval_seconds=0.04,
+                renew_retry_seconds=0.015,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            # At least 2 failed attempts + 1 successful renewal
+            self.assertGreaterEqual(len(state.renew_requests), 3)
+            self.assertEqual(len(state.release_requests), 1)
+            self.assertEqual(state.release_requests[0][1]["fence"], state.fence)
+            self.assertGreaterEqual(state.fence, 43)
+            self.assertIn("WARNING: transient claim renewal failure", err.getvalue())
+            self.assertIn(
+                f"RENEWED britton-desktop system (identity={state.identity}, fence=43, lease_minutes=30)",
+                out.getvalue(),
+            )
+
+    def test_background_renewal_transient_retries_stop_when_lease_expires(self) -> None:
+        state = MockKilnState(
+            renew_responses=[
+                (503, {"error": "down 1"}),
+                (503, {"error": "down 2"}),
+                (503, {"error": "down 3"}),
+            ]
+        )
+
+        class StepClock:
+            def __init__(self) -> None:
+                self._times = iter([100.0, 105.0, 110.0, 115.0, 131.0, 131.0])
+                self._last = 131.0
+
+            def __call__(self) -> float:
+                try:
+                    self._last = next(self._times)
+                except StopIteration:
+                    pass
+                return self._last
+
+        with MockKilnServer(state) as srv:
+            client = onix_deploy.ClaimsClient(srv.url, timeout=2.0)
+            out, err = io.StringIO(), io.StringIO()
+            renewer = onix_deploy.ClaimRenewer(
+                client,
+                host="britton-desktop",
+                handle=onix_deploy.ClaimHandle(identity=state.identity, fence=42),
+                lease_minutes=1,
+                out=out,
+                err=err,
+                renew_interval_seconds=0.01,
+                retry_delay_seconds=0.01,
+                lease_duration_seconds=30.0,
+                clock=StepClock(),
+            )
+            renewer.start()
+            deadline = time.monotonic() + 5.0
+            while renewer.is_alive and time.monotonic() < deadline:
+                time.sleep(0.01)
+            renewer.stop()
+            self.assertFalse(renewer.is_alive)
+            self.assertEqual(renewer.stopped_reason, "expired")
+            self.assertEqual(len(state.renew_requests), 2)
+            self.assertIn("lease expired while Kiln unreachable", err.getvalue())
+
+    def test_background_renewal_fatal_409_stops_cleanly_without_crashing(self) -> None:
+        state = MockKilnState(
+            renew_responses=[
+                (409, {"code": "fleet_claim_stale_fence", "error": "claim expired or fence stale"}),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+
+            def wait_after_conflict() -> None:
+                self.assertTrue(state.wait_for_renew_attempts(1, timeout=5.0))
+                # Wait several renew intervals to prove the renewer stopped and does not loop
+                time.sleep(0.08)
+
+            runner = FakeRunner(on_build=wait_after_conflict)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+                renew_interval_seconds=0.015,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            self.assertEqual(len(state.renew_requests), 1)
+            self.assertIn("WARNING: claim renewal conflict", err.getvalue())
+            self.assertIn("stopping renewer", err.getvalue())
+            # Release still attempted cleanly in finally with original fence
+            self.assertEqual(len(state.release_requests), 1)
+            self.assertEqual(state.release_requests[0][1]["fence"], 42)
+
+        # Direct ClaimRenewer check for stopped_reason == "conflict"
+        state2 = MockKilnState(
+            renew_responses=[(409, {"code": "fleet_claim_expired", "error": "claim expired"})]
+        )
+        with MockKilnServer(state2) as srv2:
+            out2, err2 = io.StringIO(), io.StringIO()
+            renewer = onix_deploy.ClaimRenewer(
+                onix_deploy.ClaimsClient(srv2.url, timeout=2.0),
+                host="britton-desktop",
+                handle=onix_deploy.ClaimHandle(identity=state2.identity, fence=42),
+                lease_minutes=30,
+                out=out2,
+                err=err2,
+                renew_interval_seconds=0.01,
+            )
+            renewer.start()
+            self.assertTrue(state2.wait_for_renew_attempts(1, timeout=5.0))
+            deadline = time.monotonic() + 5.0
+            while renewer.is_alive and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(renewer.is_alive)
+            self.assertEqual(renewer.stopped_reason, "conflict")
+            renewer.stop()
+
+    def test_signal_abort_stops_renewer_and_releases_latest_bumped_fence(self) -> None:
+        state = MockKilnState(strict_fence=True)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+
+            def renew_then_sigterm() -> None:
+                self.assertTrue(
+                    state.wait_for_successful_renewals(2, timeout=5.0),
+                    "expected 2 renewals before SIGTERM",
+                )
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            runner = FakeRunner(on_build=renew_then_sigterm)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--osc7501",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=True,
+                renew_interval_seconds=0.02,
+            )
+            self.assertEqual(rc, 128 + signal.SIGTERM)
+            self.assertEqual(len(state.release_requests), 1)
+            self.assertEqual(state.release_requests[0][1]["fence"], state.fence)
+            self.assertGreaterEqual(state.fence, 44)
+            renew_count_after_exit = len(state.renew_requests)
+            # Confirm no lingering renewer thread fires after main() returns
+            time.sleep(0.06)
+            self.assertEqual(len(state.renew_requests), renew_count_after_exit)
+
+    def test_deploy_failure_after_renewal_releases_latest_bumped_fence(self) -> None:
+        state = MockKilnState(strict_fence=True)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+
+            def wait_for_two_renewals() -> None:
+                self.assertTrue(state.wait_for_successful_renewals(2, timeout=5.0))
+
+            runner = FakeRunner(build_rc=2, on_build=wait_for_two_renewals)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+                renew_interval_seconds=0.02,
+            )
+            self.assertEqual(rc, 2)
+            self.assertEqual(len(state.release_requests), 1)
+            self.assertEqual(state.release_requests[0][1]["fence"], state.fence)
+            self.assertGreaterEqual(state.fence, 44)
+
+    def test_renewer_stop_terminates_immediately_and_has_zero_race_with_inflight_renew(self) -> None:
+        # 1. Idle stop on a long (600s) interval must terminate immediately.
+        state_idle = MockKilnState()
+        with MockKilnServer(state_idle) as srv_idle:
+            renewer_idle = onix_deploy.ClaimRenewer(
+                onix_deploy.ClaimsClient(srv_idle.url, timeout=2.0),
+                host="britton-desktop",
+                handle=onix_deploy.ClaimHandle(identity=state_idle.identity, fence=42),
+                lease_minutes=30,
+                out=io.StringIO(),
+                err=io.StringIO(),
+                renew_interval_seconds=600.0,
+            )
+            renewer_idle.start()
+            t0 = time.monotonic()
+            renewer_idle.stop()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.5)
+            self.assertFalse(renewer_idle.is_alive)
+            self.assertEqual(renewer_idle.stopped_reason, "stopped")
+            self.assertEqual(len(state_idle.renew_requests), 0)
+
+        # 2. In-flight renew race test: stop() must wait for the in-flight renew to update
+        # current_handle() BEFORE returning so release() always observes the bumped fence.
+        in_flight = threading.Event()
+        allow_finish = threading.Event()
+
+        def hook(_claim_id: str, _body: dict) -> None:
+            in_flight.set()
+            allow_finish.wait(timeout=5.0)
+
+        state_race = MockKilnState(strict_fence=True, renew_hook=hook)
+        with MockKilnServer(state_race) as srv_race:
+            client = onix_deploy.ClaimsClient(srv_race.url, timeout=5.0)
+            renewer = onix_deploy.ClaimRenewer(
+                client,
+                host="britton-desktop",
+                handle=onix_deploy.ClaimHandle(identity=state_race.identity, fence=42),
+                lease_minutes=30,
+                out=io.StringIO(),
+                err=io.StringIO(),
+                renew_interval_seconds=0.01,
+            )
+            renewer.start()
+            self.assertTrue(in_flight.wait(timeout=5.0), "renew request did not enter server")
+
+            def release_server_soon() -> None:
+                time.sleep(0.05)
+                allow_finish.set()
+
+            releaser = threading.Thread(target=release_server_soon, daemon=True)
+            releaser.start()
+            renewer.stop()
+            releaser.join(timeout=2.0)
+
+            self.assertFalse(renewer.is_alive)
+            latest = renewer.current_handle()
+            self.assertEqual(latest.fence, 43)
+            # Releasing with latest handle succeeds under strict_fence=True
+            client.release(latest, "zero-race release")
+            self.assertEqual(len(state_race.release_requests), 1)
+            self.assertEqual(state_race.release_requests[0][1]["fence"], 43)
 
 
 if __name__ == "__main__":

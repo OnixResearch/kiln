@@ -1344,5 +1344,95 @@ fn control_plane_cli_subcommands_round_trip() -> TestResult {
         &server,
     ])?;
     assert_eq!(bad_machine.status.code(), Some(2));
+
+    // Batch session renewal via CLI (`kiln-fleet renew-session`).
+    let acquired = kiln_fleet(&[
+        "claim",
+        "--scope",
+        "OnixResearch/kiln crates/kiln-fleet",
+        "--tool",
+        "codex",
+        "--session",
+        "cli-renew-sess",
+        "--purpose",
+        "cli batch renew test",
+        "--lease-minutes",
+        "15",
+        "--server",
+        &server,
+    ])?;
+    assert_eq!(
+        acquired.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&acquired.stderr)
+    );
+    let acq_json = json(&acquired.stdout)?;
+    assert_eq!(
+        acq_json.get("next_renew_after_ms").and_then(Value::as_u64),
+        Some(300_000)
+    );
+    let orig_fence = acq_json
+        .pointer("/claim/fence")
+        .and_then(Value::as_u64)
+        .ok_or("missing claim fence")?;
+    let orig_expires = acq_json
+        .pointer("/claim/expires_ms")
+        .and_then(Value::as_u64)
+        .ok_or("missing claim expires_ms")?;
+
+    let batch = kiln_fleet(&[
+        "renew-session",
+        "--session",
+        "cli-renew-sess",
+        "--tool",
+        "codex",
+        "--lease-minutes",
+        "30",
+        "--server",
+        &server,
+    ])?;
+    assert_eq!(
+        batch.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&batch.stderr)
+    );
+    let batch_json = json(&batch.stdout)?;
+    let renewed = batch_json
+        .get("renewed")
+        .and_then(Value::as_array)
+        .ok_or("missing renewed array")?;
+    assert_eq!(renewed.len(), 1);
+    assert_eq!(
+        renewed
+            .first()
+            .and_then(|entry| entry.get("previous_fence"))
+            .and_then(Value::as_u64),
+        Some(orig_fence)
+    );
+    assert!(
+        renewed
+            .first()
+            .and_then(|entry| entry.get("fence"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            >= orig_fence
+    );
+    assert!(
+        renewed
+            .first()
+            .and_then(|entry| entry.get("expires_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > orig_expires
+    );
+    assert_eq!(
+        renewed
+            .first()
+            .and_then(|entry| entry.get("next_renew_after_ms"))
+            .and_then(Value::as_u64),
+        Some(600_000)
+    );
     Ok(())
 }

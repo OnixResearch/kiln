@@ -24,6 +24,7 @@ pub mod placement;
 pub mod prompt;
 pub mod reconciler;
 pub mod remediation;
+pub mod renewal;
 pub mod routes;
 pub mod rpc_registry;
 pub mod scheduling;

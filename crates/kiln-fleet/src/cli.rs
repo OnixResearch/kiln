@@ -26,6 +26,7 @@ pub const USAGE: &str = "usage:
   kiln-fleet claim --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N]
   kiln-fleet hold --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N] [--server URL] -- <command> [args...]
   kiln-fleet renew --claim ID --fence N [--lease-minutes N]
+  kiln-fleet renew-session --session S [--tool T] [--lease-minutes N] [--server URL]
   kiln-fleet release --claim ID --fence N [--note TEXT]
   kiln-fleet claims | work | attempts | decisions | snapshot | drift | budgets | finalizers | reconcile-plan | tokens | approvals
   kiln-fleet id-token --audience AUD --repo OWNER/REPO --rev REV --branch BRANCH --candidate ID [--format oidc_jwt|ucan] [--ttl SECS] [--actor NAME] [--fence N] [--attempt ID] [--pr] [--cap WITH=CAN]... [--server URL]
@@ -35,8 +36,8 @@ pub const USAGE: &str = "usage:
   kiln-fleet remediate-plan --repo OWNER/REPO --branch BRANCH --rev REV --candidate ID --summary TEXT [--attr NIX_ATTR] [--drv DRV_PATH] [--host HOST --failed-check NAME] [--gate NAME] [--log-tail TEXT] [--server URL]
   kiln-fleet remediate-apply --repo OWNER/REPO --branch BRANCH --rev REV --candidate ID --summary TEXT [--attr NIX_ATTR] [--drv DRV_PATH] [--host HOST --failed-check NAME] [--gate NAME] [--log-tail TEXT] [--server URL]
   kiln-fleet config-reload [--from-disk] [--slot MACHINE=MAX_SLOTS]... [--autonomous-reconcile true|false] [--auto-remediate true|false] [--tick-ms MS] [--audience AUD]... [--server URL]
-  kiln-fleet scale-plan --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--server URL]
-  kiln-fleet scale-apply --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--server URL]
+  kiln-fleet scale-plan --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|slurm|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--server URL]
+  kiln-fleet scale-apply --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|slurm|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--server URL]
   kiln-fleet status [--format json|waybar|tmux] [--server URL]
   kiln-fleet watch [--interval SECONDS] [--iterations N] [--server URL]
   kiln-fleet events [--since RV] [--wait-ms MS] [--server URL]
@@ -112,6 +113,19 @@ pub fn main_with(arguments: &[String]) -> i32 {
             insert_number(&mut body, &flags, "--lease-minutes", "lease_minutes")?;
             let path = format!("/v1/claims/{}/renew", identity(&flags, "--claim")?);
             call(&flags, "POST", path, Some(body))
+        }),
+        "renew-session" => flags(
+            rest,
+            &["--session"],
+            &["--tool", "--lease-minutes", "--server"],
+        )
+        .and_then(|flags| {
+            let mut body = json!({ "session": required(&flags, "--session")? });
+            if let (Some(tool), Some(object)) = (flags.get("--tool"), body.as_object_mut()) {
+                object.insert("tool".into(), json!(tool));
+            }
+            insert_number(&mut body, &flags, "--lease-minutes", "lease_minutes")?;
+            call(&flags, "POST", "/v1/claims/renew-session".to_owned(), Some(body))
         }),
         "release" => flags(rest, &["--claim", "--fence"], &["--note", "--server"]).and_then(|flags| {
             let mut body = json!({ "fence": number(&flags, "--fence")? });
@@ -1357,10 +1371,11 @@ fn parse_scale_request(arguments: &[String], path: &str) -> Result<ParsedRequest
     let provider = required(&parsed, "--provider")?;
     if !matches!(
         provider.as_str(),
-        "micro_vm_pool" | "cloud_api" | "bare_metal_wake" | "dry_run"
+        "micro_vm_pool" | "cloud_api" | "bare_metal_wake" | "slurm" | "dry_run"
     ) {
         return Err(Usage(
-            "--provider must be micro_vm_pool, cloud_api, bare_metal_wake, or dry_run".into(),
+            "--provider must be micro_vm_pool, cloud_api, bare_metal_wake, slurm, or dry_run"
+                .into(),
         ));
     }
 

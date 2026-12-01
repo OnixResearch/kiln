@@ -893,6 +893,7 @@ fn mcp_tools_call_the_api() -> TestResult {
             "kiln_claim",
             "kiln_renew",
             "kiln_release",
+            "kiln_renew_session",
             "kiln_work",
             "kiln_attempts",
             "kiln_handoff",
@@ -6402,5 +6403,822 @@ fn multi_user_cas_409_fairness_scoped_work_filters_and_etag_304() -> TestResult 
     assert!(tenants.iter().any(|t| {
         t.get("tenant") == Some(&json!("team-beta")) && t.get("queued_work") == Some(&json!(1))
     }));
+    Ok(())
+}
+
+#[test]
+fn renew_session_renews_multiple_claims_filters_by_tool_and_reports_next_renew_after_ms()
+-> TestResult {
+    let f = fixture()?;
+    let now = 5_000_000;
+
+    // 1. Acquire two claims for (britton-desktop, sess-batch, codex) and one for omp.
+    let c1 = f.service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/claims",
+            Some(json!({
+                "scope": "OnixResearch/kiln crates/kiln-fleet",
+                "tool": "codex",
+                "session": "sess-batch",
+                "purpose": "first slice",
+                "lease_minutes": 15
+            })),
+        ),
+        now,
+    );
+    assert_eq!(c1.status, 201, "{}", c1.body);
+    assert_eq!(c1.body.get("next_renew_after_ms"), Some(&json!(300_000)));
+    let id1 = text(&c1.body, "/claim/identity").to_owned();
+    let fence1 = c1
+        .body
+        .pointer("/claim/fence")
+        .and_then(Value::as_u64)
+        .ok_or("missing fence1")?;
+    let exp1 = c1
+        .body
+        .pointer("/claim/expires_ms")
+        .and_then(Value::as_u64)
+        .ok_or("missing exp1")?;
+
+    let c2 = f.service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/claims",
+            Some(json!({
+                "scope": "OnixResearch/kiln crates/kiln-fleet-core",
+                "tool": "codex",
+                "session": "sess-batch",
+                "purpose": "second slice",
+                "lease_minutes": 15
+            })),
+        ),
+        now,
+    );
+    assert_eq!(c2.status, 201, "{}", c2.body);
+    let id2 = text(&c2.body, "/claim/identity").to_owned();
+    let exp2 = c2
+        .body
+        .pointer("/claim/expires_ms")
+        .and_then(Value::as_u64)
+        .ok_or("missing exp2")?;
+
+    let c3 = f.service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/claims",
+            Some(json!({
+                "scope": "OnixResearch/kiln docs",
+                "tool": "omp",
+                "session": "sess-batch",
+                "purpose": "other tool",
+                "lease_minutes": 15
+            })),
+        ),
+        now,
+    );
+    assert_eq!(c3.status, 201, "{}", c3.body);
+    let id3 = text(&c3.body, "/claim/identity").to_owned();
+    let exp3 = c3
+        .body
+        .pointer("/claim/expires_ms")
+        .and_then(Value::as_u64)
+        .ok_or("missing exp3")?;
+
+    // 2. Single renew also includes next_renew_after_ms and extends expires_ms.
+    let single = f.service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            &format!("/v1/claims/{id1}/renew"),
+            Some(json!({ "fence": fence1, "lease_minutes": 30 })),
+        ),
+        now + 10_000,
+    );
+    assert_eq!(single.status, 200, "{}", single.body);
+    assert_eq!(
+        single.body.get("next_renew_after_ms"),
+        Some(&json!(600_000))
+    );
+    let exp1_after = single
+        .body
+        .pointer("/claim/expires_ms")
+        .and_then(Value::as_u64)
+        .ok_or("missing exp1_after")?;
+    assert!(exp1_after > exp1);
+
+    // 3. Batch renew with tool filter "codex" renews id1 and id2, leaving id3 untouched.
+    let batch_codex = f.service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/claims/renew-session",
+            Some(json!({
+                "session": "sess-batch",
+                "tool": "codex",
+                "lease_minutes": 30
+            })),
+        ),
+        now + 20_000,
+    );
+    assert_eq!(batch_codex.status, 200, "{}", batch_codex.body);
+    let renewed = batch_codex
+        .body
+        .get("renewed")
+        .and_then(Value::as_array)
+        .ok_or("missing renewed array")?;
+    assert_eq!(renewed.len(), 2, "{}", batch_codex.body);
+    for item in renewed {
+        let prev = item
+            .get("previous_fence")
+            .and_then(Value::as_u64)
+            .ok_or("missing previous_fence")?;
+        let next = item
+            .get("fence")
+            .and_then(Value::as_u64)
+            .ok_or("missing fence")?;
+        let expires = item
+            .get("expires_ms")
+            .and_then(Value::as_u64)
+            .ok_or("missing expires_ms")?;
+        assert!(next >= prev, "fence must be preserved or bumped: {item}");
+        assert_eq!(expires, now + 20_000 + 30 * 60_000);
+        assert_eq!(item.get("next_renew_after_ms"), Some(&json!(600_000)));
+    }
+    let state = f.service.store.open_coordinator()?.fleet_state()?;
+    let claim3 = state
+        .claims
+        .claims
+        .values()
+        .find(|c| c.identity.as_str() == id3)
+        .ok_or("missing claim3")?;
+    assert_eq!(
+        claim3.expires_ms, exp3,
+        "omp claim should not have been renewed"
+    );
+    let claim2 = state
+        .claims
+        .claims
+        .values()
+        .find(|c| c.identity.as_str() == id2)
+        .ok_or("missing claim2")?;
+    assert!(claim2.expires_ms > exp2);
+
+    // 4. Empty / unknown session returns 200 with empty renewed list.
+    let empty = f.service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/claims/renew-session",
+            Some(json!({ "session": "nonexistent-session" })),
+        ),
+        now + 30_000,
+    );
+    assert_eq!(empty.status, 200, "{}", empty.body);
+    assert_eq!(
+        empty
+            .body
+            .get("renewed")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+
+    // 5. Negative: empty session string and out-of-range lease_minutes are rejected with 400.
+    let bad_session = f.service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/claims/renew-session",
+            Some(json!({ "session": "   " })),
+        ),
+        now + 30_000,
+    );
+    assert_eq!(bad_session.status, 400, "{}", bad_session.body);
+    let bad_lease = f.service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/claims/renew-session",
+            Some(json!({ "session": "sess-batch", "lease_minutes": 0 })),
+        ),
+        now + 30_000,
+    );
+    assert_eq!(bad_lease.status, 400, "{}", bad_lease.body);
+    Ok(())
+}
+
+#[test]
+fn mcp_auto_renews_claims_in_background_and_substitutes_stale_initial_fence() -> TestResult {
+    let f = fixture()?;
+    let t0: u64 = 20_000_000_000;
+    let fake_clock = FakeHoldClock::new(t0);
+    let mode = Arc::new(std::sync::Mutex::new(ProxyMode::Forward));
+    let (url, recorded, stop_proxy) =
+        spawn_recording_proxy(Arc::clone(&f.service), Arc::clone(&fake_clock.now_ms), mode)?;
+
+    let clock_ref = Arc::clone(&fake_clock.now_ms);
+    let mut mcp = McpServer::new(ApiClient::new(&url)?, Some("codex".to_owned()))
+        .with_heartbeat_interval(std::time::Duration::from_millis(15))
+        .with_clock(Arc::new(move || {
+            clock_ref.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+
+    // 1. Acquire claim via MCP (lease_minutes = 3 -> 180_000 ms, auto-renew due at +60_000 ms).
+    let claim_reply = mcp
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "kiln_claim",
+                    "arguments": {
+                        "scope": "OnixResearch/kiln crates/kiln-fleet",
+                        "purpose": "mcp heartbeat test",
+                        "session": "mcp-hb-sess",
+                        "lease_minutes": 3
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .ok_or("missing kiln_claim reply")?;
+    let claim_outer: Value = serde_json::from_str(&claim_reply)?;
+    assert_eq!(claim_outer.pointer("/result/isError"), Some(&json!(false)));
+    let claim_inner: Value = serde_json::from_str(text(&claim_outer, "/result/content/0/text"))?;
+    let claim_id = text(&claim_inner, "/response/claim/identity").to_owned();
+    let initial_fence = claim_inner
+        .pointer("/response/claim/fence")
+        .and_then(Value::as_u64)
+        .ok_or("missing initial_fence")?;
+    assert_eq!(mcp.tracked_fence(&claim_id), Some(initial_fence));
+
+    // 2. Advance fake clock past 1/3 lease (60_000 ms) so background heartbeat auto-renews!
+    fake_clock
+        .now_ms
+        .store(t0 + 61_000, std::sync::atomic::Ordering::SeqCst);
+    wait_for_recorded(&recorded, |reqs| {
+        reqs.iter()
+            .any(|req| req.method == "POST" && req.path == format!("/v1/claims/{claim_id}/renew"))
+    })?;
+    let state_after_bg = f.service.store.open_coordinator()?.fleet_state()?;
+    let bg_claim = state_after_bg
+        .claims
+        .claims
+        .values()
+        .find(|c| c.identity.as_str() == claim_id)
+        .ok_or("missing claim after bg renew")?;
+    assert_eq!(bg_claim.expires_ms, t0 + 61_000 + 180_000);
+
+    // 3. Call kiln_renew_session via MCP and verify expires_ms extends again!
+    fake_clock
+        .now_ms
+        .store(t0 + 70_000, std::sync::atomic::Ordering::SeqCst);
+    let sess_reply = mcp
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "kiln_renew_session",
+                    "arguments": {
+                        "session": "mcp-hb-sess",
+                        "lease_minutes": 3
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .ok_or("missing kiln_renew_session reply")?;
+    let sess_outer: Value = serde_json::from_str(&sess_reply)?;
+    assert_eq!(sess_outer.pointer("/result/isError"), Some(&json!(false)));
+
+    // 4. Release with OMITTED fence (tracked claim auto-fills latest fence) and succeed 200.
+    let release_reply = mcp
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "kiln_release",
+                    "arguments": {
+                        "claim": claim_id,
+                        "note": "released with omitted fence"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .ok_or("missing kiln_release reply")?;
+    let rel_outer: Value = serde_json::from_str(&release_reply)?;
+    assert_eq!(
+        rel_outer.pointer("/result/isError"),
+        Some(&json!(false)),
+        "{rel_outer}"
+    );
+    let rel_inner: Value = serde_json::from_str(text(&rel_outer, "/result/content/0/text"))?;
+    assert_eq!(rel_inner.get("status"), Some(&json!(200)));
+    assert_eq!(mcp.tracked_fence(&claim_id), None);
+
+    // Drop McpServer before stopping proxy to verify clean background thread shutdown.
+    drop(mcp);
+    stop_proxy.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // 5. Verify stale initial_fence transparent substitution when a coordinator bumps fence
+    //    during background auto-renewal and strictly requires the bumped fence on release.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let mock_claim_id = "a".repeat(64);
+    let mock_claim_id_srv = mock_claim_id.clone();
+    let mock_clock = Arc::new(std::sync::atomic::AtomicU64::new(30_000_000_000));
+    let mock_clock_srv = Arc::clone(&mock_clock);
+    let mock_server = std::thread::spawn(move || -> Result<(), String> {
+        use std::io::Write as _;
+        let mut current_fence: u64 = 100;
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
+            let req = kiln_fleet::http::read_request(&mut stream)
+                .map_err(|err| format!("mock read_request failed: {err:?}"))?;
+            let path = req.path.as_str();
+            let body_val: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let now = mock_clock_srv.load(std::sync::atomic::Ordering::SeqCst);
+            let (status, resp) = if path == "/v1/claims" {
+                (
+                    "201 Created",
+                    json!({
+                        "outcome": "granted",
+                        "claim": {
+                            "identity": mock_claim_id_srv,
+                            "fence": current_fence,
+                            "expires_ms": now + 180_000,
+                        },
+                        "next_renew_after_ms": 60_000,
+                    }),
+                )
+            } else if path.ends_with("/renew") {
+                current_fence += 1;
+                (
+                    "200 OK",
+                    json!({
+                        "outcome": "renewed",
+                        "claim": {
+                            "identity": mock_claim_id_srv,
+                            "fence": current_fence,
+                            "expires_ms": now + 180_000,
+                        },
+                        "next_renew_after_ms": 60_000,
+                    }),
+                )
+            } else if path.ends_with("/release") {
+                if body_val.get("fence").and_then(Value::as_u64) == Some(current_fence) {
+                    ("200 OK", json!({ "outcome": "released" }))
+                } else {
+                    (
+                        "409 Conflict",
+                        json!({ "code": "fleet_claim_stale", "error": "stale fence" }),
+                    )
+                }
+            } else {
+                ("404 Not Found", json!({}))
+            };
+            let encoded = resp.to_string();
+            let http = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{encoded}",
+                encoded.len()
+            );
+            stream
+                .write_all(http.as_bytes())
+                .map_err(|e| e.to_string())?;
+            stream.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    });
+
+    let mock_clock_client = Arc::clone(&mock_clock);
+    let mut mcp_bump = McpServer::new(
+        ApiClient::new(&format!("http://{addr}"))?,
+        Some("codex".to_owned()),
+    )
+    .with_heartbeat_interval(std::time::Duration::from_millis(10))
+    .with_clock(Arc::new(move || {
+        mock_clock_client.load(std::sync::atomic::Ordering::SeqCst)
+    }));
+    let _ = mcp_bump.handle_line(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "kiln_claim",
+                "arguments": {
+                    "scope": "OnixResearch/kiln crates/kiln-fleet",
+                    "purpose": "fence bump substitution",
+                    "session": "mcp-bump-sess",
+                    "lease_minutes": 3
+                }
+            }
+        })
+        .to_string(),
+    );
+    assert_eq!(mcp_bump.tracked_fence(&mock_claim_id), Some(100));
+    mock_clock.store(30_000_061_000, std::sync::atomic::Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while mcp_bump.tracked_fence(&mock_claim_id) != Some(101) {
+        if std::time::Instant::now() >= deadline {
+            return Err("timed out waiting for bumped fence 101".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Pass stale initial_fence (100); MCP must substitute 101 so mock returns 200 (not 409).
+    let bump_rel = mcp_bump
+        .handle_line(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "kiln_release",
+                    "arguments": {
+                        "claim": mock_claim_id,
+                        "fence": 100,
+                        "note": "stale initial_fence substituted"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .ok_or("missing bump release reply")?;
+    let bump_rel_outer: Value = serde_json::from_str(&bump_rel)?;
+    assert_eq!(
+        bump_rel_outer.pointer("/result/isError"),
+        Some(&json!(false)),
+        "{bump_rel_outer}"
+    );
+    drop(mcp_bump);
+    mock_server.join().map_err(|_| "mock server panicked")??;
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ServiceSlurmMock {
+    sinfo_calls: std::sync::atomic::AtomicUsize,
+    next_job_id: std::sync::atomic::AtomicU64,
+    cancelled_ids: std::sync::Mutex<Vec<String>>,
+}
+
+impl kiln_fleet::slurm::SlurmCommandRunner for ServiceSlurmMock {
+    fn run(
+        &self,
+        program: &Path,
+        args: &[String],
+        _current_dir: &Path,
+        _stdin: Option<&[u8]>,
+    ) -> Result<kiln_fleet::slurm::SlurmCommandOutput, String> {
+        let bin = program
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        match bin {
+            "sinfo" => {
+                self.sinfo_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(kiln_fleet::slurm::SlurmCommandOutput {
+                    exit_code: Some(0),
+                    stdout: "gpu-a100*|up|0/2/0/2|0/64/0/64|1-00:00:00|gpu:a100:4\n".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+            "squeue" => Ok(kiln_fleet::slurm::SlurmCommandOutput {
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+            "sbatch" => {
+                let id = self
+                    .next_job_id
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(kiln_fleet::slurm::SlurmCommandOutput {
+                    exit_code: Some(0),
+                    stdout: format!("{id};onix-hpc\n"),
+                    stderr: String::new(),
+                })
+            }
+            "scancel" => {
+                if let Ok(mut guard) = self.cancelled_ids.lock() {
+                    guard.extend(args.iter().cloned());
+                }
+                Ok(kiln_fleet::slurm::SlurmCommandOutput {
+                    exit_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            other => Err(format!("unexpected binary {other}")),
+        }
+    }
+}
+
+#[test]
+fn slurm_endpoints_and_slurm_autoscaler_cover_unconfigured_cached_etag_cas_and_lifecycle()
+-> TestResult {
+    // Part 1: Unconfigured service returns 200 configured=false on status, 501 on submit/detail/cancel.
+    let uncfg = fixture()?;
+    let uncfg_status = uncfg.service.route(
+        "britton-desktop",
+        &request("GET", "/v1/slurm/status", None),
+        1_000,
+    );
+    assert_eq!(uncfg_status.status, 200, "{}", uncfg_status.body);
+    assert_eq!(uncfg_status.body.get("configured"), Some(&json!(false)));
+    assert_eq!(uncfg_status.body.get("enabled"), Some(&json!(false)));
+    let uncfg_etag = uncfg_status
+        .etag
+        .clone()
+        .ok_or("missing slurm status etag")?;
+    let mut cond_req = request("GET", "/v1/slurm/status", None);
+    cond_req.if_none_match = Some(uncfg_etag);
+    let not_mod = uncfg.service.route("britton-desktop", &cond_req, 1_500);
+    assert_eq!(not_mod.status, 304);
+
+    let uncfg_submit = uncfg.service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/slurm/submit",
+            Some(json!({
+                "partition": "gpu-a100",
+                "cpus": 4,
+                "memory_mb": 4096,
+                "gpus": 1,
+                "time_limit_minutes": 30,
+                "command": ["echo", "hi"]
+            })),
+        ),
+        1_500,
+    );
+    assert_eq!(uncfg_submit.status, 501, "{}", uncfg_submit.body);
+    assert_eq!(
+        uncfg_submit.body.get("code"),
+        Some(&json!("slurm_not_configured"))
+    );
+    let uncfg_get = uncfg.service.route(
+        "britton-desktop",
+        &request("GET", "/v1/slurm/jobs/12345", None),
+        1_500,
+    );
+    assert_eq!(uncfg_get.status, 501, "{}", uncfg_get.body);
+    let uncfg_cancel = uncfg.service.route(
+        "britton-desktop",
+        &request("POST", "/v1/slurm/jobs/12345/cancel", Some(json!({}))),
+        1_500,
+    );
+    assert_eq!(uncfg_cancel.status, 501, "{}", uncfg_cancel.body);
+
+    // Part 2: Configured service with mock SlurmCommandRunner.
+    let dir = tempfile::tempdir()?;
+    let slurm_work = dir.path().join("slurm-work");
+    std::fs::create_dir_all(&slurm_work)?;
+    let mut cfg = config(
+        dir.path(),
+        Path::new("/run/current-system/sw/bin/tailscale"),
+    );
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.insert(
+            "slurm".into(),
+            json!({
+                "enabled": true,
+                "cluster": "onix-hpc",
+                "default_partition": "gpu-a100",
+                "allowed_partitions": ["gpu-a100", "cpu"],
+                "account": "research",
+                "sbatch": "/usr/bin/sbatch",
+                "squeue": "/usr/bin/squeue",
+                "scancel": "/usr/bin/scancel",
+                "sacct": "/usr/bin/sacct",
+                "sinfo": "/usr/bin/sinfo",
+                "work_dir": slurm_work,
+                "max_cpus": 32,
+                "max_memory_mb": 65_536,
+                "max_gpus": 4,
+                "max_time_limit_minutes": 1_440,
+                "max_in_flight": 8,
+                "gres_gpu_prefix": "gpu:a100"
+            }),
+        );
+    }
+    write_enrollment(dir.path())?;
+    let parsed_cfg = FleetConfig::from_json(&serde_json::to_vec(&cfg)?)?;
+    let mock = Arc::new(ServiceSlurmMock {
+        sinfo_calls: std::sync::atomic::AtomicUsize::new(0),
+        next_job_id: std::sync::atomic::AtomicU64::new(700),
+        cancelled_ids: std::sync::Mutex::new(Vec::new()),
+    });
+    let service = Service::new(parsed_cfg)?
+        .with_slurm_runner(Arc::clone(&mock) as Arc<dyn kiln_fleet::slurm::SlurmCommandRunner>);
+
+    // Cached status + ETag / 304 Not Modified.
+    let s1 = service.route(
+        "britton-desktop",
+        &request("GET", "/v1/slurm/status", None),
+        10_000,
+    );
+    assert_eq!(s1.status, 200, "{}", s1.body);
+    assert_eq!(s1.body.get("configured"), Some(&json!(true)));
+    assert_eq!(s1.body.get("enabled"), Some(&json!(true)));
+    assert_eq!(
+        mock.sinfo_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let etag1 = s1.etag.clone().ok_or("missing configured slurm etag")?;
+    let mut s2_req = request("GET", "/v1/slurm/status", None);
+    s2_req.if_none_match = Some(etag1);
+    let s2 = service.route("britton-desktop", &s2_req, 12_000);
+    assert_eq!(s2.status, 304);
+    assert_eq!(
+        mock.sinfo_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // CAS mismatch returns 409 before sbatch runs.
+    let cas_fail = service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/slurm/submit",
+            Some(json!({
+                "partition": "gpu-a100",
+                "cpus": 4,
+                "memory_mb": 4096,
+                "gpus": 1,
+                "time_limit_minutes": 30,
+                "command": ["echo", "cas"],
+                "expected_rv": 999_999
+            })),
+        ),
+        12_500,
+    );
+    assert_eq!(cas_fail.status, 409, "{}", cas_fail.body);
+    assert_eq!(
+        cas_fail.body.get("code"),
+        Some(&json!("fleet_cas_conflict"))
+    );
+
+    // Out-of-bounds submit fails closed with 400.
+    let oob = service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/slurm/submit",
+            Some(json!({
+                "partition": "gpu-a100",
+                "cpus": 999,
+                "memory_mb": 4096,
+                "gpus": 1,
+                "time_limit_minutes": 30,
+                "command": ["echo", "too-many-cpus"]
+            })),
+        ),
+        12_600,
+    );
+    assert_eq!(oob.status, 400, "{}", oob.body);
+
+    // Valid submit returns 201 with BLAKE3 correlation_id and slurm:<id> external_ref.
+    let submitted = service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/slurm/submit",
+            Some(json!({
+                "partition": "gpu-a100",
+                "cpus": 4,
+                "memory_mb": 8192,
+                "gpus": 2,
+                "time_limit_minutes": 60,
+                "command": ["nix", "build"],
+                "tenant": "alice@onix.dev",
+                "job_label": "train-run-1"
+            })),
+        ),
+        13_000,
+    );
+    assert_eq!(submitted.status, 201, "{}", submitted.body);
+    let corr_id = text(&submitted.body, "/correlation_id").to_owned();
+    assert_eq!(corr_id.len(), 64);
+    assert_eq!(text(&submitted.body, "/external_ref"), "slurm:700");
+
+    // Job detail returns bounded stdout tail and 404 on unknown job.
+    std::fs::write(
+        slurm_work.join(format!("kiln-{corr_id}.out")),
+        "step 1 ok\n",
+    )?;
+    let detail = service.route(
+        "britton-desktop",
+        &request("GET", &format!("/v1/slurm/jobs/{corr_id}"), None),
+        13_500,
+    );
+    assert_eq!(detail.status, 200, "{}", detail.body);
+    assert_eq!(detail.body.get("stdout_tail"), Some(&json!("step 1 ok\n")));
+    let missing = service.route(
+        "britton-desktop",
+        &request("GET", "/v1/slurm/jobs/missing-job-id", None),
+        13_500,
+    );
+    assert_eq!(missing.status, 404, "{}", missing.body);
+
+    // Cancel job by correlation_id returns 200 and invokes scancel 700.
+    let cancelled = service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            &format!("/v1/slurm/jobs/{corr_id}/cancel"),
+            Some(json!({ "reason": "operator stop" })),
+        ),
+        14_000,
+    );
+    assert_eq!(cancelled.status, 200, "{}", cancelled.body);
+    assert_eq!(text(&cancelled.body, "/phase"), "cancelled");
+
+    // Compute scale apply with provider="slurm" scales up and down cleanly.
+    let scale_up = service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/compute/scale/apply",
+            Some(json!({
+                "spec": {
+                    "pool_id": "hpc-workers",
+                    "provider": "slurm",
+                    "min_workers": 0,
+                    "max_workers": 4,
+                    "target_queue_per_worker": 2,
+                    "scale_up_cooldown_ms": 30_000,
+                    "scale_down_cooldown_ms": 60_000,
+                    "max_scale_step": 4,
+                    "unit_cost_cents_per_hour": 100,
+                    "max_hourly_budget_cents": 1_000
+                },
+                "observation": {
+                    "queue_depth": 4,
+                    "active_workers": 0,
+                    "idle_workers": 0,
+                    "pressure_permille": 600
+                }
+            })),
+        ),
+        50_000,
+    );
+    assert_eq!(scale_up.status, 200, "{}", scale_up.body);
+    assert_eq!(
+        scale_up
+            .body
+            .pointer("/report/provisioned")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2)
+    );
+    let scale_down = service.route(
+        "britton-desktop",
+        &request(
+            "POST",
+            "/v1/compute/scale/apply",
+            Some(json!({
+                "spec": {
+                    "pool_id": "hpc-workers",
+                    "provider": "slurm",
+                    "min_workers": 0,
+                    "max_workers": 4,
+                    "target_queue_per_worker": 2,
+                    "scale_up_cooldown_ms": 30_000,
+                    "scale_down_cooldown_ms": 60_000,
+                    "max_scale_step": 4,
+                    "unit_cost_cents_per_hour": 100,
+                    "max_hourly_budget_cents": 1_000
+                },
+                "observation": {
+                    "queue_depth": 0,
+                    "active_workers": 1,
+                    "idle_workers": 1,
+                    "pressure_permille": 100,
+                    "last_scale_ms": 50_000
+                }
+            })),
+        ),
+        150_000,
+    );
+    assert_eq!(scale_down.status, 200, "{}", scale_down.body);
+    assert_eq!(
+        scale_down
+            .body
+            .pointer("/report/retired")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
     Ok(())
 }

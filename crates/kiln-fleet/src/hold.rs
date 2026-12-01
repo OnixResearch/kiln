@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use kiln_fleet_core::renewal::{RenewalAction, RenewalSchedule};
 use serde_json::{Value, json};
 
 use crate::client::ApiClient;
@@ -29,9 +30,9 @@ pub const DEFAULT_HOLD_LEASE_MINUTES: u64 = 15;
 pub const MIN_HOLD_LEASE_MINUTES: u64 = 1;
 pub const MAX_HOLD_LEASE_MINUTES: u64 = 24 * 60;
 pub const MS_PER_MINUTE: u64 = 60_000;
-pub const RENEW_DIVISOR: u64 = 3;
+pub const RENEW_DIVISOR: u64 = kiln_fleet_core::renewal::RENEW_DIVISOR;
 pub const POLL_INTERVAL_MS: u64 = 50;
-pub const UNREACHABLE_RETRY_MS: u64 = 5_000;
+pub const UNREACHABLE_RETRY_MS: u64 = kiln_fleet_core::renewal::UNREACHABLE_RETRY_MS;
 pub const STOP_GRACE_MS: u64 = 2_000;
 pub const EXIT_REFUSED: i32 = 1;
 pub const EXIT_SIGINT: i32 = 130;
@@ -155,7 +156,7 @@ pub fn run_with(
     });
     let acquire_now = clock.now_ms();
     let lease_ms = spec.lease_minutes.saturating_mul(MS_PER_MINUTE);
-    let (claim_id, mut fence, mut lease_deadline_ms) =
+    let (claim_id, initial_fence, initial_expires_ms) =
         match client.request("POST", "/v1/claims", Some(&acquire_body)) {
             Ok((201, value)) if value.get("outcome").and_then(Value::as_str) == Some("granted") => {
                 let Some(claim_id) = value
@@ -195,10 +196,17 @@ pub fn run_with(
             }
         };
     let acquire_after = clock.now_ms();
+    let mut schedule = RenewalSchedule::new(
+        acquire_now,
+        acquire_after,
+        lease_ms,
+        initial_expires_ms,
+        initial_fence,
+    );
 
     if let Some((sig_name, exit_code)) = check_signal(signals) {
         let note = format!("signal {sig_name}");
-        release_claim(client, &claim_id, fence, &note);
+        release_claim(client, &claim_id, schedule.fence, &note);
         return exit_code;
     }
 
@@ -218,29 +226,23 @@ pub fn run_with(
         Ok(child) => child,
         Err(error) => {
             write_stderr(&json!({ "error": format!("cannot start {program}: {error}") }));
-            release_claim(client, &claim_id, fence, "spawn failed");
+            release_claim(client, &claim_id, schedule.fence, "spawn failed");
             return EXIT_REFUSED;
         }
     };
-
-    let renew_interval_ms = (lease_ms / RENEW_DIVISOR).max(1);
-    let mut next_renew_ms = acquire_after
-        .saturating_add(renew_interval_ms)
-        .min(acquire_now.saturating_add(lease_ms.saturating_sub(renew_interval_ms)))
-        .min(lease_deadline_ms);
 
     loop {
         if let Some((sig_name, exit_code)) = check_signal(signals) {
             terminate_child(&mut child);
             let note = format!("signal {sig_name}");
-            release_claim(client, &claim_id, fence, &note);
+            release_claim(client, &claim_id, schedule.fence, &note);
             return exit_code;
         }
 
         match child.try_wait() {
             Ok(Some(status)) => {
                 let (exit_code, note) = exit_outcome(status);
-                release_claim(client, &claim_id, fence, &note);
+                release_claim(client, &claim_id, schedule.fence, &note);
                 return exit_code;
             }
             Ok(None) => {}
@@ -249,44 +251,43 @@ pub fn run_with(
                     "hold.wait_failed",
                     json!({ "claim": claim_id, "error": error.to_string() }),
                 );
-                release_claim(client, &claim_id, fence, "wait failed");
+                release_claim(client, &claim_id, schedule.fence, "wait failed");
                 return EXIT_REFUSED;
             }
         }
 
         let now = clock.now_ms();
-        if now >= next_renew_ms {
+        if schedule.should_renew(now) {
             let path = format!("/v1/claims/{claim_id}/renew");
             let body = json!({
-                "fence": fence,
+                "fence": schedule.fence,
                 "lease_minutes": spec.lease_minutes,
             });
             let response = client.request("POST", &path, Some(&body));
             let now_after = clock.now_ms();
             match response {
                 Ok((status, value)) if (200..300).contains(&status) => {
-                    if let Some(new_fence) = value.pointer("/claim/fence").and_then(Value::as_u64) {
-                        fence = new_fence;
-                    }
+                    let new_fence = value
+                        .pointer("/claim/fence")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(schedule.fence);
                     let local_deadline_ms = now.saturating_add(lease_ms);
-                    lease_deadline_ms = value
+                    let new_expires_ms = value
                         .pointer("/claim/expires_ms")
                         .and_then(Value::as_u64)
                         .map_or(local_deadline_ms, |server_expires| {
                             server_expires.min(local_deadline_ms)
                         });
-                    next_renew_ms = now_after
-                        .saturating_add(renew_interval_ms)
-                        .min(now.saturating_add(lease_ms.saturating_sub(renew_interval_ms)))
-                        .min(lease_deadline_ms);
+                    schedule.record_renewed(now, now_after, new_fence, new_expires_ms);
                 }
                 Ok((status, value)) if (400..500).contains(&status) => {
+                    let _ = schedule.record_fatal_conflict();
                     write_stderr(&json!({ "status": status, "response": value }));
                     terminate_child(&mut child);
                     return EXIT_REFUSED;
                 }
-                Ok((status, value)) => {
-                    if now_after >= lease_deadline_ms {
+                Ok((status, value)) => match schedule.record_transient_error(now_after) {
+                    RenewalAction::Expired | RenewalAction::Stopped => {
                         log::warn(
                             "hold.renew_expired_unreachable",
                             json!({ "claim": claim_id, "status": status, "response": value }),
@@ -295,16 +296,15 @@ pub fn run_with(
                         terminate_child(&mut child);
                         return EXIT_REFUSED;
                     }
-                    log::warn(
-                        "hold.renew_unreachable",
-                        json!({ "claim": claim_id, "status": status, "expires_ms": lease_deadline_ms }),
-                    );
-                    next_renew_ms = now_after
-                        .saturating_add(UNREACHABLE_RETRY_MS.min(renew_interval_ms))
-                        .min(lease_deadline_ms);
-                }
-                Err(error) => {
-                    if now_after >= lease_deadline_ms {
+                    RenewalAction::WaitUntilMs(_) | RenewalAction::RetryAfterMs(_) => {
+                        log::warn(
+                            "hold.renew_unreachable",
+                            json!({ "claim": claim_id, "status": status, "expires_ms": schedule.expires_ms }),
+                        );
+                    }
+                },
+                Err(error) => match schedule.record_transient_error(now_after) {
+                    RenewalAction::Expired | RenewalAction::Stopped => {
                         log::warn(
                             "hold.renew_expired_unreachable",
                             json!({ "claim": claim_id, "error": error }),
@@ -313,18 +313,17 @@ pub fn run_with(
                         terminate_child(&mut child);
                         return EXIT_REFUSED;
                     }
-                    log::warn(
-                        "hold.renew_unreachable",
-                        json!({ "claim": claim_id, "error": error, "expires_ms": lease_deadline_ms }),
-                    );
-                    next_renew_ms = now_after
-                        .saturating_add(UNREACHABLE_RETRY_MS.min(renew_interval_ms))
-                        .min(lease_deadline_ms);
-                }
+                    RenewalAction::WaitUntilMs(_) | RenewalAction::RetryAfterMs(_) => {
+                        log::warn(
+                            "hold.renew_unreachable",
+                            json!({ "claim": claim_id, "error": error, "expires_ms": schedule.expires_ms }),
+                        );
+                    }
+                },
             }
         }
 
-        let remaining = next_renew_ms.saturating_sub(clock.now_ms());
+        let remaining = schedule.time_until_next_renew_ms(clock.now_ms());
         let sleep_for = POLL_INTERVAL_MS.min(remaining.max(1));
         clock.sleep_ms(sleep_for);
     }

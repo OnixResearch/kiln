@@ -7,7 +7,7 @@ use crate::implementation::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
 #[test]
 fn registry_validates_cleanly() {
     assert_eq!(validate_rpc_registry(FLEET_RPC_REGISTRY), Ok(()));
-    assert_eq!(FLEET_RPC_REGISTRY.len(), 106);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 111);
     assert_eq!(FLEET_RPC_REGISTRY.len(), crate::routes::FleetRpcId::COUNT);
     for (route, spec) in crate::routes::FleetRpcId::ALL
         .iter()
@@ -42,6 +42,18 @@ fn lookup_rpc_matches_exact_and_parameterized_routes() {
     assert_eq!(
         lookup_rpc(HttpMethod::Post, "/v1/claims/abc/widen").map(|spec| spec.id),
         Some("fleet.claims.widen")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/claims/renew-session").map(|spec| spec.id),
+        Some("fleet.claims.renew_session")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/claims/renew-session").map(|spec| spec.access),
+        Some(AccessTier::PeerWrite)
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/claims/renew-session").map(|spec| spec.web_proxy),
+        Some(WebProxyPolicy::ExactPath)
     );
     assert_eq!(
         lookup_rpc(
@@ -243,6 +255,22 @@ fn lookup_rpc_matches_exact_and_parameterized_routes() {
         lookup_rpc(HttpMethod::Get, "/v1/fairness").map(|spec| spec.id),
         Some("fleet.fairness.status")
     );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/slurm/status").map(|spec| spec.id),
+        Some("fleet.slurm.status")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/slurm/submit").map(|spec| spec.id),
+        Some("fleet.slurm.submit")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/slurm/jobs/job-42").map(|spec| spec.id),
+        Some("fleet.slurm.jobs.get")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/slurm/jobs/job-42/cancel").map(|spec| spec.id),
+        Some("fleet.slurm.jobs.cancel")
+    );
 }
 
 #[test]
@@ -264,6 +292,7 @@ fn lookup_mcp_tool_resolves_registered_tools() {
         ("kiln_remediate_apply", "fleet.remediate.apply"),
         ("kiln_scale_plan", "fleet.compute.scale_plan"),
         ("kiln_scale_apply", "fleet.compute.scale_apply"),
+        ("kiln_renew_session", "fleet.claims.renew_session"),
     ] {
         assert_eq!(
             lookup_mcp_tool(tool).map(|spec| spec.id),
@@ -312,20 +341,8 @@ fn registry_matches_authority_entry_points_fleet_api() {
                 spec.authority_route, spec.access, entry.class
             );
         } else {
-            assert!(
-                matches!(
-                    spec.authority_route,
-                    "GET /v1/reconcile/plan"
-                        | "GET /v1/whoami"
-                        | "GET /v1/windows"
-                        | "GET /v1/machines/{name}/windows/{pane}/control"
-                        | "POST /v1/machines/{name}/windows/{pane}/control/acquire"
-                        | "POST /v1/machines/{name}/windows/{pane}/control/release"
-                        | "GET /v1/machines/{name}/windows/{pane}/stream"
-                        | "GET /v1/presence"
-                        | "POST /v1/presence"
-                        | "GET /v1/fairness"
-                ),
+            assert_eq!(
+                spec.authority_route, "GET /v1/reconcile/plan",
                 "missing ENTRY_POINTS row for `{}`",
                 spec.authority_route
             );
@@ -461,6 +478,30 @@ fn web_proxy_admission_matches_policy() {
     assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/presence"));
     assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/presence"));
     assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/fairness"));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/claims/renew-session"
+    ));
+    assert!(!is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/claims/renew-session"
+    ));
+    assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/slurm/status"));
+    assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/slurm/submit"));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/slurm/jobs/job-42"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/slurm/jobs/job-42/cancel"
+    ));
+    assert!(!is_web_proxy_admitted(HttpMethod::Post, "/v1/slurm/status"));
+    assert!(!is_web_proxy_admitted(HttpMethod::Get, "/v1/slurm/submit"));
+    assert!(!is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/slurm/jobs/job-42/cancel"
+    ));
     assert!(!is_web_proxy_admitted(
         HttpMethod::Get,
         "/v1/machines/%2e%2e/cordon"
@@ -549,6 +590,21 @@ fn validate_rpc_registry_rejects_invalid_entries() {
 #[test]
 fn lookup_rpc_rejects_wrong_method_traversal_and_unknown_paths() {
     assert_eq!(lookup_rpc(HttpMethod::Post, "/v1/snapshot"), None);
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/claims/renew-session"),
+        None
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/claims/renew-session/extra"),
+        None
+    );
+    assert_eq!(lookup_rpc(HttpMethod::Post, "/v1/slurm/status"), None);
+    assert_eq!(lookup_rpc(HttpMethod::Get, "/v1/slurm/submit"), None);
+    assert_eq!(lookup_rpc(HttpMethod::Post, "/v1/slurm/jobs/job-42"), None);
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/slurm/jobs/job-42/cancel"),
+        None
+    );
     assert_eq!(
         lookup_rpc(HttpMethod::Get, "/v1/machines/aspen3/cordon"),
         None

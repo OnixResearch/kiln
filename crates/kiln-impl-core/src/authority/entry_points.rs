@@ -522,6 +522,11 @@ pub const ENTRY_POINTS: &[EntryPoint] = &[
     observe(FLEET_API, "GET /v1/presence"),
     operator(FLEET_API, "POST /v1/presence"),
     observe(FLEET_API, "GET /v1/fairness"),
+    operator(FLEET_API, "POST /v1/claims/renew-session"),
+    observe(FLEET_API, "GET /v1/slurm/status"),
+    operator(FLEET_API, "POST /v1/slurm/submit"),
+    observe(FLEET_API, "GET /v1/slurm/jobs/{id}"),
+    operator(FLEET_API, "POST /v1/slurm/jobs/{id}/cancel"),
     // ── Web campaign controls ──
     observe(CONTROLS, "GET /api/implementation/campaign-definitions"),
     observe(CONTROLS, "GET /api/implementation/campaigns/inbox"),

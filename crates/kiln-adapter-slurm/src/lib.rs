@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Optional off-by-default Slurm batch-cluster adapter for Kiln's
 //! `RemoteExecutionPort` and `RemoteLifecyclePort`.
 //!
@@ -11,11 +13,12 @@ pub mod protocol;
 
 pub use adapter::SlurmAdapter;
 pub use protocol::{
-    ParsedSbatchOutput, SLURM_ACTION_NATIVE_KIND, SLURM_CORRELATION_DOMAIN, SLURM_JOB_NATIVE_KIND,
-    SLURM_PROFILE_SCHEMA, SLURM_PROTOCOL_VERSION, SLURM_PROVIDER_NAMESPACE, SlurmCorrelation,
-    SlurmExecutablePaths, SlurmJobPhase, SlurmJobRecord, SlurmPolicyBounds, SlurmProfile,
-    SlurmRequestedFeature, SlurmResources, SlurmSubmissionSpec, admit_profile, admit_submission,
-    build_sbatch_args, build_scancel_args, build_squeue_args, classify_slurm_state,
-    parse_sacct_output, parse_sbatch_output, parse_squeue_output, validate_profile_structure,
-    validate_slurm_operation_ref,
+    DEFAULT_GRES_GPU_PREFIX, DEFAULT_MAX_GPUS, ParsedSbatchOutput, SLURM_ACTION_NATIVE_KIND,
+    SLURM_CORRELATION_DOMAIN, SLURM_JOB_NATIVE_KIND, SLURM_PROFILE_SCHEMA, SLURM_PROTOCOL_VERSION,
+    SLURM_PROVIDER_NAMESPACE, SlurmCorrelation, SlurmExecutablePaths, SlurmJobPhase,
+    SlurmJobRecord, SlurmPartitionInfo, SlurmPolicyBounds, SlurmProfile, SlurmRequestedFeature,
+    SlurmResources, SlurmSubmissionSpec, admit_profile, admit_submission, build_sbatch_args,
+    build_scancel_args, build_sinfo_args, build_squeue_args, classify_slurm_state,
+    parse_sacct_output, parse_sbatch_output, parse_sinfo_output, parse_squeue_output,
+    validate_profile_structure, validate_slurm_operation_ref,
 };

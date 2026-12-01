@@ -40,6 +40,7 @@ use kiln_fleet_core::remediation::{
     FailureSource, MAX_ERROR_SUMMARY_BYTES, MAX_REVISION_BYTES, RemediationAttemptRecord,
     RemediationFailureReport, RemediationPolicy, compute_failure_fingerprint, plan_remediation,
 };
+use kiln_fleet_core::renewal::{recommended_renew_after_ms, session_claims_to_renew};
 use kiln_fleet_core::routes::{FleetRpcId, QueryKind};
 use kiln_fleet_core::rpc_registry::{AccessTier, FleetRpcSpec, HttpMethod, lookup_rpc};
 use kiln_fleet_core::scheduling::{
@@ -54,12 +55,13 @@ use kiln_fleet_core::watch::{WatchError, WatchEvent};
 use kiln_fleet_core::wire_types::{
     BulkWindowsResponse, CairnArchiveRequest, CairnArtifactKind as WireCairnArtifactKind,
     CairnArtifactRequest, CairnCreateRequest, CairnDependAction as WireCairnDependAction,
-    CairnDependRequest, CairnPromoteRequest, CairnValidateRequest, MachineLabel,
+    CairnDependRequest, CairnPromoteRequest, CairnValidateRequest, HexIdentity, MachineLabel,
     MergeTrainDequeueRequest, MergeTrainPauseRequest, MergeTrainResumeRequest,
     PaneControlAcquireRequest, PaneControlReleaseRequest, PresenceHeartbeatRequest,
-    ProjectEnrollRequest, ProjectMode as WireProjectMode, ProjectRemoveRequest, TenantId,
-    WindowSendKeysRequest, WindowSendTextRequest, WorkAdmitRequest, WorkCancelRequest,
-    WorkPriorityRequest, WorkPromoteFleetRequest, WorkResetBudgetRequest,
+    ProjectEnrollRequest, ProjectMode as WireProjectMode, ProjectRemoveRequest,
+    RenewSessionRequest, RenewSessionResponse, RenewedClaimSummaryDto, SlurmCancelRequest,
+    SlurmSubmitRequest, TenantId, WindowSendKeysRequest, WindowSendTextRequest, WorkAdmitRequest,
+    WorkCancelRequest, WorkPriorityRequest, WorkPromoteFleetRequest, WorkResetBudgetRequest,
 };
 use kiln_fleet_core::workload_identity::{
     UcanCapability, WorkloadTokenFormat, WorkloadTokenRequest,
@@ -83,7 +85,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::autoscaler::{FailClosedProvisioner, LocalMicroVmProvisioner, apply_compute_scale};
+use crate::autoscaler::{SlurmComputeProvisioner, apply_compute_scale, provisioner_for_provider};
 use crate::cairn_lifecycle::{
     CairnArtifactKind, CairnDependAction, CairnError, MAX_CAIRN_CHANGE_ID_BYTES, archive_change,
     create_change, extract_summary, get_detail, list_changes, update_artifact_cas,
@@ -106,6 +108,7 @@ use crate::pane_hub::{
     PaneStreamBroker, build_hc_attach_spec, format_fallback_sse_data,
 };
 use crate::projects::{ProjectError, ProjectMode, ProjectRegistry, validate_repo_name};
+use crate::slurm::{SlurmClusterBridge, SlurmCommandRunner, SlurmError};
 use crate::store::{Store, classify, error_code};
 use crate::swarm::SwarmLink;
 use crate::workload_identity::{DEFAULT_WORKLOAD_AUDIENCES, WorkloadIdentityIssuer};
@@ -295,6 +298,8 @@ pub struct Service {
     pane_cache: PaneCache,
     pane_stream_broker: Arc<PaneStreamBroker>,
     work_meta: Mutex<BTreeMap<String, WorkMeta>>,
+    slurm: Arc<SlurmClusterBridge>,
+    slurm_provisioner: Arc<SlurmComputeProvisioner>,
 }
 
 #[derive(Deserialize)]
@@ -816,6 +821,8 @@ impl Service {
             workload_identity_audiences: initial_audiences,
             updated_ms: 0,
         };
+        let slurm = Arc::new(SlurmClusterBridge::new(config.slurm.clone()));
+        let slurm_provisioner = Arc::new(SlurmComputeProvisioner::new(Arc::clone(&slurm)));
         Ok(Self {
             identity: PeerIdentity::new(&config),
             config: Arc::new(config),
@@ -837,6 +844,8 @@ impl Service {
             pane_cache: PaneCache::default(),
             pane_stream_broker: Arc::new(PaneStreamBroker::new()),
             work_meta: Mutex::default(),
+            slurm,
+            slurm_provisioner,
         })
     }
 
@@ -845,6 +854,24 @@ impl Service {
     pub fn with_wal(mut self, enabled: bool) -> Self {
         self.store = self.store.with_wal(enabled);
         self
+    }
+
+    /// Replace the Slurm CLI runner (for deterministic integration tests).
+    #[must_use]
+    pub fn with_slurm_runner(mut self, runner: Arc<dyn SlurmCommandRunner>) -> Self {
+        let slurm = Arc::new(SlurmClusterBridge::with_runner(
+            self.config.slurm.clone(),
+            runner,
+        ));
+        self.slurm_provisioner = Arc::new(SlurmComputeProvisioner::new(Arc::clone(&slurm)));
+        self.slurm = slurm;
+        self
+    }
+
+    /// Shared Slurm cluster bridge.
+    #[must_use]
+    pub fn slurm_bridge(&self) -> Arc<SlurmClusterBridge> {
+        Arc::clone(&self.slurm)
     }
 
     /// Snapshot the current hot-reloaded live policy state.
@@ -1399,6 +1426,9 @@ impl Service {
             ("POST", ["claims", id, "release"]) => self.release(machine, id, &request.body, now_ms),
             ("POST", ["claims", id, "widen"]) => self.widen(machine, id, &request.body, now_ms),
             ("POST", ["claims", id, "narrow"]) => self.narrow(machine, id, &request.body, now_ms),
+            ("POST", ["claims", "renew-session"]) => {
+                self.renew_session_claims(machine, &request.body, now_ms)
+            }
             ("GET", ["work"]) => self.work(principal, request, now_ms),
             ("POST", ["work", "admit"]) => self.admit_work(principal, &request.body, now_ms),
             ("POST", ["work", id, "priority"]) => {
@@ -1531,6 +1561,12 @@ impl Service {
             ("POST", ["cairn", "depend"]) => self.cairn_depend(principal, &request.body),
             ("POST", ["cairn", "promote"]) => self.cairn_promote(principal, &request.body, now_ms),
             ("POST", ["cairn", "archive"]) => self.cairn_archive(principal, &request.body, now_ms),
+            ("GET", ["slurm", "status"]) => self.slurm_status(principal, request, now_ms),
+            ("POST", ["slurm", "submit"]) => self.slurm_submit(principal, &request.body, now_ms),
+            ("GET", ["slurm", "jobs", id]) => self.slurm_job_detail(principal, id, now_ms),
+            ("POST", ["slurm", "jobs", id, "cancel"]) => {
+                self.slurm_job_cancel(principal, id, &request.body, now_ms)
+            }
             (
                 _,
                 [
@@ -1597,7 +1633,11 @@ impl Service {
                     _,
                     "members" | "board" | "verdicts" | "watchdog" | "failover" | "graph",
                 ]
+                | ["claims", "renew-session"]
                 | ["claims", _, "renew" | "release" | "widen" | "narrow"]
+                | ["slurm", "status" | "submit"]
+                | ["slurm", "jobs", _]
+                | ["slurm", "jobs", _, "cancel"]
                 | [
                     "attempts",
                     _,
@@ -2905,13 +2945,24 @@ impl Service {
                 &foreign,
             )
             .map_err(|error| store_error(&error))?;
+        let next_renew_after_ms = recommended_renew_after_ms(lease_ms);
         Ok(match outcome {
-            ClaimOutcome::Granted(claim) => {
-                Response::new(201, json!({ "outcome": "granted", "claim": claim }))
-            }
-            ClaimOutcome::Existing(claim) => {
-                Response::new(200, json!({ "outcome": "existing", "claim": claim }))
-            }
+            ClaimOutcome::Granted(claim) => Response::new(
+                201,
+                json!({
+                    "outcome": "granted",
+                    "claim": claim,
+                    "next_renew_after_ms": next_renew_after_ms,
+                }),
+            ),
+            ClaimOutcome::Existing(claim) => Response::new(
+                200,
+                json!({
+                    "outcome": "existing",
+                    "claim": claim,
+                    "next_renew_after_ms": next_renew_after_ms,
+                }),
+            ),
             ClaimOutcome::Conflict(conflict) => Response::new(
                 409,
                 json!({ "outcome": "conflict", "code": "fleet_claim_conflict", "error": "the scope overlaps an existing claim", "conflict": conflict }),
@@ -3019,9 +3070,130 @@ impl Service {
                 &[],
             )
             .map_err(|error| store_error(&error))?;
-        let response = claim_response(outcome);
+        let mut response = claim_response(outcome);
+        if response.status == 200
+            && response.body.get("outcome").and_then(Value::as_str) == Some("renewed")
+            && let Some(object) = response.body.as_object_mut()
+        {
+            object.insert(
+                "next_renew_after_ms".to_owned(),
+                json!(recommended_renew_after_ms(lease_ms)),
+            );
+        }
         self.record_idempotent(idemp, &response.body)?;
         Ok(response)
+    }
+
+    fn renew_session_claims(&self, machine: &str, body: &[u8], now_ms: u64) -> Handled {
+        let req: RenewSessionRequest = parse_body(body)?;
+        if req.session.trim().is_empty()
+            || req.session.len() > kiln_fleet_core::MAX_AGENT_FIELD_BYTES
+            || req.session.chars().any(char::is_control)
+        {
+            return Err(Response::error(
+                400,
+                "fleet_body",
+                "session must be non-empty, bounded, and free of control characters",
+            ));
+        }
+        if let Some(tool) = &req.tool
+            && (tool.trim().is_empty()
+                || tool.len() > kiln_fleet_core::MAX_AGENT_FIELD_BYTES
+                || tool.chars().any(char::is_control))
+        {
+            return Err(Response::error(
+                400,
+                "fleet_body",
+                "tool must be non-empty, bounded, and free of control characters",
+            ));
+        }
+        if let Some(minutes) = req.lease_minutes {
+            let max_ms = self.config.policy.max_claim_lease_ms;
+            let valid = minutes > 0
+                && minutes
+                    .checked_mul(MS_PER_MINUTE)
+                    .is_some_and(|ms| ms <= max_ms);
+            if !valid {
+                return Err(Response::error(
+                    400,
+                    "fleet_claim_lease",
+                    format!(
+                        "lease_minutes must lie within 1..={}",
+                        max_ms / MS_PER_MINUTE
+                    ),
+                ));
+            }
+        }
+        let mut implementer = self.open("POST /v1/claims/renew-session")?;
+        let state = implementer
+            .fleet_state()
+            .map_err(|error| store_error(&error))?;
+        let all_claims: Vec<_> = state.claims.claims.values().cloned().collect();
+        let targets = session_claims_to_renew(
+            &all_claims,
+            machine,
+            &req.session,
+            req.tool.as_deref(),
+            now_ms,
+        );
+        let mut renewed = Vec::with_capacity(targets.len());
+        let mut skipped = Vec::new();
+        for (id_hex, previous_fence) in targets {
+            let Ok(identity) = ContentId::from_blake3_hex(&id_hex) else {
+                skipped.push(format!("{id_hex}: invalid claim identity"));
+                continue;
+            };
+            let Some(existing) = state.claims.claims.get(&identity) else {
+                skipped.push(format!("{id_hex}: claim no longer present"));
+                continue;
+            };
+            let scope_max = self
+                .config
+                .policy
+                .max_claim_lease_ms
+                .min(max_lease_for(&existing.scope));
+            let lease_ms = match req.lease_minutes {
+                Some(minutes) => minutes.saturating_mul(MS_PER_MINUTE).min(scope_max),
+                None => self.config.policy.claim_lease_ms.min(scope_max),
+            };
+            match implementer.fleet_claim(
+                ClaimCommand::Renew {
+                    identity,
+                    fence: previous_fence,
+                    lease_ms,
+                },
+                now_ms,
+                &self.config.machine,
+                &[],
+            ) {
+                Ok((ClaimOutcome::Renewed(claim), _)) => {
+                    if let Ok(hex_id) = HexIdentity::parse(claim.identity.as_str()) {
+                        renewed.push(RenewedClaimSummaryDto {
+                            identity: hex_id,
+                            scope: claim.scope.text(),
+                            previous_fence,
+                            fence: claim.fence,
+                            expires_ms: claim.expires_ms,
+                            next_renew_after_ms: recommended_renew_after_ms(lease_ms),
+                        });
+                    } else {
+                        skipped.push(format!("{id_hex}: non-canonical identity"));
+                    }
+                }
+                Ok((other, _)) => {
+                    skipped.push(format!("{id_hex}: unexpected outcome {other:?}"));
+                }
+                Err(error) => {
+                    skipped.push(format!("{id_hex}: {error}"));
+                }
+            }
+        }
+        let payload = RenewSessionResponse {
+            session: req.session,
+            renewed,
+            skipped,
+        };
+        Ok(Response::new(200, json!(payload)))
     }
 
     fn release(&self, machine: &str, id: &str, body: &[u8], now_ms: u64) -> Handled {
@@ -5788,6 +5960,8 @@ impl Service {
                         | "fleet.cairn.depend"
                         | "fleet.cairn.promote"
                         | "fleet.cairn.archive"
+                        | "fleet.slurm.submit"
+                        | "fleet.slurm.jobs.cancel"
                 );
                 let allowed = if token_admitted {
                     principal.is_admin()
@@ -5951,19 +6125,14 @@ impl Service {
             now_ms: parsed.observation.now_ms.unwrap_or(now_ms),
             last_scale_ms: parsed.observation.last_scale_ms,
         };
-        let report = match &self.config.autoscale_state_dir {
-            Some(dir) => {
-                let provisioner = LocalMicroVmProvisioner::new(dir.clone())
-                    .map_err(|error| autoscale_error(&error))?;
-                apply_compute_scale(&parsed.spec, &observation, &provisioner)
-                    .map_err(|error| autoscale_error(&error))?
-            }
-            None => {
-                let provisioner = FailClosedProvisioner::default();
-                apply_compute_scale(&parsed.spec, &observation, &provisioner)
-                    .map_err(|error| autoscale_error(&error))?
-            }
-        };
+        let provisioner = provisioner_for_provider(
+            parsed.spec.provider,
+            self.config.autoscale_state_dir.as_deref(),
+            Some(Arc::clone(&self.slurm_provisioner)),
+        )
+        .map_err(|error| autoscale_error(&error))?;
+        let report = apply_compute_scale(&parsed.spec, &observation, provisioner.as_ref())
+            .map_err(|error| autoscale_error(&error))?;
         log::info(
             "api.compute_scale_applied",
             json!({
@@ -5976,6 +6145,65 @@ impl Service {
             }),
         );
         Ok(Response::new(200, json!({ "report": report })))
+    }
+
+    fn slurm_status(
+        &self,
+        principal: &PrincipalIdentity,
+        request: &Request,
+        now_ms: u64,
+    ) -> Handled {
+        self.authorize_principal(principal, ApiTokenAction::ReadFleet, None)?;
+        let status = self.slurm.status(now_ms);
+        let payload = json!(status);
+        let etag = compute_json_etag("slurm", self.slurm.cache_rv(), &payload);
+        if request.matches_etag(&etag) {
+            return Ok(Response::not_modified(etag));
+        }
+        Ok(Response::new(200, payload).with_etag(etag))
+    }
+
+    fn slurm_submit(&self, principal: &PrincipalIdentity, body: &[u8], now_ms: u64) -> Handled {
+        self.authorize_principal(principal, ApiTokenAction::TriggerBuild, None)?;
+        let parsed: SlurmSubmitRequest = parse_body(body)?;
+        if parsed.expected_rv.is_some() {
+            let current_rv = self.current_fleet_rv()?;
+            self.check_fleet_cas(parsed.expected_rv, current_rv)?;
+        }
+        let summary = self
+            .slurm
+            .submit_job(&parsed, &principal.display_name(), now_ms)
+            .map_err(slurm_error_response)?;
+        Ok(Response::new(201, json!(summary)))
+    }
+
+    fn slurm_job_detail(&self, principal: &PrincipalIdentity, id: &str, now_ms: u64) -> Handled {
+        self.authorize_principal(principal, ApiTokenAction::ReadFleet, None)?;
+        let detail = self
+            .slurm
+            .job_detail(id, now_ms)
+            .map_err(slurm_error_response)?;
+        Ok(Response::new(200, json!(detail)))
+    }
+
+    fn slurm_job_cancel(
+        &self,
+        principal: &PrincipalIdentity,
+        id: &str,
+        body: &[u8],
+        _now_ms: u64,
+    ) -> Handled {
+        self.authorize_principal(principal, ApiTokenAction::AdminControl, None)?;
+        let parsed: SlurmCancelRequest = if body.trim_ascii().is_empty() {
+            SlurmCancelRequest::default()
+        } else {
+            parse_body(body)?
+        };
+        let summary = self
+            .slurm
+            .cancel_job(id, parsed.reason.as_deref(), &principal.display_name())
+            .map_err(slurm_error_response)?;
+        Ok(Response::new(200, json!(summary)))
     }
 
     fn merge_train_status(&self) -> Handled {
@@ -7122,11 +7350,17 @@ fn required_token_action(method: &str, path: &str) -> ApiTokenAction {
         ApiTokenAction::PaneControl
     } else if trimmed == "/v1/workload-identity/token" || trimmed == "/v1/remediate/apply" {
         ApiTokenAction::ManageEffects
+    } else if trimmed == "/v1/slurm/submit" {
+        ApiTokenAction::TriggerBuild
     } else if trimmed == "/v1/remediate/plan" || trimmed == "/v1/compute/scale/plan" {
         ApiTokenAction::ReadFleet
     } else {
         ApiTokenAction::AdminControl
     }
+}
+
+fn slurm_error_response(error: SlurmError) -> Response {
+    Response::error(error.status(), error.code(), error.message())
 }
 
 fn live_policy_error(error: &str) -> Response {
@@ -7170,8 +7404,15 @@ fn autoscale_error(error: &str) -> Response {
             "compute_provisioner_unavailable"
             | "compute_provisioner_mismatch"
             | "autoscaler_capacity"
-            | "autoscaler_scale_down",
+            | "autoscaler_scale_down"
+            | "slurm_max_in_flight",
         ) => 409,
+        Some("slurm_not_configured") => 501,
+        Some(other)
+            if other.starts_with("slurm_sbatch_") || other.starts_with("slurm_scancel_") =>
+        {
+            502
+        }
         _ => 500,
     };
     Response::error(status, code.unwrap_or("autoscaler_error"), error)

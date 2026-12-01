@@ -405,6 +405,17 @@ fn serde_round_trip_preserves_tagged_decisions_and_providers() -> Result<(), ser
     let decoded_spec: AutoscalePoolSpec = serde_json::from_str(&spec_json)?;
     assert_eq!(decoded_spec, spec);
 
+    let slurm_spec = AutoscalePoolSpec {
+        pool_id: String::from("pool-slurm-gpu"),
+        provider: ComputeProviderKind::Slurm,
+        ..sample_spec()
+    };
+    let slurm_json = serde_json::to_string(&slurm_spec)?;
+    assert!(slurm_json.contains("\"provider\":\"slurm\""));
+    let decoded_slurm: AutoscalePoolSpec = serde_json::from_str(&slurm_json)?;
+    assert_eq!(decoded_slurm, slurm_spec);
+    assert!(serde_json::from_str::<ComputeProviderKind>("\"unknown_provider\"").is_err());
+
     let decision = AutoscaleDecision::ScaleUp {
         pool_id: String::from("pool-microvm-a"),
         delta: 2,

@@ -2168,4 +2168,191 @@ mod tests {
         assert!(!req2.contains("authorization:"));
         assert!(!req2.contains("x-injected:"));
     }
+
+    #[test]
+    fn renewal_and_slurm_routes_are_strictly_allowlisted_and_validate_params() {
+        use kiln_core::fleet::routes::{FleetRpcId, IdParamKind, MAX_FINALIZER_OR_TOKEN_ID_BYTES};
+
+        assert_eq!(
+            FleetRpcId::ClaimsRenewSession.id_param_kind(),
+            IdParamKind::None
+        );
+        assert_eq!(FleetRpcId::SlurmStatus.id_param_kind(), IdParamKind::None);
+        assert_eq!(FleetRpcId::SlurmSubmit.id_param_kind(), IdParamKind::None);
+        assert_eq!(
+            FleetRpcId::SlurmJobGet.id_param_kind(),
+            IdParamKind::FinalizerOrTokenId
+        );
+        assert_eq!(
+            FleetRpcId::SlurmJobCancel.id_param_kind(),
+            IdParamKind::FinalizerOrTokenId
+        );
+
+        let hex_job_target = format!("/api/fleet/slurm/jobs/{ID}");
+        let hex_job_expected = format!("/v1/slurm/jobs/{ID}");
+        let hex_cancel_target = format!("/api/fleet/slurm/jobs/{ID}/cancel");
+        let hex_cancel_expected = format!("/v1/slurm/jobs/{ID}/cancel");
+
+        for (method, target, expected) in [
+            (
+                "POST",
+                "/api/fleet/claims/renew-session",
+                "/v1/claims/renew-session",
+            ),
+            ("GET", "/api/fleet/slurm/status", "/v1/slurm/status"),
+            ("POST", "/api/fleet/slurm/submit", "/v1/slurm/submit"),
+            (
+                "GET",
+                "/api/fleet/slurm/jobs/job-42",
+                "/v1/slurm/jobs/job-42",
+            ),
+            (
+                "GET",
+                "/api/fleet/slurm/jobs/SLURM_job_123-abc",
+                "/v1/slurm/jobs/SLURM_job_123-abc",
+            ),
+            ("GET", hex_job_target.as_str(), hex_job_expected.as_str()),
+            (
+                "POST",
+                "/api/fleet/slurm/jobs/job-42/cancel",
+                "/v1/slurm/jobs/job-42/cancel",
+            ),
+            (
+                "POST",
+                "/api/fleet/slurm/jobs/SLURM_job_123-abc/cancel",
+                "/v1/slurm/jobs/SLURM_job_123-abc/cancel",
+            ),
+            (
+                "POST",
+                hex_cancel_target.as_str(),
+                hex_cancel_expected.as_str(),
+            ),
+        ] {
+            assert_eq!(
+                upstream_path(method, target).as_deref(),
+                Some(expected),
+                "{method} {target}"
+            );
+        }
+
+        let max_valid_id = "a".repeat(MAX_FINALIZER_OR_TOKEN_ID_BYTES);
+        let oversized_id = "a".repeat(MAX_FINALIZER_OR_TOKEN_ID_BYTES + 1);
+        assert!(validate_rpc_path_params(
+            FleetRpcId::SlurmJobGet,
+            &format!("/v1/slurm/jobs/{max_valid_id}")
+        ));
+        assert!(validate_rpc_path_params(
+            FleetRpcId::SlurmJobCancel,
+            &format!("/v1/slurm/jobs/{max_valid_id}/cancel")
+        ));
+        assert!(!validate_rpc_path_params(
+            FleetRpcId::SlurmJobGet,
+            &format!("/v1/slurm/jobs/{oversized_id}")
+        ));
+        assert!(!validate_rpc_path_params(
+            FleetRpcId::SlurmJobCancel,
+            &format!("/v1/slurm/jobs/{oversized_id}/cancel")
+        ));
+        for bad_segment in [
+            "",
+            "..",
+            "bad.id",
+            "bad!id",
+            "bad/id",
+            "bad\x00id",
+            "bad\nid",
+        ] {
+            assert!(
+                !validate_rpc_path_params(
+                    FleetRpcId::SlurmJobGet,
+                    &format!("/v1/slurm/jobs/{bad_segment}")
+                ),
+                "expected validate_rpc_path_params rejection for SlurmJobGet `{bad_segment:?}`"
+            );
+            assert!(
+                !validate_rpc_path_params(
+                    FleetRpcId::SlurmJobCancel,
+                    &format!("/v1/slurm/jobs/{bad_segment}/cancel")
+                ),
+                "expected validate_rpc_path_params rejection for SlurmJobCancel `{bad_segment:?}`"
+            );
+        }
+
+        let oversized_get_target = format!("/api/fleet/slurm/jobs/{oversized_id}");
+        let oversized_cancel_target = format!("/api/fleet/slurm/jobs/{oversized_id}/cancel");
+        for (method, target) in [
+            // Invalid methods
+            ("GET", "/api/fleet/claims/renew-session"),
+            ("PUT", "/api/fleet/claims/renew-session"),
+            ("DELETE", "/api/fleet/claims/renew-session"),
+            ("POST", "/api/fleet/slurm/status"),
+            ("DELETE", "/api/fleet/slurm/status"),
+            ("GET", "/api/fleet/slurm/submit"),
+            ("DELETE", "/api/fleet/slurm/submit"),
+            ("POST", "/api/fleet/slurm/jobs/job-42"),
+            ("DELETE", "/api/fleet/slurm/jobs/job-42"),
+            ("GET", "/api/fleet/slurm/jobs/job-42/cancel"),
+            ("DELETE", "/api/fleet/slurm/jobs/job-42/cancel"),
+            // Unexpected query params
+            ("POST", "/api/fleet/claims/renew-session?"),
+            ("POST", "/api/fleet/claims/renew-session?force=true"),
+            ("GET", "/api/fleet/slurm/status?"),
+            ("GET", "/api/fleet/slurm/status?partition=gpu"),
+            ("POST", "/api/fleet/slurm/submit?"),
+            ("POST", "/api/fleet/slurm/submit?dry_run=true"),
+            ("GET", "/api/fleet/slurm/jobs/job-42?"),
+            ("GET", "/api/fleet/slurm/jobs/job-42?verbose=1"),
+            ("POST", "/api/fleet/slurm/jobs/job-42/cancel?"),
+            ("POST", "/api/fleet/slurm/jobs/job-42/cancel?signal=KILL"),
+            // Trailing slashes, extra segments, fragments, control chars on exact routes
+            ("POST", "/api/fleet/claims/renew-session/"),
+            ("POST", "/api/fleet/claims/renew-session/extra"),
+            ("POST", "/api/fleet/claims/renew-session#frag"),
+            ("POST", "/api/fleet/claims/renew-session\r\n"),
+            ("GET", "/api/fleet/slurm/status/"),
+            ("GET", "/api/fleet/slurm/status/extra"),
+            ("GET", "/api/fleet/slurm/status#frag"),
+            ("GET", "/api/fleet/slurm/status\r\n"),
+            ("POST", "/api/fleet/slurm/submit/"),
+            ("POST", "/api/fleet/slurm/submit/extra"),
+            ("POST", "/api/fleet/slurm/submit#frag"),
+            ("POST", "/api/fleet/slurm/submit\r\n"),
+            // Malformed job IDs (traversal, encoding, control chars, whitespace, punctuation, length)
+            ("GET", "/api/fleet/slurm/jobs/"),
+            ("GET", "/api/fleet/slurm/jobs/.."),
+            ("GET", "/api/fleet/slurm/jobs/../status"),
+            ("GET", "/api/fleet/slurm/jobs/..%2fstatus"),
+            ("GET", "/api/fleet/slurm/jobs/job..42"),
+            ("GET", "/api/fleet/slurm/jobs/job.42"),
+            ("GET", "/api/fleet/slurm/jobs/job/extra"),
+            ("GET", "/api/fleet/slurm/jobs/job%20id"),
+            ("GET", "/api/fleet/slurm/jobs/job id"),
+            ("GET", "/api/fleet/slurm/jobs/job\nid"),
+            ("GET", "/api/fleet/slurm/jobs/job\r\nid"),
+            ("GET", "/api/fleet/slurm/jobs/job\x00id"),
+            ("GET", "/api/fleet/slurm/jobs/job!42"),
+            ("GET", "/api/fleet/slurm/jobs/job-42#frag"),
+            ("GET", oversized_get_target.as_str()),
+            ("POST", "/api/fleet/slurm/jobs//cancel"),
+            ("POST", "/api/fleet/slurm/jobs/../cancel"),
+            ("POST", "/api/fleet/slurm/jobs/..%2fcancel/cancel"),
+            ("POST", "/api/fleet/slurm/jobs/job..42/cancel"),
+            ("POST", "/api/fleet/slurm/jobs/job.42/cancel"),
+            ("POST", "/api/fleet/slurm/jobs/job/extra/cancel"),
+            ("POST", "/api/fleet/slurm/jobs/job%20id/cancel"),
+            ("POST", "/api/fleet/slurm/jobs/job id/cancel"),
+            ("POST", "/api/fleet/slurm/jobs/job\nid/cancel"),
+            ("POST", "/api/fleet/slurm/jobs/job\r\nid/cancel"),
+            ("POST", "/api/fleet/slurm/jobs/job\x00id/cancel"),
+            ("POST", "/api/fleet/slurm/jobs/job!42/cancel"),
+            ("POST", "/api/fleet/slurm/jobs/job-42/cancel#frag"),
+            ("POST", oversized_cancel_target.as_str()),
+        ] {
+            assert_eq!(
+                upstream_path(method, target),
+                None,
+                "expected reject for {method} {target:?}"
+            );
+        }
+    }
 }

@@ -43,6 +43,7 @@ pub enum ComputeProviderKind {
     MicroVmPool,
     CloudApi,
     BareMetalWake,
+    Slurm,
     DryRun,
 }
 

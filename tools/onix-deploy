@@ -7,6 +7,7 @@ import argparse
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import http.client
 import json
 import os
 import re
@@ -16,6 +17,8 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Callable, Protocol, TextIO
@@ -29,6 +32,9 @@ MAX_AGENT_FIELD_BYTES = 64
 MAX_PURPOSE_BYTES = 256
 MAX_RELEASE_NOTE_BYTES = 256
 HTTP_TIMEOUT_SECONDS = 15.0
+RENEW_INTERVAL_DIVISOR = 3
+UNREACHABLE_RETRY_SECONDS = 10.0
+RENEW_STOP_JOIN_TIMEOUT_SECONDS = HTTP_TIMEOUT_SECONDS + 1.0
 
 OSC_7501_APP = "onix-deploy"
 OSC_7501_MAX_BYTES = 4096
@@ -45,7 +51,11 @@ class DeployError(Exception):
 
 
 class ClaimConflictError(DeployError):
-    """Raised when Kiln returns HTTP 409 for an overlapping claim."""
+    """Raised when Kiln returns HTTP 409 for an overlapping, stale, or expired claim."""
+
+
+class ClaimTransientError(DeployError):
+    """Raised when Kiln is transiently unreachable or returns HTTP 5xx."""
 
 
 class SignalAbortError(BaseException):
@@ -464,6 +474,12 @@ def format_conflict_error(data: object) -> str:
 class ClaimHandle:
     identity: str
     fence: int
+    expires_ms: int | None = None
+
+
+def compute_renew_interval_seconds(lease_minutes: int) -> float:
+    """Return the background renewal cadence (<= lease / 3) in seconds."""
+    return max(1.0, (lease_minutes * 60.0) / RENEW_INTERVAL_DIVISOR)
 
 
 class ClaimsClient:
@@ -495,14 +511,24 @@ class ClaimsClient:
                 text = err.read().decode("utf-8", errors="replace")
             finally:
                 err.close()
-        except (urllib.error.URLError, OSError) as err:
-            raise DeployError(f"cannot reach Kiln claims endpoint {url}: {err}") from err
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
+            raise ClaimTransientError(
+                f"cannot reach Kiln claims endpoint {url}: {err}"
+            ) from err
 
         try:
             parsed = json.loads(text) if text.strip() else {}
         except json.JSONDecodeError as err:
+            if status >= 500:
+                raise ClaimTransientError(
+                    f"transient HTTP {status} from {url} (non-JSON body)"
+                ) from err
             raise DeployError(f"invalid JSON from {url} (HTTP {status}): {err}") from err
         if not isinstance(parsed, dict):
+            if status >= 500:
+                raise ClaimTransientError(
+                    f"transient HTTP {status} from {url} (non-object JSON)"
+                )
             raise DeployError(f"unexpected non-object JSON from {url} (HTTP {status})")
         return status, parsed
 
@@ -521,9 +547,60 @@ class ClaimsClient:
             raise DeployError(f"claim response missing 'claim' object: {data}")
         identity = claim.get("identity")
         fence = claim.get("fence")
-        if not isinstance(identity, str) or not identity or not isinstance(fence, int):
+        if (
+            not isinstance(identity, str)
+            or not identity
+            or not isinstance(fence, int)
+            or isinstance(fence, bool)
+        ):
             raise DeployError(f"claim response missing identity/fence: {data}")
-        return ClaimHandle(identity=identity, fence=fence)
+        raw_expires = claim.get("expires_ms")
+        expires_ms = (
+            raw_expires
+            if isinstance(raw_expires, int) and not isinstance(raw_expires, bool)
+            else None
+        )
+        return ClaimHandle(identity=identity, fence=fence, expires_ms=expires_ms)
+
+    def renew(self, handle: ClaimHandle, lease_minutes: int) -> ClaimHandle:
+        status, data = self._post_json(
+            f"/v1/claims/{handle.identity}/renew",
+            {"fence": handle.fence, "lease_minutes": lease_minutes},
+        )
+        if status == 409:
+            raise ClaimConflictError(format_conflict_error(data))
+        if status >= 500:
+            err_msg = data.get("error") or data
+            raise ClaimTransientError(
+                f"claim renew transiently failed for {handle.identity} (HTTP {status}): {err_msg}"
+            )
+        if not (200 <= status < 300):
+            err_msg = data.get("error") or data
+            raise DeployError(
+                f"claim renew failed for {handle.identity} (HTTP {status}): {err_msg}"
+            )
+        outcome = data.get("outcome")
+        if outcome is not None and outcome != "renewed":
+            raise DeployError(f"unexpected claim renew outcome: {data}")
+        claim = data.get("claim")
+        if not isinstance(claim, dict):
+            raise DeployError(f"claim renew response missing 'claim' object: {data}")
+        identity = claim.get("identity") or handle.identity
+        fence = claim.get("fence")
+        if (
+            not isinstance(identity, str)
+            or not identity
+            or not isinstance(fence, int)
+            or isinstance(fence, bool)
+        ):
+            raise DeployError(f"claim renew response missing identity/fence: {data}")
+        raw_expires = claim.get("expires_ms")
+        expires_ms = (
+            raw_expires
+            if isinstance(raw_expires, int) and not isinstance(raw_expires, bool)
+            else None
+        )
+        return ClaimHandle(identity=identity, fence=fence, expires_ms=expires_ms)
 
     def release(self, handle: ClaimHandle, note: str) -> None:
         clean_note = sanitize_single_line(note, MAX_RELEASE_NOTE_BYTES) or "released"
@@ -617,6 +694,173 @@ class ClaimsClient:
         return True
 
 
+class ClaimRenewer:
+    """Background daemon that renews a Kiln claim at <= lease/3 and tracks bumped fences."""
+
+    def __init__(
+        self,
+        client: ClaimsClient,
+        *,
+        host: str,
+        handle: ClaimHandle,
+        lease_minutes: int,
+        out: TextIO,
+        err: TextIO,
+        renew_interval_seconds: float | None = None,
+        retry_delay_seconds: float = UNREACHABLE_RETRY_SECONDS,
+        lease_duration_seconds: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        interval = (
+            float(renew_interval_seconds)
+            if renew_interval_seconds is not None
+            else compute_renew_interval_seconds(lease_minutes)
+        )
+        if interval <= 0.0:
+            raise ValueError(f"renew_interval_seconds must be > 0, got {interval}")
+        retry_delay = float(retry_delay_seconds)
+        if retry_delay <= 0.0:
+            raise ValueError(f"retry_delay_seconds must be > 0, got {retry_delay}")
+        lease_duration = (
+            float(lease_duration_seconds)
+            if lease_duration_seconds is not None
+            else lease_minutes * 60.0
+        )
+        if lease_duration <= 0.0:
+            raise ValueError(f"lease_duration_seconds must be > 0, got {lease_duration}")
+
+        self._client = client
+        self._host = host
+        self._lease_minutes = lease_minutes
+        self._out = out
+        self._err = err
+        self._renew_interval_seconds = interval
+        self._retry_delay_seconds = retry_delay
+        self._lease_duration_seconds = lease_duration
+        self._clock = clock
+
+        self._lock = threading.Lock()
+        self._handle = handle
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._stopped_reason: str | None = None
+
+    @property
+    def renew_interval_seconds(self) -> float:
+        return self._renew_interval_seconds
+
+    @property
+    def is_alive(self) -> bool:
+        with self._lock:
+            thread = self._thread
+        return bool(thread is not None and thread.is_alive())
+
+    @property
+    def stopped_reason(self) -> str | None:
+        with self._lock:
+            return self._stopped_reason
+
+    def current_handle(self) -> ClaimHandle:
+        with self._lock:
+            return self._handle
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None:
+                return
+            thread = threading.Thread(
+                target=self._run,
+                name=f"onix-deploy-renew-{self._host}",
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
+
+    def stop(self, timeout: float | None = None) -> None:
+        self._stop_event.set()
+        with self._lock:
+            thread = self._thread
+        if thread is not None:
+            join_timeout = (
+                timeout
+                if timeout is not None
+                else max(
+                    RENEW_STOP_JOIN_TIMEOUT_SECONDS,
+                    getattr(self._client, "timeout", HTTP_TIMEOUT_SECONDS) + 1.0,
+                )
+            )
+            thread.join(timeout=join_timeout)
+
+    def _set_stopped_reason(self, reason: str) -> None:
+        with self._lock:
+            if self._stopped_reason is None:
+                self._stopped_reason = reason
+
+    def _run(self) -> None:
+        lease_deadline = self._clock() + self._lease_duration_seconds
+        wait_seconds = self._renew_interval_seconds
+        while True:
+            if self._stop_event.wait(timeout=wait_seconds):
+                self._set_stopped_reason("stopped")
+                return
+            if self._stop_event.is_set():
+                self._set_stopped_reason("stopped")
+                return
+            req_start = self._clock()
+            handle = self.current_handle()
+            try:
+                updated = self._client.renew(handle, self._lease_minutes)
+            except ClaimConflictError as exc:
+                self._err.write(
+                    f"WARNING: claim renewal conflict for {self._host} system "
+                    f"(identity={handle.identity}, fence={handle.fence}): {exc}; stopping renewer\n"
+                )
+                self._err.flush()
+                self._set_stopped_reason("conflict")
+                return
+            except ClaimTransientError as exc:
+                if self._stop_event.is_set():
+                    self._set_stopped_reason("stopped")
+                    return
+                now = self._clock()
+                if now >= lease_deadline:
+                    self._err.write(
+                        f"WARNING: claim renewal failed and lease expired while Kiln unreachable "
+                        f"for {self._host} system (identity={handle.identity}, fence={handle.fence}): {exc}\n"
+                    )
+                    self._err.flush()
+                    self._set_stopped_reason("expired")
+                    return
+                retry_wait = min(self._retry_delay_seconds, self._renew_interval_seconds)
+                remaining = max(0.0, lease_deadline - now)
+                wait_seconds = min(retry_wait, remaining)
+                self._err.write(
+                    f"WARNING: transient claim renewal failure for {self._host} system "
+                    f"(identity={handle.identity}, fence={handle.fence}): {exc}; "
+                    f"retrying in {wait_seconds:.1f}s\n"
+                )
+                self._err.flush()
+                continue
+            except DeployError as exc:
+                self._err.write(
+                    f"WARNING: claim renewal failed for {self._host} system "
+                    f"(identity={handle.identity}, fence={handle.fence}): {exc}; stopping renewer\n"
+                )
+                self._err.flush()
+                self._set_stopped_reason("error")
+                return
+
+            with self._lock:
+                self._handle = updated
+            lease_deadline = req_start + self._lease_duration_seconds
+            wait_seconds = self._renew_interval_seconds
+            self._out.write(
+                f"RENEWED {self._host} system "
+                f"(identity={updated.identity}, fence={updated.fence}, lease_minutes={self._lease_minutes})\n"
+            )
+            self._out.flush()
+
+
 def run_preflight(repo: str, *, allow_dirty: bool, allow_branch: bool, runner: Runner) -> dict[str, str]:
     if not os.path.isdir(repo):
         raise DeployError(f"repo path does not exist or is not a directory: {repo}")
@@ -700,6 +944,16 @@ def format_dry_run_plan(
     else:
         lines.append(
             f"2. claim: POST {claims_url.rstrip('/')}/v1/claims payload={json.dumps(claim_payload, sort_keys=True)}"
+        )
+        raw_lease = claim_payload.get("lease_minutes")
+        lease_mins = (
+            raw_lease
+            if isinstance(raw_lease, int) and not isinstance(raw_lease, bool)
+            else DEFAULT_LEASE_MINUTES
+        )
+        renew_every = int(compute_renew_interval_seconds(lease_mins))
+        lines.append(
+            f"   auto-renew: POST {claims_url.rstrip('/')}/v1/claims/<identity>/renew every {renew_every}s"
         )
     if backend == "clan" and clan_cmd is not None:
         lines.append(
@@ -873,6 +1127,8 @@ def main(
     local_hostname: str | None = None,
     install_signals: bool = True,
     which_fn: Callable[[str], str | None] = shutil.which,
+    renew_interval_seconds: float | None = None,
+    renew_retry_seconds: float | None = None,
 ) -> int:
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
@@ -1009,6 +1265,7 @@ def main(
 
     claims_client = ClaimsClient(args.claims_url)
     claim_handle: ClaimHandle | None = None
+    renewer: ClaimRenewer | None = None
     claim_released = False
     cordoned_by_deploy = False
     deployed_target_path: str | None = None
@@ -1032,6 +1289,21 @@ def main(
                 f"CLAIMED {host} system (identity={claim_handle.identity}, fence={claim_handle.fence})\n"
             )
             out.flush()
+            renewer = ClaimRenewer(
+                claims_client,
+                host=host,
+                handle=claim_handle,
+                lease_minutes=lease_minutes,
+                out=out,
+                err=err,
+                renew_interval_seconds=renew_interval_seconds,
+                retry_delay_seconds=(
+                    renew_retry_seconds
+                    if renew_retry_seconds is not None
+                    else UNREACHABLE_RETRY_SECONDS
+                ),
+            )
+            renewer.start()
             if not args.no_cordon:
                 if claims_client.cordon(host, f"onix-deploy {host}"):
                     cordoned_by_deploy = True
@@ -1231,6 +1503,9 @@ def main(
         _emit_osc(err, osc_enabled, "error", str(exc))
         return exc.exit_code
     finally:
+        if renewer is not None:
+            renewer.stop()
+            claim_handle = renewer.current_handle()
         if claim_handle is not None and not claim_released:
             try:
                 claims_client.release(claim_handle, release_note)

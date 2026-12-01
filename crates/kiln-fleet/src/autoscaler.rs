@@ -5,10 +5,11 @@
 //! and atomic [`LocalMicroVmProvisioner`] worker lease persistence via
 //! `durable_file_publication`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use durable_file_publication::core::{
     DurabilityMode, PublicationDisposition, PublicationRequest, ReplacementMode,
@@ -370,6 +371,238 @@ impl ComputeProvisioner for LocalMicroVmProvisioner {
             let _ = parent_file.sync_all();
         }
         Ok(retired)
+    }
+}
+
+/// Alias for persisted/tracked compute worker lease records.
+pub type ProvisionedWorkerLease = WorkerLease;
+
+/// Default worker CPUs requested by [`SlurmComputeProvisioner`] when clamping to cluster limits.
+pub const DEFAULT_SLURM_WORKER_CPUS: u32 = 4;
+/// Default worker memory (MiB) requested by [`SlurmComputeProvisioner`].
+pub const DEFAULT_SLURM_WORKER_MEMORY_MB: u64 = 4_096;
+/// Default worker time limit (minutes) requested by [`SlurmComputeProvisioner`].
+pub const DEFAULT_SLURM_WORKER_TIME_MINUTES: u32 = 60;
+
+/// Slurm batch-job compute provisioner implementing [`ComputeProvisioner`] for
+/// [`ComputeProviderKind::Slurm`].
+///
+/// Submits bounded worker batch jobs through [`crate::slurm::SlurmClusterBridge`]
+/// on scale-up and cancels excess worker jobs via `scancel` on scale-down.
+#[derive(Debug)]
+pub struct SlurmComputeProvisioner {
+    bridge: Arc<crate::slurm::SlurmClusterBridge>,
+    max_workers: u32,
+    worker_cpus: u32,
+    worker_memory_mb: u64,
+    worker_gpus: u32,
+    worker_time_limit_minutes: u32,
+    worker_command: Vec<String>,
+    leases: Mutex<BTreeMap<String, Vec<ProvisionedWorkerLease>>>,
+}
+
+impl SlurmComputeProvisioner {
+    /// Construct a Slurm compute provisioner backed by `bridge`.
+    #[must_use]
+    pub fn new(bridge: Arc<crate::slurm::SlurmClusterBridge>) -> Self {
+        Self::with_max_workers(bridge, MAX_POOL_WORKERS)
+    }
+
+    /// Construct a Slurm compute provisioner with an explicit worker ceiling.
+    #[must_use]
+    pub fn with_max_workers(
+        bridge: Arc<crate::slurm::SlurmClusterBridge>,
+        max_workers: u32,
+    ) -> Self {
+        Self {
+            bridge,
+            max_workers: max_workers.clamp(1, MAX_POOL_WORKERS),
+            worker_cpus: DEFAULT_SLURM_WORKER_CPUS,
+            worker_memory_mb: DEFAULT_SLURM_WORKER_MEMORY_MB,
+            worker_gpus: 0,
+            worker_time_limit_minutes: DEFAULT_SLURM_WORKER_TIME_MINUTES,
+            worker_command: vec!["kiln-worker".to_owned(), "--ephemeral".to_owned()],
+            leases: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Inspect currently tracked Slurm worker leases for `pool_id`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if `pool_id` is invalid or the internal lock is poisoned.
+    pub fn active_workers(&self, pool_id: &str) -> Result<Vec<ProvisionedWorkerLease>, String> {
+        validate_pool_id(pool_id)?;
+        let guard = self
+            .leases
+            .lock()
+            .map_err(|_| "autoscaler_lock: slurm provisioner lock poisoned".to_owned())?;
+        Ok(guard.get(pool_id).cloned().unwrap_or_default())
+    }
+}
+
+impl ComputeProvisioner for SlurmComputeProvisioner {
+    fn kind(&self) -> ComputeProviderKind {
+        ComputeProviderKind::Slurm
+    }
+
+    fn scale_up(
+        &self,
+        pool_id: &str,
+        delta: u32,
+        now_ms: u64,
+    ) -> Result<ProvisionedWorkers, String> {
+        validate_pool_id(pool_id)?;
+        if delta == 0 {
+            return Err("autoscaler_scale_up: delta must be at least 1".into());
+        }
+        let Some(cfg) = self.bridge.config().filter(|c| c.enabled) else {
+            return Err(format!(
+                "compute_provisioner_unavailable: cannot scale_up pool '{pool_id}' (Slurm): slurm cluster integration is not configured or disabled"
+            ));
+        };
+        let mut guard = self
+            .leases
+            .lock()
+            .map_err(|_| "autoscaler_lock: slurm provisioner lock poisoned".to_owned())?;
+        let pool_leases = guard.entry(pool_id.to_owned()).or_default();
+        let current_count = u32::try_from(pool_leases.len()).unwrap_or(u32::MAX);
+        let next_count = current_count
+            .checked_add(delta)
+            .ok_or_else(|| "autoscaler_capacity: worker count overflow".to_owned())?;
+        let hard_cap = self.max_workers.min(MAX_POOL_WORKERS);
+        if next_count > hard_cap {
+            return Err(format!(
+                "autoscaler_capacity: pool '{pool_id}' cannot scale up by {delta} from {current_count} beyond limit {hard_cap}"
+            ));
+        }
+
+        let cpus = self.worker_cpus.clamp(1, cfg.max_cpus);
+        let memory_mb = self
+            .worker_memory_mb
+            .clamp(crate::config::MIN_SLURM_MEMORY_MB, cfg.max_memory_mb);
+        let gpus = self.worker_gpus.min(cfg.max_gpus);
+        let time_limit_minutes = self
+            .worker_time_limit_minutes
+            .clamp(1, cfg.max_time_limit_minutes);
+
+        let mut worker_ids = Vec::with_capacity(usize::try_from(delta).unwrap_or(0));
+        for index in 0..delta {
+            let mut command = self.worker_command.clone();
+            command.push("--pool".to_owned());
+            command.push(pool_id.to_owned());
+            let label = format!("kiln-{pool_id}-{index}");
+            let trimmed_label: String = label
+                .chars()
+                .take(crate::slurm::MAX_SLURM_JOB_LABEL_BYTES)
+                .collect();
+            let req = kiln_fleet_core::wire_types::SlurmSubmitRequest {
+                partition: cfg.default_partition.clone(),
+                cpus,
+                memory_mb,
+                gpus,
+                time_limit_minutes,
+                command,
+                work_id: None,
+                tenant: None,
+                job_label: Some(trimmed_label),
+                expected_rv: None,
+            };
+            let submitted = self
+                .bridge
+                .submit_job(&req, "autoscaler", now_ms)
+                .map_err(|err| format!("{}: {}", err.code(), err.message()))?;
+            let worker_id = submitted.correlation_id;
+            pool_leases.push(ProvisionedWorkerLease {
+                schema: WORKER_LEASE_SCHEMA.to_owned(),
+                pool_id: pool_id.to_owned(),
+                worker_id: worker_id.clone(),
+                provider: ComputeProviderKind::Slurm,
+                created_ms: now_ms,
+            });
+            worker_ids.push(worker_id);
+        }
+
+        Ok(ProvisionedWorkers {
+            pool_id: pool_id.to_owned(),
+            provider: ComputeProviderKind::Slurm,
+            worker_ids,
+            provisioned_ms: now_ms,
+        })
+    }
+
+    fn scale_down(&self, pool_id: &str, delta: u32, _now_ms: u64) -> Result<Vec<String>, String> {
+        validate_pool_id(pool_id)?;
+        if delta == 0 {
+            return Err("autoscaler_scale_down: delta must be at least 1".into());
+        }
+        if !self.bridge.is_enabled() {
+            return Err(format!(
+                "compute_provisioner_unavailable: cannot scale_down pool '{pool_id}' (Slurm): slurm cluster integration is not configured or disabled"
+            ));
+        }
+        let mut guard = self
+            .leases
+            .lock()
+            .map_err(|_| "autoscaler_lock: slurm provisioner lock poisoned".to_owned())?;
+        let pool_leases = guard.entry(pool_id.to_owned()).or_default();
+        let requested = usize::try_from(delta).unwrap_or(usize::MAX);
+        if requested > pool_leases.len() {
+            return Err(format!(
+                "autoscaler_scale_down: requested retirement of {delta} slurm workers in pool '{pool_id}', but only {} active leases exist",
+                pool_leases.len()
+            ));
+        }
+        let mut retired = Vec::with_capacity(requested);
+        for _ in 0..requested {
+            if let Some(lease) = pool_leases.pop() {
+                let _ = self
+                    .bridge
+                    .cancel_job(
+                        &lease.worker_id,
+                        Some("autoscaler scale_down"),
+                        "autoscaler",
+                    )
+                    .map_err(|err| format!("{}: {}", err.code(), err.message()))?;
+                retired.push(lease.worker_id);
+            }
+        }
+        Ok(retired)
+    }
+}
+
+/// Exhaustively select the compute provisioner for `provider` without wildcard panics.
+///
+/// # Errors
+/// Returns a diagnostic if a configured provisioner cannot be initialized.
+pub fn provisioner_for_provider(
+    provider: ComputeProviderKind,
+    autoscale_state_dir: Option<&Path>,
+    slurm_provisioner: Option<Arc<SlurmComputeProvisioner>>,
+) -> Result<Arc<dyn ComputeProvisioner>, String> {
+    match provider {
+        ComputeProviderKind::MicroVmPool => match autoscale_state_dir {
+            Some(dir) => Ok(Arc::new(LocalMicroVmProvisioner::new(dir.to_path_buf())?)),
+            None => Ok(Arc::new(FailClosedProvisioner::new(
+                ComputeProviderKind::MicroVmPool,
+                "autoscale_state_dir is not configured",
+            ))),
+        },
+        ComputeProviderKind::Slurm => match slurm_provisioner {
+            Some(prov) if prov.bridge.is_enabled() => Ok(prov),
+            _ => Ok(Arc::new(FailClosedProvisioner::new(
+                ComputeProviderKind::Slurm,
+                "slurm cluster integration is not configured or disabled",
+            ))),
+        },
+        ComputeProviderKind::CloudApi => Ok(Arc::new(FailClosedProvisioner::new(
+            ComputeProviderKind::CloudApi,
+            "cloud_api compute provisioner is not configured",
+        ))),
+        ComputeProviderKind::BareMetalWake => Ok(Arc::new(FailClosedProvisioner::new(
+            ComputeProviderKind::BareMetalWake,
+            "bare_metal_wake compute provisioner is not configured",
+        ))),
+        ComputeProviderKind::DryRun => Ok(Arc::new(FailClosedProvisioner::default())),
     }
 }
 
@@ -1392,6 +1625,158 @@ mod tests {
             hold_report.decision,
             AutoscaleDecision::Hold { .. }
         ));
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct MockSlurmScaleRunner {
+        next_job_id: AtomicU64,
+        cancelled: Mutex<Vec<String>>,
+    }
+
+    impl crate::slurm::SlurmCommandRunner for MockSlurmScaleRunner {
+        fn run(
+            &self,
+            program: &Path,
+            args: &[String],
+            _current_dir: &Path,
+            _stdin: Option<&[u8]>,
+        ) -> Result<crate::slurm::SlurmCommandOutput, String> {
+            let bin = program
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            match bin {
+                "sinfo" | "squeue" => Ok(crate::slurm::SlurmCommandOutput {
+                    exit_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+                "sbatch" => {
+                    let id = self.next_job_id.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::slurm::SlurmCommandOutput {
+                        exit_code: Some(0),
+                        stdout: format!("{id}\n"),
+                        stderr: String::new(),
+                    })
+                }
+                "scancel" => {
+                    if let Ok(mut guard) = self.cancelled.lock() {
+                        guard.extend(args.iter().cloned());
+                    }
+                    Ok(crate::slurm::SlurmCommandOutput {
+                        exit_code: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    })
+                }
+                other => Err(format!("unexpected binary {other}")),
+            }
+        }
+    }
+
+    #[test]
+    fn slurm_compute_provisioner_scales_up_down_and_fails_closed_when_disabled()
+    -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let slurm_spec = AutoscalePoolSpec {
+            pool_id: "hpc-gpu".into(),
+            provider: ComputeProviderKind::Slurm,
+            min_workers: 0,
+            max_workers: 6,
+            target_queue_per_worker: 2,
+            scale_up_cooldown_ms: 30_000,
+            scale_down_cooldown_ms: 60_000,
+            max_scale_step: 4,
+            unit_cost_cents_per_hour: 100,
+            max_hourly_budget_cents: 1_000,
+        };
+
+        // Unconfigured Slurm bridge fails closed cleanly.
+        let unconfigured =
+            SlurmComputeProvisioner::new(Arc::new(crate::slurm::SlurmClusterBridge::new(None)));
+        let up_obs = AutoscaleObservation {
+            queue_depth: 4,
+            active_workers: 0,
+            idle_workers: 0,
+            draining_workers: 0,
+            pressure_permille: 500,
+            now_ms: 50_000,
+            last_scale_ms: None,
+        };
+        let err = apply_compute_scale(&slurm_spec, &up_obs, &unconfigured)
+            .err()
+            .ok_or_else(|| "expected fail-closed unconfigured Slurm refusal".to_owned())?;
+        assert!(err.contains("compute_provisioner_unavailable"), "{err}");
+
+        // Enabled Slurm bridge submits worker jobs on scale-up and cancels via scancel on scale-down.
+        let runner = Arc::new(MockSlurmScaleRunner {
+            next_job_id: AtomicU64::new(500),
+            cancelled: Mutex::new(Vec::new()),
+        });
+        let cfg = crate::config::SlurmFleetConfig {
+            enabled: true,
+            cluster: "onix-hpc".to_owned(),
+            default_partition: "gpu-a100".to_owned(),
+            allowed_partitions: vec!["gpu-a100".to_owned()],
+            account: None,
+            qos: None,
+            sbatch: PathBuf::from("/usr/bin/sbatch"),
+            squeue: PathBuf::from("/usr/bin/squeue"),
+            scancel: PathBuf::from("/usr/bin/scancel"),
+            sacct: PathBuf::from("/usr/bin/sacct"),
+            sinfo: PathBuf::from("/usr/bin/sinfo"),
+            work_dir: dir.path().to_path_buf(),
+            max_cpus: 32,
+            max_memory_mb: 65_536,
+            max_gpus: 4,
+            max_time_limit_minutes: 1_440,
+            max_in_flight: 16,
+            gres_gpu_prefix: None,
+        };
+        let bridge = Arc::new(crate::slurm::SlurmClusterBridge::with_runner(
+            Some(cfg),
+            Arc::clone(&runner) as Arc<dyn crate::slurm::SlurmCommandRunner>,
+        ));
+        let slurm_prov = Arc::new(SlurmComputeProvisioner::new(bridge));
+        let selected = provisioner_for_provider(
+            ComputeProviderKind::Slurm,
+            None,
+            Some(Arc::clone(&slurm_prov)),
+        )?;
+        assert_eq!(selected.kind(), ComputeProviderKind::Slurm);
+
+        let up_report = apply_compute_scale(&slurm_spec, &up_obs, selected.as_ref())?;
+        assert!(up_report.applied);
+        assert_eq!(up_report.provider, ComputeProviderKind::Slurm);
+        assert_eq!(up_report.provisioned.len(), 2);
+        let active = slurm_prov.active_workers("hpc-gpu")?;
+        assert_eq!(active.len(), 2);
+        assert!(
+            active
+                .iter()
+                .all(|l| l.provider == ComputeProviderKind::Slurm)
+        );
+
+        let down_obs = AutoscaleObservation {
+            queue_depth: 0,
+            active_workers: 1,
+            idle_workers: 1,
+            draining_workers: 0,
+            pressure_permille: 100,
+            now_ms: 150_000,
+            last_scale_ms: Some(50_000),
+        };
+        let down_report = apply_compute_scale(&slurm_spec, &down_obs, selected.as_ref())?;
+        assert!(down_report.applied);
+        assert_eq!(down_report.retired.len(), 1);
+        assert_eq!(slurm_prov.active_workers("hpc-gpu")?.len(), 1);
+        let cancelled = runner
+            .cancelled
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        assert_eq!(cancelled, vec!["501".to_owned()]);
         Ok(())
     }
 

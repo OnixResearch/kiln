@@ -1489,6 +1489,152 @@ pub struct FairnessStatusDto {
     pub tenants: Vec<TenantUsageDto>,
 }
 
+// --- Session claim renewal DTOs ---
+
+/// Request payload for `POST /v1/claims/renew-session`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewSessionRequest {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_minutes: Option<u64>,
+}
+
+/// Summary of one renewed claim returned inside [`RenewSessionResponse`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RenewedClaimSummaryDto {
+    pub identity: HexIdentity,
+    pub scope: String,
+    pub previous_fence: u64,
+    pub fence: u64,
+    pub expires_ms: u64,
+    pub next_renew_after_ms: u64,
+}
+
+/// Response payload for `POST /v1/claims/renew-session`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RenewSessionResponse {
+    pub session: String,
+    #[serde(default)]
+    pub renewed: Vec<RenewedClaimSummaryDto>,
+    #[serde(default)]
+    pub skipped: Vec<String>,
+}
+
+// --- Slurm cluster observation and job submission DTOs ---
+
+/// Observed capacity and state of one Slurm partition returned inside [`SlurmClusterStatusDto`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SlurmPartitionDto {
+    pub name: String,
+    pub state: String,
+    pub nodes_idle: u32,
+    pub nodes_allocated: u32,
+    pub nodes_total: u32,
+    pub cpus_idle: u32,
+    pub cpus_total: u32,
+    pub gpus_idle: u32,
+    pub gpus_total: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_time_minutes: Option<u32>,
+}
+
+/// Summary of one Slurm job observed by Kiln.
+///
+/// Kiln's BLAKE3 `correlation_id` is the primary identity; the provider-native
+/// Slurm job identifier is carried strictly as `external_ref`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SlurmJobSummaryDto {
+    pub correlation_id: String,
+    pub external_ref: String,
+    pub name: String,
+    pub partition: String,
+    pub state: String,
+    pub phase: String,
+    pub cpus: u32,
+    pub memory_mb: u64,
+    #[serde(default)]
+    pub gpus: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_list: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+/// Cluster-wide Slurm capacity, partition, and active-job snapshot returned by `GET /v1/slurm/status`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SlurmClusterStatusDto {
+    pub configured: bool,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_partition: Option<String>,
+    #[serde(default)]
+    pub allowed_partitions: Vec<String>,
+    #[serde(default)]
+    pub active_jobs: usize,
+    #[serde(default)]
+    pub max_in_flight: usize,
+    #[serde(default)]
+    pub cached_at_ms: u64,
+    #[serde(default)]
+    pub partitions: Vec<SlurmPartitionDto>,
+    #[serde(default)]
+    pub jobs: Vec<SlurmJobSummaryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Request payload for `POST /v1/slurm/submit`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlurmSubmitRequest {
+    pub partition: String,
+    pub cpus: u32,
+    pub memory_mb: u64,
+    #[serde(default)]
+    pub gpus: u32,
+    pub time_limit_minutes: u32,
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<HexIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<TenantId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_rv: Option<u64>,
+}
+
+/// Request payload for `POST /v1/slurm/jobs/{id}/cancel`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlurmCancelRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Detailed Slurm job inspection payload returned by `GET /v1/slurm/jobs/{id}`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SlurmJobDetailDto {
+    pub job: SlurmJobSummaryDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<String>,
+}
+
 const _: () = {
     assert!(WorkPriority::MIN == 1);
     assert!(WorkPriority::MAX == 255);
@@ -1945,6 +2091,245 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<BulkWindowsResponse>(&bulk_json).ok(),
             Some(bulk)
+        );
+    }
+
+    #[test]
+    fn renew_session_dtos_roundtrip_and_reject_invalid_payloads() {
+        let minimal: Result<RenewSessionRequest, _> =
+            serde_json::from_str(r#"{"session":"sess-42"}"#);
+        assert_eq!(
+            minimal.ok(),
+            Some(RenewSessionRequest {
+                session: "sess-42".to_string(),
+                tool: None,
+                lease_minutes: None,
+            })
+        );
+
+        let full = RenewSessionRequest {
+            session: "sess-42".to_string(),
+            tool: Some("antigravity".to_string()),
+            lease_minutes: Some(30),
+        };
+        let encoded_req = serde_json::to_string(&full).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<RenewSessionRequest>(&encoded_req).ok(),
+            Some(full)
+        );
+
+        // Omit optional None fields when serializing.
+        let minimal_req = RenewSessionRequest {
+            session: "sess-1".to_string(),
+            tool: None,
+            lease_minutes: None,
+        };
+        let minimal_json = serde_json::to_string(&minimal_req).unwrap_or_default();
+        assert!(!minimal_json.contains("\"tool\""));
+        assert!(!minimal_json.contains("\"lease_minutes\""));
+
+        // Negative: unknown fields and missing required session are rejected.
+        assert!(
+            serde_json::from_str::<RenewSessionRequest>(
+                r#"{"session":"sess-1","unexpected":true}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<RenewSessionRequest>(r#"{"tool":"omp"}"#).is_err());
+
+        // Response DTO positive roundtrip + negative malformed HexIdentity rejection.
+        let valid_hex = "0123456789abcdef".repeat(4);
+        let identity = match HexIdentity::parse(&valid_hex) {
+            Ok(id) => id,
+            Err(err) => {
+                assert_eq!(err, "");
+                return;
+            }
+        };
+        let response = RenewSessionResponse {
+            session: "sess-42".to_string(),
+            renewed: vec![RenewedClaimSummaryDto {
+                identity,
+                scope: "onixresearch/kiln crates/kiln-fleet-core".to_string(),
+                previous_fence: 1802,
+                fence: 1803,
+                expires_ms: 1_700_000_000_000,
+                next_renew_after_ms: 600_000,
+            }],
+            skipped: vec!["already-expired".to_string()],
+        };
+        let encoded_resp = serde_json::to_string(&response).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<RenewSessionResponse>(&encoded_resp).ok(),
+            Some(response)
+        );
+
+        assert!(
+            serde_json::from_str::<RenewedClaimSummaryDto>(
+                r#"{
+                    "identity": "not-64-hex",
+                    "scope": "onixresearch/kiln .",
+                    "previous_fence": 1,
+                    "fence": 2,
+                    "expires_ms": 1000,
+                    "next_renew_after_ms": 300
+                }"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn slurm_dtos_roundtrip_and_enforce_request_bounds() {
+        let valid_hex = "0123456789abcdef".repeat(4);
+        let submit: Result<SlurmSubmitRequest, _> = serde_json::from_str(&format!(
+            r#"{{
+                "partition": "gpu-a100",
+                "cpus": 8,
+                "memory_mb": 32768,
+                "gpus": 2,
+                "time_limit_minutes": 60,
+                "command": ["nix", "build"],
+                "work_id": "{valid_hex}",
+                "tenant": "Alice@Onix.dev",
+                "job_label": "train-wave-1",
+                "expected_rv": 14
+            }}"#
+        ));
+        assert!(submit.is_ok());
+        if let Ok(req) = submit {
+            assert_eq!(req.partition, "gpu-a100");
+            assert_eq!(req.gpus, 2);
+            assert_eq!(
+                req.work_id.as_ref().map(HexIdentity::as_str),
+                Some(valid_hex.as_str())
+            );
+            assert_eq!(
+                req.tenant.as_ref().map(TenantId::as_str),
+                Some("alice@onix.dev")
+            );
+            assert_eq!(req.expected_rv, Some(14));
+            let encoded = serde_json::to_string(&req).unwrap_or_default();
+            assert_eq!(
+                serde_json::from_str::<SlurmSubmitRequest>(&encoded).ok(),
+                Some(req)
+            );
+        }
+
+        // Default gpus = 0 when omitted.
+        let cpu_only: Result<SlurmSubmitRequest, _> = serde_json::from_str(
+            r#"{
+                "partition": "cpu",
+                "cpus": 4,
+                "memory_mb": 4096,
+                "time_limit_minutes": 15,
+                "command": ["cargo", "test"]
+            }"#,
+        );
+        assert_eq!(cpu_only.ok().map(|req| req.gpus), Some(0));
+
+        // Negative: malformed work_id, malformed tenant, and unknown fields rejected.
+        assert!(
+            serde_json::from_str::<SlurmSubmitRequest>(
+                r#"{
+                    "partition": "gpu",
+                    "cpus": 4,
+                    "memory_mb": 4096,
+                    "time_limit_minutes": 15,
+                    "command": ["echo"],
+                    "work_id": "not-hex"
+                }"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SlurmSubmitRequest>(
+                r#"{
+                    "partition": "gpu",
+                    "cpus": 4,
+                    "memory_mb": 4096,
+                    "time_limit_minutes": 15,
+                    "command": ["echo"],
+                    "tenant": "../escape"
+                }"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SlurmSubmitRequest>(
+                r#"{
+                    "partition": "gpu",
+                    "cpus": 4,
+                    "memory_mb": 4096,
+                    "time_limit_minutes": 15,
+                    "command": ["echo"],
+                    "unknown_field": 1
+                }"#
+            )
+            .is_err()
+        );
+
+        let empty_cancel: Result<SlurmCancelRequest, _> = serde_json::from_str("{}");
+        assert_eq!(empty_cancel.ok(), Some(SlurmCancelRequest { reason: None }));
+        assert!(serde_json::from_str::<SlurmCancelRequest>(r#"{"bogus":true}"#).is_err());
+
+        let job = SlurmJobSummaryDto {
+            correlation_id: valid_hex,
+            external_ref: "slurm-12345".to_string(),
+            name: "kiln-train".to_string(),
+            partition: "gpu-a100".to_string(),
+            state: "RUNNING".to_string(),
+            phase: "running".to_string(),
+            cpus: 8,
+            memory_mb: 32_768,
+            gpus: 2,
+            tenant: Some("alice@onix.dev".to_string()),
+            work_id: None,
+            elapsed_secs: Some(120),
+            time_limit_minutes: Some(60),
+            node_list: Some("gpu01".to_string()),
+            exit_code: None,
+        };
+        let status = SlurmClusterStatusDto {
+            configured: true,
+            enabled: true,
+            cluster: Some("onix-hpc".to_string()),
+            default_partition: Some("gpu-a100".to_string()),
+            allowed_partitions: vec!["gpu-a100".to_string(), "cpu".to_string()],
+            active_jobs: 1,
+            max_in_flight: 16,
+            cached_at_ms: 1_700_000_000_000,
+            partitions: vec![SlurmPartitionDto {
+                name: "gpu-a100".to_string(),
+                state: "up".to_string(),
+                nodes_idle: 3,
+                nodes_allocated: 1,
+                nodes_total: 4,
+                cpus_idle: 96,
+                cpus_total: 128,
+                gpus_idle: 6,
+                gpus_total: 8,
+                max_time_minutes: Some(1_440),
+            }],
+            jobs: vec![job.clone()],
+            error: None,
+        };
+        let status_json = serde_json::to_string(&status).unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<SlurmClusterStatusDto>(&status_json).ok(),
+            Some(status)
+        );
+
+        let detail = SlurmJobDetailDto {
+            job,
+            stdout_tail: Some("step 10/10 ok\n".to_string()),
+            stderr_tail: None,
+        };
+        let detail_json = serde_json::to_string(&detail).unwrap_or_default();
+        assert!(!detail_json.contains("\"stderr_tail\""));
+        assert_eq!(
+            serde_json::from_str::<SlurmJobDetailDto>(&detail_json).ok(),
+            Some(detail)
         );
     }
 }

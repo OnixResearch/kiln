@@ -37,6 +37,8 @@ pub const DEFAULT_MIN_MEMORY_MB: u64 = 128;
 pub const DEFAULT_MAX_MEMORY_MB: u64 = 262_144;
 pub const DEFAULT_MIN_TIME_LIMIT_MINUTES: u32 = 1;
 pub const DEFAULT_MAX_TIME_LIMIT_MINUTES: u32 = 1_440;
+pub const DEFAULT_MAX_GPUS: u32 = 8;
+pub const DEFAULT_GRES_GPU_PREFIX: &str = "gpu";
 
 pub const MAX_SLURM_JOB_ID_LEN: usize = 20;
 pub const MAX_SLURM_CLUSTER_LEN: usize = 64;
@@ -48,6 +50,15 @@ pub const REQUIRED_SINGLE_TASK_COUNT: u32 = 1;
 
 const SQUEUE_MIN_COLUMNS: usize = 2;
 const SQUEUE_MAX_COLUMNS: usize = 5;
+const SINFO_FORMAT: &str = "%P|%a|%F|%C|%l|%G";
+const HOURS_PER_DAY: u32 = 24;
+const MINUTES_PER_HOUR: u32 = 60;
+const MINUTES_PER_DAY: u32 = HOURS_PER_DAY * MINUTES_PER_HOUR;
+const SECONDS_PER_MINUTE: u32 = 60;
+
+const fn default_max_gpus() -> u32 {
+    DEFAULT_MAX_GPUS
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,7 +83,6 @@ impl SlurmRequestedFeature {
             self,
             Self::InteractivePty
                 | Self::LiveAttach
-                | Self::GpuGres
                 | Self::JobArray
                 | Self::MultiNode
                 | Self::GuestNetworking
@@ -86,7 +96,10 @@ pub struct SlurmExecutablePaths {
     pub sbatch_path: PathBuf,
     pub squeue_path: PathBuf,
     pub scancel_path: PathBuf,
+    #[serde(default)]
     pub sacct_path: Option<PathBuf>,
+    #[serde(default)]
+    pub sinfo: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -98,6 +111,8 @@ pub struct SlurmPolicyBounds {
     pub max_memory_mb: u64,
     pub min_time_limit_minutes: u32,
     pub max_time_limit_minutes: u32,
+    #[serde(default = "default_max_gpus")]
+    pub max_gpus: u32,
     pub max_argv_items: usize,
     pub max_arg_bytes: usize,
     pub max_action_bytes: usize,
@@ -121,6 +136,7 @@ impl Default for SlurmPolicyBounds {
             max_memory_mb: DEFAULT_MAX_MEMORY_MB,
             min_time_limit_minutes: DEFAULT_MIN_TIME_LIMIT_MINUTES,
             max_time_limit_minutes: DEFAULT_MAX_TIME_LIMIT_MINUTES,
+            max_gpus: DEFAULT_MAX_GPUS,
             max_argv_items: DEFAULT_MAX_ARGV_ITEMS,
             max_arg_bytes: DEFAULT_MAX_ARG_BYTES,
             max_action_bytes: DEFAULT_MAX_ACTION_BYTES,
@@ -157,6 +173,8 @@ pub struct SlurmProfile {
     pub enabled: bool,
     pub provider: ProviderProfileId,
     pub cluster_name: Option<String>,
+    #[serde(default)]
+    pub gres_gpu_prefix: Option<String>,
     pub executables: SlurmExecutablePaths,
     pub allowed_partitions: BTreeSet<String>,
     pub allowed_accounts: BTreeSet<String>,
@@ -174,11 +192,13 @@ impl SlurmProfile {
             enabled: false,
             provider: ProviderProfileId::new("slurm-remote-v1")?,
             cluster_name: None,
+            gres_gpu_prefix: None,
             executables: SlurmExecutablePaths {
                 sbatch_path: PathBuf::from("/usr/bin/sbatch"),
                 squeue_path: PathBuf::from("/usr/bin/squeue"),
                 scancel_path: PathBuf::from("/usr/bin/scancel"),
                 sacct_path: None,
+                sinfo: None,
             },
             allowed_partitions: BTreeSet::new(),
             allowed_accounts: BTreeSet::new(),
@@ -222,6 +242,8 @@ pub struct SlurmResources {
     pub time_limit_minutes: u32,
     pub nodes: u32,
     pub ntasks: u32,
+    #[serde(default)]
+    pub gpus: u32,
     pub gres: Option<String>,
     pub array_spec: Option<String>,
 }
@@ -299,6 +321,20 @@ pub struct SlurmJobRecord {
     pub reason: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SlurmPartitionInfo {
+    pub name: String,
+    pub state: String,
+    pub nodes_idle: u32,
+    pub nodes_allocated: u32,
+    pub nodes_total: u32,
+    pub cpus_idle: u32,
+    pub cpus_total: u32,
+    pub gpus_idle: u32,
+    pub gpus_total: u32,
+    pub max_time_minutes: Option<u32>,
+}
+
 /// Validates structural profile configuration without requiring `enabled == true`.
 pub fn validate_profile_structure(profile: &SlurmProfile) -> CoreResult<()> {
     if profile.schema != SLURM_PROFILE_SCHEMA {
@@ -311,14 +347,26 @@ pub fn validate_profile_structure(profile: &SlurmProfile) -> CoreResult<()> {
     if let Some(cluster) = &profile.cluster_name {
         validate_slurm_identifier(cluster, MAX_SLURM_CLUSTER_LEN, "slurm.cluster_name")?;
     }
-    validate_clean_absolute_path(&profile.executables.sbatch_path, "slurm.executables.sbatch_path")?;
-    validate_clean_absolute_path(&profile.executables.squeue_path, "slurm.executables.squeue_path")?;
+    if let Some(prefix) = &profile.gres_gpu_prefix {
+        validate_gres_gpu_prefix(prefix, "slurm.gres_gpu_prefix")?;
+    }
+    validate_clean_absolute_path(
+        &profile.executables.sbatch_path,
+        "slurm.executables.sbatch_path",
+    )?;
+    validate_clean_absolute_path(
+        &profile.executables.squeue_path,
+        "slurm.executables.squeue_path",
+    )?;
     validate_clean_absolute_path(
         &profile.executables.scancel_path,
         "slurm.executables.scancel_path",
     )?;
     if let Some(sacct_path) = &profile.executables.sacct_path {
         validate_clean_absolute_path(sacct_path, "slurm.executables.sacct_path")?;
+    }
+    if let Some(sinfo) = &profile.executables.sinfo {
+        validate_clean_absolute_path(Path::new(sinfo), "slurm.executables.sinfo")?;
     }
     if profile.allowed_partitions.len() > MAX_COLLECTION_ITEMS {
         return Err(Diagnostic::new(
@@ -328,7 +376,11 @@ pub fn validate_profile_structure(profile: &SlurmProfile) -> CoreResult<()> {
         ));
     }
     for partition in &profile.allowed_partitions {
-        validate_slurm_identifier(partition, MAX_SLURM_IDENTIFIER_LEN, "slurm.allowed_partitions")?;
+        validate_slurm_identifier(
+            partition,
+            MAX_SLURM_IDENTIFIER_LEN,
+            "slurm.allowed_partitions",
+        )?;
     }
     if profile.allowed_accounts.len() > MAX_COLLECTION_ITEMS {
         return Err(Diagnostic::new(
@@ -402,7 +454,8 @@ pub fn admit_submission(
     admit_requested_capabilities(profile, spec)?;
     admit_resources(profile, &spec.resources)?;
     validate_clean_absolute_path(&spec.program, "slurm.submission.program")?;
-    let working_dir = validate_clean_absolute_path(&spec.working_dir, "slurm.submission.working_dir")?;
+    let working_dir =
+        validate_clean_absolute_path(&spec.working_dir, "slurm.submission.working_dir")?;
     if !profile.allowed_working_dir_prefixes.is_empty()
         && !profile
             .allowed_working_dir_prefixes
@@ -468,9 +521,11 @@ pub fn admit_submission(
 pub fn build_sbatch_args(
     spec: &SlurmSubmissionSpec,
     correlation: &SlurmCorrelation,
+    gres_gpu_prefix: Option<&str>,
 ) -> CoreResult<Vec<String>> {
     let program = validate_clean_absolute_path(&spec.program, "slurm.submission.program")?;
-    let working_dir = validate_clean_absolute_path(&spec.working_dir, "slurm.submission.working_dir")?;
+    let working_dir =
+        validate_clean_absolute_path(&spec.working_dir, "slurm.submission.working_dir")?;
     let mut argv = vec![
         "--parsable".to_string(),
         format!("--nodes={}", spec.resources.nodes),
@@ -485,6 +540,11 @@ pub fn build_sbatch_args(
         format!("--job-name={}", correlation.job_name),
         format!("--comment={}", correlation.correlation_id.as_str()),
     ];
+    if spec.resources.gpus > 0 {
+        let prefix = gres_gpu_prefix.unwrap_or(DEFAULT_GRES_GPU_PREFIX);
+        validate_gres_gpu_prefix(prefix, "slurm.gres_gpu_prefix")?;
+        argv.push(format!("--gres={prefix}:{}", spec.resources.gpus));
+    }
     if let Some(stdout_path) = &spec.stdout_path {
         let path_str = validate_clean_absolute_path(stdout_path, "slurm.submission.stdout_path")?;
         argv.push(format!("--output={path_str}"));
@@ -512,6 +572,27 @@ pub fn build_squeue_args(job_id: &str) -> Vec<String> {
 #[must_use]
 pub fn build_scancel_args(job_id: &str) -> Vec<String> {
     vec![job_id.to_string()]
+}
+
+/// Builds deterministic, machine-parseable `sinfo` arguments for partition and GPU capacity observation.
+#[must_use]
+pub fn build_sinfo_args(partitions: &[String]) -> Vec<String> {
+    let mut argv = vec![
+        "--noheader".to_string(),
+        "-o".to_string(),
+        SINFO_FORMAT.to_string(),
+    ];
+    let sorted: BTreeSet<&str> = partitions
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if !sorted.is_empty() {
+        let joined: Vec<&str> = sorted.into_iter().collect();
+        argv.push(format!("--partition={}", joined.join(",")));
+    }
+    argv
 }
 
 /// Validates a Slurm operation `ExternalRef` and returns the native numeric job ID.
@@ -690,7 +771,11 @@ pub fn parse_sacct_output(expected_job_id: &str, stdout: &str) -> CoreResult<Slu
                     "sacct returned duplicate primary job rows",
                 ));
             }
-            primary_row = Some(parse_delimited_job_line(expected_job_id, line, "sacct.stdout")?);
+            primary_row = Some(parse_delimited_job_line(
+                expected_job_id,
+                line,
+                "sacct.stdout",
+            )?);
         }
     }
     Ok(primary_row.unwrap_or(SlurmJobRecord {
@@ -701,6 +786,525 @@ pub fn parse_sacct_output(expected_job_id: &str, stdout: &str) -> CoreResult<Slu
         node_list: None,
         reason: None,
     }))
+}
+
+/// Parses pipe-delimited `sinfo --noheader -o "%P|%a|%F|%C|%l|%G"` output into
+/// deterministic per-partition capacity records.
+///
+/// Multiple rows for the same partition (e.g. heterogeneous GPU node groups) are
+/// aggregated while preserving first-seen partition ordering.
+pub fn parse_sinfo_output(stdout: &str) -> CoreResult<Vec<SlurmPartitionInfo>> {
+    if contains_control_chars_except_newlines(stdout) {
+        return Err(Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            "sinfo.stdout",
+            "sinfo output contains forbidden control characters",
+        ));
+    }
+    if stdout.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut partitions: Vec<SlurmPartitionInfo> = Vec::new();
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let parsed = parse_sinfo_line(line)?;
+        if let Some(existing) = partitions.iter_mut().find(|p| p.name == parsed.name) {
+            existing.nodes_idle = existing
+                .nodes_idle
+                .checked_add(parsed.nodes_idle)
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        "slurm_malformed_sinfo_output",
+                        "sinfo.stdout.nodes",
+                        "aggregated sinfo idle node count overflowed u32",
+                    )
+                })?;
+            existing.nodes_allocated = existing
+                .nodes_allocated
+                .checked_add(parsed.nodes_allocated)
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        "slurm_malformed_sinfo_output",
+                        "sinfo.stdout.nodes",
+                        "aggregated sinfo allocated node count overflowed u32",
+                    )
+                })?;
+            existing.nodes_total = existing
+                .nodes_total
+                .checked_add(parsed.nodes_total)
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        "slurm_malformed_sinfo_output",
+                        "sinfo.stdout.nodes",
+                        "aggregated sinfo total node count overflowed u32",
+                    )
+                })?;
+            existing.cpus_idle = existing
+                .cpus_idle
+                .checked_add(parsed.cpus_idle)
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        "slurm_malformed_sinfo_output",
+                        "sinfo.stdout.cpus",
+                        "aggregated sinfo idle CPU count overflowed u32",
+                    )
+                })?;
+            existing.cpus_total = existing
+                .cpus_total
+                .checked_add(parsed.cpus_total)
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        "slurm_malformed_sinfo_output",
+                        "sinfo.stdout.cpus",
+                        "aggregated sinfo total CPU count overflowed u32",
+                    )
+                })?;
+            existing.gpus_idle = existing
+                .gpus_idle
+                .checked_add(parsed.gpus_idle)
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        "slurm_malformed_sinfo_output",
+                        "sinfo.stdout.gres",
+                        "aggregated sinfo idle GPU count overflowed u32",
+                    )
+                })?;
+            existing.gpus_total = existing
+                .gpus_total
+                .checked_add(parsed.gpus_total)
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        "slurm_malformed_sinfo_output",
+                        "sinfo.stdout.gres",
+                        "aggregated sinfo total GPU count overflowed u32",
+                    )
+                })?;
+        } else {
+            if partitions.len() >= MAX_COLLECTION_ITEMS {
+                return Err(Diagnostic::new(
+                    "slurm_sinfo_partition_limit",
+                    "sinfo.stdout",
+                    "sinfo output exceeded the named partition collection bound",
+                ));
+            }
+            partitions.push(parsed);
+        }
+    }
+    Ok(partitions)
+}
+
+fn parse_sinfo_line(line: &str) -> CoreResult<SlurmPartitionInfo> {
+    let mut parts = line.split('|');
+    let (
+        Some(raw_partition),
+        Some(raw_state),
+        Some(raw_nodes),
+        Some(raw_cpus),
+        Some(raw_time),
+        Some(raw_gres),
+        None,
+    ) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    )
+    else {
+        return Err(Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            "sinfo.stdout",
+            "sinfo row must contain exactly 6 pipe-delimited columns",
+        ));
+    };
+
+    let partition_trimmed = raw_partition.trim();
+    let name = partition_trimmed
+        .strip_suffix('*')
+        .unwrap_or(partition_trimmed);
+    validate_slurm_identifier(name, MAX_SLURM_IDENTIFIER_LEN, "sinfo.stdout.partition").map_err(
+        |_| {
+            Diagnostic::new(
+                "slurm_malformed_sinfo_output",
+                "sinfo.stdout.partition",
+                "sinfo partition name is invalid",
+            )
+        },
+    )?;
+
+    let state = raw_state.trim();
+    validate_slurm_identifier(state, MAX_SLURM_IDENTIFIER_LEN, "sinfo.stdout.state").map_err(
+        |_| {
+            Diagnostic::new(
+                "slurm_malformed_sinfo_output",
+                "sinfo.stdout.state",
+                "sinfo partition state is invalid",
+            )
+        },
+    )?;
+
+    let (nodes_allocated, nodes_idle, _nodes_other, nodes_total) =
+        parse_aiot_quad(raw_nodes, "sinfo.stdout.nodes")?;
+    let (_cpus_allocated, cpus_idle, _cpus_other, cpus_total) =
+        parse_aiot_quad(raw_cpus, "sinfo.stdout.cpus")?;
+    let max_time_minutes = parse_sinfo_time_limit(raw_time)?;
+    let gpus_per_node = parse_sinfo_gres_gpus(raw_gres)?;
+
+    let gpus_idle = nodes_idle.checked_mul(gpus_per_node).ok_or_else(|| {
+        Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            "sinfo.stdout.gres",
+            "sinfo idle GPU capacity overflowed u32",
+        )
+    })?;
+    let gpus_total = nodes_total.checked_mul(gpus_per_node).ok_or_else(|| {
+        Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            "sinfo.stdout.gres",
+            "sinfo total GPU capacity overflowed u32",
+        )
+    })?;
+
+    Ok(SlurmPartitionInfo {
+        name: name.to_string(),
+        state: state.to_string(),
+        nodes_idle,
+        nodes_allocated,
+        nodes_total,
+        cpus_idle,
+        cpus_total,
+        gpus_idle,
+        gpus_total,
+        max_time_minutes,
+    })
+}
+
+fn parse_aiot_quad(raw: &str, field: &'static str) -> CoreResult<(u32, u32, u32, u32)> {
+    let mut parts = raw.trim().split('/');
+    let (Some(a), Some(i), Some(o), Some(t), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            field,
+            "sinfo A/I/O/T counter must contain exactly 4 slash-separated integers",
+        ));
+    };
+    let alloc = parse_ascii_u32(a, field)?;
+    let idle = parse_ascii_u32(i, field)?;
+    let other = parse_ascii_u32(o, field)?;
+    let total = parse_ascii_u32(t, field)?;
+    let sum = alloc.checked_add(idle).and_then(|v| v.checked_add(other));
+    if sum != Some(total) {
+        return Err(Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            field,
+            "sinfo A/I/O/T counters do not sum to total",
+        ));
+    }
+    Ok((alloc, idle, other, total))
+}
+
+fn parse_sinfo_time_limit(raw: &str) -> CoreResult<Option<u32>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            "sinfo.stdout.max_time",
+            "sinfo time limit field must not be empty",
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("infinite") || trimmed.eq_ignore_ascii_case("unlimited") {
+        return Ok(None);
+    }
+    let (days, rest) = match trimmed.split_once('-') {
+        Some((day_str, rest)) => {
+            if rest.contains('-') {
+                return Err(Diagnostic::new(
+                    "slurm_malformed_sinfo_output",
+                    "sinfo.stdout.max_time",
+                    "sinfo time limit contained multiple day separators",
+                ));
+            }
+            let days = parse_ascii_u32(day_str, "sinfo.stdout.max_time")?;
+            (Some(days), rest)
+        }
+        None => (None, trimmed),
+    };
+    let mut parts = rest.split(':');
+    let first = parts.next();
+    let second = parts.next();
+    let third = parts.next();
+    let fourth = parts.next();
+    if fourth.is_some() {
+        return Err(Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            "sinfo.stdout.max_time",
+            "sinfo time limit contained too many colon segments",
+        ));
+    }
+    let (hours, minutes, seconds) = match (days, first, second, third) {
+        (Some(_), Some(h), Some(m), Some(s)) => (
+            parse_ascii_u32(h, "sinfo.stdout.max_time")?,
+            parse_ascii_u32(m, "sinfo.stdout.max_time")?,
+            parse_ascii_u32(s, "sinfo.stdout.max_time")?,
+        ),
+        (Some(_), Some(h), Some(m), None) => (
+            parse_ascii_u32(h, "sinfo.stdout.max_time")?,
+            parse_ascii_u32(m, "sinfo.stdout.max_time")?,
+            0,
+        ),
+        (Some(_), Some(h), None, None) => (parse_ascii_u32(h, "sinfo.stdout.max_time")?, 0, 0),
+        (None, Some(h), Some(m), Some(s)) => (
+            parse_ascii_u32(h, "sinfo.stdout.max_time")?,
+            parse_ascii_u32(m, "sinfo.stdout.max_time")?,
+            parse_ascii_u32(s, "sinfo.stdout.max_time")?,
+        ),
+        (None, Some(m), Some(s), None) => (
+            0,
+            parse_ascii_u32(m, "sinfo.stdout.max_time")?,
+            parse_ascii_u32(s, "sinfo.stdout.max_time")?,
+        ),
+        _ => {
+            return Err(Diagnostic::new(
+                "slurm_malformed_sinfo_output",
+                "sinfo.stdout.max_time",
+                "sinfo time limit did not match D-HH:MM:SS, HH:MM:SS, MM:SS, or infinite",
+            ));
+        }
+    };
+    if (days.is_some() && hours >= HOURS_PER_DAY)
+        || minutes >= MINUTES_PER_HOUR
+        || seconds >= SECONDS_PER_MINUTE
+    {
+        return Err(Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            "sinfo.stdout.max_time",
+            "sinfo time limit component fell outside valid clock range",
+        ));
+    }
+    let day_minutes = days
+        .unwrap_or(0)
+        .checked_mul(MINUTES_PER_DAY)
+        .ok_or_else(|| {
+            Diagnostic::new(
+                "slurm_malformed_sinfo_output",
+                "sinfo.stdout.max_time",
+                "sinfo time limit overflowed u32 minutes",
+            )
+        })?;
+    let hour_minutes = hours.checked_mul(MINUTES_PER_HOUR).ok_or_else(|| {
+        Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            "sinfo.stdout.max_time",
+            "sinfo time limit overflowed u32 minutes",
+        )
+    })?;
+    let total_minutes = day_minutes
+        .checked_add(hour_minutes)
+        .and_then(|v| v.checked_add(minutes))
+        .ok_or_else(|| {
+            Diagnostic::new(
+                "slurm_malformed_sinfo_output",
+                "sinfo.stdout.max_time",
+                "sinfo time limit overflowed u32 minutes",
+            )
+        })?;
+    Ok(Some(total_minutes))
+}
+
+fn parse_sinfo_gres_gpus(raw: &str) -> CoreResult<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            "sinfo.stdout.gres",
+            "sinfo GRES field must not be empty",
+        ));
+    }
+    if trimmed == "(null)" || trimmed.eq_ignore_ascii_case("N/A") {
+        return Ok(0);
+    }
+    let items = split_top_level_commas(trimmed)?;
+    let mut total_gpus: u32 = 0;
+    for item in items {
+        let entry = item.trim();
+        if entry.is_empty() {
+            return Err(Diagnostic::new(
+                "slurm_malformed_sinfo_output",
+                "sinfo.stdout.gres",
+                "sinfo GRES entry must not be empty",
+            ));
+        }
+        let core = strip_optional_gres_topology_suffix(entry)?;
+        let mut segments = core.split(':');
+        let (Some(name), Some(second), third, None) = (
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+        ) else {
+            return Err(Diagnostic::new(
+                "slurm_malformed_sinfo_output",
+                "sinfo.stdout.gres",
+                "sinfo GRES entry must have format name:count or name:type:count",
+            ));
+        };
+        validate_slurm_identifier(name, MAX_SLURM_IDENTIFIER_LEN, "sinfo.stdout.gres").map_err(
+            |_| {
+                Diagnostic::new(
+                    "slurm_malformed_sinfo_output",
+                    "sinfo.stdout.gres",
+                    "sinfo GRES resource name is invalid",
+                )
+            },
+        )?;
+        let count_str = match third {
+            Some(count) => {
+                validate_slurm_identifier(second, MAX_SLURM_IDENTIFIER_LEN, "sinfo.stdout.gres")
+                    .map_err(|_| {
+                        Diagnostic::new(
+                            "slurm_malformed_sinfo_output",
+                            "sinfo.stdout.gres",
+                            "sinfo GRES resource type is invalid",
+                        )
+                    })?;
+                count
+            }
+            None => second,
+        };
+        if name.eq_ignore_ascii_case(DEFAULT_GRES_GPU_PREFIX) {
+            let gpus = parse_ascii_u32(count_str, "sinfo.stdout.gres")?;
+            total_gpus = total_gpus.checked_add(gpus).ok_or_else(|| {
+                Diagnostic::new(
+                    "slurm_malformed_sinfo_output",
+                    "sinfo.stdout.gres",
+                    "sinfo GPU count overflowed u32",
+                )
+            })?;
+        } else {
+            validate_slurm_identifier(count_str, MAX_SLURM_IDENTIFIER_LEN, "sinfo.stdout.gres")
+                .map_err(|_| {
+                    Diagnostic::new(
+                        "slurm_malformed_sinfo_output",
+                        "sinfo.stdout.gres",
+                        "sinfo GRES count token is invalid",
+                    )
+                })?;
+        }
+    }
+    Ok(total_gpus)
+}
+
+fn split_top_level_commas(input: &str) -> CoreResult<Vec<&str>> {
+    let mut items = Vec::new();
+    let mut depth: u32 = 0;
+    let mut start: usize = 0;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '(' => {
+                depth = depth.checked_add(1).ok_or_else(|| {
+                    Diagnostic::new(
+                        "slurm_malformed_sinfo_output",
+                        "sinfo.stdout.gres",
+                        "sinfo GRES parenthesis nesting overflowed",
+                    )
+                })?;
+            }
+            ')' => {
+                if depth == 0 {
+                    return Err(Diagnostic::new(
+                        "slurm_malformed_sinfo_output",
+                        "sinfo.stdout.gres",
+                        "sinfo GRES contained an unmatched closing parenthesis",
+                    ));
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                let slice = input.get(start..idx).ok_or_else(|| {
+                    Diagnostic::new(
+                        "slurm_malformed_sinfo_output",
+                        "sinfo.stdout.gres",
+                        "sinfo GRES slice boundary was invalid",
+                    )
+                })?;
+                items.push(slice);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            "sinfo.stdout.gres",
+            "sinfo GRES contained an unclosed parenthesis",
+        ));
+    }
+    let tail = input.get(start..).ok_or_else(|| {
+        Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            "sinfo.stdout.gres",
+            "sinfo GRES tail slice boundary was invalid",
+        )
+    })?;
+    items.push(tail);
+    Ok(items)
+}
+
+fn strip_optional_gres_topology_suffix(entry: &str) -> CoreResult<&str> {
+    match entry.split_once('(') {
+        Some((head, rest)) => {
+            let Some(inner) = rest.strip_suffix(')') else {
+                return Err(Diagnostic::new(
+                    "slurm_malformed_sinfo_output",
+                    "sinfo.stdout.gres",
+                    "sinfo GRES parenthesized suffix must terminate the entry",
+                ));
+            };
+            if inner.is_empty() || inner.contains(['(', ')']) {
+                return Err(Diagnostic::new(
+                    "slurm_malformed_sinfo_output",
+                    "sinfo.stdout.gres",
+                    "sinfo GRES parenthesized suffix is empty or malformed",
+                ));
+            }
+            Ok(head)
+        }
+        None => {
+            if entry.contains(')') {
+                return Err(Diagnostic::new(
+                    "slurm_malformed_sinfo_output",
+                    "sinfo.stdout.gres",
+                    "sinfo GRES entry contained an unmatched closing parenthesis",
+                ));
+            }
+            Ok(entry)
+        }
+    }
+}
+
+fn parse_ascii_u32(raw: &str, field: &'static str) -> CoreResult<u32> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            field,
+            "sinfo numeric field must be an unsigned ASCII integer",
+        ));
+    }
+    raw.parse::<u32>().map_err(|_| {
+        Diagnostic::new(
+            "slurm_malformed_sinfo_output",
+            field,
+            "sinfo numeric field overflowed u32",
+        )
+    })
 }
 
 /// Maps a Slurm state string and optional Slurm exit code (`"rc"` or `"rc:sig"`)
@@ -880,6 +1484,16 @@ fn admit_requested_capabilities(
                 "requested Slurm feature is unsupported by this adapter profile",
             ));
         }
+        if *feature == SlurmRequestedFeature::GpuGres {
+            if profile.bounds.max_gpus == 0 {
+                return Err(Diagnostic::new(
+                    "slurm_unsupported_capability",
+                    "slurm.submission.requested_features",
+                    "GPU GRES feature is disabled when profile max_gpus is 0",
+                ));
+            }
+            continue;
+        }
         let required_remote_cap = match feature {
             SlurmRequestedFeature::BatchSubmit => RemoteCapability::Execute,
             SlurmRequestedFeature::JobPoll => RemoteCapability::Poll,
@@ -918,7 +1532,14 @@ fn admit_resources(profile: &SlurmProfile, resources: &SlurmResources) -> CoreRe
         return Err(Diagnostic::new(
             "slurm_unsupported_gres",
             "slurm.submission.resources.gres",
-            "GPU GRES requests are unsupported in this Slurm adapter profile",
+            "raw GRES strings are unsupported; use typed resources.gpus with profile gres_gpu_prefix",
+        ));
+    }
+    if resources.gpus > profile.bounds.max_gpus {
+        return Err(Diagnostic::new(
+            "slurm_gpu_bound",
+            "slurm.submission.resources.gpus",
+            "requested GPU count exceeds the configured Slurm max_gpus bound",
         ));
     }
     if resources.array_spec.is_some() {
@@ -1074,6 +1695,7 @@ fn derive_correlation(
     hasher.update(&spec.resources.cpus_per_task.to_le_bytes());
     hasher.update(&spec.resources.memory_mb.to_le_bytes());
     hasher.update(&spec.resources.time_limit_minutes.to_le_bytes());
+    hasher.update(&spec.resources.gpus.to_le_bytes());
     let hex = hasher.finalize().to_hex().to_string();
     let correlation_id = ContentId::from_blake3_hex(hex)?;
     let prefix = correlation_id
@@ -1118,13 +1740,9 @@ pub(crate) fn validate_clean_absolute_path<'a>(
             "path must be absolute",
         ));
     }
-    let text = path.to_str().ok_or_else(|| {
-        Diagnostic::new(
-            "slurm_path_non_utf8",
-            field,
-            "path must be valid UTF-8",
-        )
-    })?;
+    let text = path
+        .to_str()
+        .ok_or_else(|| Diagnostic::new("slurm_path_non_utf8", field, "path must be valid UTF-8"))?;
     if text.is_empty() || text.len() > DEFAULT_MAX_PATH_BYTES || contains_control_or_nul(text) {
         return Err(Diagnostic::new(
             "slurm_path_invalid",
@@ -1140,6 +1758,43 @@ pub(crate) fn validate_clean_absolute_path<'a>(
         ));
     }
     Ok(text)
+}
+
+pub(crate) fn validate_gres_gpu_prefix(value: &str, field: &'static str) -> CoreResult<()> {
+    if value.is_empty() || value.len() > MAX_SLURM_IDENTIFIER_LEN {
+        return Err(Diagnostic::new(
+            "slurm_gres_prefix_invalid",
+            field,
+            "Slurm GRES GPU prefix must be non-empty and within bounds",
+        ));
+    }
+    let mut segments = value.split(':');
+    let (Some(resource_name), resource_type, None) =
+        (segments.next(), segments.next(), segments.next())
+    else {
+        return Err(Diagnostic::new(
+            "slurm_gres_prefix_invalid",
+            field,
+            "Slurm GRES GPU prefix must have format <name> or <name>:<type>",
+        ));
+    };
+    validate_slurm_identifier(resource_name, MAX_SLURM_IDENTIFIER_LEN, field).map_err(|_| {
+        Diagnostic::new(
+            "slurm_gres_prefix_invalid",
+            field,
+            "Slurm GRES GPU prefix resource name contains disallowed characters",
+        )
+    })?;
+    if let Some(gpu_type) = resource_type {
+        validate_slurm_identifier(gpu_type, MAX_SLURM_IDENTIFIER_LEN, field).map_err(|_| {
+            Diagnostic::new(
+                "slurm_gres_prefix_invalid",
+                field,
+                "Slurm GRES GPU prefix type contains disallowed characters",
+            )
+        })?;
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_slurm_identifier(
@@ -1207,4 +1862,366 @@ fn contains_control_chars_except_newlines(value: &str) -> bool {
     value
         .chars()
         .any(|c| c.is_control() && c != '\n' && c != '\r')
+}
+
+#[cfg(test)]
+mod tests {
+    use kiln_core::types::BLAKE3_HEX_BYTES;
+
+    use super::*;
+
+    fn test_content(ch: char) -> ContentId {
+        ContentId::from_blake3_hex(ch.to_string().repeat(BLAKE3_HEX_BYTES))
+            .unwrap_or_else(|_| unreachable!())
+    }
+
+    fn test_profile() -> SlurmProfile {
+        let mut profile = SlurmProfile::disabled_default().unwrap_or_else(|_| unreachable!());
+        profile.enabled = true;
+        profile.allowed_partitions = BTreeSet::from(["gpu-a100".to_string(), "cpu".to_string()]);
+        profile.allowed_accounts = BTreeSet::from(["kiln-ci".to_string()]);
+        profile.allowed_working_dir_prefixes = vec![PathBuf::from("/var/lib/kiln/work")];
+        profile.executables.sinfo = Some("/usr/bin/sinfo".to_string());
+        profile
+    }
+
+    fn test_action() -> RemoteAction {
+        RemoteAction {
+            effect_id: EffectId::new("eff-proto-1").unwrap_or_else(|_| unreachable!()),
+            attempt_id: AttemptId::new("att-proto-1").unwrap_or_else(|_| unreachable!()),
+            pipeline_revision: PipelineRevisionId::new("rev-1").unwrap_or_else(|_| unreachable!()),
+            source_or_candidate: test_content('a'),
+            command: test_content('b'),
+            environment: test_content('c'),
+            platform: test_content('d'),
+            input_root: ExternalRef::new("kiln", "input-root", "root")
+                .unwrap_or_else(|_| unreachable!()),
+            canonical_input_root: test_content('e'),
+            declared_outputs: Vec::new(),
+            timeout_policy: test_content('f'),
+            provider: ProviderProfileId::new("slurm-remote-v1").unwrap_or_else(|_| unreachable!()),
+        }
+    }
+
+    fn test_spec(gpus: u32) -> SlurmSubmissionSpec {
+        SlurmSubmissionSpec {
+            program: PathBuf::from("/usr/bin/env"),
+            args: vec!["--ok".to_string()],
+            working_dir: PathBuf::from("/var/lib/kiln/work/job-1"),
+            resources: SlurmResources {
+                partition: "gpu-a100".to_string(),
+                account: "kiln-ci".to_string(),
+                cpus_per_task: 4,
+                memory_mb: 16_384,
+                time_limit_minutes: 60,
+                nodes: 1,
+                ntasks: 1,
+                gpus,
+                gres: None,
+                array_spec: None,
+            },
+            requested_features: BTreeSet::from([SlurmRequestedFeature::BatchSubmit]),
+            interactive_pty: false,
+            live_attach: false,
+            guest_networking: false,
+            stdout_path: None,
+            stderr_path: None,
+        }
+    }
+
+    #[test]
+    fn gpu_gres_bounds_and_sbatch_emission() {
+        let mut profile = test_profile();
+        let action = test_action();
+
+        // Zero GPUs omits --gres
+        let zero_spec = test_spec(0);
+        let zero_corr =
+            admit_submission(&profile, &action, &zero_spec).unwrap_or_else(|_| unreachable!());
+        let zero_args =
+            build_sbatch_args(&zero_spec, &zero_corr, profile.gres_gpu_prefix.as_deref())
+                .unwrap_or_else(|_| unreachable!());
+        assert!(!zero_args.iter().any(|arg| arg.starts_with("--gres=")));
+
+        // Within default max_gpus (8) emits --gres=gpu:<n>
+        let mut gpu_spec = test_spec(4);
+        gpu_spec
+            .requested_features
+            .insert(SlurmRequestedFeature::GpuGres);
+        let gpu_corr =
+            admit_submission(&profile, &action, &gpu_spec).unwrap_or_else(|_| unreachable!());
+        assert_ne!(zero_corr.correlation_id, gpu_corr.correlation_id);
+        let default_prefix_args =
+            build_sbatch_args(&gpu_spec, &gpu_corr, profile.gres_gpu_prefix.as_deref())
+                .unwrap_or_else(|_| unreachable!());
+        assert!(default_prefix_args.contains(&"--gres=gpu:4".to_string()));
+
+        // Custom typed prefix emits --gres=gpu:a100:<n>
+        profile.gres_gpu_prefix = Some("gpu:a100".to_string());
+        let typed_corr =
+            admit_submission(&profile, &action, &gpu_spec).unwrap_or_else(|_| unreachable!());
+        let typed_args =
+            build_sbatch_args(&gpu_spec, &typed_corr, profile.gres_gpu_prefix.as_deref())
+                .unwrap_or_else(|_| unreachable!());
+        assert!(typed_args.contains(&"--gres=gpu:a100:4".to_string()));
+
+        // Exact max_gpus boundary succeeds; max_gpus + 1 fails closed
+        let at_max = test_spec(DEFAULT_MAX_GPUS);
+        assert!(admit_submission(&profile, &action, &at_max).is_ok());
+
+        let over_max = test_spec(DEFAULT_MAX_GPUS + 1);
+        assert_eq!(
+            admit_submission(&profile, &action, &over_max)
+                .err()
+                .map(|d| d.code),
+            Some("slurm_gpu_bound".to_string())
+        );
+
+        // max_gpus == 0 disables GPU submissions and GpuGres feature
+        profile.bounds.max_gpus = 0;
+        assert!(admit_submission(&profile, &action, &zero_spec).is_ok());
+        assert_eq!(
+            admit_submission(&profile, &action, &test_spec(1))
+                .err()
+                .map(|d| d.code),
+            Some("slurm_gpu_bound".to_string())
+        );
+        let mut zero_with_gpu_feature = test_spec(0);
+        zero_with_gpu_feature
+            .requested_features
+            .insert(SlurmRequestedFeature::GpuGres);
+        assert_eq!(
+            admit_submission(&profile, &action, &zero_with_gpu_feature)
+                .err()
+                .map(|d| d.code),
+            Some("slurm_unsupported_capability".to_string())
+        );
+    }
+
+    #[test]
+    fn gres_gpu_prefix_rejects_malformed_or_injectable_values() {
+        for bad in [
+            "",
+            "gpu:",
+            ":a100",
+            "gpu::a100",
+            "gpu:a100:extra",
+            "gpu;rm -rf /",
+            "gpu a100",
+            "gpu\n1",
+        ] {
+            assert!(validate_gres_gpu_prefix(bad, "slurm.gres_gpu_prefix").is_err());
+            let mut profile = test_profile();
+            profile.gres_gpu_prefix = Some(bad.to_string());
+            assert!(validate_profile_structure(&profile).is_err());
+        }
+        assert!(validate_gres_gpu_prefix("gpu", "slurm.gres_gpu_prefix").is_ok());
+        assert!(validate_gres_gpu_prefix("gpu:a100", "slurm.gres_gpu_prefix").is_ok());
+        assert!(validate_gres_gpu_prefix("gpu:nvidia_h100-sxm", "slurm.gres_gpu_prefix").is_ok());
+    }
+
+    #[test]
+    fn build_sinfo_args_is_deterministic() {
+        assert_eq!(
+            build_sinfo_args(&[]),
+            vec![
+                "--noheader".to_string(),
+                "-o".to_string(),
+                "%P|%a|%F|%C|%l|%G".to_string(),
+            ]
+        );
+        assert_eq!(
+            build_sinfo_args(&[
+                "gpu-h100".to_string(),
+                "batch".to_string(),
+                "gpu-h100".to_string(),
+            ]),
+            vec![
+                "--noheader".to_string(),
+                "-o".to_string(),
+                "%P|%a|%F|%C|%l|%G".to_string(),
+                "--partition=batch,gpu-h100".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_sinfo_output_handles_multi_partition_gpus_infinite_and_aggregation() {
+        let stdout = "\
+batch*|up|2/6/0/8|32/96/0/128|1-00:00:00|(null)\n\
+gpu-a100|up|1/3/0/4|16/48/0/64|12:30:00|gpu:a100:8(S:0-1)\n\
+gpu-mix|up|1/1/0/2|16/16/0/32|infinite|gpu:h100:4(S:0,1),gpu:h100:4(S:2,3)\n\
+gpu-mix|up|0/2/1/3|0/32/16/48|infinite|gpu:4,nvme:2\n\
+short|drain|0/2/0/2|0/8/0/8|45:00|nvme:1\n";
+
+        let parsed = parse_sinfo_output(stdout).unwrap_or_else(|_| unreachable!());
+        assert_eq!(parsed.len(), 4);
+
+        assert_eq!(
+            parsed.first(),
+            Some(&SlurmPartitionInfo {
+                name: "batch".to_string(),
+                state: "up".to_string(),
+                nodes_idle: 6,
+                nodes_allocated: 2,
+                nodes_total: 8,
+                cpus_idle: 96,
+                cpus_total: 128,
+                gpus_idle: 0,
+                gpus_total: 0,
+                max_time_minutes: Some(1_440),
+            })
+        );
+        assert_eq!(
+            parsed.get(1),
+            Some(&SlurmPartitionInfo {
+                name: "gpu-a100".to_string(),
+                state: "up".to_string(),
+                nodes_idle: 3,
+                nodes_allocated: 1,
+                nodes_total: 4,
+                cpus_idle: 48,
+                cpus_total: 64,
+                gpus_idle: 24,
+                gpus_total: 32,
+                max_time_minutes: Some(750),
+            })
+        );
+        assert_eq!(
+            parsed.get(2),
+            Some(&SlurmPartitionInfo {
+                name: "gpu-mix".to_string(),
+                state: "up".to_string(),
+                nodes_idle: 3,
+                nodes_allocated: 1,
+                nodes_total: 5,
+                cpus_idle: 48,
+                cpus_total: 80,
+                gpus_idle: 16,
+                gpus_total: 28,
+                max_time_minutes: None,
+            })
+        );
+        assert_eq!(
+            parsed.get(3),
+            Some(&SlurmPartitionInfo {
+                name: "short".to_string(),
+                state: "drain".to_string(),
+                nodes_idle: 2,
+                nodes_allocated: 0,
+                nodes_total: 2,
+                cpus_idle: 8,
+                cpus_total: 8,
+                gpus_idle: 0,
+                gpus_total: 0,
+                max_time_minutes: Some(45),
+            })
+        );
+        assert_eq!(
+            parse_sinfo_output("  \n\r\n").unwrap_or_else(|_| unreachable!()),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn parse_sinfo_output_rejects_malformed_and_control_char_lines() {
+        for bad in [
+            // Control characters (NUL, ESC, BEL)
+            "batch|up|0/1/0/1|0/4/0/4|1-00:00:00|(null)\x00\n",
+            "batch|up|0/1/0/1|0/4/0/4|1-00:00:00|\x1b[31m(null)\n",
+            // Wrong column count
+            "batch|up|0/1/0/1|0/4/0/4|1-00:00:00\n",
+            "batch|up|0/1/0/1|0/4/0/4|1-00:00:00|(null)|extra\n",
+            // Invalid partition or state
+            "*|up|0/1/0/1|0/4/0/4|1-00:00:00|(null)\n",
+            "bad part|up|0/1/0/1|0/4/0/4|1-00:00:00|(null)\n",
+            "batch||0/1/0/1|0/4/0/4|1-00:00:00|(null)\n",
+            // Malformed A/I/O/T counters or sum mismatch
+            "batch|up|0/1/0|0/4/0/4|1-00:00:00|(null)\n",
+            "batch|up|2/2/0/3|0/4/0/4|1-00:00:00|(null)\n",
+            "batch|up|0/1/0/1|1/1/1/9|1-00:00:00|(null)\n",
+            // Malformed time limits
+            "batch|up|0/1/0/1|0/4/0/4||gpu:4\n",
+            "batch|up|0/1/0/1|0/4/0/4|not-a-time|gpu:4\n",
+            "batch|up|0/1/0/1|0/4/0/4|1-24:00:00|gpu:4\n",
+            "batch|up|0/1/0/1|0/4/0/4|01:60:00|gpu:4\n",
+            "batch|up|0/1/0/1|0/4/0/4|01:00:60|gpu:4\n",
+            // Malformed GRES
+            "batch|up|0/1/0/1|0/4/0/4|1-00:00:00|\n",
+            "batch|up|0/1/0/1|0/4/0/4|1-00:00:00|gpu:abc\n",
+            "batch|up|0/1/0/1|0/4/0/4|1-00:00:00|gpu:a100:8(S:0-1\n",
+            "batch|up|0/1/0/1|0/4/0/4|1-00:00:00|gpu:a100:8(S:0-1)junk\n",
+            "batch|up|0/1/0/1|0/4/0/4|1-00:00:00|gpu:a100:8:extra\n",
+            "batch|up|0/1/0/1|0/4/0/4|1-00:00:00|garbage\n",
+        ] {
+            let err = parse_sinfo_output(bad).err();
+            assert_eq!(
+                err.map(|d| d.code),
+                Some("slurm_malformed_sinfo_output".to_string()),
+                "expected malformed error for line: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_json_fixtures_deserialize_with_backward_compatible_defaults() {
+        let legacy_profile_json = r#"{
+            "schema": "kiln.slurm-remote.profile.v1",
+            "enabled": true,
+            "provider": "slurm-remote-v1",
+            "cluster_name": "cluster-a",
+            "executables": {
+                "sbatch_path": "/usr/bin/sbatch",
+                "squeue_path": "/usr/bin/squeue",
+                "scancel_path": "/usr/bin/scancel",
+                "sacct_path": null
+            },
+            "allowed_partitions": ["ci-batch"],
+            "allowed_accounts": ["kiln-ci"],
+            "allowed_working_dir_prefixes": ["/var/lib/kiln/work"],
+            "log_root": "/var/lib/kiln/logs",
+            "capabilities": ["CasUpload", "Execute", "Poll", "Wait", "Cancel", "LogStream"],
+            "bounds": {
+                "min_cpus": 1,
+                "max_cpus": 64,
+                "min_memory_mb": 128,
+                "max_memory_mb": 262144,
+                "min_time_limit_minutes": 1,
+                "max_time_limit_minutes": 1440,
+                "max_argv_items": 64,
+                "max_arg_bytes": 4096,
+                "max_action_bytes": 65536,
+                "max_stdout_bytes": 65536,
+                "max_stderr_bytes": 65536,
+                "max_log_bytes": 1048576,
+                "max_in_flight": 16,
+                "max_wait_polls": 64,
+                "command_timeout_ms": 15000,
+                "poll_interval_ms": 25,
+                "teardown_timeout_ms": 1000,
+                "stdin_max_bytes": 1
+            }
+        }"#;
+        let profile: SlurmProfile =
+            serde_json::from_str(legacy_profile_json).unwrap_or_else(|_| unreachable!());
+        assert_eq!(profile.bounds.max_gpus, DEFAULT_MAX_GPUS);
+        assert_eq!(profile.gres_gpu_prefix, None);
+        assert_eq!(profile.executables.sinfo, None);
+        assert!(admit_profile(&profile).is_ok());
+
+        let legacy_resources_json = r#"{
+            "partition": "ci-batch",
+            "account": "kiln-ci",
+            "cpus_per_task": 2,
+            "memory_mb": 1024,
+            "time_limit_minutes": 30,
+            "nodes": 1,
+            "ntasks": 1,
+            "gres": null,
+            "array_spec": null
+        }"#;
+        let resources: SlurmResources =
+            serde_json::from_str(legacy_resources_json).unwrap_or_else(|_| unreachable!());
+        assert_eq!(resources.gpus, 0);
+    }
 }

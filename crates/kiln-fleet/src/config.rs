@@ -46,6 +46,18 @@ pub const MAX_REPOSITORY_SCAN_ROOTS: usize = 32;
 pub const MAX_DISRUPTION_BUDGETS: usize = 32;
 pub const MAX_TAINTS_PER_MACHINE: usize = 32;
 pub const MAX_SCHEDULING_NAME_BYTES: usize = 128;
+pub const MAX_SLURM_CLUSTER_BYTES: usize = 64;
+pub const MAX_SLURM_PARTITION_BYTES: usize = 64;
+pub const MAX_SLURM_PARTITIONS: usize = 32;
+pub const MAX_SLURM_ACCOUNT_BYTES: usize = 64;
+pub const MAX_SLURM_QOS_BYTES: usize = 64;
+pub const MAX_SLURM_GRES_PREFIX_BYTES: usize = 64;
+pub const MAX_SLURM_CPUS_LIMIT: u32 = 4_096;
+pub const MIN_SLURM_MEMORY_MB: u64 = 128;
+pub const MAX_SLURM_MEMORY_MB_LIMIT: u64 = 16 * 1_024 * 1_024;
+pub const MAX_SLURM_GPUS_LIMIT: u32 = 128;
+pub const MAX_SLURM_TIME_LIMIT_MINUTES: u32 = 30 * 24 * 60;
+pub const MAX_SLURM_IN_FLIGHT_LIMIT: usize = 1_024;
 /// Environment variable naming the unified `kiln-web-service` Factory Control Plane base URL.
 pub const CONSOLE_URL_ENVIRONMENT: &str = "KILN_CONSOLE_URL";
 /// Placeholders substituted as whole arguments in `verify_argv`/`publish_argv`.
@@ -138,9 +150,130 @@ pub struct FleetConfig {
     /// Optional absolute path to the `cairn` CLI executable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cairn_executable: Option<PathBuf>,
+    /// Optional Slurm HPC cluster integration settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slurm: Option<SlurmFleetConfig>,
     /// Source file path populated by [`FleetConfig::load`] for live disk reloads.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
+}
+
+/// Optional Slurm cluster integration configuration (`kiln.fleet.v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlurmFleetConfig {
+    pub enabled: bool,
+    pub cluster: String,
+    pub default_partition: String,
+    pub allowed_partitions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qos: Option<String>,
+    pub sbatch: PathBuf,
+    pub squeue: PathBuf,
+    pub scancel: PathBuf,
+    pub sacct: PathBuf,
+    pub sinfo: PathBuf,
+    pub work_dir: PathBuf,
+    pub max_cpus: u32,
+    pub max_memory_mb: u64,
+    pub max_gpus: u32,
+    pub max_time_limit_minutes: u32,
+    pub max_in_flight: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gres_gpu_prefix: Option<String>,
+}
+
+impl SlurmFleetConfig {
+    /// Validate Slurm cluster identifiers, executable paths, and resource bounds.
+    ///
+    /// # Errors
+    /// Returns the first violated constraint.
+    pub fn validate(&self) -> Result<(), String> {
+        if !slurm_identifier(&self.cluster, MAX_SLURM_CLUSTER_BYTES) {
+            return Err("slurm.cluster must be a valid Slurm identifier".to_owned());
+        }
+        if !slurm_identifier(&self.default_partition, MAX_SLURM_PARTITION_BYTES) {
+            return Err("slurm.default_partition must be a valid Slurm partition name".to_owned());
+        }
+        if self.allowed_partitions.is_empty()
+            || self.allowed_partitions.len() > MAX_SLURM_PARTITIONS
+        {
+            return Err(format!(
+                "slurm.allowed_partitions must name 1..={MAX_SLURM_PARTITIONS} partitions"
+            ));
+        }
+        let mut seen_partitions = BTreeSet::new();
+        for partition in &self.allowed_partitions {
+            if !slurm_identifier(partition, MAX_SLURM_PARTITION_BYTES)
+                || !seen_partitions.insert(partition.as_str())
+            {
+                return Err(format!(
+                    "slurm.allowed_partitions entry {partition:?} is invalid or duplicated"
+                ));
+            }
+        }
+        if !seen_partitions.contains(self.default_partition.as_str()) {
+            return Err(format!(
+                "slurm.default_partition {:?} must appear in slurm.allowed_partitions",
+                self.default_partition
+            ));
+        }
+        if let Some(account) = &self.account
+            && !slurm_identifier(account, MAX_SLURM_ACCOUNT_BYTES)
+        {
+            return Err(format!("slurm.account {account:?} is invalid"));
+        }
+        if let Some(qos) = &self.qos
+            && !slurm_identifier(qos, MAX_SLURM_QOS_BYTES)
+        {
+            return Err(format!("slurm.qos {qos:?} is invalid"));
+        }
+        if let Some(prefix) = &self.gres_gpu_prefix
+            && !slurm_gres_prefix(prefix)
+        {
+            return Err(format!("slurm.gres_gpu_prefix {prefix:?} is invalid"));
+        }
+        for (path, field) in [
+            (&self.sbatch, "slurm.sbatch"),
+            (&self.squeue, "slurm.squeue"),
+            (&self.scancel, "slurm.scancel"),
+            (&self.sacct, "slurm.sacct"),
+            (&self.sinfo, "slurm.sinfo"),
+            (&self.work_dir, "slurm.work_dir"),
+        ] {
+            absolute(path, field)?;
+        }
+        if self.max_cpus == 0 || self.max_cpus > MAX_SLURM_CPUS_LIMIT {
+            return Err(format!(
+                "slurm.max_cpus must lie within 1..={MAX_SLURM_CPUS_LIMIT}"
+            ));
+        }
+        if !(MIN_SLURM_MEMORY_MB..=MAX_SLURM_MEMORY_MB_LIMIT).contains(&self.max_memory_mb) {
+            return Err(format!(
+                "slurm.max_memory_mb must lie within {MIN_SLURM_MEMORY_MB}..={MAX_SLURM_MEMORY_MB_LIMIT}"
+            ));
+        }
+        if self.max_gpus > MAX_SLURM_GPUS_LIMIT {
+            return Err(format!(
+                "slurm.max_gpus must not exceed {MAX_SLURM_GPUS_LIMIT}"
+            ));
+        }
+        if self.max_time_limit_minutes == 0
+            || self.max_time_limit_minutes > MAX_SLURM_TIME_LIMIT_MINUTES
+        {
+            return Err(format!(
+                "slurm.max_time_limit_minutes must lie within 1..={MAX_SLURM_TIME_LIMIT_MINUTES}"
+            ));
+        }
+        if self.max_in_flight == 0 || self.max_in_flight > MAX_SLURM_IN_FLIGHT_LIMIT {
+            return Err(format!(
+                "slurm.max_in_flight must lie within 1..={MAX_SLURM_IN_FLIGHT_LIMIT}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +467,12 @@ impl FleetConfig {
     #[must_use]
     pub fn active_swarm(&self) -> Option<&SwarmConfig> {
         self.swarm.as_ref().filter(|swarm| swarm.enabled)
+    }
+
+    /// The configured Slurm cluster integration, when present and enabled.
+    #[must_use]
+    pub fn active_slurm(&self) -> Option<&SlurmFleetConfig> {
+        self.slurm.as_ref().filter(|slurm| slurm.enabled)
     }
 
     /// Parsed listen addresses.
@@ -575,6 +714,9 @@ impl FleetConfig {
         }
         if let Some(cairn_bin) = &self.cairn_executable {
             absolute(cairn_bin, "cairn_executable")?;
+        }
+        if let Some(slurm) = &self.slurm {
+            slurm.validate()?;
         }
         self.validate_policy()?;
         self.validate_dispatch()
@@ -844,6 +986,31 @@ fn group_name(value: &str) -> bool {
         && !value.ends_with('.')
 }
 
+fn slurm_identifier(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_bytes
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn slurm_gres_prefix(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_SLURM_GRES_PREFIX_BYTES
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'-' | b'_' | b'.'))
+        && !value.ends_with(':')
+}
+
 /// Tailscale's address ranges: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
 #[must_use]
 pub fn tailnet(address: IpAddr) -> bool {
@@ -872,6 +1039,7 @@ pub struct ConfigCheckReport {
     pub listen: Vec<String>,
     pub dispatch: bool,
     pub swarm: bool,
+    pub slurm_enabled: bool,
     pub peers: usize,
     pub cairn_roots: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -946,6 +1114,7 @@ pub fn validate_config_bundle(
         listen: config.listen.clone(),
         dispatch: config.dispatch.enabled,
         swarm: config.active_swarm().is_some(),
+        slurm_enabled: config.active_slurm().is_some(),
         peers: config.peers.len(),
         cairn_roots: config.cairn_roots.len(),
         herdr_core_version: config.herdr_core.as_ref().map(|core| core.version.clone()),
@@ -1765,5 +1934,87 @@ mod tests {
         // Missing explicit inventory file fails closed.
         let missing = dir.path().join("missing-inventory.json");
         assert!(check_config_files(&cfg_path, Some(&missing), None, true).is_err());
+    }
+
+    fn valid_slurm_json() -> Value {
+        json!({
+            "enabled": true,
+            "cluster": "onix-hpc",
+            "default_partition": "gpu-a100",
+            "allowed_partitions": ["gpu-a100", "cpu"],
+            "account": "research",
+            "qos": "normal",
+            "sbatch": "/run/current-system/sw/bin/sbatch",
+            "squeue": "/run/current-system/sw/bin/squeue",
+            "scancel": "/run/current-system/sw/bin/scancel",
+            "sacct": "/run/current-system/sw/bin/sacct",
+            "sinfo": "/run/current-system/sw/bin/sinfo",
+            "work_dir": "/var/lib/kiln/slurm",
+            "max_cpus": 64,
+            "max_memory_mb": 262_144,
+            "max_gpus": 8,
+            "max_time_limit_minutes": 1_440,
+            "max_in_flight": 16,
+            "gres_gpu_prefix": "gpu:a100"
+        })
+    }
+
+    #[test]
+    fn slurm_config_validates_bounds_and_reports_check_config_status() {
+        let base_bytes = serde_json::to_vec(&document()).unwrap_or_else(|e| unreachable!("{e}"));
+        let base_report = validate_config_bundle(&base_bytes, None, None, true)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!base_report.slurm_enabled);
+
+        let mut enabled_cfg = document();
+        set(&mut enabled_cfg, "/slurm", valid_slurm_json());
+        let parsed = parse(&enabled_cfg).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(parsed.active_slurm().is_some());
+        let enabled_bytes =
+            serde_json::to_vec(&enabled_cfg).unwrap_or_else(|e| unreachable!("{e}"));
+        let enabled_report = validate_config_bundle(&enabled_bytes, None, None, true)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(enabled_report.slurm_enabled);
+
+        let mut disabled_cfg = enabled_cfg.clone();
+        set(&mut disabled_cfg, "/slurm/enabled", json!(false));
+        let disabled_bytes =
+            serde_json::to_vec(&disabled_cfg).unwrap_or_else(|e| unreachable!("{e}"));
+        let disabled_report = validate_config_bundle(&disabled_bytes, None, None, true)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(!disabled_report.slurm_enabled);
+
+        // Negative cases: invalid identifiers, default_partition not in allowed, bad paths, out-of-bounds.
+        for (pointer, bad) in [
+            ("/slurm/cluster", json!("")),
+            ("/slurm/cluster", json!("-bad-cluster")),
+            ("/slurm/default_partition", json!("missing-part")),
+            ("/slurm/allowed_partitions", json!([])),
+            ("/slurm/allowed_partitions", json!(["gpu-a100", "gpu-a100"])),
+            ("/slurm/account", json!("bad account")),
+            ("/slurm/qos", json!("")),
+            ("/slurm/gres_gpu_prefix", json!("gpu:")),
+            ("/slurm/sbatch", json!("relative/sbatch")),
+            ("/slurm/work_dir", json!("/var/lib/../etc")),
+            ("/slurm/max_cpus", json!(0)),
+            ("/slurm/max_cpus", json!(MAX_SLURM_CPUS_LIMIT + 1)),
+            ("/slurm/max_memory_mb", json!(64)),
+            ("/slurm/max_memory_mb", json!(MAX_SLURM_MEMORY_MB_LIMIT + 1)),
+            ("/slurm/max_gpus", json!(MAX_SLURM_GPUS_LIMIT + 1)),
+            ("/slurm/max_time_limit_minutes", json!(0)),
+            (
+                "/slurm/max_time_limit_minutes",
+                json!(MAX_SLURM_TIME_LIMIT_MINUTES + 1),
+            ),
+            ("/slurm/max_in_flight", json!(0)),
+            ("/slurm/max_in_flight", json!(MAX_SLURM_IN_FLIGHT_LIMIT + 1)),
+        ] {
+            let mut bad_cfg = enabled_cfg.clone();
+            set(&mut bad_cfg, pointer, bad.clone());
+            assert!(
+                parse(&bad_cfg).is_err(),
+                "expected reject for {pointer}={bad}"
+            );
+        }
     }
 }
