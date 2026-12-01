@@ -196,10 +196,16 @@ impl fmt::Display for FinalizerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidPhaseForAttach => {
-                write!(f, "finalizers may only be attached while attempt is running")
+                write!(
+                    f,
+                    "finalizers may only be attached while attempt is running"
+                )
             }
             Self::InvalidPhaseForComplete => {
-                write!(f, "cannot complete finalizers while attempt is still running")
+                write!(
+                    f,
+                    "cannot complete finalizers while attempt is still running"
+                )
             }
             Self::InvalidPhaseForFailAttempt => {
                 write!(f, "finalizer failures are only accepted while terminating")
@@ -305,7 +311,12 @@ fn step_request_finish(
                 .iter()
                 .map(|&key| FinalizerEffect::RunFinalizer {
                     key,
-                    attempt: next.attempts.get(&key).copied().unwrap_or(0).saturating_add(1),
+                    attempt: next
+                        .attempts
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(1),
                     not_before_ms: now_ms,
                 })
                 .collect();

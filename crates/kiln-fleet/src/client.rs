@@ -169,6 +169,81 @@ impl ApiClient {
         }
         parse_response(&response)
     }
+
+    /// Send one request and return the HTTP status and raw UTF-8 body text.
+    ///
+    /// Used for non-JSON endpoints such as Prometheus `/v1/metrics` and bounded
+    /// SSE snapshots (`/v1/machines/{name}/windows/{pane}/stream`).
+    ///
+    /// # Errors
+    /// Returns a diagnostic for connection failures or non-UTF-8 responses.
+    pub fn request_text(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        read_timeout_ms: Option<u64>,
+        max_bytes: u64,
+    ) -> Result<(u16, String), String> {
+        let payload = match body {
+            Some(body) => serde_json::to_vec(body).map_err(|error| error.to_string())?,
+            None => Vec::new(),
+        };
+        let head = self.build_request_head(
+            method,
+            path,
+            body.is_some() || method == "POST",
+            payload.len(),
+        )?;
+        let address = self
+            .authority
+            .to_socket_addrs()
+            .map_err(|error| format!("cannot resolve {}: {error}", self.authority))?
+            .next()
+            .ok_or_else(|| format!("cannot resolve {}", self.authority))?;
+        let mut stream =
+            TcpStream::connect_timeout(&address, Duration::from_millis(CONNECT_TIMEOUT_MS))
+                .map_err(|error| format!("cannot reach {}: {error}", self.authority))?;
+        let r_timeout = Some(Duration::from_millis(
+            read_timeout_ms.unwrap_or(RESPONSE_TIMEOUT_MS),
+        ));
+        let w_timeout = Some(Duration::from_millis(RESPONSE_TIMEOUT_MS));
+        stream
+            .set_read_timeout(r_timeout)
+            .map_err(|error| error.to_string())?;
+        stream
+            .set_write_timeout(w_timeout)
+            .map_err(|error| error.to_string())?;
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.write_all(&payload))
+            .and_then(|()| stream.flush())
+            .map_err(|error| format!("cannot send the request: {error}"))?;
+        let bound = max_bytes.min(MAX_RESPONSE_BYTES);
+        let mut response = Vec::new();
+        let mut limited = stream.take(bound);
+        let mut chunk = [0_u8; 4096];
+        loop {
+            match limited.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(slice) = chunk.get(..n) {
+                        response.extend_from_slice(slice);
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) && !response.is_empty() =>
+                {
+                    break;
+                }
+                Err(error) => return Err(format!("cannot read the response: {error}")),
+            }
+        }
+        parse_text_response(&response)
+    }
 }
 
 /// Normalize a git remote URL (`git@host:org/repo.git`, `ssh://...`,
@@ -513,6 +588,23 @@ fn parse_response(bytes: &[u8]) -> Result<(u16, Value), String> {
         serde_json::from_slice(body).map_err(|_| "response body is not JSON")?
     };
     Ok((status, value))
+}
+
+fn parse_text_response(bytes: &[u8]) -> Result<(u16, String), String> {
+    let split = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or("response has no header terminator")?;
+    let head = std::str::from_utf8(bytes.get(..split).unwrap_or_default())
+        .map_err(|_| "response head is not UTF-8")?;
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse::<u16>().ok())
+        .ok_or("response has no status")?;
+    let body = bytes.get(split.saturating_add(4)..).unwrap_or_default();
+    let text = String::from_utf8_lossy(body).into_owned();
+    Ok((status, text))
 }
 
 #[cfg(test)]

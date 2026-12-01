@@ -6,7 +6,10 @@ use super::*;
 
 #[test]
 fn canonical_key_strings_match_specification() {
-    assert_eq!(FinalizerKey::WorktreePruned.as_str(), "kiln.worktree/pruned");
+    assert_eq!(
+        FinalizerKey::WorktreePruned.as_str(),
+        "kiln.worktree/pruned"
+    );
     assert_eq!(FinalizerKey::ClaimReleased.as_str(), "kiln.claim/released");
     assert_eq!(
         FinalizerKey::HerdrPaneClosed.as_str(),
@@ -659,8 +662,7 @@ fn finalizer_state_machine_invariants_hold_under_exhaustive_bfs() {
         // F2 (Idempotency): Replaying Attach(k) or Complete(k) after a successful
         // step leaves state identical with zero duplicate effects.
         for key in KEYS {
-            if let Ok((after_attach, _)) =
-                step_finalizers(&state, FinalizerCommand::Attach { key })
+            if let Ok((after_attach, _)) = step_finalizers(&state, FinalizerCommand::Attach { key })
             {
                 let replay = step_finalizers(&after_attach, FinalizerCommand::Attach { key });
                 assert_eq!(

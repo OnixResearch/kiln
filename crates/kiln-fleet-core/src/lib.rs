@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod acp;
 pub mod admission;
 pub mod autoscaler;
 pub mod claims;

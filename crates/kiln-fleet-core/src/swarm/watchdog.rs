@@ -17,8 +17,8 @@ use super::{
     SwarmRun, SwarmRunPhase, truncate_for_board, valid_harness_field,
 };
 use crate::claims::FleetClaimRegistry;
-use crate::{bounded_line, refusal};
 use crate::types::CoreResult;
+use crate::{bounded_line, refusal};
 
 /// Deterministic action emitted by [`evaluate_watchdog`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

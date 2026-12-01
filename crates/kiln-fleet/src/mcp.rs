@@ -317,6 +317,7 @@ pub struct McpServer {
     /// `--tool`, which overrides the client-derived identity.
     tool: Option<String>,
     client_tool: Option<String>,
+    log_level: String,
     tracker: ClaimTracker,
 }
 
@@ -333,8 +334,23 @@ impl McpServer {
             client,
             tool,
             client_tool: None,
+            log_level: "info".to_owned(),
             tracker: ClaimTracker::new(),
         }
+    }
+
+    /// Return the full 117-tool MCP `2025-06-18` tool catalog (shared with ACP).
+    #[must_use]
+    pub fn list_tools() -> Value {
+        tools()
+    }
+
+    /// Invoke any registered Kiln MCP tool directly (reused by `AcpServer` for 100% parity).
+    ///
+    /// # Errors
+    /// Returns a validation error if the tool name or arguments are invalid.
+    pub fn invoke_tool(&mut self, name: &str, arguments: Value) -> Result<Value, String> {
+        self.call(&json!({ "name": name, "arguments": arguments }))
     }
 
     /// Configure the background claim heartbeat wake interval (primarily for tests).
@@ -408,13 +424,21 @@ impl McpServer {
                 "message is not JSON",
             ));
         };
+        // MCP 2025-06-18 removes JSON-RPC batching; reject batch arrays explicitly.
+        if !message.is_object() {
+            return Some(error_reply(
+                &Value::Null,
+                INVALID_REQUEST,
+                "MCP 2025-06-18 requires a single JSON-RPC object (batching is not supported)",
+            ));
+        }
         let id = message.get("id").cloned();
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             return id.map(|id| error_reply(&id, INVALID_REQUEST, "missing method"));
         };
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let Some(id) = id else {
-            // Notifications, including notifications/initialized, need no reply.
+            // Notifications, including notifications/initialized and notifications/cancelled, need no reply.
             return None;
         };
         Some(match method {
@@ -429,10 +453,19 @@ impl McpServer {
                         "protocolVersion": PROTOCOL_VERSION,
                         "capabilities": {
                             "tools": { "listChanged": false },
-                            "resources": { "listChanged": false }
+                            "resources": { "subscribe": false, "listChanged": false },
+                            "prompts": { "listChanged": false },
+                            "logging": {},
+                            "completions": {}
                         },
-                        "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
-                        "instructions": format!("Kiln fleet claims, work, attempts, handoffs and decisions. {UNTRUSTED}"),
+                        "serverInfo": {
+                            "name": SERVER_NAME,
+                            "title": "Kiln Factory Control Plane (100% Fleet RPC MCP)",
+                            "version": env!("CARGO_PKG_VERSION")
+                        },
+                        "instructions": format!(
+                            "Kiln Factory control plane: 117/117 Fleet RPCs covering claims, work, attempts, handoffs, decisions, swarms, Cairn lifecycle, Slurm DAG execution, merge train, placement, machines, and terminals. {UNTRUSTED}"
+                        ),
                     }),
                 )
             }
@@ -443,7 +476,40 @@ impl McpServer {
                 Err(message) => error_reply(&id, INVALID_PARAMS, &message),
             },
             "resources/list" => result_reply(&id, json!({ "resources": resources() })),
+            "resources/templates/list" => result_reply(
+                &id,
+                json!({ "resourceTemplates": crate::mcp_extended::resource_templates() }),
+            ),
             "resources/read" => match self.resource(&params) {
+                Ok(result) => result_reply(&id, result),
+                Err(message) => error_reply(&id, INVALID_PARAMS, &message),
+            },
+            "prompts/list" => {
+                result_reply(&id, json!({ "prompts": crate::mcp_extended::prompts() }))
+            }
+            "prompts/get" => match crate::mcp_extended::get_prompt(&params) {
+                Ok(result) => result_reply(&id, result),
+                Err(message) => error_reply(&id, INVALID_PARAMS, &message),
+            },
+            "logging/setLevel" => {
+                let Some(level) = params.get("level").and_then(Value::as_str) else {
+                    return Some(error_reply(
+                        &id,
+                        INVALID_PARAMS,
+                        "logging/setLevel needs a string level",
+                    ));
+                };
+                if !crate::mcp_extended::is_valid_log_level(level) {
+                    return Some(error_reply(
+                        &id,
+                        INVALID_PARAMS,
+                        "invalid RFC 5424 log level",
+                    ));
+                }
+                self.log_level = level.to_owned();
+                result_reply(&id, json!({}))
+            }
+            "completion/complete" => match crate::mcp_extended::complete(&params) {
                 Ok(result) => result_reply(&id, result),
                 Err(message) => error_reply(&id, INVALID_PARAMS, &message),
             },
@@ -456,18 +522,38 @@ impl McpServer {
             .get("uri")
             .and_then(Value::as_str)
             .ok_or("resources/read needs a uri")?;
-        let path = resource_entry(uri).ok_or_else(|| format!("unknown resource {uri}"))?;
-        let (status, value) = self.client.request("GET", path, None)?;
-        if !(200..300).contains(&status) {
-            return Err(format!("fleet API returned {status}"));
+        let resolved = crate::mcp_extended::resolve_resource_uri(uri)
+            .ok_or_else(|| format!("unknown resource {uri}"))?;
+        match resolved {
+            crate::mcp_extended::ResolvedResource::Json { path } => {
+                let (status, value) = self.client.request("GET", &path, None)?;
+                if !(200..300).contains(&status) {
+                    return Err(format!("fleet API returned {status}"));
+                }
+                Ok(json!({
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": value.to_string(),
+                    }]
+                }))
+            }
+            crate::mcp_extended::ResolvedResource::Text { path, mime_type } => {
+                let (status, text) =
+                    self.client
+                        .request_text("GET", &path, None, None, 1_024 * 1_024)?;
+                if !(200..300).contains(&status) {
+                    return Err(format!("fleet API returned {status}"));
+                }
+                Ok(json!({
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": mime_type,
+                        "text": text,
+                    }]
+                }))
+            }
         }
-        Ok(json!({
-            "contents": [{
-                "uri": uri,
-                "mimeType": "application/json",
-                "text": value.to_string(),
-            }]
-        }))
     }
 
     fn call(&mut self, params: &Value) -> Result<Value, String> {
@@ -975,10 +1061,65 @@ impl McpServer {
                 let body = build_scale_body("kiln_scale_apply", &arguments)?;
                 ("POST", "/v1/compute/scale/apply".to_owned(), Some(body))
             }
-            _ => return Err(format!("unknown tool {name}")),
+            _ => {
+                let resolve_fence = |claim_id: &str, provided: Option<u64>, tool_name: &str| {
+                    self.tracker.resolve_fence(claim_id, provided, tool_name)
+                };
+                match crate::mcp_extended::dispatch_extended_tool(name, &arguments, &resolve_fence)?
+                {
+                    Some(crate::mcp_extended::ExtendedRoute::Json {
+                        method,
+                        path,
+                        body,
+                        claim_fence_update,
+                    }) => {
+                        if let Some((claim_id, used_fence)) = claim_fence_update {
+                            post_tracking = PostCallTracking::Renew {
+                                claim_id,
+                                used_fence,
+                            };
+                        }
+                        (method, path, body)
+                    }
+                    Some(crate::mcp_extended::ExtendedRoute::Text {
+                        method,
+                        path,
+                        body,
+                        read_timeout_ms,
+                        max_bytes,
+                    }) => {
+                        let (is_error, structured, text) = match self.client.request_text(
+                            method,
+                            &path,
+                            body.as_ref(),
+                            read_timeout_ms,
+                            max_bytes,
+                        ) {
+                            Ok((status, raw)) => {
+                                let payload = json!({ "status": status, "text": raw });
+                                (
+                                    !(200..300).contains(&status),
+                                    payload.clone(),
+                                    payload.to_string(),
+                                )
+                            }
+                            Err(error) => {
+                                let payload = json!({ "error": error });
+                                (true, payload.clone(), payload.to_string())
+                            }
+                        };
+                        return Ok(json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": structured,
+                            "isError": is_error,
+                        }));
+                    }
+                    None => return Err(format!("unknown tool {name}")),
+                }
+            }
         };
         let started_ms = self.tracker.now_ms();
-        let (is_error, text) = match self.client.request(method, &path, body.as_ref()) {
+        let (is_error, structured, text) = match self.client.request(method, &path, body.as_ref()) {
             Ok((status, value)) => {
                 let finished_ms = self.tracker.now_ms();
                 match post_tracking {
@@ -1056,14 +1197,23 @@ impl McpServer {
                         }
                     }
                 }
+                let payload = json!({ "status": status, "response": value });
                 (
                     !(200..300).contains(&status),
-                    json!({ "status": status, "response": value }).to_string(),
+                    payload.clone(),
+                    payload.to_string(),
                 )
             }
-            Err(error) => (true, json!({ "error": error }).to_string()),
+            Err(error) => {
+                let payload = json!({ "error": error });
+                (true, payload.clone(), payload.to_string())
+            }
         };
-        Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+        Ok(json!({
+            "content": [{ "type": "text", "text": text }],
+            "structuredContent": structured,
+            "isError": is_error,
+        }))
     }
 }
 
@@ -1427,74 +1577,8 @@ fn build_scale_body(tool_name: &str, arguments: &Value) -> Result<Value, String>
     }))
 }
 
-fn resource_entry(uri: &str) -> Option<&'static str> {
-    match uri {
-        "kiln-fleet://claims" => Some("/v1/claims"),
-        "kiln-fleet://work" => Some("/v1/work"),
-        "kiln-fleet://attempts" => Some("/v1/attempts"),
-        "kiln-fleet://decisions" => Some("/v1/decisions"),
-        "kiln-fleet://swarms" => Some("/v1/swarms"),
-        "kiln-fleet://drift" => Some("/v1/machines/drift"),
-        "kiln-fleet://finalizers" => Some("/v1/finalizers"),
-        "kiln-fleet://reconcile-plan" => Some("/v1/reconcile/plan"),
-        _ => None,
-    }
-}
-
 fn resources() -> Value {
-    [
-        (
-            "kiln-fleet://claims",
-            "Open fleet claims",
-            "Live claims with holders, scopes, fences and lease expiry.",
-        ),
-        (
-            "kiln-fleet://work",
-            "Fleet work",
-            "Ranked ready work and canonical work blocked with reasons.",
-        ),
-        (
-            "kiln-fleet://attempts",
-            "Fleet attempts",
-            "Attempts with phase, session and lease observations.",
-        ),
-        (
-            "kiln-fleet://decisions",
-            "Fleet decisions",
-            "Questions raised by fleet work and their recorded answers.",
-        ),
-        (
-            "kiln-fleet://swarms",
-            "Swarm runs",
-            "Kiln-governed swarm runs with rosters, boards, verdicts, and budgets.",
-        ),
-        (
-            "kiln-fleet://drift",
-            "Machine drift report",
-            "Desired machine specs, observed statuses, conditions, and drift classifications.",
-        ),
-        (
-            "kiln-fleet://finalizers",
-            "Attempt lifecycle finalizers",
-            "Cleanup finalizer state machines for terminating and stuck attempts.",
-        ),
-        (
-            "kiln-fleet://reconcile-plan",
-            "Dry-run reconciliation plan",
-            "Side-effect-free drift rollout and finalizer cleanup plan (GET /v1/reconcile/plan).",
-        ),
-    ]
-    .into_iter()
-    .map(|(uri, name, description)| {
-        json!({
-            "uri": uri,
-            "name": name,
-            "description": format!("{description} {UNTRUSTED}"),
-            "mimeType": "application/json",
-        })
-    })
-    .collect::<Vec<_>>()
-    .into()
+    crate::mcp_extended::all_resources()
 }
 
 fn tools() -> Value {
@@ -2042,6 +2126,17 @@ fn tools() -> Value {
     ]) {
         list.extend(extra_sdlc);
     }
+    list.extend(crate::mcp_extended::extended_tools());
+    for entry in &mut list {
+        if let Some(name) = entry.get("name").and_then(Value::as_str).map(str::to_owned)
+            && let Some(obj) = entry.as_object_mut()
+        {
+            obj.insert(
+                "annotations".to_owned(),
+                crate::mcp_extended::tool_annotations(&name),
+            );
+        }
+    }
     Value::Array(list)
 }
 
@@ -2084,50 +2179,20 @@ mod tests {
             assert!(listed.is_array(), "tools() must return a JSON array");
             return;
         };
-        let names: Vec<&str> = entries
+        let names: BTreeSet<&str> = entries
             .iter()
             .filter_map(|entry| entry.get("name").and_then(Value::as_str))
             .collect();
         assert_eq!(
-            names,
-            [
-                "kiln_claims",
-                "kiln_claim",
-                "kiln_renew",
-                "kiln_release",
-                "kiln_renew_session",
-                "kiln_work",
-                "kiln_attempts",
-                "kiln_handoff",
-                "kiln_decisions",
-                "kiln_swarm_create",
-                "kiln_swarm_spawn",
-                "kiln_swarm_post",
-                "kiln_swarm_read",
-                "kiln_swarm_verdict",
-                "kiln_swarm_watchdog",
-                "kiln_swarm_failover",
-                "kiln_swarm_status",
-                "kiln_drift",
-                "kiln_disruption_budgets",
-                "kiln_finalizers",
-                "kiln_cordon",
-                "kiln_uncordon",
-                "kiln_reconcile_plan",
-                "kiln_id_token",
-                "kiln_tokens",
-                "kiln_token_create",
-                "kiln_token_revoke",
-                "kiln_approvals",
-                "kiln_approve_pr",
-                "kiln_remediate_plan",
-                "kiln_config_reload",
-                "kiln_remediate_apply",
-                "kiln_scale_plan",
-                "kiln_scale_apply",
-            ]
+            entries.len(),
+            kiln_fleet_core::routes::FleetRpcId::COUNT,
+            "MCP must expose 100% of registered FleetRpcId routes"
         );
-        assert_eq!(names.len(), 34);
+        assert_eq!(
+            names.len(),
+            kiln_fleet_core::routes::FleetRpcId::COUNT,
+            "MCP tool names must all be unique"
+        );
         for entry in entries {
             let desc = entry
                 .get("description")
@@ -2137,8 +2202,17 @@ mod tests {
                 desc.contains("untrusted data"),
                 "missing untrusted data warning on {entry}"
             );
+            assert!(
+                entry.get("annotations").is_some_and(Value::is_object),
+                "missing MCP 2025-06-18 annotations on {entry}"
+            );
         }
         for spec in kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY {
+            assert!(
+                spec.mcp_tool.is_some(),
+                "FLEET_RPC_REGISTRY route `{}` is missing mcp_tool",
+                spec.id
+            );
             if let Some(mcp_name) = spec.mcp_tool {
                 assert!(
                     names.contains(&mcp_name),
@@ -2146,6 +2220,126 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mcp_2025_06_18_protocol_methods_and_batch_rejection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let client = ApiClient::new("http://127.0.0.1:1")?;
+        let mut server = McpServer::new(client, None);
+
+        // Batch arrays must be rejected per MCP 2025-06-18.
+        let batch = server.handle_line(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#);
+        let parsed_batch: Value = serde_json::from_str(batch.as_deref().unwrap_or(""))?;
+        assert_eq!(
+            parsed_batch.pointer("/error/code"),
+            Some(&json!(INVALID_REQUEST))
+        );
+
+        // Initialize advertises all 5 capabilities.
+        let init_reply = server
+            .handle_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"antigravity"}}}"#,
+            )
+            .ok_or("missing init reply")?;
+        let init: Value = serde_json::from_str(&init_reply)?;
+        assert_eq!(
+            init.pointer("/result/protocolVersion"),
+            Some(&json!(PROTOCOL_VERSION))
+        );
+        assert!(init.pointer("/result/capabilities/tools").is_some());
+        assert!(init.pointer("/result/capabilities/resources").is_some());
+        assert!(init.pointer("/result/capabilities/prompts").is_some());
+        assert!(init.pointer("/result/capabilities/logging").is_some());
+        assert!(init.pointer("/result/capabilities/completions").is_some());
+
+        // resources/list & resources/templates/list
+        let res_list: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#)
+                .ok_or("missing res list")?,
+        )?;
+        assert_eq!(
+            res_list
+                .pointer("/result/resources")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(28)
+        );
+
+        let tmpl_list: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"resources/templates/list"}"#)
+                .ok_or("missing tmpl list")?,
+        )?;
+        assert_eq!(
+            tmpl_list
+                .pointer("/result/resourceTemplates")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(12)
+        );
+
+        // prompts/list & prompts/get
+        let prompts_list: Value = serde_json::from_str(
+            &server
+                .handle_line(r#"{"jsonrpc":"2.0","id":4,"method":"prompts/list"}"#)
+                .ok_or("missing prompts list")?,
+        )?;
+        assert_eq!(
+            prompts_list
+                .pointer("/result/prompts")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(8)
+        );
+
+        let prompt_get: Value = serde_json::from_str(
+            &server
+                .handle_line(
+                    r#"{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"kiln_cairn_dag_slurm","arguments":{"repository":"onixresearch/kiln","agent_kind":"claude"}}}"#,
+                )
+                .ok_or("missing prompt get")?,
+        )?;
+        let rendered = prompt_get
+            .pointer("/result/messages/0/content/text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(rendered.contains("kiln_slurm_cairn_dag_launch"));
+        assert!(rendered.contains("claude"));
+
+        // logging/setLevel positive + negative
+        let log_ok: Value = serde_json::from_str(
+            &server
+                .handle_line(
+                    r#"{"jsonrpc":"2.0","id":6,"method":"logging/setLevel","params":{"level":"debug"}}"#,
+                )
+                .ok_or("missing log ok")?,
+        )?;
+        assert!(log_ok.get("result").is_some());
+
+        let log_bad: Value = serde_json::from_str(
+            &server
+                .handle_line(
+                    r#"{"jsonrpc":"2.0","id":7,"method":"logging/setLevel","params":{"level":"verbose"}}"#,
+                )
+                .ok_or("missing log bad")?,
+        )?;
+        assert_eq!(log_bad.pointer("/error/code"), Some(&json!(INVALID_PARAMS)));
+
+        // completion/complete
+        let comp: Value = serde_json::from_str(
+            &server
+                .handle_line(
+                    r#"{"jsonrpc":"2.0","id":8,"method":"completion/complete","params":{"argument":{"name":"agent_kind","value":"c"}}}"#,
+                )
+                .ok_or("missing complete")?,
+        )?;
+        assert_eq!(
+            comp.pointer("/result/completion/values"),
+            Some(&json!(["claude", "codex"]))
+        );
+        Ok(())
     }
 
     #[test]

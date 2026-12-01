@@ -1131,11 +1131,8 @@ fn stale_working_session_stops_renewing_and_raises_one_decision() {
         recovered_now,
     )
     .unwrap_or_else(|_| unreachable!());
-    let (closed_decisions, closed_ids) = crate::decision::close_stale_for_session(
-        &decisions_with_open,
-        &session,
-        recovered_now,
-    );
+    let (closed_decisions, closed_ids) =
+        crate::decision::close_stale_for_session(&decisions_with_open, &session, recovered_now);
     assert_eq!(closed_ids, vec![open_decision.identity]);
     assert!(closed_decisions.open_for_session(&session).is_none());
     let recovered_attempts = [view(

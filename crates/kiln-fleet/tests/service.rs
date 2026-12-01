@@ -885,69 +885,113 @@ fn mcp_tools_call_the_api() -> TestResult {
         .pointer("/result/tools")
         .and_then(Value::as_array)
         .ok_or("no tools")?;
-    let names: Vec<&str> = tools.iter().map(|tool| text(tool, "/name")).collect();
+    let names: std::collections::BTreeSet<&str> =
+        tools.iter().map(|tool| text(tool, "/name")).collect();
     assert_eq!(
-        names,
-        [
-            "kiln_claims",
-            "kiln_claim",
-            "kiln_renew",
-            "kiln_release",
-            "kiln_renew_session",
-            "kiln_work",
-            "kiln_attempts",
-            "kiln_handoff",
-            "kiln_decisions",
-            "kiln_swarm_create",
-            "kiln_swarm_spawn",
-            "kiln_swarm_post",
-            "kiln_swarm_read",
-            "kiln_swarm_verdict",
-            "kiln_swarm_watchdog",
-            "kiln_swarm_failover",
-            "kiln_swarm_status",
-            "kiln_drift",
-            "kiln_disruption_budgets",
-            "kiln_finalizers",
-            "kiln_cordon",
-            "kiln_uncordon",
-            "kiln_reconcile_plan",
-            "kiln_id_token",
-            "kiln_tokens",
-            "kiln_token_create",
-            "kiln_token_revoke",
-            "kiln_approvals",
-            "kiln_approve_pr",
-            "kiln_remediate_plan",
-            "kiln_config_reload",
-            "kiln_remediate_apply",
-            "kiln_scale_plan",
-            "kiln_scale_apply",
-        ]
+        tools.len(),
+        kiln_fleet_core::routes::FleetRpcId::COUNT,
+        "MCP tools/list must expose 100% of FleetRpcId routes"
     );
+    assert_eq!(names.len(), kiln_fleet_core::routes::FleetRpcId::COUNT);
+    for expected in [
+        "kiln_claims",
+        "kiln_claim",
+        "kiln_claim_widen",
+        "kiln_claim_narrow",
+        "kiln_health",
+        "kiln_metrics",
+        "kiln_projects_sync_cairns",
+        "kiln_cairn_changes",
+        "kiln_slurm_cairn_dag_launch",
+        "kiln_merge_train_status",
+        "kiln_hc_connections",
+    ] {
+        assert!(names.contains(expected), "missing MCP tool `{expected}`");
+    }
     assert!(
         tools
             .iter()
             .all(|tool| text(tool, "/description").contains("untrusted data"))
+    );
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool.get("annotations").is_some_and(Value::is_object))
     );
     let resources = mcp_call(&mut server, 9, "resources/list", json!({}))?;
     let resources = resources
         .pointer("/result/resources")
         .and_then(Value::as_array)
         .ok_or("no resources")?;
-    let uris: Vec<&str> = resources.iter().map(|entry| text(entry, "/uri")).collect();
+    let uris: std::collections::BTreeSet<&str> =
+        resources.iter().map(|entry| text(entry, "/uri")).collect();
+    assert_eq!(uris.len(), 28);
+    for expected_uri in [
+        "kiln-fleet://claims",
+        "kiln-fleet://work",
+        "kiln-fleet://attempts",
+        "kiln-fleet://decisions",
+        "kiln-fleet://swarms",
+        "kiln-fleet://drift",
+        "kiln-fleet://finalizers",
+        "kiln-fleet://reconcile-plan",
+        "kiln-fleet://metrics",
+        "kiln-fleet://projects",
+        "kiln-fleet://slurm",
+        "kiln-fleet://merge-train",
+    ] {
+        assert!(
+            uris.contains(expected_uri),
+            "missing resource `{expected_uri}`"
+        );
+    }
+    let templates = mcp_call(&mut server, 12, "resources/templates/list", json!({}))?;
     assert_eq!(
-        uris,
-        [
-            "kiln-fleet://claims",
-            "kiln-fleet://work",
-            "kiln-fleet://attempts",
-            "kiln-fleet://decisions",
-            "kiln-fleet://swarms",
-            "kiln-fleet://drift",
-            "kiln-fleet://finalizers",
-            "kiln-fleet://reconcile-plan",
-        ]
+        templates
+            .pointer("/result/resourceTemplates")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(12)
+    );
+    let prompts_res = mcp_call(&mut server, 13, "prompts/list", json!({}))?;
+    assert_eq!(
+        prompts_res
+            .pointer("/result/prompts")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(8)
+    );
+    let metrics_res = mcp_call(
+        &mut server,
+        14,
+        "resources/read",
+        json!({ "uri": "kiln-fleet://metrics" }),
+    )?;
+    assert_eq!(
+        text(&metrics_res, "/result/contents/0/mimeType"),
+        "text/plain"
+    );
+    let health_call = mcp_call(
+        &mut server,
+        15,
+        "tools/call",
+        json!({ "name": "kiln_health", "arguments": {} }),
+    )?;
+    assert_eq!(health_call.pointer("/result/isError"), Some(&json!(false)));
+    assert_eq!(
+        health_call.pointer("/result/structuredContent/status"),
+        Some(&json!(200))
+    );
+    let metrics_call = mcp_call(
+        &mut server,
+        16,
+        "tools/call",
+        json!({ "name": "kiln_metrics", "arguments": {} }),
+    )?;
+    assert_eq!(metrics_call.pointer("/result/isError"), Some(&json!(false)));
+    assert_eq!(
+        metrics_call.pointer("/result/structuredContent/status"),
+        Some(&json!(200))
     );
     let claims_resource = mcp_call(
         &mut server,
@@ -963,6 +1007,46 @@ fn mcp_tools_call_the_api() -> TestResult {
         json!({ "uri": "kiln-fleet://nope" }),
     )?;
     assert!(unknown_resource.get("error").is_some());
+
+    // Live ACP v1 end-to-end verification against the same HTTP Service.
+    let mut acp = kiln_fleet::acp::AcpServer::new(
+        ApiClient::new(&url)?,
+        kiln_fleet_core::acp::AcpMode::FleetOps,
+        false,
+    );
+    let init_acp = acp.handle_line(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"test-client"}}}"#,
+    );
+    let init_val: Value = serde_json::from_str(init_acp.first().ok_or("no acp init")?)?;
+    assert_eq!(init_val.pointer("/result/protocolVersion"), Some(&json!(1)));
+    let new_acp = acp.handle_line(
+        r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}"#,
+    );
+    let new_val: Value = serde_json::from_str(new_acp.last().ok_or("no acp new")?)?;
+    let acp_sid = text(&new_val, "/result/sessionId").to_owned();
+    let health_acp = acp.handle_line(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": acp_sid,
+                "prompt": [{ "type": "text", "text": "/call kiln_health {}" }]
+            }
+        })
+        .to_string(),
+    );
+    let last_acp: Value = serde_json::from_str(health_acp.last().ok_or("no acp prompt")?)?;
+    assert_eq!(
+        last_acp.pointer("/result/stopReason"),
+        Some(&json!("end_turn"))
+    );
+    assert!(
+        health_acp
+            .iter()
+            .any(|frame| frame.contains("\"tool_call_update\"") && frame.contains("\"completed\"")),
+        "expected completed ACP tool_call_update in {health_acp:?}"
+    );
 
     let claimed = mcp_call(
         &mut server,

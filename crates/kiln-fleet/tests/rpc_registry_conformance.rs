@@ -660,11 +660,38 @@ fn registry_has_exact_bidirectional_parity_with_api_service_route() -> TestResul
 #[test]
 fn registry_has_exact_bidirectional_parity_with_mcp_tools_list() -> TestResult {
     let mcp_tools = extract_live_mcp_tools()?;
+    // 100% MCP parity: every single registered FleetRpcId MUST have an MCP tool.
+    for spec in FLEET_RPC_REGISTRY {
+        assert!(
+            spec.mcp_tool.is_some(),
+            "100% MCP parity violated: FleetRpcSpec `{}` ({} {}) has mcp_tool = None",
+            spec.id,
+            spec.method.as_str(),
+            spec.path
+        );
+    }
+    assert_eq!(
+        mcp_tools.len(),
+        FleetRpcId::COUNT,
+        "live MCP tools/list must expose 100% ({}) of FleetRpcId routes",
+        FleetRpcId::COUNT
+    );
     check_mcp_tool_parity(FLEET_RPC_REGISTRY, &mcp_tools)?;
     for tool in &mcp_tools {
         assert!(
             lookup_mcp_tool(tool).is_some(),
             "lookup_mcp_tool failed for live tool `{tool}`"
+        );
+        // 100% ACP parity: every registered MCP tool must also route via ACP `/call <tool>`.
+        let cfg = kiln_fleet_core::acp::AcpSessionConfig::default();
+        let action = kiln_fleet_core::acp::parse_acp_prompt(&format!("/call {tool} {{}}"), &cfg);
+        assert!(
+            matches!(
+                action,
+                kiln_fleet_core::acp::AcpPromptAction::InvokeRpc { ref tool_name, .. }
+                    if tool_name == tool
+            ),
+            "100% ACP parity violated: `/call {tool}` did not route to InvokeRpc"
         );
     }
     Ok(())

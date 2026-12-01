@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::acp::AcpServer;
 use crate::api::Service;
 use crate::client::{ApiClient, SERVER_ENVIRONMENT, TOKEN_ENVIRONMENT, discover_server_from_cwd};
 use crate::config::{CONSOLE_URL_ENVIRONMENT, FleetConfig, validate_console_url};
@@ -23,6 +24,7 @@ pub const USAGE: &str = "usage:
   kiln-fleet run --config FILE [--console-url URL] [--legacy-sync] [--no-wal]
   kiln-fleet check-config --config FILE [--inventory FILE] [--enrollment FILE] [--skip-path-existence]
   kiln-fleet mcp [--server URL] [--tool NAME]
+  kiln-fleet acp [--server URL] [--mode fleet-ops|cairn-dag|swarm|read-only] [--require-permission]
   kiln-fleet claim --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N]
   kiln-fleet hold --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N] [--server URL] -- <command> [args...]
   kiln-fleet renew --claim ID --fence N [--lease-minutes N]
@@ -93,6 +95,7 @@ pub fn main_with(arguments: &[String]) -> i32 {
         "run" => parse_run_options(rest).map(|options| run(&options)),
         "check-config" => parse_check_config_options(rest).map(|options| check_config(&options)),
         "mcp" => flags(rest, &[], &["--server", "--tool"]).and_then(|flags| mcp(&flags)),
+        "acp" => parse_acp_flags(rest).and_then(|(flags, require_perm)| acp(&flags, require_perm)),
         "claim" => flags(
             rest,
             &["--scope", "--tool", "--session", "--purpose"],
@@ -1909,6 +1912,39 @@ fn mcp(flags: &Flags) -> Result<i32, Usage> {
     Ok(match session.run(stdin, stdout) {
         Ok(()) => EXIT_OK,
         Err(error) => refused(&json!({ "error": error })),
+    })
+}
+
+fn parse_acp_flags(rest: &[String]) -> Result<(Flags, bool), Usage> {
+    let mut filtered = Vec::with_capacity(rest.len());
+    let mut require_permission = false;
+    for arg in rest {
+        if arg == "--require-permission" {
+            require_permission = true;
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    let parsed = flags(&filtered, &[], &["--server", "--mode"])?;
+    Ok((parsed, require_permission))
+}
+
+fn acp(flags: &Flags, require_permission: bool) -> Result<i32, Usage> {
+    let client = server(flags)?;
+    let mode = match flags.get("--mode") {
+        Some(raw) => kiln_fleet_core::acp::AcpMode::parse(raw).ok_or_else(|| {
+            Usage(format!(
+                "invalid --mode `{raw}` (expected fleet-ops, cairn-dag, swarm, or read-only)"
+            ))
+        })?,
+        None => kiln_fleet_core::acp::AcpMode::FleetOps,
+    };
+    let mut session = AcpServer::new(client, mode, require_permission);
+    let stdin = std::io::stdin().lock();
+    let stdout = std::io::stdout().lock();
+    Ok(match session.run(stdin, stdout) {
+        Ok(()) => EXIT_OK,
+        Err(error) => refused(&json!({ "error": error.to_string() })),
     })
 }
 

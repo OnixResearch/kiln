@@ -8,6 +8,7 @@
 //! `kiln_fleet_core` rules over the durable store; this crate performs
 //! effects and reports observations. Agent and swarm text is data.
 
+pub mod acp;
 pub mod api;
 pub mod autoscaler;
 pub mod cairn_dag_slurm;
@@ -27,6 +28,7 @@ pub mod http;
 pub mod identity;
 pub mod log;
 pub mod mcp;
+mod mcp_extended;
 pub mod merge_train;
 pub mod pane_hub;
 pub mod projects;

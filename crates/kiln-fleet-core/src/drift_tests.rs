@@ -38,7 +38,9 @@ fn sample_status(
         machine: "aspen3".to_string(),
         observed_rev: rev.map(ToString::to_string),
         observed_generation: generation,
-        system_path: Some("/nix/store/00000000000000000000000000000000-nixos-system-aspen3".to_string()),
+        system_path: Some(
+            "/nix/store/00000000000000000000000000000000-nixos-system-aspen3".to_string(),
+        ),
         conditions,
         reported_ms,
     }
@@ -52,14 +54,34 @@ fn in_sync_happy_path_and_stale_boundary() {
         4,
         NOW_MS - DEFAULT_STATUS_STALE_AFTER_MS,
         vec![
-            condition(MachineConditionKind::Synced, ConditionStatus::True, 4, "synced"),
-            condition(MachineConditionKind::Ready, ConditionStatus::True, 4, "ready"),
-            condition(MachineConditionKind::SmokePassed, ConditionStatus::True, 4, "ok"),
+            condition(
+                MachineConditionKind::Synced,
+                ConditionStatus::True,
+                4,
+                "synced",
+            ),
+            condition(
+                MachineConditionKind::Ready,
+                ConditionStatus::True,
+                4,
+                "ready",
+            ),
+            condition(
+                MachineConditionKind::SmokePassed,
+                ConditionStatus::True,
+                4,
+                "ok",
+            ),
         ],
     );
 
     assert_eq!(
-        classify_machine_drift(Some(&spec), Some(&status), DEFAULT_STATUS_STALE_AFTER_MS, NOW_MS),
+        classify_machine_drift(
+            Some(&spec),
+            Some(&status),
+            DEFAULT_STATUS_STALE_AFTER_MS,
+            NOW_MS
+        ),
         MachineDriftState::InSync {
             rev: "rev-aaa".to_string(),
             generation: 4,
@@ -74,7 +96,12 @@ fn rev_mismatch_and_missing_rev_report_drifted() {
         Some("rev-aaa"),
         4,
         NOW_MS,
-        vec![condition(MachineConditionKind::Ready, ConditionStatus::True, 4, "ready")],
+        vec![condition(
+            MachineConditionKind::Ready,
+            ConditionStatus::True,
+            4,
+            "ready",
+        )],
     );
     assert_eq!(
         classify_machine_drift(
@@ -95,7 +122,12 @@ fn rev_mismatch_and_missing_rev_report_drifted() {
         None,
         4,
         NOW_MS,
-        vec![condition(MachineConditionKind::Ready, ConditionStatus::True, 4, "ready")],
+        vec![condition(
+            MachineConditionKind::Ready,
+            ConditionStatus::True,
+            4,
+            "ready",
+        )],
     );
     assert_eq!(
         classify_machine_drift(
@@ -120,11 +152,21 @@ fn lagging_observed_generation_reports_drifted() {
         Some("rev-bbb"),
         3,
         NOW_MS,
-        vec![condition(MachineConditionKind::Ready, ConditionStatus::True, 3, "ready")],
+        vec![condition(
+            MachineConditionKind::Ready,
+            ConditionStatus::True,
+            3,
+            "ready",
+        )],
     );
 
     assert_eq!(
-        classify_machine_drift(Some(&spec), Some(&status), DEFAULT_STATUS_STALE_AFTER_MS, NOW_MS),
+        classify_machine_drift(
+            Some(&spec),
+            Some(&status),
+            DEFAULT_STATUS_STALE_AFTER_MS,
+            NOW_MS
+        ),
         MachineDriftState::Drifted {
             expected_rev: "rev-bbb".to_string(),
             observed_rev: Some("rev-bbb".to_string()),
@@ -158,7 +200,12 @@ fn missing_or_false_ready_condition_reports_drifted() {
         Some("rev-bbb"),
         4,
         NOW_MS,
-        vec![condition(MachineConditionKind::Ready, ConditionStatus::False, 4, "restarting")],
+        vec![condition(
+            MachineConditionKind::Ready,
+            ConditionStatus::False,
+            4,
+            "restarting",
+        )],
     );
     assert_eq!(
         classify_machine_drift(
@@ -184,7 +231,12 @@ fn degraded_true_overrides_matching_rev() {
         4,
         NOW_MS,
         vec![
-            condition(MachineConditionKind::Ready, ConditionStatus::True, 4, "ready"),
+            condition(
+                MachineConditionKind::Ready,
+                ConditionStatus::True,
+                4,
+                "ready",
+            ),
             condition(
                 MachineConditionKind::Degraded,
                 ConditionStatus::True,
@@ -195,7 +247,12 @@ fn degraded_true_overrides_matching_rev() {
     );
 
     assert_eq!(
-        classify_machine_drift(Some(&spec), Some(&status), DEFAULT_STATUS_STALE_AFTER_MS, NOW_MS),
+        classify_machine_drift(
+            Some(&spec),
+            Some(&status),
+            DEFAULT_STATUS_STALE_AFTER_MS,
+            NOW_MS
+        ),
         MachineDriftState::Degraded {
             reason: "systemd unit kiln-fleet failed".to_string(),
         }
@@ -210,7 +267,12 @@ fn smoke_passed_false_overrides_matching_rev_and_uses_fallback_reason() {
         4,
         NOW_MS,
         vec![
-            condition(MachineConditionKind::Ready, ConditionStatus::True, 4, "ready"),
+            condition(
+                MachineConditionKind::Ready,
+                ConditionStatus::True,
+                4,
+                "ready",
+            ),
             condition(
                 MachineConditionKind::SmokePassed,
                 ConditionStatus::False,
@@ -221,7 +283,12 @@ fn smoke_passed_false_overrides_matching_rev_and_uses_fallback_reason() {
     );
 
     assert_eq!(
-        classify_machine_drift(Some(&spec), Some(&status), DEFAULT_STATUS_STALE_AFTER_MS, NOW_MS),
+        classify_machine_drift(
+            Some(&spec),
+            Some(&status),
+            DEFAULT_STATUS_STALE_AFTER_MS,
+            NOW_MS
+        ),
         MachineDriftState::Degraded {
             reason: "health probe returned 503".to_string(),
         }
@@ -231,7 +298,12 @@ fn smoke_passed_false_overrides_matching_rev_and_uses_fallback_reason() {
         Some("rev-bbb"),
         4,
         NOW_MS,
-        vec![condition(MachineConditionKind::SmokePassed, ConditionStatus::False, 4, "")],
+        vec![condition(
+            MachineConditionKind::SmokePassed,
+            ConditionStatus::False,
+            4,
+            "",
+        )],
     );
     assert_eq!(
         classify_machine_drift(
@@ -254,8 +326,18 @@ fn stale_status_or_missing_inputs_return_unknown() {
         4,
         NOW_MS - DEFAULT_STATUS_STALE_AFTER_MS - 1,
         vec![
-            condition(MachineConditionKind::Ready, ConditionStatus::True, 4, "ready"),
-            condition(MachineConditionKind::Degraded, ConditionStatus::True, 4, "stale-degraded"),
+            condition(
+                MachineConditionKind::Ready,
+                ConditionStatus::True,
+                4,
+                "ready",
+            ),
+            condition(
+                MachineConditionKind::Degraded,
+                ConditionStatus::True,
+                4,
+                "stale-degraded",
+            ),
         ],
     );
 
@@ -270,7 +352,12 @@ fn stale_status_or_missing_inputs_return_unknown() {
     ));
 
     assert!(matches!(
-        classify_machine_drift(None, Some(&stale_status), DEFAULT_STATUS_STALE_AFTER_MS, NOW_MS),
+        classify_machine_drift(
+            None,
+            Some(&stale_status),
+            DEFAULT_STATUS_STALE_AFTER_MS,
+            NOW_MS
+        ),
         MachineDriftState::Unknown { .. }
     ));
 
@@ -447,11 +534,21 @@ fn apply_spec_update_rejects_invalid_and_control_char_inputs() {
 fn upsert_condition_is_idempotent_and_enforces_bounds() {
     let mut status = sample_status(Some("rev-1"), 1, NOW_MS, vec![]);
 
-    let ready_false = condition(MachineConditionKind::Ready, ConditionStatus::False, 1, "booting");
+    let ready_false = condition(
+        MachineConditionKind::Ready,
+        ConditionStatus::False,
+        1,
+        "booting",
+    );
     assert_eq!(upsert_condition(&mut status, ready_false), Ok(()));
     assert_eq!(status.conditions.len(), 1);
 
-    let ready_true = condition(MachineConditionKind::Ready, ConditionStatus::True, 2, "ready");
+    let ready_true = condition(
+        MachineConditionKind::Ready,
+        ConditionStatus::True,
+        2,
+        "ready",
+    );
     assert_eq!(upsert_condition(&mut status, ready_true.clone()), Ok(()));
     assert_eq!(status.conditions.len(), 1);
     assert_eq!(status.conditions.first(), Some(&ready_true));

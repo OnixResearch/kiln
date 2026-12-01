@@ -135,8 +135,7 @@ fn toleration_matches(toleration: &WorkToleration, taint: &MachineTaint) -> bool
             }
         }
         TolerationOperator::Equal => {
-            toleration.key == taint.key
-                && toleration.value.as_deref() == Some(taint.value.as_str())
+            toleration.key == taint.key && toleration.value.as_deref() == Some(taint.value.as_str())
         }
     }
 }
