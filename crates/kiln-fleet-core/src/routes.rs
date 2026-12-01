@@ -226,6 +226,7 @@ pub enum FleetRpcId {
     ProjectsList,
     ProjectsEnroll,
     ProjectsRemove,
+    ProjectsSyncCairns,
     CairnChanges,
     CairnDetail,
     CairnCreate,
@@ -247,6 +248,7 @@ pub enum FleetRpcId {
     SlurmSubmit,
     SlurmJobGet,
     SlurmJobCancel,
+    SlurmCairnDagLaunch,
     HcConnectionsList,
     HcConnectionsRegister,
     HcConnectionsRemove,
@@ -277,7 +279,7 @@ const fn rpc(
 
 impl FleetRpcId {
     /// Total number of registered Fleet `/v1/*` RPC routes.
-    pub const COUNT: usize = 115;
+    pub const COUNT: usize = 117;
 
     /// Canonical ordered list of every [`FleetRpcId`] variant.
     pub const ALL: [Self; Self::COUNT] = [
@@ -372,6 +374,7 @@ impl FleetRpcId {
         Self::ProjectsList,
         Self::ProjectsEnroll,
         Self::ProjectsRemove,
+        Self::ProjectsSyncCairns,
         Self::CairnChanges,
         Self::CairnDetail,
         Self::CairnCreate,
@@ -393,6 +396,7 @@ impl FleetRpcId {
         Self::SlurmSubmit,
         Self::SlurmJobGet,
         Self::SlurmJobCancel,
+        Self::SlurmCairnDagLaunch,
         Self::HcConnectionsList,
         Self::HcConnectionsRegister,
         Self::HcConnectionsRemove,
@@ -1313,6 +1317,16 @@ impl FleetRpcId {
                 WebProxyPolicy::ExactPath,
                 "POST /v1/projects/remove",
             ),
+            Self::ProjectsSyncCairns => rpc(
+                "fleet.projects.sync_cairns",
+                HttpMethod::Post,
+                "/v1/projects/sync-cairns",
+                AccessTier::OperatorWrite,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "POST /v1/projects/sync-cairns",
+            ),
             Self::CairnChanges => rpc(
                 "fleet.cairn.changes",
                 HttpMethod::Get,
@@ -1523,6 +1537,16 @@ impl FleetRpcId {
                 WebProxyPolicy::Parameterized,
                 "POST /v1/slurm/jobs/{id}/cancel",
             ),
+            Self::SlurmCairnDagLaunch => rpc(
+                "fleet.slurm.cairn_dag_launch",
+                HttpMethod::Post,
+                "/v1/slurm/cairn-dag/launch",
+                AccessTier::OperatorWrite,
+                None,
+                None,
+                WebProxyPolicy::ExactPath,
+                "POST /v1/slurm/cairn-dag/launch",
+            ),
             Self::HcConnectionsList => rpc(
                 "fleet.hc.connections.list",
                 HttpMethod::Get,
@@ -1664,6 +1688,7 @@ impl FleetRpcId {
             | Self::ProjectsList
             | Self::ProjectsEnroll
             | Self::ProjectsRemove
+            | Self::ProjectsSyncCairns
             | Self::CairnChanges
             | Self::CairnDetail
             | Self::CairnCreate
@@ -1683,6 +1708,7 @@ impl FleetRpcId {
             | Self::FairnessStatus
             | Self::SlurmStatus
             | Self::SlurmSubmit
+            | Self::SlurmCairnDagLaunch
             | Self::HcConnectionsList
             | Self::HcConnectionsRegister
             | Self::HcConnectionsRemove => IdParamKind::None,
@@ -1792,6 +1818,7 @@ impl FleetRpcId {
             | Self::ProjectsList
             | Self::ProjectsEnroll
             | Self::ProjectsRemove
+            | Self::ProjectsSyncCairns
             | Self::CairnCreate
             | Self::CairnArtifact
             | Self::CairnValidate
@@ -1809,6 +1836,7 @@ impl FleetRpcId {
             | Self::SlurmSubmit
             | Self::SlurmJobGet
             | Self::SlurmJobCancel
+            | Self::SlurmCairnDagLaunch
             | Self::HcConnectionsList
             | Self::HcConnectionsRegister
             | Self::HcConnectionsRemove => QueryKind::None,
@@ -1954,6 +1982,7 @@ pub const FLEET_RPC_SPECS: [FleetRpcSpec; FleetRpcId::COUNT] = [
     FleetRpcId::ProjectsList.spec(),
     FleetRpcId::ProjectsEnroll.spec(),
     FleetRpcId::ProjectsRemove.spec(),
+    FleetRpcId::ProjectsSyncCairns.spec(),
     FleetRpcId::CairnChanges.spec(),
     FleetRpcId::CairnDetail.spec(),
     FleetRpcId::CairnCreate.spec(),
@@ -1975,6 +2004,7 @@ pub const FLEET_RPC_SPECS: [FleetRpcSpec; FleetRpcId::COUNT] = [
     FleetRpcId::SlurmSubmit.spec(),
     FleetRpcId::SlurmJobGet.spec(),
     FleetRpcId::SlurmJobCancel.spec(),
+    FleetRpcId::SlurmCairnDagLaunch.spec(),
     FleetRpcId::HcConnectionsList.spec(),
     FleetRpcId::HcConnectionsRegister.spec(),
     FleetRpcId::HcConnectionsRemove.spec(),
@@ -2229,6 +2259,16 @@ mod tests {
                 FleetRpcId::MergeTrainFlush,
                 "/v1/merge-train/flush",
                 "/v1/merge-train/flush/extra",
+            ),
+            (
+                FleetRpcId::ProjectsSyncCairns,
+                "/v1/projects/sync-cairns",
+                "/v1/projects/sync-cairns/extra",
+            ),
+            (
+                FleetRpcId::SlurmCairnDagLaunch,
+                "/v1/slurm/cairn-dag/launch",
+                "/v1/slurm/cairn-dag/launch/extra",
             ),
         ] {
             assert_eq!(route.query_kind(), QueryKind::None);

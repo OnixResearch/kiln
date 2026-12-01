@@ -1767,8 +1767,12 @@ mod tests {
     #[test]
     // r[verify kiln.fleet.rpc_registry.proxy_parity]
     fn upstream_path_delegates_to_fleet_rpc_registry_with_exact_parity() {
-        use kiln_core::fleet::routes::{FleetRpcId, IdParamKind};
+        use kiln_core::fleet::routes::{FLEET_RPC_SPECS, FleetRpcId, IdParamKind};
         use kiln_core::fleet::rpc_registry::{FLEET_RPC_REGISTRY, WebProxyPolicy};
+
+        assert_eq!(FleetRpcId::COUNT, 117);
+        assert_eq!(FLEET_RPC_SPECS.len(), 117);
+        assert_eq!(FLEET_RPC_REGISTRY.len(), 117);
 
         for spec in FLEET_RPC_REGISTRY {
             let route = FleetRpcId::from_spec_id(spec.id)
@@ -2715,8 +2719,8 @@ mod tests {
         use kiln_core::fleet::routes::{FLEET_RPC_SPECS, FleetRpcId, IdParamKind, QueryKind};
         use kiln_core::fleet::rpc_registry::{FLEET_RPC_REGISTRY, WebProxyPolicy};
 
-        assert_eq!(FLEET_RPC_SPECS.len(), 115);
-        assert_eq!(FLEET_RPC_REGISTRY.len(), 115);
+        assert_eq!(FLEET_RPC_SPECS.len(), 117);
+        assert_eq!(FLEET_RPC_REGISTRY.len(), 117);
 
         let flush_spec = FleetRpcId::MergeTrainFlush.spec();
         assert_eq!(flush_spec.path, "/v1/merge-train/flush");
@@ -2784,6 +2788,110 @@ mod tests {
             ("POST", "/api/fleet/merge-train/flush\r\n"),
             ("POST", "/api/fleet/merge-train/../claims"),
             ("POST", "/api/fleet/merge-train/..%2fflush"),
+        ] {
+            assert_eq!(
+                upstream_path(method, target),
+                None,
+                "expected reject for {method} {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cairn_sync_and_slurm_dag_launch_routes_are_strictly_allowlisted() {
+        use kiln_core::fleet::routes::{FLEET_RPC_SPECS, FleetRpcId, IdParamKind, QueryKind};
+        use kiln_core::fleet::rpc_registry::{FLEET_RPC_REGISTRY, WebProxyPolicy};
+
+        assert_eq!(FleetRpcId::COUNT, 117);
+        assert_eq!(FLEET_RPC_SPECS.len(), 117);
+        assert_eq!(FLEET_RPC_REGISTRY.len(), 117);
+
+        let sync_spec = FleetRpcId::ProjectsSyncCairns.spec();
+        assert_eq!(sync_spec.path, "/v1/projects/sync-cairns");
+        assert_eq!(sync_spec.web_proxy, WebProxyPolicy::ExactPath);
+        assert_eq!(
+            FleetRpcId::ProjectsSyncCairns.id_param_kind(),
+            IdParamKind::None
+        );
+        assert_eq!(FleetRpcId::ProjectsSyncCairns.query_kind(), QueryKind::None);
+
+        let dag_spec = FleetRpcId::SlurmCairnDagLaunch.spec();
+        assert_eq!(dag_spec.path, "/v1/slurm/cairn-dag/launch");
+        assert_eq!(dag_spec.web_proxy, WebProxyPolicy::ExactPath);
+        assert_eq!(
+            FleetRpcId::SlurmCairnDagLaunch.id_param_kind(),
+            IdParamKind::None
+        );
+        assert_eq!(
+            FleetRpcId::SlurmCairnDagLaunch.query_kind(),
+            QueryKind::None
+        );
+
+        for (method, target, expected) in [
+            (
+                "POST",
+                "/api/fleet/projects/sync-cairns",
+                "/v1/projects/sync-cairns",
+            ),
+            (
+                "POST",
+                "/api/fleet/slurm/cairn-dag/launch",
+                "/v1/slurm/cairn-dag/launch",
+            ),
+        ] {
+            assert_eq!(
+                upstream_path(method, target).as_deref(),
+                Some(expected),
+                "{method} {target}"
+            );
+        }
+
+        for (method, target) in [
+            // Wrong HTTP methods
+            ("GET", "/api/fleet/projects/sync-cairns"),
+            ("PUT", "/api/fleet/projects/sync-cairns"),
+            ("DELETE", "/api/fleet/projects/sync-cairns"),
+            ("PATCH", "/api/fleet/projects/sync-cairns"),
+            ("GET", "/api/fleet/slurm/cairn-dag/launch"),
+            ("PUT", "/api/fleet/slurm/cairn-dag/launch"),
+            ("DELETE", "/api/fleet/slurm/cairn-dag/launch"),
+            ("PATCH", "/api/fleet/slurm/cairn-dag/launch"),
+            // Unexpected query params
+            ("POST", "/api/fleet/projects/sync-cairns?"),
+            (
+                "POST",
+                "/api/fleet/projects/sync-cairns?repository=onixresearch/kiln",
+            ),
+            (
+                "POST",
+                "/api/fleet/projects/sync-cairns?include_incomplete=true",
+            ),
+            ("POST", "/api/fleet/slurm/cairn-dag/launch?"),
+            (
+                "POST",
+                "/api/fleet/slurm/cairn-dag/launch?repository=onixresearch/kiln",
+            ),
+            ("POST", "/api/fleet/slurm/cairn-dag/launch?dry_run=true"),
+            ("POST", "/api/fleet/slurm/cairn-dag/launch?agent_kind=omp"),
+            // Trailing slashes, extra segments, fragments, control chars
+            ("POST", "/api/fleet/projects/sync-cairns/"),
+            ("POST", "/api/fleet/projects/sync-cairns/extra"),
+            ("POST", "/api/fleet/projects/sync-cairns#frag"),
+            ("POST", "/api/fleet/projects/sync-cairns\r\n"),
+            ("POST", "/api/fleet/projects/sync-cairns\n"),
+            ("POST", "/api/fleet/slurm/cairn-dag/launch/"),
+            ("POST", "/api/fleet/slurm/cairn-dag/launch/extra"),
+            ("POST", "/api/fleet/slurm/cairn-dag/launch#frag"),
+            ("POST", "/api/fleet/slurm/cairn-dag/launch\r\n"),
+            ("POST", "/api/fleet/slurm/cairn-dag/launch\n"),
+            // Path traversal
+            ("POST", "/api/fleet/projects/../claims"),
+            ("POST", "/api/fleet/projects/..%2fsync-cairns"),
+            ("POST", "/api/fleet/projects/sync-cairns/../enroll"),
+            ("POST", "/api/fleet/slurm/cairn-dag/../status"),
+            ("POST", "/api/fleet/slurm/cairn-dag/..%2flaunch"),
+            ("POST", "/api/fleet/slurm/cairn-dag/launch/../submit"),
+            ("POST", "/api/fleet/slurm/../projects/sync-cairns"),
         ] {
             assert_eq!(
                 upstream_path(method, target),

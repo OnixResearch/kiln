@@ -506,6 +506,10 @@ impl ComputeProvisioner for SlurmComputeProvisioner {
                 tenant: None,
                 job_label: Some(trimmed_label),
                 expected_rv: None,
+                depends_on_job_ids: Vec::new(),
+                working_dir: None,
+                repository: None,
+                change_id: None,
             };
             let submitted = self
                 .bridge

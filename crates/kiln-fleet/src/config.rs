@@ -71,6 +71,10 @@ pub const MAX_MERGE_TRAIN_HOOK_ID_BYTES: usize = 64;
 pub const MAX_MERGE_TRAIN_HOOK_ARGS: usize = 32;
 pub const DEFAULT_MERGE_TRAIN_HOOK_TIMEOUT_MS: u64 = 10_000;
 pub const MAX_MERGE_TRAIN_HOOK_TIMEOUT_MS: u64 = 60_000;
+/// Default interval (milliseconds) between periodic Cairn auto-import sweeps.
+pub const DEFAULT_CAIRN_AUTO_IMPORT_INTERVAL_MS: u64 = 60_000;
+/// Minimum allowed interval (milliseconds) between periodic Cairn auto-import sweeps.
+pub const MIN_CAIRN_AUTO_IMPORT_INTERVAL_MS: u64 = 5_000;
 /// Environment variable naming the unified `kiln-web-service` Factory Control Plane base URL.
 pub const CONSOLE_URL_ENVIRONMENT: &str = "KILN_CONSOLE_URL";
 /// Placeholders substituted as whole arguments in `verify_argv`/`publish_argv`.
@@ -621,6 +625,9 @@ const fn default_hook_timeout_ms() -> u64 {
 const fn default_true() -> bool {
     true
 }
+const fn default_cairn_auto_import_interval_ms() -> u64 {
+    DEFAULT_CAIRN_AUTO_IMPORT_INTERVAL_MS
+}
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(value: &bool) -> bool {
     !*value
@@ -633,6 +640,12 @@ pub struct DispatchConfig {
     pub enabled: bool,
     /// Agent kinds dispatch may start, in preference order.
     pub kinds: Vec<AgentKind>,
+    /// Automatically import eligible Cairn changes from enrolled projects into the work ledger.
+    #[serde(default = "default_true")]
+    pub cairn_auto_import: bool,
+    /// Interval (milliseconds) between periodic Cairn auto-import sweeps (`>= 5_000`).
+    #[serde(default = "default_cairn_auto_import_interval_ms")]
+    pub cairn_auto_import_interval_ms: u64,
 }
 
 impl FleetConfig {
@@ -1006,6 +1019,11 @@ impl FleetConfig {
         let mut seen = BTreeSet::new();
         if self.dispatch.kinds.iter().any(|kind| !seen.insert(*kind)) {
             return Err("dispatch.kinds has a duplicate kind".to_owned());
+        }
+        if self.dispatch.cairn_auto_import_interval_ms < MIN_CAIRN_AUTO_IMPORT_INTERVAL_MS {
+            return Err(format!(
+                "dispatch.cairn_auto_import_interval_ms must be at least {MIN_CAIRN_AUTO_IMPORT_INTERVAL_MS}"
+            ));
         }
         if self.dispatch.enabled {
             if self.dispatch.kinds.is_empty() {

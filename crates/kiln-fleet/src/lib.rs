@@ -10,6 +10,7 @@
 
 pub mod api;
 pub mod autoscaler;
+pub mod cairn_dag_slurm;
 pub mod cairn_lifecycle;
 pub mod capture;
 pub mod cli;

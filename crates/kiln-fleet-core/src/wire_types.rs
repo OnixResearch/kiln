@@ -1170,6 +1170,47 @@ pub struct ProjectRemoveRequest {
     pub expected_rv: Option<u64>,
 }
 
+/// Per-repository summary of Cairn auto-import results returned by
+/// `POST /v1/projects/sync-cairns`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CairnAutoImportSummaryDto {
+    pub repository: String,
+    #[serde(default)]
+    pub imported: Vec<String>,
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    #[serde(default)]
+    pub failed: Vec<String>,
+    #[serde(default)]
+    pub total_scanned: usize,
+    #[serde(default)]
+    pub imported_at_ms: u64,
+}
+
+/// Request payload for `POST /v1/projects/sync-cairns`.
+///
+/// When `repository` is `None`, all enrolled projects are scanned and synced.
+/// When `include_incomplete` is `false`, only `Ready` changes are imported;
+/// when `true`, `Tasks` and `Design` changes are also imported so DAG
+/// parents and children are visible.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectsSyncCairnsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub include_incomplete: bool,
+}
+
+/// Aggregated response payload for `POST /v1/projects/sync-cairns`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProjectsSyncCairnsResponse {
+    pub summaries: Vec<CairnAutoImportSummaryDto>,
+    pub total_imported: usize,
+    pub total_skipped: usize,
+    pub total_failed: usize,
+}
+
 // --- Cairn lifecycle DTOs ---
 
 /// Editable markdown artifact inside a Cairn change directory.
@@ -1855,6 +1896,14 @@ pub struct SlurmSubmitRequest {
     pub job_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_rv: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on_job_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
 }
 
 /// Request payload for `POST /v1/slurm/jobs/{id}/cancel`.
@@ -1873,6 +1922,61 @@ pub struct SlurmJobDetailDto {
     pub stdout_tail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr_tail: Option<String>,
+}
+
+/// Request payload for `POST /v1/slurm/cairn-dag/launch`.
+///
+/// Launches a coding-agent Slurm DAG wave for one repository's Cairn changes.
+/// When `root_change_id` is `None`, all eligible non-archived Cairn changes
+/// are planned and launched in topological DAG order.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlurmCairnDagLaunchRequest {
+    pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_change_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_limit_minutes: Option<u32>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Per-node launch outcome in [`SlurmCairnDagLaunchResponse`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SlurmCairnDagNodeDto {
+    pub change_id: String,
+    pub stage: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slurm_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
+}
+
+/// Response payload for `POST /v1/slurm/cairn-dag/launch`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SlurmCairnDagLaunchResponse {
+    pub wave_id: String,
+    pub repository: String,
+    pub agent_kind: String,
+    pub partition: String,
+    pub dry_run: bool,
+    pub submitted_count: usize,
+    pub skipped_count: usize,
+    pub nodes: Vec<SlurmCairnDagNodeDto>,
 }
 
 // --- Per-user and shared `hc` connection DTOs ---

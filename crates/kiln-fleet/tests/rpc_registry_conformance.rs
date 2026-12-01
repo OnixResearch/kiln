@@ -626,7 +626,7 @@ fn authority_fleet_map() -> BTreeMap<String, EntryClass> {
 fn registry_has_exact_bidirectional_parity_with_authority_entry_points() -> TestResult {
     validate_rpc_registry(FLEET_RPC_REGISTRY)?;
     assert_eq!(FLEET_RPC_REGISTRY.len(), FleetRpcId::COUNT);
-    assert_eq!(FLEET_RPC_REGISTRY.len(), 115);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 117);
     let authority = authority_fleet_map();
     assert_eq!(authority.len(), FLEET_RPC_REGISTRY.len());
     check_authority_parity(FLEET_RPC_REGISTRY, &authority)
@@ -886,6 +886,8 @@ fn match_rpc_endpoint_enforces_query_bounds_positive_and_negative() -> TestResul
         ("POST", "/v1/claims/renew-session", Some("unexpected=1")),
         ("GET", "/v1/slurm/status", Some("unexpected=1")),
         ("POST", "/v1/slurm/submit", Some("unexpected=1")),
+        ("POST", "/v1/projects/sync-cairns", Some("unexpected=1")),
+        ("POST", "/v1/slurm/cairn-dag/launch", Some("unexpected=1")),
         ("GET", "/v1/hc/connections", Some("unexpected=1")),
         ("POST", "/v1/hc/connections/register", Some("unexpected=1")),
         ("POST", "/v1/hc/connections/remove", Some("unexpected=1")),

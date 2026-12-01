@@ -60,7 +60,8 @@ use kiln_fleet_core::wire_types::{
     MergeTrainDequeueRequest, MergeTrainFlushRequest, MergeTrainPauseRequest,
     MergeTrainResumeRequest, PaneControlAcquireRequest, PaneControlReleaseRequest,
     PresenceHeartbeatRequest, ProjectEnrollRequest, ProjectMode as WireProjectMode,
-    ProjectRemoveRequest, RenewSessionRequest, RenewSessionResponse, RenewedClaimSummaryDto,
+    ProjectRemoveRequest, ProjectsSyncCairnsRequest, ProjectsSyncCairnsResponse,
+    RenewSessionRequest, RenewSessionResponse, RenewedClaimSummaryDto, SlurmCairnDagLaunchRequest,
     SlurmCancelRequest, SlurmSubmitRequest, TenantId, WindowSendKeysRequest, WindowSendTextRequest,
     WorkAdmitRequest, WorkCancelRequest, WorkPriorityRequest, WorkPromoteFleetRequest,
     WorkResetBudgetRequest,
@@ -88,6 +89,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::autoscaler::{SlurmComputeProvisioner, apply_compute_scale, provisioner_for_provider};
+use crate::cairn_dag_slurm::{
+    CairnDagError, launch_slurm_cairn_dag, sync_all_enrolled_cairns, sync_project_cairns,
+};
 use crate::cairn_lifecycle::{
     CairnArtifactKind, CairnDependAction, CairnError, MAX_CAIRN_CHANGE_ID_BYTES, archive_change,
     create_change, extract_summary, get_detail, list_changes, update_artifact_cas,
@@ -300,7 +304,7 @@ pub struct Service {
     workload_identity_key_path: Option<PathBuf>,
     live_policy: RwLock<LivePolicyState>,
     merge_train: MergeTrainStore,
-    projects: ProjectRegistry,
+    pub(crate) projects: ProjectRegistry,
     pane_leases: Mutex<PaneLeaseRegistry>,
     pane_cache: PaneCache,
     pane_stream_broker: Arc<PaneStreamBroker>,
@@ -1572,6 +1576,9 @@ impl Service {
             ("POST", ["projects", "remove"]) => {
                 self.remove_project(principal, &request.body, now_ms)
             }
+            ("POST", ["projects", "sync-cairns"]) => {
+                self.projects_sync_cairns(principal, &request.body, now_ms)
+            }
             ("GET", ["cairn", "changes"]) => self.cairn_changes(request),
             ("GET", ["cairn", "detail"]) => self.cairn_detail(request.query.as_deref()),
             ("POST", ["cairn", "create"]) => self.cairn_create(principal, &request.body),
@@ -1585,6 +1592,9 @@ impl Service {
             ("GET", ["slurm", "jobs", id]) => self.slurm_job_detail(principal, id, now_ms),
             ("POST", ["slurm", "jobs", id, "cancel"]) => {
                 self.slurm_job_cancel(principal, id, &request.body, now_ms)
+            }
+            ("POST", ["slurm", "cairn-dag", "launch"]) => {
+                self.slurm_cairn_dag_launch(principal, &request.body, now_ms)
             }
             ("GET", ["hc", "connections"]) => self.list_hc_connections(principal, request),
             ("POST", ["hc", "connections", "register"]) => {
@@ -1602,7 +1612,7 @@ impl Service {
                     | "finalizers" | "tokens" | "approvals" | "projects",
                 ]
                 | ["machines", "drift"]
-                | ["projects", "enroll" | "remove"]
+                | ["projects", "enroll" | "remove" | "sync-cairns"]
                 | [
                     "cairn",
                     "changes" | "detail" | "create" | "artifact" | "validate" | "depend"
@@ -1662,6 +1672,7 @@ impl Service {
                 | ["claims", "renew-session"]
                 | ["claims", _, "renew" | "release" | "widen" | "narrow"]
                 | ["slurm", "status" | "submit"]
+                | ["slurm", "cairn-dag", "launch"]
                 | ["slurm", "jobs", _]
                 | ["slurm", "jobs", _, "cancel"]
                 | ["hc", "connections"]
@@ -6133,6 +6144,7 @@ impl Service {
                         | "fleet.merge_train.flush"
                         | "fleet.projects.enroll"
                         | "fleet.projects.remove"
+                        | "fleet.projects.sync_cairns"
                         | "fleet.cairn.create"
                         | "fleet.cairn.artifact"
                         | "fleet.cairn.validate"
@@ -6141,6 +6153,7 @@ impl Service {
                         | "fleet.cairn.archive"
                         | "fleet.slurm.submit"
                         | "fleet.slurm.jobs.cancel"
+                        | "fleet.slurm.cairn_dag_launch"
                 );
                 let allowed = if token_admitted {
                     principal.is_admin()
@@ -6383,6 +6396,30 @@ impl Service {
             .cancel_job(id, parsed.reason.as_deref(), &principal.display_name())
             .map_err(slurm_error_response)?;
         Ok(Response::new(200, json!(summary)))
+    }
+
+    fn slurm_cairn_dag_launch(
+        &self,
+        principal: &PrincipalIdentity,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
+        let parsed: SlurmCairnDagLaunchRequest = parse_body(body)?;
+        self.authorize_principal(
+            principal,
+            ApiTokenAction::TriggerBuild,
+            Some(parsed.repository.as_str()),
+        )?;
+        let response = launch_slurm_cairn_dag(
+            &self.projects,
+            &self.slurm,
+            &parsed,
+            &principal.display_name(),
+            now_ms,
+        )
+        .map_err(cairn_dag_error_response)?;
+        let status = if response.dry_run { 200 } else { 201 };
+        Ok(Response::new(status, json!(response)))
     }
 
     fn merge_train_status(&self, request: &Request, now_ms: u64) -> Handled {
@@ -6763,6 +6800,35 @@ impl Service {
             )
             .map_err(project_error_response)?;
         let actor = principal.display_name();
+        let cairn_import = if project.cairn_detected {
+            match self.open("POST /v1/projects/enroll") {
+                Ok(mut implementer) => {
+                    match sync_project_cairns(
+                        &project,
+                        &mut implementer,
+                        &self.store.enrollment.actors,
+                        &actor,
+                        false,
+                        now_ms,
+                    ) {
+                        Ok(summary) => Some(summary),
+                        Err(err) => {
+                            log::warn(
+                                "api.project_enroll_cairn_import_failed",
+                                json!({
+                                    "repository": project.repository,
+                                    "error": err.message(),
+                                }),
+                            );
+                            None
+                        }
+                    }
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         log::info(
             "api.project_enrolled",
             json!({
@@ -6770,15 +6836,83 @@ impl Service {
                 "repository": project.repository,
                 "mode": project.mode,
                 "source": project.source,
+                "cairn_imported": cairn_import.as_ref().map_or(0, |s| s.imported.len()),
             }),
         );
-        Ok(Response::new(
-            201,
+        let mut payload = json!({
+            "project": project,
+            "outcome": "enrolled",
+        });
+        if let (Some(summary), Some(obj)) = (cairn_import, payload.as_object_mut()) {
+            obj.insert("cairn_import".to_owned(), json!(summary));
+        }
+        Ok(Response::new(201, payload))
+    }
+
+    fn projects_sync_cairns(
+        &self,
+        principal: &PrincipalIdentity,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Handled {
+        let parsed: ProjectsSyncCairnsRequest = if body.trim_ascii().is_empty() {
+            ProjectsSyncCairnsRequest::default()
+        } else {
+            parse_body(body)?
+        };
+        self.authorize_principal(
+            principal,
+            ApiTokenAction::ProjectManage,
+            parsed.repository.as_deref(),
+        )?;
+        let actor = principal.display_name();
+        let mut implementer = self.open("POST /v1/projects/sync-cairns")?;
+        let response = if let Some(raw_repo) = parsed.repository.as_deref() {
+            let project = self
+                .projects
+                .get(raw_repo)
+                .map_err(project_error_response)?;
+            let summary = sync_project_cairns(
+                &project,
+                &mut implementer,
+                &self.store.enrollment.actors,
+                &actor,
+                parsed.include_incomplete,
+                now_ms,
+            )
+            .map_err(cairn_dag_error_response)?;
+            let total_imported = summary.imported.len();
+            let total_skipped = summary.skipped.len();
+            let total_failed = summary.failed.len();
+            ProjectsSyncCairnsResponse {
+                summaries: vec![summary],
+                total_imported,
+                total_skipped,
+                total_failed,
+            }
+        } else {
+            sync_all_enrolled_cairns(
+                &self.projects,
+                &mut implementer,
+                &self.store.enrollment.actors,
+                &actor,
+                parsed.include_incomplete,
+                now_ms,
+            )
+            .map_err(cairn_dag_error_response)?
+        };
+        log::info(
+            "api.projects_cairns_synced",
             json!({
-                "project": project,
-                "outcome": "enrolled",
+                "actor": actor,
+                "repository": parsed.repository,
+                "include_incomplete": parsed.include_incomplete,
+                "total_imported": response.total_imported,
+                "total_skipped": response.total_skipped,
+                "total_failed": response.total_failed,
             }),
-        ))
+        );
+        Ok(Response::new(200, json!(response)))
     }
 
     fn remove_project(&self, principal: &PrincipalIdentity, body: &[u8], now_ms: u64) -> Handled {
@@ -7738,7 +7872,10 @@ fn required_token_action(method: &str, path: &str) -> ApiTokenAction {
         ApiTokenAction::ManageClaims
     } else if trimmed == "/v1/work/admit" || trimmed.starts_with("/v1/work/") {
         ApiTokenAction::WorkMutate
-    } else if trimmed == "/v1/projects/enroll" || trimmed == "/v1/projects/remove" {
+    } else if trimmed == "/v1/projects/enroll"
+        || trimmed == "/v1/projects/remove"
+        || trimmed == "/v1/projects/sync-cairns"
+    {
         ApiTokenAction::ProjectManage
     } else if trimmed == "/v1/cairn/promote" {
         ApiTokenAction::WorkMutate
@@ -7754,7 +7891,7 @@ fn required_token_action(method: &str, path: &str) -> ApiTokenAction {
         ApiTokenAction::PaneControl
     } else if trimmed == "/v1/workload-identity/token" || trimmed == "/v1/remediate/apply" {
         ApiTokenAction::ManageEffects
-    } else if trimmed == "/v1/slurm/submit" {
+    } else if trimmed == "/v1/slurm/submit" || trimmed == "/v1/slurm/cairn-dag/launch" {
         ApiTokenAction::TriggerBuild
     } else if trimmed == "/v1/remediate/plan" || trimmed == "/v1/compute/scale/plan" {
         ApiTokenAction::ReadFleet
@@ -7764,6 +7901,10 @@ fn required_token_action(method: &str, path: &str) -> ApiTokenAction {
 }
 
 fn slurm_error_response(error: SlurmError) -> Response {
+    Response::error(error.status(), error.code(), error.message())
+}
+
+fn cairn_dag_error_response(error: CairnDagError) -> Response {
     Response::error(error.status(), error.code(), error.message())
 }
 

@@ -2222,6 +2222,47 @@ fn route(
                     ),
                 }
             }
+            Ok(crate::cockpit::CockpitAction::CairnSyncAll) => {
+                let payload = serde_json::to_vec(
+                    &kiln_core::fleet::wire_types::ProjectsSyncCairnsRequest::default(),
+                )
+                .unwrap_or_else(|_| b"{}".to_vec());
+                let notice = match context
+                    .fleet
+                    .map(|client| client.call("POST", "/v1/projects/sync-cairns", Some(&payload)))
+                {
+                    Some(Ok(reply)) => format_cairn_sync_notice(&reply),
+                    _ => "Fleet coordinator unavailable for Cairn sync".to_owned(),
+                };
+                render_cockpit_page(context, Some(&notice), None)
+            }
+            Ok(crate::cockpit::CockpitAction::SlurmLaunchCairnDag {
+                repository,
+                agent_kind,
+                partition,
+                dry_run,
+            }) => {
+                let req = kiln_core::fleet::wire_types::SlurmCairnDagLaunchRequest {
+                    repository,
+                    root_change_id: None,
+                    agent_kind: Some(agent_kind),
+                    partition,
+                    cpus: None,
+                    memory_mb: None,
+                    time_limit_minutes: None,
+                    dry_run,
+                };
+                let notice = match serde_json::to_vec(&req) {
+                    Ok(payload) => match context.fleet.map(|client| {
+                        client.call("POST", "/v1/slurm/cairn-dag/launch", Some(&payload))
+                    }) {
+                        Some(Ok(reply)) => format_slurm_cairn_dag_notice(&reply),
+                        _ => "Fleet coordinator unavailable for Slurm Cairn DAG launch".to_owned(),
+                    },
+                    Err(_) => "Failed to encode Slurm Cairn DAG launch request".to_owned(),
+                };
+                render_cockpit_page(context, Some(&notice), None)
+            }
             Ok(crate::cockpit::CockpitAction::EgglogVerify { payload }) => {
                 let verify = crate::egglog_verify::response("POST", payload.as_bytes());
                 let pretty = serde_json::from_slice::<serde_json::Value>(&verify.body)
@@ -4799,6 +4840,84 @@ fn cockpit_merge_train_actor(principal: &Principal) -> String {
     format!("cockpit:{ident}")
 }
 
+fn fleet_reply_error_detail(body: &[u8]) -> Option<String> {
+    let val = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let msg = val
+        .get("error")
+        .or_else(|| val.get("message"))
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if msg.is_empty() {
+        return None;
+    }
+    let bounded: String = msg
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(160)
+        .collect();
+    (!bounded.is_empty()).then_some(bounded)
+}
+
+fn format_cairn_sync_notice(reply: &crate::fleet::Reply) -> String {
+    if (200..300).contains(&reply.status) {
+        return match serde_json::from_slice::<
+            kiln_core::fleet::wire_types::ProjectsSyncCairnsResponse,
+        >(&reply.body)
+        {
+            Ok(resp) => format!(
+                "Cairn sync complete: {} imported, {} skipped, {} failed across {} project(s)",
+                resp.total_imported,
+                resp.total_skipped,
+                resp.total_failed,
+                resp.summaries.len(),
+            ),
+            Err(_) => "Cairn sync complete".to_owned(),
+        };
+    }
+    match fleet_reply_error_detail(&reply.body) {
+        Some(detail) => format!(
+            "Fleet coordinator rejected Cairn sync (HTTP {}): {detail}",
+            reply.status
+        ),
+        None => format!(
+            "Fleet coordinator rejected Cairn sync (HTTP {})",
+            reply.status
+        ),
+    }
+}
+
+fn format_slurm_cairn_dag_notice(reply: &crate::fleet::Reply) -> String {
+    if (200..300).contains(&reply.status) {
+        return match serde_json::from_slice::<
+            kiln_core::fleet::wire_types::SlurmCairnDagLaunchResponse,
+        >(&reply.body)
+        {
+            Ok(resp) => {
+                let mode = if resp.dry_run { " (dry_run)" } else { "" };
+                format!(
+                    "Slurm Cairn DAG{mode} wave {}: {} submitted, {} skipped ({}, agent={})",
+                    resp.wave_id,
+                    resp.submitted_count,
+                    resp.skipped_count,
+                    resp.repository,
+                    resp.agent_kind,
+                )
+            }
+            Err(_) => "Slurm Cairn DAG launch accepted".to_owned(),
+        };
+    }
+    match fleet_reply_error_detail(&reply.body) {
+        Some(detail) => format!(
+            "Fleet coordinator rejected Slurm Cairn DAG launch (HTTP {}): {detail}",
+            reply.status
+        ),
+        None => format!(
+            "Fleet coordinator rejected Slurm Cairn DAG launch (HTTP {})",
+            reply.status
+        ),
+    }
+}
+
 fn render_cockpit_page(
     context: &Context<'_>,
     notice: Option<&str>,
@@ -5626,5 +5745,132 @@ mod tests {
             .to_ascii_lowercase();
         assert!(second.contains("authorization: bearer kiln_abc\r\n"));
         assert!(second.contains("if-none-match: \"rv-9\"\r\n"));
+    }
+
+    #[test]
+    fn cockpit_cairn_sync_and_slurm_dag_notices_and_bridge_enforcements() {
+        let sync_ok = crate::fleet::Reply {
+            status: 200,
+            content_type: crate::fleet::JSON_CONTENT_TYPE,
+            etag: None,
+            body: serde_json::json!({
+                "summaries": [
+                    { "repository": "onixresearch/kiln", "imported": ["c1", "c2"], "skipped": ["c3"], "failed": [], "total_scanned": 3, "imported_at_ms": 100 }
+                ],
+                "total_imported": 2,
+                "total_skipped": 1,
+                "total_failed": 0
+            })
+            .to_string()
+            .into_bytes(),
+        };
+        assert_eq!(
+            format_cairn_sync_notice(&sync_ok),
+            "Cairn sync complete: 2 imported, 1 skipped, 0 failed across 1 project(s)"
+        );
+
+        let sync_err = crate::fleet::Reply {
+            status: 500,
+            content_type: crate::fleet::JSON_CONTENT_TYPE,
+            etag: None,
+            body: br#"{"error":"scan failed"}"#.to_vec(),
+        };
+        assert_eq!(
+            format_cairn_sync_notice(&sync_err),
+            "Fleet coordinator rejected Cairn sync (HTTP 500): scan failed"
+        );
+
+        let dag_ok = crate::fleet::Reply {
+            status: 200,
+            content_type: crate::fleet::JSON_CONTENT_TYPE,
+            etag: None,
+            body: serde_json::json!({
+                "wave_id": "wave-42",
+                "repository": "onixresearch/kiln",
+                "agent_kind": "omp",
+                "partition": "gpu",
+                "dry_run": false,
+                "submitted_count": 3,
+                "skipped_count": 1,
+                "nodes": []
+            })
+            .to_string()
+            .into_bytes(),
+        };
+        assert_eq!(
+            format_slurm_cairn_dag_notice(&dag_ok),
+            "Slurm Cairn DAG wave wave-42: 3 submitted, 1 skipped (onixresearch/kiln, agent=omp)"
+        );
+
+        let dag_dry = crate::fleet::Reply {
+            status: 200,
+            content_type: crate::fleet::JSON_CONTENT_TYPE,
+            etag: None,
+            body: serde_json::json!({
+                "wave_id": "wave-dry-1",
+                "repository": "onixresearch/kiln",
+                "agent_kind": "claude",
+                "partition": "cpu",
+                "dry_run": true,
+                "submitted_count": 0,
+                "skipped_count": 2,
+                "nodes": []
+            })
+            .to_string()
+            .into_bytes(),
+        };
+        assert_eq!(
+            format_slurm_cairn_dag_notice(&dag_dry),
+            "Slurm Cairn DAG (dry_run) wave wave-dry-1: 0 submitted, 2 skipped (onixresearch/kiln, agent=claude)"
+        );
+
+        let dag_err = crate::fleet::Reply {
+            status: 409,
+            content_type: crate::fleet::JSON_CONTENT_TYPE,
+            etag: None,
+            body: br#"{"message":"slurm disabled"}"#.to_vec(),
+        };
+        assert_eq!(
+            format_slurm_cairn_dag_notice(&dag_err),
+            "Fleet coordinator rejected Slurm Cairn DAG launch (HTTP 409): slurm disabled"
+        );
+
+        // Verify fleet_bridge_call enforces operator role on both new POST routes.
+        let viewer = Principal {
+            id: "viewer:v".into(),
+            label: "Viewer".into(),
+            role: crate::engine::Role::Viewer,
+            agent: None,
+        };
+        let operator = Principal {
+            id: "local:operator".into(),
+            label: "Operator".into(),
+            role: crate::engine::Role::Operator,
+            agent: None,
+        };
+        let sync_req = parse(
+            b"POST /api/fleet/projects/sync-cairns HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let dag_raw = b"POST /api/fleet/slurm/cairn-dag/launch HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 34\r\n\r\n{\"repository\":\"onixresearch/kiln\"}";
+        let dag_req = read_request(&mut std::io::Cursor::new(dag_raw.as_slice()), 1024, 1024)
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            fleet_bridge_call(&sync_req, false, None, &viewer).err(),
+            Some((403, "fleet_operator"))
+        );
+        assert_eq!(
+            fleet_bridge_call(&dag_req, false, None, &viewer).err(),
+            Some((403, "fleet_operator"))
+        );
+        // Operator passes auth gate and hits 503 when fleet is None.
+        assert_eq!(
+            fleet_bridge_call(&sync_req, false, None, &operator).map(|r| r.status),
+            Ok(503)
+        );
+        assert_eq!(
+            fleet_bridge_call(&dag_req, false, None, &operator).map(|r| r.status),
+            Ok(503)
+        );
     }
 }

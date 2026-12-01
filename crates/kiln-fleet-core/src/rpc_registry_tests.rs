@@ -7,7 +7,7 @@ use crate::implementation::authority::{ENTRY_POINTS, EntryClass, FLEET_API};
 #[test]
 fn registry_validates_cleanly() {
     assert_eq!(validate_rpc_registry(FLEET_RPC_REGISTRY), Ok(()));
-    assert_eq!(FLEET_RPC_REGISTRY.len(), 115);
+    assert_eq!(FLEET_RPC_REGISTRY.len(), 117);
     assert_eq!(FLEET_RPC_REGISTRY.len(), crate::routes::FleetRpcId::COUNT);
     for (route, spec) in crate::routes::FleetRpcId::ALL
         .iter()
@@ -192,6 +192,18 @@ fn lookup_rpc_matches_exact_and_parameterized_routes() {
         Some("fleet.projects.remove")
     );
     assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/projects/sync-cairns").map(|spec| spec.id),
+        Some("fleet.projects.sync_cairns")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/projects/sync-cairns").map(|spec| spec.access),
+        Some(AccessTier::OperatorWrite)
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/projects/sync-cairns").map(|spec| spec.web_proxy),
+        Some(WebProxyPolicy::ExactPath)
+    );
+    assert_eq!(
         lookup_rpc(HttpMethod::Get, "/v1/cairn/changes").map(|spec| spec.id),
         Some("fleet.cairn.changes")
     );
@@ -282,6 +294,18 @@ fn lookup_rpc_matches_exact_and_parameterized_routes() {
     assert_eq!(
         lookup_rpc(HttpMethod::Post, "/v1/slurm/jobs/job-42/cancel").map(|spec| spec.id),
         Some("fleet.slurm.jobs.cancel")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/slurm/cairn-dag/launch").map(|spec| spec.id),
+        Some("fleet.slurm.cairn_dag_launch")
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/slurm/cairn-dag/launch").map(|spec| spec.access),
+        Some(AccessTier::OperatorWrite)
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/slurm/cairn-dag/launch").map(|spec| spec.web_proxy),
+        Some(WebProxyPolicy::ExactPath)
     );
     assert_eq!(
         lookup_rpc(HttpMethod::Get, "/v1/hc/connections").map(|spec| spec.id),
@@ -487,6 +511,14 @@ fn web_proxy_admission_matches_policy() {
         HttpMethod::Post,
         "/v1/projects/remove"
     ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/projects/sync-cairns"
+    ));
+    assert!(!is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/projects/sync-cairns"
+    ));
     assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/cairn/changes"));
     assert!(is_web_proxy_admitted(HttpMethod::Get, "/v1/cairn/detail"));
     assert!(is_web_proxy_admitted(HttpMethod::Post, "/v1/cairn/create"));
@@ -539,6 +571,14 @@ fn web_proxy_admission_matches_policy() {
     assert!(is_web_proxy_admitted(
         HttpMethod::Post,
         "/v1/slurm/jobs/job-42/cancel"
+    ));
+    assert!(is_web_proxy_admitted(
+        HttpMethod::Post,
+        "/v1/slurm/cairn-dag/launch"
+    ));
+    assert!(!is_web_proxy_admitted(
+        HttpMethod::Get,
+        "/v1/slurm/cairn-dag/launch"
     ));
     assert!(!is_web_proxy_admitted(HttpMethod::Post, "/v1/slurm/status"));
     assert!(!is_web_proxy_admitted(HttpMethod::Get, "/v1/slurm/submit"));
@@ -668,6 +708,22 @@ fn lookup_rpc_rejects_wrong_method_traversal_and_unknown_paths() {
     assert_eq!(lookup_rpc(HttpMethod::Post, "/v1/slurm/jobs/job-42"), None);
     assert_eq!(
         lookup_rpc(HttpMethod::Get, "/v1/slurm/jobs/job-42/cancel"),
+        None
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/projects/sync-cairns"),
+        None
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/projects/sync-cairns/extra"),
+        None
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Get, "/v1/slurm/cairn-dag/launch"),
+        None
+    );
+    assert_eq!(
+        lookup_rpc(HttpMethod::Post, "/v1/slurm/cairn-dag/launch/extra"),
         None
     );
     assert_eq!(lookup_rpc(HttpMethod::Post, "/v1/hc/connections"), None);
@@ -922,4 +978,301 @@ fn merge_train_status_dto_rich_roundtrip_and_legacy_compat() {
     );
     assert!(serde_json::from_str::<MergeTrainSkippedPrPreviewDto>(r#"{"fifo_skips":1}"#).is_err());
     assert!(serde_json::from_str::<MergeTrainEventDto>(r#"{"schema_version":1}"#).is_err());
+}
+
+#[test]
+fn slurm_submit_request_backward_compat_and_dag_fields_roundtrip() {
+    use crate::wire_types::SlurmSubmitRequest;
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    // Legacy payload lacking depends_on_job_ids, working_dir, repository, and change_id
+    // must deserialize cleanly with empty/None defaults and omit those fields on serialize.
+    let legacy_json = r#"{
+        "partition": "fleet",
+        "cpus": 4,
+        "memory_mb": 8192,
+        "time_limit_minutes": 30,
+        "command": ["omp", "run"]
+    }"#;
+    let parsed_legacy = serde_json::from_str::<SlurmSubmitRequest>(legacy_json).ok();
+    assert!(parsed_legacy.is_some());
+    if let Some(req) = parsed_legacy {
+        assert_eq!(req.gpus, 0);
+        assert!(req.depends_on_job_ids.is_empty());
+        assert_eq!(req.working_dir, None);
+        assert_eq!(req.repository, None);
+        assert_eq!(req.change_id, None);
+        let reencoded = serde_json::to_string(&req).unwrap_or_default();
+        assert!(!reencoded.contains("depends_on_job_ids"));
+        assert!(!reencoded.contains("working_dir"));
+        assert!(!reencoded.contains("repository"));
+        assert!(!reencoded.contains("change_id"));
+    }
+
+    // Extended payload with Slurm DAG dependency and Cairn provenance fields roundtrips.
+    let full = SlurmSubmitRequest {
+        partition: "fleet".to_string(),
+        cpus: 8,
+        memory_mb: 16_384,
+        gpus: 0,
+        time_limit_minutes: 60,
+        command: vec!["claude".to_string(), "--print".to_string()],
+        work_id: None,
+        tenant: None,
+        job_label: Some("cairn-node-b".to_string()),
+        expected_rv: Some(9),
+        depends_on_job_ids: vec!["101".to_string(), "102".to_string()],
+        working_dir: Some("/home/brittonr/git/OnixResearch/kiln".to_string()),
+        repository: Some("onixresearch/kiln".to_string()),
+        change_id: Some("wire-cairn-slurm-dag".to_string()),
+    };
+    let encoded = serde_json::to_string(&full).unwrap_or_default();
+    assert!(encoded.contains("\"depends_on_job_ids\":[\"101\",\"102\"]"));
+    assert!(encoded.contains("\"working_dir\":\"/home/brittonr/git/OnixResearch/kiln\""));
+    assert!(encoded.contains("\"repository\":\"onixresearch/kiln\""));
+    assert!(encoded.contains("\"change_id\":\"wire-cairn-slurm-dag\""));
+    assert_eq!(
+        serde_json::from_str::<SlurmSubmitRequest>(&encoded).ok(),
+        Some(full)
+    );
+
+    // Negative: unknown field rejected and missing required fields rejected.
+    assert!(
+        serde_json::from_str::<SlurmSubmitRequest>(
+            r#"{
+                "partition": "fleet",
+                "cpus": 4,
+                "memory_mb": 4096,
+                "time_limit_minutes": 15,
+                "command": ["omp"],
+                "unexpected": true
+            }"#
+        )
+        .is_err()
+    );
+    assert!(serde_json::from_str::<SlurmSubmitRequest>(r#"{"partition":"fleet"}"#).is_err());
+}
+
+#[test]
+fn projects_sync_cairns_dtos_roundtrip_and_reject_invalid() {
+    use crate::wire_types::{
+        CairnAutoImportSummaryDto, ProjectsSyncCairnsRequest, ProjectsSyncCairnsResponse,
+    };
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    // Default / empty request syncs all enrolled projects with include_incomplete = false.
+    let default_req = ProjectsSyncCairnsRequest::default();
+    let default_json = serde_json::to_string(&default_req).unwrap_or_default();
+    assert!(!default_json.contains("\"repository\""));
+    assert_eq!(
+        serde_json::from_str::<ProjectsSyncCairnsRequest>("{}").ok(),
+        Some(default_req)
+    );
+
+    let scoped_req = ProjectsSyncCairnsRequest {
+        repository: Some("onixresearch/kiln".to_string()),
+        include_incomplete: true,
+    };
+    let scoped_json = serde_json::to_string(&scoped_req).unwrap_or_default();
+    assert!(scoped_json.contains("\"repository\":\"onixresearch/kiln\""));
+    assert!(scoped_json.contains("\"include_incomplete\":true"));
+    assert_eq!(
+        serde_json::from_str::<ProjectsSyncCairnsRequest>(&scoped_json).ok(),
+        Some(scoped_req)
+    );
+
+    // Negative: unknown fields rejected on ProjectsSyncCairnsRequest.
+    assert!(
+        serde_json::from_str::<ProjectsSyncCairnsRequest>(
+            r#"{"repository":"onixresearch/kiln","extra":1}"#
+        )
+        .is_err()
+    );
+
+    // Minimal CairnAutoImportSummaryDto defaults list/counter fields cleanly.
+    let minimal_summary =
+        serde_json::from_str::<CairnAutoImportSummaryDto>(r#"{"repository":"onixresearch/kiln"}"#)
+            .ok();
+    assert_eq!(
+        minimal_summary,
+        Some(CairnAutoImportSummaryDto {
+            repository: "onixresearch/kiln".to_string(),
+            imported: vec![],
+            skipped: vec![],
+            failed: vec![],
+            total_scanned: 0,
+            imported_at_ms: 0,
+        })
+    );
+
+    let response = ProjectsSyncCairnsResponse {
+        summaries: vec![CairnAutoImportSummaryDto {
+            repository: "onixresearch/kiln".to_string(),
+            imported: vec!["add-dag-a".to_string(), "add-dag-b".to_string()],
+            skipped: vec!["already-imported".to_string()],
+            failed: vec!["broken-spec".to_string()],
+            total_scanned: 4,
+            imported_at_ms: 1_764_618_200_000,
+        }],
+        total_imported: 2,
+        total_skipped: 1,
+        total_failed: 1,
+    };
+    let resp_json = serde_json::to_string(&response).unwrap_or_default();
+    assert_eq!(
+        serde_json::from_str::<ProjectsSyncCairnsResponse>(&resp_json).ok(),
+        Some(response)
+    );
+
+    // Negative: missing required fields rejected.
+    assert!(serde_json::from_str::<CairnAutoImportSummaryDto>("{}").is_err());
+    assert!(serde_json::from_str::<ProjectsSyncCairnsResponse>(r#"{"summaries":[]}"#).is_err());
+}
+
+#[test]
+fn slurm_cairn_dag_launch_dtos_roundtrip_and_reject_invalid() {
+    use crate::wire_types::{
+        SlurmCairnDagLaunchRequest, SlurmCairnDagLaunchResponse, SlurmCairnDagNodeDto,
+    };
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    // Minimal launch request defaults all optional knobs to None and dry_run to false.
+    let minimal_req =
+        serde_json::from_str::<SlurmCairnDagLaunchRequest>(r#"{"repository":"onixresearch/kiln"}"#)
+            .ok();
+    assert_eq!(
+        minimal_req,
+        Some(SlurmCairnDagLaunchRequest {
+            repository: "onixresearch/kiln".to_string(),
+            root_change_id: None,
+            agent_kind: None,
+            partition: None,
+            cpus: None,
+            memory_mb: None,
+            time_limit_minutes: None,
+            dry_run: false,
+        })
+    );
+    if let Some(req) = minimal_req {
+        let encoded = serde_json::to_string(&req).unwrap_or_default();
+        assert!(!encoded.contains("root_change_id"));
+        assert!(!encoded.contains("agent_kind"));
+        assert!(!encoded.contains("partition"));
+        assert!(!encoded.contains("cpus"));
+        assert!(!encoded.contains("memory_mb"));
+        assert!(!encoded.contains("time_limit_minutes"));
+    }
+
+    let full_req = SlurmCairnDagLaunchRequest {
+        repository: "onixresearch/kiln".to_string(),
+        root_change_id: Some("dag-root".to_string()),
+        agent_kind: Some("omp".to_string()),
+        partition: Some("fleet".to_string()),
+        cpus: Some(8),
+        memory_mb: Some(16_384),
+        time_limit_minutes: Some(90),
+        dry_run: true,
+    };
+    let full_req_json = serde_json::to_string(&full_req).unwrap_or_default();
+    assert_eq!(
+        serde_json::from_str::<SlurmCairnDagLaunchRequest>(&full_req_json).ok(),
+        Some(full_req)
+    );
+
+    // Negative: missing repository, unknown fields, and wrong types rejected.
+    assert!(serde_json::from_str::<SlurmCairnDagLaunchRequest>("{}").is_err());
+    assert!(
+        serde_json::from_str::<SlurmCairnDagLaunchRequest>(
+            r#"{"repository":"onixresearch/kiln","bogus":true}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<SlurmCairnDagLaunchRequest>(
+            r#"{"repository":"onixresearch/kiln","cpus":"eight"}"#
+        )
+        .is_err()
+    );
+
+    // Minimal node DTO defaults depends_on and omits None fields on serialize.
+    let minimal_node =
+        serde_json::from_str::<SlurmCairnDagNodeDto>(r#"{"change_id":"node-a","stage":"ready"}"#)
+            .ok();
+    assert_eq!(
+        minimal_node,
+        Some(SlurmCairnDagNodeDto {
+            change_id: "node-a".to_string(),
+            stage: "ready".to_string(),
+            depends_on: vec![],
+            slurm_job_id: None,
+            correlation_id: None,
+            dependency_expr: None,
+            skipped_reason: None,
+        })
+    );
+    if let Some(node) = minimal_node {
+        let encoded = serde_json::to_string(&node).unwrap_or_default();
+        assert!(!encoded.contains("slurm_job_id"));
+        assert!(!encoded.contains("correlation_id"));
+        assert!(!encoded.contains("dependency_expr"));
+        assert!(!encoded.contains("skipped_reason"));
+    }
+
+    let response = SlurmCairnDagLaunchResponse {
+        wave_id: "wave-0123456789abcdef".to_string(),
+        repository: "onixresearch/kiln".to_string(),
+        agent_kind: "omp".to_string(),
+        partition: "fleet".to_string(),
+        dry_run: false,
+        submitted_count: 2,
+        skipped_count: 1,
+        nodes: vec![
+            SlurmCairnDagNodeDto {
+                change_id: "node-a".to_string(),
+                stage: "ready".to_string(),
+                depends_on: vec![],
+                slurm_job_id: Some("101".to_string()),
+                correlation_id: Some("0123456789abcdef".repeat(4)),
+                dependency_expr: None,
+                skipped_reason: None,
+            },
+            SlurmCairnDagNodeDto {
+                change_id: "node-b".to_string(),
+                stage: "ready".to_string(),
+                depends_on: vec!["node-a".to_string()],
+                slurm_job_id: Some("102".to_string()),
+                correlation_id: Some("fedcba9876543210".repeat(4)),
+                dependency_expr: Some("afterok:101".to_string()),
+                skipped_reason: None,
+            },
+            SlurmCairnDagNodeDto {
+                change_id: "node-c".to_string(),
+                stage: "proposal".to_string(),
+                depends_on: vec!["node-b".to_string()],
+                slurm_job_id: None,
+                correlation_id: None,
+                dependency_expr: None,
+                skipped_reason: Some("stage proposal not ready".to_string()),
+            },
+        ],
+    };
+    let resp_json = serde_json::to_string(&response).unwrap_or_default();
+    assert!(resp_json.contains("\"dependency_expr\":\"afterok:101\""));
+    assert!(resp_json.contains("\"skipped_reason\":\"stage proposal not ready\""));
+    assert_eq!(
+        serde_json::from_str::<SlurmCairnDagLaunchResponse>(&resp_json).ok(),
+        Some(response)
+    );
+
+    // Negative: missing required fields rejected.
+    assert!(serde_json::from_str::<SlurmCairnDagNodeDto>(r#"{"stage":"ready"}"#).is_err());
+    assert!(
+        serde_json::from_str::<SlurmCairnDagLaunchResponse>(
+            r#"{"repository":"onixresearch/kiln"}"#
+        )
+        .is_err()
+    );
 }

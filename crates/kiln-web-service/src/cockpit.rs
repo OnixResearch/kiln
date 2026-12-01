@@ -41,6 +41,7 @@ const MAX_DISPLAYED_MERGE_QUEUE_EVENTS: usize = 5;
 const MAX_DISPLAYED_MERGE_QUEUE_PATHS_PER_ROW: usize = 2;
 const MAX_DISPLAYED_MERGE_QUEUE_CONFLICTS_PER_EVENT: usize = 3;
 const MAX_MERGE_TRAIN_REASON_BYTES: usize = 256;
+const MAX_SLURM_PARTITION_BYTES: usize = 64;
 const MAX_DISPLAYED_SHA_CHARS: usize = 12;
 
 const IDENTITY_CSS: &str = include_str!("../../kiln-dashboard/src/render/identity.css");
@@ -318,6 +319,13 @@ pub enum CockpitAction {
     MergeTrainMoveTop {
         pr_number: u64,
     },
+    CairnSyncAll,
+    SlurmLaunchCairnDag {
+        repository: String,
+        agent_kind: String,
+        partition: Option<String>,
+        dry_run: bool,
+    },
     EgglogVerify {
         payload: String,
     },
@@ -449,6 +457,32 @@ pub fn parse_action(body: &[u8]) -> Result<CockpitAction, &'static str> {
             let pr_number = parse_positive_pr_number(fields.get("pr_number").map(String::as_str))?;
             Ok(CockpitAction::MergeTrainMoveTop { pr_number })
         }
+        "cairn_sync_all" => Ok(CockpitAction::CairnSyncAll),
+        "slurm_launch_cairn_dag" => {
+            let raw_repo = fields.get("repository").map(String::as_str).unwrap_or("");
+            let repository = kiln_core::fleet::wire_types::RepoSlug::parse(raw_repo)
+                .map(kiln_core::fleet::wire_types::RepoSlug::into_inner)
+                .map_err(|_| "invalid_repository")?;
+            let agent_kind = match fields.get("agent_kind").map(String::as_str) {
+                None => "omp",
+                Some(kind @ ("omp" | "claude" | "codex" | "agy")) => kind,
+                Some(_) => return Err("invalid_agent_kind"),
+            }
+            .to_owned();
+            let partition =
+                parse_optional_slurm_partition(fields.get("partition").map(String::as_str))?;
+            let dry_run = match fields.get("dry_run").map(String::as_str) {
+                None | Some("" | "false" | "0") => false,
+                Some("true" | "1" | "on") => true,
+                Some(_) => return Err("invalid_dry_run_flag"),
+            };
+            Ok(CockpitAction::SlurmLaunchCairnDag {
+                repository,
+                agent_kind,
+                partition,
+                dry_run,
+            })
+        }
         "egglog_verify" => {
             let payload = fields.get("payload").cloned().unwrap_or_default();
             if payload.trim().is_empty() {
@@ -481,6 +515,29 @@ fn parse_optional_merge_train_reason(raw: Option<&str>) -> Result<Option<String>
     }
     if trimmed.len() > MAX_MERGE_TRAIN_REASON_BYTES || trimmed.chars().any(char::is_control) {
         return Err("invalid_merge_train_reason");
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn parse_optional_slurm_partition(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_SLURM_PARTITION_BYTES
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err("invalid_partition");
     }
     Ok(Some(trimmed.to_owned()))
 }
@@ -1062,8 +1119,14 @@ pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
         .and_then(Value::as_array)
         .map(Vec::as_slice);
 
+    let sync_all_form = format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"cairn_sync_all\"><button class=\"btn\" type=\"submit\">Sync All Enrolled Cairns</button></form>"
+    );
+
     let Some(rows) = projects.filter(|arr| !arr.is_empty()) else {
-        return "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">CAIRN PROJECTS (0)</div><div class=\"muted\">No Cairn projects reported.</div></section>".to_owned();
+        return format!(
+            "<section class=\"card\"><div class=\"row\"><div class=\"mono\" style=\"font-weight:700\">CAIRN PROJECTS (0)</div><div class=\"actions\">{sync_all_form}</div></div><div class=\"muted\">No Cairn projects reported.</div></section>"
+        );
     };
 
     let project_count = rows.len();
@@ -1123,15 +1186,24 @@ pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
             String::new()
         };
 
+        let launch_form = if repository.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"actions\" style=\"display:inline-flex\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{}\"><select name=\"agent_kind\" aria-label=\"Agent kind\" style=\"padding:4px 6px;font:12px var(--mono);border:1px solid var(--frame);background:var(--background);color:var(--foreground)\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select><label class=\"mono\" style=\"display:inline-flex;align-items:center;gap:4px\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">dry_run</label><button class=\"btn\" type=\"submit\">Launch Slurm DAG (omp)</button></form>",
+                escape_html(repository),
+            )
+        };
+
         projects_html.push_str(&format!(
-            "<div class=\"row\"><div><strong>{}</strong>{repo_html}{mode_badge}</div><div class=\"actions\"><span class=\"{open_cls}\">{open_label}</span><span class=\"pill\">{}</span></div></div>",
+            "<div class=\"row\"><div><strong>{}</strong>{repo_html}{mode_badge}</div><div class=\"actions\"><span class=\"{open_cls}\">{open_label}</span><span class=\"pill\">{}</span>{launch_form}</div></div>",
             escape_html(name),
             escape_html(&progress_txt),
         ));
     }
 
     format!(
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">CAIRN PROJECTS ({project_count})</div>{projects_html}</section>"
+        "<section class=\"card\"><div class=\"row\"><div class=\"mono\" style=\"font-weight:700\">CAIRN PROJECTS ({project_count})</div><div class=\"actions\">{sync_all_form}</div></div>{projects_html}</section>"
     )
 }
 
@@ -2931,5 +3003,168 @@ mod tests {
             parse_action(b"action=merge_train_pause&reason=bad%0Aline"),
             Err("invalid_merge_train_reason")
         );
+    }
+
+    #[test]
+    fn cockpit_action_parser_validates_cairn_sync_and_slurm_dag_launch_and_rejects_invalid() {
+        assert_eq!(
+            parse_action(b"action=cairn_sync_all"),
+            Ok(CockpitAction::CairnSyncAll)
+        );
+
+        // Positive: default agent_kind (`omp`), no partition, dry_run omitted.
+        assert_eq!(
+            parse_action(b"action=slurm_launch_cairn_dag&repository=OnixResearch%2FKiln"),
+            Ok(CockpitAction::SlurmLaunchCairnDag {
+                repository: "onixresearch/kiln".to_owned(),
+                agent_kind: "omp".to_owned(),
+                partition: None,
+                dry_run: false,
+            })
+        );
+
+        // Positive: all allowlisted agent kinds, optional partition, dry_run variants.
+        for (agent, dry_raw, dry_expected, partition_raw, partition_expected) in [
+            ("omp", "true", true, "gpu-a100", Some("gpu-a100")),
+            ("claude", "on", true, "compute_01", Some("compute_01")),
+            ("codex", "1", true, "", None),
+            ("agy", "false", false, "batch.1", Some("batch.1")),
+        ] {
+            let body = format!(
+                "action=slurm_launch_cairn_dag&repository=onixresearch%2Fkiln&agent_kind={agent}&partition={partition_raw}&dry_run={dry_raw}"
+            );
+            assert_eq!(
+                parse_action(body.as_bytes()),
+                Ok(CockpitAction::SlurmLaunchCairnDag {
+                    repository: "onixresearch/kiln".to_owned(),
+                    agent_kind: agent.to_owned(),
+                    partition: partition_expected.map(str::to_owned),
+                    dry_run: dry_expected,
+                }),
+                "expected valid parse for {body:?}"
+            );
+        }
+
+        // Negative: invalid repository slugs (missing, traversal, multi-slash, control chars, oversized).
+        let oversized_repo = format!("onixresearch/{}", "r".repeat(130));
+        let oversized_repo_body =
+            format!("action=slurm_launch_cairn_dag&repository={oversized_repo}&agent_kind=omp");
+        for bad in [
+            "action=slurm_launch_cairn_dag&agent_kind=omp",
+            "action=slurm_launch_cairn_dag&repository=&agent_kind=omp",
+            "action=slurm_launch_cairn_dag&repository=only-one-segment&agent_kind=omp",
+            "action=slurm_launch_cairn_dag&repository=a/b/c&agent_kind=omp",
+            "action=slurm_launch_cairn_dag&repository=..%2Fkiln&agent_kind=omp",
+            "action=slurm_launch_cairn_dag&repository=onix%2F..&agent_kind=omp",
+            "action=slurm_launch_cairn_dag&repository=onix%2Fkiln..bad&agent_kind=omp",
+            "action=slurm_launch_cairn_dag&repository=onix%5Ckiln&agent_kind=omp",
+            "action=slurm_launch_cairn_dag&repository=onix%2Fkiln%20space&agent_kind=omp",
+            "action=slurm_launch_cairn_dag&repository=onix%2Fkiln%0Anewline&agent_kind=omp",
+            oversized_repo_body.as_str(),
+        ] {
+            assert_eq!(
+                parse_action(bad.as_bytes()),
+                Err("invalid_repository"),
+                "expected invalid_repository for {bad:?}"
+            );
+        }
+
+        // Negative: disallowed agent kinds.
+        for bad_agent in ["", "bash", "OMP", "sh", "../omp", "gpt", "claude\n"] {
+            let body = format!(
+                "action=slurm_launch_cairn_dag&repository=onixresearch%2Fkiln&agent_kind={bad_agent}"
+            );
+            assert_eq!(
+                parse_action(body.as_bytes()),
+                Err("invalid_agent_kind"),
+                "expected invalid_agent_kind for {bad_agent:?}"
+            );
+        }
+
+        // Negative: invalid Slurm partition names (traversal, leading punctuation, slash, space, oversized).
+        let oversized_part = "p".repeat(MAX_SLURM_PARTITION_BYTES + 1);
+        for bad_part in [
+            "../gpu",
+            "gpu..1",
+            "-gpu",
+            ".gpu",
+            "gpu/a100",
+            "gpu a100",
+            "gpu%0Aa100",
+            oversized_part.as_str(),
+        ] {
+            let body = format!(
+                "action=slurm_launch_cairn_dag&repository=onixresearch%2Fkiln&agent_kind=omp&partition={bad_part}"
+            );
+            assert_eq!(
+                parse_action(body.as_bytes()),
+                Err("invalid_partition"),
+                "expected invalid_partition for {bad_part:?}"
+            );
+        }
+
+        // Negative: invalid dry_run flag.
+        assert_eq!(
+            parse_action(
+                b"action=slurm_launch_cairn_dag&repository=onixresearch%2Fkiln&agent_kind=omp&dry_run=maybe"
+            ),
+            Err("invalid_dry_run_flag")
+        );
+    }
+
+    #[test]
+    fn cockpit_cairn_section_renders_sync_and_slurm_dag_forms_safely_escaped() {
+        let cairn = serde_json::json!({
+            "projects": [
+                {
+                    "repository": "onixresearch/kiln",
+                    "name": "kiln",
+                    "mode": "dispatchable",
+                    "open_changes": 2
+                },
+                {
+                    "repository": "evil/repo\"<script>alert('xss')</script>",
+                    "name": "evil",
+                    "mode": "manual",
+                    "open_changes": 1
+                }
+            ]
+        });
+
+        let html = render_cairn_section(Some(&cairn));
+
+        // Sync All Enrolled Cairns pure-HTML form.
+        assert!(html.contains("<form method=\"post\" action=\"/cockpit/action\""));
+        assert!(html.contains("name=\"action\" value=\"cairn_sync_all\""));
+        assert!(html.contains("Sync All Enrolled Cairns"));
+
+        // Per-project Launch Slurm DAG form with allowlisted agent_kind options & dry_run checkbox.
+        assert!(html.contains("name=\"action\" value=\"slurm_launch_cairn_dag\""));
+        assert!(html.contains("name=\"repository\" value=\"onixresearch/kiln\""));
+        assert!(html.contains("name=\"agent_kind\""));
+        assert!(html.contains("<option value=\"omp\" selected>omp</option>"));
+        assert!(html.contains("<option value=\"claude\">claude</option>"));
+        assert!(html.contains("<option value=\"codex\">codex</option>"));
+        assert!(html.contains("<option value=\"agy\">agy</option>"));
+        assert!(html.contains("type=\"checkbox\" name=\"dry_run\" value=\"true\""));
+        assert!(html.contains("Launch Slurm DAG (omp)"));
+
+        // XSS strictly escaped in hidden input and text; zero raw `<script` or inline JS.
+        assert!(!html.contains("<script"));
+        assert!(!html.contains("onclick"));
+        assert!(!html.contains("onchange"));
+        assert!(!html.contains("javascript:"));
+        assert!(html.contains(
+            "name=\"repository\" value=\"evil/repo&quot;&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;\""
+        ));
+
+        // Empty state still exposes the Sync All Enrolled Cairns form.
+        let empty_html = render_cairn_section(None);
+        assert!(empty_html.contains("name=\"action\" value=\"cairn_sync_all\""));
+        assert!(empty_html.contains("Sync All Enrolled Cairns"));
+        assert!(!empty_html.contains("slurm_launch_cairn_dag"));
+
+        // Egglog remains off by default when rendering the full cockpit page.
+        assert!(!CockpitModules::default_enabled().is_enabled(CockpitModule::Egglog));
     }
 }

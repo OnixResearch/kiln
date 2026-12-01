@@ -19,9 +19,11 @@ use kiln_fleet_core::wire_types::{
 };
 use serde_json::json;
 
-use crate::config::{MIN_SLURM_MEMORY_MB, SlurmFleetConfig};
+use crate::cairn_lifecycle::validate_change_id;
+use crate::config::{MAX_PATH_BYTES, MIN_SLURM_MEMORY_MB, SlurmFleetConfig};
 use crate::exec::Child;
 use crate::log;
+use crate::projects::validate_repo_name;
 
 /// Default TTL (5 seconds) for cached `sinfo` + `squeue` cluster snapshots.
 pub const DEFAULT_SLURM_CACHE_TTL_MS: u64 = 5_000;
@@ -43,6 +45,8 @@ pub const MAX_SLURM_JOB_LABEL_BYTES: usize = 64;
 pub const MAX_SLURM_CANCEL_REASON_BYTES: usize = 256;
 /// Maximum length of a numeric Slurm job identifier.
 pub const MAX_SLURM_JOB_ID_BYTES: usize = 32;
+/// Maximum number of `afterok` parent job dependencies allowed in one submission.
+pub const MAX_SLURM_DEPENDS_ON_JOBS: usize = 16;
 /// `sinfo` format string parsed by [`parse_sinfo_partitions`].
 pub const SINFO_FORMAT: &str = "%P|%a|%F|%C|%l|%G";
 /// `squeue` format string parsed by [`parse_squeue_jobs`].
@@ -64,6 +68,7 @@ const _: () = {
     assert!(SLURM_LOG_TAIL_MAX_BYTES == 16_384);
     assert!(MAX_TRACKED_SLURM_JOBS > 0);
     assert!(MAX_SLURM_COMMAND_ARGS > 0);
+    assert!(MAX_SLURM_DEPENDS_ON_JOBS == 16);
 };
 
 /// Typed Slurm bridge error mapped cleanly to HTTP statuses in `api.rs`.
@@ -204,6 +209,10 @@ pub struct TrackedSlurmJob {
     pub time_limit_minutes: u32,
     pub tenant: Option<String>,
     pub work_id: Option<String>,
+    pub depends_on_job_ids: Vec<String>,
+    pub working_dir: Option<PathBuf>,
+    pub repository: Option<String>,
+    pub change_id: Option<String>,
     pub submitted_by: String,
     pub submitted_ms: u64,
     pub stdout_path: PathBuf,
@@ -562,37 +571,14 @@ impl SlurmClusterBridge {
         let stdout_path = cfg.work_dir.join(format!("kiln-{correlation_id}.out"));
         let stderr_path = cfg.work_dir.join(format!("kiln-{correlation_id}.err"));
 
-        let mut args = vec![
-            "--parsable".to_owned(),
-            "--job-name".to_owned(),
-            job_name.clone(),
-            "--partition".to_owned(),
-            req.partition.clone(),
-            "--cpus-per-task".to_owned(),
-            req.cpus.to_string(),
-            "--mem".to_owned(),
-            format!("{}M", req.memory_mb),
-            "--time".to_owned(),
-            format_slurm_minutes(req.time_limit_minutes),
-            "--output".to_owned(),
-            stdout_path.to_string_lossy().into_owned(),
-            "--error".to_owned(),
-            stderr_path.to_string_lossy().into_owned(),
-            "--comment".to_owned(),
-            format!("kiln:{correlation_id}"),
-        ];
-        if req.gpus > 0 {
-            let prefix = cfg.gres_gpu_prefix.as_deref().unwrap_or("gpu");
-            args.push(format!("--gres={prefix}:{}", req.gpus));
-        }
-        if let Some(account) = &cfg.account {
-            args.push("--account".to_owned());
-            args.push(account.clone());
-        }
-        if let Some(qos) = &cfg.qos {
-            args.push("--qos".to_owned());
-            args.push(qos.clone());
-        }
+        let args = build_sbatch_args(
+            cfg,
+            req,
+            &job_name,
+            &stdout_path,
+            &stderr_path,
+            &correlation_id,
+        )?;
 
         let script = build_batch_script(&req.command);
         let output = self
@@ -623,6 +609,11 @@ impl SlurmClusterBridge {
             }
         })?;
         let external_ref = format!("slurm:{job_id}");
+        let canonical_repo = req
+            .repository
+            .as_deref()
+            .and_then(|raw| validate_repo_name(raw).ok());
+        let working_dir = req.working_dir.as_deref().map(PathBuf::from);
 
         let tracked = TrackedSlurmJob {
             correlation_id: correlation_id.clone(),
@@ -636,6 +627,10 @@ impl SlurmClusterBridge {
             time_limit_minutes: req.time_limit_minutes,
             tenant: req.tenant.as_ref().map(|t| t.as_str().to_owned()),
             work_id: req.work_id.as_ref().map(|w| w.as_str().to_owned()),
+            depends_on_job_ids: req.depends_on_job_ids.clone(),
+            working_dir: working_dir.clone(),
+            repository: canonical_repo.clone(),
+            change_id: req.change_id.clone(),
             submitted_by: actor.to_owned(),
             submitted_ms: now_ms,
             stdout_path,
@@ -657,6 +652,10 @@ impl SlurmClusterBridge {
                 "cpus": req.cpus,
                 "memory_mb": req.memory_mb,
                 "gpus": req.gpus,
+                "depends_on_job_ids": req.depends_on_job_ids,
+                "working_dir": req.working_dir,
+                "repository": canonical_repo,
+                "change_id": req.change_id,
             }),
         );
         Ok(summary)
@@ -822,6 +821,12 @@ impl SlurmClusterBridge {
             }
             guard.insert(job.correlation_id.clone(), job);
         }
+    }
+
+    /// Look up tracked job metadata by Kiln `correlation_id`, `slurm:<id>`, or numeric job ID.
+    #[must_use]
+    pub fn tracked_job(&self, id_or_correlation: &str) -> Option<TrackedSlurmJob> {
+        self.find_tracked_job(id_or_correlation)
     }
 
     fn find_tracked_job(&self, id_or_correlation: &str) -> Option<TrackedSlurmJob> {
@@ -1158,7 +1163,13 @@ pub fn parse_slurm_memory_mb(raw: &str) -> u64 {
     }
 }
 
-fn validate_submit_request(
+/// Pure validation of a [`SlurmSubmitRequest`] against cluster resource limits,
+/// dependency bounds (`<= MAX_SLURM_DEPENDS_ON_JOBS` ASCII-digit job IDs),
+/// working-directory hygiene, and optional repository/change identifiers.
+///
+/// # Errors
+/// Returns [`SlurmError::InvalidInput`] on the first violated bound.
+pub fn validate_submit_request(
     cfg: &SlurmFleetConfig,
     req: &SlurmSubmitRequest,
 ) -> Result<(), SlurmError> {
@@ -1235,7 +1246,119 @@ fn validate_submit_request(
             });
         }
     }
+    if req.depends_on_job_ids.len() > MAX_SLURM_DEPENDS_ON_JOBS {
+        return Err(SlurmError::InvalidInput {
+            code: "slurm_dependency_invalid",
+            message: format!(
+                "depends_on_job_ids must contain at most {MAX_SLURM_DEPENDS_ON_JOBS} job IDs"
+            ),
+        });
+    }
+    for dep_id in &req.depends_on_job_ids {
+        if dep_id.is_empty()
+            || dep_id.len() > MAX_SLURM_JOB_ID_BYTES
+            || !dep_id.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(SlurmError::InvalidInput {
+                code: "slurm_dependency_invalid",
+                message: format!(
+                    "depends_on_job_ids entry {dep_id:?} must be 1..={MAX_SLURM_JOB_ID_BYTES} ASCII digits"
+                ),
+            });
+        }
+    }
+    if let Some(dir) = &req.working_dir {
+        let path = Path::new(dir);
+        let has_parent_dir = path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir));
+        if dir.is_empty()
+            || dir.len() > MAX_PATH_BYTES
+            || !path.is_absolute()
+            || has_parent_dir
+            || dir.chars().any(char::is_control)
+        {
+            return Err(SlurmError::InvalidInput {
+                code: "slurm_working_dir_invalid",
+                message: "working_dir must be a clean absolute path without `..` or control chars"
+                    .to_owned(),
+            });
+        }
+    }
+    if let Some(repo) = &req.repository
+        && let Err(msg) = validate_repo_name(repo)
+    {
+        return Err(SlurmError::InvalidInput {
+            code: "slurm_repository_invalid",
+            message: msg,
+        });
+    }
+    if let Some(change_id) = &req.change_id
+        && let Err(msg) = validate_change_id(change_id)
+    {
+        return Err(SlurmError::InvalidInput {
+            code: "slurm_change_id_invalid",
+            message: msg,
+        });
+    }
     Ok(())
+}
+
+/// Pure builder for `sbatch` CLI arguments, enforcing [`validate_submit_request`]
+/// before emitting `--dependency=afterok:...` and `--chdir=...`.
+///
+/// # Errors
+/// Returns [`SlurmError::InvalidInput`] if any request field violates bounds.
+pub fn build_sbatch_args(
+    cfg: &SlurmFleetConfig,
+    req: &SlurmSubmitRequest,
+    job_name: &str,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    correlation_id: &str,
+) -> Result<Vec<String>, SlurmError> {
+    validate_submit_request(cfg, req)?;
+    let mut args = vec![
+        "--parsable".to_owned(),
+        "--job-name".to_owned(),
+        job_name.to_owned(),
+        "--partition".to_owned(),
+        req.partition.clone(),
+        "--cpus-per-task".to_owned(),
+        req.cpus.to_string(),
+        "--mem".to_owned(),
+        format!("{}M", req.memory_mb),
+        "--time".to_owned(),
+        format_slurm_minutes(req.time_limit_minutes),
+        "--output".to_owned(),
+        stdout_path.to_string_lossy().into_owned(),
+        "--error".to_owned(),
+        stderr_path.to_string_lossy().into_owned(),
+        "--comment".to_owned(),
+        format!("kiln:{correlation_id}"),
+    ];
+    if req.gpus > 0 {
+        let prefix = cfg.gres_gpu_prefix.as_deref().unwrap_or("gpu");
+        args.push(format!("--gres={prefix}:{}", req.gpus));
+    }
+    if let Some(account) = &cfg.account {
+        args.push("--account".to_owned());
+        args.push(account.clone());
+    }
+    if let Some(qos) = &cfg.qos {
+        args.push("--qos".to_owned());
+        args.push(qos.clone());
+    }
+    if !req.depends_on_job_ids.is_empty() {
+        args.push(format!(
+            "--dependency=afterok:{}",
+            req.depends_on_job_ids.join(":")
+        ));
+    }
+    if let Some(working_dir) = &req.working_dir {
+        args.push(format!("--chdir={working_dir}"));
+    }
+    Ok(args)
 }
 
 fn deterministic_submit_correlation_id(
@@ -1268,6 +1391,22 @@ fn deterministic_submit_correlation_id(
     hasher.update(b"\0");
     if let Some(label) = &req.job_label {
         hasher.update(label.as_bytes());
+    }
+    for dep in &req.depends_on_job_ids {
+        hasher.update(b"\0dep:");
+        hasher.update(dep.as_bytes());
+    }
+    if let Some(dir) = &req.working_dir {
+        hasher.update(b"\0chdir:");
+        hasher.update(dir.as_bytes());
+    }
+    if let Some(repo) = &req.repository {
+        hasher.update(b"\0repo:");
+        hasher.update(repo.to_ascii_lowercase().as_bytes());
+    }
+    if let Some(change_id) = &req.change_id {
+        hasher.update(b"\0change:");
+        hasher.update(change_id.as_bytes());
     }
     for arg in &req.command {
         hasher.update(b"\0");
@@ -1577,6 +1716,10 @@ gpu-fast|down|0/1/1/2|0/16/16/32|02:30:00|gpu:4
             tenant: None,
             job_label: Some("train-1".to_owned()),
             expected_rv: None,
+            depends_on_job_ids: Vec::new(),
+            working_dir: None,
+            repository: None,
+            change_id: None,
         };
         let submitted = bridge
             .submit_job(&req, "alice", 12_500)
@@ -1658,6 +1801,10 @@ gpu-fast|down|0/1/1/2|0/16/16/32|02:30:00|gpu:4
             tenant: None,
             job_label: None,
             expected_rv: None,
+            depends_on_job_ids: Vec::new(),
+            working_dir: None,
+            repository: None,
+            change_id: None,
         };
         assert_eq!(
             bridge
@@ -1676,6 +1823,117 @@ gpu-fast|down|0/1/1/2|0/16/16/32|02:30:00|gpu:4
                 .err()
                 .map(|e| e.status()),
             Some(501)
+        );
+    }
+
+    #[test]
+    fn submit_job_validates_and_emits_afterok_dependencies_chdir_and_metadata() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let cfg = test_config(dir.path().to_path_buf());
+        let runner = Arc::new(MockRunner::new(
+            "cpu|up|0/2/0/2|0/64/0/64|infinite|(null)\n",
+            "",
+            "54321;onix-hpc\n",
+        ));
+        let bridge = SlurmClusterBridge::with_runner(
+            Some(cfg.clone()),
+            Arc::clone(&runner) as Arc<dyn SlurmCommandRunner>,
+        );
+
+        let valid = SlurmSubmitRequest {
+            partition: "cpu".to_owned(),
+            cpus: 4,
+            memory_mb: 4_096,
+            gpus: 0,
+            time_limit_minutes: 45,
+            command: vec!["omp".to_owned(), "--print".to_owned(), "ok".to_owned()],
+            work_id: None,
+            tenant: None,
+            job_label: Some("cairn-node-b".to_owned()),
+            expected_rv: None,
+            depends_on_job_ids: vec!["101".to_owned(), "202".to_owned()],
+            working_dir: Some("/srv/checkouts/kiln".to_owned()),
+            repository: Some("OnixResearch/Kiln".to_owned()),
+            change_id: Some("wire-cairn-dag".to_owned()),
+        };
+        let submitted = bridge
+            .submit_job(&valid, "alice", 20_000)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(submitted.external_ref, "slurm:54321");
+
+        let sbatch_calls = runner
+            .sbatch_args
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let args = sbatch_calls
+            .first()
+            .unwrap_or_else(|| unreachable!("expected recorded sbatch invocation"));
+        assert!(args.iter().any(|a| a == "--dependency=afterok:101:202"));
+        assert!(args.iter().any(|a| a == "--chdir=/srv/checkouts/kiln"));
+
+        let tracked = bridge
+            .tracked_job(&submitted.correlation_id)
+            .unwrap_or_else(|| unreachable!("expected tracked metadata"));
+        assert_eq!(tracked.depends_on_job_ids, vec!["101", "202"]);
+        assert_eq!(
+            tracked.working_dir,
+            Some(PathBuf::from("/srv/checkouts/kiln"))
+        );
+        assert_eq!(tracked.repository.as_deref(), Some("onixresearch/kiln"));
+        assert_eq!(tracked.change_id.as_deref(), Some("wire-cairn-dag"));
+
+        // Negative: non-numeric dependency, empty dependency, >32 digits, >16 deps.
+        for bad_deps in [
+            vec!["abc".to_owned()],
+            vec![String::new()],
+            vec!["123;rm -rf /".to_owned()],
+            vec!["9".repeat(MAX_SLURM_JOB_ID_BYTES + 1)],
+            (1..=MAX_SLURM_DEPENDS_ON_JOBS + 1)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>(),
+        ] {
+            let mut req = valid.clone();
+            req.depends_on_job_ids = bad_deps;
+            assert_eq!(
+                validate_submit_request(&cfg, &req).err().map(|e| e.code()),
+                Some("slurm_dependency_invalid")
+            );
+        }
+
+        // Negative: relative working_dir, parent traversal, NUL/control characters.
+        for bad_dir in [
+            "relative/path",
+            "/srv/../etc",
+            "/srv/bad\0dir",
+            "/srv/bad\ndir",
+            "",
+        ] {
+            let mut req = valid.clone();
+            req.working_dir = Some(bad_dir.to_owned());
+            assert_eq!(
+                validate_submit_request(&cfg, &req).err().map(|e| e.code()),
+                Some("slurm_working_dir_invalid"),
+                "expected rejection for working_dir={bad_dir:?}"
+            );
+        }
+
+        // Negative: invalid repository or change_id.
+        let mut bad_repo = valid.clone();
+        bad_repo.repository = Some("../escape".to_owned());
+        assert_eq!(
+            validate_submit_request(&cfg, &bad_repo)
+                .err()
+                .map(|e| e.code()),
+            Some("slurm_repository_invalid")
+        );
+        let mut bad_change = valid;
+        bad_change.change_id = Some("../escape".to_owned());
+        assert_eq!(
+            validate_submit_request(&cfg, &bad_change)
+                .err()
+                .map(|e| e.code()),
+            Some("slurm_change_id_invalid")
         );
     }
 }

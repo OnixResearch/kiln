@@ -8271,3 +8271,395 @@ exit 0
     assert_eq!(after_rm.status, 404, "{}", after_rm.body);
     Ok(())
 }
+
+#[derive(Debug)]
+struct DagSlurmMock {
+    next_job_id: std::sync::atomic::AtomicU64,
+    sbatch_args: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl kiln_fleet::slurm::SlurmCommandRunner for DagSlurmMock {
+    fn run(
+        &self,
+        program: &Path,
+        args: &[String],
+        _current_dir: &Path,
+        _stdin: Option<&[u8]>,
+    ) -> Result<kiln_fleet::slurm::SlurmCommandOutput, String> {
+        let bin = program
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        match bin {
+            "sinfo" => Ok(kiln_fleet::slurm::SlurmCommandOutput {
+                exit_code: Some(0),
+                stdout: "cpu|up|0/4/0/4|0/64/0/64|infinite|(null)\n".to_owned(),
+                stderr: String::new(),
+            }),
+            "squeue" => Ok(kiln_fleet::slurm::SlurmCommandOutput {
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+            "sbatch" => {
+                if let Ok(mut guard) = self.sbatch_args.lock() {
+                    guard.push(args.to_vec());
+                }
+                let id = self
+                    .next_job_id
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(kiln_fleet::slurm::SlurmCommandOutput {
+                    exit_code: Some(0),
+                    stdout: format!("{id};onix-hpc\n"),
+                    stderr: String::new(),
+                })
+            }
+            other => Err(format!("unexpected binary {other}")),
+        }
+    }
+}
+
+fn seed_cairn_change(
+    checkout: &Path,
+    change_id: &str,
+    design: bool,
+    tasks: Option<&str>,
+    deps: &[&str],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = checkout.join(".cairn").join("changes").join(change_id);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("proposal.md"),
+        format!("# Proposal: {change_id}\n\nShip {change_id}.\n"),
+    )?;
+    if design {
+        std::fs::write(dir.join("design.md"), format!("# Design: {change_id}\n"))?;
+    }
+    if let Some(tasks_md) = tasks {
+        std::fs::write(dir.join("tasks.md"), tasks_md)?;
+    }
+    if !deps.is_empty() {
+        std::fs::write(
+            dir.join("dependencies.json"),
+            serde_json::to_vec(&json!({ "depends_on": deps }))?,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cairn_auto_import_on_enroll_sync_cairns_and_slurm_dag_launch_end_to_end()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let slurm_work = dir.path().join("slurm-work");
+    std::fs::create_dir_all(&slurm_work)?;
+    let repo_checkout = dir.path().join("demo-repo");
+    seed_cairn_change(
+        &repo_checkout,
+        "node-base",
+        true,
+        Some("- [ ] Build base\n"),
+        &[],
+    )?;
+    seed_cairn_change(
+        &repo_checkout,
+        "node-child",
+        true,
+        Some("- [ ] Build child\n"),
+        &["node-base"],
+    )?;
+    seed_cairn_change(
+        &repo_checkout,
+        "node-done",
+        true,
+        Some("- [x] Already finished\n"),
+        &[],
+    )?;
+    seed_cairn_change(&repo_checkout, "node-design-only", true, None, &[])?;
+
+    // Build configured service with mock Slurm runner.
+    let mut cfg = config(
+        dir.path(),
+        Path::new("/run/current-system/sw/bin/tailscale"),
+    );
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.insert(
+            "slurm".into(),
+            json!({
+                "enabled": true,
+                "cluster": "onix-hpc",
+                "default_partition": "cpu",
+                "allowed_partitions": ["cpu", "gpu-a100"],
+                "sbatch": "/usr/bin/sbatch",
+                "squeue": "/usr/bin/squeue",
+                "scancel": "/usr/bin/scancel",
+                "sacct": "/usr/bin/sacct",
+                "sinfo": "/usr/bin/sinfo",
+                "work_dir": slurm_work,
+                "max_cpus": 32,
+                "max_memory_mb": 65_536,
+                "max_gpus": 4,
+                "max_time_limit_minutes": 1_440,
+                "max_in_flight": 16
+            }),
+        );
+    }
+    write_enrollment(dir.path())?;
+    let parsed_cfg = FleetConfig::from_json(&serde_json::to_vec(&cfg)?)?;
+    let mock = Arc::new(DagSlurmMock {
+        next_job_id: std::sync::atomic::AtomicU64::new(900),
+        sbatch_args: std::sync::Mutex::new(Vec::new()),
+    });
+    let service = Service::new(parsed_cfg)?
+        .with_slurm_runner(Arc::clone(&mock) as Arc<dyn kiln_fleet::slurm::SlurmCommandRunner>);
+
+    // Mint a read-only token to test negative auth rejections.
+    let ro_auth = mint_token(&service, "ro-viewer", "viewer", "read_only")?;
+    let remote_ip: IpAddr = "100.64.0.99".parse()?;
+
+    // 1. POST /v1/projects/enroll automatically imports Ready Cairn changes and returns cairn_import.
+    let enrolled = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/projects/enroll",
+            Some(json!({
+                "repository": "onix/demo",
+                "project": "demo",
+                "checkout": repo_checkout,
+                "mode": "dispatchable",
+            })),
+        ),
+        2_000,
+    );
+    assert_eq!(enrolled.status, 201, "{}", enrolled.body);
+    assert_eq!(enrolled.body["project"]["cairn_detected"], json!(true));
+    let enroll_imported = enrolled.body["cairn_import"]["imported"]
+        .as_array()
+        .ok_or("missing cairn_import.imported")?;
+    assert_eq!(enroll_imported.len(), 3);
+    assert_eq!(enrolled.body["cairn_import"]["total_scanned"], json!(4));
+    assert_eq!(
+        enrolled.body["cairn_import"]["skipped"],
+        json!(["node-design-only"])
+    );
+
+    // 2. POST /v1/projects/sync-cairns: idempotent re-sync skips already-imported items.
+    let sync_idempotent = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/projects/sync-cairns",
+            Some(json!({ "repository": "onix/demo" })),
+        ),
+        3_000,
+    );
+    assert_eq!(sync_idempotent.status, 200, "{}", sync_idempotent.body);
+    assert_eq!(sync_idempotent.body["total_imported"], json!(0));
+    assert_eq!(sync_idempotent.body["total_skipped"], json!(4));
+
+    // include_incomplete: true imports node-design-only once.
+    let sync_incomplete = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/projects/sync-cairns",
+            Some(json!({ "repository": "onix/demo", "include_incomplete": true })),
+        ),
+        4_000,
+    );
+    assert_eq!(sync_incomplete.status, 200, "{}", sync_incomplete.body);
+    assert_eq!(sync_incomplete.body["total_imported"], json!(1));
+    assert_eq!(
+        sync_incomplete.body["summaries"][0]["imported"],
+        json!(["node-design-only"])
+    );
+
+    // Negative auth and 404 on /v1/projects/sync-cairns.
+    let peer_sync = service.route(
+        PEER,
+        &request("POST", "/v1/projects/sync-cairns", Some(json!({}))),
+        4_500,
+    );
+    assert_eq!(peer_sync.status, 403, "{}", peer_sync.body);
+    let ro_sync = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/projects/sync-cairns",
+            Some(json!({})),
+            Some(&ro_auth),
+        ),
+    );
+    assert_eq!(ro_sync.status, 403, "{}", ro_sync.body);
+    let missing_repo_sync = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/projects/sync-cairns",
+            Some(json!({ "repository": "onix/nope" })),
+        ),
+        4_600,
+    );
+    assert_eq!(missing_repo_sync.status, 404, "{}", missing_repo_sync.body);
+
+    // 3. POST /v1/slurm/cairn-dag/launch (dry_run: true).
+    let dry_launch = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/slurm/cairn-dag/launch",
+            Some(json!({
+                "repository": "onix/demo",
+                "agent_kind": "omp",
+                "dry_run": true
+            })),
+        ),
+        5_000,
+    );
+    assert_eq!(dry_launch.status, 200, "{}", dry_launch.body);
+    assert!(text(&dry_launch.body, "/wave_id").starts_with("cdw-"));
+    assert_eq!(dry_launch.body["dry_run"], json!(true));
+    assert_eq!(dry_launch.body["submitted_count"], json!(0));
+    assert_eq!(dry_launch.body["skipped_count"], json!(1));
+    assert!(mock.sbatch_args.lock().is_ok_and(|g| g.is_empty()));
+
+    // 4. POST /v1/slurm/cairn-dag/launch (live mock sbatch) chains afterok:<parent_id>.
+    let live_launch = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/slurm/cairn-dag/launch",
+            Some(json!({
+                "repository": "onix/demo",
+                "root_change_id": "node-child",
+                "agent_kind": "claude",
+                "dry_run": false
+            })),
+        ),
+        6_000,
+    );
+    assert_eq!(live_launch.status, 201, "{}", live_launch.body);
+    assert_eq!(live_launch.body["submitted_count"], json!(2));
+    assert_eq!(live_launch.body["skipped_count"], json!(0));
+    assert_eq!(
+        live_launch.body["nodes"][0]["change_id"],
+        json!("node-base")
+    );
+    assert_eq!(live_launch.body["nodes"][0]["slurm_job_id"], json!("900"));
+    assert_eq!(
+        live_launch.body["nodes"][1]["change_id"],
+        json!("node-child")
+    );
+    assert_eq!(live_launch.body["nodes"][1]["slurm_job_id"], json!("901"));
+    assert_eq!(
+        live_launch.body["nodes"][1]["dependency_expr"],
+        json!("afterok:900")
+    );
+    let recorded = mock
+        .sbatch_args
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded
+            .get(1)
+            .is_some_and(|args| args.iter().any(|a| a == "--dependency=afterok:900"))
+    );
+
+    // 5. Negative rejections on /v1/slurm/cairn-dag/launch: auth, unknown agent, unknown root, cycle.
+    let peer_dag = service.route(
+        PEER,
+        &request(
+            "POST",
+            "/v1/slurm/cairn-dag/launch",
+            Some(json!({ "repository": "onix/demo", "dry_run": true })),
+        ),
+        6_100,
+    );
+    assert_eq!(peer_dag.status, 403, "{}", peer_dag.body);
+    let ro_dag = service.handle(
+        remote_ip,
+        &authed_request(
+            "POST",
+            "/v1/slurm/cairn-dag/launch",
+            Some(json!({ "repository": "onix/demo", "dry_run": true })),
+            Some(&ro_auth),
+        ),
+    );
+    assert_eq!(ro_dag.status, 403, "{}", ro_dag.body);
+    let bad_agent = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/slurm/cairn-dag/launch",
+            Some(json!({
+                "repository": "onix/demo",
+                "agent_kind": "sh -c evil",
+                "dry_run": true
+            })),
+        ),
+        6_200,
+    );
+    assert_eq!(bad_agent.status, 400, "{}", bad_agent.body);
+    assert_eq!(text(&bad_agent.body, "/code"), "cairn_dag_agent_invalid");
+
+    let missing_root = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/slurm/cairn-dag/launch",
+            Some(json!({
+                "repository": "onix/demo",
+                "root_change_id": "nonexistent",
+                "dry_run": true
+            })),
+        ),
+        6_300,
+    );
+    assert_eq!(missing_root.status, 404, "{}", missing_root.body);
+
+    // Inject a cycle cyc-a <-> cyc-b and verify 409 cairn_dag_cycle.
+    seed_cairn_change(
+        &repo_checkout,
+        "cyc-a",
+        true,
+        Some("- [ ] Cycle A\n"),
+        &["cyc-b"],
+    )?;
+    seed_cairn_change(
+        &repo_checkout,
+        "cyc-b",
+        true,
+        Some("- [ ] Cycle B\n"),
+        &["cyc-a"],
+    )?;
+    let cycle_resp = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/slurm/cairn-dag/launch",
+            Some(json!({ "repository": "onix/demo", "dry_run": true })),
+        ),
+        6_400,
+    );
+    assert_eq!(cycle_resp.status, 409, "{}", cycle_resp.body);
+    assert_eq!(text(&cycle_resp.body, "/code"), "cairn_dag_cycle");
+
+    // 405 on wrong HTTP method for both new endpoints.
+    let wrong_sync = service.route(
+        COORDINATOR,
+        &request("GET", "/v1/projects/sync-cairns", None),
+        6_500,
+    );
+    assert_eq!(wrong_sync.status, 405);
+    let wrong_dag = service.route(
+        COORDINATOR,
+        &request("GET", "/v1/slurm/cairn-dag/launch", None),
+        6_500,
+    );
+    assert_eq!(wrong_dag.status, 405);
+
+    Ok(())
+}

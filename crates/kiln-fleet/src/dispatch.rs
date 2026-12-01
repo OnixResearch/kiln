@@ -100,6 +100,7 @@ pub struct Dispatcher {
     pressure_sampler: PressureSampler,
     last_deferred: Vec<(String, String)>,
     reconciler: ReconcileExecutor,
+    last_cairn_import_ms: Option<u64>,
 }
 
 impl Dispatcher {
@@ -162,6 +163,7 @@ impl Dispatcher {
             pressure_sampler: PressureSampler::default(),
             last_deferred: Vec::new(),
             reconciler,
+            last_cairn_import_ms: None,
         })
     }
 
@@ -242,6 +244,9 @@ impl Dispatcher {
             log::info("claims.swept", json!({ "claims": swept }));
         }
         self.mirror(window.as_deref())?;
+        if config.dispatch.cairn_auto_import {
+            self.cairn_auto_import_step(now_ms);
+        }
         if live_policy.autonomous_reconcile {
             self.autonomous_reconcile_step(now_ms, foreign.as_deref().unwrap_or_default());
         }
@@ -407,6 +412,59 @@ impl Dispatcher {
             planned,
             performed,
         })
+    }
+
+    /// Run a bounded periodic Cairn auto-import sweep across enrolled projects
+    /// at most once per `dispatch.cairn_auto_import_interval_ms`.
+    fn cairn_auto_import_step(&mut self, now_ms: u64) {
+        let interval_ms = self
+            .service
+            .config
+            .dispatch
+            .cairn_auto_import_interval_ms
+            .max(crate::config::MIN_CAIRN_AUTO_IMPORT_INTERVAL_MS);
+        if let Some(last_ms) = self.last_cairn_import_ms
+            && now_ms.saturating_sub(last_ms) < interval_ms
+        {
+            return;
+        }
+        self.last_cairn_import_ms = Some(now_ms);
+        let mut store = self.service.store.clone();
+        store.enrollment = self
+            .service
+            .projects
+            .effective_enrollment(&self.service.store.enrollment);
+        let Ok(mut implementer) = store.open_pooled(&BTreeSet::new()) else {
+            return;
+        };
+        match crate::cairn_dag_slurm::sync_all_enrolled_cairns(
+            &self.service.projects,
+            &mut implementer,
+            &self.service.store.enrollment.actors,
+            &self.service.config.machine,
+            false,
+            now_ms,
+        ) {
+            Ok(resp) if resp.total_imported > 0 => {
+                self.service.notify_watch();
+                log::info(
+                    "dispatch.cairn_auto_import",
+                    json!({
+                        "total_imported": resp.total_imported,
+                        "total_skipped": resp.total_skipped,
+                        "total_failed": resp.total_failed,
+                        "repositories": resp.summaries.len(),
+                    }),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                log::warn(
+                    "dispatch.cairn_auto_import_failed",
+                    json!({ "error": error.message() }),
+                );
+            }
+        }
     }
 
     /// Compute and execute the bounded fleet drift and finalizer reconciliation
