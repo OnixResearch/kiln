@@ -475,15 +475,15 @@ fn api_token_lifecycle_redaction_remote_bearer_auth_and_revocation() -> Result<(
     );
     assert!(revoked.body.pointer("/token/digest_blake3").is_none());
 
-    // Revoked token is immediately refused with 403 fleet_token.
+    // Revoked token is immediately refused with 401 fleet_token_revoked.
     let after_revoke = service.handle(
         REMOTE_IP,
         &req("GET", "/v1/health", None, Some(&admin_auth))?,
     );
-    assert_eq!(after_revoke.status, 403, "{}", after_revoke.body);
+    assert_eq!(after_revoke.status, 401, "{}", after_revoke.body);
     assert_eq!(
         after_revoke.body.get("code").and_then(Value::as_str),
-        Some("fleet_token")
+        Some("fleet_token_revoked")
     );
 
     // Double revoke returns 409 Conflict; unknown token returns 404 Not Found.

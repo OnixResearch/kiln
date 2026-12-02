@@ -2652,7 +2652,38 @@ fn format_plain_snapshot_with_drift(
         }
     }
     if !snap.work.is_empty() {
-        out.push_str("WORK QUEUE:\n");
+        let mut ready_n = 0usize;
+        let mut interactive_n = 0usize;
+        let mut deferred_n = 0usize;
+        let mut blocked_n = 0usize;
+        let mut exhausted_n = 0usize;
+        for w in &snap.work {
+            if w.blocked {
+                blocked_n += 1;
+            } else if w.exhausted {
+                exhausted_n += 1;
+            } else if w.deferral_reason.is_some() {
+                deferred_n += 1;
+            } else if w.interactive {
+                interactive_n += 1;
+            } else {
+                ready_n += 1;
+            }
+        }
+        let mut breakdown = vec![
+            format!("ready: {ready_n}"),
+            format!("deferred: {deferred_n}"),
+        ];
+        if interactive_n > 0 {
+            breakdown.push(format!("interactive: {interactive_n}"));
+        }
+        if blocked_n > 0 {
+            breakdown.push(format!("blocked: {blocked_n}"));
+        }
+        if exhausted_n > 0 {
+            breakdown.push(format!("exhausted: {exhausted_n}"));
+        }
+        out.push_str(&format!("WORK QUEUE: ({})\n", breakdown.join(", ")));
         for w in snap.work.iter().take(6) {
             let tag = if w.blocked {
                 "BLOCKED"
@@ -2665,8 +2696,15 @@ fn format_plain_snapshot_with_drift(
             } else {
                 "READY"
             };
+            let reason_suffix = w
+                .deferral_reason
+                .as_deref()
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" ({})", truncate_to_width(&s, 96)))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "  - [p{:<2} {tag}] {} — {}\n",
+                "  - [p{:<2} {tag}] {} — {}{reason_suffix}\n",
                 w.priority,
                 clean_inline_text(&w.repository),
                 clean_inline_text(&w.title)
@@ -6776,5 +6814,53 @@ mod tests {
             LoopControl::CapturePane { ref machine, ref pane_id }
                 if machine == "aspen-0" && pane_id == "pane-00"
         ));
+    }
+
+    #[test]
+    fn plain_once_work_queue_reports_status_breakdown_and_sanitizes_deferral_reason() {
+        let snap = CockpitSnapshot {
+            work: vec![
+                WorkRow {
+                    priority: 50,
+                    repository: "onixresearch/noble-lang".into(),
+                    title: "cairn:demo".into(),
+                    deferral_reason: Some("no free slot \x1b[31mon host\x1b[0m".into()),
+                    ..WorkRow::default()
+                },
+                WorkRow {
+                    priority: 1,
+                    repository: "onixresearch/kiln".into(),
+                    title: "cairn:ready-item".into(),
+                    ..WorkRow::default()
+                },
+                WorkRow {
+                    priority: 5,
+                    repository: "onixresearch/kiln".into(),
+                    title: "cairn:blocked-item".into(),
+                    blocked: true,
+                    ..WorkRow::default()
+                },
+                WorkRow {
+                    priority: 10,
+                    repository: "onixresearch/kiln".into(),
+                    title: "cairn:exhausted-item".into(),
+                    exhausted: true,
+                    ..WorkRow::default()
+                },
+            ],
+            ..CockpitSnapshot::default()
+        };
+        let rendered = format_plain_snapshot("http://127.0.0.1:8095", &snap);
+        assert!(
+            rendered.contains("WORK QUEUE: (ready: 1, deferred: 1, blocked: 1, exhausted: 1)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "[p50 DEFERRED] onixresearch/noble-lang — cairn:demo (no free slot on host)"
+            ),
+            "{rendered}"
+        );
+        assert!(!rendered.contains('\x1b'), "raw ESC leaked:\n{rendered}");
     }
 }
