@@ -3527,8 +3527,8 @@ mod normalized_table_tests {
     use std::io::Read as _;
 
     use kiln_core::fleet::tokens::{
-        ApiTokenMintSpec, AuthorAssociation, PrApprovalStatus, TokenRole, create_pr_approval,
-        decide_pr_approval, mint_api_token_record,
+        ApiTokenMintSpec, AuthorAssociation, CreatePrApprovalInput, DecidePrApprovalInput,
+        PrApprovalStatus, TokenRole, create_pr_approval, decide_pr_approval, mint_api_token_record,
     };
 
     use super::*;
@@ -3595,27 +3595,29 @@ mod normalized_table_tests {
 
         assert!(implementer.list_pr_approvals()?.is_empty());
 
-        let pending = create_pr_approval(
-            "OnixResearch/kiln",
-            42,
-            "cand-42",
-            "rev-abc",
-            "contributor-1",
-            AuthorAssociation::FirstTimeContributor,
-            1_000,
-        )
+        let pending = create_pr_approval(&CreatePrApprovalInput {
+            repository: "OnixResearch/kiln",
+            pull_request_number: 42,
+            candidate_id: "cand-42",
+            revision: "rev-abc",
+            author: "contributor-1",
+            association: AuthorAssociation::FirstTimeContributor,
+            now_ms: 1_000,
+        })
         .map_err(diagnostic)?;
         implementer.upsert_pr_approval(&pending)?;
         assert_eq!(implementer.list_pr_approvals()?, vec![pending.clone()]);
 
         let approved = decide_pr_approval(
             &pending,
-            "maintainer",
-            TokenRole::Admin,
-            "cand-42",
-            true,
-            Some("looks safe"),
-            2_000,
+            &DecidePrApprovalInput {
+                approver: "maintainer",
+                approver_role: TokenRole::Admin,
+                expected_candidate_id: "cand-42",
+                approve: true,
+                reason: Some("looks safe"),
+                now_ms: 2_000,
+            },
         )
         .map_err(diagnostic)?;
         implementer.upsert_pr_approval(&approved)?;
@@ -3684,15 +3686,15 @@ mod normalized_table_tests {
             1_000,
         )
         .map_err(diagnostic)?;
-        let approval = create_pr_approval(
-            "OnixResearch/kiln",
-            7,
-            "cand-7",
-            "rev-7",
-            "guest",
-            AuthorAssociation::None,
-            2_000,
-        )
+        let approval = create_pr_approval(&CreatePrApprovalInput {
+            repository: "OnixResearch/kiln",
+            pull_request_number: 7,
+            candidate_id: "cand-7",
+            revision: "rev-7",
+            author: "guest",
+            association: AuthorAssociation::None,
+            now_ms: 2_000,
+        })
         .map_err(diagnostic)?;
         let hit = CachedBuildHit {
             drv_hash: "drv-7".to_owned(),

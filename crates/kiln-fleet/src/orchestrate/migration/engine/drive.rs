@@ -92,7 +92,9 @@ fn run_restore_pre_grant<P: super::super::port::GuestMoveProvider>(
             let final_cause =
                 super::exec::attempt_source_rollback(provider, &run.state.plan, cause);
             let idx = kiln_fleet_core::guest_move::GuestMoveStepKind::Restore.index();
-            if let Some(step) = run.state.plan.steps.get_mut(idx) {
+            if let Ok(idx) = usize::try_from(idx)
+                && let Some(step) = run.state.plan.steps.get_mut(idx)
+            {
                 step.status = kiln_fleet_core::guest_move::GuestMoveStepStatus::Failed;
                 step.diagnostic = Some(final_cause);
             }

@@ -101,7 +101,7 @@ pub fn web_fleet_source() -> Result<String, String> {
 }
 
 pub fn web_guest_move_source() -> Result<String, String> {
-    read_rust_path_or_dir(&web_crate_dir()?, "src/guest_move")
+    read_rust_path_or_dir(&web_crate_dir()?, "src/guestmove")
 }
 
 pub fn normalize_template_path(template: &str) -> String {

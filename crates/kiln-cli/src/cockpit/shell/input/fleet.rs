@@ -192,7 +192,15 @@ fn request_claim_renew(
         context.clock.unix_now_ms()
     };
     match kiln_core::fleet::action_witnesses::prove_claim_renew(
-        &auth, &identity, fence, is_open, expires_ms, now_ms, None,
+        &auth,
+        &kiln_core::fleet::action_witnesses::ClaimRenewInput {
+            identity: &identity,
+            fence,
+            is_open,
+            expires_ms,
+            now_ms,
+            holder_host: None,
+        },
     ) {
         Ok(witness) => {
             state.pending = Some(crate::cockpit::core::model::PendingConfirm::RenewClaim {

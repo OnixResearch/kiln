@@ -162,7 +162,7 @@ fn route_sender_and_content(
     super::model::CommandRouteDecision::Authorized {
         actor,
         command,
-        action,
+        action: Box::new(action),
     }
 }
 

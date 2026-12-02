@@ -207,6 +207,40 @@ async fn run() -> Result<(), String> {
     Ok(())
 }
 fn main() {
+    static WEB_BOOT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let _is_boot_set = WEB_BOOT.set(std::time::Instant::now()).is_ok();
+    kiln_web_service::host::install(kiln_web_service::host::Caps {
+        clock: kiln_web_service::host::Clock::from_fns(
+            || match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+                Ok(duration) => duration
+                    .as_secs()
+                    .saturating_mul(1000)
+                    .saturating_add(u64::from(duration.subsec_millis())),
+                Err(_) => 0,
+            },
+            || match WEB_BOOT.get() {
+                Some(start) => {
+                    let elapsed = start.elapsed();
+                    elapsed
+                        .as_secs()
+                        .saturating_mul(1000)
+                        .saturating_add(u64::from(elapsed.subsec_millis()))
+                }
+                None => 0,
+            },
+        ),
+        env: kiln_web_service::host::ProcessEnv::from_fns(
+            |key| std::env::var_os(key),
+            std::env::current_dir,
+        ),
+        entropy: kiln_web_service::host::Entropy::from_fn(|buf| {
+            let mut file = std::fs::File::open("/dev/urandom")
+                .map_err(|_| "system entropy unavailable".to_owned())?;
+            <std::fs::File as std::io::Read>::read_exact(&mut file, buf)
+                .map_err(|_| "system entropy unavailable".to_owned())
+        }),
+    });
+
     // GitHub connections re-run this executable as their DNS helper; serve that
     // entry before the async runtime or the command parser starts.
     kiln_adapter_github::status::run_internal_resolver_if_requested();

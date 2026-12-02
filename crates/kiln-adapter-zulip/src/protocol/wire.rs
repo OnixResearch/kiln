@@ -1,7 +1,6 @@
 //! Core Zulip wire types, redacted Basic authentication header, and error taxonomy.
 
 use base64::Engine as _;
-use zeroize::Zeroize as _;
 
 /// Canonical Zulip REST API error code indicating an expired or garbage-collected event queue.
 pub const ZULIP_CODE_BAD_EVENT_QUEUE_ID: &str = "BAD_EVENT_QUEUE_ID";
@@ -22,7 +21,7 @@ impl AuthHeader {
     pub fn from_basic(bot_email: &str, api_key: &crate::settings::ApiKey) -> Self {
         let mut raw = format!("{}:{}", bot_email.trim(), api_key.expose());
         let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
-        raw.zeroize();
+        zeroize::Zeroize::zeroize(&mut raw);
         Self(zeroize::Zeroizing::new(format!("Basic {encoded}")))
     }
 

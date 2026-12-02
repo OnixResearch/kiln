@@ -27,7 +27,10 @@ use kiln_core::implementation::grant::GrantRole;
 const IMPLEMENTER_SRC: &str = "crates/kiln-implementer/src";
 const CLI: &str = "crates/kiln-adapter-github/src/bin/implementer.rs";
 const FLEET_API: &str = "crates/kiln-fleet/src/api.rs";
+const FLEET_API_SRC: &str = "crates/kiln-fleet/src/service/endpoints";
+const FLEET_PLACEMENT_SRC: &str = "crates/kiln-fleet/src/orchestrate/capacity/scheduler/mod.rs";
 const CONTROLS: &str = "crates/kiln-web-service/src/campaign_controls.rs";
+const CONTROLS_SRC: &str = "crates/kiln-web-service/src/campaigncontrols/mod.rs";
 const MAX_CALL_DEPTH: usize = 8;
 /// Traits whose `Implementer` methods only format the value and expose no
 /// operation; reviewed, so their methods need no `ENTRY_POINTS` row.
@@ -849,8 +852,26 @@ fn every_cli_subcommand_loads_the_holder_role_of_every_check_it_reaches() {
     );
 }
 
+fn read_rust_tree(relative: &str) -> String {
+    let mut files = Vec::new();
+    rust_files(&root().join(relative), &mut files);
+    let mut combined = String::new();
+    for file in files {
+        let is_test_only = file
+            .components()
+            .any(|c| matches!(c.as_os_str().to_str(), Some("spec" | "tests")));
+        if is_test_only {
+            continue;
+        }
+        let source = std::fs::read_to_string(&file).unwrap_or_else(|error| unreachable!("{error}"));
+        combined.push_str(&source);
+        combined.push('\n');
+    }
+    combined
+}
+
 fn fleet_shell_functions(source: &str) -> BTreeMap<String, Vec<String>> {
-    let placement = read("crates/kiln-fleet/src/placement.rs");
+    let placement = read(FLEET_PLACEMENT_SRC);
     let mut shell = functions(&code_only(source));
     for (name, bodies) in functions(&code_only(&placement)) {
         shell.entry(name).or_default().extend(bodies);
@@ -858,43 +879,194 @@ fn fleet_shell_functions(source: &str) -> BTreeMap<String, Vec<String>> {
     shell
 }
 
-/// Every fleet API route, `METHOD /v1/...`, and the `self` method its arm calls.
-fn fleet_routes(source: &str) -> BTreeMap<String, Option<String>> {
-    let mut routes = BTreeMap::new();
-    let lines: Vec<&str> = source.lines().collect();
-    for (index, line) in lines.iter().enumerate() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("(\"") else {
-            continue;
-        };
-        let Some((method, rest)) = rest.split_once("\", [") else {
-            continue;
-        };
-        let Some((segments, rest)) = rest.split_once("])") else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        if !(rest.starts_with("=>") || (rest.starts_with("if ") && rest.contains("=>"))) {
-            continue;
+fn self_method_call(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::MethodCall(call) => {
+            if matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident("self")) {
+                Some(call.method.to_string())
+            } else {
+                self_method_call(&call.receiver)
+            }
         }
-        let path: Vec<String> = segments
-            .split(',')
-            .map(str::trim)
-            .map(|segment| match segment.strip_prefix('"') {
-                Some(literal) => literal.trim_end_matches('"').to_owned(),
-                None => format!("{{{segment}}}"),
-            })
-            .collect();
-        let arm = format!(
-            "{rest} {}",
-            lines.get(index + 1).copied().unwrap_or_default()
-        );
-        let handler = arm.split_once("self.").map(|(_, call)| {
-            call.chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect::<String>()
-        });
-        routes.insert(format!("{method} /v1/{}", path.join("/")), handler);
+        syn::Expr::Call(call) => call.args.iter().find_map(self_method_call),
+        syn::Expr::Block(block) => block.block.stmts.iter().find_map(|stmt| match stmt {
+            syn::Stmt::Expr(inner, _) => self_method_call(inner),
+            _ => None,
+        }),
+        syn::Expr::Group(group) => self_method_call(&group.expr),
+        syn::Expr::Paren(paren) => self_method_call(&paren.expr),
+        syn::Expr::Try(try_expr) => self_method_call(&try_expr.expr),
+        _ => None,
+    }
+}
+
+fn string_literals_from_pat(pat: &syn::Pat) -> Vec<String> {
+    match pat {
+        syn::Pat::Lit(lit) => match &lit.lit {
+            syn::Lit::Str(s) => vec![s.value()],
+            _ => Vec::new(),
+        },
+        syn::Pat::Or(or_pat) => or_pat
+            .cases
+            .iter()
+            .flat_map(string_literals_from_pat)
+            .collect(),
+        syn::Pat::Paren(paren) => string_literals_from_pat(&paren.pat),
+        _ => Vec::new(),
+    }
+}
+
+fn some_string_literal(pat: &syn::Pat) -> Option<String> {
+    if let syn::Pat::TupleStruct(ts) = pat
+        && ts.path.is_ident("Some")
+        && let Some(first) = ts.elems.first()
+    {
+        return string_literals_from_pat(first).into_iter().next();
+    }
+    None
+}
+
+fn collect_sub_dispatchers() -> BTreeMap<String, Vec<(Option<String>, String, Option<String>)>> {
+    let mut dispatchers = BTreeMap::new();
+    for rel in [
+        "crates/kiln-fleet/src/service/endpoints/core/mux/groups.rs",
+        "crates/kiln-fleet/src/service/endpoints/core/mux/ops.rs",
+    ] {
+        let source = read(rel);
+        let parsed = syn::parse_file(&source).unwrap_or_else(|e| unreachable!("{rel}: {e}"));
+        for item in parsed.items {
+            let syn::Item::Impl(item_impl) = item else {
+                continue;
+            };
+            for impl_item in item_impl.items {
+                let ImplItem::Fn(method) = impl_item else {
+                    continue;
+                };
+                let fn_name = method.sig.ident.to_string();
+                let mut arms = Vec::new();
+                for stmt in &method.block.stmts {
+                    let syn::Stmt::Expr(syn::Expr::Match(expr_match), _) = stmt else {
+                        continue;
+                    };
+                    for arm in &expr_match.arms {
+                        let handler = self_method_call(&arm.body);
+                        if let Some(lit) = some_string_literal(&arm.pat) {
+                            arms.push((None, lit, handler));
+                        } else if let syn::Pat::Tuple(tuple) = &arm.pat
+                            && tuple.elems.len() == 2
+                            && let Some(m) =
+                                string_literals_from_pat(&tuple.elems[0]).into_iter().next()
+                            && let Some(lit) = some_string_literal(&tuple.elems[1])
+                        {
+                            arms.push((Some(m), lit, handler));
+                        }
+                    }
+                }
+                if !arms.is_empty() {
+                    dispatchers.insert(fn_name, arms);
+                }
+            }
+        }
+    }
+    dispatchers
+}
+
+/// Every fleet API route, `METHOD /v1/...`, and the `self` method its arm calls.
+fn fleet_routes() -> BTreeMap<String, Option<String>> {
+    let dispatchers = collect_sub_dispatchers();
+    let mux_path = "crates/kiln-fleet/src/service/endpoints/core/mux/mod.rs";
+    let source = read(mux_path);
+    let parsed = syn::parse_file(&source).unwrap_or_else(|e| unreachable!("{mux_path}: {e}"));
+    let mut routes = BTreeMap::new();
+    for item in parsed.items {
+        let syn::Item::Impl(item_impl) = item else {
+            continue;
+        };
+        for impl_item in item_impl.items {
+            let ImplItem::Fn(method) = impl_item else {
+                continue;
+            };
+            if method.sig.ident != "dispatch_v1" {
+                continue;
+            }
+            for stmt in &method.block.stmts {
+                let syn::Stmt::Local(local) = stmt else {
+                    continue;
+                };
+                let Some(init) = &local.init else {
+                    continue;
+                };
+                let syn::Expr::Match(expr_match) = &*init.expr else {
+                    continue;
+                };
+                for arm in &expr_match.arms {
+                    let syn::Pat::Tuple(tuple) = &arm.pat else {
+                        continue;
+                    };
+                    if tuple.elems.len() != 2 {
+                        continue;
+                    }
+                    let methods = string_literals_from_pat(&tuple.elems[0]);
+                    if methods.is_empty() {
+                        continue;
+                    }
+                    let syn::Pat::Slice(slice_pat) = &tuple.elems[1] else {
+                        continue;
+                    };
+                    let mut seg_choices: Vec<(bool, Vec<String>)> = Vec::new();
+                    for elem in &slice_pat.elems {
+                        let lits = string_literals_from_pat(elem);
+                        if !lits.is_empty() {
+                            let is_multi = lits.len() > 1;
+                            seg_choices.push((is_multi, lits));
+                        } else if let syn::Pat::Ident(ident) = elem {
+                            seg_choices.push((false, vec![format!("{{{}}}", ident.ident)]));
+                        }
+                    }
+                    let direct_handler = self_method_call(&arm.body);
+                    let mut paths: Vec<(Vec<String>, Option<String>)> = vec![(Vec::new(), None)];
+                    for (is_multi, choices) in seg_choices {
+                        let mut next = Vec::new();
+                        for (prefix, disc) in &paths {
+                            for choice in &choices {
+                                let mut segs = prefix.clone();
+                                segs.push(choice.clone());
+                                let next_disc = if is_multi {
+                                    Some(choice.clone())
+                                } else {
+                                    disc.clone()
+                                };
+                                next.push((segs, next_disc));
+                            }
+                        }
+                        paths = next;
+                    }
+                    for http_method in &methods {
+                        for (segs, disc) in &paths {
+                            let route = format!("{http_method} /v1/{}", segs.join("/"));
+                            let handler = match direct_handler.as_deref() {
+                                Some(name) if dispatchers.contains_key(name) => {
+                                    let arms = &dispatchers[name];
+                                    let key = disc
+                                        .as_deref()
+                                        .or_else(|| segs.first().map(String::as_str))
+                                        .unwrap_or_default();
+                                    arms.iter()
+                                        .find(|(m, lit, _)| {
+                                            lit == key
+                                                && m.as_deref().is_none_or(|mm| mm == http_method)
+                                        })
+                                        .and_then(|(_, _, h)| h.clone())
+                                }
+                                Some(name) => Some(name.to_owned()),
+                                None => None,
+                            };
+                            routes.insert(route, handler);
+                        }
+                    }
+                }
+            }
+        }
     }
     routes
 }
@@ -902,8 +1074,8 @@ fn fleet_routes(source: &str) -> BTreeMap<String, Option<String>> {
 #[test]
 // r[verify kiln.implementation.authority.coverage.entry_points]
 fn every_fleet_route_has_a_reviewed_row_that_matches_its_handler() {
-    let source = read(FLEET_API);
-    let routes = fleet_routes(&source);
+    let source = read_rust_tree(FLEET_API_SRC);
+    let routes = fleet_routes();
     assert!(routes.len() >= 13, "scan found {}", routes.len());
     assert_shell_rows(
         FLEET_API,
@@ -917,8 +1089,8 @@ fn every_fleet_route_has_a_reviewed_row_that_matches_its_handler() {
 // r[verify kiln.implementation.authority.selection.scenario.scoped]
 fn every_fleet_route_loads_the_holder_role_of_every_check_it_reaches() {
     assert_eq!(FLEET_API, kiln_core::implementation::authority::FLEET_API);
-    let source = read(FLEET_API);
-    let routes = fleet_routes(&source);
+    let source = read_rust_tree(FLEET_API_SRC);
+    let routes = fleet_routes();
     let shell = fleet_shell_functions(&source);
     let implementer = implementer();
     let mut missing = Vec::new();
@@ -965,7 +1137,7 @@ fn every_fleet_route_loads_the_holder_role_of_every_check_it_reaches() {
 #[test]
 // r[verify kiln.implementation.authority.coverage.entry_points]
 fn every_campaign_control_route_has_a_reviewed_row() {
-    let source = read(CONTROLS);
+    let source = read(CONTROLS_SRC);
     let routes: BTreeSet<String> = source
         .lines()
         .filter_map(|line| line.strip_prefix("pub const "))

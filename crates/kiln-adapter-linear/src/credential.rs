@@ -1,7 +1,5 @@
 //! Zeroized, redacted Linear API key handling backed by `kiln-forge-shell`.
 
-use zeroize::Zeroize as _;
-
 const PREFIX: &str = "linear";
 
 /// Owned, zeroized, redacted Linear API credential; deliberately neither `Clone` nor serializable.
@@ -64,7 +62,7 @@ impl ResolvedSecret {
             raw.len()
         };
         if let Some(tail) = raw.get_mut(trimmed_len..) {
-            tail.zeroize();
+            zeroize::Zeroize::zeroize(tail);
         }
         raw.truncate(trimmed_len);
         Self::from_bytes(std::mem::take(&mut *raw))

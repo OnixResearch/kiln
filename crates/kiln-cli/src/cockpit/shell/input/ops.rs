@@ -109,16 +109,18 @@ fn request_merge_flush(state: &mut crate::cockpit::core::store::UiState) {
         .entries
         .iter()
         .filter(|entry| entry.position.is_some())
-        .count();
+        .fold(0_u64, |acc, _| acc.saturating_add(1));
     let has_target_base_sha = !queue.target_base_sha.trim().is_empty()
         && !queue.target_base_sha.eq_ignore_ascii_case("none");
     match kiln_core::fleet::action_witnesses::prove_merge_train_flush(
         &operator_auth(),
-        queue.is_paused,
-        queue.active_batch_summary.is_some(),
-        queue.bisect_phase.is_some(),
-        queued_len,
-        has_target_base_sha,
+        &kiln_core::fleet::action_witnesses::MergeTrainFlushInput {
+            paused: queue.is_paused,
+            has_active_batch: queue.active_batch_summary.is_some(),
+            has_bisect: queue.bisect_phase.is_some(),
+            queued_len,
+            has_target_base_sha,
+        },
     ) {
         Ok(witness) => {
             let repo = queue.repository.clone();

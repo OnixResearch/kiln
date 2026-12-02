@@ -476,11 +476,13 @@ fn run_job(profile: &JobProfile, cancellation: &Arc<AtomicBool>) -> Result<i32, 
         let output = captured_output(result)?;
         web.upload_execution_logs(
             &bound,
-            &profile.node_id,
-            &output.stdout,
-            &output.stderr,
-            output.stdout_truncated,
-            output.stderr_truncated,
+            &kiln_web_service::worker::ExecutionLogUpload {
+                node_id: &profile.node_id,
+                stdout: &output.stdout,
+                stderr: &output.stderr,
+                is_stdout_truncated: output.stdout_truncated,
+                is_stderr_truncated: output.stderr_truncated,
+            },
         )?;
         std::io::Write::write_all(&mut std::io::stdout().lock(), &output.stdout)
             .map_err(|_| "hosted task stdout unavailable")?;

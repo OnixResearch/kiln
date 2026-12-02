@@ -431,7 +431,8 @@ where
                         .ok();
                     let _ = state.mark_step_uncertain(GuestMoveStepKind::Restore, &cause);
                     // Placement grant rejected before restore: abort cleanly without retiring source.
-                    if let Some(step) = state.plan.steps.get_mut(GuestMoveStepKind::Restore.index())
+                    if let Ok(restore_idx) = usize::try_from(GuestMoveStepKind::Restore.index())
+                        && let Some(step) = state.plan.steps.get_mut(restore_idx)
                     {
                         step.status = GuestMoveStepStatus::Failed;
                         step.diagnostic = Some(cause);

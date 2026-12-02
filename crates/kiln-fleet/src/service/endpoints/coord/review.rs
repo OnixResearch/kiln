@@ -49,12 +49,14 @@ fn decide_existing_approval(
     let should_approve = parsed.should_approve.unwrap_or(true);
     let decided = kiln_fleet_core::tokens::decide_pr_approval(
         existing,
-        ctx.machine,
-        ctx.approver_role,
-        expected_candidate,
-        should_approve,
-        parsed.reason.as_deref(),
-        ctx.now_ms,
+        &kiln_fleet_core::tokens::DecidePrApprovalInput {
+            approver: ctx.machine,
+            approver_role: ctx.approver_role,
+            expected_candidate_id: expected_candidate,
+            approve: should_approve,
+            reason: parsed.reason.as_deref(),
+            now_ms: ctx.now_ms,
+        },
     )
     .map_err(crate::gateway::core::diag::mappers::pr_approval_diagnostic_error)?;
     implementer
@@ -90,12 +92,14 @@ fn apply_initial_decision(
         .unwrap_or(candidate_id);
     kiln_fleet_core::tokens::decide_pr_approval(
         &created,
-        ctx.machine,
-        ctx.approver_role,
-        expected_candidate,
-        should_approve,
-        parsed.reason.as_deref(),
-        ctx.now_ms,
+        &kiln_fleet_core::tokens::DecidePrApprovalInput {
+            approver: ctx.machine,
+            approver_role: ctx.approver_role,
+            expected_candidate_id: expected_candidate,
+            approve: should_approve,
+            reason: parsed.reason.as_deref(),
+            now_ms: ctx.now_ms,
+        },
     )
     .map_err(|diagnostic| {
         crate::gateway::core::diag::mappers::pr_approval_diagnostic_error(diagnostic).into()
@@ -161,13 +165,15 @@ fn record_new_approval(
         .association
         .unwrap_or(kiln_fleet_core::tokens::AuthorAssociation::Contributor);
     let created = kiln_fleet_core::tokens::create_pr_approval(
-        fields.repository,
-        fields.pull_request_number,
-        fields.candidate_id,
-        fields.revision,
-        fields.author,
-        association,
-        ctx.now_ms,
+        &kiln_fleet_core::tokens::CreatePrApprovalInput {
+            repository: fields.repository,
+            pull_request_number: fields.pull_request_number,
+            candidate_id: fields.candidate_id,
+            revision: fields.revision,
+            author: fields.author,
+            association,
+            now_ms: ctx.now_ms,
+        },
     )
     .map_err(crate::gateway::core::diag::mappers::pr_approval_diagnostic_error)?;
     let final_record = apply_initial_decision(created, fields.candidate_id, parsed, ctx)?;

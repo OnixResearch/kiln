@@ -23,8 +23,9 @@ use kiln_core::fleet::remediation::{
 };
 use kiln_core::fleet::tokens::{
     ApiTokenAction, ApiTokenAuthResult, ApiTokenMintSpec, ApiTokenRecord, AuthorAssociation,
-    PrApprovalRecord, TokenRole, create_pr_approval, decide_pr_approval, evaluate_pr_trust,
-    mint_api_token_record, revoke_api_token, verify_api_token,
+    CreatePrApprovalInput, DecidePrApprovalInput, PrApprovalRecord, TokenRole, VerifyApiTokenInput,
+    create_pr_approval, decide_pr_approval, evaluate_pr_trust, mint_api_token_record,
+    revoke_api_token, verify_api_token,
 };
 use kiln_core::fleet::workload_identity::{
     JwksDocument, OidcDiscoveryDocument, PreparedWorkloadToken, UcanCapability,
@@ -966,24 +967,24 @@ fn execute_tokens(scenario: &TokensScenario) -> Result<TokensOutcome, String> {
     let minted = mint_api_token_record(&scenario.spec, &scenario.plaintext, scenario.now_ms)
         .map_err(|err| format!("mint_api_token_record failed: {}", err.message))?;
     let active_records = vec![minted.clone()];
-    let verified_manage_claims = verify_api_token(
-        &scenario.plaintext,
-        &active_records,
-        ApiTokenAction::ManageClaims,
-        Some(&scenario.repository),
-        scenario.now_ms.saturating_add(1_000),
-        None,
-    )
+    let verified_manage_claims = verify_api_token(&VerifyApiTokenInput {
+        plaintext: &scenario.plaintext,
+        records: &active_records,
+        action: ApiTokenAction::ManageClaims,
+        repository: Some(&scenario.repository),
+        now_ms: scenario.now_ms.saturating_add(1_000),
+        revocation_snapshot: None,
+    })
     .map_err(|err| format!("verify_api_token ManageClaims failed: {}", err.message))?;
 
-    let admin_forbidden_code = match verify_api_token(
-        &scenario.plaintext,
-        &active_records,
-        ApiTokenAction::AdminControl,
-        Some(&scenario.repository),
-        scenario.now_ms.saturating_add(1_000),
-        None,
-    ) {
+    let admin_forbidden_code = match verify_api_token(&VerifyApiTokenInput {
+        plaintext: &scenario.plaintext,
+        records: &active_records,
+        action: ApiTokenAction::AdminControl,
+        repository: Some(&scenario.repository),
+        now_ms: scenario.now_ms.saturating_add(1_000),
+        revocation_snapshot: None,
+    }) {
         Ok(_) => {
             return Err(String::from(
                 "expected RepoWriter AdminControl to be denied",
@@ -994,14 +995,15 @@ fn execute_tokens(scenario: &TokensScenario) -> Result<TokensOutcome, String> {
 
     let revoked = revoke_api_token(&minted, scenario.now_ms.saturating_add(2_000))
         .map_err(|err| format!("revoke_api_token failed: {}", err.message))?;
-    let revoked_verify_code = match verify_api_token(
-        &scenario.plaintext,
-        &[revoked.clone()],
-        ApiTokenAction::ReadFleet,
-        Some(&scenario.repository),
-        scenario.now_ms.saturating_add(3_000),
-        None,
-    ) {
+    let revoked_records = [revoked.clone()];
+    let revoked_verify_code = match verify_api_token(&VerifyApiTokenInput {
+        plaintext: &scenario.plaintext,
+        records: &revoked_records,
+        action: ApiTokenAction::ReadFleet,
+        repository: Some(&scenario.repository),
+        now_ms: scenario.now_ms.saturating_add(3_000),
+        revocation_snapshot: None,
+    }) {
         Ok(_) => return Err(String::from("expected revoked token to fail verification")),
         Err(diag) => diag.code,
     };
@@ -1010,36 +1012,40 @@ fn execute_tokens(scenario: &TokensScenario) -> Result<TokensOutcome, String> {
     let member_trusted = evaluate_pr_trust(AuthorAssociation::Member, &trusted);
     let first_time_trusted = evaluate_pr_trust(AuthorAssociation::FirstTimeContributor, &trusted);
 
-    let pending = create_pr_approval(
-        &scenario.repository,
-        scenario.pr_number,
-        &scenario.candidate_id,
-        &scenario.revision,
-        "external-author",
-        AuthorAssociation::FirstTimeContributor,
-        scenario.now_ms,
-    )
+    let pending = create_pr_approval(&CreatePrApprovalInput {
+        repository: &scenario.repository,
+        pull_request_number: scenario.pr_number,
+        candidate_id: &scenario.candidate_id,
+        revision: &scenario.revision,
+        author: "external-author",
+        association: AuthorAssociation::FirstTimeContributor,
+        now_ms: scenario.now_ms,
+    })
     .map_err(|err| format!("create_pr_approval failed: {}", err.message))?;
 
     let pr_approved = decide_pr_approval(
         &pending,
-        "maintainer-bot",
-        TokenRole::RepoWriter,
-        &scenario.candidate_id,
-        true,
-        Some("verified safe"),
-        scenario.now_ms.saturating_add(500),
+        &DecidePrApprovalInput {
+            approver: "maintainer-bot",
+            approver_role: TokenRole::RepoWriter,
+            expected_candidate_id: &scenario.candidate_id,
+            approve: true,
+            reason: Some("verified safe"),
+            now_ms: scenario.now_ms.saturating_add(500),
+        },
     )
     .map_err(|err| format!("decide_pr_approval failed: {}", err.message))?;
 
     let stale_candidate_code = match decide_pr_approval(
         &pending,
-        "maintainer-bot",
-        TokenRole::RepoWriter,
-        "stale-candidate-id",
-        true,
-        None,
-        scenario.now_ms.saturating_add(500),
+        &DecidePrApprovalInput {
+            approver: "maintainer-bot",
+            approver_role: TokenRole::RepoWriter,
+            expected_candidate_id: "stale-candidate-id",
+            approve: true,
+            reason: None,
+            now_ms: scenario.now_ms.saturating_add(500),
+        },
     ) {
         Ok(_) => return Err(String::from("expected stale candidate approval to fail")),
         Err(diag) => diag.code,

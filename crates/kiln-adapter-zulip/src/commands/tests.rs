@@ -75,25 +75,23 @@ fn authorization_enforces_reader_vs_admin_and_rejects_unknown_senders() {
         &cfg,
     );
     match ok_write {
-        super::CommandRouteDecision::Authorized {
-            actor,
-            action:
-                super::PlannedFleetAction::HttpCall {
-                    method,
-                    path_and_query,
-                    body,
-                    ..
-                },
-            ..
-        } => {
-            assert_eq!(actor, "zulip:britton");
-            assert_eq!(method, "POST");
-            assert_eq!(path_and_query, "/v1/machines/aspen3/pause");
-            assert_eq!(
+        super::CommandRouteDecision::Authorized { actor, action, .. } => match *action {
+            super::PlannedFleetAction::HttpCall {
+                method,
+                path_and_query,
                 body,
-                Some(serde_json::json!({ "reason": "kernel upgrade" }))
-            );
-        }
+                ..
+            } => {
+                assert_eq!(actor, "zulip:britton");
+                assert_eq!(method, "POST");
+                assert_eq!(path_and_query, "/v1/machines/aspen3/pause");
+                assert_eq!(
+                    body,
+                    Some(serde_json::json!({ "reason": "kernel upgrade" }))
+                );
+            }
+            other => assert_eq!(format!("{other:?}"), "HttpCall"),
+        },
         other => assert_eq!(format!("{other:?}"), "Authorized"),
     }
 }
@@ -108,16 +106,15 @@ fn parses_merge_and_launch_cairn_variants() {
         ),
         &cfg,
     );
-    assert!(matches!(
-        enq,
-        super::CommandRouteDecision::Authorized {
-            action: super::PlannedFleetAction::HttpCall {
-                ref path_and_query,
-                ..
-            },
-            ..
-        } if path_and_query == "/v1/merge-train/enqueue"
-    ));
+    match enq {
+        super::CommandRouteDecision::Authorized { action, .. } => match *action {
+            super::PlannedFleetAction::HttpCall { path_and_query, .. } => {
+                assert_eq!(path_and_query, "/v1/merge-train/enqueue");
+            }
+            other => assert_eq!(format!("{other:?}"), "HttpCall"),
+        },
+        other => assert_eq!(format!("{other:?}"), "Authorized"),
+    }
 
     let cairn = super::route_operator_message(
         &make_msg(
@@ -127,23 +124,22 @@ fn parses_merge_and_launch_cairn_variants() {
         &cfg,
     );
     match cairn {
-        super::CommandRouteDecision::Authorized {
-            action:
-                super::PlannedFleetAction::HttpCall {
-                    path_and_query,
-                    body: Some(body),
-                    ..
-                },
-            ..
-        } => {
-            assert_eq!(path_and_query, "/v1/slurm/cairn-dag/launch");
-            assert_eq!(body.get("dry_run"), Some(&serde_json::json!(false)));
-            assert_eq!(body.get("agent_kind"), Some(&serde_json::json!("omp")));
-            assert_eq!(
-                body.get("root_change_id"),
-                Some(&serde_json::json!("add-zulip"))
-            );
-        }
+        super::CommandRouteDecision::Authorized { action, .. } => match *action {
+            super::PlannedFleetAction::HttpCall {
+                path_and_query,
+                body: Some(body),
+                ..
+            } => {
+                assert_eq!(path_and_query, "/v1/slurm/cairn-dag/launch");
+                assert_eq!(body.get("dry_run"), Some(&serde_json::json!(false)));
+                assert_eq!(body.get("agent_kind"), Some(&serde_json::json!("omp")));
+                assert_eq!(
+                    body.get("root_change_id"),
+                    Some(&serde_json::json!("add-zulip"))
+                );
+            }
+            other => assert_eq!(format!("{other:?}"), "HttpCall"),
+        },
         other => assert_eq!(format!("{other:?}"), "Authorized"),
     }
 }

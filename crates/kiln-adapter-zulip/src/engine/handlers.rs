@@ -29,7 +29,7 @@ where
             }
             crate::commands::CommandRouteDecision::Authorized { action, .. } => {
                 summary.commands_executed = summary.commands_executed.saturating_add(1);
-                self.execute_authorized_action(message, action);
+                self.execute_authorized_action(message, *action);
             }
             crate::commands::CommandRouteDecision::NotCommand => {
                 self.try_handle_intake(message, summary);

@@ -213,16 +213,20 @@ fn render_merge_controls(
     let queued_len = mt
         .get("queue")
         .and_then(serde_json::Value::as_array)
-        .map_or(0, Vec::len);
+        .map_or(0_u64, |items| {
+            items.iter().fold(0_u64, |acc, _| acc.saturating_add(1))
+        });
     let pause_resume_form =
         render_merge_pause_resume(cap, &web_auth, is_paused, hidden_modules_input);
     let flush_form = match kiln_core::fleet::action_witnesses::prove_merge_train_flush(
         &web_auth,
-        is_paused,
-        has_active_batch,
-        has_bisect,
-        queued_len,
-        has_target_base_sha,
+        &kiln_core::fleet::action_witnesses::MergeTrainFlushInput {
+            paused: is_paused,
+            has_active_batch,
+            has_bisect,
+            queued_len,
+            has_target_base_sha,
+        },
     ) {
         Ok(w) => crate::cockpit::controls::tickets::render_merge_train_flush_form(
             cap,

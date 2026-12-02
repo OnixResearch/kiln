@@ -88,15 +88,15 @@ impl crate::gateway::core::Service {
             )
         })?;
         let state = registry
-            .acquire(
-                host,
+            .acquire(&kiln_fleet_core::multi_user::PaneLeaseAcquireInput {
+                machine: host,
                 pane_id,
-                &actor,
-                &principal.machine,
-                parsed.ttl_ms,
-                parsed.force && principal.is_admin(),
+                principal: &actor,
+                holder_machine: &principal.machine,
+                ttl_ms: parsed.ttl_ms,
+                force_admin: parsed.force && principal.is_admin(),
                 now_ms,
-            )
+            })
             .map_err(|conflict| {
                 crate::gateway::core::diag::mappers::pane_conflict_response(&conflict)
             })?;

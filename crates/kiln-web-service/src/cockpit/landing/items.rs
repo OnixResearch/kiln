@@ -94,7 +94,7 @@ fn render_queued_rows(
     ctx: &TableCtx<'_>,
 ) -> String {
     let mut rows_html = String::new();
-    let queue_len = queue.len();
+    let queue_len = queue.iter().fold(0_u64, |acc, _| acc.saturating_add(1));
     let limit = crate::cockpit::core::constants::MAX_DISPLAYED_MERGE_QUEUE_PRS;
     for item in queue {
         if *displayed >= limit {
@@ -106,7 +106,7 @@ fn render_queued_rows(
     rows_html
 }
 
-fn render_queued_row(item: &serde_json::Value, queue_len: usize, ctx: &TableCtx<'_>) -> String {
+fn render_queued_row(item: &serde_json::Value, queue_len: u64, ctx: &TableCtx<'_>) -> String {
     let web_auth = kiln_core::fleet::action_witnesses::CallerAuthContext::peer_operator(
         "web-operator",
         "web-service",
@@ -144,7 +144,7 @@ fn render_queued_row(item: &serde_json::Value, queue_len: usize, ctx: &TableCtx<
     } else {
         "0".to_owned()
     };
-    let current_pos = usize::try_from(pos).ok().filter(|&p| p > 0);
+    let current_pos = (pos > 0).then_some(pos);
     let move_top_form = render_move_top_form(&web_auth, ctx, pr, current_pos, queue_len);
     let dequeue_form = render_dequeue_form(&web_auth, ctx, pr);
     format!(
@@ -157,18 +157,20 @@ fn render_move_top_form(
     web_auth: &kiln_core::fleet::action_witnesses::CallerAuthContext,
     ctx: &TableCtx<'_>,
     pr: u64,
-    current_pos: Option<usize>,
-    queue_len: usize,
+    current_pos: Option<u64>,
+    queue_len: u64,
 ) -> String {
     ctx.op_cap
         .and_then(|cap| {
             kiln_core::fleet::action_witnesses::prove_merge_train_reorder(
                 web_auth,
-                "web-operator",
-                pr,
-                current_pos,
-                1,
-                queue_len,
+                &kiln_core::fleet::action_witnesses::MergeTrainReorderInput {
+                    actor: "web-operator",
+                    pr_number: pr,
+                    current_position: current_pos,
+                    new_position: 1,
+                    queue_len,
+                },
             )
             .ok()
             .map(|w| {

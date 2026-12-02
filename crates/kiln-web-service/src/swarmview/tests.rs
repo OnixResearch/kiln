@@ -22,15 +22,17 @@ fn sample_run_with_xss() -> Result<kiln_core::fleet::SwarmRun, String> {
     let run = spawn_sample_members(&run, &claims)?;
     let (run, _) = kiln_core::fleet::post_to_board(
         &run,
-        "author-1",
-        kiln_core::fleet::BoardPostKind::Handoff,
-        vec![kiln_core::fleet::MentionTarget::Member(
-            "verifier".to_owned(),
-        )],
-        "Review <script>evil()</script> & \"quotes\"".to_owned(),
-        None,
-        None,
-        1_300,
+        kiln_core::fleet::BoardPostInput {
+            sender: "author-1".to_owned(),
+            kind: kiln_core::fleet::BoardPostKind::Handoff,
+            mentions: vec![kiln_core::fleet::MentionTarget::Member(
+                "verifier".to_owned(),
+            )],
+            body: "Review <script>evil()</script> & \"quotes\"".to_owned(),
+            in_reply_to: None,
+            candidate_commit: None,
+            now_ms: 1_300,
+        },
     )
     .map_err(|e| format!("{e:?}"))?;
     let (run, _) = kiln_core::fleet::update_member_state(

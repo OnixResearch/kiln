@@ -157,12 +157,14 @@ impl crate::gateway::core::Service {
             }
         };
         let auth = kiln_fleet_core::tokens::verify_api_token(
-            bearer,
-            &records,
-            kiln_fleet_core::tokens::ApiTokenAction::ReadFleet,
-            None,
-            now_ms,
-            None,
+            &kiln_fleet_core::tokens::VerifyApiTokenInput {
+                plaintext: bearer,
+                records: &records,
+                action: kiln_fleet_core::tokens::ApiTokenAction::ReadFleet,
+                repository: None,
+                now_ms,
+                revocation_snapshot: None,
+            },
         )
         .map_err(|diagnostic| {
             crate::gateway::core::err_reply(401, &diagnostic.code, diagnostic.message)

@@ -164,6 +164,6 @@ pub enum CommandRouteDecision {
     Authorized {
         actor: String,
         command: OperatorCommand,
-        action: PlannedFleetAction,
+        action: Box<PlannedFleetAction>,
     },
 }

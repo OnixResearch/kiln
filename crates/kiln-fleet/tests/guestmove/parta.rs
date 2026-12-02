@@ -93,9 +93,12 @@ fn assert_restore_500_rollback(
     );
     assert!(!status.source_retired);
 
+    let restore_idx =
+        usize::try_from(kiln_fleet_core::guest_move::GuestMoveStepKind::Restore.index())
+            .map_err(|_| "restore step index overflow".to_owned())?;
     let restore_step = status
         .steps
-        .get(kiln_fleet_core::guest_move::GuestMoveStepKind::Restore.index())
+        .get(restore_idx)
         .ok_or_else(|| "missing restore step".to_owned())?;
     assert_eq!(
         restore_step.status,

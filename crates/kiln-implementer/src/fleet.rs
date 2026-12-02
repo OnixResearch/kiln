@@ -1141,9 +1141,17 @@ impl Implementer {
         now_ms: u64,
     ) -> Result<String, String> {
         self.with_fleet(Access::Write, |fleet| {
-            let (decisions, prompt) =
-                fleet::answer(&fleet.decisions, decision, &text, by, operator, now_ms)
-                    .map_err(diagnostic)?;
+            let (decisions, prompt) = fleet::answer(
+                &fleet.decisions,
+                &fleet::DecisionAnswerInput {
+                    identity: decision,
+                    text: &text,
+                    by,
+                    is_operator: operator,
+                    now_ms,
+                },
+            )
+            .map_err(diagnostic)?;
             fleet.decisions = decisions;
             Ok(prompt)
         })
@@ -1352,13 +1360,15 @@ impl Implementer {
             let current = fleet.swarms.runs.get(identity).ok_or_else(unknown_swarm)?;
             let (updated, post) = fleet::post_to_board(
                 current,
-                sender,
-                kind,
-                mentions,
-                body,
-                in_reply_to,
-                candidate_commit,
-                now_ms,
+                fleet::BoardPostInput {
+                    sender: sender.to_owned(),
+                    kind,
+                    mentions,
+                    body,
+                    in_reply_to,
+                    candidate_commit,
+                    now_ms,
+                },
             )
             .map_err(diagnostic)?;
             fleet.swarms.runs.insert(identity.clone(), updated);
@@ -1381,6 +1391,7 @@ impl Implementer {
     ) -> Result<BoardReadResult, String> {
         self.with_fleet(Access::Read, |fleet| {
             let current = fleet.swarms.runs.get(identity).ok_or_else(unknown_swarm)?;
+            let limit = limit.map(|value| u64::try_from(value).unwrap_or(u64::MAX));
             fleet::read_board(current, member, since, seqs, limit).map_err(diagnostic)
         })
     }
@@ -1401,9 +1412,17 @@ impl Implementer {
     ) -> Result<(VerifierVerdict, VerdictOutcome, BoardPost), String> {
         self.with_fleet(Access::Write, |fleet| {
             let current = fleet.swarms.runs.get(identity).ok_or_else(unknown_swarm)?;
-            let (updated, verdict, outcome, post) =
-                fleet::submit_verdict(current, verifier, author, commit, decision, now_ms)
-                    .map_err(diagnostic)?;
+            let (updated, verdict, outcome, post) = fleet::submit_verdict(
+                current,
+                fleet::SubmitVerdictInput {
+                    verifier: verifier.to_owned(),
+                    author: author.to_owned(),
+                    commit,
+                    decision,
+                    now_ms,
+                },
+            )
+            .map_err(diagnostic)?;
             fleet.swarms.runs.insert(identity.clone(), updated);
             Ok((verdict, outcome, post))
         })

@@ -96,11 +96,13 @@ fn render_finalizer_action(
     );
     match kiln_core::fleet::action_witnesses::prove_finalizer_force_clear(
         &web_auth,
-        attempt_id,
-        phase,
-        pending_keys,
-        first_key,
-        "operator reason",
+        &kiln_core::fleet::action_witnesses::FinalizerForceClearInput {
+            attempt_id,
+            phase,
+            pending: pending_keys,
+            key: first_key,
+            reason: "operator reason",
+        },
     ) {
         Ok(witness) => crate::cockpit::controls::tickets::render_finalizer_force_clear_form(
             cap,
@@ -243,12 +245,14 @@ fn render_claim_actions(
     let expires_ms = c.get("expires_ms").and_then(serde_json::Value::as_u64);
     let renew_html = match kiln_core::fleet::action_witnesses::prove_claim_renew(
         &web_auth,
-        identity,
-        fence,
-        is_open,
-        expires_ms,
-        observed_ms,
-        None,
+        &kiln_core::fleet::action_witnesses::ClaimRenewInput {
+            identity,
+            fence,
+            is_open,
+            expires_ms,
+            now_ms: observed_ms,
+            holder_host: None,
+        },
     ) {
         Ok(w) => crate::cockpit::controls::tickets::render_claim_renew_form(
             cap,

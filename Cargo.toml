@@ -323,8 +323,20 @@ patchbay = "=0.8.0"
 valence-core = { path = "vendor/valence/crates/valence-core" }
 
 [workspace.metadata.octet]
-default_scope = ["-p", "kiln-types", "-p", "onix-kiln-core", "-p", "kiln-sim", "-p", "kiln-fleet", "-p", "kiln-ui-core"]
-cargo_check_args = ["--all-targets"]
+default_scope = [
+  "-p", "kiln-types",
+  "-p", "onix-kiln-core",
+  "-p", "kiln-provider-api",
+  "-p", "kiln-impl-core",
+  "-p", "kiln-fleet-core",
+  "-p", "kiln-ui-core",
+  "-p", "kiln-adapter-linear",
+  "-p", "kiln-adapter-zulip",
+  "-p", "kiln-fleet",
+  "-p", "onix-kiln-cli",
+  "-p", "kiln-web-service",
+]
+cargo_check_args = ["--all-targets", "--ignore-rust-version", "--locked"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

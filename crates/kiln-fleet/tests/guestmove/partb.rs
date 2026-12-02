@@ -11,9 +11,12 @@ fn assert_tampered_abort_state(
     );
     assert!(!status.source_retired);
 
+    let transfer_idx =
+        usize::try_from(kiln_fleet_core::guest_move::GuestMoveStepKind::Transfer.index())
+            .map_err(|_| "transfer step index overflow".to_owned())?;
     let transfer_step = status
         .steps
-        .get(kiln_fleet_core::guest_move::GuestMoveStepKind::Transfer.index())
+        .get(transfer_idx)
         .ok_or_else(|| "missing transfer step".to_owned())?;
     assert_eq!(
         transfer_step.status,

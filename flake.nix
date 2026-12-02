@@ -2070,6 +2070,8 @@
               {
                 nativeBuildInputs = [
                   self.checks.${system}.aspen-runtime-octet-deny-all
+                  self.checks.${system}.factory-pure-octet-deny-all
+                  self.checks.${system}.factory-octet-deny-all
                   self.checks.${system}.kiln-aspen-host-octet-deny-all
                   self.checks.${system}.kiln-migration-bridge-octet-deny-all
                   self.checks.${system}.kiln-radicle-nix-provider-octet-deny-all
@@ -2079,6 +2081,137 @@
               ''
                 touch "$out"
               '';
+          factory-pure-octet-deny-all =
+            assert octetInput.rev == "cf04e894e53eb0947230118a086ef6066ddba38c";
+            (octetInput.lib.mkConsumerCheck {
+              inherit system;
+              src = self;
+              cargoLock = ./Cargo.lock;
+              packages = [
+                "kiln-types"
+                "kiln-ui-core"
+              ];
+              cargoExtraArgs = "--all-targets --ignore-rust-version --locked";
+            }).overrideAttrs
+              (_previous: {
+                DYLINT_RUSTFLAGS = "--deny warnings";
+              });
+          factory-octet-deny-all =
+            assert octetInput.rev == "cf04e894e53eb0947230118a086ef6066ddba38c";
+            let
+              factoryPackages = [
+                "kiln-types"
+                "onix-kiln-core"
+                "kiln-provider-api"
+                "kiln-impl-core"
+                "kiln-fleet-core"
+                "kiln-ui-core"
+                "kiln-adapter-linear"
+                "kiln-adapter-zulip"
+                "kiln-fleet"
+                "onix-kiln-cli"
+                "kiln-web-service"
+              ];
+              packageArgs = builtins.concatStringsSep " " (map (p: "-p ${p}") factoryPackages);
+              cargoExtraArgs = "--all-targets --ignore-rust-version --locked";
+              octetCommand = "${octetInput.packages.${system}.cargo-octet}/bin/cargo-octet check ${packageArgs} -- ${cargoExtraArgs}";
+              octetNeedle = builtins.unsafeDiscardStringContext octetCommand;
+              verifyScript = pkgs.writeText "verify-factory-octet.py" ''
+                import json
+                import sys
+
+                OWNED_PREFIXES = (
+                    "crates/kiln-types/",
+                    "crates/kiln-core/",
+                    "crates/kiln-provider-api/",
+                    "crates/kiln-impl-core/",
+                    "crates/kiln-fleet-core/",
+                    "crates/kiln-ui-core/",
+                    "crates/kiln-adapter-linear/",
+                    "crates/kiln-adapter-zulip/",
+                    "crates/kiln-fleet/",
+                    "crates/kiln-cli/",
+                    "crates/kiln-web-service/",
+                )
+                LEAKED_SOURCEMAP_LINTS = {
+                    "underscore_in_module_filename",
+                    "module_file_count",
+                }
+                FROZEN_ASSET_SUFFIXES = (".js", ".css", ".json")
+
+                report_path = sys.argv[1]
+                items = []
+                with open(report_path, "r", encoding="utf-8") as handle:
+                    for raw_line in handle:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        obj = json.loads(line)
+                        if "findings" in obj:
+                            items.extend(obj["findings"])
+                        else:
+                            items.append(obj)
+
+                violations = []
+                for item in items:
+                    path = item.get("file") or item.get("path") or ""
+                    lint = item.get("lint") or item.get("code") or ""
+                    is_owned = any(path.startswith(prefix) for prefix in OWNED_PREFIXES)
+                    if is_owned:
+                        if path.endswith(".rs"):
+                            violations.append(("own_rs", path, item.get("line"), lint, item.get("message")))
+                        elif not (
+                            path.startswith("crates/kiln-web-service/src/")
+                            and path.endswith((".js", ".css"))
+                            and lint == "excessive_file_length"
+                        ):
+                            violations.append(("own_non_rs", path, item.get("line"), lint, item.get("message")))
+                    else:
+                        is_known_dep_leak = (
+                            path.startswith("crates/")
+                            and lint in LEAKED_SOURCEMAP_LINTS
+                        )
+                        is_known_asset_length = (
+                            path.endswith(FROZEN_ASSET_SUFFIXES)
+                            and lint == "excessive_file_length"
+                        )
+                        if not (is_known_dep_leak or is_known_asset_length):
+                            violations.append(("unexpected", path, item.get("line"), lint, item.get("message")))
+
+                if violations:
+                    print(f"FAIL: {len(violations)} disallowed Octet findings across 11 live Factory crates:", file=sys.stderr)
+                    for kind, path, line, lint, message in violations[:50]:
+                        print(f"  [{kind}] {path}:{line} ({lint}): {message}", file=sys.stderr)
+                    sys.exit(1)
+
+                print(f"PASS: 0 own-crate .rs Octet findings across 11 live Factory crates (total raw={len(items)})")
+              '';
+              gatedCommand = ''
+                report_json="$NIX_BUILD_TOP/factory-octet-report.json"
+                ${octetInput.packages.${system}.cargo-octet}/bin/cargo-octet check ${packageArgs} --output-format json -- ${cargoExtraArgs} > "$report_json"
+                ${pkgs.python3}/bin/python3 ${verifyScript} "$report_json"
+              '';
+            in
+            (octetInput.lib.mkConsumerCheck {
+              inherit system cargoExtraArgs;
+              src = self;
+              cargoLock = ./Cargo.lock;
+              packages = factoryPackages;
+              nativeBuildInputs = [
+                pkgs.cmake
+                pkgs.pkg-config
+                pkgs.python3
+              ];
+              buildInputs = [
+                pkgs.zlib
+                pkgs.openssl
+              ];
+            }).overrideAttrs
+              (previous: {
+                buildCommand =
+                  assert pkgs.lib.hasInfix octetNeedle previous.buildCommand;
+                  builtins.replaceStrings [ octetNeedle ] [ gatedCommand ] previous.buildCommand;
+              });
           no-std = rustPlatform.buildRustPackage {
             pname = "kiln-no-std";
             version = "0.1.0";
