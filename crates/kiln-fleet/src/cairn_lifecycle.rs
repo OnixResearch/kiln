@@ -89,6 +89,12 @@ pub struct CairnChangeSummary {
     pub has_tasks: bool,
     pub task_done: u32,
     pub task_total: u32,
+    #[serde(default)]
+    pub tasks_complete: bool,
+    #[serde(default)]
+    pub launchable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_block_reason: Option<String>,
     pub depends_on: Vec<String>,
     pub summary: String,
     pub updated_ms: u64,
@@ -101,6 +107,8 @@ pub struct CairnChangeDetail {
     pub change_id: String,
     pub stage: CairnStage,
     pub archived: bool,
+    #[serde(default)]
+    pub tasks_complete: bool,
     pub proposal: String,
     pub design: String,
     pub tasks: String,
@@ -128,6 +136,8 @@ pub struct CairnValidationResult {
     pub warnings: Vec<String>,
     pub task_done: u32,
     pub task_total: u32,
+    #[serde(default)]
+    pub tasks_complete: bool,
 }
 
 /// Typed failure returned by Cairn lifecycle operations.
@@ -355,10 +365,9 @@ fn parse_task_checkbox_line(trimmed: &str) -> Option<(bool, String)> {
         .or_else(|| after_marker.strip_prefix("[X]"))
     {
         (true, rest)
-    } else if let Some(rest) = after_marker.strip_prefix("[ ]") {
-        (false, rest)
     } else {
-        return None;
+        let rest = after_marker.strip_prefix("[ ]")?;
+        (false, rest)
     };
     if rest.is_empty() || rest.starts_with(char::is_whitespace) {
         Some((done, rest.trim().to_owned()))
@@ -568,6 +577,15 @@ pub fn validate_change_gates(
 
     if detail.specs.is_empty() {
         warnings.push("no specs/*.md delta files found".to_owned());
+    }
+
+    let task_total = u32::try_from(detail.task_items.len()).unwrap_or(u32::MAX);
+    let task_done = u32::try_from(detail.task_items.iter().filter(|item| item.done).count())
+        .unwrap_or(u32::MAX);
+    if kiln_fleet_core::cairn_dag::cairn_change_tasks_complete(task_done, task_total) {
+        warnings.push(format!(
+            "all {task_done}/{task_total} tasks are already complete — archive instead of promoting"
+        ));
     }
 
     (errors, warnings)
@@ -816,6 +834,28 @@ fn read_change_summary(
     .max()
     .unwrap_or(0);
 
+    let tasks_complete =
+        kiln_fleet_core::cairn_dag::cairn_change_tasks_complete(task_done, task_total);
+    let (launchable, launch_block_reason) = if archived {
+        (
+            false,
+            kiln_fleet_core::cairn_dag::CairnDagLaunchability::RootArchived
+                .block_reason()
+                .map(str::to_owned),
+        )
+    } else if tasks_complete {
+        (
+            false,
+            kiln_fleet_core::cairn_dag::CairnDagLaunchability::AllTasksCompleted {
+                active_nodes: 1,
+            }
+            .block_reason()
+            .map(str::to_owned),
+        )
+    } else {
+        (true, None)
+    };
+
     Ok(CairnChangeSummary {
         repository: repository.to_owned(),
         change_id: change_id.to_owned(),
@@ -826,6 +866,9 @@ fn read_change_summary(
         has_tasks: !tasks.trim().is_empty(),
         task_done,
         task_total,
+        tasks_complete,
+        launchable,
+        launch_block_reason,
         depends_on,
         summary: summary_text,
         updated_ms,
@@ -858,6 +901,27 @@ fn read_change_dir(
     let depends_on = parse_dependencies(deps_raw.as_deref(), &proposal, meta_raw.as_deref());
     let specs = collect_specs(dir);
     let summary_text = extract_summary(&proposal, change_id);
+    let tasks_complete =
+        kiln_fleet_core::cairn_dag::cairn_change_tasks_complete(task_done, task_total);
+    let (launchable, launch_block_reason) = if archived {
+        (
+            false,
+            kiln_fleet_core::cairn_dag::CairnDagLaunchability::RootArchived
+                .block_reason()
+                .map(str::to_owned),
+        )
+    } else if tasks_complete {
+        (
+            false,
+            kiln_fleet_core::cairn_dag::CairnDagLaunchability::AllTasksCompleted {
+                active_nodes: 1,
+            }
+            .block_reason()
+            .map(str::to_owned),
+        )
+    } else {
+        (true, None)
+    };
 
     let updated_ms = [
         file_mtime_ms(dir),
@@ -880,6 +944,9 @@ fn read_change_dir(
         has_tasks: !tasks.trim().is_empty(),
         task_done,
         task_total,
+        tasks_complete,
+        launchable,
+        launch_block_reason,
         depends_on: depends_on.clone(),
         summary: summary_text,
         updated_ms,
@@ -901,6 +968,7 @@ fn read_change_dir(
         change_id: change_id.to_owned(),
         stage,
         archived,
+        tasks_complete,
         proposal,
         design,
         tasks,
@@ -914,6 +982,40 @@ fn read_change_dir(
     };
 
     Ok((summary, detail))
+}
+
+fn populate_repo_launchability(repository: &str, items: &mut [CairnChangeSummary]) {
+    let verdicts: Vec<(bool, Option<String>)> = {
+        let candidates: Vec<kiln_fleet_core::cairn_dag::CairnLaunchCandidate<'_>> = items
+            .iter()
+            .map(|c| kiln_fleet_core::cairn_dag::CairnLaunchCandidate {
+                repository: c.repository.as_str(),
+                change_id: c.change_id.as_str(),
+                archived: c.archived,
+                task_done: c.task_done,
+                task_total: c.task_total,
+                depends_on: c.depends_on.as_slice(),
+            })
+            .collect();
+        items
+            .iter()
+            .map(|c| {
+                let verdict = kiln_fleet_core::cairn_dag::evaluate_cairn_dag_launchability(
+                    &candidates,
+                    repository,
+                    Some(c.change_id.as_str()),
+                );
+                (
+                    verdict.is_launchable(),
+                    verdict.block_reason().map(str::to_owned),
+                )
+            })
+            .collect()
+    };
+    for (item, (launchable, reason)) in items.iter_mut().zip(verdicts) {
+        item.launchable = launchable;
+        item.launch_block_reason = reason;
+    }
 }
 
 fn scan_repo_change_summaries(
@@ -942,6 +1044,7 @@ fn scan_repo_change_summaries(
             .cmp(&b.archived)
             .then_with(|| a.change_id.cmp(&b.change_id))
     });
+    populate_repo_launchability(&project.repository, &mut out);
     Ok(out)
 }
 
@@ -1508,6 +1611,7 @@ pub fn validate_change(
         warnings,
         task_done: summary.task_done,
         task_total: summary.task_total,
+        tasks_complete: summary.tasks_complete,
     })
 }
 
@@ -1927,6 +2031,7 @@ mod tests {
             change_id: change_id.to_owned(),
             stage: CairnStage::Ready,
             archived: false,
+            tasks_complete: false,
             proposal: "# Proposal\nValid proposal body.\n".to_owned(),
             design: "# Design\nPure functional core.\n".to_owned(),
             tasks,
@@ -2387,5 +2492,55 @@ mod tests {
             let _ = fs::set_permissions(path, perms);
         }
         Ok(())
+    }
+
+    #[test]
+    fn cairn_change_summary_wire_compat_preserves_ready_stage_and_legacy_subset_dto() {
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        struct LegacySummaryDto {
+            repository: String,
+            change_id: String,
+            stage: CairnStage,
+            archived: bool,
+            task_done: u32,
+            task_total: u32,
+        }
+
+        let summary = CairnChangeSummary {
+            repository: "onixresearch/kiln".to_owned(),
+            change_id: "done-change".to_owned(),
+            stage: CairnStage::Ready,
+            archived: false,
+            has_proposal: true,
+            has_design: true,
+            has_tasks: true,
+            task_done: 5,
+            task_total: 5,
+            tasks_complete: true,
+            launchable: false,
+            launch_block_reason: Some("All active Cairn tasks complete.".to_owned()),
+            depends_on: Vec::new(),
+            summary: "Done".to_owned(),
+            updated_ms: 42,
+        };
+        let encoded = serde_json::to_string(&summary).unwrap_or_default();
+        assert!(encoded.contains("\"stage\":\"ready\""), "{encoded}");
+        assert!(encoded.contains("\"tasks_complete\":true"), "{encoded}");
+        assert!(encoded.contains("\"launchable\":false"), "{encoded}");
+        assert!(encoded.contains("\"launch_block_reason\""), "{encoded}");
+
+        // Legacy client DTO without the additive fields deserializes cleanly!
+        let legacy: Result<LegacySummaryDto, _> = serde_json::from_str(&encoded);
+        assert_eq!(
+            legacy.ok(),
+            Some(LegacySummaryDto {
+                repository: "onixresearch/kiln".to_owned(),
+                change_id: "done-change".to_owned(),
+                stage: CairnStage::Ready,
+                archived: false,
+                task_done: 5,
+                task_total: 5,
+            })
+        );
     }
 }

@@ -149,6 +149,10 @@ pub struct ClaimSnapshot {
     pub holder: String,
     pub fence: u64,
     pub purpose: String,
+    #[serde(default)]
+    pub expires_ms: Option<u64>,
+    #[serde(default)]
+    pub state: Option<String>,
 }
 
 impl ClaimSnapshot {
@@ -638,12 +642,20 @@ fn parse_claims_from_value(value: &JsonValue) -> Vec<ClaimSnapshot> {
                 .and_then(JsonValue::as_str)
                 .unwrap_or("")
                 .to_string();
+            let expires_ms = c.get("expires_ms").and_then(JsonValue::as_u64);
+            let state = match c.get("state") {
+                Some(JsonValue::Str(s)) => Some(s.clone()),
+                Some(JsonValue::Object(map)) => map.keys().next().cloned(),
+                _ => None,
+            };
             ClaimSnapshot {
                 identity,
                 scope,
                 holder: format!("{tool}@{host}"),
                 fence,
                 purpose,
+                expires_ms,
+                state,
             }
         })
         .collect()
@@ -1309,6 +1321,8 @@ mod tests {
                 holder: "antigravity@aspen3".into(),
                 fence: 1279,
                 purpose: "Eliminate \"Vein\" seams".into(),
+                expires_ms: None,
+                state: None,
             })
         );
         assert_eq!(
@@ -1319,6 +1333,8 @@ mod tests {
                 holder: "agent@host".into(),
                 fence: 0,
                 purpose: String::new(),
+                expires_ms: None,
+                state: None,
             })
         );
 

@@ -29,6 +29,18 @@ use crossterm::terminal::{
     enable_raw_mode,
 };
 use crossterm::{execute, queue};
+use kiln_core::fleet::action_witnesses::{
+    CallerAuthContext, SlurmCairnDagInput, SlurmReadiness, VerifiedClaimRelease,
+    VerifiedClaimRenew, VerifiedDispatchToggle, VerifiedMachineDrain, VerifiedMachinePause,
+    VerifiedMachineResume, VerifiedMergeTrainFlush, VerifiedMergeTrainPause,
+    VerifiedMergeTrainResume, VerifiedProjectsSyncCairns, VerifiedSlurmCairnDagLaunch,
+    VerifiedSlurmCairnDagPlan, prove_claim_release, prove_claim_renew, prove_dispatch_toggle,
+    prove_machine_drain, prove_machine_pause, prove_machine_resume, prove_merge_train_flush,
+    prove_merge_train_pause, prove_merge_train_resume, prove_projects_sync_cairns,
+    prove_slurm_cairn_dag_launch, prove_slurm_cairn_dag_plan,
+};
+use kiln_core::fleet::cairn_dag::CairnLaunchCandidate;
+use kiln_core::fleet::scheduling::FleetDisruptionBudget;
 pub use kiln_ui_core::fleet_snapshot::{
     ClaimSnapshot as ClaimRow, CockpitSection as CockpitView, CockpitSnapshot,
     FinalizerSnapshot as FinalizerRow, MachineSnapshot as MachineRow, PaneSnapshot as PaneRow,
@@ -278,39 +290,24 @@ pub fn parse_options(arguments: impl Iterator<Item = String>) -> Result<ParseOut
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PendingConfirm {
-    Drain {
-        machine: String,
-        draining: bool,
-    },
-    Pause {
-        machine: String,
-        pause: bool,
-    },
-    DispatchPause {
-        pause: bool,
-    },
+    Drain(VerifiedMachineDrain),
+    Pause(VerifiedMachinePause),
+    Resume(VerifiedMachineResume),
+    DispatchPause(VerifiedDispatchToggle),
     RenewClaim {
-        identity: String,
-        fence: u64,
+        witness: VerifiedClaimRenew,
         scope: String,
     },
     ReleaseClaim {
-        identity: String,
-        fence: u64,
+        witness: VerifiedClaimRelease,
         scope: String,
     },
-    CairnSyncAll,
-    SlurmLaunchCairnDag {
-        repository: String,
-        root_change_id: Option<String>,
-        agent_kind: String,
-        partition: Option<String>,
-        dry_run: bool,
-    },
-    MergeTrainPause {
-        pause: bool,
-    },
-    MergeTrainFlush,
+    CairnSyncAll(VerifiedProjectsSyncCairns),
+    SlurmCairnDagPlan(VerifiedSlurmCairnDagPlan),
+    SlurmCairnDagLaunch(VerifiedSlurmCairnDagLaunch),
+    MergeTrainPause(VerifiedMergeTrainPause),
+    MergeTrainResume(VerifiedMergeTrainResume),
+    MergeTrainFlush(VerifiedMergeTrainFlush),
 }
 
 /// Enrolled Cairn project summary parsed from `/v1/projects` + `/v1/cairn/changes`.
@@ -318,6 +315,7 @@ enum PendingConfirm {
 pub struct CairnProjectRow {
     pub name: String,
     pub repository: String,
+    pub checkout: Option<String>,
     pub mode: String,
     pub open_changes: usize,
     pub tasks_done: u64,
@@ -431,6 +429,7 @@ pub struct FairnessSummaryRow {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CockpitExtras {
     pub machine_slots: BTreeMap<String, String>,
+    pub disruption_budgets: Vec<FleetDisruptionBudget>,
     pub cairn_projects: Vec<CairnProjectRow>,
     pub cairn_changes: Vec<CairnChangeRow>,
     pub slurm: Option<SlurmStatusRow>,
@@ -1285,29 +1284,60 @@ pub fn enrich_claim_scopes_from_json(claims: &mut [ClaimRow], raw: &str) {
     let Some(rows) = arr else {
         return;
     };
-    let mut by_id: BTreeMap<String, String> = BTreeMap::new();
-    let mut by_fence: BTreeMap<u64, String> = BTreeMap::new();
+    let mut by_id: BTreeMap<String, (String, Option<u64>, Option<String>)> = BTreeMap::new();
+    let mut by_fence: BTreeMap<u64, (String, Option<u64>, Option<String>)> = BTreeMap::new();
     for item in rows {
         let scope = format_claim_scope_value(item);
+        let expires_ms = item.get("expires_ms").and_then(Value::as_u64);
+        let state = match item.get("state") {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Object(map)) => map.keys().next().cloned(),
+            _ => None,
+        };
         if let Some(id) = item.get("identity").and_then(Value::as_str)
             && !id.is_empty()
         {
-            by_id.insert(id.to_owned(), scope.clone());
+            by_id.insert(id.to_owned(), (scope.clone(), expires_ms, state.clone()));
         }
         if let Some(fence) = item.get("fence").and_then(Value::as_u64)
             && fence > 0
         {
-            by_fence.insert(fence, scope);
+            by_fence.insert(fence, (scope, expires_ms, state));
         }
     }
     for claim in claims {
-        if let Some(full) = by_id
+        if let Some((full, expires_ms, state)) = by_id
             .get(&claim.identity)
             .or_else(|| by_fence.get(&claim.fence))
         {
             claim.scope = full.clone();
+            if claim.expires_ms.is_none() {
+                claim.expires_ms = *expires_ms;
+            }
+            if claim.state.is_none() {
+                claim.state = state.clone();
+            }
         }
     }
+}
+
+/// Parse `scheduling.disruption_budgets` from `/v1/snapshot` JSON.
+#[must_use]
+pub fn parse_disruption_budgets_json(raw: &str) -> Vec<FleetDisruptionBudget> {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    val.pointer("/scheduling/disruption_budgets")
+        .or_else(|| val.get("disruption_budgets"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    serde_json::from_value::<FleetDisruptionBudget>(item.clone()).ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Parse per-machine agent slot summaries (`"aspen3" -> "omp 2/2 free"`) from
@@ -1442,6 +1472,11 @@ pub fn parse_cairn_projects_and_changes_json(
                 .map(clean_inline_text)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "manual".to_owned());
+            let checkout = item
+                .get("checkout")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty());
             let mut open_changes = 0usize;
             let mut tasks_done = 0u64;
             let mut tasks_total = 0u64;
@@ -1455,6 +1490,7 @@ pub fn parse_cairn_projects_and_changes_json(
             projects.push(CairnProjectRow {
                 name,
                 repository,
+                checkout,
                 mode,
                 open_changes,
                 tasks_done,
@@ -1486,7 +1522,7 @@ pub fn parse_slurm_status_json(raw: &str) -> Option<SlurmStatusRow> {
         .and_then(Value::as_str)
         .map(clean_inline_text)
         .unwrap_or_default();
-    let mut allowed_partitions: Vec<String> = obj
+    let allowed_partitions: Vec<String> = obj
         .get("allowed_partitions")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -1508,9 +1544,6 @@ pub fn parse_slurm_status_json(raw: &str) -> Option<SlurmStatusRow> {
                         .and_then(Value::as_str)
                         .map(clean_inline_text)
                         .unwrap_or_else(|| "unknown".to_owned());
-                    if !name.is_empty() && !allowed_partitions.iter().any(|x| x == &name) {
-                        allowed_partitions.push(name.clone());
-                    }
                     SlurmPartitionRow {
                         name,
                         state: p
@@ -1946,12 +1979,20 @@ fn parse_claim_row_from_value(value: &Value, fallback_key: &str) -> Option<Claim
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let expires_ms = value.get("expires_ms").and_then(Value::as_u64);
+    let state = match value.get("state") {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Object(map)) => map.keys().next().cloned(),
+        _ => None,
+    };
     Some(ClaimRow {
         identity,
         scope,
         holder: format!("{tool}@{host}"),
         fence,
         purpose,
+        expires_ms,
+        state,
     })
 }
 
@@ -2324,6 +2365,9 @@ fn fetch_cockpit_extras(
     snap_raw: Option<&str>,
 ) -> CockpitExtras {
     let machine_slots = snap_raw.map(parse_machine_slots_json).unwrap_or_default();
+    let disruption_budgets = snap_raw
+        .map(parse_disruption_budgets_json)
+        .unwrap_or_default();
     let projects_raw = fetch_text(client, &format!("{base_url}{prefix}/projects")).ok();
     let changes_raw = fetch_text(client, &format!("{base_url}{prefix}/cairn/changes")).ok();
     let (cairn_projects, cairn_changes) =
@@ -2341,6 +2385,7 @@ fn fetch_cockpit_extras(
         .and_then(|raw| parse_fairness_json(&raw));
     CockpitExtras {
         machine_slots,
+        disruption_budgets,
         cairn_projects,
         cairn_changes,
         slurm,
@@ -3377,76 +3422,92 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
                     Result<Value, String>,
                     Option<fn(&Value) -> String>,
                 ) = match pending {
-                    PendingConfirm::Drain { machine, draining } => (
-                        post_fleet_action(
-                            client,
-                            &state.url,
-                            &format!("/machines/{machine}/drain"),
-                            &serde_json::json!({
-                                "draining": draining,
-                                "reason": "kiln cockpit operator action"
-                            }),
-                        ),
-                        None,
-                    ),
-                    PendingConfirm::Pause { machine, pause } => (
-                        post_fleet_action(
-                            client,
-                            &state.url,
-                            &format!(
-                                "/machines/{machine}/{}",
-                                if pause { "pause" } else { "resume" }
+                    PendingConfirm::Drain(witness) => {
+                        let inner = witness.into_inner();
+                        (
+                            post_fleet_action(
+                                client,
+                                &state.url,
+                                &format!("/machines/{}/drain", inner.machine.as_str()),
+                                &serde_json::json!({
+                                    "draining": inner.draining,
+                                    "reason": "kiln cockpit operator action"
+                                }),
                             ),
-                            &if pause {
-                                serde_json::json!({ "reason": "kiln cockpit operator pause" })
-                            } else {
-                                serde_json::json!({})
-                            },
-                        ),
-                        None,
-                    ),
-                    PendingConfirm::DispatchPause { pause } => (
-                        post_fleet_action(
-                            client,
-                            &state.url,
-                            if pause {
-                                "/dispatch/pause"
-                            } else {
-                                "/dispatch/resume"
-                            },
-                            &serde_json::json!({ "reason": "kiln cockpit operator action" }),
-                        ),
-                        None,
-                    ),
-                    PendingConfirm::RenewClaim {
-                        identity, fence, ..
-                    } => (
-                        post_fleet_action(
-                            client,
-                            &state.url,
-                            &format!("/claims/{identity}/renew"),
-                            &serde_json::json!({
-                                "fence": fence,
-                                "lease_minutes": CLAIM_RENEW_MINUTES
-                            }),
-                        ),
-                        None,
-                    ),
-                    PendingConfirm::ReleaseClaim {
-                        identity, fence, ..
-                    } => (
-                        post_fleet_action(
-                            client,
-                            &state.url,
-                            &format!("/claims/{identity}/release"),
-                            &serde_json::json!({
-                                "fence": fence,
-                                "note": "released from kiln cockpit"
-                            }),
-                        ),
-                        None,
-                    ),
-                    PendingConfirm::CairnSyncAll => (
+                            None,
+                        )
+                    }
+                    PendingConfirm::Pause(witness) => {
+                        let inner = witness.into_inner();
+                        (
+                            post_fleet_action(
+                                client,
+                                &state.url,
+                                &format!("/machines/{}/pause", inner.machine.as_str()),
+                                &serde_json::json!({ "reason": "kiln cockpit operator pause" }),
+                            ),
+                            None,
+                        )
+                    }
+                    PendingConfirm::Resume(witness) => {
+                        let inner = witness.into_inner();
+                        (
+                            post_fleet_action(
+                                client,
+                                &state.url,
+                                &format!("/machines/{}/resume", inner.machine.as_str()),
+                                &serde_json::json!({}),
+                            ),
+                            None,
+                        )
+                    }
+                    PendingConfirm::DispatchPause(witness) => {
+                        let pause = witness.into_inner().pause;
+                        (
+                            post_fleet_action(
+                                client,
+                                &state.url,
+                                if pause {
+                                    "/dispatch/pause"
+                                } else {
+                                    "/dispatch/resume"
+                                },
+                                &serde_json::json!({ "reason": "kiln cockpit operator action" }),
+                            ),
+                            None,
+                        )
+                    }
+                    PendingConfirm::RenewClaim { witness, .. } => {
+                        let inner = witness.into_inner();
+                        (
+                            post_fleet_action(
+                                client,
+                                &state.url,
+                                &format!("/claims/{}/renew", inner.identity.as_str()),
+                                &serde_json::json!({
+                                    "fence": inner.fence,
+                                    "lease_minutes": CLAIM_RENEW_MINUTES
+                                }),
+                            ),
+                            None,
+                        )
+                    }
+                    PendingConfirm::ReleaseClaim { witness, .. } => {
+                        let inner = witness.into_inner();
+                        (
+                            post_fleet_action(
+                                client,
+                                &state.url,
+                                &format!("/claims/{}/release", inner.identity.as_str()),
+                                &serde_json::json!({
+                                    "fence": inner.fence,
+                                    "note": "released from kiln cockpit"
+                                }),
+                            ),
+                            None,
+                        )
+                    }
+                    PendingConfirm::CairnSyncAll(_witness) => (
                         post_fleet_action(
                             client,
                             &state.url,
@@ -3455,23 +3516,23 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
                         ),
                         Some(format_cairn_sync_response),
                     ),
-                    PendingConfirm::SlurmLaunchCairnDag {
-                        repository,
-                        root_change_id,
-                        agent_kind,
-                        partition,
-                        dry_run,
-                    } => {
+                    PendingConfirm::SlurmCairnDagPlan(witness) => {
+                        let inner = witness.into_inner();
                         let mut payload = serde_json::json!({
-                            "repository": repository,
-                            "agent_kind": agent_kind,
-                            "dry_run": dry_run,
+                            "repository": inner.repository.as_str(),
+                            "agent_kind": inner.agent_kind,
+                            "dry_run": true,
                         });
-                        if let Some(cid) = root_change_id {
-                            payload["root_change_id"] = Value::String(cid);
-                        }
-                        if let Some(part) = partition {
-                            payload["partition"] = Value::String(part);
+                        if let Some(obj) = payload.as_object_mut() {
+                            if let Some(cid) = inner.root_change_id {
+                                obj.insert(
+                                    "root_change_id".to_owned(),
+                                    Value::String(cid.into_inner()),
+                                );
+                            }
+                            if let Some(part) = inner.partition {
+                                obj.insert("partition".to_owned(), Value::String(part));
+                            }
                         }
                         (
                             post_fleet_action(
@@ -3483,24 +3544,57 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
                             Some(format_slurm_cairn_dag_response),
                         )
                     }
-                    PendingConfirm::MergeTrainPause { pause } => (
-                        post_fleet_action(
-                            client,
-                            &state.url,
-                            if pause {
-                                "/merge-train/pause"
-                            } else {
-                                "/merge-train/resume"
-                            },
-                            &if pause {
-                                serde_json::json!({ "actor": "kiln-cockpit-tui", "reason": "operator pause" })
-                            } else {
-                                serde_json::json!({ "actor": "kiln-cockpit-tui" })
-                            },
-                        ),
-                        None,
-                    ),
-                    PendingConfirm::MergeTrainFlush => (
+                    PendingConfirm::SlurmCairnDagLaunch(witness) => {
+                        let inner = witness.into_inner();
+                        let mut payload = serde_json::json!({
+                            "repository": inner.repository.as_str(),
+                            "agent_kind": inner.agent_kind,
+                            "partition": inner.partition,
+                            "dry_run": false,
+                        });
+                        if let Some(obj) = payload.as_object_mut()
+                            && let Some(cid) = inner.root_change_id
+                        {
+                            obj.insert(
+                                "root_change_id".to_owned(),
+                                Value::String(cid.into_inner()),
+                            );
+                        }
+                        (
+                            post_fleet_action(
+                                client,
+                                &state.url,
+                                "/slurm/cairn-dag/launch",
+                                &payload,
+                            ),
+                            Some(format_slurm_cairn_dag_response),
+                        )
+                    }
+                    PendingConfirm::MergeTrainPause(witness) => {
+                        let actor = witness.into_inner().actor;
+                        (
+                            post_fleet_action(
+                                client,
+                                &state.url,
+                                "/merge-train/pause",
+                                &serde_json::json!({ "actor": actor, "reason": "operator pause" }),
+                            ),
+                            None,
+                        )
+                    }
+                    PendingConfirm::MergeTrainResume(witness) => {
+                        let actor = witness.into_inner().actor;
+                        (
+                            post_fleet_action(
+                                client,
+                                &state.url,
+                                "/merge-train/resume",
+                                &serde_json::json!({ "actor": actor }),
+                            ),
+                            None,
+                        )
+                    }
+                    PendingConfirm::MergeTrainFlush(_witness) => (
                         post_fleet_action(
                             client,
                             &state.url,
@@ -3661,86 +3755,166 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
                     .get(state.selected())
                     .map(|m| (m.name.clone(), !m.draining));
                 if let Some((machine, next)) = target {
-                    state.pending = Some(PendingConfirm::Drain {
-                        machine: machine.clone(),
-                        draining: next,
-                    });
-                    state.notice = Some(format!(
-                        "Confirm {} {}? [y/n]",
-                        if next { "DRAIN" } else { "UNDRAIN" },
-                        machine
-                    ));
+                    let auth = CallerAuthContext::peer_operator("kiln-cockpit-tui", "tui-operator");
+                    match prove_machine_drain(&auth, &machine, next) {
+                        Ok(witness) => {
+                            let label = witness.as_inner().machine.as_str().to_owned();
+                            state.pending = Some(PendingConfirm::Drain(witness));
+                            state.notice = Some(format!(
+                                "Confirm {} {label}? [y/n]",
+                                if next { "DRAIN" } else { "UNDRAIN" },
+                            ));
+                        }
+                        Err(block) => {
+                            state.notice = Some(block.reason());
+                        }
+                    }
                 }
             }
             LoopControl::Continue
         }
         KeyCode::Char('P') => {
             if state.view == TuiTab::Machines {
-                let target = state
-                    .filtered_machines()
-                    .get(state.selected())
-                    .map(|m| (m.name.clone(), m.pause_reason.is_none()));
-                if let Some((machine, next_pause)) = target {
-                    state.pending = Some(PendingConfirm::Pause {
-                        machine: machine.clone(),
-                        pause: next_pause,
-                    });
-                    state.notice = Some(format!(
-                        "Confirm {} {}? [y/n]",
-                        if next_pause { "PAUSE" } else { "RESUME" },
-                        machine
-                    ));
+                let target = state.filtered_machines().get(state.selected()).map(|m| {
+                    let is_degraded = m.drift_state.as_deref() == Some("degraded")
+                        || state
+                            .machine_drift
+                            .get(&m.name)
+                            .and_then(|d| d.drift_state.as_deref())
+                            == Some("degraded");
+                    (m.name.clone(), m.pause_reason.is_none(), is_degraded)
+                });
+                if let Some((machine, next_pause, is_degraded)) = target {
+                    let auth = CallerAuthContext::peer_operator("kiln-cockpit-tui", "tui-operator");
+                    if next_pause {
+                        let unavailable: BTreeSet<String> = state
+                            .snapshot
+                            .machines
+                            .iter()
+                            .filter(|m| {
+                                m.pause_reason.is_some() || m.draining || m.health != "available"
+                            })
+                            .map(|m| m.name.clone())
+                            .collect();
+                        match prove_machine_pause(
+                            &auth,
+                            &machine,
+                            &state.extras.disruption_budgets,
+                            &unavailable,
+                        ) {
+                            Ok(witness) => {
+                                let label = witness.as_inner().machine.as_str().to_owned();
+                                state.pending = Some(PendingConfirm::Pause(witness));
+                                state.notice = Some(format!("Confirm PAUSE {label}? [y/n]"));
+                            }
+                            Err(block) => {
+                                state.notice = Some(block.reason());
+                            }
+                        }
+                    } else {
+                        match prove_machine_resume(&auth, &machine, is_degraded) {
+                            Ok(witness) => {
+                                let label = witness.as_inner().machine.as_str().to_owned();
+                                state.pending = Some(PendingConfirm::Resume(witness));
+                                state.notice = Some(format!("Confirm RESUME {label}? [y/n]"));
+                            }
+                            Err(block) => {
+                                state.notice = Some(block.reason());
+                            }
+                        }
+                    }
                 }
             }
             LoopControl::Continue
         }
         KeyCode::Char('p') => {
             let pause = state.snapshot.dispatch_state != "paused";
-            state.pending = Some(PendingConfirm::DispatchPause { pause });
-            state.notice = Some(format!(
-                "Confirm {} fleet dispatch? [y/n]",
-                if pause { "PAUSE" } else { "RESUME" }
-            ));
+            let auth = CallerAuthContext::peer_operator("kiln-cockpit-tui", "tui-operator");
+            match prove_dispatch_toggle(&auth, &state.snapshot.dispatch_state, pause) {
+                Ok(witness) => {
+                    state.pending = Some(PendingConfirm::DispatchPause(witness));
+                    state.notice = Some(format!(
+                        "Confirm {} fleet dispatch? [y/n]",
+                        if pause { "PAUSE" } else { "RESUME" }
+                    ));
+                }
+                Err(block) => {
+                    state.notice = Some(block.reason());
+                }
+            }
             LoopControl::Continue
         }
         KeyCode::Char('R') => {
             if state.view == TuiTab::Claims {
-                let target = state
-                    .filtered_claims()
-                    .get(state.selected())
-                    .map(|c| (c.identity.clone(), c.fence, c.scope.clone()));
-                if let Some((identity, fence, scope)) = target
-                    && !identity.is_empty()
-                {
-                    state.pending = Some(PendingConfirm::RenewClaim {
-                        identity,
-                        fence,
-                        scope: scope.clone(),
-                    });
-                    state.notice = Some(format!(
-                        "Confirm RENEW +{CLAIM_RENEW_MINUTES}m on {scope} (fence {fence})? [y/n]"
-                    ));
+                let target = state.filtered_claims().get(state.selected()).map(|c| {
+                    let is_open = c
+                        .state
+                        .as_deref()
+                        .is_none_or(|s| s.eq_ignore_ascii_case("open"));
+                    (
+                        c.identity.clone(),
+                        c.fence,
+                        c.scope.clone(),
+                        is_open,
+                        c.expires_ms,
+                    )
+                });
+                if let Some((identity, fence, scope, is_open, expires_ms)) = target {
+                    let auth = CallerAuthContext::peer_operator("kiln-cockpit-tui", "tui-operator");
+                    let now_ms = if state.snapshot.observed_at_ms > 0 {
+                        state.snapshot.observed_at_ms
+                    } else {
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .ok()
+                            .and_then(|d| u64::try_from(d.as_millis()).ok())
+                            .unwrap_or(0)
+                    };
+                    match prove_claim_renew(
+                        &auth, &identity, fence, is_open, expires_ms, now_ms, None,
+                    ) {
+                        Ok(witness) => {
+                            state.pending = Some(PendingConfirm::RenewClaim {
+                                witness,
+                                scope: scope.clone(),
+                            });
+                            state.notice = Some(format!(
+                                "Confirm RENEW +{CLAIM_RENEW_MINUTES}m on {scope} (fence {fence})? [y/n]"
+                            ));
+                        }
+                        Err(block) => {
+                            state.notice = Some(block.reason());
+                        }
+                    }
                 }
             }
             LoopControl::Continue
         }
         KeyCode::Char('x') => {
             if state.view == TuiTab::Claims {
-                let target = state
-                    .filtered_claims()
-                    .get(state.selected())
-                    .map(|c| (c.identity.clone(), c.fence, c.scope.clone()));
-                if let Some((identity, fence, scope)) = target
-                    && !identity.is_empty()
-                {
-                    state.pending = Some(PendingConfirm::ReleaseClaim {
-                        identity,
-                        fence,
-                        scope: scope.clone(),
-                    });
-                    state.notice = Some(format!(
-                        "Confirm RELEASE claim {scope} (fence {fence})? [y/n]"
-                    ));
+                let target = state.filtered_claims().get(state.selected()).map(|c| {
+                    let is_open = c
+                        .state
+                        .as_deref()
+                        .is_none_or(|s| s.eq_ignore_ascii_case("open"));
+                    (c.identity.clone(), c.fence, c.scope.clone(), is_open)
+                });
+                if let Some((identity, fence, scope, is_open)) = target {
+                    let auth = CallerAuthContext::peer_operator("kiln-cockpit-tui", "tui-operator");
+                    match prove_claim_release(&auth, &identity, fence, is_open, None) {
+                        Ok(witness) => {
+                            state.pending = Some(PendingConfirm::ReleaseClaim {
+                                witness,
+                                scope: scope.clone(),
+                            });
+                            state.notice = Some(format!(
+                                "Confirm RELEASE claim {scope} (fence {fence})? [y/n]"
+                            ));
+                        }
+                        Err(block) => {
+                            state.notice = Some(block.reason());
+                        }
+                    }
                 }
             }
             LoopControl::Continue
@@ -3784,8 +3958,17 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             LoopControl::Continue
         }
         KeyCode::Char('S') if state.view == TuiTab::Cairn => {
-            state.pending = Some(PendingConfirm::CairnSyncAll);
-            state.notice = Some("Confirm SYNC all enrolled Cairn projects? [y/n]".to_owned());
+            let auth = CallerAuthContext::peer_operator("kiln-cockpit-tui", "tui-operator");
+            match prove_projects_sync_cairns(&auth, state.extras.cairn_projects.len(), None) {
+                Ok(witness) => {
+                    state.pending = Some(PendingConfirm::CairnSyncAll(witness));
+                    state.notice =
+                        Some("Confirm SYNC all enrolled Cairn projects? [y/n]".to_owned());
+                }
+                Err(block) => {
+                    state.notice = Some(block.reason());
+                }
+            }
             LoopControl::Continue
         }
         KeyCode::Char(ch @ ('D' | 'L')) if state.view == TuiTab::Cairn => {
@@ -3801,85 +3984,148 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
                     .map(|c| (c.repository.clone(), Some(c.change_id.clone()))),
             };
             if let Some((repository, root_change_id)) = target {
-                if !dry_run {
-                    if state.extras.slurm.as_ref().is_some_and(|s| !s.enabled) {
-                        state.notice = Some(
-                            "Cannot launch Slurm Cairn DAG: Slurm integration is disabled."
-                                .to_owned(),
-                        );
-                        return LoopControl::Continue;
-                    }
-                    if !state.extras.cairn_changes.is_empty() {
-                        let candidates: Vec<kiln_core::fleet::cairn_dag::CairnLaunchCandidate<'_>> =
-                            state
-                                .extras
-                                .cairn_changes
-                                .iter()
-                                .map(|c| kiln_core::fleet::cairn_dag::CairnLaunchCandidate {
-                                    repository: c.repository.as_str(),
-                                    change_id: c.change_id.as_str(),
-                                    archived: false,
-                                    task_done: u32::try_from(c.task_done).unwrap_or(u32::MAX),
-                                    task_total: u32::try_from(c.task_total).unwrap_or(u32::MAX),
-                                    depends_on: c.depends_on.as_slice(),
-                                })
-                                .collect();
-                        let verdict = kiln_core::fleet::cairn_dag::evaluate_cairn_dag_launchability(
-                            &candidates,
-                            &repository,
-                            root_change_id.as_deref(),
-                        );
-                        if !verdict.is_launchable() {
-                            state.notice = Some(
-                                verdict
-                                    .block_reason()
-                                    .unwrap_or("Selection has no launchable Cairn tasks.")
-                                    .to_owned(),
-                            );
-                            return LoopControl::Continue;
-                        }
-                    }
-                }
+                let auth = CallerAuthContext::peer_operator("kiln-cockpit-tui", "tui-operator");
+                let project_has_checkout = state
+                    .extras
+                    .cairn_projects
+                    .iter()
+                    .find(|p| p.repository.eq_ignore_ascii_case(&repository))
+                    .is_some_and(|p| p.checkout.as_deref().is_some_and(|s| !s.trim().is_empty()));
+                let candidates: Vec<CairnLaunchCandidate<'_>> = state
+                    .extras
+                    .cairn_changes
+                    .iter()
+                    .map(|c| CairnLaunchCandidate {
+                        repository: c.repository.as_str(),
+                        change_id: c.change_id.as_str(),
+                        archived: false,
+                        task_done: u32::try_from(c.task_done).unwrap_or(u32::MAX),
+                        task_total: u32::try_from(c.task_total).unwrap_or(u32::MAX),
+                        depends_on: c.depends_on.as_slice(),
+                    })
+                    .collect();
+                let slurm_readiness: Option<SlurmReadiness> =
+                    state.extras.slurm.as_ref().map(|s| SlurmReadiness {
+                        configured: s.configured,
+                        enabled: s.enabled,
+                        active_jobs: usize::try_from(s.active_jobs).unwrap_or(usize::MAX),
+                        max_in_flight: usize::try_from(s.max_in_flight).unwrap_or(0),
+                        default_partition: if !s.default_partition.trim().is_empty() {
+                            s.default_partition.clone()
+                        } else {
+                            s.allowed_partitions.first().cloned().unwrap_or_default()
+                        },
+                        allowed_partitions: s.allowed_partitions.clone(),
+                        max_cpus: 0,
+                        max_gpus: 0,
+                        max_memory_mb: 0,
+                        max_time_limit_minutes: 0,
+                    });
                 let agent_kind = state.cairn_agent_kind().to_owned();
                 let partition = state.cairn_partition();
+                let dag_input = SlurmCairnDagInput {
+                    candidates: &candidates,
+                    repository: repository.as_str(),
+                    root_change_id: root_change_id.as_deref(),
+                    project_has_checkout,
+                    agent_kind: Some(agent_kind.as_str()),
+                    partition: partition.as_deref(),
+                    cpus: None,
+                    memory_mb: None,
+                    time_limit_minutes: None,
+                    slurm: slurm_readiness.as_ref(),
+                };
                 let part_txt = partition.as_deref().unwrap_or("default").to_owned();
                 let scope_txt = match &root_change_id {
                     Some(cid) => format!("{repository} ({cid})"),
                     None => repository.clone(),
                 };
-                state.pending = Some(PendingConfirm::SlurmLaunchCairnDag {
-                    repository,
-                    root_change_id,
-                    agent_kind: agent_kind.clone(),
-                    partition,
-                    dry_run,
-                });
-                state.notice = Some(format!(
-                    "Confirm {} Slurm Cairn DAG for {scope_txt} [agent={agent_kind} part={part_txt}]? [y/n]",
-                    if dry_run { "DRY-RUN" } else { "LAUNCH" }
-                ));
+                if dry_run {
+                    match prove_slurm_cairn_dag_plan(&auth, &dag_input) {
+                        Ok(witness) => {
+                            state.pending = Some(PendingConfirm::SlurmCairnDagPlan(witness));
+                            state.notice = Some(format!(
+                                "Confirm DRY-RUN Slurm Cairn DAG for {scope_txt} [agent={agent_kind} part={part_txt}]? [y/n]"
+                            ));
+                        }
+                        Err(block) => {
+                            state.notice = Some(block.reason());
+                        }
+                    }
+                } else {
+                    match prove_slurm_cairn_dag_launch(&auth, &dag_input) {
+                        Ok(witness) => {
+                            state.pending = Some(PendingConfirm::SlurmCairnDagLaunch(witness));
+                            state.notice = Some(format!(
+                                "Confirm LAUNCH Slurm Cairn DAG for {scope_txt} [agent={agent_kind} part={part_txt}]? [y/n]"
+                            ));
+                        }
+                        Err(block) => {
+                            state.notice = Some(block.reason());
+                        }
+                    }
+                }
             }
             LoopControl::Continue
         }
         KeyCode::Char('m') if state.view == TuiTab::Merge => {
             if let Some(mq) = &state.extras.merge_queue {
-                let pause = !mq.paused;
-                state.pending = Some(PendingConfirm::MergeTrainPause { pause });
-                state.notice = Some(format!(
-                    "Confirm {} merge train ({})? [y/n]",
-                    if pause { "PAUSE" } else { "RESUME" },
-                    mq.repository
-                ));
+                let auth = CallerAuthContext::peer_operator("kiln-cockpit-tui", "tui-operator");
+                if mq.paused {
+                    match prove_merge_train_resume(&auth, "kiln-cockpit-tui", mq.paused) {
+                        Ok(witness) => {
+                            state.pending = Some(PendingConfirm::MergeTrainResume(witness));
+                            state.notice = Some(format!(
+                                "Confirm RESUME merge train ({})? [y/n]",
+                                mq.repository
+                            ));
+                        }
+                        Err(block) => {
+                            state.notice = Some(block.reason());
+                        }
+                    }
+                } else {
+                    match prove_merge_train_pause(&auth, "kiln-cockpit-tui", mq.paused) {
+                        Ok(witness) => {
+                            state.pending = Some(PendingConfirm::MergeTrainPause(witness));
+                            state.notice = Some(format!(
+                                "Confirm PAUSE merge train ({})? [y/n]",
+                                mq.repository
+                            ));
+                        }
+                        Err(block) => {
+                            state.notice = Some(block.reason());
+                        }
+                    }
+                }
             }
             LoopControl::Continue
         }
         KeyCode::Char('F') if state.view == TuiTab::Merge => {
             if let Some(mq) = &state.extras.merge_queue {
-                state.pending = Some(PendingConfirm::MergeTrainFlush);
-                state.notice = Some(format!(
-                    "Confirm FLUSH merge train batch ({})? [y/n]",
-                    mq.repository
-                ));
+                let auth = CallerAuthContext::peer_operator("kiln-cockpit-tui", "tui-operator");
+                let queued_len = mq.entries.iter().filter(|e| e.position.is_some()).count();
+                let has_target_base_sha = !mq.target_base_sha.trim().is_empty()
+                    && !mq.target_base_sha.eq_ignore_ascii_case("none");
+                match prove_merge_train_flush(
+                    &auth,
+                    mq.paused,
+                    mq.active_batch_summary.is_some(),
+                    mq.bisect_phase.is_some(),
+                    queued_len,
+                    has_target_base_sha,
+                ) {
+                    Ok(witness) => {
+                        state.pending = Some(PendingConfirm::MergeTrainFlush(witness));
+                        state.notice = Some(format!(
+                            "Confirm FLUSH merge train batch ({})? [y/n]",
+                            mq.repository
+                        ));
+                    }
+                    Err(block) => {
+                        state.notice = Some(block.reason());
+                    }
+                }
             }
             LoopControl::Continue
         }
@@ -6063,6 +6309,8 @@ mod tests {
                 holder: "omp@aspen3".into(),
                 fence: 5,
                 purpose: "keep intact".into(),
+                expires_ms: None,
+                state: None,
             }],
             head_rv: 50,
             observed_at_ms: 1_000,
@@ -6188,6 +6436,8 @@ mod tests {
                     holder: format!("antigravity@aspen-{i}"),
                     fence: 1900 + i,
                     purpose: format!("Long purpose string for bombadil viewport testing #{i}"),
+                    expires_ms: None,
+                    state: Some("open".to_owned()),
                 })
                 .collect(),
             work: (0..35)
@@ -6231,10 +6481,12 @@ mod tests {
                 "aspen-worker-00".to_owned(),
                 "omp 2/2 free".to_owned(),
             )]),
+            disruption_budgets: Vec::new(),
             cairn_projects: (0..14)
                 .map(|i| CairnProjectRow {
                     name: format!("project-{i}"),
                     repository: format!("onixresearch/project-{i}"),
+                    checkout: Some(format!("/srv/project-{i}")),
                     mode: "dispatchable".to_owned(),
                     open_changes: i + 1,
                     tasks_done: (i as u64) * 2,
@@ -6553,11 +6805,7 @@ mod tests {
         let _ = handle_key(&client, &mut state, press(KeyCode::Char('D')));
         assert!(matches!(
             state.pending,
-            Some(PendingConfirm::SlurmLaunchCairnDag {
-                dry_run: true,
-                root_change_id: Some(_),
-                ..
-            })
+            Some(PendingConfirm::SlurmCairnDagPlan(ref w)) if w.as_inner().root_change_id.is_some()
         ));
         let _ = handle_key(&client, &mut state, press(KeyCode::Char('n')));
         assert!(state.pending.is_none());
@@ -6613,6 +6861,8 @@ mod tests {
             holder: "antigravity@britton-desktop".to_owned(),
             fence: 1971,
             purpose: "audit".to_owned(),
+            expires_ms: None,
+            state: None,
         }];
         enrich_claim_scopes_from_json(&mut rows, raw_claims);
         assert_eq!(rows[0].scope, "onixresearch/kiln crates/kiln-cli");
@@ -6641,13 +6891,34 @@ mod tests {
         let mut state = rich_test_ui_state();
         state.view = TuiTab::Cairn;
         state.cairn_submode = CairnSubMode::Changes;
-        state.pending = Some(PendingConfirm::SlurmLaunchCairnDag {
-            repository: "brittonr/aspen".to_owned(),
-            root_change_id: Some("add-consensus-fast-path-acceleration".to_owned()),
-            agent_kind: "claude".to_owned(),
-            partition: Some("batch".to_owned()),
-            dry_run: true,
-        });
+        let auth = CallerAuthContext::peer_operator("kiln-cockpit-tui", "tui-operator");
+        let empty_deps: Vec<String> = Vec::new();
+        let candidates = vec![CairnLaunchCandidate {
+            repository: "brittonr/aspen",
+            change_id: "add-consensus-fast-path-acceleration",
+            archived: false,
+            task_done: 1,
+            task_total: 4,
+            depends_on: &empty_deps,
+        }];
+        let plan_witness = prove_slurm_cairn_dag_plan(
+            &auth,
+            &SlurmCairnDagInput {
+                candidates: &candidates,
+                repository: "brittonr/aspen",
+                root_change_id: Some("add-consensus-fast-path-acceleration"),
+                project_has_checkout: true,
+                agent_kind: Some("claude"),
+                partition: Some("batch"),
+                cpus: None,
+                memory_mb: None,
+                time_limit_minutes: None,
+                slurm: None,
+            },
+        )
+        .ok();
+        assert!(plan_witness.is_some());
+        state.pending = plan_witness.map(PendingConfirm::SlurmCairnDagPlan);
         state.notice = Some(
             "Confirm DRY-RUN Slurm Cairn DAG for brittonr/aspen (add-consensus-fast-path-acceleration) [agent=claude part=batch]? [y/n]"
                 .to_owned(),
@@ -6932,6 +7203,15 @@ mod tests {
         let mut state = rich_test_ui_state();
         state.view = TuiTab::Cairn;
         state.cairn_submode = CairnSubMode::Changes;
+        state.extras.cairn_projects.push(CairnProjectRow {
+            name: "onix-core".into(),
+            repository: "onixcomputer/onix-core".into(),
+            checkout: Some("/srv/onix-core".into()),
+            mode: "dispatchable".into(),
+            open_changes: 2,
+            tasks_done: 61,
+            tasks_total: 64,
+        });
         state.extras.cairn_changes = vec![
             CairnChangeRow {
                 repository: "onixcomputer/onix-core".into(),
@@ -6973,6 +7253,19 @@ mod tests {
             state.notice
         );
 
+        // Pressing 'D' (dry-run) on a 60/60 completed change with valid checkout DOES succeed!
+        state.notice = None;
+        let _ = handle_key(
+            &client,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            state.pending,
+            Some(PendingConfirm::SlurmCairnDagPlan(_))
+        ));
+        state.pending = None;
+
         // Pressing 'L' on an incomplete change DOES arm confirmation.
         state.set_selected(1);
         state.notice = None;
@@ -6983,7 +7276,308 @@ mod tests {
         );
         assert!(matches!(
             state.pending,
-            Some(PendingConfirm::SlurmLaunchCairnDag { dry_run: false, .. })
+            Some(PendingConfirm::SlurmCairnDagLaunch(_))
         ));
+    }
+
+    #[test]
+    fn tui_witnesses_block_all_impossible_mutations_t1_through_t9() {
+        let client = ureq::AgentBuilder::new().build();
+        let press = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+        let valid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // T1 & T2: 'L' and 'D' when cairn_changes is empty MUST refuse (no bypass!).
+        let mut state = rich_test_ui_state();
+        state.view = TuiTab::Cairn;
+        state.cairn_submode = CairnSubMode::Projects;
+        state.extras.cairn_changes.clear();
+        state.set_selected(0);
+        for key in ['L', 'D'] {
+            state.pending = None;
+            state.notice = None;
+            let _ = handle_key(&client, &mut state, press(KeyCode::Char(key)));
+            assert!(
+                state.pending.is_none(),
+                "'{key}' with empty cairn_changes must refuse"
+            );
+            assert!(state.notice.is_some());
+        }
+
+        // T2 & T5: 'D' on cyclic DAG or checkout: None MUST refuse.
+        state.extras.cairn_projects = vec![
+            CairnProjectRow {
+                name: "cyclic".into(),
+                repository: "onixresearch/cyclic".into(),
+                checkout: Some("/srv/cyclic".into()),
+                mode: "dispatchable".into(),
+                open_changes: 2,
+                tasks_done: 0,
+                tasks_total: 2,
+            },
+            CairnProjectRow {
+                name: "no-checkout".into(),
+                repository: "onixresearch/no-checkout".into(),
+                checkout: None,
+                mode: "dispatchable".into(),
+                open_changes: 1,
+                tasks_done: 0,
+                tasks_total: 1,
+            },
+        ];
+        state.extras.cairn_changes = vec![
+            CairnChangeRow {
+                repository: "onixresearch/cyclic".into(),
+                change_id: "cyc-a".into(),
+                stage: "ready".into(),
+                task_done: 0,
+                task_total: 1,
+                depends_on: vec!["cyc-b".into()],
+                summary: String::new(),
+            },
+            CairnChangeRow {
+                repository: "onixresearch/cyclic".into(),
+                change_id: "cyc-b".into(),
+                stage: "ready".into(),
+                task_done: 0,
+                task_total: 1,
+                depends_on: vec!["cyc-a".into()],
+                summary: String::new(),
+            },
+            CairnChangeRow {
+                repository: "onixresearch/no-checkout".into(),
+                change_id: "open-1".into(),
+                stage: "ready".into(),
+                task_done: 0,
+                task_total: 1,
+                depends_on: Vec::new(),
+                summary: String::new(),
+            },
+        ];
+        state.set_selected(0);
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('D')));
+        assert!(state.pending.is_none(), "cyclic DAG must refuse 'D'");
+        state.set_selected(1);
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('D')));
+        assert!(state.pending.is_none(), "checkout: None must refuse 'D'");
+
+        // T3: 'L' when slurm is None, !configured, !enabled, or active_jobs >= max_in_flight MUST refuse.
+        let mut live_state = rich_test_ui_state();
+        live_state.view = TuiTab::Cairn;
+        live_state.cairn_submode = CairnSubMode::Projects;
+        live_state.set_selected(0);
+        for bad_slurm in [
+            None,
+            Some(SlurmStatusRow {
+                configured: false,
+                enabled: false,
+                ..SlurmStatusRow::default()
+            }),
+            Some(SlurmStatusRow {
+                configured: true,
+                enabled: false,
+                default_partition: "batch".into(),
+                allowed_partitions: vec!["batch".into()],
+                ..SlurmStatusRow::default()
+            }),
+            Some(SlurmStatusRow {
+                configured: true,
+                enabled: true,
+                default_partition: "batch".into(),
+                allowed_partitions: vec!["batch".into()],
+                active_jobs: 4,
+                max_in_flight: 4,
+                ..SlurmStatusRow::default()
+            }),
+        ] {
+            live_state.extras.slurm = bad_slurm;
+            live_state.pending = None;
+            let _ = handle_key(&client, &mut live_state, press(KeyCode::Char('L')));
+            assert!(
+                live_state.pending.is_none(),
+                "bad slurm state must refuse live 'L'"
+            );
+        }
+
+        // T4: parse_slurm_status_json MUST NOT add non-allowlisted partitions into allowed_partitions.
+        let parsed_slurm = parse_slurm_status_json(
+            r#"{
+                "configured": true,
+                "enabled": true,
+                "default_partition": "cpu",
+                "allowed_partitions": ["cpu"],
+                "partitions": [
+                    { "name": "cpu", "state": "UP" },
+                    { "name": "secret-gpu", "state": "UP" }
+                ]
+            }"#,
+        );
+        assert!(parsed_slurm.is_some());
+        if let Some(s) = parsed_slurm {
+            assert_eq!(s.allowed_partitions, vec!["cpu".to_owned()]);
+        }
+
+        // T6: 'F' on paused / in-flight / missing-base-sha / empty merge train MUST refuse.
+        let mut mt_state = rich_test_ui_state();
+        mt_state.view = TuiTab::Merge;
+        let queued_entry = MergeQueueEntryRow {
+            state: "QUEUED".into(),
+            position: Some(1),
+            pr_number: 42,
+            author: "alice".into(),
+            fifo_skips: 0,
+            paths_summary: "src/lib.rs".into(),
+        };
+        for bad_mq in [
+            MergeQueueStatusRow {
+                repository: "onixresearch/kiln".into(),
+                target_base_sha: "abc123".into(),
+                paused: true,
+                entries: vec![queued_entry.clone()],
+                ..MergeQueueStatusRow::default()
+            },
+            MergeQueueStatusRow {
+                repository: "onixresearch/kiln".into(),
+                target_base_sha: "abc123".into(),
+                active_batch_summary: Some("batch-1".into()),
+                entries: vec![queued_entry.clone()],
+                ..MergeQueueStatusRow::default()
+            },
+            MergeQueueStatusRow {
+                repository: "onixresearch/kiln".into(),
+                target_base_sha: "none".into(),
+                entries: vec![queued_entry],
+                ..MergeQueueStatusRow::default()
+            },
+            MergeQueueStatusRow {
+                repository: "onixresearch/kiln".into(),
+                target_base_sha: "abc123".into(),
+                entries: Vec::new(),
+                ..MergeQueueStatusRow::default()
+            },
+        ] {
+            mt_state.extras.merge_queue = Some(bad_mq);
+            mt_state.pending = None;
+            let _ = handle_key(&client, &mut mt_state, press(KeyCode::Char('F')));
+            assert!(
+                mt_state.pending.is_none(),
+                "invalid merge train must refuse 'F'"
+            );
+        }
+
+        // T7: 'P' on paused degraded machine or budget-saturated host MUST refuse; invalid label refuses 'd'/'P'.
+        let mut m_state = rich_test_ui_state();
+        m_state.view = TuiTab::Machines;
+        m_state.snapshot.machines = vec![
+            MachineRow {
+                name: "deg-host".into(),
+                health: "available".into(),
+                drift_state: Some("degraded".into()),
+                pause_reason: Some("drift".into()),
+                ..MachineRow::default()
+            },
+            MachineRow {
+                name: "budget-host".into(),
+                health: "available".into(),
+                drift_state: Some("in_sync".into()),
+                pause_reason: None,
+                ..MachineRow::default()
+            },
+            MachineRow {
+                name: "INVALID_HOST".into(),
+                health: "available".into(),
+                ..MachineRow::default()
+            },
+        ];
+        m_state.extras.disruption_budgets = vec![FleetDisruptionBudget {
+            name: "core".into(),
+            hosts: vec!["deg-host".into(), "budget-host".into()],
+            max_unavailable: 1,
+        }];
+        m_state.set_selected(0);
+        let _ = handle_key(&client, &mut m_state, press(KeyCode::Char('P')));
+        assert!(
+            m_state.pending.is_none(),
+            "degraded host must refuse resume 'P'"
+        );
+        m_state.set_selected(1);
+        let _ = handle_key(&client, &mut m_state, press(KeyCode::Char('P')));
+        assert!(
+            m_state.pending.is_none(),
+            "budget-saturated host must refuse pause 'P'"
+        );
+        m_state.set_selected(2);
+        let _ = handle_key(&client, &mut m_state, press(KeyCode::Char('d')));
+        assert!(
+            m_state.pending.is_none(),
+            "invalid label must refuse drain 'd'"
+        );
+
+        // T8: 'R' / 'x' on fence==0, non-BLAKE3 identity, non-open, or expired claim MUST refuse.
+        let mut c_state = rich_test_ui_state();
+        c_state.view = TuiTab::Claims;
+        c_state.snapshot.observed_at_ms = 5_000;
+        c_state.snapshot.claims = vec![
+            ClaimRow {
+                identity: valid_hex.into(),
+                scope: "repo".into(),
+                holder: "a@h".into(),
+                fence: 0,
+                purpose: "p".into(),
+                expires_ms: Some(9_000),
+                state: Some("open".into()),
+            },
+            ClaimRow {
+                identity: "not-hex".into(),
+                scope: "repo".into(),
+                holder: "a@h".into(),
+                fence: 1,
+                purpose: "p".into(),
+                expires_ms: Some(9_000),
+                state: Some("open".into()),
+            },
+            ClaimRow {
+                identity: valid_hex.into(),
+                scope: "repo".into(),
+                holder: "a@h".into(),
+                fence: 2,
+                purpose: "p".into(),
+                expires_ms: Some(9_000),
+                state: Some("released".into()),
+            },
+            ClaimRow {
+                identity: valid_hex.into(),
+                scope: "repo".into(),
+                holder: "a@h".into(),
+                fence: 3,
+                purpose: "p".into(),
+                expires_ms: Some(4_000),
+                state: Some("open".into()),
+            },
+        ];
+        for idx in 0..4 {
+            c_state.set_selected(idx);
+            c_state.pending = None;
+            let _ = handle_key(&client, &mut c_state, press(KeyCode::Char('R')));
+            assert!(c_state.pending.is_none(), "claim[{idx}] must refuse 'R'");
+        }
+        for idx in 0..3 {
+            c_state.set_selected(idx);
+            c_state.pending = None;
+            let _ = handle_key(&client, &mut c_state, press(KeyCode::Char('x')));
+            assert!(c_state.pending.is_none(), "claim[{idx}] must refuse 'x'");
+        }
+
+        // T9: 'p' when dispatch_state is connecting/unknown and 'S' when cairn_projects is empty MUST refuse.
+        let mut d_state = rich_test_ui_state();
+        d_state.snapshot.dispatch_state = "connecting".into();
+        let _ = handle_key(&client, &mut d_state, press(KeyCode::Char('p')));
+        assert!(
+            d_state.pending.is_none(),
+            "'p' on connecting dispatch must refuse"
+        );
+        d_state.view = TuiTab::Cairn;
+        d_state.extras.cairn_projects.clear();
+        let _ = handle_key(&client, &mut d_state, press(KeyCode::Char('S')));
+        assert!(d_state.pending.is_none(), "'S' with 0 projects must refuse");
     }
 }

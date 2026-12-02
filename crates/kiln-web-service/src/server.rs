@@ -2009,6 +2009,7 @@ fn route(
             return render_cockpit_page_with_modules(
                 context,
                 &modules,
+                principal.role == crate::engine::Role::Operator,
                 notice.as_deref(),
                 None,
                 None,
@@ -2316,6 +2317,7 @@ fn route(
                 render_cockpit_page_with_modules(
                     context,
                     &action_modules,
+                    true,
                     None,
                     Some(&payload),
                     Some(&pretty),
@@ -5097,6 +5099,7 @@ fn render_cockpit_page(
     render_cockpit_page_with_modules(
         context,
         &crate::cockpit::CockpitModules::default_enabled(),
+        false,
         notice,
         None,
         egglog_result,
@@ -5140,33 +5143,53 @@ fn fetch_cairn_projects_json(fleet: Option<&crate::fleet::Client>) -> Option<ser
 fn render_cockpit_page_with_modules(
     context: &Context<'_>,
     modules: &crate::cockpit::CockpitModules,
+    can_mutate: bool,
     notice: Option<&str>,
     egglog_payload: Option<&str>,
     egglog_result: Option<&str>,
 ) -> ApiResponse {
     // Fast path: fetch the unified `/v1/snapshot` in ONE round-trip.
     let snapshot = fetch_fleet_json(context.fleet, "/v1/snapshot");
-    let (machines, claims, drift, scheduling, finalizers, snap_work, snap_merge_train, head_rv) =
-        if let Some(snap) = snapshot {
-            let head_rv = snap
-                .get("head_rv")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            (
-                snap.get("machines").cloned(),
-                snap.get("claims").cloned(),
-                snap.get("drift").cloned(),
-                snap.get("scheduling").cloned(),
-                snap.get("finalizers").cloned(),
-                snap.get("work").cloned(),
-                snap.get("merge_train").cloned(),
-                head_rv,
-            )
-        } else {
-            let machines = fetch_fleet_json(context.fleet, "/v1/machines");
-            let claims = fetch_fleet_json(context.fleet, "/v1/claims");
-            (machines, claims, None, None, None, None, None, 0)
-        };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    let (
+        machines,
+        claims,
+        drift,
+        scheduling,
+        finalizers,
+        snap_work,
+        snap_merge_train,
+        head_rv,
+        observed_ms,
+    ) = if let Some(snap) = snapshot {
+        let head_rv = snap
+            .get("head_rv")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let snap_observed_ms = snap
+            .get("observed_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(now_ms);
+        (
+            snap.get("machines").cloned(),
+            snap.get("claims").cloned(),
+            snap.get("drift").cloned(),
+            snap.get("scheduling").cloned(),
+            snap.get("finalizers").cloned(),
+            snap.get("work").cloned(),
+            snap.get("merge_train").cloned(),
+            head_rv,
+            snap_observed_ms,
+        )
+    } else {
+        let machines = fetch_fleet_json(context.fleet, "/v1/machines");
+        let claims = fetch_fleet_json(context.fleet, "/v1/claims");
+        (machines, claims, None, None, None, None, None, 0, now_ms)
+    };
     let dispatch = fetch_fleet_json(context.fleet, "/v1/dispatch/status");
     let slurm = if modules.is_enabled(crate::cockpit::CockpitModule::Slurm)
         || modules.is_enabled(crate::cockpit::CockpitModule::Cairn)
@@ -5202,6 +5225,8 @@ fn render_cockpit_page_with_modules(
         .map_or(0, |engine| engine.code_review_ci().len());
     let data = crate::cockpit::CockpitRenderData {
         service_label: &context.profile.origin,
+        can_mutate,
+        observed_ms,
         machines_json: machines.as_ref(),
         claims_json: claims.as_ref(),
         dispatch_json: dispatch.as_ref(),

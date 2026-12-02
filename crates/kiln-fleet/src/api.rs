@@ -7441,26 +7441,59 @@ impl Service {
                 ),
             ));
         }
-        let detail =
-            get_detail(&project, &validation.change_id, false).map_err(cairn_error_response)?;
+        let caller_display = principal.display_name();
+        let auth_ctx = kiln_fleet_core::action_witnesses::CallerAuthContext {
+            connected: true,
+            role: principal.role,
+            is_peer_operator: principal.is_admin() && principal.token_id.is_none(),
+            principal: caller_display.as_str(),
+            machine: principal.machine.as_str(),
+            allowed_repos: principal.allowed_repos.as_slice(),
+        };
+        let witness = kiln_fleet_core::action_witnesses::prove_cairn_promote(
+            &auth_ctx,
+            &kiln_fleet_core::action_witnesses::CairnPromoteInput {
+                repository: project.repository.as_str(),
+                change_id: validation.change_id.as_str(),
+                project_has_checkout: project.checkout.is_some(),
+                is_dispatchable: project.mode == ProjectMode::Dispatchable,
+                archived: false,
+                validation_passed: validation.passed,
+                task_done: validation.task_done,
+                task_total: validation.task_total,
+                priority: parsed.priority.as_u16(),
+                budget_attempts: parsed.budget_attempts.get(),
+            },
+        )
+        .map_err(|block| match block {
+            kiln_fleet_core::action_witnesses::ActionBlock::CairnTasksAlreadyCompleted => {
+                Response::error(
+                    409,
+                    block.error_code(),
+                    format!(
+                        "cairn change `{}` already has all {}/{} tasks complete — archive instead",
+                        validation.change_id, validation.task_done, validation.task_total
+                    ),
+                )
+            }
+            other => Response::error(other.http_status(), other.error_code(), other.reason()),
+        })?;
+        let verified_promote = witness.into_inner();
+        let detail = get_detail(&project, verified_promote.change_id.as_str(), false)
+            .map_err(cairn_error_response)?;
         let summary = extract_summary(&detail.proposal, &detail.change_id);
-        let priority = u8::try_from(parsed.priority.as_u16()).map_err(|_| {
-            Response::error(
-                400,
-                "work_priority_invalid",
-                "priority must be between 1 and 255",
-            )
-        })?;
-        let budget_attempts = u8::try_from(parsed.budget_attempts.get()).map_err(|_| {
-            Response::error(
-                400,
-                "work_budget_invalid",
-                format!(
-                    "budget_attempts must be between 1 and {}",
-                    kiln_impl_core::MAX_ATTEMPTS_BOUND
-                ),
-            )
-        })?;
+        let priority = verified_promote.priority.get();
+        let budget_attempts =
+            u8::try_from(verified_promote.budget_attempts.get()).map_err(|_| {
+                Response::error(
+                    400,
+                    "work_budget_invalid",
+                    format!(
+                        "budget_attempts must be between 1 and {}",
+                        kiln_impl_core::MAX_ATTEMPTS_BOUND
+                    ),
+                )
+            })?;
         let actor = principal.display_name();
         let mut implementer = self.open("POST /v1/cairn/promote")?;
         let (work_id, _decision, work) = promote_cairn_change_work(

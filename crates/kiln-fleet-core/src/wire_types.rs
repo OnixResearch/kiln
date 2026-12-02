@@ -1272,6 +1272,12 @@ pub struct CairnChangeSummaryDto {
     #[serde(default)]
     pub task_total: u32,
     #[serde(default)]
+    pub tasks_complete: bool,
+    #[serde(default)]
+    pub launchable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_block_reason: Option<String>,
+    #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]
     pub summary: String,
@@ -1295,6 +1301,8 @@ pub struct CairnChangeDetailDto {
     pub stage: CairnStage,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub tasks_complete: bool,
     #[serde(default)]
     pub proposal: String,
     #[serde(default)]
@@ -1324,6 +1332,8 @@ pub struct CairnValidationResultDto {
     pub task_done: u32,
     #[serde(default)]
     pub task_total: u32,
+    #[serde(default)]
+    pub tasks_complete: bool,
 }
 
 /// Request payload for `POST /v1/cairn/create`.

@@ -448,8 +448,19 @@ command -v {kind} >/dev/null 2>&1 || {{ printf 'kiln-slurm: agent CLI %s not fou
 }
 
 /// Pure eligibility predicate for Cairn auto-import into the work ledger.
+///
+/// Rejects archived changes, proposal-only drafts, and changes whose task
+/// checklist is already 100% complete (`cairn_change_tasks_complete`).
 #[must_use]
-pub const fn is_cairn_change_eligible(stage: CairnStage, include_incomplete: bool) -> bool {
+pub const fn is_cairn_change_eligible(
+    stage: CairnStage,
+    task_done: u32,
+    task_total: u32,
+    include_incomplete: bool,
+) -> bool {
+    if kiln_fleet_core::cairn_dag::cairn_change_tasks_complete(task_done, task_total) {
+        return false;
+    }
     match stage {
         CairnStage::Ready => true,
         CairnStage::Tasks | CairnStage::Design => include_incomplete,
@@ -771,6 +782,7 @@ pub fn build_promoted_cairn_work(
 ///
 /// # Errors
 /// Returns [`CairnDagError`] if actor enrollment, work construction, or ledger admission fails.
+#[allow(clippy::too_many_arguments)]
 pub fn promote_cairn_change_work(
     project: &ProjectRecord,
     change_id: &str,
@@ -966,7 +978,14 @@ pub fn sync_project_cairns(
     let checkout_head = resolve_checkout_git_head(checkout);
 
     for change in &changes {
-        if change.archived || !is_cairn_change_eligible(change.stage, include_incomplete) {
+        if change.archived
+            || !is_cairn_change_eligible(
+                change.stage,
+                change.task_done,
+                change.task_total,
+                include_incomplete,
+            )
+        {
             summary.skipped.push(change.change_id.clone());
             continue;
         }
@@ -1485,6 +1504,9 @@ mod tests {
             has_tasks: matches!(stage, CairnStage::Tasks | CairnStage::Ready),
             task_done: 0,
             task_total: if stage == CairnStage::Ready { 2 } else { 0 },
+            tasks_complete: false,
+            launchable: !archived,
+            launch_block_reason: archived.then(|| "archived".to_owned()),
             depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
             summary: format!("Summary for {id}"),
             updated_ms: 1_000,
@@ -2058,8 +2080,11 @@ mod tests {
                     .all(|a| a.len() <= crate::slurm::MAX_SLURM_ARG_BYTES),
                 "command arg exceeds MAX_SLURM_ARG_BYTES"
             );
-            let out = Command::new(&argv[0])
-                .args(&argv[1..])
+            let (prog, rest) = argv
+                .split_first()
+                .unwrap_or_else(|| unreachable!("empty argv"));
+            let out = Command::new(prog)
+                .args(rest)
                 .env_clear()
                 .env("HOME", &fake_home)
                 .env("ONIX_WORKTREE_ROOT", &wt_root)
@@ -2098,8 +2123,11 @@ mod tests {
         let missing = dir.path().join("does-not-exist");
         let argv = build_cairn_agent_command("omp", "onixresearch/kiln", "test-change", &missing)
             .unwrap_or_else(|e| unreachable!("{e:?}"));
-        let out = Command::new(&argv[0])
-            .args(&argv[1..])
+        let (prog, rest) = argv
+            .split_first()
+            .unwrap_or_else(|| unreachable!("empty argv"));
+        let out = Command::new(prog)
+            .args(rest)
             .env_clear()
             .env("HOME", &fake_home)
             .env("ONIX_WORKTREE_ROOT", dir.path().join("wt-missing"))
@@ -2244,9 +2272,12 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(current.len(), 1);
-        assert_eq!(current[0].revision, 2);
+        let first = current
+            .first()
+            .unwrap_or_else(|| unreachable!("expected 1 current item"));
+        assert_eq!(first.revision, 2);
         assert_eq!(
-            crate::dispatch::git_base(&current[0]).as_deref(),
+            crate::dispatch::git_base(first).as_deref(),
             Some(expected_head.as_str())
         );
 

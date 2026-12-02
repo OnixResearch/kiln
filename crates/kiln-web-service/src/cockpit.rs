@@ -7,8 +7,23 @@
 //! pure HTML5 `<form>` operator controls (zero inline JavaScript, strict CSP
 //! compliant), and backed by `kiln-ui-core::safety`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use kiln_core::fleet::action_witnesses::{
+    ActionBlock, CallerAuthContext, SlurmCairnDagInput, SlurmReadiness, VerifiedClaimRelease,
+    VerifiedClaimRenew, VerifiedDispatchToggle, VerifiedFinalizerForceClear, VerifiedMachineDrain,
+    VerifiedMachinePause, VerifiedMachineResume, VerifiedMergeTrainDequeue,
+    VerifiedMergeTrainFlush, VerifiedMergeTrainPause, VerifiedMergeTrainReorder,
+    VerifiedMergeTrainResume, VerifiedOperatorCapability, VerifiedProjectsSyncCairns,
+    VerifiedSlurmCairnDagLaunch, prove_claim_release, prove_claim_renew, prove_dispatch_toggle,
+    prove_finalizer_force_clear, prove_machine_drain, prove_machine_pause, prove_machine_resume,
+    prove_merge_train_dequeue, prove_merge_train_flush, prove_merge_train_pause,
+    prove_merge_train_reorder, prove_merge_train_resume, prove_operator_capability,
+    prove_projects_sync_cairns, prove_slurm_cairn_dag_launch,
+};
+use kiln_core::fleet::cairn_dag::CairnLaunchCandidate;
+use kiln_core::fleet::scheduling::FleetDisruptionBudget;
+use kiln_core::fleet::wire_types::{CairnChangeId, HexIdentity, MachineLabel};
 use kiln_ui_core::safety::{CONTROL_FRESHNESS_MS, RunOutcome, Verb, check_run_verb};
 use serde::Deserialize;
 use serde_json::Value;
@@ -51,8 +66,6 @@ const MAX_DISPLAYED_MERGE_QUEUE_PATHS_PER_ROW: usize = 2;
 const MAX_DISPLAYED_MERGE_QUEUE_CONFLICTS_PER_EVENT: usize = 3;
 const MAX_MERGE_TRAIN_REASON_BYTES: usize = 256;
 const MAX_SLURM_PARTITION_BYTES: usize = 64;
-const MAX_CHANGE_ID_BYTES: usize = 128;
-const MAX_CLAIM_IDENTITY_BYTES: usize = 128;
 const MAX_DISPLAYED_SHA_CHARS: usize = 12;
 
 /// Same-origin CSS served at `/cockpit.css` under `style-src 'self'` after `/identity.css`.
@@ -610,6 +623,9 @@ pub fn parse_action(body: &[u8]) -> Result<CockpitAction, &'static str> {
             if payload.trim().is_empty() {
                 return Err("empty_egglog_payload");
             }
+            if payload.len() > crate::egglog_verify::MAX_BODY_BYTES {
+                return Err("egglog_payload_too_large");
+            }
             Ok(CockpitAction::EgglogVerify { payload })
         }
         _ => Err("unknown_action"),
@@ -617,11 +633,7 @@ pub fn parse_action(body: &[u8]) -> Result<CockpitAction, &'static str> {
 }
 
 fn valid_claim_identity(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_CLAIM_IDENTITY_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    HexIdentity::parse(value).is_ok()
 }
 
 fn parse_claim_identity(raw: Option<&str>) -> Result<String, &'static str> {
@@ -651,19 +663,9 @@ fn parse_optional_change_id(raw: Option<&str>) -> Result<Option<String>, &'stati
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.len() > MAX_CHANGE_ID_BYTES
-        || trimmed.contains("..")
-        || !trimmed
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        || !trimmed
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return Err("invalid_root_change_id");
-    }
-    Ok(Some(trimmed.to_owned()))
+    CairnChangeId::parse(trimmed)
+        .map(|cid| Some(cid.into_inner()))
+        .map_err(|_| "invalid_root_change_id")
 }
 
 fn parse_positive_pr_number(raw: Option<&str>) -> Result<u64, &'static str> {
@@ -940,6 +942,8 @@ pub fn render_html_with_control_plane(
 #[derive(Debug, Default)]
 pub struct CockpitRenderData<'a> {
     pub service_label: &'a str,
+    pub can_mutate: bool,
+    pub observed_ms: u64,
     pub machines_json: Option<&'a Value>,
     pub claims_json: Option<&'a Value>,
     pub dispatch_json: Option<&'a Value>,
@@ -981,6 +985,8 @@ pub fn render_html_with_modules(
 ) -> ApiResponse {
     let data = CockpitRenderData {
         service_label,
+        can_mutate: true,
+        observed_ms: 0,
         machines_json,
         claims_json,
         dispatch_json,
@@ -1050,6 +1056,9 @@ pub fn render_html_full(data: &CockpitRenderData<'_>, modules: &CockpitModules) 
                 .filter(|c| !c.get("archived").and_then(Value::as_bool).unwrap_or(false))
                 .count()
         });
+    let op_cap = prove_operator_capability(data.can_mutate, true).ok();
+    let web_auth = CallerAuthContext::peer_operator("web-operator", "web-service");
+
     let dispatch_state = data
         .dispatch_json
         .and_then(|v| v.get("state"))
@@ -1064,14 +1073,13 @@ pub fn render_html_full(data: &CockpitRenderData<'_>, modules: &CockpitModules) 
     } else {
         "pill"
     };
-    let (dispatch_action, dispatch_btn_label) = if dispatch_paused {
-        ("dispatch_resume", "Resume Dispatch")
-    } else {
-        ("dispatch_pause", "Pause Dispatch")
+    let dispatch_form = match op_cap.as_ref() {
+        Some(cap) => match prove_dispatch_toggle(&web_auth, dispatch_state, !dispatch_paused) {
+            Ok(witness) => render_dispatch_toggle_form(cap, &witness, &hidden_modules_input),
+            Err(block) => render_action_block_badge(&block),
+        },
+        None => String::new(),
     };
-    let dispatch_form = format!(
-        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"{dispatch_action}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">{dispatch_btn_label}</button></form>"
-    );
 
     let module_bar_html = render_module_bar(&effective_modules);
 
@@ -1086,11 +1094,13 @@ pub fn render_html_full(data: &CockpitRenderData<'_>, modules: &CockpitModules) 
         })
         .unwrap_or_default();
 
+    let slurm_readiness = extract_slurm_readiness(data.slurm_json);
     let slurm_partitions = extract_slurm_partition_names(data.slurm_json);
 
     let mut sections_html = String::new();
     if effective_modules.is_enabled(CockpitModule::Machines) {
         sections_html.push_str(&render_machines_section(
+            op_cap.as_ref(),
             machines,
             data.drift_json,
             data.scheduling_json,
@@ -1104,7 +1114,9 @@ pub fn render_html_full(data: &CockpitRenderData<'_>, modules: &CockpitModules) 
     }
     if effective_modules.is_enabled(CockpitModule::Cairn) {
         sections_html.push_str(&render_cairn_section_with_options(
+            op_cap.as_ref(),
             data.cairn_json,
+            slurm_readiness.as_ref(),
             &slurm_partitions,
             &hidden_modules_input,
         ));
@@ -1116,6 +1128,7 @@ pub fn render_html_full(data: &CockpitRenderData<'_>, modules: &CockpitModules) 
     }
     if effective_modules.is_enabled(CockpitModule::MergeQueue) {
         sections_html.push_str(&render_merge_queue_section_with_hidden(
+            op_cap.as_ref(),
             data.merge_train_json,
             &hidden_modules_input,
         ));
@@ -1123,17 +1136,24 @@ pub fn render_html_full(data: &CockpitRenderData<'_>, modules: &CockpitModules) 
     }
     if effective_modules.is_enabled(CockpitModule::Finalizers) {
         sections_html.push_str(&render_finalizers_section(
+            op_cap.as_ref(),
             data.finalizers_json,
             &hidden_modules_input,
         ));
         sections_html.push('\n');
     }
     if effective_modules.is_enabled(CockpitModule::Claims) {
-        sections_html.push_str(&render_claims_section(claims, &hidden_modules_input));
+        sections_html.push_str(&render_claims_section(
+            op_cap.as_ref(),
+            claims,
+            data.observed_ms,
+            &hidden_modules_input,
+        ));
         sections_html.push('\n');
     }
     if effective_modules.is_enabled(CockpitModule::Egglog) {
         sections_html.push_str(&render_egglog_section(
+            op_cap.as_ref(),
             data.egglog_payload,
             data.egglog_result,
             &hidden_modules_input,
@@ -1176,6 +1196,216 @@ pub fn render_html_full(data: &CockpitRenderData<'_>, modules: &CockpitModules) 
     }
 }
 
+fn render_action_block_badge(block: &ActionBlock) -> String {
+    let cls = match block {
+        ActionBlock::CairnDag(
+            kiln_core::fleet::cairn_dag::CairnDagLaunchability::AllTasksCompleted { .. },
+        )
+        | ActionBlock::CairnTasksAlreadyCompleted => "pill ok",
+        ActionBlock::MachineDegradedCannotResume
+        | ActionBlock::CairnDag(
+            kiln_core::fleet::cairn_dag::CairnDagLaunchability::DependencyCycle,
+        )
+        | ActionBlock::CairnDependencyCycle => "pill danger",
+        _ => "pill warn",
+    };
+    format!(
+        "<span class=\"{cls}\" title=\"{}\">{}</span>",
+        escape_html(&block.reason()),
+        escape_html(block.badge_label()),
+    )
+}
+
+fn render_dispatch_toggle_form(
+    _cap: &VerifiedOperatorCapability,
+    witness: &VerifiedDispatchToggle,
+    hidden_modules_input: &str,
+) -> String {
+    let (action, label) = if witness.as_inner().pause {
+        ("dispatch_pause", "Pause Dispatch")
+    } else {
+        ("dispatch_resume", "Resume Dispatch")
+    };
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"{action}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">{label}</button></form>"
+    )
+}
+
+fn render_machine_pause_form(
+    _cap: &VerifiedOperatorCapability,
+    witness: &VerifiedMachinePause,
+    hidden_modules_input: &str,
+) -> String {
+    let escaped_name = escape_html(witness.as_inner().machine.as_str());
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"pause\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"pause\" value=\"true\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Pause</button></form>"
+    )
+}
+
+fn render_machine_resume_form(
+    _cap: &VerifiedOperatorCapability,
+    witness: &VerifiedMachineResume,
+    hidden_modules_input: &str,
+) -> String {
+    let escaped_name = escape_html(witness.as_inner().machine.as_str());
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"pause\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"pause\" value=\"false\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Resume</button></form>"
+    )
+}
+
+fn render_machine_drain_form(
+    _cap: &VerifiedOperatorCapability,
+    witness: &VerifiedMachineDrain,
+    hidden_modules_input: &str,
+) -> String {
+    let inner = witness.as_inner();
+    let escaped_name = escape_html(inner.machine.as_str());
+    let next_drain = if inner.draining { "true" } else { "false" };
+    let drain_label = if inner.draining { "Drain" } else { "Undrain" };
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">{drain_label}</button></form>"
+    )
+}
+
+fn render_cairn_sync_all_form(
+    _cap: &VerifiedOperatorCapability,
+    _witness: &VerifiedProjectsSyncCairns,
+    hidden_modules_input: &str,
+) -> String {
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"cairn_sync_all\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Sync All Enrolled Cairns</button></form>"
+    )
+}
+
+fn render_slurm_cairn_dag_form(
+    _cap: &VerifiedOperatorCapability,
+    witness: &VerifiedSlurmCairnDagLaunch,
+    partition_select: &str,
+    hidden_modules_input: &str,
+    compact: bool,
+) -> String {
+    let inner = witness.as_inner();
+    let escaped_repo = escape_html(inner.repository.as_str());
+    if let Some(root) = &inner.root_change_id {
+        let escaped_cid = escape_html(root.as_str());
+        let (btn_cls, dry_label, btn_label) = if compact {
+            ("btn btn-sm", "dry", "Launch")
+        } else {
+            ("btn", "dry_run", "Launch Slurm DAG")
+        };
+        format!(
+            "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{escaped_repo}\"><input type=\"hidden\" name=\"root_change_id\" value=\"{escaped_cid}\">{hidden_modules_input}<select name=\"agent_kind\" aria-label=\"Agent kind for {escaped_cid}\" class=\"field\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select>{partition_select}<label class=\"check-label\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">{dry_label}</label><button class=\"{btn_cls}\" type=\"submit\">{btn_label}</button></form>"
+        )
+    } else {
+        format!(
+            "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{escaped_repo}\">{hidden_modules_input}<select name=\"agent_kind\" aria-label=\"Agent kind\" class=\"field\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select>{partition_select}<label class=\"check-label\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">dry_run</label><button class=\"btn\" type=\"submit\">Launch Slurm DAG</button></form>"
+        )
+    }
+}
+
+fn render_merge_train_pause_form(
+    _cap: &VerifiedOperatorCapability,
+    _witness: &VerifiedMergeTrainPause,
+    hidden_modules_input: &str,
+) -> String {
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_pause\">{hidden_modules_input}<input type=\"text\" name=\"reason\" placeholder=\"pause reason\" class=\"field\"><button class=\"btn\" type=\"submit\">Pause Queue</button></form>"
+    )
+}
+
+fn render_merge_train_resume_form(
+    _cap: &VerifiedOperatorCapability,
+    _witness: &VerifiedMergeTrainResume,
+    hidden_modules_input: &str,
+) -> String {
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_resume\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Resume Queue</button></form>"
+    )
+}
+
+fn render_merge_train_flush_form(
+    _cap: &VerifiedOperatorCapability,
+    _witness: &VerifiedMergeTrainFlush,
+    hidden_modules_input: &str,
+) -> String {
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_flush\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Flush Batch</button></form>"
+    )
+}
+
+fn render_merge_train_move_top_form(
+    _cap: &VerifiedOperatorCapability,
+    witness: &VerifiedMergeTrainReorder,
+    hidden_modules_input: &str,
+) -> String {
+    let pr = witness.as_inner().pr_number;
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_move_top\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Move Top</button></form>"
+    )
+}
+
+fn render_merge_train_dequeue_form(
+    _cap: &VerifiedOperatorCapability,
+    witness: &VerifiedMergeTrainDequeue,
+    hidden_modules_input: &str,
+) -> String {
+    let pr = witness.as_inner().pr_number;
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Dequeue</button></form>"
+    )
+}
+
+fn render_finalizer_force_clear_form(
+    _cap: &VerifiedOperatorCapability,
+    witness: &VerifiedFinalizerForceClear,
+    raw_key: &str,
+    hidden_modules_input: &str,
+) -> String {
+    let escaped_attempt = escape_html(&witness.as_inner().attempt_id);
+    let ek = escape_html(raw_key);
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"finalizer_force_clear\"><input type=\"hidden\" name=\"attempt\" value=\"{escaped_attempt}\"><input type=\"hidden\" name=\"key\" value=\"{ek}\">{hidden_modules_input}<input type=\"text\" name=\"reason\" placeholder=\"operator reason\" class=\"field\" required><button class=\"btn\" type=\"submit\">Force Clear {ek}</button></form>"
+    )
+}
+
+fn render_claim_renew_form(
+    _cap: &VerifiedOperatorCapability,
+    witness: &VerifiedClaimRenew,
+    hidden_modules_input: &str,
+) -> String {
+    let inner = witness.as_inner();
+    let eid = escape_html(inner.identity.as_str());
+    let fence = inner.fence;
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"claim_renew\"><input type=\"hidden\" name=\"identity\" value=\"{eid}\"><input type=\"hidden\" name=\"fence\" value=\"{fence}\">{hidden_modules_input}<button class=\"btn btn-sm\" type=\"submit\">Renew +30m</button></form>"
+    )
+}
+
+fn render_claim_release_form(
+    _cap: &VerifiedOperatorCapability,
+    witness: &VerifiedClaimRelease,
+    hidden_modules_input: &str,
+) -> String {
+    let inner = witness.as_inner();
+    let eid = escape_html(inner.identity.as_str());
+    let fence = inner.fence;
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"claim_release\"><input type=\"hidden\" name=\"identity\" value=\"{eid}\"><input type=\"hidden\" name=\"fence\" value=\"{fence}\">{hidden_modules_input}<button class=\"btn btn-sm\" type=\"submit\">Release</button></form>"
+    )
+}
+
+fn render_egglog_verify_form(
+    _cap: &VerifiedOperatorCapability,
+    payload_value: &str,
+    hidden_modules_input: &str,
+) -> String {
+    let max_bytes = crate::egglog_verify::MAX_BODY_BYTES;
+    format!(
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"proof-form\"><input type=\"hidden\" name=\"action\" value=\"egglog_verify\">{hidden_modules_input}<textarea class=\"proof-in\" name=\"payload\" maxlength=\"{max_bytes}\">{}</textarea><div><button class=\"btn\" type=\"submit\">Run Formal Proof</button></div></form>",
+        escape_html(payload_value),
+    )
+}
+
 fn extract_slurm_partition_names(slurm_json: Option<&Value>) -> Vec<String> {
     let Some(slurm) = slurm_json.and_then(Value::as_object) else {
         return Vec::new();
@@ -1194,20 +1424,115 @@ fn extract_slurm_partition_names(slurm_json: Option<&Value>) -> Vec<String> {
             }
         }
     }
-    if let Some(parts) = slurm.get("partitions").and_then(Value::as_array) {
-        for part in parts.iter().take(MAX_DISPLAYED_SLURM_PARTITIONS) {
-            if let Some(name) = part.get("name").and_then(Value::as_str)
-                && parse_optional_slurm_partition(Some(name))
-                    .ok()
-                    .flatten()
-                    .is_some()
-                && !out.iter().any(|existing: &String| existing == name)
-            {
-                out.push(name.to_owned());
+    out
+}
+
+fn extract_slurm_readiness(slurm_json: Option<&Value>) -> Option<SlurmReadiness> {
+    let slurm = slurm_json?.as_object()?;
+    let configured = slurm
+        .get("configured")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let enabled = slurm
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let active_jobs = slurm
+        .get("active_jobs")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or_else(|| {
+            slurm
+                .get("jobs")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        });
+    let max_in_flight = slurm
+        .get("max_in_flight")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let allowed_partitions = extract_slurm_partition_names(slurm_json);
+    let default_partition = slurm
+        .get("default_partition")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| allowed_partitions.first().cloned())
+        .unwrap_or_default();
+    let max_cpus = slurm
+        .get("max_cpus")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let max_gpus = slurm
+        .get("max_gpus")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let max_memory_mb = slurm
+        .get("max_memory_mb")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let max_time_limit_minutes = slurm
+        .get("max_time_limit_minutes")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    Some(SlurmReadiness {
+        configured,
+        enabled,
+        active_jobs,
+        max_in_flight,
+        default_partition,
+        allowed_partitions,
+        max_cpus,
+        max_gpus,
+        max_memory_mb,
+        max_time_limit_minutes,
+    })
+}
+
+fn extract_disruption_context(
+    machines: Option<&[Value]>,
+    scheduling_json: Option<&Value>,
+) -> (Vec<FleetDisruptionBudget>, BTreeSet<String>) {
+    let budgets: Vec<FleetDisruptionBudget> = scheduling_json
+        .and_then(|s| s.get("disruption_budgets"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    serde_json::from_value::<FleetDisruptionBudget>(item.clone()).ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut unavailable = BTreeSet::new();
+    if let Some(pauses) = scheduling_json
+        .and_then(|s| s.get("pauses"))
+        .and_then(Value::as_object)
+    {
+        for (host, val) in pauses {
+            if val.get("Paused").is_some() {
+                unavailable.insert(host.clone());
             }
         }
     }
-    out
+    if let Some(rows) = machines {
+        for m in rows {
+            let Some(name) = m.get("machine").and_then(Value::as_str) else {
+                continue;
+            };
+            let draining = m.get("draining").and_then(Value::as_bool).unwrap_or(false);
+            let health = m.get("health").and_then(Value::as_str).unwrap_or("unknown");
+            let paused = m.pointer("/pause/Paused").is_some();
+            if paused || draining || health != "available" {
+                unavailable.insert(name.to_owned());
+            }
+        }
+    }
+    (budgets, unavailable)
 }
 
 fn render_module_bar(modules: &CockpitModules) -> String {
@@ -1234,11 +1559,14 @@ fn render_module_bar(modules: &CockpitModules) -> String {
 }
 
 fn render_machines_section(
+    op_cap: Option<&VerifiedOperatorCapability>,
     machines: Option<&[Value]>,
     drift_json: Option<&Value>,
     scheduling_json: Option<&Value>,
     hidden_modules_input: &str,
 ) -> String {
+    let web_auth = CallerAuthContext::peer_operator("web-operator", "web-service");
+    let (budgets, unavailable_hosts) = extract_disruption_context(machines, scheduling_json);
     let mut machines_html = String::new();
     if let Some(rows) = machines {
         for m in rows {
@@ -1377,15 +1705,27 @@ fn render_machines_section(
                     out
                 })
                 .unwrap_or_default();
-            let next_drain = if draining { "false" } else { "true" };
-            let drain_label = if draining { "Undrain" } else { "Drain" };
-            let next_pause = if paused { "false" } else { "true" };
-            let pause_label = if paused { "Resume" } else { "Pause" };
             let escaped_name = escape_html(name);
-            let control_forms = if valid_machine_label(name) {
-                format!(
-                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"pause\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"pause\" value=\"{next_pause}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">{pause_label}</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">{drain_label}</button></form>"
-                )
+            let is_degraded = drift_state == Some("degraded");
+            let control_forms = if let Some(cap) = op_cap {
+                let pause_or_resume_html = if paused {
+                    match prove_machine_resume(&web_auth, name, is_degraded) {
+                        Ok(w) => render_machine_resume_form(cap, &w, hidden_modules_input),
+                        Err(ActionBlock::InvalidMachineLabel) => String::new(),
+                        Err(block) => render_action_block_badge(&block),
+                    }
+                } else {
+                    match prove_machine_pause(&web_auth, name, &budgets, &unavailable_hosts) {
+                        Ok(w) => render_machine_pause_form(cap, &w, hidden_modules_input),
+                        Err(ActionBlock::InvalidMachineLabel) => String::new(),
+                        Err(block) => render_action_block_badge(&block),
+                    }
+                };
+                let drain_html = match prove_machine_drain(&web_auth, name, !draining) {
+                    Ok(w) => render_machine_drain_form(cap, &w, hidden_modules_input),
+                    Err(_) => String::new(),
+                };
+                format!("{pause_or_resume_html}{drain_html}")
             } else {
                 String::new()
             };
@@ -1559,7 +1899,8 @@ pub fn render_slurm_section(slurm_json: Option<&Value>) -> String {
 /// inline JS).
 #[must_use]
 pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
-    render_cairn_section_with_options(cairn_json, &[], "")
+    let op_cap = prove_operator_capability(true, true).ok();
+    render_cairn_section_with_options(op_cap.as_ref(), cairn_json, None, &[], "")
 }
 
 fn render_partition_select(slurm_partitions: &[String]) -> String {
@@ -1576,11 +1917,45 @@ fn render_partition_select(slurm_partitions: &[String]) -> String {
     )
 }
 
+fn build_cairn_candidates(
+    all_changes: Option<&[Value]>,
+) -> Vec<(String, String, bool, u32, u32, Vec<String>)> {
+    let Some(changes) = all_changes else {
+        return Vec::new();
+    };
+    changes
+        .iter()
+        .filter_map(|c| {
+            let repo = c.get("repository").and_then(Value::as_str)?;
+            let cid = c.get("change_id").and_then(Value::as_str)?;
+            let archived = c.get("archived").and_then(Value::as_bool).unwrap_or(false);
+            let done = u32::try_from(c.get("task_done").and_then(Value::as_u64).unwrap_or(0))
+                .unwrap_or(u32::MAX);
+            let total = u32::try_from(c.get("task_total").and_then(Value::as_u64).unwrap_or(0))
+                .unwrap_or(u32::MAX);
+            let deps: Vec<String> = c
+                .get("depends_on")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((repo.to_owned(), cid.to_owned(), archived, done, total, deps))
+        })
+        .collect()
+}
+
 fn render_cairn_section_with_options(
+    op_cap: Option<&VerifiedOperatorCapability>,
     cairn_json: Option<&Value>,
+    slurm_readiness: Option<&SlurmReadiness>,
     slurm_partitions: &[String],
     hidden_modules_input: &str,
 ) -> String {
+    let web_auth = CallerAuthContext::peer_operator("web-operator", "web-service");
     let projects: Option<&[Value]> = cairn_json.and_then(|v| {
         v.get("projects")
             .and_then(Value::as_array)
@@ -1592,9 +1967,15 @@ fn render_cairn_section_with_options(
         .and_then(Value::as_array)
         .map(Vec::as_slice);
 
-    let sync_all_form = format!(
-        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"cairn_sync_all\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Sync All Enrolled Cairns</button></form>"
-    );
+    let enrolled_count = projects.map_or(0, <[Value]>::len);
+    let sync_all_form = match op_cap {
+        Some(cap) => match prove_projects_sync_cairns(&web_auth, enrolled_count, None) {
+            Ok(w) => render_cairn_sync_all_form(cap, &w, hidden_modules_input),
+            Err(ActionBlock::NoEnrolledProjects) => String::new(),
+            Err(block) => render_action_block_badge(&block),
+        },
+        None => String::new(),
+    };
 
     let Some(rows) = projects.filter(|arr| !arr.is_empty()) else {
         let empty_msg = if cairn_json.is_some() {
@@ -1619,6 +2000,20 @@ fn render_cairn_section_with_options(
         String::new()
     };
     let partition_select = render_partition_select(slurm_partitions);
+    let owned_candidates = build_cairn_candidates(changes);
+    let candidates: Vec<CairnLaunchCandidate<'_>> = owned_candidates
+        .iter()
+        .map(
+            |(repo, cid, archived, done, total, deps)| CairnLaunchCandidate {
+                repository: repo.as_str(),
+                change_id: cid.as_str(),
+                archived: *archived,
+                task_done: *done,
+                task_total: *total,
+                depends_on: deps.as_slice(),
+            },
+        )
+        .collect();
 
     let mut projects_html = String::new();
     for proj in rows.iter().take(MAX_DISPLAYED_CAIRN_PROJECTS) {
@@ -1627,6 +2022,10 @@ fn render_cairn_section_with_options(
             .or_else(|| proj.get("repo"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        let project_has_checkout = proj
+            .get("checkout")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
         let name = proj
             .get("project")
             .or_else(|| proj.get("name"))
@@ -1676,39 +2075,48 @@ fn render_cairn_section_with_options(
             String::new()
         };
 
-        let escaped_repo = escape_html(repository);
-        let project_launchability = evaluate_json_cairn_launchability(changes, repository, None);
         let launch_form = if kiln_core::fleet::wire_types::RepoSlug::parse(repository).is_err() {
             String::new()
         } else if open_changes == 0 {
             "<span class=\"muted mono\">No open Cairn changes to launch.</span>".to_owned()
-        } else if let Some(verdict) = project_launchability
-            && !verdict.is_launchable()
-        {
-            let badge_cls = match verdict {
-                kiln_core::fleet::cairn_dag::CairnDagLaunchability::AllTasksCompleted {
-                    ..
-                } => "pill ok",
-                kiln_core::fleet::cairn_dag::CairnDagLaunchability::DependencyCycle => {
-                    "pill danger"
-                }
-                _ => "pill warn",
+        } else if let Some(cap) = op_cap {
+            let dag_input = SlurmCairnDagInput {
+                candidates: &candidates,
+                repository,
+                root_change_id: None,
+                project_has_checkout,
+                agent_kind: Some("omp"),
+                partition: None,
+                cpus: None,
+                memory_mb: None,
+                time_limit_minutes: None,
+                slurm: slurm_readiness,
             };
-            let reason = verdict.block_reason().unwrap_or("Not launchable.");
-            format!(
-                "<span class=\"{badge_cls}\">{}</span> <span class=\"muted mono\">{}</span>",
-                escape_html(verdict.badge_label()),
-                escape_html(reason),
-            )
+            match prove_slurm_cairn_dag_launch(&web_auth, &dag_input) {
+                Ok(witness) => render_slurm_cairn_dag_form(
+                    cap,
+                    &witness,
+                    &partition_select,
+                    hidden_modules_input,
+                    false,
+                ),
+                Err(block) => format!(
+                    "{} <span class=\"muted mono\">{}</span>",
+                    render_action_block_badge(&block),
+                    escape_html(&block.reason()),
+                ),
+            }
         } else {
-            format!(
-                "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{escaped_repo}\">{hidden_modules_input}<select name=\"agent_kind\" aria-label=\"Agent kind\" class=\"field\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select>{partition_select}<label class=\"check-label\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">dry_run</label><button class=\"btn\" type=\"submit\">Launch Slurm DAG</button></form>"
-            )
+            String::new()
         };
 
         let changes_details_html = render_project_cairn_changes_details(
+            op_cap,
             repository,
+            project_has_checkout,
             changes,
+            &candidates,
+            slurm_readiness,
             &partition_select,
             hidden_modules_input,
         );
@@ -1731,63 +2139,18 @@ fn render_cairn_section_with_options(
     )
 }
 
-fn evaluate_json_cairn_launchability(
-    all_changes: Option<&[Value]>,
-    repository: &str,
-    root_change_id: Option<&str>,
-) -> Option<kiln_core::fleet::cairn_dag::CairnDagLaunchability> {
-    let changes = all_changes?;
-    let owned: Vec<(String, String, bool, u32, u32, Vec<String>)> = changes
-        .iter()
-        .filter_map(|c| {
-            let repo = c.get("repository").and_then(Value::as_str)?;
-            let cid = c.get("change_id").and_then(Value::as_str)?;
-            let archived = c.get("archived").and_then(Value::as_bool).unwrap_or(false);
-            let done = u32::try_from(c.get("task_done").and_then(Value::as_u64).unwrap_or(0))
-                .unwrap_or(u32::MAX);
-            let total = u32::try_from(c.get("task_total").and_then(Value::as_u64).unwrap_or(0))
-                .unwrap_or(u32::MAX);
-            let deps: Vec<String> = c
-                .get("depends_on")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some((repo.to_owned(), cid.to_owned(), archived, done, total, deps))
-        })
-        .collect();
-    let candidates: Vec<kiln_core::fleet::cairn_dag::CairnLaunchCandidate<'_>> = owned
-        .iter()
-        .map(|(repo, cid, archived, done, total, deps)| {
-            kiln_core::fleet::cairn_dag::CairnLaunchCandidate {
-                repository: repo.as_str(),
-                change_id: cid.as_str(),
-                archived: *archived,
-                task_done: *done,
-                task_total: *total,
-                depends_on: deps.as_slice(),
-            }
-        })
-        .collect();
-    Some(
-        kiln_core::fleet::cairn_dag::evaluate_cairn_dag_launchability(
-            &candidates,
-            repository,
-            root_change_id,
-        ),
-    )
-}
-
+#[allow(clippy::too_many_arguments)]
 fn render_project_cairn_changes_details(
+    op_cap: Option<&VerifiedOperatorCapability>,
     repository: &str,
+    project_has_checkout: bool,
     all_changes: Option<&[Value]>,
+    candidates: &[CairnLaunchCandidate<'_>],
+    slurm_readiness: Option<&SlurmReadiness>,
     partition_select: &str,
     hidden_modules_input: &str,
 ) -> String {
+    let web_auth = CallerAuthContext::peer_operator("web-operator", "web-service");
     let Some(changes) = all_changes else {
         return String::new();
     };
@@ -1807,7 +2170,6 @@ fn render_project_cairn_changes_details(
         return String::new();
     }
 
-    let escaped_repo = escape_html(repository);
     let mut rows_html = String::new();
     for ch in matching
         .iter()
@@ -1847,33 +2209,30 @@ fn render_project_cairn_changes_details(
             .unwrap_or_else(|| "-".to_owned());
 
         let escaped_cid = escape_html(change_id);
-        let row_launchability =
-            evaluate_json_cairn_launchability(all_changes, repository, Some(change_id));
-        let launch_cell = if let Some(verdict) = row_launchability
-            && !verdict.is_launchable()
-        {
-            let badge_cls = match verdict {
-                kiln_core::fleet::cairn_dag::CairnDagLaunchability::AllTasksCompleted {
-                    ..
-                } => "pill ok",
-                kiln_core::fleet::cairn_dag::CairnDagLaunchability::DependencyCycle => {
-                    "pill danger"
-                }
-                _ => "pill warn",
+        let launch_cell = if let Some(cap) = op_cap {
+            let dag_input = SlurmCairnDagInput {
+                candidates,
+                repository,
+                root_change_id: Some(change_id),
+                project_has_checkout,
+                agent_kind: Some("omp"),
+                partition: None,
+                cpus: None,
+                memory_mb: None,
+                time_limit_minutes: None,
+                slurm: slurm_readiness,
             };
-            format!(
-                "<span class=\"{badge_cls}\">{}</span>",
-                escape_html(verdict.badge_label())
-            )
-        } else if kiln_core::fleet::wire_types::RepoSlug::parse(repository).is_ok()
-            && parse_optional_change_id(Some(change_id))
-                .ok()
-                .flatten()
-                .is_some()
-        {
-            format!(
-                "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{escaped_repo}\"><input type=\"hidden\" name=\"root_change_id\" value=\"{escaped_cid}\">{hidden_modules_input}<select name=\"agent_kind\" aria-label=\"Agent kind for {escaped_cid}\" class=\"field\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select>{partition_select}<label class=\"check-label\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">dry</label><button class=\"btn btn-sm\" type=\"submit\">Launch</button></form>"
-            )
+            match prove_slurm_cairn_dag_launch(&web_auth, &dag_input) {
+                Ok(witness) => render_slurm_cairn_dag_form(
+                    cap,
+                    &witness,
+                    partition_select,
+                    hidden_modules_input,
+                    true,
+                ),
+                Err(ActionBlock::InvalidInput { .. }) => String::new(),
+                Err(block) => render_action_block_badge(&block),
+            }
         } else {
             String::new()
         };
@@ -2152,13 +2511,16 @@ pub fn render_work_section(work_json: Option<&Value>, fairness_json: Option<&Val
 /// display limits, zero inline JS).
 #[must_use]
 pub fn render_merge_queue_section(merge_train_json: Option<&Value>) -> String {
-    render_merge_queue_section_with_hidden(merge_train_json, "")
+    let op_cap = prove_operator_capability(true, true).ok();
+    render_merge_queue_section_with_hidden(op_cap.as_ref(), merge_train_json, "")
 }
 
 fn render_merge_queue_section_with_hidden(
+    op_cap: Option<&VerifiedOperatorCapability>,
     merge_train_json: Option<&Value>,
     hidden_modules_input: &str,
 ) -> String {
+    let web_auth = CallerAuthContext::peer_operator("web-operator", "web-service");
     let Some(mt) = merge_train_json.and_then(Value::as_object) else {
         return "<section class=\"card\"><div class=\"card-title\">MERGE QUEUE</div><div class=\"muted\">Merge train status unavailable.</div></section>".to_owned();
     };
@@ -2173,6 +2535,10 @@ fn render_merge_queue_section_with_hidden(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("dev");
+    let has_target_base_sha = mt
+        .get("target_base_sha")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
     let base_sha = mt
         .get("target_base_sha")
         .and_then(Value::as_str)
@@ -2275,18 +2641,41 @@ fn render_merge_queue_section_with_hidden(
         String::new()
     };
 
-    let pause_resume_form = if paused {
-        format!(
-            "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_resume\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Resume Queue</button></form>"
-        )
-    } else {
-        format!(
-            "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_pause\">{hidden_modules_input}<input type=\"text\" name=\"reason\" placeholder=\"pause reason\" class=\"field\"><button class=\"btn\" type=\"submit\">Pause Queue</button></form>"
-        )
+    let queued_len = mt
+        .get("queue")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let pause_resume_form = match op_cap {
+        Some(cap) => {
+            if paused {
+                match prove_merge_train_resume(&web_auth, "web-operator", paused) {
+                    Ok(w) => render_merge_train_resume_form(cap, &w, hidden_modules_input),
+                    Err(block) => render_action_block_badge(&block),
+                }
+            } else {
+                match prove_merge_train_pause(&web_auth, "web-operator", paused) {
+                    Ok(w) => render_merge_train_pause_form(cap, &w, hidden_modules_input),
+                    Err(block) => render_action_block_badge(&block),
+                }
+            }
+        }
+        None => String::new(),
     };
-    let flush_form = format!(
-        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_flush\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Flush Batch</button></form>"
-    );
+    let flush_form = match op_cap {
+        Some(cap) => match prove_merge_train_flush(
+            &web_auth,
+            paused,
+            active_batch.is_some(),
+            bisect.is_some(),
+            queued_len,
+            has_target_base_sha,
+        ) {
+            Ok(w) => render_merge_train_flush_form(cap, &w, hidden_modules_input),
+            Err(ActionBlock::MergeTrainEmpty) => String::new(),
+            Err(block) => render_action_block_badge(&block),
+        },
+        None => String::new(),
+    };
 
     let mut body = format!(
         "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong class=\"mono\">{} -&gt; {} @ {}</strong>{status_badge}{grouping_badge}{phase_badges}</div>{paused_note}</div><div class=\"actions\">{pause_resume_form}{flush_form}</div></div>",
@@ -2305,6 +2694,7 @@ fn render_merge_queue_section_with_hidden(
 
     body.push_str(&render_merge_queue_metrics(mt));
     body.push_str(&render_merge_queue_table(
+        op_cap,
         mt,
         active_batch,
         barrier_pr,
@@ -2469,11 +2859,13 @@ fn render_merge_queue_metrics(mt: &serde_json::Map<String, Value>) -> String {
 }
 
 fn render_merge_queue_table(
+    op_cap: Option<&VerifiedOperatorCapability>,
     mt: &serde_json::Map<String, Value>,
     active_batch: Option<&serde_json::Map<String, Value>>,
     barrier_pr: Option<u64>,
     hidden_modules_input: &str,
 ) -> String {
+    let web_auth = CallerAuthContext::peer_operator("web-operator", "web-service");
     let mut rows_html = String::new();
     let mut displayed = 0usize;
 
@@ -2506,13 +2898,13 @@ fn render_merge_queue_table(
                     .and_then(Value::as_array)
                     .map(Vec::as_slice),
             );
-            let dequeue_form = if pr > 0 {
-                format!(
-                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Dequeue</button></form>"
-                )
-            } else {
-                String::new()
-            };
+            let dequeue_form = op_cap
+                .and_then(|cap| {
+                    prove_merge_train_dequeue(&web_auth, "web-operator", pr)
+                        .ok()
+                        .map(|w| render_merge_train_dequeue_form(cap, &w, hidden_modules_input))
+                })
+                .unwrap_or_default();
             rows_html.push_str(&format!(
                 "<tr><td class=\"col-nowrap\">{state_badge}</td><td class=\"col-nowrap\">-</td><td class=\"col-nowrap\"><strong>#{pr}</strong></td><td>{}</td><td class=\"col-nowrap\">{skips}</td><td>{paths}</td><td><div class=\"actions\">{dequeue_form}</div></td></tr>",
                 escape_html(author),
@@ -2521,6 +2913,7 @@ fn render_merge_queue_table(
     }
 
     if let Some(queue) = mt.get("queue").and_then(Value::as_array) {
+        let queue_len = queue.len();
         for item in queue {
             if displayed >= MAX_DISPLAYED_MERGE_QUEUE_PRS {
                 break;
@@ -2549,20 +2942,28 @@ fn render_merge_queue_table(
             } else {
                 "0".to_owned()
             };
-            let move_top_form = if pr > 0 && pos > 1 {
-                format!(
-                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_move_top\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Move Top</button></form>"
-                )
-            } else {
-                String::new()
-            };
-            let dequeue_form = if pr > 0 {
-                format!(
-                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Dequeue</button></form>"
-                )
-            } else {
-                String::new()
-            };
+            let current_pos = usize::try_from(pos).ok().filter(|&p| p > 0);
+            let move_top_form = op_cap
+                .and_then(|cap| {
+                    prove_merge_train_reorder(
+                        &web_auth,
+                        "web-operator",
+                        pr,
+                        current_pos,
+                        1,
+                        queue_len,
+                    )
+                    .ok()
+                    .map(|w| render_merge_train_move_top_form(cap, &w, hidden_modules_input))
+                })
+                .unwrap_or_default();
+            let dequeue_form = op_cap
+                .and_then(|cap| {
+                    prove_merge_train_dequeue(&web_auth, "web-operator", pr)
+                        .ok()
+                        .map(|w| render_merge_train_dequeue_form(cap, &w, hidden_modules_input))
+                })
+                .unwrap_or_default();
             displayed += 1;
             rows_html.push_str(&format!(
                 "<tr><td class=\"col-nowrap\">{state_badge}</td><td class=\"col-nowrap\">{pos}</td><td class=\"col-nowrap\"><strong>#{pr}</strong></td><td>{}</td><td class=\"col-nowrap\">{skips_html}</td><td>{paths}</td><td><div class=\"actions\">{move_top_form}{dequeue_form}</div></td></tr>",
@@ -2883,9 +3284,11 @@ fn format_cairn_progress(
 }
 
 fn render_finalizers_section(
+    op_cap: Option<&VerifiedOperatorCapability>,
     finalizers_json: Option<&Value>,
     hidden_modules_input: &str,
 ) -> String {
+    let web_auth = CallerAuthContext::peer_operator("web-operator", "web-service");
     let mut finalizers_html = String::new();
     let mut active_finalizer_count = 0usize;
     if let Some(map) = finalizers_json.and_then(Value::as_object) {
@@ -2914,16 +3317,30 @@ fn render_finalizers_section(
                 .map(|e| format!(" · {}", escape_html(e)))
                 .unwrap_or_default();
             let escaped_attempt = escape_html(attempt_id);
-            let force_form = if valid_attempt_id(attempt_id) {
+            let force_form = if let Some(cap) = op_cap
+                && valid_attempt_id(attempt_id)
+            {
                 pending_keys
                     .iter()
                     .copied()
                     .find(|k| is_valid_finalizer_key(k))
                     .map(|first_key| {
-                        let ek = escape_html(first_key);
-                        format!(
-                            "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"finalizer_force_clear\"><input type=\"hidden\" name=\"attempt\" value=\"{escaped_attempt}\"><input type=\"hidden\" name=\"key\" value=\"{ek}\">{hidden_modules_input}<input type=\"text\" name=\"reason\" placeholder=\"operator reason\" class=\"field\" required><button class=\"btn\" type=\"submit\">Force Clear {ek}</button></form>"
-                        )
+                        match prove_finalizer_force_clear(
+                            &web_auth,
+                            attempt_id,
+                            phase,
+                            &pending_keys,
+                            first_key,
+                            "operator reason",
+                        ) {
+                            Ok(witness) => render_finalizer_force_clear_form(
+                                cap,
+                                &witness,
+                                first_key,
+                                hidden_modules_input,
+                            ),
+                            Err(block) => render_action_block_badge(&block),
+                        }
                     })
                     .unwrap_or_default()
             } else {
@@ -2964,7 +3381,22 @@ fn format_claim_scope(c: &Value) -> String {
     }
 }
 
-fn render_claims_section(claims: Option<&[Value]>, hidden_modules_input: &str) -> String {
+fn claim_json_is_open(c: &Value) -> bool {
+    match c.get("state") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("open"),
+        Some(Value::Object(map)) => map.contains_key("open") || map.contains_key("Open"),
+        _ => false,
+    }
+}
+
+fn render_claims_section(
+    op_cap: Option<&VerifiedOperatorCapability>,
+    claims: Option<&[Value]>,
+    observed_ms: u64,
+    hidden_modules_input: &str,
+) -> String {
+    let web_auth = CallerAuthContext::peer_operator("web-operator", "web-service");
     let claim_count = claims.map_or(0, <[Value]>::len);
     let mut claims_html = String::new();
     if let Some(rows) = claims {
@@ -2987,11 +3419,34 @@ fn render_claims_section(claims: Option<&[Value]>, hidden_modules_input: &str) -
             let fence = c.get("fence").and_then(Value::as_u64).unwrap_or(0);
             let purpose = c.get("purpose").and_then(Value::as_str).unwrap_or("");
             let identity = c.get("identity").and_then(Value::as_str).unwrap_or("");
-            let actions_html = if valid_claim_identity(identity) && fence > 0 {
-                let eid = escape_html(identity);
-                format!(
-                    "<div class=\"actions\"><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"claim_renew\"><input type=\"hidden\" name=\"identity\" value=\"{eid}\"><input type=\"hidden\" name=\"fence\" value=\"{fence}\">{hidden_modules_input}<button class=\"btn btn-sm\" type=\"submit\">Renew +30m</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"claim_release\"><input type=\"hidden\" name=\"identity\" value=\"{eid}\"><input type=\"hidden\" name=\"fence\" value=\"{fence}\">{hidden_modules_input}<button class=\"btn btn-sm\" type=\"submit\">Release</button></form></div>"
-                )
+            let is_open = claim_json_is_open(c);
+            let expires_ms = c.get("expires_ms").and_then(Value::as_u64);
+            let actions_html = if let Some(cap) = op_cap {
+                let renew_html = match prove_claim_renew(
+                    &web_auth,
+                    identity,
+                    fence,
+                    is_open,
+                    expires_ms,
+                    observed_ms,
+                    None,
+                ) {
+                    Ok(w) => render_claim_renew_form(cap, &w, hidden_modules_input),
+                    Err(ActionBlock::ClaimExpired) => {
+                        render_action_block_badge(&ActionBlock::ClaimExpired)
+                    }
+                    Err(_) => String::new(),
+                };
+                let release_html =
+                    match prove_claim_release(&web_auth, identity, fence, is_open, None) {
+                        Ok(w) => render_claim_release_form(cap, &w, hidden_modules_input),
+                        Err(_) => String::new(),
+                    };
+                if renew_html.is_empty() && release_html.is_empty() {
+                    String::new()
+                } else {
+                    format!("<div class=\"actions\">{renew_html}{release_html}</div>")
+                }
             } else {
                 String::new()
             };
@@ -3024,6 +3479,7 @@ fn render_claims_section(claims: Option<&[Value]>, hidden_modules_input: &str) -
 }
 
 fn render_egglog_section(
+    op_cap: Option<&VerifiedOperatorCapability>,
     egglog_payload: Option<&str>,
     egglog_result: Option<&str>,
     hidden_modules_input: &str,
@@ -3034,9 +3490,15 @@ fn render_egglog_section(
     let egglog_output_html = egglog_result
         .map(|res| format!("<pre class=\"proof-out\">{}</pre>", escape_html(res)))
         .unwrap_or_default();
+    let form_html = match op_cap {
+        Some(cap) => render_egglog_verify_form(cap, payload_value, hidden_modules_input),
+        None => format!(
+            "<div class=\"muted\">{}</div>",
+            escape_html(&ActionBlock::OperatorRoleRequired.reason())
+        ),
+    };
     format!(
-        "<section class=\"card\"><div class=\"card-title\">EGGLOG FORMAL PROOF RUNNER (WORKFLOW EQUIVALENCE &amp; 4-VERSION MERGE)</div><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"proof-form\"><input type=\"hidden\" name=\"action\" value=\"egglog_verify\">{hidden_modules_input}<textarea class=\"proof-in\" name=\"payload\">{}</textarea><div><button class=\"btn\" type=\"submit\">Run Formal Proof</button></div></form>{egglog_output_html}</section>",
-        escape_html(payload_value),
+        "<section class=\"card\"><div class=\"card-title\">EGGLOG FORMAL PROOF RUNNER (WORKFLOW EQUIVALENCE &amp; 4-VERSION MERGE)</div>{form_html}{egglog_output_html}</section>",
     )
 }
 
@@ -3068,16 +3530,7 @@ fn is_valid_finalizer_key(key: &str) -> bool {
 }
 
 fn valid_machine_label(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= crate::fleet::MAX_MACHINE_LABEL_BYTES
-        && !value.contains("..")
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    !value.eq_ignore_ascii_case("unknown") && MachineLabel::parse(value).is_ok()
 }
 
 fn percent_decode(input: &str) -> String {
@@ -3900,7 +4353,8 @@ mod tests {
             )
         );
         assert!(text.contains("value=\"merge_train_resume\""));
-        assert!(text.contains("value=\"merge_train_flush\""));
+        assert!(!text.contains("value=\"merge_train_flush\""));
+        assert!(text.contains("TRAIN PAUSED"));
         assert!(text.contains("value=\"merge_train_dequeue\""));
         assert!(text.contains("value=\"merge_train_move_top\""));
 
@@ -3951,7 +4405,7 @@ mod tests {
         assert!(html.contains("STRICT FIFO"));
         assert!(html.contains("IDLE"));
         assert!(html.contains("value=\"merge_train_pause\""));
-        assert!(html.contains("value=\"merge_train_flush\""));
+        assert!(!html.contains("value=\"merge_train_flush\""));
         assert!(html.contains("Merge queue is empty."));
         assert!(html.contains("No recent merge train events."));
 
@@ -4166,19 +4620,49 @@ mod tests {
                 {
                     "repository": "onixresearch/kiln",
                     "name": "kiln",
+                    "checkout": "/srv/kiln",
                     "mode": "dispatchable",
                     "open_changes": 2
                 },
                 {
                     "repository": "evil/repo\"<script>alert('xss')</script>",
                     "name": "evil",
+                    "checkout": "/srv/evil",
                     "mode": "manual",
                     "open_changes": 1
                 }
+            ],
+            "changes": [
+                {
+                    "repository": "onixresearch/kiln",
+                    "change_id": "open-task",
+                    "stage": "ready",
+                    "archived": false,
+                    "task_done": 1,
+                    "task_total": 3,
+                    "depends_on": []
+                }
             ]
         });
+        let slurm = serde_json::json!({
+            "configured": true,
+            "enabled": true,
+            "default_partition": "cpu",
+            "allowed_partitions": ["cpu"],
+            "active_jobs": 0,
+            "max_in_flight": 4
+        });
+        let op_cap = prove_operator_capability(true, true).ok();
+        let slurm_ready = extract_slurm_readiness(Some(&slurm));
+        let slurm_parts = extract_slurm_partition_names(Some(&slurm));
 
-        let html = render_cairn_section(Some(&cairn));
+        let html = render_cairn_section_with_options(
+            op_cap.as_ref(),
+            Some(&cairn),
+            slurm_ready.as_ref(),
+            &slurm_parts,
+            "",
+        );
 
         // Sync All Enrolled Cairns pure-HTML form.
         assert!(html.contains("<form method=\"post\" action=\"/cockpit/action\""));
@@ -4207,10 +4691,9 @@ mod tests {
         );
         assert!(!html.contains("name=\"repository\" value=\"evil/"));
 
-        // Empty state still exposes the Sync All Enrolled Cairns form.
+        // Empty/unavailable state omits both Sync All and Launch Slurm DAG forms (W10).
         let empty_html = render_cairn_section(None);
-        assert!(empty_html.contains("name=\"action\" value=\"cairn_sync_all\""));
-        assert!(empty_html.contains("Sync All Enrolled Cairns"));
+        assert!(!empty_html.contains("name=\"action\" value=\"cairn_sync_all\""));
         assert!(!empty_html.contains("slurm_launch_cairn_dag"));
 
         // Egglog remains off by default when rendering the full cockpit page.
@@ -4221,6 +4704,7 @@ mod tests {
             "projects": [{
                 "name": "onix-core",
                 "repository": "onixcomputer/onix-core",
+                "checkout": "/srv/onix-core",
                 "mode": "dispatchable",
                 "open_changes": 1,
                 "tasks_done": 60,
@@ -4236,7 +4720,13 @@ mod tests {
                 "depends_on": []
             }]
         });
-        let done_html = render_cairn_section(Some(&all_done));
+        let done_html = render_cairn_section_with_options(
+            op_cap.as_ref(),
+            Some(&all_done),
+            slurm_ready.as_ref(),
+            &slurm_parts,
+            "",
+        );
         assert!(
             !done_html.contains("slurm_launch_cairn_dag"),
             "all-completed project must not expose Launch Slurm DAG form:\n{done_html}"
@@ -4349,7 +4839,7 @@ mod tests {
             "jobs": []
         });
         let cairn = serde_json::json!({
-            "projects": [{ "project": "kiln", "repository": "onixresearch/kiln", "mode": "dispatchable" }],
+            "projects": [{ "project": "kiln", "repository": "onixresearch/kiln", "checkout": "/srv/kiln", "mode": "dispatchable" }],
             "changes": [{
                 "repository": "onixresearch/kiln",
                 "change_id": "fix-live-cockpit",
@@ -4385,9 +4875,12 @@ mod tests {
                 { "tenant": "brittonr/kiln-fleet-sandbox", "active_attempts": 2, "max_active_attempts": 4, "queued_work": 1, "dominant_share_pct": 50 }
             ]
         });
+        let claim_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let claims = serde_json::json!({
             "claims": [{
-                "identity": "abc123def456",
+                "identity": claim_hex,
+                "state": "open",
+                "expires_ms": 9_999_999_999_u64,
                 "scope": {
                     "target": { "repository": "onixresearch/kiln" },
                     "path": { "path": "crates/kiln-web-service" }
@@ -4400,6 +4893,8 @@ mod tests {
 
         let data = CockpitRenderData {
             service_label: "kiln-live",
+            can_mutate: true,
+            observed_ms: 1_000,
             machines_json: Some(&machines),
             claims_json: Some(&claims),
             dispatch_json: Some(&serde_json::json!({ "state": "running" })),
@@ -4465,27 +4960,35 @@ mod tests {
             "{html}"
         );
 
-        // Parse claim actions + preserved modules
+        // Parse claim actions + preserved modules (strict 64-hex BLAKE3)
+        let renew_body =
+            format!("action=claim_renew&identity={claim_hex}&fence=1970&modules=slurm,cairn");
         assert_eq!(
-            parse_action(b"action=claim_renew&identity=abc123&fence=1970&modules=slurm,cairn"),
+            parse_action(renew_body.as_bytes()),
             Ok(CockpitAction::ClaimRenew {
-                identity: "abc123".to_owned(),
+                identity: claim_hex.to_owned(),
+                fence: 1970,
+            })
+        );
+        let rel_body = format!("action=claim_release&identity={claim_hex}&fence=1970");
+        assert_eq!(
+            parse_action(rel_body.as_bytes()),
+            Ok(CockpitAction::ClaimRelease {
+                identity: claim_hex.to_owned(),
                 fence: 1970,
             })
         );
         assert_eq!(
-            parse_action(b"action=claim_release&identity=abc123&fence=1970"),
-            Ok(CockpitAction::ClaimRelease {
-                identity: "abc123".to_owned(),
-                fence: 1970,
-            })
+            parse_action(b"action=claim_renew&identity=abc123&fence=1970"),
+            Err("invalid_claim_identity")
         );
         assert_eq!(
             parse_action(b"action=claim_renew&identity=../bad&fence=1970"),
             Err("invalid_claim_identity")
         );
+        let zero_fence_body = format!("action=claim_release&identity={claim_hex}&fence=0");
         assert_eq!(
-            parse_action(b"action=claim_release&identity=abc123&fence=0"),
+            parse_action(zero_fence_body.as_bytes()),
             Err("invalid_fence")
         );
         assert_eq!(
@@ -4521,13 +5024,21 @@ mod tests {
         });
         let cairn = serde_json::json!({
             "projects": [
-                { "repository": "onixresearch/empty-proj", "project": "empty-proj", "mode": "dispatchable" },
-                { "repository": "onixresearch/active-proj", "project": "active-proj", "mode": "dispatchable" }
+                { "repository": "onixresearch/empty-proj", "project": "empty-proj", "checkout": "/srv/empty", "mode": "dispatchable" },
+                { "repository": "onixresearch/active-proj", "project": "active-proj", "checkout": "/srv/active", "mode": "dispatchable" }
             ],
             "changes": [
                 { "repository": "onixresearch/active-proj", "change_id": "done-change", "stage": "ready", "archived": false, "task_done": 9, "task_total": 9, "depends_on": [] },
                 { "repository": "onixresearch/active-proj", "change_id": "open-change", "stage": "ready", "archived": false, "task_done": 2, "task_total": 5, "depends_on": [] }
             ]
+        });
+        let slurm = serde_json::json!({
+            "configured": true,
+            "enabled": true,
+            "default_partition": "cpu",
+            "allowed_partitions": ["cpu"],
+            "active_jobs": 0,
+            "max_in_flight": 4
         });
         let work = serde_json::json!({
             "ready_unclaimed": 0,
@@ -4544,7 +5055,9 @@ mod tests {
 
         let data = CockpitRenderData {
             service_label: "https://localhost:9443",
+            can_mutate: true,
             machines_json: Some(&machines),
+            slurm_json: Some(&slurm),
             cairn_json: Some(&cairn),
             work_json: Some(&work),
             notice: Some("Cairn sync complete: 1 imported"),
@@ -4564,10 +5077,7 @@ mod tests {
         );
         // 0-open-change project hides launch form; completed 9/9 change shows ALL TASKS DONE
         assert!(html.contains("No open Cairn changes to launch."), "{html}");
-        assert!(
-            html.contains("<span class=\"pill ok\">ALL TASKS DONE</span>"),
-            "{html}"
-        );
+        assert!(html.contains("ALL TASKS DONE"), "{html}");
         assert!(html.contains("value=\"open-change\""), "{html}");
         assert!(!html.contains("value=\"done-change\""), "{html}");
         // Blocked work item renders BLOCKED (danger) with its reason, never READY
@@ -4631,8 +5141,12 @@ mod tests {
         }
         assert_eq!(
             parse_action(b"action=drain&machine=aspen3.local&draining=true"),
+            Err("invalid_machine")
+        );
+        assert_eq!(
+            parse_action(b"action=drain&machine=aspen3-local&draining=true"),
             Ok(CockpitAction::DrainMachine {
-                machine: "aspen3.local".to_owned(),
+                machine: "aspen3-local".to_owned(),
                 draining: true,
             })
         );
@@ -4687,13 +5201,14 @@ mod tests {
         });
         let finalizers = serde_json::json!({
             "att-valid-1": {
-                "phase": { "phase": "draining" },
+                "phase": { "phase": "terminating" },
                 "pending": ["future_unknown_key", "artifact_flushed"]
             }
         });
         let custom_payload = r#"{"mode":"workflow_equivalence","tag":"<script>x</script>"}"#;
         let rich_data = CockpitRenderData {
             service_label: "kiln-rich",
+            can_mutate: true,
             work_json: Some(&work),
             finalizers_json: Some(&finalizers),
             egglog_payload: Some(custom_payload),
@@ -4737,5 +5252,275 @@ mod tests {
         .into_owned();
         assert!(linear_html.contains("ENG-123: Add swappable Linear intake"));
         assert!(linear_html.contains("Linear: ENG-123"));
+    }
+
+    #[test]
+    fn cockpit_witnesses_block_all_impossible_mutations_w1_through_w11() {
+        let valid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let all_mods = CockpitModules::default_enabled().with_egglog(true);
+
+        // W1: Role::Viewer (`can_mutate == false`) emits ZERO `<form method="post" action="/cockpit/action">` across all 9 modules!
+        let machines = serde_json::json!({
+            "machines": [{ "machine": "aspen3", "health": "available", "draining": false }]
+        });
+        let slurm = serde_json::json!({
+            "configured": true,
+            "enabled": true,
+            "default_partition": "cpu",
+            "allowed_partitions": ["cpu"],
+            "partitions": [
+                { "name": "cpu", "state": "UP", "nodes_total": 2 },
+                { "name": "unlisted-gpu", "state": "UP", "nodes_total": 4 }
+            ],
+            "active_jobs": 0,
+            "max_in_flight": 4,
+            "jobs": []
+        });
+        let cairn = serde_json::json!({
+            "projects": [{ "repository": "onixresearch/kiln", "project": "kiln", "checkout": "/srv/kiln", "mode": "dispatchable" }],
+            "changes": [{ "repository": "onixresearch/kiln", "change_id": "open-chg", "stage": "ready", "archived": false, "task_done": 1, "task_total": 3, "depends_on": [] }]
+        });
+        let merge_train = serde_json::json!({
+            "repository": "onixresearch/kiln",
+            "target_branch": "main",
+            "target_base_sha": "abcdef1234567890",
+            "paused": false,
+            "queue": [
+                { "position": 1, "entry": { "pr_number": 10, "author": "alice", "touched_paths": [] } },
+                { "position": 2, "entry": { "pr_number": 11, "author": "bob", "touched_paths": [] } }
+            ]
+        });
+        let finalizers = serde_json::json!({
+            "att-1": { "phase": { "phase": "terminating" }, "pending": ["worktree_pruned"] }
+        });
+        let claims = serde_json::json!({
+            "claims": [{
+                "identity": valid_hex,
+                "state": "open",
+                "expires_ms": 9_999_999_u64,
+                "fence": 7,
+                "holder": { "tool": "omp", "host": "aspen3" },
+                "scope": { "target": { "repository": "onixresearch/kiln" } },
+                "purpose": "work"
+            }]
+        });
+        let dispatch = serde_json::json!({ "state": "running" });
+
+        let viewer_data = CockpitRenderData {
+            service_label: "kiln-viewer",
+            can_mutate: false,
+            observed_ms: 1_000,
+            machines_json: Some(&machines),
+            claims_json: Some(&claims),
+            dispatch_json: Some(&dispatch),
+            finalizers_json: Some(&finalizers),
+            slurm_json: Some(&slurm),
+            cairn_json: Some(&cairn),
+            merge_train_json: Some(&merge_train),
+            ..CockpitRenderData::default()
+        };
+        let viewer_html =
+            String::from_utf8_lossy(&render_html_full(&viewer_data, &all_mods).body).into_owned();
+        assert!(
+            !viewer_html.contains("<form method=\"post\" action=\"/cockpit/action\""),
+            "Role::Viewer must receive ZERO mutating forms:\n{viewer_html}"
+        );
+
+        // W3: `slurm.partitions` containing "unlisted-gpu" while `allowed_partitions = ["cpu"]` MUST NOT emit `<option value="unlisted-gpu">`.
+        let op_data = CockpitRenderData {
+            can_mutate: true,
+            ..viewer_data
+        };
+        let op_html =
+            String::from_utf8_lossy(&render_html_full(&op_data, &all_mods).body).into_owned();
+        assert!(
+            op_html.contains("<option value=\"cpu\">cpu</option>"),
+            "{op_html}"
+        );
+        assert!(
+            !op_html.contains("<option value=\"unlisted-gpu\">"),
+            "non-allowlisted partition must not appear in select:\n{op_html}"
+        );
+
+        // W2: Slurm unconfigured, disabled, or at `max_in_flight` omits live Launch forms and renders badge.
+        for bad_slurm in [
+            serde_json::json!({ "configured": false, "enabled": false }),
+            serde_json::json!({ "configured": true, "enabled": false, "default_partition": "cpu", "allowed_partitions": ["cpu"] }),
+            serde_json::json!({ "configured": true, "enabled": true, "default_partition": "cpu", "allowed_partitions": ["cpu"], "active_jobs": 4, "max_in_flight": 4 }),
+        ] {
+            let d = CockpitRenderData {
+                service_label: "kiln",
+                can_mutate: true,
+                slurm_json: Some(&bad_slurm),
+                cairn_json: Some(&cairn),
+                ..CockpitRenderData::default()
+            };
+            let h = String::from_utf8_lossy(
+                &render_html_full(&d, &CockpitModules::from_query(Some("modules=cairn"))).body,
+            )
+            .into_owned();
+            assert!(
+                !h.contains("name=\"action\" value=\"slurm_launch_cairn_dag\""),
+                "bad slurm state {bad_slurm} must not emit launch form:\n{h}"
+            );
+        }
+
+        // W4: Project with `"checkout": null` emits block badge, no launch form.
+        let no_checkout_cairn = serde_json::json!({
+            "projects": [{ "repository": "onixresearch/kiln", "project": "kiln", "checkout": null, "mode": "dispatchable" }],
+            "changes": [{ "repository": "onixresearch/kiln", "change_id": "open-chg", "stage": "ready", "archived": false, "task_done": 1, "task_total": 3, "depends_on": [] }]
+        });
+        let no_checkout_html = String::from_utf8_lossy(
+            &render_html_full(
+                &CockpitRenderData {
+                    service_label: "kiln",
+                    can_mutate: true,
+                    slurm_json: Some(&slurm),
+                    cairn_json: Some(&no_checkout_cairn),
+                    ..CockpitRenderData::default()
+                },
+                &CockpitModules::from_query(Some("modules=cairn")),
+            )
+            .body,
+        )
+        .into_owned();
+        assert!(
+            !no_checkout_html.contains("slurm_launch_cairn_dag"),
+            "{no_checkout_html}"
+        );
+        assert!(
+            no_checkout_html.contains("NO CHECKOUT"),
+            "{no_checkout_html}"
+        );
+
+        // W5: Merge train paused / active_batch / missing target_base_sha / empty queue each omit `merge_train_flush`.
+        for mt in [
+            serde_json::json!({ "repository": "onixresearch/kiln", "target_branch": "main", "target_base_sha": "abc", "paused": true, "queue": [{ "position": 1, "entry": { "pr_number": 1, "author": "a" } }] }),
+            serde_json::json!({ "repository": "onixresearch/kiln", "target_branch": "main", "target_base_sha": "abc", "paused": false, "active_batch": { "batch_id": "b1", "entries": [{ "pr_number": 2, "author": "a" }] }, "queue": [{ "position": 1, "entry": { "pr_number": 1, "author": "a" } }] }),
+            serde_json::json!({ "repository": "onixresearch/kiln", "target_branch": "main", "target_base_sha": null, "paused": false, "queue": [{ "position": 1, "entry": { "pr_number": 1, "author": "a" } }] }),
+            serde_json::json!({ "repository": "onixresearch/kiln", "target_branch": "main", "target_base_sha": "abc", "paused": false, "queue": [] }),
+        ] {
+            let h = render_merge_queue_section(Some(&mt));
+            assert!(
+                !h.contains("name=\"action\" value=\"merge_train_flush\""),
+                "blocked merge train {mt} must not emit merge_train_flush:\n{h}"
+            );
+        }
+
+        // W6: Finalizer with `phase: "running"` omits `finalizer_force_clear`; `terminating` and `finalizer_stuck` render it.
+        let fin_phases = serde_json::json!({
+            "att-run": { "phase": { "phase": "running" }, "pending": ["worktree_pruned"] },
+            "att-term": { "phase": { "phase": "terminating" }, "pending": ["claim_released"] },
+            "att-stuck": { "phase": { "phase": "finalizer_stuck" }, "pending": ["guest_stopped"] }
+        });
+        let fin_html = String::from_utf8_lossy(
+            &render_html_full(
+                &CockpitRenderData {
+                    service_label: "kiln",
+                    can_mutate: true,
+                    finalizers_json: Some(&fin_phases),
+                    ..CockpitRenderData::default()
+                },
+                &CockpitModules::from_query(Some("modules=finalizers")),
+            )
+            .body,
+        )
+        .into_owned();
+        assert!(!fin_html.contains("value=\"att-run\""), "{fin_html}");
+        assert!(fin_html.contains("NOT TERMINATING"), "{fin_html}");
+        assert!(fin_html.contains("value=\"att-term\""), "{fin_html}");
+        assert!(fin_html.contains("value=\"att-stuck\""), "{fin_html}");
+
+        // W7 & W8 & W11: Paused degraded machine omits Resume; disruption-budget-saturated machine omits Pause; missing machine omits both.
+        let m_cases = serde_json::json!({
+            "machines": [
+                { "machine": "deg-host", "health": "available", "draining": false, "drift": { "state": "degraded" }, "pause": { "Paused": { "reason": "drift" } } },
+                { "machine": "budget-host", "health": "available", "draining": false },
+                { "health": "available", "draining": false }
+            ]
+        });
+        let sched_cases = serde_json::json!({
+            "pauses": { "deg-host": { "Paused": { "reason": "drift" } } },
+            "disruption_budgets": [{ "name": "core", "hosts": ["deg-host", "budget-host"], "max_unavailable": 1 }]
+        });
+        let m_html = String::from_utf8_lossy(
+            &render_html_full(
+                &CockpitRenderData {
+                    service_label: "kiln",
+                    can_mutate: true,
+                    machines_json: Some(&m_cases),
+                    scheduling_json: Some(&sched_cases),
+                    ..CockpitRenderData::default()
+                },
+                &CockpitModules::from_query(Some("modules=machines")),
+            )
+            .body,
+        )
+        .into_owned();
+        assert!(
+            !m_html.contains(">Resume</button>"),
+            "degraded host must not show Resume:\n{m_html}"
+        );
+        assert!(
+            !m_html.contains(">Pause</button>"),
+            "budget-saturated host must not show Pause:\n{m_html}"
+        );
+        assert!(m_html.contains("BUDGET FULL"), "{m_html}");
+        assert!(
+            !m_html.contains("value=\"unknown\""),
+            "missing machine must not emit unknown form:\n{m_html}"
+        );
+
+        // W9: Non-hex, non-open, and expired claims omit `claim_renew` (and non-hex/non-open omit `claim_release`).
+        let c_cases = serde_json::json!({
+            "claims": [
+                { "identity": "short-non-hex", "state": "open", "expires_ms": 9_000, "fence": 1, "holder": { "tool": "a", "host": "h" }, "scope": { "target": { "machine": "h" } } },
+                { "identity": valid_hex, "state": { "released": { "at_ms": 500, "note": "done" } }, "expires_ms": 9_000, "fence": 2, "holder": { "tool": "a", "host": "h" }, "scope": { "target": { "machine": "h" } } },
+                { "identity": valid_hex, "state": "open", "expires_ms": 500, "fence": 3, "holder": { "tool": "a", "host": "h" }, "scope": { "target": { "machine": "h" } } }
+            ]
+        });
+        let c_html = String::from_utf8_lossy(
+            &render_html_full(
+                &CockpitRenderData {
+                    service_label: "kiln",
+                    can_mutate: true,
+                    observed_ms: 1_000,
+                    claims_json: Some(&c_cases),
+                    ..CockpitRenderData::default()
+                },
+                &CockpitModules::from_query(Some("modules=claims")),
+            )
+            .body,
+        )
+        .into_owned();
+        assert!(
+            !c_html.contains("value=\"claim_renew\""),
+            "invalid/closed/expired claims must not emit claim_renew:\n{c_html}"
+        );
+        assert!(!c_html.contains("value=\"short-non-hex\""), "{c_html}");
+        assert!(c_html.contains("EXPIRED"), "{c_html}");
+
+        // W10: Unavailable `dispatch_json: None` omits `dispatch_pause`.
+        let no_dispatch_html = String::from_utf8_lossy(
+            &render_html_full(
+                &CockpitRenderData {
+                    service_label: "kiln",
+                    can_mutate: true,
+                    dispatch_json: None,
+                    ..CockpitRenderData::default()
+                },
+                &CockpitModules::from_query(Some("modules=machines")),
+            )
+            .body,
+        )
+        .into_owned();
+        assert!(
+            !no_dispatch_html.contains("value=\"dispatch_pause\""),
+            "{no_dispatch_html}"
+        );
+        assert!(
+            no_dispatch_html.contains("DISPATCH UNKNOWN"),
+            "{no_dispatch_html}"
+        );
     }
 }

@@ -100,6 +100,29 @@ pub const fn cairn_change_tasks_complete(task_done: u32, task_total: u32) -> boo
     task_total > 0 && task_done >= task_total
 }
 
+/// Pure auto-import eligibility predicate for Cairn changes into `WorkLedger`.
+///
+/// Rejects archived changes, proposal-only drafts, and changes whose task
+/// checklist is already 100% completed (`cairn_change_tasks_complete`).
+#[must_use]
+pub const fn is_cairn_change_eligible_for_import(
+    stage: crate::wire_types::CairnStage,
+    task_done: u32,
+    task_total: u32,
+    include_incomplete: bool,
+) -> bool {
+    if cairn_change_tasks_complete(task_done, task_total) {
+        return false;
+    }
+    match stage {
+        crate::wire_types::CairnStage::Ready => true,
+        crate::wire_types::CairnStage::Tasks | crate::wire_types::CairnStage::Design => {
+            include_incomplete
+        }
+        crate::wire_types::CairnStage::Proposal | crate::wire_types::CairnStage::Archived => false,
+    }
+}
+
 /// Evaluate whether a live Slurm Cairn DAG launch for `repository` (optionally
 /// scoped to `root_change_id` and its transitive active `depends_on` ancestors)
 /// is valid and has at least one incomplete node to submit.

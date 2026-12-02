@@ -10,6 +10,7 @@
 extern crate alloc;
 
 pub mod acp;
+pub mod action_witnesses;
 pub mod admission;
 pub mod autoscaler;
 pub mod cairn_dag;

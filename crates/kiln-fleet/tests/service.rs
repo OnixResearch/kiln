@@ -8521,11 +8521,79 @@ fn cairn_auto_import_on_enroll_sync_cairns_and_slurm_dag_launch_end_to_end()
     let enroll_imported = enrolled.body["cairn_import"]["imported"]
         .as_array()
         .ok_or("missing cairn_import.imported")?;
-    assert_eq!(enroll_imported.len(), 3);
+    assert_eq!(enroll_imported.len(), 2);
     assert_eq!(enrolled.body["cairn_import"]["total_scanned"], json!(4));
     assert_eq!(
         enrolled.body["cairn_import"]["skipped"],
-        json!(["node-design-only"])
+        json!(["node-design-only", "node-done"])
+    );
+
+    // 1b. GET /v1/cairn/changes exposes tasks_complete + launchable + launch_block_reason
+    //     while preserving legacy `stage: "ready"` wire compatibility.
+    let list_resp = service.route(
+        COORDINATOR,
+        &request("GET", "/v1/cairn/changes?repository=onix/demo", None),
+        2_100,
+    );
+    assert_eq!(list_resp.status, 200, "{}", list_resp.body);
+    let listed = list_resp.body["changes"]
+        .as_array()
+        .ok_or("missing changes array")?;
+    let node_done_row = listed
+        .iter()
+        .find(|row| row["change_id"] == "node-done")
+        .ok_or("missing node-done row")?;
+    assert_eq!(node_done_row["stage"], json!("ready"));
+    assert_eq!(node_done_row["tasks_complete"], json!(true));
+    assert_eq!(node_done_row["launchable"], json!(false));
+    assert!(
+        node_done_row["launch_block_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("complete"))
+    );
+    let node_base_row = listed
+        .iter()
+        .find(|row| row["change_id"] == "node-base")
+        .ok_or("missing node-base row")?;
+    assert_eq!(node_base_row["tasks_complete"], json!(false));
+    assert_eq!(node_base_row["launchable"], json!(true));
+    assert!(node_base_row.get("launch_block_reason").is_none());
+
+    // 1c. POST /v1/cairn/validate includes completion warning & tasks_complete=true,
+    //     and POST /v1/cairn/promote rejects 100%-completed change with 409.
+    let val_done = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/validate",
+            Some(json!({ "repository": "onix/demo", "change_id": "node-done" })),
+        ),
+        2_200,
+    );
+    assert_eq!(val_done.status, 200, "{}", val_done.body);
+    assert_eq!(val_done.body["tasks_complete"], json!(true));
+    assert!(val_done.body["warnings"].as_array().is_some_and(|w| {
+        w.iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("complete")))
+    }));
+    let promote_done = service.route(
+        COORDINATOR,
+        &request(
+            "POST",
+            "/v1/cairn/promote",
+            Some(json!({
+                "repository": "onix/demo",
+                "change_id": "node-done",
+                "priority": 50,
+                "budget_attempts": 2,
+            })),
+        ),
+        2_300,
+    );
+    assert_eq!(promote_done.status, 409, "{}", promote_done.body);
+    assert_eq!(
+        promote_done.body["code"],
+        json!("cairn_tasks_already_completed")
     );
 
     // 2. POST /v1/projects/sync-cairns: idempotent re-sync skips already-imported items.
