@@ -21,6 +21,11 @@ const REVIEW_WINDOW: &str = include_str!("../../../../fixtures/observation/revie
 /// Real provider whose `execute` applies the effect and then reports an
 /// ambiguous outcome, leaving the reserved journal entry durable for recovery.
 struct AmbiguousProvider<'a>(&'a LocalGitReviewProvider);
+impl kiln_provider_api::change_review::ChangeReviewReadExtensions for AmbiguousProvider<'_> {
+    fn session_traces(&self, commit: &str) -> ReviewResult<domain::RevisionSessionTraces> {
+        self.0.session_traces(commit)
+    }
+}
 impl ChangeReviewPort for AmbiguousProvider<'_> {
     fn info(&self) -> ReviewProviderInfo {
         self.0.info()
@@ -30,9 +35,6 @@ impl ChangeReviewPort for AmbiguousProvider<'_> {
     }
     fn compare(&self, request: &CompareRequest) -> ReviewResult<CommitComparison> {
         self.0.compare(request)
-    }
-    fn session_traces(&self, commit: &str) -> ReviewResult<domain::RevisionSessionTraces> {
-        self.0.session_traces(commit)
     }
     fn execute(&self, request: &ReviewOperationRequest) -> ReviewResult<ReviewEffect> {
         self.0.execute(request)?;
@@ -696,6 +698,12 @@ struct TraceProvider<'a> {
     reads: std::cell::Cell<usize>,
     effects: std::cell::Cell<usize>,
 }
+impl kiln_provider_api::change_review::ChangeReviewReadExtensions for TraceProvider<'_> {
+    fn session_traces(&self, _: &str) -> ReviewResult<domain::RevisionSessionTraces> {
+        self.reads.set(self.reads.get() + 1);
+        self.observation.clone()
+    }
+}
 impl ChangeReviewPort for TraceProvider<'_> {
     fn info(&self) -> ReviewProviderInfo {
         self.real.info()
@@ -705,10 +713,6 @@ impl ChangeReviewPort for TraceProvider<'_> {
     }
     fn compare(&self, request: &CompareRequest) -> ReviewResult<CommitComparison> {
         self.real.compare(request)
-    }
-    fn session_traces(&self, _: &str) -> ReviewResult<domain::RevisionSessionTraces> {
-        self.reads.set(self.reads.get() + 1);
-        self.observation.clone()
     }
     fn execute(&self, request: &ReviewOperationRequest) -> ReviewResult<ReviewEffect> {
         self.effects.set(self.effects.get() + 1);

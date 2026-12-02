@@ -1,0 +1,130 @@
+const TOO_LONG_ID_BYTES: usize = crate::DEFAULT_MAX_ID_BYTES + 1;
+
+#[test]
+fn accepts_namespaced_external_identity() {
+    let external = crate::ExternalRef::new("provider-a", "run", "same-text");
+    assert!(external.is_ok());
+}
+
+#[test]
+fn revalidates_identities_after_deserialization() {
+    let forged: crate::ContentId =
+        serde_json::from_str("\"not-a-blake3-identity\"").unwrap_or_else(|_| unreachable!());
+    assert!(forged.validate().is_err());
+    let valid: crate::ContentId = serde_json::from_str(&alloc::format!("\"{}\"", "a".repeat(64)))
+        .unwrap_or_else(|_| unreachable!());
+    assert!(valid.validate().is_ok());
+    let forged_ref: crate::ExternalRef = serde_json::from_str(
+        "{\"contract_version\":1,\"provider_namespace\":\"\",\"native_kind\":\"run\",\"native_id\":\"id\"}",
+    )
+    .unwrap_or_else(|_| unreachable!());
+    assert!(forged_ref.validate().is_err());
+}
+
+#[test]
+fn rejects_malformed_content_identity() {
+    let invalid = crate::ContentId::from_blake3_hex("not-a-hash");
+    assert_eq!(
+        invalid.map(|_| ()),
+        Err(crate::Diagnostic::new(
+            "invalid_blake3_length",
+            "content_id",
+            "BLAKE3 identity must have 64 hexadecimal characters"
+        ))
+    );
+}
+
+#[test]
+fn rejects_oversized_identifier() {
+    let invalid = crate::ProjectId::new("x".repeat(TOO_LONG_ID_BYTES));
+    assert!(invalid.is_err());
+}
+
+#[test]
+fn bounded_line_and_ascii_token_validate_positive_and_negative_inputs() {
+    assert!(crate::bounded_line("kiln fleet control", 64));
+    assert!(crate::validate_bounded_line("kiln fleet control", 64, "label").is_ok());
+    assert!(!crate::bounded_line("", 64));
+    assert!(!crate::bounded_line(" padded", 64));
+    assert!(!crate::bounded_line("line1\nline2", 64));
+    assert!(!crate::bounded_line("too-long", 4));
+    assert_eq!(
+        crate::validate_bounded_line(" padded", 64, "label").map_err(|d| d.code),
+        Err(alloc::string::String::from("invalid_line"))
+    );
+    assert_eq!(
+        crate::validate_bounded_line("too-long", 4, "label").map_err(|d| d.code),
+        Err(alloc::string::String::from("bound_exceeded"))
+    );
+
+    assert!(crate::bounded_ascii_token("kiln_tok-01.v1", 64));
+    assert!(crate::validate_bounded_ascii_token("kiln_tok-01.v1", 64, "token").is_ok());
+    assert!(!crate::bounded_ascii_token("", 64));
+    assert!(!crate::bounded_ascii_token("has space", 64));
+    assert!(!crate::bounded_ascii_token("non-ascii-é", 64));
+    assert_eq!(
+        crate::validate_bounded_ascii_token("has space", 64, "token").map_err(|d| d.code),
+        Err(alloc::string::String::from("invalid_ascii_token"))
+    );
+}
+
+#[test]
+fn repository_slug_and_blake3_helpers_enforce_bounds() {
+    assert!(crate::is_valid_repository_slug(
+        "OnixResearch/kiln",
+        crate::DEFAULT_MAX_REPOSITORY_BYTES
+    ));
+    assert!(
+        crate::validate_repository_slug(
+            "OnixResearch/kiln",
+            crate::DEFAULT_MAX_REPOSITORY_BYTES,
+            "repo"
+        )
+        .is_ok()
+    );
+    assert!(!crate::is_valid_repository_slug(
+        "../kiln",
+        crate::DEFAULT_MAX_REPOSITORY_BYTES
+    ));
+    assert!(!crate::is_valid_repository_slug(
+        "a/b/c",
+        crate::DEFAULT_MAX_REPOSITORY_BYTES
+    ));
+    assert!(!crate::is_valid_repository_slug(
+        "owner/..",
+        crate::DEFAULT_MAX_REPOSITORY_BYTES
+    ));
+    assert!(!crate::is_valid_repository_slug(
+        "owner/",
+        crate::DEFAULT_MAX_REPOSITORY_BYTES
+    ));
+    assert!(
+        crate::validate_repository_slug("owner/..", crate::DEFAULT_MAX_REPOSITORY_BYTES, "repo")
+            .is_err()
+    );
+
+    assert!(crate::is_valid_blake3_hex(
+        &"a".repeat(crate::BLAKE3_HEX_BYTES)
+    ));
+    assert!(!crate::is_valid_blake3_hex(
+        &"z".repeat(crate::BLAKE3_HEX_BYTES)
+    ));
+    assert!(!crate::is_valid_blake3_hex("abcd"));
+    assert_eq!(crate::short_id("abcdef1234", 6), "abcdef");
+    assert_eq!(crate::short_id("short", 12), "short");
+    assert_eq!(crate::short_id("αβγδ", 2), "αβ");
+}
+
+#[test]
+fn encode_framed_parts_is_injective_and_rejects_empty_domain() -> crate::CoreResult<()> {
+    let left = crate::encode_framed_parts(b"kiln.test.v1", &[b"ab", b"c"])?;
+    let right = crate::encode_framed_parts(b"kiln.test.v1", &[b"a", b"bc"])?;
+    assert_ne!(left, right);
+
+    let empty_domain = crate::encode_framed_parts(b"", &[b"a"]);
+    assert_eq!(
+        empty_domain.map_err(|d| d.code),
+        Err(alloc::string::String::from("empty_domain"))
+    );
+    Ok(())
+}

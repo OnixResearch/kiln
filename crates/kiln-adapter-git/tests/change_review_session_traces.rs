@@ -8,7 +8,9 @@ use kiln_core::change_review::{
     MAX_SESSION_TRACE_NOTE_BYTES, MAX_SESSION_TRACES, RevisionSessionTraces, SessionTraceStatus,
     SessionTraceUnavailable,
 };
-use kiln_provider_api::change_review::{ChangeReviewPort, ReviewCapability, ReviewErrorKind};
+use kiln_provider_api::change_review::{
+    ChangeReviewPort, ChangeReviewReadExtensions, ReviewCapability, ReviewErrorKind,
+};
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const NOTES: &str = "refs/notes/traces";
@@ -321,6 +323,7 @@ fn provider_storage_failure_is_not_reported_as_a_missing_note() {
 
 /// Existing providers need not implement the new optional read method.
 struct LegacyProvider(LocalGitReviewProvider);
+impl kiln_provider_api::change_review::ChangeReviewReadExtensions for LegacyProvider {}
 impl ChangeReviewPort for LegacyProvider {
     fn info(&self) -> kiln_provider_api::change_review::ReviewProviderInfo {
         self.0.info()

@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 kiln-core.workspace = true
-serde = { workspace = true, default-features = false, features = ["alloc", "derive"] }
+serde = { workspace = true, default-features = false, features = ["alloc", "derive", "std"] }
 
 [lints]
 workspace = true

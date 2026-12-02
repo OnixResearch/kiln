@@ -639,37 +639,7 @@ impl LocalGitReviewProvider {
     }
 }
 
-impl ChangeReviewPort for LocalGitReviewProvider {
-    fn info(&self) -> ReviewProviderInfo {
-        ReviewProviderInfo {
-            version: REVIEW_PORT_VERSION,
-            repository_id: self.profile.repository_id.clone(),
-            capabilities: self.profile.capabilities.clone(),
-            target_refs: self.profile.target_refs.clone(),
-        }
-    }
-    fn inspect(&self, id: &str, target_ref: &str) -> ReviewResult<CommitInspection> {
-        self.require(ReviewCapability::Inspect)?;
-        self.require_target(target_ref)?;
-        let repo = self.repository()?;
-        let selected = commit(&repo, id)?;
-        let current = target(&repo, target_ref)?;
-        Ok(CommitInspection {
-            repository_id: self.profile.repository_id.clone(),
-            commit: selected.id().to_string(),
-            parents: selected.parent_ids().map(|p| p.to_string()).collect(),
-            target_ref: target_ref.into(),
-            target_commit: current.to_string(),
-            ancestor_of_target: selected.id() == current
-                || repo
-                    .graph_descendant_of(current, selected.id())
-                    .map_err(storage)?,
-            target_is_ancestor: selected.id() == current
-                || repo
-                    .graph_descendant_of(selected.id(), current)
-                    .map_err(storage)?,
-        })
-    }
+impl kiln_provider_api::change_review::ChangeReviewReadExtensions for LocalGitReviewProvider {
     fn session_traces(
         &self,
         id: &str,
@@ -678,28 +648,6 @@ impl ChangeReviewPort for LocalGitReviewProvider {
         let repo = self.repository()?;
         commit(&repo, id)?;
         session_traces::read(&repo, id)
-    }
-    fn compare(&self, request: &CompareRequest) -> ReviewResult<CommitComparison> {
-        self.require(ReviewCapability::Compare)?;
-        admit_limits(request.limits)?;
-        let repo = self.repository()?;
-        let old_tree = commit(&repo, &request.old_commit)?
-            .tree()
-            .map_err(storage)?;
-        let new_tree = commit(&repo, &request.new_commit)?
-            .tree()
-            .map_err(storage)?;
-        let mut options = diff_options(request.limits, request.whitespace);
-        let diff = repo
-            .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), Some(&mut options))
-            .map_err(storage)?;
-        comparison_of(
-            &self.profile.repository_id,
-            &repo,
-            diff,
-            (&request.old_commit, &request.new_commit),
-            request.limits,
-        )
     }
     // r[impl kiln.review.interdiff]
     fn interdiff(&self, request: &InterdiffRequest) -> ReviewResult<Interdiff> {
@@ -811,6 +759,61 @@ impl ChangeReviewPort for LocalGitReviewProvider {
             return Ok(None);
         }
         Ok(Some(blob.content().to_vec()))
+    }
+}
+
+impl ChangeReviewPort for LocalGitReviewProvider {
+    fn info(&self) -> ReviewProviderInfo {
+        ReviewProviderInfo {
+            version: REVIEW_PORT_VERSION,
+            repository_id: self.profile.repository_id.clone(),
+            capabilities: self.profile.capabilities.clone(),
+            target_refs: self.profile.target_refs.clone(),
+        }
+    }
+    fn inspect(&self, id: &str, target_ref: &str) -> ReviewResult<CommitInspection> {
+        self.require(ReviewCapability::Inspect)?;
+        self.require_target(target_ref)?;
+        let repo = self.repository()?;
+        let selected = commit(&repo, id)?;
+        let current = target(&repo, target_ref)?;
+        Ok(CommitInspection {
+            repository_id: self.profile.repository_id.clone(),
+            commit: selected.id().to_string(),
+            parents: selected.parent_ids().map(|p| p.to_string()).collect(),
+            target_ref: target_ref.into(),
+            target_commit: current.to_string(),
+            ancestor_of_target: selected.id() == current
+                || repo
+                    .graph_descendant_of(current, selected.id())
+                    .map_err(storage)?,
+            target_is_ancestor: selected.id() == current
+                || repo
+                    .graph_descendant_of(selected.id(), current)
+                    .map_err(storage)?,
+        })
+    }
+    fn compare(&self, request: &CompareRequest) -> ReviewResult<CommitComparison> {
+        self.require(ReviewCapability::Compare)?;
+        admit_limits(request.limits)?;
+        let repo = self.repository()?;
+        let old_tree = commit(&repo, &request.old_commit)?
+            .tree()
+            .map_err(storage)?;
+        let new_tree = commit(&repo, &request.new_commit)?
+            .tree()
+            .map_err(storage)?;
+        let mut options = diff_options(request.limits, request.whitespace);
+        let diff = repo
+            .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), Some(&mut options))
+            .map_err(storage)?;
+        comparison_of(
+            &self.profile.repository_id,
+            &repo,
+            diff,
+            (&request.old_commit, &request.new_commit),
+            request.limits,
+        )
     }
     fn execute(&self, request: &ReviewOperationRequest) -> ReviewResult<ReviewEffect> {
         let repo = self.repository()?;

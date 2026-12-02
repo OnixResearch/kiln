@@ -892,7 +892,7 @@ impl Implementer {
         }
         if ledger.superseded().len() > AUTO_COMPACT_SUPERSEDED_THRESHOLD {
             let removed = ledger.compact_superseded(&referenced_work);
-            report.compacted_removed = removed;
+            report.compacted_removed = usize::try_from(removed).unwrap_or(usize::MAX);
             if removed > 0 {
                 work_mutated = true;
             }
@@ -948,7 +948,7 @@ impl Implementer {
         Ok(CompactionReport {
             before_superseded,
             after_superseded,
-            removed,
+            removed: usize::try_from(removed).unwrap_or(usize::MAX),
             vacuumed: true,
         })
     }
@@ -2074,7 +2074,14 @@ impl Implementer {
             return Err("single-PR publication conflicts with retained stack publication".into());
         }
         let result = attempts
-            .prepare_publication(work, identity, fence, handoff, verification, plan)
+            .prepare_publication(kiln_core::implementation::PreparePublicationInput {
+                work,
+                identity,
+                fence,
+                handoff,
+                verification,
+                plan,
+            })
             .map_err(diagnostic)?;
         save(&transaction, ATTEMPT_KIND, attempt_version, &attempts)?;
         transaction.commit().map_err(text)?;
@@ -2268,7 +2275,14 @@ impl Implementer {
         let currentness = self.attempt_currentness(identity, fence, now_ms);
         self.authorize_and_revalidate(&request, currentness, now_ms)?;
         let result = self.with_attempt_ledger(|attempts| {
-            attempts.record_verification(work, identity, fence, now_ms, handoff, verification)
+            attempts.record_verification(kiln_core::implementation::RecordVerificationInput {
+                work,
+                identity,
+                fence,
+                now_ms,
+                handoff,
+                verification,
+            })
         });
         if result.is_ok() {
             self.mirror_reconcile(now_ms);

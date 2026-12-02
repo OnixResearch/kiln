@@ -50,6 +50,15 @@ impl Provider {
     }
 }
 
+impl kiln_provider_api::change_review::ChangeReviewReadExtensions for Provider {
+    fn blob(&self, id: &str, _max_bytes: u32) -> ReviewResult<Option<Vec<u8>>> {
+        self.blobs
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| Err(error(ReviewErrorKind::NotFound)))
+    }
+}
+
 impl ChangeReviewPort for Provider {
     fn info(&self) -> ReviewProviderInfo {
         ReviewProviderInfo {
@@ -75,13 +84,6 @@ impl ChangeReviewPort for Provider {
             (OLD, NEW, WhitespaceMode::Exact)
         );
         self.comparison.clone()
-    }
-
-    fn blob(&self, id: &str, _max_bytes: u32) -> ReviewResult<Option<Vec<u8>>> {
-        self.blobs
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| Err(error(ReviewErrorKind::NotFound)))
     }
 
     fn execute(&self, _request: &ReviewOperationRequest) -> ReviewResult<ReviewEffect> {

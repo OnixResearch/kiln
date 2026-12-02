@@ -760,7 +760,7 @@ impl Engine {
                     };
                     (
                         fanout.active_count(),
-                        usize::from(fanout.max_concurrency),
+                        u32::from(fanout.max_concurrency),
                         fanout.budget.can_admit(),
                         fanout.claim_policy,
                         fanout.children.get(idx).cloned(),

@@ -529,15 +529,17 @@ impl Implementer {
             {
                 let receipt = receipt_for(&retained);
                 kiln_core::implementation::admit_native_git_receipt(
-                    work,
-                    attempt,
-                    &retained.plan,
-                    &retained.plan_identity,
-                    &receipt,
-                    kiln_core::implementation::NativeGitCurrentness {
-                        authority: true,
-                        policy: true,
-                        review: true,
+                    kiln_core::implementation::NativeGitReceiptInput {
+                        work,
+                        attempt,
+                        plan: &retained.plan,
+                        plan_id: &retained.plan_identity,
+                        receipt: &receipt,
+                        current: kiln_core::implementation::NativeGitCurrentness {
+                            authority: true,
+                            policy: true,
+                            review: true,
+                        },
                     },
                 )
                 .map_err(show)?;
@@ -608,15 +610,17 @@ impl Implementer {
             );
         }
         kiln_core::implementation::admit_native_git_receipt(
-            work,
-            attempt,
-            &effect.plan,
-            &effect.plan_identity,
-            integration,
-            kiln_core::implementation::NativeGitCurrentness {
-                authority: true,
-                policy: true,
-                review: true,
+            kiln_core::implementation::NativeGitReceiptInput {
+                work,
+                attempt,
+                plan: &effect.plan,
+                plan_id: &effect.plan_identity,
+                receipt: integration,
+                current: kiln_core::implementation::NativeGitCurrentness {
+                    authority: true,
+                    policy: true,
+                    review: true,
+                },
             },
         )
         .map_err(show)?;

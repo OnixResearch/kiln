@@ -11,6 +11,8 @@ struct Provider {
     comparison: CommitComparison,
 }
 
+impl kiln_provider_api::change_review::ChangeReviewReadExtensions for Provider {}
+
 impl ChangeReviewPort for Provider {
     fn info(&self) -> ReviewProviderInfo {
         ReviewProviderInfo {

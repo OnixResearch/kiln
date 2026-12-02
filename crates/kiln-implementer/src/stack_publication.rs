@@ -121,14 +121,14 @@ impl Implementer {
             .verification
             .as_ref()
             .ok_or("stack publication requires retained verification")?;
-        let stack = admit_stack_plan(
-            &facts.work,
-            &facts.attempt,
+        let stack = admit_stack_plan(kiln_core::implementation::StackPlanInput {
+            work: &facts.work,
+            attempt: &facts.attempt,
             handoff,
             verification,
             layer_verifications,
             plan,
-        )
+        })
         .map_err(diagnostic)?;
         let top_candidate = plan
             .layers
@@ -179,14 +179,14 @@ impl Implementer {
             .verification
             .as_ref()
             .ok_or("stack publication requires retained verification")?;
-        let stack = admit_stack_plan(
+        let stack = admit_stack_plan(kiln_core::implementation::StackPlanInput {
             work,
             attempt,
             handoff,
             verification,
             layer_verifications,
             plan,
-        )
+        })
         .map_err(diagnostic)?;
         let key = plan_key(identity);
         let (existing, version) = load_optional::<RetainedStackPlan>(&transaction, &key)?;

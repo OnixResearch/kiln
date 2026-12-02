@@ -1,0 +1,254 @@
+use alloc::string::ToString;
+
+mod sealed {
+    pub trait Sealed {
+        fn within_len(self, len: usize) -> bool;
+        fn equals_u16(self, value: u16) -> bool;
+        fn index_slice<T>(self, slice: &[T]) -> Option<&T>;
+        fn index_slice_mut<T>(self, slice: &mut [T]) -> Option<&mut T>;
+        fn char_cutoff(self, value: &str) -> Option<usize>;
+    }
+}
+
+/// Cross-platform length bound accepted by Kiln validation helpers.
+pub trait ByteBound: sealed::Sealed + Copy {}
+
+impl sealed::Sealed for usize {
+    fn within_len(self, len: usize) -> bool {
+        len <= self
+    }
+
+    fn equals_u16(self, value: u16) -> bool {
+        self == usize::from(value)
+    }
+
+    fn index_slice<T>(self, slice: &[T]) -> Option<&T> {
+        slice.get(self)
+    }
+
+    fn index_slice_mut<T>(self, slice: &mut [T]) -> Option<&mut T> {
+        slice.get_mut(self)
+    }
+
+    fn char_cutoff(self, value: &str) -> Option<usize> {
+        value.char_indices().nth(self).map(|(idx, _)| idx)
+    }
+}
+
+impl ByteBound for usize {}
+
+/// Return `true` when `bound` is at least `1`.
+#[must_use]
+pub fn is_nonzero_bound(bound: impl ByteBound) -> bool {
+    bound.within_len(1)
+}
+
+/// Return `true` when `bound` equals `value`.
+#[must_use]
+pub fn bound_equals_u16(bound: impl ByteBound, value: u16) -> bool {
+    bound.equals_u16(value)
+}
+
+/// Borrow the element of `slice` at `index` if in bounds.
+#[must_use]
+pub fn slice_get<T>(slice: &[T], index: impl ByteBound) -> Option<&T> {
+    index.index_slice(slice)
+}
+
+/// Mutably borrow the element of `slice` at `index` if in bounds.
+#[must_use]
+pub fn slice_get_mut<T>(slice: &mut [T], index: impl ByteBound) -> Option<&mut T> {
+    index.index_slice_mut(slice)
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+pub struct BoundedText(alloc::string::String);
+
+impl BoundedText {
+    pub fn new(
+        value: impl Into<alloc::string::String>,
+        max_bytes: impl ByteBound,
+        field: &'static str,
+    ) -> crate::CoreResult<Self> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(crate::Diagnostic::new(
+                "empty",
+                field,
+                "value must not be empty",
+            ));
+        }
+        if !max_bytes.within_len(value.len()) {
+            return Err(crate::Diagnostic::new(
+                "bound_exceeded",
+                field,
+                "value exceeds its named byte bound",
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Return `true` when the text is non-empty, within `max_bytes`, and free of control characters.
+    #[must_use]
+    pub fn is_valid(&self, max_bytes: impl ByteBound) -> bool {
+        self.bounded(max_bytes)
+    }
+
+    pub(crate) fn bounded(&self, max_bytes: impl ByteBound) -> bool {
+        !self.0.is_empty()
+            && max_bytes.within_len(self.0.len())
+            && !self.0.chars().any(char::is_control)
+    }
+}
+
+/// Return `true` when `value` is non-empty, within `max_bytes`, trimmed of leading
+/// and trailing whitespace, and free of control characters.
+#[must_use]
+pub fn bounded_line(value: &str, max_bytes: impl ByteBound) -> bool {
+    !value.is_empty()
+        && max_bytes.within_len(value.len())
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+/// Validate that `value` satisfies [`bounded_line`], returning a structured [`crate::Diagnostic`] on failure.
+pub fn validate_bounded_line(
+    value: &str,
+    max_bytes: impl ByteBound,
+    field: &'static str,
+) -> crate::CoreResult<()> {
+    if value.is_empty() {
+        return Err(crate::Diagnostic::new(
+            "empty",
+            field,
+            "value must not be empty",
+        ));
+    }
+    if !max_bytes.within_len(value.len()) {
+        return Err(crate::Diagnostic::new(
+            "bound_exceeded",
+            field,
+            "value exceeds its named byte bound",
+        ));
+    }
+    if value.trim() != value || value.chars().any(char::is_control) {
+        return Err(crate::Diagnostic::new(
+            "invalid_line",
+            field,
+            "value must not contain control characters or surrounding whitespace",
+        ));
+    }
+    Ok(())
+}
+
+/// Return `true` when `value` is non-empty, within `max_bytes`, and composed solely
+/// of ASCII graphic characters (no whitespace, control characters, or non-ASCII bytes).
+#[must_use]
+pub fn bounded_ascii_token(value: &str, max_bytes: impl ByteBound) -> bool {
+    !value.is_empty()
+        && max_bytes.within_len(value.len())
+        && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// Validate that `value` satisfies [`bounded_ascii_token`], returning a structured [`crate::Diagnostic`] on failure.
+pub fn validate_bounded_ascii_token(
+    value: &str,
+    max_bytes: impl ByteBound,
+    field: &'static str,
+) -> crate::CoreResult<()> {
+    if value.is_empty() {
+        return Err(crate::Diagnostic::new(
+            "empty",
+            field,
+            "value must not be empty",
+        ));
+    }
+    if !max_bytes.within_len(value.len()) {
+        return Err(crate::Diagnostic::new(
+            "bound_exceeded",
+            field,
+            "value exceeds its named byte bound",
+        ));
+    }
+    if !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(crate::Diagnostic::new(
+            "invalid_ascii_token",
+            field,
+            "value must contain only printable non-whitespace ASCII characters",
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_repo_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// Return `true` when `value` is a bounded `owner/repo` slug free of path traversal.
+#[must_use]
+pub fn is_valid_repository_slug(value: &str, max_bytes: impl ByteBound) -> bool {
+    !value.is_empty()
+        && max_bytes.within_len(value.len())
+        && value.split_once('/').is_some_and(|(owner, repo)| {
+            is_valid_repo_segment(owner) && is_valid_repo_segment(repo) && !repo.contains('/')
+        })
+}
+
+/// Validate that `value` satisfies [`is_valid_repository_slug`].
+pub fn validate_repository_slug(
+    value: &str,
+    max_bytes: impl ByteBound,
+    field: &'static str,
+) -> crate::CoreResult<()> {
+    if value.is_empty() {
+        return Err(crate::Diagnostic::new(
+            "empty",
+            field,
+            "value must not be empty",
+        ));
+    }
+    if !max_bytes.within_len(value.len()) {
+        return Err(crate::Diagnostic::new(
+            "bound_exceeded",
+            field,
+            "value exceeds its named byte bound",
+        ));
+    }
+    if !is_valid_repository_slug(value, max_bytes) {
+        return Err(crate::Diagnostic::new(
+            "invalid_repository_slug",
+            field,
+            "repository must be a valid `owner/repo` ASCII slug",
+        ));
+    }
+    Ok(())
+}
+
+/// Return `true` when `value` is a 64-character hexadecimal BLAKE3 digest string.
+#[must_use]
+pub fn is_valid_blake3_hex(value: &str) -> bool {
+    value.len() == crate::BLAKE3_HEX_BYTES && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Return at most the first `max_chars` Unicode scalar values of `value` without panicking.
+#[must_use]
+pub fn short_id(value: &str, max_chars: impl ByteBound) -> &str {
+    match max_chars.char_cutoff(value) {
+        Some(byte_idx) => value.get(..byte_idx).unwrap_or(value),
+        None => value,
+    }
+}
+
+pub(crate) fn into_owned_string(value: &str) -> alloc::string::String {
+    value.to_string()
+}
