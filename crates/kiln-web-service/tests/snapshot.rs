@@ -1,274 +1,175 @@
 use base64::Engine as _;
-use git2::{Repository, Signature};
-use kiln_core::source::GitSnapshotLimits;
-use kiln_web_service::snapshot::{MAX_SNAPSHOT_BYTES, SnapshotFile, capture, reconstruct};
-use std::path::Path;
 
-fn fixture() -> (tempfile::TempDir, Repository, String) {
-    let root = tempfile::tempdir()
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture directory", error));
-    let repository = Repository::init(root.path())
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture repository", error));
-    std::fs::write(root.path().join("input"), b"committed\n")
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture input", error));
-    std::fs::write(root.path().join("remove"), b"remove me\n")
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture input", error));
-    std::fs::write(root.path().join(".gitignore"), b"secret\n")
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture ignore", error));
-    let mut index = repository
-        .index()
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture index", error));
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn fixture() -> TestResult<(tempfile::TempDir, git2::Repository, String)> {
+    let root = tempfile::tempdir()?;
+    let repository = git2::Repository::init(root.path())?;
+    std::fs::write(root.path().join("input"), b"committed\n")?;
+    std::fs::write(root.path().join("remove"), b"remove me\n")?;
+    std::fs::write(root.path().join(".gitignore"), b"secret\n")?;
+    let mut index = repository.index()?;
     for name in ["input", "remove", ".gitignore"] {
-        index
-            .add_path(Path::new(name))
-            .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture stage", error));
+        index.add_path(std::path::Path::new(name))?;
     }
-    index
-        .write()
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture index write", error));
-    let tree = index
-        .write_tree()
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture tree", error));
-    let signature = Signature::now("Fixture", "fixture@kiln.invalid")
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture signature", error));
-    let base = repository
-        .commit(
-            Some("refs/heads/main"),
-            &signature,
-            &signature,
-            "base",
-            &repository
-                .find_tree(tree)
-                .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture tree", error)),
-            &[],
-        )
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture commit", error));
-    repository
-        .set_head("refs/heads/main")
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "fixture head", error));
-    (root, repository, base.to_string())
+    index.write()?;
+    let tree = index.write_tree()?;
+    let signature = git2::Signature::now("Fixture", "fixture@kiln.invalid")?;
+    let base = repository.commit(
+        Some("refs/heads/main"),
+        &signature,
+        &signature,
+        "base",
+        &repository.find_tree(tree)?,
+        &[],
+    )?;
+    repository.set_head("refs/heads/main")?;
+    Ok((root, repository, base.to_string()))
 }
-fn limits() -> GitSnapshotLimits {
-    GitSnapshotLimits {
+
+fn limits() -> kiln_core::source::GitSnapshotLimits {
+    kiln_core::source::GitSnapshotLimits {
         max_entries: 100,
         max_path_bytes: 4096,
-        max_file_bytes: MAX_SNAPSHOT_BYTES,
-        max_total_bytes: MAX_SNAPSHOT_BYTES * 2,
+        max_file_bytes: kiln_web_service::snapshot::MAX_SNAPSHOT_BYTES,
+        max_total_bytes: kiln_web_service::snapshot::MAX_SNAPSHOT_BYTES * 2,
     }
+}
+
+fn assert_synthetic_commit(
+    reconstructed: &kiln_web_service::snapshot::SyntheticRepository,
+    manifest: &kiln_web_service::snapshot::SnapshotManifest,
+    base: &str,
+) -> TestResult {
+    let synthetic = git2::Repository::open(&reconstructed.repository_path)?;
+    let commit = synthetic.find_commit(git2::Oid::from_str(&reconstructed.revision)?)?;
+    assert_eq!(commit.parent_id(0)?.to_string(), base);
+    let message = commit.message()?;
+    assert!(message.contains(&manifest.identity()?));
+    let tree = commit.tree()?;
+    let input_blob = synthetic.find_blob(tree.get_path(std::path::Path::new("input"))?.id())?;
+    assert_eq!(input_blob.content(), b"explicit modified bytes\0\xff\n");
+    let new_blob = synthetic.find_blob(tree.get_path(std::path::Path::new("new"))?.id())?;
+    assert_eq!(new_blob.content(), b"explicit untracked\n");
+    assert!(tree.get_path(std::path::Path::new("remove")).is_err());
+    assert!(tree.get_path(std::path::Path::new("secret")).is_err());
+    Ok(())
 }
 
 #[test]
-fn explicit_snapshot_reconstructs_identically_on_independent_backing_without_changing_user_git() {
-    let (root, repository, base) = fixture();
-    let remote_root = tempfile::tempdir()
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "worker storage", error));
-    let independent = Repository::clone(
-        root.path()
-            .to_str()
-            .unwrap_or_else(|| unreachable!("{}", "fixture path")),
-        remote_root.path().join("backing"),
-    )
-    .unwrap_or_else(|error| unreachable!("{}: {:?}", "independent clone", error));
-    let index_before = std::fs::read(repository.path().join("index"))
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "index snapshot", error));
+fn explicit_snapshot_reconstructs_identically_on_independent_backing_without_changing_user_git()
+-> TestResult {
+    let (root, repository, base) = fixture()?;
+    let remote_root = tempfile::tempdir()?;
+    let root_str = root.path().to_str().ok_or("fixture path not UTF-8")?;
+    let independent = git2::Repository::clone(root_str, remote_root.path().join("backing"))?;
+    let index_before = std::fs::read(repository.path().join("index"))?;
     std::fs::write(
         root.path().join("input"),
         b"explicit modified bytes\0\xff\n",
-    )
-    .unwrap_or_else(|error| unreachable!("{}: {:?}", "dirty bytes", error));
-    std::fs::write(root.path().join("new"), b"explicit untracked\n")
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "untracked bytes", error));
-    std::fs::write(root.path().join("secret"), b"not uploaded")
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "ignored fixture", error));
-    std::fs::remove_file(root.path().join("remove"))
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "explicit deletion", error));
-    let manifest = capture(
-        root.path(),
-        "project".into(),
-        "refs/heads/main".into(),
-        base.clone(),
-        &["new".into(), "input".into()],
-        &["remove".into()],
-    )
-    .unwrap_or_else(|error| unreachable!("{}: {:?}", "snapshot capture", error));
-    assert_eq!(
-        manifest
-            .files
-            .iter()
-            .map(|f| f.path.as_str())
-            .collect::<Vec<_>>(),
-        ["input", "new", "remove"]
-    );
-    let a = reconstruct(root.path(), &manifest, &limits())
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "controller reconstruction", error));
-    let b = reconstruct(
-        independent
-            .workdir()
-            .unwrap_or_else(|| unreachable!("{}", "worker workdir")),
-        &manifest,
-        &limits(),
-    )
-    .unwrap_or_else(|error| unreachable!("{}: {:?}", "independent reconstruction", error));
+    )?;
+    std::fs::write(root.path().join("new"), b"explicit untracked\n")?;
+    std::fs::write(root.path().join("secret"), b"not uploaded")?;
+    std::fs::remove_file(root.path().join("remove"))?;
+    let manifest =
+        kiln_web_service::snapshot::capture(kiln_web_service::snapshot::CaptureRequest {
+            repository_path: root.path(),
+            project_id: "project".into(),
+            reference: "refs/heads/main".into(),
+            base_revision: base.clone(),
+            includes: &["new".into(), "input".into()],
+            deletes: &["remove".into()],
+        })?;
+    let paths: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["input", "new", "remove"]);
+    let a = kiln_web_service::snapshot::reconstruct(root.path(), &manifest, &limits())?;
+    let workdir = independent.workdir().ok_or("worker workdir missing")?;
+    let b = kiln_web_service::snapshot::reconstruct(workdir, &manifest, &limits())?;
     assert_eq!(a.revision, b.revision);
     assert_ne!(a.revision, base);
     assert!(
         repository
-            .find_commit(
-                git2::Oid::from_str(&a.revision)
-                    .unwrap_or_else(|error| unreachable!("snapshot oid: {error}"))
-            )
+            .find_commit(git2::Oid::from_str(&a.revision)?)
             .is_err()
     );
-    let synthetic = Repository::open(&b.repository_path)
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "synthetic repo", error));
-    let commit = synthetic
-        .find_commit(
-            git2::Oid::from_str(&b.revision)
-                .unwrap_or_else(|error| unreachable!("{}: {:?}", "snapshot oid", error)),
-        )
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "synthetic commit", error));
+    assert_synthetic_commit(&b, &manifest, &base)?;
+    let head_target = repository.head()?.target().ok_or("head target missing")?;
+    assert_eq!(head_target.to_string(), base);
     assert_eq!(
-        commit
-            .parent_id(0)
-            .unwrap_or_else(|error| unreachable!("bound parent: {error}"))
-            .to_string(),
-        base
-    );
-    assert!(
-        commit
-            .message()
-            .unwrap_or_else(|_| unreachable!("provenance message"))
-            .contains(
-                &manifest
-                    .identity()
-                    .unwrap_or_else(|error| unreachable!("manifest identity: {error}"))
-            )
-    );
-    let tree = commit
-        .tree()
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "synthetic tree", error));
-    assert_eq!(
-        synthetic
-            .find_blob(
-                tree.get_path(Path::new("input"))
-                    .unwrap_or_else(|error| unreachable!("modified entry: {error}"))
-                    .id()
-            )
-            .unwrap_or_else(|error| unreachable!("modified blob: {error}"))
-            .content(),
-        b"explicit modified bytes\0\xff\n"
-    );
-    assert_eq!(
-        synthetic
-            .find_blob(
-                tree.get_path(Path::new("new"))
-                    .unwrap_or_else(|error| unreachable!("new entry: {error}"))
-                    .id()
-            )
-            .unwrap_or_else(|error| unreachable!("new blob: {error}"))
-            .content(),
-        b"explicit untracked\n"
-    );
-    assert!(tree.get_path(Path::new("remove")).is_err());
-    assert!(tree.get_path(Path::new("secret")).is_err());
-    assert_eq!(
-        repository
-            .head()
-            .unwrap_or_else(|error| unreachable!("unchanged head: {error}"))
-            .target()
-            .unwrap_or_else(|| unreachable!("head target"))
-            .to_string(),
-        base
-    );
-    assert_eq!(
-        std::fs::read(repository.path().join("index"))
-            .unwrap_or_else(|error| unreachable!("unchanged index: {error}")),
+        std::fs::read(repository.path().join("index"))?,
         index_before
     );
     assert_eq!(
-        std::fs::read(root.path().join("input"))
-            .unwrap_or_else(|error| unreachable!("unchanged worktree: {error}")),
+        std::fs::read(root.path().join("input"))?,
         b"explicit modified bytes\0\xff\n"
     );
+    Ok(())
 }
 
-#[test]
-fn stale_link_ignored_duplicate_and_oversized_inputs_fail_closed() {
-    let (root, _, base) = fixture();
-    std::fs::write(root.path().join("secret"), b"private")
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "ignored fixture", error));
-    std::os::unix::fs::symlink("input", root.path().join("link"))
-        .unwrap_or_else(|error| unreachable!("{}: {:?}", "link fixture", error));
+fn capture_fixture(
+    root: &std::path::Path,
+    base: String,
+    includes: &[String],
+    deletes: &[String],
+) -> Result<kiln_web_service::snapshot::SnapshotManifest, String> {
+    kiln_web_service::snapshot::capture(kiln_web_service::snapshot::CaptureRequest {
+        repository_path: root,
+        project_id: "project".into(),
+        reference: "refs/heads/main".into(),
+        base_revision: base,
+        includes,
+        deletes,
+    })
+}
+
+fn assert_invalid_captures_fail(root: &std::path::Path, base: &str) {
     for path in ["secret", "link", "../input", ".git/config"] {
-        assert!(
-            capture(
-                root.path(),
-                "project".into(),
-                "refs/heads/main".into(),
-                base.clone(),
-                &[path.into()],
-                &[]
-            )
-            .is_err()
-        );
+        assert!(capture_fixture(root, base.to_owned(), &[path.into()], &[]).is_err());
     }
+    assert!(capture_fixture(root, "f".repeat(40), &["input".into()], &[]).is_err());
     assert!(
-        capture(
-            root.path(),
-            "project".into(),
-            "refs/heads/main".into(),
-            "f".repeat(40),
-            &["input".into()],
-            &[]
-        )
-        .is_err()
-    );
-    assert!(
-        capture(
-            root.path(),
-            "project".into(),
-            "refs/heads/main".into(),
-            base.clone(),
+        capture_fixture(
+            root,
+            base.to_owned(),
             &["input".into(), "input".into()],
             &[]
         )
         .is_err()
     );
-    assert!(
-        capture(
-            root.path(),
-            "project".into(),
-            "refs/heads/main".into(),
-            base.clone(),
-            &[],
-            &["remove".into()]
-        )
-        .is_err()
-    );
-    let mut manifest = capture(
-        root.path(),
-        "project".into(),
-        "refs/heads/main".into(),
-        base,
-        &["input".into()],
-        &[],
-    )
-    .unwrap_or_else(|error| unreachable!("{}: {:?}", "unchanged selected input", error));
-    assert!(reconstruct(root.path(), &manifest, &limits()).is_err());
-    manifest
-        .files
-        .first_mut()
-        .unwrap_or_else(|| unreachable!("{}", "selected fixture file"))
-        .body_base64 =
-        Some(base64::engine::general_purpose::STANDARD.encode(vec![0; MAX_SNAPSHOT_BYTES + 1]));
+    assert!(capture_fixture(root, base.to_owned(), &[], &["remove".into()]).is_err());
+}
+
+#[test]
+fn stale_link_ignored_duplicate_and_oversized_inputs_fail_closed() -> TestResult {
+    let (root, _, base) = fixture()?;
+    std::fs::write(root.path().join("secret"), b"private")?;
+    std::os::unix::fs::symlink("input", root.path().join("link"))?;
+    assert_invalid_captures_fail(root.path(), &base);
+    let mut manifest = capture_fixture(root.path(), base, &["input".into()], &[])?;
+    assert!(kiln_web_service::snapshot::reconstruct(root.path(), &manifest, &limits()).is_err());
+    {
+        let first = manifest
+            .files
+            .first_mut()
+            .ok_or("selected fixture file missing")?;
+        first.body_base64 = Some(base64::engine::general_purpose::STANDARD.encode(vec![
+            0;
+            kiln_web_service::snapshot::MAX_SNAPSHOT_BYTES
+                + 1
+        ]));
+    }
     assert!(manifest.admit().is_err());
-    *manifest
-        .files
-        .first_mut()
-        .unwrap_or_else(|| unreachable!("{}", "selected fixture file")) = SnapshotFile {
-        path: "../escape".into(),
-        executable: false,
-        body_base64: Some("".into()),
-    };
+    {
+        let first = manifest
+            .files
+            .first_mut()
+            .ok_or("selected fixture file missing")?;
+        *first = kiln_web_service::snapshot::SnapshotFile {
+            path: "../escape".into(),
+            executable: false,
+            body_base64: Some(String::new()),
+        };
+    }
     assert!(manifest.admit().is_err());
+    Ok(())
 }

@@ -1,0 +1,282 @@
+pub(crate) struct EventHubState {
+    pub(crate) ci_version: u64,
+    pub(crate) ci_snapshot: Option<std::sync::Arc<Vec<u8>>>,
+    pub(crate) fleet: Option<super::model::CachedFleetData>,
+    pub(crate) cairn_version: Option<String>,
+    pub(crate) cairn_event: Option<std::sync::Arc<Vec<u8>>>,
+    pub(crate) attention_digest: Option<String>,
+    pub(crate) attention_event: Option<std::sync::Arc<Vec<u8>>>,
+    next_sub_id: u64,
+    pub(crate) subscribers: Vec<super::model::SubscriberHandle>,
+    pub(crate) watcher_wakeup: bool,
+}
+
+pub(crate) struct EventHub {
+    pub(crate) state: std::sync::Mutex<EventHubState>,
+    pub(crate) watcher_cv: std::sync::Condvar,
+}
+
+pub(crate) struct EventSubscription<'a> {
+    id: u64,
+    hub: &'a EventHub,
+    pub(crate) queue: std::sync::Arc<(
+        std::sync::Mutex<super::model::SubscriberQueue>,
+        std::sync::Condvar,
+    )>,
+}
+
+impl Drop for EventSubscription<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.queue.0.lock() {
+            q.closed = true;
+            self.queue.1.notify_all();
+        }
+        if let Ok(mut state) = self.hub.state.lock() {
+            state.subscribers.retain(|sub| sub.id != self.id);
+        }
+    }
+}
+
+fn collect_initial_events(
+    state: &EventHubState,
+    channels: [bool; 4],
+) -> Vec<super::model::BroadcastEvent> {
+    let mut initial = Vec::with_capacity(4);
+    if channels[super::model::CHANNEL_CI]
+        && let Some(data) = &state.ci_snapshot
+    {
+        initial.push(super::model::BroadcastEvent::Ci {
+            data: std::sync::Arc::clone(data),
+        });
+    }
+    if channels[super::model::CHANNEL_FLEET]
+        && let Some(fleet) = &state.fleet
+    {
+        if fleet.available {
+            if let (Some(version), Some(data)) = (&fleet.version, &fleet.snapshot_bytes) {
+                initial.push(super::model::BroadcastEvent::Fleet {
+                    version: version.clone(),
+                    data: std::sync::Arc::clone(data),
+                });
+            }
+        } else if let Some(data) = &fleet.snapshot_bytes {
+            initial.push(super::model::BroadcastEvent::FleetUnavailable {
+                data: std::sync::Arc::clone(data),
+            });
+        }
+    }
+    if channels[super::model::CHANNEL_CAIRN]
+        && let Some(data) = &state.cairn_event
+    {
+        initial.push(super::model::BroadcastEvent::Cairn {
+            data: std::sync::Arc::clone(data),
+        });
+    }
+    if channels[super::model::CHANNEL_ATTENTION]
+        && let Some(data) = &state.attention_event
+    {
+        initial.push(super::model::BroadcastEvent::Attention {
+            data: std::sync::Arc::clone(data),
+        });
+    }
+    initial
+}
+
+impl EventHub {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(EventHubState {
+                ci_version: 0,
+                ci_snapshot: None,
+                fleet: None,
+                cairn_version: None,
+                cairn_event: None,
+                attention_digest: None,
+                attention_event: None,
+                next_sub_id: 1,
+                subscribers: Vec::new(),
+                watcher_wakeup: false,
+            }),
+            watcher_cv: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn versions_snapshot(&self) -> (u64, Option<String>) {
+        self.state.lock().ok().map_or((0_u64, None), |state| {
+            (
+                state.ci_version,
+                state.fleet.as_ref().and_then(|fleet| fleet.version.clone()),
+            )
+        })
+    }
+
+    pub(crate) fn wake_watcher(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.watcher_wakeup = true;
+            for sub in &state.subscribers {
+                sub.queue.1.notify_all();
+            }
+            self.watcher_cv.notify_all();
+        }
+    }
+
+    pub(crate) fn cached_fleet_attention(&self) -> Option<super::model::CachedFleetData> {
+        self.state.lock().ok().and_then(|state| state.fleet.clone())
+    }
+
+    pub(crate) fn subscribe(
+        &self,
+        channels: [bool; 4],
+    ) -> (EventSubscription<'_>, super::model::InitialSnapshot) {
+        let queue = std::sync::Arc::new((
+            std::sync::Mutex::new(super::model::SubscriberQueue::default()),
+            std::sync::Condvar::new(),
+        ));
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = state.next_sub_id;
+        state.next_sub_id = state.next_sub_id.saturating_add(1);
+        state.subscribers.push(super::model::SubscriberHandle {
+            id,
+            channels,
+            queue: std::sync::Arc::clone(&queue),
+        });
+        let snapshot = super::model::InitialSnapshot {
+            ci_version: state.ci_version,
+            fleet_version: state.fleet.as_ref().and_then(|f| f.version.clone()),
+            events: collect_initial_events(&state, channels),
+        };
+        (
+            EventSubscription {
+                id,
+                hub: self,
+                queue,
+            },
+            snapshot,
+        )
+    }
+
+    fn dispatch_locked(state: &mut EventHubState, event: super::model::BroadcastEvent) {
+        let ch = event.channel_index();
+        state.subscribers.retain(|sub| {
+            let Ok(mut q) = sub.queue.0.lock() else {
+                return false;
+            };
+            if q.closed {
+                return false;
+            }
+            if sub.channels.get(ch).copied().unwrap_or(false) {
+                if q.events.len() >= super::model::MAX_SSE_SUBSCRIBER_QUEUE {
+                    if let Some(pos) = q.events.iter().position(|old| old.channel_index() == ch) {
+                        q.events.remove(pos);
+                    } else {
+                        q.events.pop_front();
+                    }
+                }
+                q.events.push_back(event.clone());
+                sub.queue.1.notify_one();
+            }
+            true
+        });
+    }
+
+    pub(crate) fn publish_ci(&self, version: u64, data: Vec<u8>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.ci_snapshot.is_some() && state.ci_version == version {
+            return false;
+        }
+        let arc = std::sync::Arc::new(data);
+        state.ci_version = version;
+        state.ci_snapshot = Some(std::sync::Arc::clone(&arc));
+        Self::dispatch_locked(&mut state, super::model::BroadcastEvent::Ci { data: arc });
+        true
+    }
+
+    pub(crate) fn publish_fleet_available(&self, cached: super::model::CachedFleetData) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let is_same = state.fleet.as_ref().is_some_and(|prev| {
+            prev.available && prev.version.is_some() && prev.version == cached.version
+        });
+        if is_same {
+            return false;
+        }
+        let Some(version) = cached.version.clone() else {
+            return false;
+        };
+        let Some(data) = cached.snapshot_bytes.clone() else {
+            return false;
+        };
+        state.fleet = Some(cached);
+        Self::dispatch_locked(
+            &mut state,
+            super::model::BroadcastEvent::Fleet { version, data },
+        );
+        true
+    }
+
+    pub(crate) fn publish_fleet_unavailable(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.fleet.as_ref().is_some_and(|prev| !prev.available) {
+            return false;
+        }
+        let data = std::sync::Arc::new(
+            serde_json::json!({
+                "unavailable": true,
+                "error": "fleet_unavailable",
+            })
+            .to_string()
+            .into_bytes(),
+        );
+        state.fleet = Some(super::model::CachedFleetData {
+            available: false,
+            version: None,
+            snapshot_bytes: Some(std::sync::Arc::clone(&data)),
+            claims_bytes: None,
+            decisions_bytes: None,
+            attempts_bytes: None,
+        });
+        Self::dispatch_locked(
+            &mut state,
+            super::model::BroadcastEvent::FleetUnavailable { data },
+        );
+        true
+    }
+
+    pub(crate) fn publish_cairn(&self, version: String, data: Vec<u8>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.cairn_version.as_deref() == Some(version.as_str()) {
+            return false;
+        }
+        let arc = std::sync::Arc::new(data);
+        state.cairn_version = Some(version);
+        state.cairn_event = Some(std::sync::Arc::clone(&arc));
+        Self::dispatch_locked(
+            &mut state,
+            super::model::BroadcastEvent::Cairn { data: arc },
+        );
+        true
+    }
+
+    pub(crate) fn publish_attention(&self, digest: String, data: Vec<u8>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.attention_digest.as_deref() == Some(digest.as_str()) {
+            return false;
+        }
+        let arc = std::sync::Arc::new(data);
+        state.attention_digest = Some(digest);
+        state.attention_event = Some(std::sync::Arc::clone(&arc));
+        Self::dispatch_locked(
+            &mut state,
+            super::model::BroadcastEvent::Attention { data: arc },
+        );
+        true
+    }
+
+    pub(crate) fn publish_repositories(&self, _version: String, data: Vec<u8>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let arc = std::sync::Arc::new(data);
+        Self::dispatch_locked(
+            &mut state,
+            super::model::BroadcastEvent::Repositories { data: arc },
+        );
+    }
+}

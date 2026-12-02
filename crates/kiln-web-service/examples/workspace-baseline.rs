@@ -8,15 +8,13 @@
 //! cargo run -p kiln-web-service --example workspace-baseline -- \
 //!     --corpus fixtures/workspace-corpus/corpus.json --out receipt.json
 //! ```
-#[path = "workspace_baseline/harness.rs"]
+#[path = "workspacebaseline/mod.rs"]
 mod harness;
 
 use std::io::Write;
-use std::process::ExitCode;
 
-fn arguments() -> Result<(String, String), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
+fn arguments(args: &[String]) -> Result<(String, String), String> {
+    match args {
         [corpus_flag, corpus, out_flag, out]
             if corpus_flag == "--corpus" && out_flag == "--out" =>
         {
@@ -26,8 +24,8 @@ fn arguments() -> Result<(String, String), String> {
     }
 }
 
-fn run() -> harness::Result {
-    let (corpus_path, out_path) = arguments()?;
+fn run(args: &[String]) -> harness::Result {
+    let (corpus_path, out_path) = arguments(args)?;
     let metadata = std::fs::symlink_metadata(&corpus_path)?;
     if !metadata.is_file() || metadata.len() > harness::MAX_CORPUS_BYTES {
         return Err("the corpus must be a bounded ordinary file".into());
@@ -52,12 +50,18 @@ fn run() -> harness::Result {
     Ok(())
 }
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+#[allow(
+    unknown_lints,
+    ambient_env,
+    reason = "the binary composition root captures argv once before pure argument admission"
+)]
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("workspace-baseline: {error}");
-            ExitCode::FAILURE
+            std::process::ExitCode::FAILURE
         }
     }
 }

@@ -1,12 +1,25 @@
 //! Authenticated single-tenant CI application shell; provider mechanisms stay behind ports.
 
-pub mod access;
-pub mod automation;
+mod accessmod;
+pub mod access {
+    pub use crate::accessmod::*;
+}
+pub(crate) mod assets;
+mod automod;
+pub mod automation {
+    pub use crate::automod::*;
+}
 pub mod badges;
-pub mod cache;
+mod blobvault;
+pub mod cache {
+    pub use crate::blobvault::*;
+}
 pub use kiln_cairn_service::cairn_authoring;
 pub use kiln_cairn_service::cairn_workspace;
-pub mod campaign_controls;
+mod campaigncontrols;
+pub mod campaign_controls {
+    pub use crate::campaigncontrols::*;
+}
 pub mod cobs;
 pub mod cockpit;
 pub mod code_review {
@@ -30,17 +43,37 @@ pub mod code_review {
         )
     }
 }
-mod delivery_observations;
-pub mod developer;
-pub mod dispatch_recovery;
-pub mod egglog_verify;
+mod deliveryobs;
+mod devcli;
+pub mod developer {
+    pub use crate::devcli::*;
+}
+mod dispatchrec;
+pub mod dispatch_recovery {
+    pub use crate::dispatchrec::*;
+}
+mod egglogcheck;
+pub mod egglog_verify {
+    pub use crate::egglogcheck::*;
+}
 pub mod engine;
+mod execartifacts;
 pub mod execution;
-pub mod execution_artifacts;
+pub mod execution_artifacts {
+    pub use crate::execartifacts::*;
+}
 pub mod fanouts;
-pub mod feeds;
+mod syndication;
+pub mod feeds {
+    pub use crate::syndication::*;
+}
 pub mod fleet;
-pub mod guest_move;
+mod guestmove;
+mod upstreamfleet;
+pub mod guest_move {
+    pub use crate::guestmove::*;
+}
+pub mod host;
 pub mod implementation_campaign {
     pub use kiln_cairn_service::implementation_campaign::*;
 
@@ -61,24 +94,54 @@ pub mod implementation_campaign {
 pub use kiln_cairn_service::inventory;
 pub use kiln_cairn_service::inventory_collection;
 pub use kiln_cairn_service::lattice_authoring;
-pub mod lattice_drafts;
+mod latticedrafts;
+pub mod lattice_drafts {
+    pub use crate::latticedrafts::*;
+}
 pub use kiln_review_service::monorepo;
 pub use kiln_review_service::preview;
-pub mod profile;
+mod cfgmodel;
+pub mod profile {
+    pub use crate::cfgmodel::*;
+}
 pub use kiln_review_service::reports;
-pub mod repository_catalog;
+mod repocatalog;
+pub mod repository_catalog {
+    pub use crate::repocatalog::*;
+}
 pub use kiln_review_service::reviews;
 pub use kiln_review_service::rollups;
 pub mod runbooks;
-pub mod runtime_evidence;
-pub mod schedule;
-pub mod snapshot;
+mod runtimeev;
+pub mod runtime_evidence {
+    pub use crate::runtimeev::*;
+}
+mod cadence;
+pub mod schedule {
+    pub use crate::cadence::*;
+}
+mod treebundle;
+pub mod snapshot {
+    pub use crate::treebundle::*;
+}
 pub mod sources;
-pub mod swarm_view;
-pub mod telemetry;
+mod swarmview;
+pub mod swarm_view {
+    pub use crate::swarmview::*;
+}
+mod metricswire;
+pub mod telemetry {
+    pub use crate::metricswire::*;
+}
 pub use kiln_cairn_service::work;
-pub mod worker;
+mod jobrunner;
+pub mod worker {
+    pub use crate::jobrunner::*;
+}
 
 mod auth;
 pub mod server;
-pub mod workspace_config;
+mod wsconfig;
+pub mod workspace_config {
+    pub use crate::wsconfig::*;
+}

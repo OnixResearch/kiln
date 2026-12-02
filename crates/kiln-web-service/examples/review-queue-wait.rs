@@ -7,20 +7,16 @@
 //! cargo run -p kiln-web-service --example review-queue-wait -- \
 //!     --load fixtures/review-queue-wait/load.json --out receipt.json
 //! ```
-#[path = "review_queue_wait/harness.rs"]
+#[path = "reviewqueuewait/mod.rs"]
 mod harness;
 
 use std::io::Write;
-use std::process::ExitCode;
-
-use kiln_web_service::code_review::queue_wait::{Load, Measurement, Receipt};
 
 /// Largest load file the fixture reads.
 const MAX_LOAD_BYTES: u64 = 64 * 1024;
 
-fn arguments() -> Result<(String, String), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
+fn arguments(args: &[String]) -> Result<(String, String), String> {
+    match args {
         [load_flag, load, out_flag, out] if load_flag == "--load" && out_flag == "--out" => {
             Ok((load.clone(), out.clone()))
         }
@@ -28,14 +24,16 @@ fn arguments() -> Result<(String, String), String> {
     }
 }
 
-fn run() -> harness::Result {
-    let (load_path, out_path) = arguments()?;
+fn run(args: &[String]) -> harness::Result {
+    let (load_path, out_path) = arguments(args)?;
     let metadata = std::fs::symlink_metadata(&load_path)?;
     if !metadata.is_file() || metadata.len() > MAX_LOAD_BYTES {
         return Err("the load must be a bounded ordinary file".into());
     }
-    let (load, identity) = Load::admit(&std::fs::read(&load_path)?)?;
-    let receipt = Receipt::new(&load, harness::run(&load)?)?;
+    let (load, identity) =
+        kiln_web_service::code_review::queue_wait::Load::admit(&std::fs::read(&load_path)?)?;
+    let receipt =
+        kiln_web_service::code_review::queue_wait::Receipt::new(&load, harness::run(&load)?)?;
     let mut bytes = serde_json::to_vec_pretty(&receipt)?;
     bytes.push(b'\n');
     // A retained receipt is never overwritten.
@@ -44,7 +42,9 @@ fn run() -> harness::Result {
         .create_new(true)
         .open(&out_path)?
         .write_all(&bytes)?;
-    if let Measurement::Measured { value } = &receipt.series.review_queue_wait.measurement {
+    if let kiln_web_service::code_review::queue_wait::Measurement::Measured { value } =
+        &receipt.series.review_queue_wait.measurement
+    {
         for arm in &value.arms {
             let counts = arm.summary.outcomes;
             println!(
@@ -64,12 +64,18 @@ fn run() -> harness::Result {
     Ok(())
 }
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+#[allow(
+    unknown_lints,
+    ambient_env,
+    reason = "the binary composition root captures argv once before pure argument admission"
+)]
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("review-queue-wait: {error}");
-            ExitCode::FAILURE
+            std::process::ExitCode::FAILURE
         }
     }
 }

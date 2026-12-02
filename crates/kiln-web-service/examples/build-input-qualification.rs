@@ -9,22 +9,25 @@
 //! cargo run -p kiln-web-service --example build-input-qualification -- \
 //!     --corpus fixtures/build-inputs/corpus.json --out receipt.json --execute
 //! ```
-#[path = "build_inputs/harness.rs"]
+#[path = "buildinputs/mod.rs"]
 mod harness;
 
 use std::io::Write;
-use std::path::PathBuf;
-use std::process::ExitCode;
 
 struct Arguments {
     corpus: String,
     out: String,
-    execute: bool,
+    is_execute: bool,
 }
 
-fn arguments() -> Result<Arguments, String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let (rest, execute) = match args.as_slice() {
+struct EnvCapture {
+    args: Vec<String>,
+    cargo_exe: Option<std::ffi::OsString>,
+    path: Option<std::ffi::OsString>,
+}
+
+fn arguments(args: &[String]) -> Result<Arguments, String> {
+    let (rest, is_execute) = match args {
         [rest @ .., flag] if flag == "--execute" => (rest, true),
         rest => (rest, false),
     };
@@ -35,7 +38,7 @@ fn arguments() -> Result<Arguments, String> {
             Ok(Arguments {
                 corpus: corpus.clone(),
                 out: out.clone(),
-                execute,
+                is_execute,
             })
         }
         _ => Err(
@@ -45,30 +48,38 @@ fn arguments() -> Result<Arguments, String> {
     }
 }
 
-fn cargo() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os("KILN_CARGO_EXE") {
-        return Ok(PathBuf::from(path));
+fn cargo_path(env: &EnvCapture) -> Result<(std::path::PathBuf, &std::ffi::OsStr), String> {
+    let path = env.path.as_deref().ok_or("PATH is unset")?;
+    if let Some(cargo) = &env.cargo_exe {
+        return Ok((std::path::PathBuf::from(cargo), path));
     }
-    let path = std::env::var_os("PATH").ok_or("PATH is unset")?;
-    harness::on_path(&path, "cargo").ok_or_else(|| "cargo is not on PATH".to_string())
+    let cargo =
+        harness::on_path(path, "cargo").ok_or_else(|| "cargo is not on PATH".to_string())?;
+    Ok((cargo, path))
 }
 
-fn run() -> harness::Result {
-    let arguments = arguments()?;
+fn run(env: &EnvCapture) -> harness::Result {
+    let arguments = arguments(&env.args)?;
     let metadata = std::fs::symlink_metadata(&arguments.corpus)?;
     if !metadata.is_file() || metadata.len() > harness::MAX_CORPUS_BYTES {
         return Err("the corpus must be a bounded ordinary file".into());
     }
-    let cargo = if arguments.execute {
-        Some(cargo()?)
+    let resolved = if arguments.is_execute {
+        Some(cargo_path(env)?)
     } else {
         None
     };
+    let toolchain = resolved
+        .as_ref()
+        .map(|(cargo, path)| harness::ToolchainInput {
+            cargo: cargo.as_path(),
+            path,
+        });
     let scratch = tempfile::tempdir()?;
     let receipt = harness::run(
         &std::fs::read(&arguments.corpus)?,
         scratch.path(),
-        cargo.as_deref(),
+        toolchain,
     )?;
     let mut bytes = serde_json::to_vec_pretty(&receipt)?;
     bytes.push(b'\n');
@@ -104,12 +115,22 @@ fn run() -> harness::Result {
     Ok(())
 }
 
-fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+#[allow(
+    unknown_lints,
+    ambient_env,
+    reason = "the binary composition root captures argv once before pure argument admission"
+)]
+fn main() -> std::process::ExitCode {
+    let env = EnvCapture {
+        args: std::env::args().skip(1).collect(),
+        cargo_exe: std::env::var_os("KILN_CARGO_EXE"),
+        path: std::env::var_os("PATH"),
+    };
+    match run(&env) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("build-input-qualification: {error}");
-            ExitCode::FAILURE
+            std::process::ExitCode::FAILURE
         }
     }
 }

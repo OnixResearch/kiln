@@ -1,0 +1,261 @@
+type ExactRuntimeQuery = (
+    kiln_core::types::ContentId,
+    u64,
+    kiln_core::types::ContentId,
+);
+
+fn native_runtime_query(target: &str) -> Option<ExactRuntimeQuery> {
+    let query = target.strip_prefix("/api/implementation/runtime-evidence?attempt=")?;
+    let (attempt, rest) = query.split_once("&fence=")?;
+    let (fence, work) = rest.split_once("&work=")?;
+    let identity = |value: &str| {
+        if value.len() != blake3::OUT_LEN * 2
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return None;
+        }
+        kiln_core::types::ContentId::from_blake3_hex(value).ok()
+    };
+    if fence.starts_with('0') || !fence.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((identity(attempt)?, fence.parse().ok()?, identity(work)?))
+}
+
+pub(crate) fn native_runtime_response(
+    request: &crate::server::wire::framing::Request,
+    profile: Option<&crate::runtime_evidence::RuntimeEvidenceProfile>,
+    principal: &crate::access::Principal,
+) -> crate::engine::ApiResponse {
+    const MAX_NATIVE_EVIDENCE_BYTES: usize = 64 * 1024;
+    if principal.role != crate::engine::Role::Operator {
+        return crate::server::wire::framing::error_response(
+            403,
+            "native_runtime_evidence_forbidden",
+        );
+    }
+    if request.method != "GET" || !request.body.is_empty() {
+        return crate::server::wire::framing::error_response(
+            405,
+            "native_runtime_evidence_read_only",
+        );
+    }
+    let Some((attempt, fence, work)) = native_runtime_query(&request.target) else {
+        return crate::server::wire::framing::error_response(
+            400,
+            "native_runtime_evidence_query_invalid",
+        );
+    };
+    let Some(profile) = profile else {
+        return crate::server::wire::framing::error_response(
+            503,
+            "native_runtime_evidence_not_configured",
+        );
+    };
+    let Ok(observation) = crate::runtime_evidence::read_lattice(profile, &work, &attempt, fence)
+    else {
+        return crate::server::wire::framing::error_response(
+            503,
+            "native_runtime_evidence_unavailable",
+        );
+    };
+    match serde_json::to_vec(&observation) {
+        Ok(body) if body.len() <= MAX_NATIVE_EVIDENCE_BYTES => crate::engine::ApiResponse {
+            status: 200,
+            content_type: "application/json",
+            body,
+            download_name: None,
+            headers: Vec::new(),
+        },
+        _ => crate::server::wire::framing::error_response(
+            503,
+            "native_runtime_evidence_response_invalid",
+        ),
+    }
+}
+
+pub(crate) fn delivery_environments_response(
+    request: &crate::server::wire::framing::Request,
+    context: &crate::server::boot::runtime::Context<'_>,
+    principal: &crate::access::Principal,
+) -> crate::engine::ApiResponse {
+    if context.profile.restricted_projection || principal.role == crate::engine::Role::Worker {
+        return crate::server::wire::framing::error_response(403, "delivery_observation_denied");
+    }
+    if request.method != "GET" || !request.body.is_empty() {
+        return crate::server::wire::framing::error_response(405, "delivery_read_only");
+    }
+    if request.target != "/api/delivery/environments" {
+        return crate::server::wire::framing::error_response(400, "delivery_query_invalid");
+    }
+    let Ok(now) = crate::engine::host_time_ms() else {
+        return crate::server::wire::framing::error_response(503, "clock_unavailable");
+    };
+    match crate::deliveryobs::read(context.delivery_observations, now) {
+        Ok(value) => crate::engine::ApiResponse {
+            status: 200,
+            content_type: "application/json",
+            body: value.to_string().into_bytes(),
+            download_name: None,
+            headers: Vec::new(),
+        },
+        Err(code) => crate::server::wire::framing::error_response(503, code),
+    }
+}
+
+pub(crate) fn badge_response_for_target(
+    target: &str,
+    context: &crate::server::boot::runtime::Context<'_>,
+) -> crate::engine::ApiResponse {
+    let Some((owner, repo, branch)) = crate::badges::parse_badge_target(target) else {
+        return crate::server::wire::framing::error_response(404, "not_found");
+    };
+    let ci = context
+        .engine
+        .lock()
+        .ok()
+        .map(|engine| engine.code_review_ci())
+        .unwrap_or_default();
+    let status = crate::badges::status_from_ci_facts(&owner, &repo, &ci);
+    crate::badges::badge_response(&owner, &repo, branch.as_deref(), status)
+}
+
+pub(crate) fn try_route_review_and_work(
+    path: &str,
+    request: &crate::server::wire::framing::Request,
+    context: &crate::server::boot::runtime::Context<'_>,
+    principal: &crate::access::Principal,
+) -> Option<crate::engine::ApiResponse> {
+    // r[impl kiln.review.authority]
+    if path == "/api/code-review" || path.starts_with("/api/code-review/") {
+        let now = match crate::engine::host_time_ms().and_then(|value| {
+            i64::try_from(value).map_err(|_| "review clock exceeds bound".to_owned())
+        }) {
+            Ok(value) => value,
+            Err(_) => {
+                return Some(crate::server::wire::framing::error_response(
+                    503,
+                    "clock_unavailable",
+                ));
+            }
+        };
+        let engine = match context.engine.lock() {
+            Ok(engine) => engine,
+            Err(_) => {
+                return Some(crate::server::wire::framing::error_response(
+                    503,
+                    "service_unavailable",
+                ));
+            }
+        };
+        let ci = engine.code_review_ci();
+        let preview_builds = engine.canonical_preview_builds();
+        return Some(context.code_review.response_with_preview_builds(
+            &request.method,
+            &request.target,
+            &request.body,
+            crate::code_review::RequestContext {
+                role: principal.role,
+                principal: &principal.id,
+                now_ms: now,
+                ci: &ci,
+            },
+            &preview_builds,
+        ));
+    }
+    // r[impl kiln.work.authority] r[impl kiln.work.monorepo.facts]
+    if path == "/api/work" || path.starts_with("/api/work/") {
+        let now = match crate::engine::host_time_ms().and_then(|value| {
+            i64::try_from(value).map_err(|_| "work clock exceeds bound".to_owned())
+        }) {
+            Ok(value) => value,
+            Err(_) => {
+                return Some(crate::server::wire::framing::error_response(
+                    503,
+                    "clock_unavailable",
+                ));
+            }
+        };
+        let ci = match context.engine.lock() {
+            Ok(engine) => engine.work_ci_facts(),
+            Err(_) => {
+                return Some(crate::server::wire::framing::error_response(
+                    503,
+                    "service_unavailable",
+                ));
+            }
+        };
+        return Some(context.work.response_with_ci(
+            &request.method,
+            &request.target,
+            &request.body,
+            principal.role,
+            &principal.id,
+            now,
+            &ci,
+        ));
+    }
+    try_route_readonly_browsers(path, request, context, principal)
+}
+
+fn try_route_readonly_browsers(
+    path: &str,
+    request: &crate::server::wire::framing::Request,
+    context: &crate::server::boot::runtime::Context<'_>,
+    principal: &crate::access::Principal,
+) -> Option<crate::engine::ApiResponse> {
+    if path == "/api/reviews" || path.starts_with("/api/reviews/") {
+        if principal.role == crate::engine::Role::Worker || request.method != "GET" {
+            return Some(super::bridge::denied(
+                request,
+                context,
+                Some(principal),
+                403,
+                "reviews_read_only",
+            ));
+        }
+        return Some(context.reviews.response(
+            &request.method,
+            &request.target,
+            &request.body,
+            principal.role,
+        ));
+    }
+    if path == "/api/sources" || path.starts_with("/api/sources/") {
+        if principal.role == crate::engine::Role::Worker || request.method != "GET" {
+            return Some(super::bridge::denied(
+                request,
+                context,
+                Some(principal),
+                403,
+                "sources_read_only",
+            ));
+        }
+        return Some(context.sources.response(
+            &request.method,
+            &request.target,
+            &request.body,
+            principal.role,
+        ));
+    }
+    if path == "/api/cobs" || path.starts_with("/api/cobs/") {
+        if principal.role == crate::engine::Role::Worker || request.method != "GET" {
+            return Some(super::bridge::denied(
+                request,
+                context,
+                Some(principal),
+                403,
+                "cobs_read_only",
+            ));
+        }
+        return Some(context.cobs.response(
+            &request.method,
+            &request.target,
+            &request.body,
+            principal.role,
+        ));
+    }
+    None
+}

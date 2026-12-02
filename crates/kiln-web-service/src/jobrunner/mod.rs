@@ -1,0 +1,155 @@
+//! Source-bound fixed-profile job shell with an empty ambient environment.
+//! An explicitly selected namespace policy confines reviewed commands; absent
+//! that policy they retain the worker account's filesystem/network authority.
+//! Bounded Exec owns deadlines, cancellation and the helper's process group.
+//! The per-step helper observes its sole child's resources; private bounded
+//! transports publish command output before completion.
+
+pub mod cache;
+pub(crate) mod exec;
+pub mod materialize;
+pub(crate) mod rpc;
+mod runner;
+pub mod writeback;
+
+pub use exec::cfg::{SourceContext, Step, WorkerProfile};
+pub use kiln_cairn_service::source_auth;
+pub use kiln_review_service::files;
+pub use rpc::{ExecutionBinding, ExecutionLogUpload, LogBounds, ServiceClient, ServiceConnection};
+pub use runner::run_job;
+
+/// Entry point for the worker heartbeat CLI subcommand.
+pub fn heartbeat_cli_main(arguments: impl Iterator<Item = String>) -> i32 {
+    rpc::beat::cli_main(arguments)
+}
+
+/// Fixed per-step observation helper selected before normal CLI parsing.
+pub fn stream_child_main(arguments: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    exec::pipe::child_main(arguments)
+}
+
+// r[impl kiln.web.worker]
+pub fn load_profile(path: &std::path::Path, identity: &str) -> Result<WorkerProfile, String> {
+    if !exec::cfg::hex(identity, 32) {
+        return Err("worker profile identity invalid".into());
+    }
+    let absolute;
+    let path = if path.is_absolute() {
+        path
+    } else {
+        absolute = crate::host::current_dir()
+            .map_err(|_| "worker profile directory unavailable")?
+            .join(path);
+        &absolute
+    };
+    let bytes = files::regular(path, exec::cfg::MAX_PROFILE_BYTES, false)?;
+    if blake3::hash(&bytes).to_hex().as_str() != identity {
+        return Err("worker original profile identity mismatch".into());
+    }
+    let profile: WorkerProfile =
+        serde_json::from_slice(&bytes).map_err(|_| "worker profile JSON invalid")?;
+    profile.admit()?;
+    Ok(profile)
+}
+
+/// Parse arguments after the parent's `job` selector.
+pub fn cli_main(mut arguments: impl Iterator<Item = String>) -> i32 {
+    let (path, identity) = match (
+        arguments.next().as_deref(),
+        arguments.next(),
+        arguments.next().as_deref(),
+        arguments.next(),
+        arguments.next(),
+    ) {
+        (Some("--profile"), Some(path), Some("--identity"), Some(identity), None) => {
+            (path, identity)
+        }
+        _ => {
+            eprintln!(
+                "usage: kiln-web-service job --profile <JSON path> --identity <original-profile BLAKE3>"
+            );
+            return 2;
+        }
+    };
+    let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut registrations = Vec::with_capacity(2);
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        match signal_hook::flag::register(signal, cancellation.clone()) {
+            Ok(id) => registrations.push(id),
+            Err(_) => {
+                for id in registrations {
+                    signal_hook::low_level::unregister(id);
+                }
+                eprintln!("kiln worker: signal registration failed");
+                return 1;
+            }
+        }
+    }
+    let result = (|| {
+        let profile = load_profile(std::path::Path::new(&path), &identity)?;
+        let context = SourceContext::from_environment()?;
+        run_job(&profile, &context, &cancellation)
+    })();
+    for id in registrations {
+        signal_hook::low_level::unregister(id);
+    }
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            // All diagnostics are fixed worker-owned strings; never format a
+            // provider/HTTP/child error, credential, request body or argv.
+            eprintln!("kiln worker: {error}");
+            if cancellation.load(std::sync::atomic::Ordering::SeqCst) {
+                130
+            } else {
+                1
+            }
+        }
+    }
+}
+
+pub(crate) fn step_runtime_environment(
+    step: &Step,
+    context: &SourceContext,
+    runbook: Option<&crate::runbooks::RunbookRunBinding>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut env = step.environment.clone();
+    if let Some(runbook) = runbook {
+        for (key, value) in [
+            ("LATTICE_SOURCE_PROVIDER", context.provider.as_str()),
+            ("LATTICE_SOURCE_REPOSITORY", context.repository.as_str()),
+            ("LATTICE_SOURCE_REVISION", context.revision.as_str()),
+        ] {
+            if env.contains_key(key) {
+                return Err("worker step environment collides with source context".into());
+            }
+            env.insert(key.to_owned(), value.to_owned());
+        }
+        if let Some(node_env) = runbook.env_bindings.get(&step.node_id) {
+            for (key, value) in node_env {
+                if !crate::runbooks::valid_param_env_key(key)
+                    || value.len() > crate::runbooks::MAX_PARAM_ENV_VALUE_BYTES
+                    || value.contains('\0')
+                    || env.contains_key(key)
+                {
+                    return Err("worker runbook parameter binding invalid".into());
+                }
+                env.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(env)
+}
+
+pub(crate) fn finish_step(code: i32, ingress: Result<(), String>) -> Result<i32, String> {
+    // A real child failure, timeout or cancellation remains authoritative even
+    // when its captured output cannot be admitted. Success requires ingress.
+    if code != 0 {
+        if ingress.is_err() {
+            eprintln!("kiln worker: failed step output could not be admitted");
+        }
+        return Ok(code);
+    }
+    ingress?;
+    Ok(0)
+}
