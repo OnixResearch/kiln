@@ -132,7 +132,6 @@ pub struct NormalizedParityReport {
 /// Fleet claims, sessions, decisions, swarm runs, drift, scheduling, finalizers and watch ring,
 /// persisted as one versioned blob.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FleetState {
     pub schema: String,
     pub claims: FleetClaimRegistry,
