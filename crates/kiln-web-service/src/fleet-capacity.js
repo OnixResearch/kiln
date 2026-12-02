@@ -6,7 +6,8 @@
   const HEX = /^[a-f0-9]{64}$/;
   const INVENTORY_SCHEMA = "kiln.observe.inventory.v2";
   const ADMISSION_SCHEMA = "kiln.implementation-admission.v1";
-  const WORK_LIMIT = 100; // The Fleet owner lists at most this many in each category.
+  const WORK_LIMIT = 100; // Render at most this many rows per category to keep the DOM bounded.
+  const WORK_RESPONSE_MAX = 10000; // Defensive upper bound on Fleet work payload arrays.
   const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
   const text = (value) => typeof value === "string" ? value : "";
   const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -418,7 +419,7 @@
 
   function validateWork(value) {
     if (!record(value) || count(value.ready_unclaimed) === null || !Array.isArray(value.ranked) || !Array.isArray(value.blocked)
-      || value.ranked.length > WORK_LIMIT || value.blocked.length > WORK_LIMIT
+      || value.ranked.length > WORK_RESPONSE_MAX || value.blocked.length > WORK_RESPONSE_MAX
       || value.ranked.some((item) => !HEX.test(text(item?.identity)) || count(item?.priority) === null || typeof item.interactive !== "boolean")
       || value.blocked.some((item) => !HEX.test(text(item?.identity)) || !Array.isArray(item.reasons))) {
       throw new Error("Fleet work response is invalid.");
@@ -468,7 +469,7 @@
     panel.append(node("h2", "Ranked and blocked implementation work"),
       node("p", "Fleet owner ranking is priority descending, then canonical identity. Ranked work is eligible in the work ledger, but can already be claimed. This is not a fairness score, dispatch grant or availability forecast.", "small"),
       facts([["Ready and unclaimed (owner count)", number(work.ready_unclaimed)], ["Ranked entries listed", work.ranked.length], ["Blocked entries listed", work.blocked.length]]));
-    if (work.ranked.length === WORK_LIMIT || work.blocked.length === WORK_LIMIT) panel.append(node("p", "Each list is bounded at 100 by the Fleet owner. More work may exist; the listed counts are not totals.", "small"));
+    if (work.ranked.length >= WORK_LIMIT || work.blocked.length >= WORK_LIMIT) panel.append(node("p", `Showing up to ${WORK_LIMIT} entries per category (${number(work.ranked.length)} ranked, ${number(work.blocked.length)} blocked returned by the Fleet owner).`, "small"));
     if (!work.ranked.length && !work.blocked.length) {
       panel.hidden = true;
       panel.append(empty("No queued or blocked implementation work", "The Fleet owner returned no ranked or blocked work entries."));
@@ -478,7 +479,7 @@
         section.append(node("h3", heading));
         if (items.length) {
           const list = node("ol", undefined, "fleet-capacity-list");
-          items.forEach((item, index) => list.append(workRow(state, item, index, blocked)));
+          items.slice(0, WORK_LIMIT).forEach((item, index) => list.append(workRow(state, item, index, blocked)));
           section.append(list);
         } else section.append(empty(`No ${blocked ? "blocked" : "ranked"} work listed`, "The Fleet owner returned no entries in this category; other inventories are independent."));
         panel.append(section);

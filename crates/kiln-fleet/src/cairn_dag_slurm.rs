@@ -384,10 +384,10 @@ pub fn build_cairn_agent_command(
         .into_owned();
 
     let agent_exec = match kind {
-        "omp" => "exec omp --print \"$4\"",
-        "claude" => "exec claude --print \"$4\"",
-        "codex" => "exec codex exec \"$4\"",
-        "agy" => "exec agy --print \"$4\"",
+        "omp" => "exec omp --print --no-pty --approval-mode=yolo \"$4\"",
+        "claude" => "exec claude --print --dangerously-skip-permissions -- \"$4\"",
+        "codex" => "exec codex exec --sandbox workspace-write --skip-git-repo-check -- \"$4\"",
+        "agy" => "exec agy --dangerously-skip-permissions --mode auto --print \"$4\"",
         _ => {
             return Err(CairnDagError::InvalidInput {
                 code: "cairn_dag_agent_invalid",
@@ -401,11 +401,18 @@ pub fn build_cairn_agent_command(
         "Implement Cairn change '{valid_change}' in repository '{canonical_repo}'. Read .cairn/changes/{valid_change}/proposal.md, .cairn/changes/{valid_change}/design.md, and .cairn/changes/{valid_change}/tasks.md, complete all unchecked tasks with tests and verification, and report results."
     );
     let script = format!(
-        "WT=\"${{HOME:-/tmp}}/.local/state/worktrees/$2/$3\"; \
-if [ -d \"$WT\" ]; then cd \"$WT\"; \
-elif command -v onix-worktree-gc >/dev/null 2>&1 && onix-worktree-gc new \"$2\" \"$3\" >/dev/null 2>&1 && [ -d \"$WT\" ]; then cd \"$WT\"; \
-elif [ -d \"$1/.git\" ] || [ -f \"$1/.git\" ]; then mkdir -p \"$(dirname \"$WT\")\" && git -C \"$1\" worktree add --detach \"$WT\" HEAD && cd \"$WT\"; \
-else cd \"$1\"; fi; {agent_exec}"
+        "H=\"${{HOME:-/tmp}}\"; \
+ME=\"$(id -un 2>/dev/null || printf '%s' \"${{USER:-}}\")\"; \
+PATH=\"$H/.local/bin:$H/.nix-profile/bin:$H/.gemini/antigravity-cli/bin:$H/.cargo/bin:/etc/profiles/per-user/$ME/bin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin${{PATH:+:$PATH}}\"; \
+export PATH; \
+WT=\"${{ONIX_WORKTREE_ROOT:-$H/.local/state/worktrees}}/$2/$3\"; \
+if [ -d \"$WT/.git\" ] || [ -f \"$WT/.git\" ]; then cd \"$WT\"; \
+elif command -v onix-worktree-gc >/dev/null 2>&1 && onix-worktree-gc new --roots \"$1\" \"$2\" \"$3\" >/dev/null 2>&1 && ( [ -d \"$WT/.git\" ] || [ -f \"$WT/.git\" ] ); then cd \"$WT\"; \
+elif ( [ -d \"$1/.git\" ] || [ -f \"$1/.git\" ] ) && mkdir -p \"$(dirname \"$WT\")\" && git -c safe.directory=\"$1\" -C \"$1\" worktree add --detach \"$WT\" HEAD >/dev/null 2>&1 && ( [ -d \"$WT/.git\" ] || [ -f \"$WT/.git\" ] ); then cd \"$WT\"; \
+elif [ -d \"$1\" ]; then cd \"$1\"; \
+else printf 'kiln-slurm: checkout directory not found: %s\\n' \"$1\" >&2; exit 2; fi; \
+command -v {kind} >/dev/null 2>&1 || {{ printf 'kiln-slurm: agent CLI %s not found in PATH=%s\\n' '{kind}' \"$PATH\" >&2; exit 127; }}; \
+{agent_exec}"
     );
 
     Ok(vec![
@@ -728,13 +735,27 @@ pub fn launch_slurm_cairn_dag(
     let mut nodes = Vec::with_capacity(ordered.len());
     let mut submitted_count = 0usize;
     let mut skipped_count = 0usize;
-    let mut submitted_job_ids: BTreeMap<String, String> = BTreeMap::new();
-    let mut planned_node_ids: BTreeSet<String> = BTreeSet::new();
+    // Maps each visited change_id -> active Slurm job IDs (live) or active change IDs (dry_run)
+    // that downstream dependents must wait for (propagating through skipped intermediate nodes).
+    let mut active_dep_tokens: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for change in ordered {
         let stage = cairn_stage_str(change.stage).to_owned();
+        let mut resolved_parents = Vec::new();
+        let mut seen_parents = BTreeSet::new();
+        for dep in &change.depends_on {
+            if let Some(tokens) = active_dep_tokens.get(dep) {
+                for tok in tokens {
+                    if seen_parents.insert(tok.clone()) {
+                        resolved_parents.push(tok.clone());
+                    }
+                }
+            }
+        }
+
         if change.task_total > 0 && change.task_done >= change.task_total {
             skipped_count = skipped_count.saturating_add(1);
+            active_dep_tokens.insert(change.change_id.clone(), resolved_parents);
             nodes.push(SlurmCairnDagNodeDto {
                 change_id: change.change_id,
                 stage,
@@ -747,23 +768,28 @@ pub fn launch_slurm_cairn_dag(
             continue;
         }
 
+        if resolved_parents.len() > MAX_SLURM_DEPENDS_ON_JOBS {
+            return Err(CairnDagError::InvalidInput {
+                code: "slurm_dependency_invalid",
+                message: format!(
+                    "cairn change `{}` has {} active parent jobs (max {MAX_SLURM_DEPENDS_ON_JOBS})",
+                    change.change_id,
+                    resolved_parents.len()
+                ),
+            });
+        }
+
         let command = build_cairn_agent_command(
             agent_kind,
             &project.repository,
             &change.change_id,
             checkout,
         )?;
+        let dependency_expr = (!resolved_parents.is_empty())
+            .then(|| format!("afterok:{}", resolved_parents.join(":")));
 
         if req.dry_run {
-            let parent_changes: Vec<String> = change
-                .depends_on
-                .iter()
-                .filter(|dep| planned_node_ids.contains(*dep))
-                .cloned()
-                .collect();
-            let dependency_expr = (!parent_changes.is_empty())
-                .then(|| format!("afterok:{}", parent_changes.join(":")));
-            planned_node_ids.insert(change.change_id.clone());
+            active_dep_tokens.insert(change.change_id.clone(), vec![change.change_id.clone()]);
             nodes.push(SlurmCairnDagNodeDto {
                 change_id: change.change_id,
                 stage,
@@ -776,27 +802,6 @@ pub fn launch_slurm_cairn_dag(
             continue;
         }
 
-        let mut parent_job_ids = Vec::new();
-        let mut seen_parents = BTreeSet::new();
-        for dep in &change.depends_on {
-            if let Some(job_id) = submitted_job_ids.get(dep)
-                && seen_parents.insert(job_id.clone())
-            {
-                parent_job_ids.push(job_id.clone());
-            }
-        }
-        if parent_job_ids.len() > MAX_SLURM_DEPENDS_ON_JOBS {
-            return Err(CairnDagError::InvalidInput {
-                code: "slurm_dependency_invalid",
-                message: format!(
-                    "cairn change `{}` has {} active parent jobs (max {MAX_SLURM_DEPENDS_ON_JOBS})",
-                    change.change_id,
-                    parent_job_ids.len()
-                ),
-            });
-        }
-        let dependency_expr =
-            (!parent_job_ids.is_empty()).then(|| format!("afterok:{}", parent_job_ids.join(":")));
         let job_label: String = format!("cairn-{}", change.change_id)
             .chars()
             .take(MAX_SLURM_JOB_LABEL_BYTES)
@@ -813,7 +818,7 @@ pub fn launch_slurm_cairn_dag(
             tenant: None,
             job_label: Some(job_label),
             expected_rv: None,
-            depends_on_job_ids: parent_job_ids,
+            depends_on_job_ids: resolved_parents,
             working_dir: Some(checkout.to_string_lossy().into_owned()),
             repository: Some(project.repository.clone()),
             change_id: Some(change.change_id.clone()),
@@ -825,7 +830,7 @@ pub fn launch_slurm_cairn_dag(
             .strip_prefix("slurm:")
             .unwrap_or(submitted.external_ref.as_str())
             .to_owned();
-        submitted_job_ids.insert(change.change_id.clone(), numeric_job_id.clone());
+        active_dep_tokens.insert(change.change_id.clone(), vec![numeric_job_id.clone()]);
         submitted_count = submitted_count.saturating_add(1);
         nodes.push(SlurmCairnDagNodeDto {
             change_id: change.change_id,
@@ -1479,6 +1484,192 @@ mod tests {
             sbatch_calls
                 .get(1)
                 .is_some_and(|args| args.iter().any(|a| a == &expected_chdir))
+        );
+    }
+
+    #[test]
+    fn launch_slurm_cairn_dag_propagates_deps_through_skipped_nodes_and_deduplicates_dry_run() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let checkout = dir.path().join("repo");
+        // root (active) -> mid (100% done, skipped) -> leaf (active, duplicate dep on mid)
+        write_cairn_change(&checkout, "root", CairnStage::Ready, &[], false);
+        write_cairn_change(&checkout, "mid", CairnStage::Ready, &["root"], true);
+        write_cairn_change(&checkout, "leaf", CairnStage::Ready, &["mid", "mid"], false);
+
+        let runner = Arc::new(SequentialMockSlurm::new(700));
+        let (registry, bridge) =
+            test_registry_and_bridge(dir.path(), &checkout, Arc::clone(&runner));
+
+        let dry_req = SlurmCairnDagLaunchRequest {
+            repository: "onixresearch/kiln".to_owned(),
+            root_change_id: None,
+            agent_kind: Some("omp".to_owned()),
+            partition: None,
+            cpus: None,
+            memory_mb: None,
+            time_limit_minutes: None,
+            dry_run: true,
+        };
+        let dry = launch_slurm_cairn_dag(&registry, &bridge, &dry_req, "operator", 20_000)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let leaf_dry = dry
+            .nodes
+            .iter()
+            .find(|n| n.change_id == "leaf")
+            .unwrap_or_else(|| unreachable!("missing leaf"));
+        assert_eq!(leaf_dry.dependency_expr.as_deref(), Some("afterok:root"));
+
+        let live = launch_slurm_cairn_dag(
+            &registry,
+            &bridge,
+            &SlurmCairnDagLaunchRequest {
+                dry_run: false,
+                ..dry_req
+            },
+            "operator",
+            21_000,
+        )
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(live.submitted_count, 2);
+        assert_eq!(live.skipped_count, 1);
+        let leaf_live = live
+            .nodes
+            .iter()
+            .find(|n| n.change_id == "leaf")
+            .unwrap_or_else(|| unreachable!("missing leaf"));
+        assert_eq!(leaf_live.dependency_expr.as_deref(), Some("afterok:700"));
+    }
+
+    #[test]
+    fn generated_cairn_agent_shell_script_executes_with_worktree_path_and_flags() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let fake_home = dir.path().join("home");
+        let bin_dir = fake_home.join(".local").join("bin");
+        let wt_root = dir.path().join("worktrees");
+        // Intentionally include a space and apostrophe in the checkout path to prove quoting safety.
+        let checkout = dir.path().join("my 'quoted' repo");
+        fs::create_dir_all(&bin_dir).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::create_dir_all(&checkout).unwrap_or_else(|e| unreachable!("{e}"));
+        write_cairn_change(&checkout, "test-change", CairnStage::Ready, &[], false);
+
+        // Initialize a real git repo in `checkout` so worktree creation executes for real.
+        let git_init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&checkout)
+            .status();
+        let git_ok = git_init.is_ok_and(|s| s.success());
+        if git_ok {
+            let _ = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "add",
+                    ".",
+                ])
+                .current_dir(&checkout)
+                .status();
+            let _ = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "init",
+                ])
+                .current_dir(&checkout)
+                .status();
+        }
+
+        // Write stub agent executables into fake_home/.local/bin that echo cwd + argv.
+        for kind in ALLOWED_CAIRN_AGENT_KINDS {
+            let stub = bin_dir.join(kind);
+            fs::write(
+                &stub,
+                "#!/bin/sh\nprintf 'CWD=%s\\n' \"$PWD\"\nfor a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\n",
+            )
+            .unwrap_or_else(|e| unreachable!("{e}"));
+            let mut perms = fs::metadata(&stub)
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&stub, perms).unwrap_or_else(|e| unreachable!("{e}"));
+        }
+
+        for (kind, expected_flag) in [
+            ("omp", "--approval-mode=yolo"),
+            ("claude", "--dangerously-skip-permissions"),
+            ("codex", "workspace-write"),
+            ("agy", "--dangerously-skip-permissions"),
+        ] {
+            let argv =
+                build_cairn_agent_command(kind, "OnixResearch/Kiln", "test-change", &checkout)
+                    .unwrap_or_else(|e| unreachable!("{e:?}"));
+            assert!(
+                argv.iter()
+                    .all(|a| a.len() <= crate::slurm::MAX_SLURM_ARG_BYTES),
+                "command arg exceeds MAX_SLURM_ARG_BYTES"
+            );
+            let out = Command::new(&argv[0])
+                .args(&argv[1..])
+                .env_clear()
+                .env("HOME", &fake_home)
+                .env("ONIX_WORKTREE_ROOT", &wt_root)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap_or_else(|e| unreachable!("sh exec failed: {e}"));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "agent={kind} failed: status={:?} stderr={stderr}",
+                out.status
+            );
+            assert!(
+                stdout.contains(&format!("ARG={expected_flag}")),
+                "agent={kind} missing {expected_flag} in stdout={stdout}"
+            );
+            assert!(
+                stdout.contains(".cairn/changes/test-change/proposal.md"),
+                "agent={kind} missing prompt in stdout={stdout}"
+            );
+            if git_ok {
+                let expected_wt = wt_root
+                    .join("onixresearch")
+                    .join("kiln")
+                    .join("test-change-slurm");
+                assert!(
+                    stdout.contains(&format!("CWD={}", expected_wt.display())),
+                    "agent={kind} did not enter created worktree {}; stdout={stdout}",
+                    expected_wt.display()
+                );
+            }
+        }
+
+        // Negative: missing checkout directory fails with clear exit code 2.
+        let missing = dir.path().join("does-not-exist");
+        let argv = build_cairn_agent_command("omp", "onixresearch/kiln", "test-change", &missing)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let out = Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .env("HOME", &fake_home)
+            .env("ONIX_WORKTREE_ROOT", dir.path().join("wt-missing"))
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("checkout directory not found"),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

@@ -730,12 +730,77 @@ pub fn redirect_to_cockpit() -> ApiResponse {
 /// Build a `303 See Other` redirect back to `/cockpit` preserving custom `?modules=...`.
 #[must_use]
 pub fn redirect_to_cockpit_with_modules(modules: &CockpitModules) -> ApiResponse {
+    redirect_to_cockpit_with_modules_and_notice(modules, None)
+}
+
+/// Build a `303 See Other` redirect back to `/cockpit` preserving custom
+/// `?modules=...` and an optional server-generated 16-hex notice token.
+#[must_use]
+pub fn redirect_to_cockpit_with_modules_and_notice(
+    modules: &CockpitModules,
+    notice_token: Option<&str>,
+) -> ApiResponse {
+    let mut location = modules.to_href();
+    if let Some(tok) = notice_token.filter(|t| is_valid_notice_token(t)) {
+        let sep = if location.contains('?') { '&' } else { '?' };
+        location.push(sep);
+        location.push_str("notice=");
+        location.push_str(tok);
+    }
     ApiResponse {
         status: 303,
         content_type: "text/plain; charset=utf-8",
         body: b"redirecting to /cockpit\n".to_vec(),
         download_name: None,
-        headers: vec![("Location", modules.to_href())],
+        headers: vec![("Location", location)],
+    }
+}
+
+/// Extract a validated 16-hex-character `notice` token from a `/cockpit` query string.
+#[must_use]
+pub fn extract_notice_token(query: Option<&str>) -> Option<&str> {
+    let raw = query?;
+    if raw.len() > MAX_MODULES_QUERY_BYTES {
+        return None;
+    }
+    for pair in raw.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "notice"
+            && is_valid_notice_token(v)
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn is_valid_notice_token(token: &str) -> bool {
+    token.len() == 16
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn notice_pill_class(msg: &str) -> &'static str {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("rejected")
+        || lower.contains("unavailable")
+        || lower.contains("failed")
+        || lower.contains("refused")
+        || lower.starts_with("invalid_")
+        || lower.starts_with("unknown_")
+        || lower.starts_with("missing_")
+    {
+        "pill danger pill-banner"
+    } else if lower.contains("dry_run") || lower.contains("409") {
+        "pill warn pill-banner"
+    } else if lower.contains("complete")
+        || lower.contains("submitted")
+        || lower.contains("accepted")
+    {
+        "pill ok pill-banner"
+    } else {
+        "pill warn pill-banner"
     }
 }
 
@@ -1017,8 +1082,9 @@ pub fn render_html_full(data: &CockpitRenderData<'_>, modules: &CockpitModules) 
     let notice_html = data
         .notice
         .map(|msg| {
+            let cls = notice_pill_class(msg);
             format!(
-                "<section class=\"card\"><div class=\"pill warn pill-banner\">{}</div></section>\n",
+                "<section class=\"card\"><div class=\"{cls}\">{}</div></section>\n",
                 escape_html(msg)
             )
         })
@@ -1202,7 +1268,13 @@ fn render_machines_section(
                         .get("overloaded")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let cls = if overloaded { "pill danger" } else { "pill ok" };
+                    let cls = if overloaded || cpu >= 95 || mem >= 95 {
+                        "pill danger"
+                    } else if cpu >= 85 || mem >= 85 {
+                        "pill warn"
+                    } else {
+                        "pill ok"
+                    };
                     format!("<span class=\"{cls}\">CPU {cpu}% · RAM {mem}%{gpu}</span>")
                 }
                 None => "<span class=\"pill\">no pressure sample</span>".to_owned(),
@@ -1595,6 +1667,8 @@ fn render_cairn_section_with_options(
         let escaped_repo = escape_html(repository);
         let launch_form = if repository.is_empty() {
             String::new()
+        } else if open_changes == 0 {
+            "<span class=\"muted mono\">No open Cairn changes to launch.</span>".to_owned()
         } else {
             format!(
                 "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{escaped_repo}\">{hidden_modules_input}<select name=\"agent_kind\" aria-label=\"Agent kind\" class=\"field\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select>{partition_select}<label class=\"check-label\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">dry_run</label><button class=\"btn\" type=\"submit\">Launch Slurm DAG</button></form>"
@@ -1691,7 +1765,9 @@ fn render_project_cairn_changes_details(
             .unwrap_or_else(|| "-".to_owned());
 
         let escaped_cid = escape_html(change_id);
-        let launch_cell = if parse_optional_change_id(Some(change_id))
+        let launch_cell = if total > 0 && done >= total {
+            "<span class=\"pill ok\">ALL TASKS DONE</span>".to_owned()
+        } else if parse_optional_change_id(Some(change_id))
             .ok()
             .flatten()
             .is_some()
@@ -1837,9 +1913,10 @@ pub fn render_work_section(work_json: Option<&Value>, fairness_json: Option<&Val
         body.push_str(&format!("<div class=\"muted\">{empty_msg}</div>"));
     } else {
         let mut rows_html = String::new();
-        for item in ranked
+        for (item, from_blocked) in ranked
             .iter()
-            .chain(blocked.iter())
+            .map(|i| (i, false))
+            .chain(blocked.iter().map(|i| (i, true)))
             .take(MAX_DISPLAYED_WORK_ITEMS)
         {
             let pri = item.get("priority").and_then(Value::as_u64).unwrap_or(0);
@@ -1848,10 +1925,11 @@ pub fn render_work_section(work_json: Option<&Value>, fairness_json: Option<&Val
                 .and_then(Value::as_str)
                 .unwrap_or("-");
             let title = item.get("title").and_then(Value::as_str).unwrap_or("-");
-            let is_blocked = item
-                .get("blocked")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let is_blocked = from_blocked
+                || item
+                    .get("blocked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             let is_exhausted = item
                 .get("exhausted")
                 .and_then(Value::as_bool)
@@ -1881,9 +1959,34 @@ pub fn render_work_section(work_json: Option<&Value>, fairness_json: Option<&Val
             } else {
                 ("pill ok", "READY")
             };
-            let detail = match deferral {
-                Some(reason) => format!("{target} · {reason}"),
-                None => target.to_owned(),
+            let detail = if is_blocked {
+                let reasons = item
+                    .get("reasons")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .take(3)
+                            .filter_map(|r| {
+                                r.as_str().map(str::to_owned).or_else(|| {
+                                    r.get("state").and_then(Value::as_str).map(str::to_owned)
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                if !reasons.is_empty() {
+                    format!("{target} · {reasons}")
+                } else if let Some(reason) = deferral {
+                    format!("{target} · {reason}")
+                } else {
+                    target.to_owned()
+                }
+            } else {
+                match deferral {
+                    Some(reason) => format!("{target} · {reason}"),
+                    None => target.to_owned(),
+                }
             };
             rows_html.push_str(&format!(
                 "<tr><td class=\"col-nowrap\">p{pri}</td><td class=\"col-nowrap\"><span class=\"{status_cls}\">{status_txt}</span></td><td>{}</td><td><strong>{}</strong></td><td class=\"muted\">{}</td></tr>",
@@ -4189,6 +4292,117 @@ mod tests {
         assert_eq!(
             redir.headers,
             vec![("Location", "/cockpit?modules=slurm,cairn".to_owned())]
+        );
+    }
+
+    #[test]
+    fn cockpit_handles_blocked_work_high_pressure_completed_cairns_and_notice_tokens() {
+        let machines = serde_json::json!({
+            "machines": [
+                {
+                    "machine": "warn-host",
+                    "health": "available",
+                    "draining": false,
+                    "pressure": { "cpu_permille": 660, "memory_permille": 900, "overloaded": false }
+                },
+                {
+                    "machine": "crit-host",
+                    "health": "available",
+                    "draining": false,
+                    "pressure": { "cpu_permille": 960, "memory_permille": 500, "overloaded": false }
+                }
+            ]
+        });
+        let cairn = serde_json::json!({
+            "projects": [
+                { "repository": "onixresearch/empty-proj", "project": "empty-proj", "mode": "dispatchable" },
+                { "repository": "onixresearch/active-proj", "project": "active-proj", "mode": "dispatchable" }
+            ],
+            "changes": [
+                { "repository": "onixresearch/active-proj", "change_id": "done-change", "stage": "ready", "archived": false, "task_done": 9, "task_total": 9, "depends_on": [] },
+                { "repository": "onixresearch/active-proj", "change_id": "open-change", "stage": "ready", "archived": false, "task_done": 2, "task_total": 5, "depends_on": [] }
+            ]
+        });
+        let work = serde_json::json!({
+            "ready_unclaimed": 0,
+            "total_ranked": 0,
+            "total_blocked": 1,
+            "ranked": [],
+            "blocked": [{
+                "priority": 40,
+                "repository": "onixresearch/kiln",
+                "title": "blocked-work-item",
+                "reasons": [{"state": "missing_dependency"}]
+            }]
+        });
+
+        let data = CockpitRenderData {
+            service_label: "https://localhost:9443",
+            machines_json: Some(&machines),
+            cairn_json: Some(&cairn),
+            work_json: Some(&work),
+            notice: Some("Cairn sync complete: 1 imported"),
+            ..CockpitRenderData::default()
+        };
+        let resp = render_html_full(&data, &CockpitModules::default_enabled());
+        let html = String::from_utf8_lossy(&resp.body);
+
+        // Pressure severity: 90% RAM -> warn, 96% CPU -> danger
+        assert!(
+            html.contains("<span class=\"pill warn\">CPU 66% · RAM 90%</span>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<span class=\"pill danger\">CPU 96% · RAM 50%</span>"),
+            "{html}"
+        );
+        // 0-open-change project hides launch form; completed 9/9 change shows ALL TASKS DONE
+        assert!(html.contains("No open Cairn changes to launch."), "{html}");
+        assert!(
+            html.contains("<span class=\"pill ok\">ALL TASKS DONE</span>"),
+            "{html}"
+        );
+        assert!(html.contains("value=\"open-change\""), "{html}");
+        assert!(!html.contains("value=\"done-change\""), "{html}");
+        // Blocked work item renders BLOCKED (danger) with its reason, never READY
+        assert!(
+            html.contains("<span class=\"pill danger\">BLOCKED</span>"),
+            "{html}"
+        );
+        assert!(html.contains("missing_dependency"), "{html}");
+        // Success notice renders pill ok
+        assert!(
+            html.contains(
+                "<div class=\"pill ok pill-banner\">Cairn sync complete: 1 imported</div>"
+            ),
+            "{html}"
+        );
+
+        // Notice token extraction & redirect URL composition (positive + negative)
+        assert_eq!(
+            extract_notice_token(Some("modules=slurm,cairn&notice=0123456789abcdef")),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(extract_notice_token(Some("notice=not-hex-token!!!")), None);
+        assert_eq!(extract_notice_token(Some("notice=short")), None);
+        let default_redir = redirect_to_cockpit_with_modules_and_notice(
+            &CockpitModules::default_enabled(),
+            Some("0123456789abcdef"),
+        );
+        assert_eq!(
+            default_redir.headers,
+            vec![("Location", "/cockpit?notice=0123456789abcdef".to_owned())]
+        );
+        let custom_redir = redirect_to_cockpit_with_modules_and_notice(
+            &CockpitModules::from_query(Some("modules=cairn")),
+            Some("0123456789abcdef"),
+        );
+        assert_eq!(
+            custom_redir.headers,
+            vec![(
+                "Location",
+                "/cockpit?modules=cairn&notice=0123456789abcdef".to_owned()
+            )]
         );
     }
 }

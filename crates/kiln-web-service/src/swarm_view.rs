@@ -74,7 +74,7 @@ pub fn render_swarm_list_html(runs: &[SwarmRun]) -> String {
         doc,
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>Kiln Swarms</title><link rel=\"stylesheet\" href=\"/swarm-view.css\"></head><body>\
+         <title>Kiln Swarms</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"><link rel=\"stylesheet\" href=\"/swarm-view.css\"></head><body>\
          <header><h1>Kiln Swarm Runs</h1><a href=\"/\">Back to Console</a></header><main>\
          <section><h2>Active &amp; Retained Swarms</h2>\
          <p class=\"note\">Read-only projection. Board posts are untrusted data and never mutate Kiln authority.</p>"
@@ -145,7 +145,7 @@ pub fn render_swarm_detail_html(run: &SwarmRun, up_to_seq: Option<u64>) -> Strin
         doc,
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <title>Swarm · {title}</title><link rel=\"stylesheet\" href=\"/swarm-view.css\"></head><body>\
+         <title>Swarm · {title}</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\"><link rel=\"stylesheet\" href=\"/swarm-view.css\"></head><body>\
          <header><div><h1>{title}</h1><div class=\"mono\">{id}</div></div>\
          <div><a href=\"/fleet/swarms\">All Swarms</a> · <a href=\"/\">Console</a></div></header><main>"
     );

@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -1714,6 +1714,7 @@ fn connection(
         };
     }
     let _http_permit = http_permit;
+    let is_head = request.method == "HEAD";
     let is_post = request.method == "POST";
     let is_repo_mutation = is_post
         && (request_path == "/api/repositories" || request_path.starts_with("/api/repositories/"));
@@ -1733,7 +1734,7 @@ fn connection(
             hub.wake_watcher();
         }
     }
-    write_response(&mut stream, response)
+    write_response_with_body(&mut stream, response, !is_head)
 }
 
 struct DeadlineStream {
@@ -1817,7 +1818,7 @@ fn read_request<R: BufRead>(
     {
         return Err(400);
     }
-    if !matches!(method, "GET" | "POST") {
+    if !matches!(method, "GET" | "HEAD" | "POST") {
         return Err(405);
     }
     let mut request = Request {
@@ -1870,7 +1871,7 @@ fn read_request<R: BufRead>(
     if header(&request, "host").is_none_or(str::is_empty) {
         return Err(400);
     }
-    if request.method == "GET" && length.unwrap_or(0) != 0 {
+    if matches!(request.method.as_str(), "GET" | "HEAD") && length.unwrap_or(0) != 0 {
         return Err(400);
     }
     if request.method == "POST" && length.is_none() {
@@ -1934,12 +1935,11 @@ fn route(
         Ok(principal) => principal,
         Err(response) => return response,
     };
-    if request.method == "GET"
-        && (request.target == "/badges" || request.target.starts_with("/badges/"))
-    {
+    let is_read_method = request.method == "GET" || request.method == "HEAD";
+    if is_read_method && (request.target == "/badges" || request.target.starts_with("/badges/")) {
         return badge_response_for_target(&request.target, context);
     }
-    if request.method == "GET"
+    if is_read_method
         && (request.target.starts_with("/feeds.xml")
             || request.target.starts_with("/feeds.rss")
             || request.target.starts_with("/feeds.opml")
@@ -1984,12 +1984,12 @@ fn route(
             Err(_) => error_response(503, "service_unavailable"),
         };
     }
-    if request.method == "GET"
+    if is_read_method
         && (request.target == "/fleet/swarms" || request.target.starts_with("/fleet/swarms/"))
     {
         return swarm_html_response(&request, context, principal.as_ref());
     }
-    if request.method == "GET" {
+    if is_read_method {
         let (cockpit_path, cockpit_query) = request
             .target
             .split_once('?')
@@ -2001,7 +2001,9 @@ fn route(
                 return denied(&request, context, None, 401, "unauthorized");
             }
             let modules = crate::cockpit::CockpitModules::from_query(cockpit_query);
-            return render_cockpit_page_with_modules(context, &modules, None, None);
+            let notice =
+                crate::cockpit::extract_notice_token(cockpit_query).and_then(lookup_cockpit_notice);
+            return render_cockpit_page_with_modules(context, &modules, notice.as_deref(), None);
         }
     }
     if request.method == "POST" && request.target == crate::cockpit::ACTION_ROUTE {
@@ -2286,7 +2288,11 @@ fn route(
                     Some(Ok(reply)) => format_cairn_sync_notice(&reply),
                     _ => "Fleet coordinator unavailable for Cairn sync".to_owned(),
                 };
-                render_cockpit_page_with_modules(context, &action_modules, Some(&notice), None)
+                let token = store_cockpit_notice(notice);
+                crate::cockpit::redirect_to_cockpit_with_modules_and_notice(
+                    &action_modules,
+                    Some(&token),
+                )
             }
             Ok(crate::cockpit::CockpitAction::SlurmLaunchCairnDag {
                 repository,
@@ -2314,7 +2320,11 @@ fn route(
                     },
                     Err(_) => "Failed to encode Slurm Cairn DAG launch request".to_owned(),
                 };
-                render_cockpit_page_with_modules(context, &action_modules, Some(&notice), None)
+                let token = store_cockpit_notice(notice);
+                crate::cockpit::redirect_to_cockpit_with_modules_and_notice(
+                    &action_modules,
+                    Some(&token),
+                )
             }
             Ok(crate::cockpit::CockpitAction::EgglogVerify { payload }) => {
                 let verify = crate::egglog_verify::response("POST", payload.as_bytes());
@@ -2717,7 +2727,7 @@ fn route(
             }
             Err(_) => error_response(503, "service_unavailable"),
         }
-    } else if request.method == "GET" {
+    } else if is_read_method {
         let path = request
             .target
             .split_once('?')
@@ -4946,6 +4956,45 @@ fn format_cairn_sync_notice(reply: &crate::fleet::Reply) -> String {
     }
 }
 
+const MAX_COCKPIT_NOTICES: usize = 64;
+const MAX_SLURM_NOTICE_NODES: usize = 4;
+
+fn cockpit_notice_store() -> &'static Mutex<VecDeque<(String, String)>> {
+    static STORE: OnceLock<Mutex<VecDeque<(String, String)>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_COCKPIT_NOTICES)))
+}
+
+fn store_cockpit_notice(notice: String) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kiln.cockpit.notice.v1\0");
+    hasher.update(&seq.to_be_bytes());
+    hasher.update(notice.as_bytes());
+    let hex = hasher.finalize().to_hex();
+    let token = hex
+        .as_str()
+        .get(..16)
+        .unwrap_or("0000000000000000")
+        .to_owned();
+    if let Ok(mut store) = cockpit_notice_store().lock() {
+        while store.len() >= MAX_COCKPIT_NOTICES {
+            store.pop_front();
+        }
+        store.push_back((token.clone(), notice));
+    }
+    token
+}
+
+fn lookup_cockpit_notice(token: &str) -> Option<String> {
+    let store = cockpit_notice_store().lock().ok()?;
+    store
+        .iter()
+        .rev()
+        .find(|(key, _)| key == token)
+        .map(|(_, value)| value.clone())
+}
+
 fn format_slurm_cairn_dag_notice(reply: &crate::fleet::Reply) -> String {
     if (200..300).contains(&reply.status) {
         return match serde_json::from_slice::<
@@ -4958,20 +5007,41 @@ fn format_slurm_cairn_dag_notice(reply: &crate::fleet::Reply) -> String {
                 } else {
                     format!(", partition={}", resp.partition)
                 };
-                if resp.dry_run {
-                    let planned = resp
-                        .nodes
+                let active_nodes: Vec<String> = resp
+                    .nodes
+                    .iter()
+                    .filter(|n| n.skipped_reason.is_none())
+                    .map(|n| match (&n.slurm_job_id, &n.dependency_expr) {
+                        (Some(jid), Some(dep)) => format!("{} (#{jid}, {dep})", n.change_id),
+                        (Some(jid), None) => format!("{} (#{jid})", n.change_id),
+                        (None, Some(dep)) => format!("{} ({dep})", n.change_id),
+                        (None, None) => n.change_id.clone(),
+                    })
+                    .collect();
+                let nodes_suffix = if active_nodes.is_empty() {
+                    String::new()
+                } else {
+                    let preview: Vec<&str> = active_nodes
                         .iter()
-                        .filter(|n| n.skipped_reason.is_none())
-                        .count()
-                        .max(resp.submitted_count);
+                        .take(MAX_SLURM_NOTICE_NODES)
+                        .map(String::as_str)
+                        .collect();
+                    let extra = active_nodes.len().saturating_sub(preview.len());
+                    if extra > 0 {
+                        format!(" — {}, +{extra} more", preview.join(", "))
+                    } else {
+                        format!(" — {}", preview.join(", "))
+                    }
+                };
+                if resp.dry_run {
+                    let planned = active_nodes.len().max(resp.submitted_count);
                     format!(
-                        "Slurm Cairn DAG (dry_run) wave {}: {} planned, {} skipped ({}, agent={}{part_note})",
+                        "Slurm Cairn DAG (dry_run) wave {}: {} planned, {} skipped ({}, agent={}{part_note}){nodes_suffix}",
                         resp.wave_id, planned, resp.skipped_count, resp.repository, resp.agent_kind,
                     )
                 } else {
                     format!(
-                        "Slurm Cairn DAG wave {}: {} submitted, {} skipped ({}, agent={}{part_note})",
+                        "Slurm Cairn DAG wave {}: {} submitted, {} skipped ({}, agent={}{part_note}){nodes_suffix}",
                         resp.wave_id,
                         resp.submitted_count,
                         resp.skipped_count,
@@ -5217,6 +5287,14 @@ fn error_response(status: u16, code: &str) -> ApiResponse {
 }
 
 fn write_response<W: Write>(writer: &mut W, response: ApiResponse) -> std::io::Result<()> {
+    write_response_with_body(writer, response, true)
+}
+
+fn write_response_with_body<W: Write>(
+    writer: &mut W,
+    response: ApiResponse,
+    include_body: bool,
+) -> std::io::Result<()> {
     let reason = match response.status {
         200 => "OK",
         201 => "Created",
@@ -5293,7 +5371,9 @@ fn write_response<W: Write>(writer: &mut W, response: ApiResponse) -> std::io::R
         )?;
     }
     writer.write_all(b"\r\n")?;
-    writer.write_all(&response.body)?;
+    if include_body {
+        writer.write_all(&response.body)?;
+    }
     writer.flush()
 }
 
@@ -5931,7 +6011,7 @@ mod tests {
         };
         assert_eq!(
             format_slurm_cairn_dag_notice(&dag_dry),
-            "Slurm Cairn DAG (dry_run) wave wave-dry-1: 2 planned, 2 skipped (onixresearch/kiln, agent=claude, partition=cpu)"
+            "Slurm Cairn DAG (dry_run) wave wave-dry-1: 2 planned, 2 skipped (onixresearch/kiln, agent=claude, partition=cpu) — c1, c2"
         );
 
         let dag_err = crate::fleet::Reply {
@@ -6028,5 +6108,29 @@ mod tests {
             default_head.contains("form-action 'none'"),
             "{default_head}"
         );
+
+        // HEAD wire response preserves Content-Length and headers while omitting body bytes.
+        let head_resp = ApiResponse {
+            status: 200,
+            content_type: "text/css; charset=utf-8",
+            body: b"body{margin:0}".to_vec(),
+            download_name: None,
+            headers: Vec::new(),
+        };
+        let mut head_wire = Vec::new();
+        assert!(write_response_with_body(&mut head_wire, head_resp, false).is_ok());
+        let head_text = String::from_utf8_lossy(&head_wire);
+        assert!(head_text.contains("Content-Length: 14\r\n"), "{head_text}");
+        assert!(head_text.ends_with("\r\n\r\n"), "{head_text}");
+        assert!(!head_text.contains("body{margin:0}"), "{head_text}");
+
+        // PRG notice token round-trip and unknown-token rejection.
+        let tok = store_cockpit_notice("Cairn sync complete: 1 imported".to_owned());
+        assert_eq!(tok.len(), 16);
+        assert_eq!(
+            lookup_cockpit_notice(&tok).as_deref(),
+            Some("Cairn sync complete: 1 imported")
+        );
+        assert_eq!(lookup_cockpit_notice("deadbeefcafebabe"), None);
     }
 }
