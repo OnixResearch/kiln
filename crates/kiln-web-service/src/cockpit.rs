@@ -41,6 +41,9 @@ const MAX_DISPLAYED_CLAIMS: usize = 12;
 const MAX_DISPLAYED_SLURM_PARTITIONS: usize = 16;
 const MAX_DISPLAYED_SLURM_JOBS: usize = 24;
 const MAX_DISPLAYED_CAIRN_PROJECTS: usize = 24;
+const MAX_DISPLAYED_CAIRN_CHANGES_PER_PROJECT: usize = 24;
+const MAX_DISPLAYED_WORK_ITEMS: usize = 25;
+const MAX_DISPLAYED_FAIRNESS_TENANTS: usize = 24;
 const MAX_DISPLAYED_MERGE_QUEUE_PRS: usize = 32;
 const MAX_DISPLAYED_MERGE_QUEUE_SKIPPED: usize = 16;
 const MAX_DISPLAYED_MERGE_QUEUE_EVENTS: usize = 5;
@@ -48,13 +51,15 @@ const MAX_DISPLAYED_MERGE_QUEUE_PATHS_PER_ROW: usize = 2;
 const MAX_DISPLAYED_MERGE_QUEUE_CONFLICTS_PER_EVENT: usize = 3;
 const MAX_MERGE_TRAIN_REASON_BYTES: usize = 256;
 const MAX_SLURM_PARTITION_BYTES: usize = 64;
+const MAX_CHANGE_ID_BYTES: usize = 128;
+const MAX_CLAIM_IDENTITY_BYTES: usize = 128;
 const MAX_DISPLAYED_SHA_CHARS: usize = 12;
 
 /// Same-origin CSS served at `/cockpit.css` under `style-src 'self'` after `/identity.css`.
 pub const COCKPIT_CSS: &str = "\
 *,*::before,*::after{box-sizing:border-box}\
 body{margin:0;padding:18px;background:var(--background);color:var(--foreground);font-family:var(--sans)}\
-.shell{max-width:960px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:14px;min-width:0}\
+.shell{max-width:1040px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:14px;min-width:0}\
 .bar{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid var(--foreground);padding-bottom:10px;flex-wrap:wrap;min-width:0}\
 .bar-title{min-width:0;flex:1 1 320px}\
 .title{margin:0;font-size:20px}\
@@ -64,6 +69,12 @@ body{margin:0;padding:18px;background:var(--background);color:var(--foreground);
 .sub-title{font-family:var(--mono);font-size:12px;font-weight:700;margin-bottom:6px}\
 .row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--border);flex-wrap:wrap;min-width:0}\
 .row:first-child{border-top:none}\
+.row-cairn{flex-direction:column;align-items:stretch;gap:6px}\
+.cairn-top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-width:0}\
+.cairn-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}\
+details.cairn-details{margin-top:4px;border-top:1px dashed var(--border);padding-top:6px;width:100%;min-width:0}\
+details.cairn-details summary{cursor:pointer;font-family:var(--mono);font-size:11.5px;color:var(--muted-foreground)}\
+.tenant-strip{display:flex;flex-wrap:wrap;gap:6px;min-width:0}\
 .row-main{min-width:0;flex:1 1 280px;display:flex;flex-direction:column;gap:4px}\
 .row-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}\
 .row-full{width:100%;min-width:0}\
@@ -87,6 +98,7 @@ table.tbl th,table.tbl td{text-align:left;padding:5px 8px;border-top:1px solid v
 table.tbl th{color:var(--muted-foreground);font-weight:700;text-transform:uppercase;font-size:11px;border-top:none;white-space:nowrap}\
 table.tbl td.col-nowrap{white-space:nowrap}\
 a.btn,button.btn{display:inline-block;padding:6px 10px;border:1px solid var(--frame);background:var(--secondary);color:var(--foreground);text-decoration:none;font:600 12px/1 var(--mono);text-transform:uppercase;cursor:pointer;white-space:nowrap}\
+button.btn-sm{padding:4px 7px;font-size:11px}\
 a.btn:hover,button.btn:hover{background:var(--muted)}\
 a.btn.mod-on{background:var(--foreground);color:var(--background);border-color:var(--foreground)}\
 a.btn.mod-off{opacity:0.75;border-style:dashed}\
@@ -106,6 +118,7 @@ pub enum CockpitModule {
     Machines,
     Slurm,
     Cairn,
+    Work,
     MergeQueue,
     Finalizers,
     Claims,
@@ -115,10 +128,11 @@ pub enum CockpitModule {
 
 impl CockpitModule {
     /// Canonical panel ordering for rendering and pure-HTML toggle links.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Machines,
         Self::Slurm,
         Self::Cairn,
+        Self::Work,
         Self::MergeQueue,
         Self::Finalizers,
         Self::Claims,
@@ -133,6 +147,7 @@ impl CockpitModule {
             Self::Machines => "machines",
             Self::Slurm => "slurm",
             Self::Cairn => "cairn",
+            Self::Work => "work",
             Self::MergeQueue => "merge_queue",
             Self::Finalizers => "finalizers",
             Self::Claims => "claims",
@@ -148,6 +163,7 @@ impl CockpitModule {
             Self::Machines => "Machines",
             Self::Slurm => "Slurm",
             Self::Cairn => "Cairn",
+            Self::Work => "Work",
             Self::MergeQueue => "Merge Queue",
             Self::Finalizers => "Finalizers",
             Self::Claims => "Claims",
@@ -166,6 +182,8 @@ impl CockpitModule {
             Some(Self::Slurm)
         } else if trimmed.eq_ignore_ascii_case("cairn") {
             Some(Self::Cairn)
+        } else if trimmed.eq_ignore_ascii_case("work") {
+            Some(Self::Work)
         } else if trimmed.eq_ignore_ascii_case("merge_queue") {
             Some(Self::MergeQueue)
         } else if trimmed.eq_ignore_ascii_case("finalizers") {
@@ -188,6 +206,7 @@ pub struct CockpitModules {
     machines: bool,
     slurm: bool,
     cairn: bool,
+    work: bool,
     merge_queue: bool,
     finalizers: bool,
     claims: bool,
@@ -202,14 +221,16 @@ impl Default for CockpitModules {
 }
 
 impl CockpitModules {
-    /// Default cockpit layout: Machines, Slurm, Cairn, Merge Queue, Finalizers,
-    /// Claims, and APIs enabled; Egglog Formal Proof Runner disabled by default.
+    /// Default cockpit layout: Machines, Slurm, Cairn, Work, Merge Queue,
+    /// Finalizers, Claims, and APIs enabled; Egglog Formal Proof Runner
+    /// disabled by default.
     #[must_use]
     pub const fn default_enabled() -> Self {
         Self {
             machines: true,
             slurm: true,
             cairn: true,
+            work: true,
             merge_queue: true,
             finalizers: true,
             claims: true,
@@ -223,6 +244,7 @@ impl CockpitModules {
             machines: false,
             slurm: false,
             cairn: false,
+            work: false,
             merge_queue: false,
             finalizers: false,
             claims: false,
@@ -260,6 +282,16 @@ impl CockpitModules {
         let Some(value) = modules_value else {
             return Self::default_enabled();
         };
+        Self::from_csv(&value)
+    }
+
+    /// Parse a comma-separated module list (`"slurm,cairn"`), falling back to
+    /// [`Self::default_enabled`] when empty, oversized, or unrecognized.
+    #[must_use]
+    pub fn from_csv(value: &str) -> Self {
+        if value.is_empty() || value.len() > MAX_MODULES_QUERY_BYTES {
+            return Self::default_enabled();
+        }
         let mut parsed = Self::none();
         let mut matched_any = false;
         for token in value.split(',').take(MAX_MODULE_TOKENS) {
@@ -282,6 +314,7 @@ impl CockpitModules {
             CockpitModule::Machines => self.machines,
             CockpitModule::Slurm => self.slurm,
             CockpitModule::Cairn => self.cairn,
+            CockpitModule::Work => self.work,
             CockpitModule::MergeQueue => self.merge_queue,
             CockpitModule::Finalizers => self.finalizers,
             CockpitModule::Claims => self.claims,
@@ -303,6 +336,7 @@ impl CockpitModules {
             CockpitModule::Machines => self.machines = enabled,
             CockpitModule::Slurm => self.slurm = enabled,
             CockpitModule::Cairn => self.cairn = enabled,
+            CockpitModule::Work => self.work = enabled,
             CockpitModule::MergeQueue => self.merge_queue = enabled,
             CockpitModule::Finalizers => self.finalizers = enabled,
             CockpitModule::Claims => self.claims = enabled,
@@ -316,6 +350,7 @@ impl CockpitModules {
         !(self.machines
             || self.slurm
             || self.cairn
+            || self.work
             || self.merge_queue
             || self.finalizers
             || self.claims
@@ -323,9 +358,11 @@ impl CockpitModules {
             || self.egglog)
     }
 
-    fn to_href(self) -> String {
+    /// Return comma-separated enabled module names when non-default, for form preservation.
+    #[must_use]
+    pub fn to_csv_if_custom(self) -> Option<String> {
         if self == Self::default_enabled() || self.is_empty() {
-            return ROUTE.to_owned();
+            return None;
         }
         let mut names = Vec::with_capacity(CockpitModule::ALL.len());
         for module in CockpitModule::ALL {
@@ -333,7 +370,15 @@ impl CockpitModules {
                 names.push(module.as_str());
             }
         }
-        format!("{ROUTE}?modules={}", names.join(","))
+        Some(names.join(","))
+    }
+
+    #[must_use]
+    pub fn to_href(self) -> String {
+        match self.to_csv_if_custom() {
+            None => ROUTE.to_owned(),
+            Some(csv) => format!("{ROUTE}?modules={csv}"),
+        }
     }
 }
 
@@ -353,6 +398,14 @@ pub enum CockpitAction {
         key: String,
         reason: String,
     },
+    ClaimRenew {
+        identity: String,
+        fence: u64,
+    },
+    ClaimRelease {
+        identity: String,
+        fence: u64,
+    },
     DispatchPause,
     DispatchResume,
     MergeTrainPause {
@@ -370,6 +423,7 @@ pub enum CockpitAction {
     CairnSyncAll,
     SlurmLaunchCairnDag {
         repository: String,
+        root_change_id: Option<String>,
         agent_kind: String,
         partition: Option<String>,
         dry_run: bool,
@@ -411,6 +465,20 @@ pub fn parse_form_urlencoded(body: &[u8]) -> BTreeMap<String, String> {
         out.insert(key, val);
     }
     out
+}
+
+/// Extract the preserved [`CockpitModules`] selection from a `POST /cockpit/action`
+/// form body when a hidden `modules` field was submitted.
+#[must_use]
+pub fn parse_action_modules(body: &[u8]) -> CockpitModules {
+    if body.is_empty() || body.len() > MAX_ACTION_BODY_BYTES {
+        return CockpitModules::default_enabled();
+    }
+    let fields = parse_form_urlencoded(body);
+    match fields.get("modules") {
+        Some(csv) => CockpitModules::from_csv(csv),
+        None => CockpitModules::default_enabled(),
+    }
 }
 
 /// Parse and validate one `POST /cockpit/action` form submission.
@@ -486,6 +554,16 @@ pub fn parse_action(body: &[u8]) -> Result<CockpitAction, &'static str> {
                 reason: reason.to_owned(),
             })
         }
+        "claim_renew" => {
+            let identity = parse_claim_identity(fields.get("identity").map(String::as_str))?;
+            let fence = parse_positive_fence(fields.get("fence").map(String::as_str))?;
+            Ok(CockpitAction::ClaimRenew { identity, fence })
+        }
+        "claim_release" => {
+            let identity = parse_claim_identity(fields.get("identity").map(String::as_str))?;
+            let fence = parse_positive_fence(fields.get("fence").map(String::as_str))?;
+            Ok(CockpitAction::ClaimRelease { identity, fence })
+        }
         "dispatch_pause" => Ok(CockpitAction::DispatchPause),
         "dispatch_resume" => Ok(CockpitAction::DispatchResume),
         "merge_train_pause" => {
@@ -511,6 +589,8 @@ pub fn parse_action(body: &[u8]) -> Result<CockpitAction, &'static str> {
             let repository = kiln_core::fleet::wire_types::RepoSlug::parse(raw_repo)
                 .map(kiln_core::fleet::wire_types::RepoSlug::into_inner)
                 .map_err(|_| "invalid_repository")?;
+            let root_change_id =
+                parse_optional_change_id(fields.get("root_change_id").map(String::as_str))?;
             let agent_kind = match fields.get("agent_kind").map(String::as_str) {
                 None => "omp",
                 Some(kind @ ("omp" | "claude" | "codex" | "agy")) => kind,
@@ -526,6 +606,7 @@ pub fn parse_action(body: &[u8]) -> Result<CockpitAction, &'static str> {
             };
             Ok(CockpitAction::SlurmLaunchCairnDag {
                 repository,
+                root_change_id,
                 agent_kind,
                 partition,
                 dry_run,
@@ -540,6 +621,56 @@ pub fn parse_action(body: &[u8]) -> Result<CockpitAction, &'static str> {
         }
         _ => Err("unknown_action"),
     }
+}
+
+fn valid_claim_identity(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CLAIM_IDENTITY_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn parse_claim_identity(raw: Option<&str>) -> Result<String, &'static str> {
+    let value = raw.map(str::trim).unwrap_or("");
+    if !valid_claim_identity(value) {
+        return Err("invalid_claim_identity");
+    }
+    Ok(value.to_owned())
+}
+
+fn parse_positive_fence(raw: Option<&str>) -> Result<u64, &'static str> {
+    let value = raw.map(str::trim).unwrap_or("");
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("invalid_fence");
+    }
+    match value.parse::<u64>() {
+        Ok(fence) if fence > 0 => Ok(fence),
+        _ => Err("invalid_fence"),
+    }
+}
+
+fn parse_optional_change_id(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_CHANGE_ID_BYTES
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err("invalid_root_change_id");
+    }
+    Ok(Some(trimmed.to_owned()))
 }
 
 fn parse_positive_pr_number(raw: Option<&str>) -> Result<u64, &'static str> {
@@ -593,12 +724,18 @@ fn parse_optional_slurm_partition(raw: Option<&str>) -> Result<Option<String>, &
 /// Build a `303 See Other` redirect back to `/cockpit`.
 #[must_use]
 pub fn redirect_to_cockpit() -> ApiResponse {
+    redirect_to_cockpit_with_modules(&CockpitModules::default_enabled())
+}
+
+/// Build a `303 See Other` redirect back to `/cockpit` preserving custom `?modules=...`.
+#[must_use]
+pub fn redirect_to_cockpit_with_modules(modules: &CockpitModules) -> ApiResponse {
     ApiResponse {
         status: 303,
         content_type: "text/plain; charset=utf-8",
         body: b"redirecting to /cockpit\n".to_vec(),
         download_name: None,
-        headers: vec![("Location", ROUTE.to_owned())],
+        headers: vec![("Location", modules.to_href())],
     }
 }
 
@@ -740,6 +877,27 @@ pub fn render_html_with_control_plane(
     )
 }
 
+/// Live fleet & cockpit telemetry bundle passed into [`render_html_full`].
+#[derive(Debug, Default)]
+pub struct CockpitRenderData<'a> {
+    pub service_label: &'a str,
+    pub machines_json: Option<&'a Value>,
+    pub claims_json: Option<&'a Value>,
+    pub dispatch_json: Option<&'a Value>,
+    pub drift_json: Option<&'a Value>,
+    pub scheduling_json: Option<&'a Value>,
+    pub finalizers_json: Option<&'a Value>,
+    pub slurm_json: Option<&'a Value>,
+    pub cairn_json: Option<&'a Value>,
+    pub work_json: Option<&'a Value>,
+    pub fairness_json: Option<&'a Value>,
+    pub merge_train_json: Option<&'a Value>,
+    pub head_rv: u64,
+    pub run_count: usize,
+    pub notice: Option<&'a str>,
+    pub egglog_result: Option<&'a str>,
+}
+
 /// Modular Steering Cockpit SSR rendering only the selected [`CockpitModules`]
 /// panels. When `egglog_result` is `Some(_)`, [`CockpitModule::Egglog`] is
 /// enabled automatically so proof output renders cleanly.
@@ -761,21 +919,78 @@ pub fn render_html_with_modules(
     egglog_result: Option<&str>,
     modules: &CockpitModules,
 ) -> ApiResponse {
-    let effective_modules = if egglog_result.is_some() {
+    let data = CockpitRenderData {
+        service_label,
+        machines_json,
+        claims_json,
+        dispatch_json,
+        drift_json,
+        scheduling_json: None,
+        finalizers_json,
+        slurm_json,
+        cairn_json,
+        work_json: None,
+        fairness_json: None,
+        merge_train_json,
+        head_rv,
+        run_count,
+        notice,
+        egglog_result,
+    };
+    render_html_full(&data, modules)
+}
+
+/// Full Steering Cockpit SSR rendering all live fleet telemetry panels
+/// (machines + scheduling pauses/taints + slots, Slurm partitions/jobs, Cairn
+/// projects + collapsible per-change launch tables, Work Queue + Fair-Share,
+/// Merge Queue, Finalizers, Claims with path + renew/release, Egglog, and APIs).
+#[must_use]
+pub fn render_html_full(data: &CockpitRenderData<'_>, modules: &CockpitModules) -> ApiResponse {
+    let effective_modules = if data.egglog_result.is_some() {
         modules.with_egglog(true)
     } else {
         *modules
     };
-    let machines = machines_json
+    let hidden_modules_input = effective_modules
+        .to_csv_if_custom()
+        .map(|csv| {
+            format!(
+                "<input type=\"hidden\" name=\"modules\" value=\"{}\">",
+                escape_html(&csv)
+            )
+        })
+        .unwrap_or_default();
+    let machines = data
+        .machines_json
         .and_then(|v| v.get("machines"))
         .and_then(Value::as_array)
         .map(Vec::as_slice);
-    let claims = claims_json
+    let claims = data
+        .claims_json
         .and_then(|v| v.get("claims"))
         .and_then(Value::as_array)
         .map(Vec::as_slice);
     let claim_count = claims.map_or(0, <[Value]>::len);
-    let dispatch_state = dispatch_json
+    let work_count = data
+        .work_json
+        .and_then(|v| {
+            v.get("total_ranked")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .or_else(|| v.get("ranked").and_then(Value::as_array).map(Vec::len))
+        })
+        .unwrap_or(0);
+    let open_cairn_changes = data
+        .cairn_json
+        .and_then(|v| v.get("changes"))
+        .and_then(Value::as_array)
+        .map_or(0, |arr| {
+            arr.iter()
+                .filter(|c| !c.get("archived").and_then(Value::as_bool).unwrap_or(false))
+                .count()
+        });
+    let dispatch_state = data
+        .dispatch_json
         .and_then(|v| v.get("state"))
         .and_then(Value::as_str)
         .unwrap_or("unknown");
@@ -794,12 +1009,13 @@ pub fn render_html_with_modules(
         ("dispatch_pause", "Pause Dispatch")
     };
     let dispatch_form = format!(
-        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"{dispatch_action}\"><button class=\"btn\" type=\"submit\">{dispatch_btn_label}</button></form>"
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"{dispatch_action}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">{dispatch_btn_label}</button></form>"
     );
 
     let module_bar_html = render_module_bar(&effective_modules);
 
-    let notice_html = notice
+    let notice_html = data
+        .notice
         .map(|msg| {
             format!(
                 "<section class=\"card\"><div class=\"pill warn pill-banner\">{}</div></section>\n",
@@ -808,33 +1024,57 @@ pub fn render_html_with_modules(
         })
         .unwrap_or_default();
 
+    let slurm_partitions = extract_slurm_partition_names(data.slurm_json);
+
     let mut sections_html = String::new();
     if effective_modules.is_enabled(CockpitModule::Machines) {
-        sections_html.push_str(&render_machines_section(machines, drift_json));
+        sections_html.push_str(&render_machines_section(
+            machines,
+            data.drift_json,
+            data.scheduling_json,
+            &hidden_modules_input,
+        ));
         sections_html.push('\n');
     }
     if effective_modules.is_enabled(CockpitModule::Slurm) {
-        sections_html.push_str(&render_slurm_section(slurm_json));
+        sections_html.push_str(&render_slurm_section(data.slurm_json));
         sections_html.push('\n');
     }
     if effective_modules.is_enabled(CockpitModule::Cairn) {
-        sections_html.push_str(&render_cairn_section(cairn_json));
+        sections_html.push_str(&render_cairn_section_with_options(
+            data.cairn_json,
+            &slurm_partitions,
+            &hidden_modules_input,
+        ));
+        sections_html.push('\n');
+    }
+    if effective_modules.is_enabled(CockpitModule::Work) {
+        sections_html.push_str(&render_work_section(data.work_json, data.fairness_json));
         sections_html.push('\n');
     }
     if effective_modules.is_enabled(CockpitModule::MergeQueue) {
-        sections_html.push_str(&render_merge_queue_section(merge_train_json));
+        sections_html.push_str(&render_merge_queue_section_with_hidden(
+            data.merge_train_json,
+            &hidden_modules_input,
+        ));
         sections_html.push('\n');
     }
     if effective_modules.is_enabled(CockpitModule::Finalizers) {
-        sections_html.push_str(&render_finalizers_section(finalizers_json));
+        sections_html.push_str(&render_finalizers_section(
+            data.finalizers_json,
+            &hidden_modules_input,
+        ));
         sections_html.push('\n');
     }
     if effective_modules.is_enabled(CockpitModule::Claims) {
-        sections_html.push_str(&render_claims_section(claims));
+        sections_html.push_str(&render_claims_section(claims, &hidden_modules_input));
         sections_html.push('\n');
     }
     if effective_modules.is_enabled(CockpitModule::Egglog) {
-        sections_html.push_str(&render_egglog_section(egglog_result));
+        sections_html.push_str(&render_egglog_section(
+            data.egglog_result,
+            &hidden_modules_input,
+        ));
         sections_html.push('\n');
     }
     if effective_modules.is_enabled(CockpitModule::Apis) {
@@ -844,12 +1084,19 @@ pub fn render_html_with_modules(
         sections_html.push('\n');
     }
 
+    let extra_counts = match (work_count > 0, open_cairn_changes > 0) {
+        (true, true) => format!(" · {work_count} work · {open_cairn_changes} cairns"),
+        (true, false) => format!(" · {work_count} work"),
+        (false, true) => format!(" · {open_cairn_changes} cairns"),
+        (false, false) => String::new(),
+    };
+
     let html = format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Kiln Factory Steering Cockpit</title>\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n<link rel=\"stylesheet\" href=\"/identity.css\">\n<link rel=\"stylesheet\" href=\"{CSS_ROUTE}\">\n</head>\n<body>\n<main class=\"shell\">\n<header class=\"bar\">\n<div class=\"bar-title\"><h1 class=\"title\">Kiln Factory Steering Cockpit</h1><div class=\"muted mono\">{} · RV:{} · kiln-ui-core 4-tier safety · freshness &le; {}ms · {} runs · {} claims</div></div>\n<div class=\"actions\"><span class=\"{dispatch_pill_cls}\">DISPATCH: {}</span>{dispatch_form}<a class=\"btn\" href=\"/\">Legacy Console</a><a class=\"btn\" href=\"/api/fleet/snapshot\">Snapshot JSON</a></div>\n</header>\n{module_bar_html}\n{notice_html}{sections_html}</main>\n</body>\n</html>\n",
-        escape_html(service_label),
-        head_rv,
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Kiln Factory Steering Cockpit</title>\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n<link rel=\"stylesheet\" href=\"/identity.css\">\n<link rel=\"stylesheet\" href=\"{CSS_ROUTE}\">\n</head>\n<body>\n<main class=\"shell\">\n<header class=\"bar\">\n<div class=\"bar-title\"><h1 class=\"title\">Kiln Factory Steering Cockpit</h1><div class=\"muted mono\">{} · RV:{} · kiln-ui-core 4-tier safety · freshness &le; {}ms · {} runs · {} claims{extra_counts}</div></div>\n<div class=\"actions\"><span class=\"{dispatch_pill_cls}\">DISPATCH: {}</span>{dispatch_form}<a class=\"btn\" href=\"/\">Legacy Console</a><a class=\"btn\" href=\"/api/fleet/snapshot\">Snapshot JSON</a></div>\n</header>\n{module_bar_html}\n{notice_html}{sections_html}</main>\n</body>\n</html>\n",
+        escape_html(data.service_label),
+        data.head_rv,
         CONTROL_FRESHNESS_MS,
-        run_count,
+        data.run_count,
         claim_count,
         escape_html(dispatch_state),
     );
@@ -864,6 +1111,40 @@ pub fn render_html_with_modules(
             CONTENT_SECURITY_POLICY.to_owned(),
         )],
     }
+}
+
+fn extract_slurm_partition_names(slurm_json: Option<&Value>) -> Vec<String> {
+    let Some(slurm) = slurm_json.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(allowed) = slurm.get("allowed_partitions").and_then(Value::as_array) {
+        for item in allowed.iter().take(MAX_DISPLAYED_SLURM_PARTITIONS) {
+            if let Some(name) = item.as_str()
+                && parse_optional_slurm_partition(Some(name))
+                    .ok()
+                    .flatten()
+                    .is_some()
+                && !out.iter().any(|existing: &String| existing == name)
+            {
+                out.push(name.to_owned());
+            }
+        }
+    }
+    if let Some(parts) = slurm.get("partitions").and_then(Value::as_array) {
+        for part in parts.iter().take(MAX_DISPLAYED_SLURM_PARTITIONS) {
+            if let Some(name) = part.get("name").and_then(Value::as_str)
+                && parse_optional_slurm_partition(Some(name))
+                    .ok()
+                    .flatten()
+                    .is_some()
+                && !out.iter().any(|existing: &String| existing == name)
+            {
+                out.push(name.to_owned());
+            }
+        }
+    }
+    out
 }
 
 fn render_module_bar(modules: &CockpitModules) -> String {
@@ -889,7 +1170,12 @@ fn render_module_bar(modules: &CockpitModules) -> String {
     )
 }
 
-fn render_machines_section(machines: Option<&[Value]>, drift_json: Option<&Value>) -> String {
+fn render_machines_section(
+    machines: Option<&[Value]>,
+    drift_json: Option<&Value>,
+    scheduling_json: Option<&Value>,
+    hidden_modules_input: &str,
+) -> String {
     let mut machines_html = String::new();
     if let Some(rows) = machines {
         for m in rows {
@@ -921,6 +1207,23 @@ fn render_machines_section(machines: Option<&[Value]>, drift_json: Option<&Value
                 }
                 None => "<span class=\"pill\">no pressure sample</span>".to_owned(),
             };
+            let slots_badges = m
+                .get("slots")
+                .and_then(Value::as_object)
+                .map(|slots_map| {
+                    let mut out = String::new();
+                    for (agent, info) in slots_map {
+                        let free = info.get("free").and_then(Value::as_u64).unwrap_or(0);
+                        let cap = info.get("capacity").and_then(Value::as_u64).unwrap_or(0);
+                        let cls = if free > 0 { "pill ok" } else { "pill warn" };
+                        out.push_str(&format!(
+                            " <span class=\"{cls}\">{}: {free}/{cap} FREE</span>",
+                            escape_html(agent),
+                        ));
+                    }
+                    out
+                })
+                .unwrap_or_default();
             let state_cls = if draining || health != "available" {
                 "pill warn"
             } else {
@@ -939,10 +1242,14 @@ fn render_machines_section(machines: Option<&[Value]>, drift_json: Option<&Value
                 Some("in_sync") => " <span class=\"pill ok\">IN_SYNC</span>".to_owned(),
                 Some("drifted") => " <span class=\"pill warn\">DRIFTED</span>".to_owned(),
                 Some("degraded") => " <span class=\"pill danger\">DEGRADED</span>".to_owned(),
-                Some(other) => format!(" <span class=\"pill\">{}</span>", escape_html(other)),
+                Some(other) => format!(" <span class=\"pill\">DRIFT:{}</span>", escape_html(other)),
                 None => String::new(),
             };
-            let paused = m.pointer("/pause/Paused").is_some();
+            let sched_pause = scheduling_json
+                .and_then(|s| s.get("pauses"))
+                .and_then(|p| p.get(name));
+            let paused = m.pointer("/pause/Paused").is_some()
+                || sched_pause.and_then(|v| v.get("Paused")).is_some();
             let pause_badge = if paused {
                 " <span class=\"pill warn\">PAUSED</span>"
             } else {
@@ -951,7 +1258,16 @@ fn render_machines_section(machines: Option<&[Value]>, drift_json: Option<&Value
             let taint_count = m
                 .get("taints")
                 .and_then(Value::as_array)
-                .map_or(0, Vec::len);
+                .map(Vec::len)
+                .filter(|&n| n > 0)
+                .or_else(|| {
+                    scheduling_json
+                        .and_then(|s| s.get("taints"))
+                        .and_then(|t| t.get(name))
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                })
+                .unwrap_or(0);
             let taint_badge = if taint_count > 0 {
                 format!(" <span class=\"pill\">TAINTS:{taint_count}</span>")
             } else {
@@ -998,7 +1314,7 @@ fn render_machines_section(machines: Option<&[Value]>, drift_json: Option<&Value
             let pause_label = if paused { "Resume" } else { "Pause" };
             let escaped_name = escape_html(name);
             machines_html.push_str(&format!(
-                "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong>{escaped_name}</strong><span class=\"{state_cls}\">{}</span>{drift_badge}{pause_badge}{taint_badge}{conditions_badges}</div></div><div class=\"actions\">{pressure_badge}<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"pause\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"pause\" value=\"{next_pause}\"><button class=\"btn\" type=\"submit\">{pause_label}</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\"><button class=\"btn\" type=\"submit\">{drain_label}</button></form></div></div>",
+                "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong>{escaped_name}</strong><span class=\"{state_cls}\">{}</span>{drift_badge}{pause_badge}{taint_badge}{slots_badges}{conditions_badges}</div></div><div class=\"actions\">{pressure_badge}<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"pause\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"pause\" value=\"{next_pause}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">{pause_label}</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">{drain_label}</button></form></div></div>",
                 escape_html(state_txt),
             ));
         }
@@ -1164,6 +1480,28 @@ pub fn render_slurm_section(slurm_json: Option<&Value>) -> String {
 /// inline JS).
 #[must_use]
 pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
+    render_cairn_section_with_options(cairn_json, &[], "")
+}
+
+fn render_partition_select(slurm_partitions: &[String]) -> String {
+    if slurm_partitions.is_empty() {
+        return String::new();
+    }
+    let mut opts = String::from("<option value=\"\" selected>partition: default</option>");
+    for part in slurm_partitions {
+        let ep = escape_html(part);
+        opts.push_str(&format!("<option value=\"{ep}\">{ep}</option>"));
+    }
+    format!(
+        "<select name=\"partition\" aria-label=\"Slurm partition\" class=\"field\">{opts}</select>"
+    )
+}
+
+fn render_cairn_section_with_options(
+    cairn_json: Option<&Value>,
+    slurm_partitions: &[String],
+    hidden_modules_input: &str,
+) -> String {
     let projects: Option<&[Value]> = cairn_json.and_then(|v| {
         v.get("projects")
             .and_then(Value::as_array)
@@ -1176,7 +1514,7 @@ pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
         .map(Vec::as_slice);
 
     let sync_all_form = format!(
-        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"cairn_sync_all\"><button class=\"btn\" type=\"submit\">Sync All Enrolled Cairns</button></form>"
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"cairn_sync_all\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Sync All Enrolled Cairns</button></form>"
     );
 
     let Some(rows) = projects.filter(|arr| !arr.is_empty()) else {
@@ -1186,6 +1524,18 @@ pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
     };
 
     let project_count = rows.len();
+    let total_open_changes = changes.map_or(0usize, |arr| {
+        arr.iter()
+            .filter(|c| !c.get("archived").and_then(Value::as_bool).unwrap_or(false))
+            .count()
+    });
+    let total_changes_badge = if total_open_changes > 0 {
+        format!(" <span class=\"pill ok\">{total_open_changes} OPEN CHANGES</span>")
+    } else {
+        String::new()
+    };
+    let partition_select = render_partition_select(slurm_partitions);
+
     let mut projects_html = String::new();
     for proj in rows.iter().take(MAX_DISPLAYED_CAIRN_PROJECTS) {
         let repository = proj
@@ -1242,24 +1592,321 @@ pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
             String::new()
         };
 
+        let escaped_repo = escape_html(repository);
         let launch_form = if repository.is_empty() {
             String::new()
         } else {
             format!(
-                "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{}\"><select name=\"agent_kind\" aria-label=\"Agent kind\" class=\"field\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select><label class=\"check-label\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">dry_run</label><button class=\"btn\" type=\"submit\">Launch Slurm DAG (omp)</button></form>",
-                escape_html(repository),
+                "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{escaped_repo}\">{hidden_modules_input}<select name=\"agent_kind\" aria-label=\"Agent kind\" class=\"field\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select>{partition_select}<label class=\"check-label\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">dry_run</label><button class=\"btn\" type=\"submit\">Launch Slurm DAG</button></form>"
             )
         };
 
+        let changes_details_html = render_project_cairn_changes_details(
+            repository,
+            changes,
+            &partition_select,
+            hidden_modules_input,
+        );
+
         projects_html.push_str(&format!(
-            "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong>{}</strong>{repo_html}{mode_badge}</div></div><div class=\"actions\"><span class=\"{open_cls}\">{open_label}</span><span class=\"pill\">{}</span>{launch_form}</div></div>",
+            "<div class=\"row row-cairn\"><div class=\"cairn-top\"><div class=\"row-head\"><strong>{}</strong>{repo_html}{mode_badge}</div><div class=\"actions\"><span class=\"{open_cls}\">{open_label}</span><span class=\"pill\">{}</span></div></div><div class=\"cairn-controls\">{launch_form}</div>{changes_details_html}</div>",
             escape_html(name),
             escape_html(&progress_txt),
         ));
     }
 
+    if project_count > MAX_DISPLAYED_CAIRN_PROJECTS {
+        projects_html.push_str(&format!(
+            "<div class=\"muted mono\">Showing {MAX_DISPLAYED_CAIRN_PROJECTS} of {project_count} enrolled projects.</div>"
+        ));
+    }
+
     format!(
-        "<section class=\"card\"><div class=\"row\"><div class=\"card-title\">CAIRN PROJECTS ({project_count})</div><div class=\"actions\">{sync_all_form}</div></div>{projects_html}</section>"
+        "<section class=\"card\"><div class=\"row\"><div class=\"row-head\"><div class=\"card-title\">CAIRN PROJECTS ({project_count})</div>{total_changes_badge}</div><div class=\"actions\">{sync_all_form}</div></div>{projects_html}</section>"
+    )
+}
+
+fn render_project_cairn_changes_details(
+    repository: &str,
+    all_changes: Option<&[Value]>,
+    partition_select: &str,
+    hidden_modules_input: &str,
+) -> String {
+    let Some(changes) = all_changes else {
+        return String::new();
+    };
+    if repository.is_empty() {
+        return String::new();
+    }
+    let matching: Vec<&Value> = changes
+        .iter()
+        .filter(|c| {
+            !c.get("archived").and_then(Value::as_bool).unwrap_or(false)
+                && c.get("repository")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| r.eq_ignore_ascii_case(repository))
+        })
+        .collect();
+    if matching.is_empty() {
+        return String::new();
+    }
+
+    let escaped_repo = escape_html(repository);
+    let mut rows_html = String::new();
+    for ch in matching
+        .iter()
+        .take(MAX_DISPLAYED_CAIRN_CHANGES_PER_PROJECT)
+    {
+        let change_id = ch.get("change_id").and_then(Value::as_str).unwrap_or("");
+        if change_id.is_empty() {
+            continue;
+        }
+        let stage = ch.get("stage").and_then(Value::as_str).unwrap_or("open");
+        let stage_cls = match stage {
+            "ready" | "verified" => "pill ok",
+            "blocked" | "failed" => "pill danger",
+            _ => "pill warn",
+        };
+        let done = ch.get("task_done").and_then(Value::as_u64).unwrap_or(0);
+        let total = ch.get("task_total").and_then(Value::as_u64).unwrap_or(0);
+        let deps = ch
+            .get("depends_on")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let items: Vec<String> = arr
+                    .iter()
+                    .take(2)
+                    .filter_map(Value::as_str)
+                    .map(escape_html)
+                    .collect();
+                let extra = arr.len().saturating_sub(items.len());
+                if items.is_empty() {
+                    "-".to_owned()
+                } else if extra > 0 {
+                    format!("{}, +{extra}", items.join(", "))
+                } else {
+                    items.join(", ")
+                }
+            })
+            .unwrap_or_else(|| "-".to_owned());
+
+        let escaped_cid = escape_html(change_id);
+        let launch_cell = if parse_optional_change_id(Some(change_id))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            format!(
+                "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{escaped_repo}\"><input type=\"hidden\" name=\"root_change_id\" value=\"{escaped_cid}\">{hidden_modules_input}<select name=\"agent_kind\" aria-label=\"Agent kind for {escaped_cid}\" class=\"field\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select>{partition_select}<label class=\"check-label\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">dry</label><button class=\"btn btn-sm\" type=\"submit\">Launch</button></form>"
+            )
+        } else {
+            String::new()
+        };
+
+        rows_html.push_str(&format!(
+            "<tr><td><strong>{escaped_cid}</strong></td><td class=\"col-nowrap\"><span class=\"{stage_cls}\">{}</span></td><td class=\"col-nowrap\">{done}/{total}</td><td>{deps}</td><td>{launch_cell}</td></tr>",
+            escape_html(stage),
+        ));
+    }
+    let overflow_note = if matching.len() > MAX_DISPLAYED_CAIRN_CHANGES_PER_PROJECT {
+        format!(
+            "<div class=\"muted mono\">Showing {MAX_DISPLAYED_CAIRN_CHANGES_PER_PROJECT} of {} open changes.</div>",
+            matching.len()
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<details class=\"cairn-details\"><summary>Inspect {} open Cairn change(s) &amp; launch single change</summary><div class=\"tbl-wrap\"><table class=\"tbl\"><thead><tr><th>Change ID</th><th>Stage</th><th>Tasks</th><th>Depends On</th><th>Launch Change</th></tr></thead><tbody>{rows_html}</tbody></table></div>{overflow_note}</details>",
+        matching.len()
+    )
+}
+
+/// Render the Work Queue & Fair-Share cockpit panel (pure HTML, bounded to
+/// [`MAX_DISPLAYED_WORK_ITEMS`] rows and [`MAX_DISPLAYED_FAIRNESS_TENANTS`]
+/// tenant pills, strict escaping, zero inline JS).
+#[must_use]
+pub fn render_work_section(work_json: Option<&Value>, fairness_json: Option<&Value>) -> String {
+    let ranked = work_json
+        .and_then(|v| v.get("ranked"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let blocked = work_json
+        .and_then(|v| v.get("blocked"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let total_ranked = work_json
+        .and_then(|v| v.get("total_ranked"))
+        .and_then(Value::as_u64)
+        .unwrap_or(ranked.len() as u64);
+    let total_blocked = work_json
+        .and_then(|v| v.get("total_blocked"))
+        .and_then(Value::as_u64)
+        .unwrap_or(blocked.len() as u64);
+    let ready_unclaimed = work_json
+        .and_then(|v| v.get("ready_unclaimed"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let mut body = String::new();
+    if let Some(fair) = fairness_json.and_then(Value::as_object) {
+        let active_slots = fair
+            .get("active_attempts")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total_slots = fair
+            .get("total_attempt_slots")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let active_gpus = fair
+            .get("active_gpu_slots")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total_gpus = fair
+            .get("total_gpu_slots")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let gpu_pill = if total_gpus > 0 || active_gpus > 0 {
+            format!(" <span class=\"pill\">GPU SLOTS {active_gpus}/{total_gpus}</span>")
+        } else {
+            String::new()
+        };
+        let tenants = fair
+            .get("tenants")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut tenant_pills = String::new();
+        for tenant in tenants.iter().take(MAX_DISPLAYED_FAIRNESS_TENANTS) {
+            let tname = tenant
+                .get("tenant")
+                .and_then(Value::as_str)
+                .unwrap_or("tenant");
+            let active = tenant
+                .get("active_attempts")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let max_active = tenant
+                .get("max_active_attempts")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let queued = tenant
+                .get("queued_work")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let share = tenant
+                .get("dominant_share_pct")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cls = if max_active > 0 && active >= max_active {
+                "pill warn"
+            } else if active > 0 {
+                "pill ok"
+            } else {
+                "pill"
+            };
+            let share_txt = if share > 0 {
+                format!(" · {share}%")
+            } else {
+                String::new()
+            };
+            tenant_pills.push_str(&format!(
+                "<span class=\"{cls}\">{} · {active}/{max_active} · {queued}q{share_txt}</span>",
+                escape_html(tname),
+            ));
+        }
+        let tenants_html = if tenant_pills.is_empty() {
+            String::new()
+        } else {
+            format!("<div class=\"tenant-strip\">{tenant_pills}</div>")
+        };
+        body.push_str(&format!(
+            "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><span class=\"sub-title\">FAIR-SHARE</span><span class=\"pill ok\">SLOTS {active_slots}/{total_slots}</span>{gpu_pill}<span class=\"pill\">{} TENANTS</span></div>{tenants_html}</div></div>",
+            tenants.len(),
+        ));
+    }
+
+    if ranked.is_empty() && blocked.is_empty() {
+        let empty_msg = if work_json.is_some() {
+            "Work queue is empty."
+        } else {
+            "Work queue telemetry unavailable."
+        };
+        body.push_str(&format!("<div class=\"muted\">{empty_msg}</div>"));
+    } else {
+        let mut rows_html = String::new();
+        for item in ranked
+            .iter()
+            .chain(blocked.iter())
+            .take(MAX_DISPLAYED_WORK_ITEMS)
+        {
+            let pri = item.get("priority").and_then(Value::as_u64).unwrap_or(0);
+            let repo = item
+                .get("repository")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let title = item.get("title").and_then(Value::as_str).unwrap_or("-");
+            let is_blocked = item
+                .get("blocked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let is_exhausted = item
+                .get("exhausted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let is_interactive = item
+                .get("interactive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let deferral = item
+                .get("deferral_reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let target = item
+                .get("dispatch_target")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("fleet");
+
+            let (status_cls, status_txt) = if is_blocked {
+                ("pill danger", "BLOCKED")
+            } else if is_exhausted {
+                ("pill danger", "EXHAUSTED")
+            } else if deferral.is_some() {
+                ("pill warn", "DEFERRED")
+            } else if is_interactive {
+                ("pill", "INTERACT")
+            } else {
+                ("pill ok", "READY")
+            };
+            let detail = match deferral {
+                Some(reason) => format!("{target} · {reason}"),
+                None => target.to_owned(),
+            };
+            rows_html.push_str(&format!(
+                "<tr><td class=\"col-nowrap\">p{pri}</td><td class=\"col-nowrap\"><span class=\"{status_cls}\">{status_txt}</span></td><td>{}</td><td><strong>{}</strong></td><td class=\"muted\">{}</td></tr>",
+                escape_html(repo),
+                escape_html(title),
+                escape_html(&detail),
+            ));
+        }
+        let total_items = total_ranked.saturating_add(total_blocked);
+        let overflow_note = if total_items > MAX_DISPLAYED_WORK_ITEMS as u64 {
+            format!(
+                "<div class=\"muted mono\">Showing {MAX_DISPLAYED_WORK_ITEMS} of {total_items} work items.</div>"
+            )
+        } else {
+            String::new()
+        };
+        body.push_str(&format!(
+            "<div class=\"tbl-wrap\"><table class=\"tbl\"><thead><tr><th>Pri</th><th>State</th><th>Repository</th><th>Title</th><th>Target / Deferral</th></tr></thead><tbody>{rows_html}</tbody></table></div>{overflow_note}"
+        ));
+    }
+
+    format!(
+        "<section class=\"card\"><div class=\"row\"><div class=\"row-head\"><div class=\"card-title\">WORK QUEUE &amp; FAIR-SHARE ({total_ranked})</div><span class=\"pill ok\">READY UNCLAIMED: {ready_unclaimed}</span><span class=\"pill\">BLOCKED: {total_blocked}</span></div></div>{body}</section>"
     )
 }
 
@@ -1267,6 +1914,13 @@ pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
 /// display limits, zero inline JS).
 #[must_use]
 pub fn render_merge_queue_section(merge_train_json: Option<&Value>) -> String {
+    render_merge_queue_section_with_hidden(merge_train_json, "")
+}
+
+fn render_merge_queue_section_with_hidden(
+    merge_train_json: Option<&Value>,
+    hidden_modules_input: &str,
+) -> String {
     let Some(mt) = merge_train_json.and_then(Value::as_object) else {
         return "<section class=\"card\"><div class=\"card-title\">MERGE QUEUE</div><div class=\"muted\">Merge train status unavailable.</div></section>".to_owned();
     };
@@ -1385,15 +2039,15 @@ pub fn render_merge_queue_section(merge_train_json: Option<&Value>) -> String {
 
     let pause_resume_form = if paused {
         format!(
-            "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_resume\"><button class=\"btn\" type=\"submit\">Resume Queue</button></form>"
+            "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_resume\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Resume Queue</button></form>"
         )
     } else {
         format!(
-            "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_pause\"><input type=\"text\" name=\"reason\" placeholder=\"pause reason\" class=\"field\"><button class=\"btn\" type=\"submit\">Pause Queue</button></form>"
+            "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_pause\">{hidden_modules_input}<input type=\"text\" name=\"reason\" placeholder=\"pause reason\" class=\"field\"><button class=\"btn\" type=\"submit\">Pause Queue</button></form>"
         )
     };
     let flush_form = format!(
-        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_flush\"><button class=\"btn\" type=\"submit\">Flush Batch</button></form>"
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_flush\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Flush Batch</button></form>"
     );
 
     let mut body = format!(
@@ -1412,7 +2066,12 @@ pub fn render_merge_queue_section(merge_train_json: Option<&Value>) -> String {
     }
 
     body.push_str(&render_merge_queue_metrics(mt));
-    body.push_str(&render_merge_queue_table(mt, active_batch, barrier_pr));
+    body.push_str(&render_merge_queue_table(
+        mt,
+        active_batch,
+        barrier_pr,
+        hidden_modules_input,
+    ));
     body.push_str(&render_merge_queue_events(mt));
 
     format!("<section class=\"card\"><div class=\"card-title\">MERGE QUEUE</div>{body}</section>")
@@ -1575,6 +2234,7 @@ fn render_merge_queue_table(
     mt: &serde_json::Map<String, Value>,
     active_batch: Option<&serde_json::Map<String, Value>>,
     barrier_pr: Option<u64>,
+    hidden_modules_input: &str,
 ) -> String {
     let mut rows_html = String::new();
     let mut displayed = 0usize;
@@ -1610,7 +2270,7 @@ fn render_merge_queue_table(
             );
             let dequeue_form = if pr > 0 {
                 format!(
-                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\"><button class=\"btn\" type=\"submit\">Dequeue</button></form>"
+                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Dequeue</button></form>"
                 )
             } else {
                 String::new()
@@ -1653,14 +2313,14 @@ fn render_merge_queue_table(
             };
             let move_top_form = if pr > 0 && pos > 1 {
                 format!(
-                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_move_top\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\"><button class=\"btn\" type=\"submit\">Move Top</button></form>"
+                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_move_top\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Move Top</button></form>"
                 )
             } else {
                 String::new()
             };
             let dequeue_form = if pr > 0 {
                 format!(
-                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\"><button class=\"btn\" type=\"submit\">Dequeue</button></form>"
+                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">Dequeue</button></form>"
                 )
             } else {
                 String::new()
@@ -1984,7 +2644,10 @@ fn format_cairn_progress(
     }
 }
 
-fn render_finalizers_section(finalizers_json: Option<&Value>) -> String {
+fn render_finalizers_section(
+    finalizers_json: Option<&Value>,
+    hidden_modules_input: &str,
+) -> String {
     let mut finalizers_html = String::new();
     let mut active_finalizer_count = 0usize;
     if let Some(map) = finalizers_json.and_then(Value::as_object) {
@@ -2018,7 +2681,7 @@ fn render_finalizers_section(finalizers_json: Option<&Value>) -> String {
                 .map(|first_key| {
                     let ek = escape_html(first_key);
                     format!(
-                        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"finalizer_force_clear\"><input type=\"hidden\" name=\"attempt\" value=\"{escaped_attempt}\"><input type=\"hidden\" name=\"key\" value=\"{ek}\"><input type=\"text\" name=\"reason\" placeholder=\"operator reason\" class=\"field\" required><button class=\"btn\" type=\"submit\">Force Clear {ek}</button></form>"
+                        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"finalizer_force_clear\"><input type=\"hidden\" name=\"attempt\" value=\"{escaped_attempt}\"><input type=\"hidden\" name=\"key\" value=\"{ek}\">{hidden_modules_input}<input type=\"text\" name=\"reason\" placeholder=\"operator reason\" class=\"field\" required><button class=\"btn\" type=\"submit\">Force Clear {ek}</button></form>"
                     )
                 })
                 .unwrap_or_default();
@@ -2038,16 +2701,31 @@ fn render_finalizers_section(finalizers_json: Option<&Value>) -> String {
     )
 }
 
-fn render_claims_section(claims: Option<&[Value]>) -> String {
+fn format_claim_scope(c: &Value) -> String {
+    let target = c
+        .pointer("/scope/target/repository")
+        .or_else(|| c.pointer("/scope/target/machine"))
+        .and_then(Value::as_str)
+        .unwrap_or("scope");
+    let path = c
+        .pointer("/scope/path/path")
+        .or_else(|| c.pointer("/scope/path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match path {
+        Some("whole") => format!("{target} ."),
+        Some(p) => format!("{target} {p}"),
+        None => target.to_owned(),
+    }
+}
+
+fn render_claims_section(claims: Option<&[Value]>, hidden_modules_input: &str) -> String {
     let claim_count = claims.map_or(0, <[Value]>::len);
     let mut claims_html = String::new();
     if let Some(rows) = claims {
         for c in rows.iter().take(MAX_DISPLAYED_CLAIMS) {
-            let repo = c
-                .pointer("/scope/target/repository")
-                .or_else(|| c.pointer("/scope/target/machine"))
-                .and_then(Value::as_str)
-                .unwrap_or("scope");
+            let scope = format_claim_scope(c);
             let tool = c
                 .pointer("/holder/tool")
                 .and_then(Value::as_str)
@@ -2056,17 +2734,37 @@ fn render_claims_section(claims: Option<&[Value]>) -> String {
                 .pointer("/holder/host")
                 .and_then(Value::as_str)
                 .unwrap_or("host");
+            let session_note = c
+                .pointer("/holder/session")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" · {}", escape_html(s)))
+                .unwrap_or_default();
             let fence = c.get("fence").and_then(Value::as_u64).unwrap_or(0);
             let purpose = c.get("purpose").and_then(Value::as_str).unwrap_or("");
+            let identity = c.get("identity").and_then(Value::as_str).unwrap_or("");
+            let actions_html = if valid_claim_identity(identity) && fence > 0 {
+                let eid = escape_html(identity);
+                format!(
+                    "<div class=\"actions\"><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"claim_renew\"><input type=\"hidden\" name=\"identity\" value=\"{eid}\"><input type=\"hidden\" name=\"fence\" value=\"{fence}\">{hidden_modules_input}<button class=\"btn btn-sm\" type=\"submit\">Renew +30m</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"claim_release\"><input type=\"hidden\" name=\"identity\" value=\"{eid}\"><input type=\"hidden\" name=\"fence\" value=\"{fence}\">{hidden_modules_input}<button class=\"btn btn-sm\" type=\"submit\">Release</button></form></div>"
+                )
+            } else {
+                String::new()
+            };
             claims_html.push_str(&format!(
-                "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong class=\"mono\">{}</strong><span class=\"muted mono\">{}@{} · fence {}</span></div><div class=\"muted\">{}</div></div></div>",
-                escape_html(repo),
+                "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong class=\"mono\">{}</strong><span class=\"muted mono\">{}@{}{session_note} · fence {}</span></div><div class=\"muted\">{}</div></div>{actions_html}</div>",
+                escape_html(&scope),
                 escape_html(tool),
                 escape_html(host),
                 fence,
                 escape_html(purpose),
             ));
         }
+    }
+    if claim_count > MAX_DISPLAYED_CLAIMS {
+        claims_html.push_str(&format!(
+            "<div class=\"muted mono\">Showing {MAX_DISPLAYED_CLAIMS} of {claim_count} active claims.</div>"
+        ));
     }
     if claims_html.is_empty() {
         claims_html.push_str("<div class=\"muted\">No active claims reported.</div>");
@@ -2076,21 +2774,21 @@ fn render_claims_section(claims: Option<&[Value]>) -> String {
     )
 }
 
-fn render_egglog_section(egglog_result: Option<&str>) -> String {
+fn render_egglog_section(egglog_result: Option<&str>, hidden_modules_input: &str) -> String {
     let egglog_output_html = egglog_result
         .map(|res| format!("<pre class=\"proof-out\">{}</pre>", escape_html(res)))
         .unwrap_or_default();
     format!(
-        "<section class=\"card\"><div class=\"card-title\">EGGLOG FORMAL PROOF RUNNER (WORKFLOW EQUIVALENCE &amp; 4-VERSION MERGE)</div><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"proof-form\"><input type=\"hidden\" name=\"action\" value=\"egglog_verify\"><textarea class=\"proof-in\" name=\"payload\">{}</textarea><div><button class=\"btn\" type=\"submit\">Run Formal Proof</button></div></form>{egglog_output_html}</section>",
+        "<section class=\"card\"><div class=\"card-title\">EGGLOG FORMAL PROOF RUNNER (WORKFLOW EQUIVALENCE &amp; 4-VERSION MERGE)</div><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"proof-form\"><input type=\"hidden\" name=\"action\" value=\"egglog_verify\">{hidden_modules_input}<textarea class=\"proof-in\" name=\"payload\">{}</textarea><div><button class=\"btn\" type=\"submit\">Run Formal Proof</button></div></form>{egglog_output_html}</section>",
         escape_html(DEFAULT_EGGLOG_SAMPLE),
     )
 }
 
 fn render_apis_section(egglog_enabled: bool) -> String {
     if egglog_enabled {
-        "<section class=\"card\"><div class=\"card-title\">LIVE CONTROL &amp; FORMAL VERIFICATION APIS</div><div class=\"muted mono\">POST /cockpit/action (pause/drain/dispatch/finalizer/merge-train/cairn/slurm/egglog) · POST /api/verify/egglog · GET /api/fleet/merge-train/status · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
+        "<section class=\"card\"><div class=\"card-title\">LIVE CONTROL &amp; FORMAL VERIFICATION APIS</div><div class=\"muted mono\">POST /cockpit/action (pause/drain/dispatch/finalizer/claim/merge-train/cairn/slurm/egglog) · POST /api/verify/egglog · GET /api/fleet/merge-train/status · GET /api/fleet/fairness · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
     } else {
-        "<section class=\"card\"><div class=\"card-title\">LIVE CONTROL APIS</div><div class=\"muted mono\">POST /cockpit/action (pause/drain/dispatch/finalizer/merge-train/cairn/slurm) · GET /api/fleet/merge-train/status · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
+        "<section class=\"card\"><div class=\"card-title\">LIVE CONTROL APIS</div><div class=\"muted mono\">POST /cockpit/action (pause/drain/dispatch/finalizer/claim/merge-train/cairn/slurm) · GET /api/fleet/merge-train/status · GET /api/fleet/fairness · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
     }
 }
 
@@ -2387,6 +3085,7 @@ mod tests {
         assert!(text.contains("ENROLLED MACHINES, DRIFT &amp; LIVE RESOURCE PRESSURE"));
         assert!(text.contains("SLURM CLUSTER &amp; QUEUE"));
         assert!(text.contains("CAIRN PROJECTS (0)"));
+        assert!(text.contains("WORK QUEUE &amp; FAIR-SHARE (0)"));
         assert!(text.contains("MERGE QUEUE"));
         assert!(text.contains("LIFECYCLE FINALIZERS (1 ACTIVE)"));
         assert!(text.contains("ACTIVE FLEET CLAIMS (1)"));
@@ -2396,7 +3095,7 @@ mod tests {
         assert!(!text.contains("FORMAL VERIFICATION APIS"));
         assert!(!text.contains("pause/drain/pause/finalizer/egglog"));
         assert!(text.contains(
-            "/cockpit?modules=machines,slurm,cairn,merge_queue,finalizers,claims,apis,egglog"
+            "/cockpit?modules=machines,slurm,cairn,work,merge_queue,finalizers,claims,apis,egglog"
         ));
         assert!(!text.contains("<script"));
     }
@@ -3071,6 +3770,7 @@ mod tests {
             parse_action(b"action=slurm_launch_cairn_dag&repository=OnixResearch%2FKiln"),
             Ok(CockpitAction::SlurmLaunchCairnDag {
                 repository: "onixresearch/kiln".to_owned(),
+                root_change_id: None,
                 agent_kind: "omp".to_owned(),
                 partition: None,
                 dry_run: false,
@@ -3085,17 +3785,30 @@ mod tests {
             ("agy", "false", false, "batch.1", Some("batch.1")),
         ] {
             let body = format!(
-                "action=slurm_launch_cairn_dag&repository=onixresearch%2Fkiln&agent_kind={agent}&partition={partition_raw}&dry_run={dry_raw}"
+                "action=slurm_launch_cairn_dag&repository=onixresearch%2Fkiln&root_change_id=add-fast-path&agent_kind={agent}&partition={partition_raw}&dry_run={dry_raw}"
             );
             assert_eq!(
                 parse_action(body.as_bytes()),
                 Ok(CockpitAction::SlurmLaunchCairnDag {
                     repository: "onixresearch/kiln".to_owned(),
+                    root_change_id: Some("add-fast-path".to_owned()),
                     agent_kind: agent.to_owned(),
                     partition: partition_expected.map(str::to_owned),
                     dry_run: dry_expected,
                 }),
                 "expected valid parse for {body:?}"
+            );
+        }
+
+        // Negative: invalid root_change_id (traversal, slash, leading dot, control chars).
+        for bad_cid in ["../evil", "a/b", ".hidden", "foo..bar", "bad%0Aid"] {
+            let body = format!(
+                "action=slurm_launch_cairn_dag&repository=onixresearch%2Fkiln&root_change_id={bad_cid}"
+            );
+            assert_eq!(
+                parse_action(body.as_bytes()),
+                Err("invalid_root_change_id"),
+                "expected invalid_root_change_id for {bad_cid:?}"
             );
         }
 
@@ -3201,7 +3914,8 @@ mod tests {
         assert!(html.contains("<option value=\"codex\">codex</option>"));
         assert!(html.contains("<option value=\"agy\">agy</option>"));
         assert!(html.contains("type=\"checkbox\" name=\"dry_run\" value=\"true\""));
-        assert!(html.contains("Launch Slurm DAG (omp)"));
+        assert!(html.contains("Launch Slurm DAG"));
+        assert!(!html.contains("Launch Slurm DAG (omp)"));
 
         // XSS strictly escaped in hidden input and text; zero raw `<script` or inline JS.
         assert!(!html.contains("<script"));
@@ -3295,6 +4009,186 @@ mod tests {
             !lower.contains("pause/drain/pause"),
             "duplicated pause verb in APIs section"
         );
-        assert!(html.contains("pause/drain/dispatch/finalizer/merge-train/cairn/slurm/egglog"));
+        assert!(
+            html.contains("pause/drain/dispatch/finalizer/claim/merge-train/cairn/slurm/egglog")
+        );
+    }
+
+    #[test]
+    fn cockpit_full_renders_scheduling_pauses_slots_work_fairness_claim_paths_and_cairn_changes() {
+        let machines = serde_json::json!({
+            "machines": [{
+                "machine": "aspen3",
+                "health": "available",
+                "draining": false,
+                "slots": { "omp": { "used": 1, "capacity": 2, "free": 1 } },
+                "drift": { "state": "unknown" }
+            }]
+        });
+        let scheduling = serde_json::json!({
+            "pauses": { "aspen3": { "Paused": { "reason": "deploy" } } },
+            "taints": { "aspen3": [{ "key": "gpu", "effect": "NoSchedule" }] }
+        });
+        let slurm = serde_json::json!({
+            "configured": true,
+            "enabled": true,
+            "cluster": "onix-fleet",
+            "default_partition": "batch",
+            "allowed_partitions": ["batch", "compute"],
+            "partitions": [
+                { "name": "batch", "state": "up", "nodes_idle": 3, "nodes_allocated": 0, "nodes_total": 3, "cpus_idle": 96, "cpus_total": 96, "gpus_idle": 0, "gpus_total": 0 }
+            ],
+            "jobs": []
+        });
+        let cairn = serde_json::json!({
+            "projects": [{ "project": "kiln", "repository": "onixresearch/kiln", "mode": "dispatchable" }],
+            "changes": [{
+                "repository": "onixresearch/kiln",
+                "change_id": "fix-live-cockpit",
+                "stage": "ready",
+                "archived": false,
+                "has_proposal": true,
+                "task_done": 3,
+                "task_total": 5,
+                "depends_on": ["base-change"]
+            }]
+        });
+        let work = serde_json::json!({
+            "ready_unclaimed": 345,
+            "total_ranked": 346,
+            "total_blocked": 0,
+            "ranked": [{
+                "priority": 50,
+                "repository": "onixresearch/noble-lang",
+                "title": "cairn:live-reference-lifetimes",
+                "interactive": true,
+                "dispatch_target": "fleet",
+                "deferral_reason": "work has no exact git base commit"
+            }],
+            "blocked": []
+        });
+        let fairness = serde_json::json!({
+            "total_attempt_slots": 4,
+            "active_attempts": 2,
+            "total_gpu_slots": 0,
+            "active_gpu_slots": 0,
+            "tenants": [
+                { "tenant": "onixcomputer/onix-core", "active_attempts": 0, "max_active_attempts": 4, "queued_work": 105, "dominant_share_pct": 0 },
+                { "tenant": "brittonr/kiln-fleet-sandbox", "active_attempts": 2, "max_active_attempts": 4, "queued_work": 1, "dominant_share_pct": 50 }
+            ]
+        });
+        let claims = serde_json::json!({
+            "claims": [{
+                "identity": "abc123def456",
+                "scope": {
+                    "target": { "repository": "onixresearch/kiln" },
+                    "path": { "path": "crates/kiln-web-service" }
+                },
+                "holder": { "tool": "antigravity", "host": "britton-desktop", "session": "1f9c6db8" },
+                "fence": 1970,
+                "purpose": "audit web cockpit"
+            }]
+        });
+
+        let data = CockpitRenderData {
+            service_label: "kiln-live",
+            machines_json: Some(&machines),
+            claims_json: Some(&claims),
+            dispatch_json: Some(&serde_json::json!({ "state": "running" })),
+            drift_json: None,
+            scheduling_json: Some(&scheduling),
+            finalizers_json: None,
+            slurm_json: Some(&slurm),
+            cairn_json: Some(&cairn),
+            work_json: Some(&work),
+            fairness_json: Some(&fairness),
+            merge_train_json: None,
+            head_rv: 1001,
+            run_count: 0,
+            notice: None,
+            egglog_result: None,
+        };
+        let custom_mods =
+            CockpitModules::from_query(Some("modules=machines,slurm,cairn,work,claims"));
+        let page = render_html_full(&data, &custom_mods);
+        assert_eq!(page.status, 200);
+        let html = String::from_utf8(page.body).unwrap_or_default();
+
+        // Scheduling pause & taint + slots + clear drift label
+        assert!(html.contains("PAUSED"), "{html}");
+        assert!(html.contains("TAINTS:1"), "{html}");
+        assert!(html.contains("omp: 1/2 FREE"), "{html}");
+        assert!(html.contains("DRIFT:unknown"), "{html}");
+        assert!(html.contains(">Resume</button>"), "{html}");
+
+        // Slurm partition dropdown + Cairn per-change collapsible launch table
+        assert!(html.contains("name=\"partition\""), "{html}");
+        assert!(
+            html.contains("<option value=\"compute\">compute</option>"),
+            "{html}"
+        );
+        assert!(html.contains("fix-live-cockpit"), "{html}");
+        assert!(
+            html.contains("name=\"root_change_id\" value=\"fix-live-cockpit\""),
+            "{html}"
+        );
+
+        // Work Queue & Fair-Share
+        assert!(html.contains("WORK QUEUE &amp; FAIR-SHARE (346)"), "{html}");
+        assert!(html.contains("SLOTS 2/4"), "{html}");
+        assert!(
+            html.contains("onixcomputer/onix-core · 0/4 · 105q"),
+            "{html}"
+        );
+        assert!(html.contains("DEFERRED"), "{html}");
+        assert!(html.contains("work has no exact git base commit"), "{html}");
+
+        // Claims scope path + session + renew/release actions + preserved modules hidden input
+        assert!(
+            html.contains("onixresearch/kiln crates/kiln-web-service"),
+            "{html}"
+        );
+        assert!(html.contains("1f9c6db8"), "{html}");
+        assert!(html.contains("value=\"claim_renew\""), "{html}");
+        assert!(html.contains("value=\"claim_release\""), "{html}");
+        assert!(
+            html.contains("name=\"modules\" value=\"machines,slurm,cairn,work,claims\""),
+            "{html}"
+        );
+
+        // Parse claim actions + preserved modules
+        assert_eq!(
+            parse_action(b"action=claim_renew&identity=abc123&fence=1970&modules=slurm,cairn"),
+            Ok(CockpitAction::ClaimRenew {
+                identity: "abc123".to_owned(),
+                fence: 1970,
+            })
+        );
+        assert_eq!(
+            parse_action(b"action=claim_release&identity=abc123&fence=1970"),
+            Ok(CockpitAction::ClaimRelease {
+                identity: "abc123".to_owned(),
+                fence: 1970,
+            })
+        );
+        assert_eq!(
+            parse_action(b"action=claim_renew&identity=../bad&fence=1970"),
+            Err("invalid_claim_identity")
+        );
+        assert_eq!(
+            parse_action(b"action=claim_release&identity=abc123&fence=0"),
+            Err("invalid_fence")
+        );
+        assert_eq!(
+            parse_action_modules(b"action=cairn_sync_all&modules=slurm,cairn"),
+            CockpitModules::from_query(Some("modules=slurm,cairn"))
+        );
+        let redir = redirect_to_cockpit_with_modules(&CockpitModules::from_query(Some(
+            "modules=slurm,cairn",
+        )));
+        assert_eq!(
+            redir.headers,
+            vec![("Location", "/cockpit?modules=slurm,cairn".to_owned())]
+        );
     }
 }

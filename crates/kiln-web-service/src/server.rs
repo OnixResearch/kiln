@@ -2020,6 +2020,7 @@ fn route(
         if header(&request, "origin") != Some(context.profile.origin.as_str()) {
             return denied(&request, context, Some(&principal), 403, "origin_required");
         }
+        let action_modules = crate::cockpit::parse_action_modules(&request.body);
         return match crate::cockpit::parse_action(&request.body) {
             Ok(crate::cockpit::CockpitAction::DrainMachine { machine, draining }) => {
                 let payload = serde_json::json!({
@@ -2033,10 +2034,11 @@ fn route(
                     .map(|client| client.call("POST", &path, Some(payload.as_bytes())))
                 {
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
-                        crate::cockpit::redirect_to_cockpit()
+                        crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page(
+                    _ => render_cockpit_page_with_modules(
                         context,
+                        &action_modules,
                         Some("Fleet coordinator rejected drain update"),
                         None,
                     ),
@@ -2056,15 +2058,17 @@ fn route(
                     .map(|client| client.call("POST", &path, Some(payload.as_bytes())))
                 {
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
-                        crate::cockpit::redirect_to_cockpit()
+                        crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    Some(Ok(reply)) if reply.status == 409 => render_cockpit_page(
+                    Some(Ok(reply)) if reply.status == 409 => render_cockpit_page_with_modules(
                         context,
+                        &action_modules,
                         Some("Pause/resume refused (409 disruption budget or degraded host)"),
                         None,
                     ),
-                    _ => render_cockpit_page(
+                    _ => render_cockpit_page_with_modules(
                         context,
+                        &action_modules,
                         Some("Fleet coordinator rejected pause update"),
                         None,
                     ),
@@ -2082,11 +2086,53 @@ fn route(
                     .map(|client| client.call("POST", &path, Some(payload.as_bytes())))
                 {
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
-                        crate::cockpit::redirect_to_cockpit()
+                        crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page(
+                    _ => render_cockpit_page_with_modules(
                         context,
+                        &action_modules,
                         Some("Fleet coordinator rejected finalizer force-clear"),
+                        None,
+                    ),
+                }
+            }
+            Ok(crate::cockpit::CockpitAction::ClaimRenew { identity, fence }) => {
+                let path = format!("/v1/claims/{identity}/renew");
+                let payload =
+                    serde_json::json!({ "fence": fence, "lease_minutes": 30u64 }).to_string();
+                match context
+                    .fleet
+                    .map(|client| client.call("POST", &path, Some(payload.as_bytes())))
+                {
+                    Some(Ok(reply)) if (200..300).contains(&reply.status) => {
+                        crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
+                    }
+                    _ => render_cockpit_page_with_modules(
+                        context,
+                        &action_modules,
+                        Some("Fleet coordinator rejected claim renewal"),
+                        None,
+                    ),
+                }
+            }
+            Ok(crate::cockpit::CockpitAction::ClaimRelease { identity, fence }) => {
+                let path = format!("/v1/claims/{identity}/release");
+                let payload = serde_json::json!({
+                    "fence": fence,
+                    "note": "released from web cockpit",
+                })
+                .to_string();
+                match context
+                    .fleet
+                    .map(|client| client.call("POST", &path, Some(payload.as_bytes())))
+                {
+                    Some(Ok(reply)) if (200..300).contains(&reply.status) => {
+                        crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
+                    }
+                    _ => render_cockpit_page_with_modules(
+                        context,
+                        &action_modules,
+                        Some("Fleet coordinator rejected claim release"),
                         None,
                     ),
                 }
@@ -2098,10 +2144,11 @@ fn route(
                     .map(|client| client.call("POST", "/v1/dispatch/pause", Some(payload)))
                 {
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
-                        crate::cockpit::redirect_to_cockpit()
+                        crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page(
+                    _ => render_cockpit_page_with_modules(
                         context,
+                        &action_modules,
                         Some("Fleet coordinator rejected dispatch pause"),
                         None,
                     ),
@@ -2113,10 +2160,11 @@ fn route(
                     .map(|client| client.call("POST", "/v1/dispatch/resume", Some(b"{}")))
                 {
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
-                        crate::cockpit::redirect_to_cockpit()
+                        crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page(
+                    _ => render_cockpit_page_with_modules(
                         context,
+                        &action_modules,
                         Some("Fleet coordinator rejected dispatch resume"),
                         None,
                     ),
@@ -2133,10 +2181,11 @@ fn route(
                     client.call("POST", "/v1/merge-train/pause", Some(body.as_bytes()))
                 }) {
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
-                        crate::cockpit::redirect_to_cockpit()
+                        crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page(
+                    _ => render_cockpit_page_with_modules(
                         context,
+                        &action_modules,
                         Some("Fleet coordinator rejected merge train pause"),
                         None,
                     ),
@@ -2149,10 +2198,11 @@ fn route(
                     client.call("POST", "/v1/merge-train/resume", Some(body.as_bytes()))
                 }) {
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
-                        crate::cockpit::redirect_to_cockpit()
+                        crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page(
+                    _ => render_cockpit_page_with_modules(
                         context,
+                        &action_modules,
                         Some("Fleet coordinator rejected merge train resume"),
                         None,
                     ),
@@ -2165,10 +2215,11 @@ fn route(
                     client.call("POST", "/v1/merge-train/flush", Some(body.as_bytes()))
                 }) {
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
-                        crate::cockpit::redirect_to_cockpit()
+                        crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page(
+                    _ => render_cockpit_page_with_modules(
                         context,
+                        &action_modules,
                         Some("Fleet coordinator rejected merge train flush"),
                         None,
                     ),
@@ -2192,10 +2243,11 @@ fn route(
                     client.call("POST", "/v1/merge-train/dequeue", Some(body.as_bytes()))
                 }) {
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
-                        crate::cockpit::redirect_to_cockpit()
+                        crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page(
+                    _ => render_cockpit_page_with_modules(
                         context,
+                        &action_modules,
                         Some("Fleet coordinator rejected merge train dequeue"),
                         None,
                     ),
@@ -2212,10 +2264,11 @@ fn route(
                     client.call("POST", "/v1/merge-train/reorder", Some(body.as_bytes()))
                 }) {
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
-                        crate::cockpit::redirect_to_cockpit()
+                        crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page(
+                    _ => render_cockpit_page_with_modules(
                         context,
+                        &action_modules,
                         Some("Fleet coordinator rejected merge train reorder"),
                         None,
                     ),
@@ -2233,17 +2286,18 @@ fn route(
                     Some(Ok(reply)) => format_cairn_sync_notice(&reply),
                     _ => "Fleet coordinator unavailable for Cairn sync".to_owned(),
                 };
-                render_cockpit_page(context, Some(&notice), None)
+                render_cockpit_page_with_modules(context, &action_modules, Some(&notice), None)
             }
             Ok(crate::cockpit::CockpitAction::SlurmLaunchCairnDag {
                 repository,
+                root_change_id,
                 agent_kind,
                 partition,
                 dry_run,
             }) => {
                 let req = kiln_core::fleet::wire_types::SlurmCairnDagLaunchRequest {
                     repository,
-                    root_change_id: None,
+                    root_change_id,
                     agent_kind: Some(agent_kind),
                     partition,
                     cpus: None,
@@ -2260,7 +2314,7 @@ fn route(
                     },
                     Err(_) => "Failed to encode Slurm Cairn DAG launch request".to_owned(),
                 };
-                render_cockpit_page(context, Some(&notice), None)
+                render_cockpit_page_with_modules(context, &action_modules, Some(&notice), None)
             }
             Ok(crate::cockpit::CockpitAction::EgglogVerify { payload }) => {
                 let verify = crate::egglog_verify::response("POST", payload.as_bytes());
@@ -2268,9 +2322,11 @@ fn route(
                     .ok()
                     .and_then(|value| serde_json::to_string_pretty(&value).ok())
                     .unwrap_or_else(|| String::from_utf8_lossy(&verify.body).into_owned());
-                render_cockpit_page(context, None, Some(&pretty))
+                render_cockpit_page_with_modules(context, &action_modules, None, Some(&pretty))
             }
-            Err(code) => render_cockpit_page(context, Some(code), None),
+            Err(code) => {
+                render_cockpit_page_with_modules(context, &action_modules, Some(code), None)
+            }
         };
     }
     if request.target.starts_with("/api/") {
@@ -4897,15 +4953,32 @@ fn format_slurm_cairn_dag_notice(reply: &crate::fleet::Reply) -> String {
         >(&reply.body)
         {
             Ok(resp) => {
-                let mode = if resp.dry_run { " (dry_run)" } else { "" };
-                format!(
-                    "Slurm Cairn DAG{mode} wave {}: {} submitted, {} skipped ({}, agent={})",
-                    resp.wave_id,
-                    resp.submitted_count,
-                    resp.skipped_count,
-                    resp.repository,
-                    resp.agent_kind,
-                )
+                let part_note = if resp.partition.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(", partition={}", resp.partition)
+                };
+                if resp.dry_run {
+                    let planned = resp
+                        .nodes
+                        .iter()
+                        .filter(|n| n.skipped_reason.is_none())
+                        .count()
+                        .max(resp.submitted_count);
+                    format!(
+                        "Slurm Cairn DAG (dry_run) wave {}: {} planned, {} skipped ({}, agent={}{part_note})",
+                        resp.wave_id, planned, resp.skipped_count, resp.repository, resp.agent_kind,
+                    )
+                } else {
+                    format!(
+                        "Slurm Cairn DAG wave {}: {} submitted, {} skipped ({}, agent={}{part_note})",
+                        resp.wave_id,
+                        resp.submitted_count,
+                        resp.skipped_count,
+                        resp.repository,
+                        resp.agent_kind,
+                    )
+                }
             }
             Err(_) => "Slurm Cairn DAG launch accepted".to_owned(),
         };
@@ -4922,6 +4995,7 @@ fn format_slurm_cairn_dag_notice(reply: &crate::fleet::Reply) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn render_cockpit_page(
     context: &Context<'_>,
     notice: Option<&str>,
@@ -4977,25 +5051,31 @@ fn render_cockpit_page_with_modules(
 ) -> ApiResponse {
     // Fast path: fetch the unified `/v1/snapshot` in ONE round-trip.
     let snapshot = fetch_fleet_json(context.fleet, "/v1/snapshot");
-    let (machines, claims, drift, finalizers, head_rv) = if let Some(snap) = snapshot {
-        let head_rv = snap
-            .get("head_rv")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        (
-            snap.get("machines").cloned(),
-            snap.get("claims").cloned(),
-            snap.get("drift").cloned(),
-            snap.get("finalizers").cloned(),
-            head_rv,
-        )
-    } else {
-        let machines = fetch_fleet_json(context.fleet, "/v1/machines");
-        let claims = fetch_fleet_json(context.fleet, "/v1/claims");
-        (machines, claims, None, None, 0)
-    };
+    let (machines, claims, drift, scheduling, finalizers, snap_work, snap_merge_train, head_rv) =
+        if let Some(snap) = snapshot {
+            let head_rv = snap
+                .get("head_rv")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            (
+                snap.get("machines").cloned(),
+                snap.get("claims").cloned(),
+                snap.get("drift").cloned(),
+                snap.get("scheduling").cloned(),
+                snap.get("finalizers").cloned(),
+                snap.get("work").cloned(),
+                snap.get("merge_train").cloned(),
+                head_rv,
+            )
+        } else {
+            let machines = fetch_fleet_json(context.fleet, "/v1/machines");
+            let claims = fetch_fleet_json(context.fleet, "/v1/claims");
+            (machines, claims, None, None, None, None, None, 0)
+        };
     let dispatch = fetch_fleet_json(context.fleet, "/v1/dispatch/status");
-    let slurm = if modules.is_enabled(crate::cockpit::CockpitModule::Slurm) {
+    let slurm = if modules.is_enabled(crate::cockpit::CockpitModule::Slurm)
+        || modules.is_enabled(crate::cockpit::CockpitModule::Cairn)
+    {
         fetch_fleet_json(context.fleet, "/v1/slurm/status")
     } else {
         None
@@ -5005,8 +5085,18 @@ fn render_cockpit_page_with_modules(
     } else {
         None
     };
+    let work = if modules.is_enabled(crate::cockpit::CockpitModule::Work) {
+        snap_work.or_else(|| fetch_fleet_json(context.fleet, "/v1/work"))
+    } else {
+        snap_work
+    };
+    let fairness = if modules.is_enabled(crate::cockpit::CockpitModule::Work) {
+        fetch_fleet_json(context.fleet, "/v1/fairness")
+    } else {
+        None
+    };
     let merge_train = if modules.is_enabled(crate::cockpit::CockpitModule::MergeQueue) {
-        fetch_fleet_json(context.fleet, "/v1/merge-train/status")
+        snap_merge_train.or_else(|| fetch_fleet_json(context.fleet, "/v1/merge-train/status"))
     } else {
         None
     };
@@ -5015,22 +5105,25 @@ fn render_cockpit_page_with_modules(
         .lock()
         .ok()
         .map_or(0, |engine| engine.code_review_ci().len());
-    crate::cockpit::render_html_with_modules(
-        &context.profile.origin,
-        machines.as_ref(),
-        claims.as_ref(),
-        dispatch.as_ref(),
-        drift.as_ref(),
-        finalizers.as_ref(),
-        slurm.as_ref(),
-        cairn.as_ref(),
-        merge_train.as_ref(),
+    let data = crate::cockpit::CockpitRenderData {
+        service_label: &context.profile.origin,
+        machines_json: machines.as_ref(),
+        claims_json: claims.as_ref(),
+        dispatch_json: dispatch.as_ref(),
+        drift_json: drift.as_ref(),
+        scheduling_json: scheduling.as_ref(),
+        finalizers_json: finalizers.as_ref(),
+        slurm_json: slurm.as_ref(),
+        cairn_json: cairn.as_ref(),
+        work_json: work.as_ref(),
+        fairness_json: fairness.as_ref(),
+        merge_train_json: merge_train.as_ref(),
         head_rv,
         run_count,
         notice,
         egglog_result,
-        modules,
-    )
+    };
+    crate::cockpit::render_html_full(&data, modules)
 }
 
 fn api_admission(
@@ -5812,7 +5905,7 @@ mod tests {
         };
         assert_eq!(
             format_slurm_cairn_dag_notice(&dag_ok),
-            "Slurm Cairn DAG wave wave-42: 3 submitted, 1 skipped (onixresearch/kiln, agent=omp)"
+            "Slurm Cairn DAG wave wave-42: 3 submitted, 1 skipped (onixresearch/kiln, agent=omp, partition=gpu)"
         );
 
         let dag_dry = crate::fleet::Reply {
@@ -5827,14 +5920,18 @@ mod tests {
                 "dry_run": true,
                 "submitted_count": 0,
                 "skipped_count": 2,
-                "nodes": []
+                "nodes": [
+                    { "change_id": "c1", "stage": "ready", "depends_on": [] },
+                    { "change_id": "c2", "stage": "ready", "depends_on": ["c1"] },
+                    { "change_id": "c3", "stage": "archived", "depends_on": [], "skipped_reason": "archived" }
+                ]
             })
             .to_string()
             .into_bytes(),
         };
         assert_eq!(
             format_slurm_cairn_dag_notice(&dag_dry),
-            "Slurm Cairn DAG (dry_run) wave wave-dry-1: 0 submitted, 2 skipped (onixresearch/kiln, agent=claude)"
+            "Slurm Cairn DAG (dry_run) wave wave-dry-1: 2 planned, 2 skipped (onixresearch/kiln, agent=claude, partition=cpu)"
         );
 
         let dag_err = crate::fleet::Reply {

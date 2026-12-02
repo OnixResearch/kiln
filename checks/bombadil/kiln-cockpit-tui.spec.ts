@@ -64,10 +64,14 @@ const screen = extract((state) => {
     row1.includes("[3]") &&
     row1.includes("[4]") &&
     row1.includes("[5]") &&
+    row1.includes("[6]") &&
+    row1.includes("[7]") &&
+    row1.includes("[8]") &&
     row1.includes("Active:");
-  const activeMatch = /Active:\s*(MACHINES|CLAIMS|WORK|PANES|EGGLOG)/.exec(
-    row1,
-  );
+  const activeMatch =
+    /Active:\s*(MACHINES|CLAIMS|WORK|PANES|CAIRN|SLURM|MERGE|EGGLOG)/.exec(
+      row1,
+    );
   const activeView = activeMatch ? activeMatch[1] : null;
 
   const filterRow =
@@ -111,6 +115,17 @@ const screen = extract((state) => {
       break;
     case "PANES":
       viewHeaderOk = gridText.includes("PANE") && gridText.includes("COMMAND");
+      break;
+    case "CAIRN":
+      viewHeaderOk =
+        gridText.includes("CAIRN") &&
+        (gridText.includes("PROJECT") || gridText.includes("CHANGE ID"));
+      break;
+    case "SLURM":
+      viewHeaderOk = gridText.includes("SLURM");
+      break;
+    case "MERGE":
+      viewHeaderOk = gridText.includes("MERGE QUEUE");
       break;
     case "EGGLOG":
       viewHeaderOk = gridText.includes("EGGLOG");
@@ -350,18 +365,19 @@ const resizeTargets: ActionTemplate[] = [
   { Resize: { columns: [80, 80], rows: [24, 24] } },
   { Resize: { columns: [100, 100], rows: [30, 30] } },
   { Resize: { columns: [140, 140], rows: [40, 40] } },
+  { Resize: { columns: [200, 200], rows: [55, 55] } },
 ];
 
 const viewSwitch = actions(() => {
   const s = screen.current;
   if (!s.ready || s.exited || s.editingFilter || s.inConfirm) return [];
-  return [literalKey("1", "2", "3", "4", "5", "\t")];
+  return [literalKey("1", "2", "3", "4", "5", "6", "7", "8", "\t")];
 });
 
 const listNavigation = actions(() => {
   const s = screen.current;
   if (!s.ready || s.exited || s.editingFilter || s.inConfirm) return [];
-  return [literalKey("j", "k", "\x1b[A", "\x1b[B")];
+  return [literalKey("j", "k", "g", "G", "\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~")];
 });
 
 const helpAndRefresh = actions(() => {
@@ -373,6 +389,7 @@ const helpAndRefresh = actions(() => {
 const viewSpecificAction = actions(() => {
   const s = screen.current;
   if (!s.ready || s.exited || s.editingFilter || s.inConfirm) return [];
+  if (s.activeView === "CAIRN") return [literalKey("v", "a", "t")];
   if (s.activeView === "EGGLOG") return [literalKey("e")];
   if (s.activeView === "PANES") return [literalKey("\r")];
   return [];

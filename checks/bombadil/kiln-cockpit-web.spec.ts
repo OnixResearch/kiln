@@ -20,6 +20,8 @@ const VALID_ACTIONS = new Set([
   "drain",
   "pause",
   "finalizer_force_clear",
+  "claim_renew",
+  "claim_release",
   "dispatch_pause",
   "dispatch_resume",
   "merge_train_pause",
@@ -46,6 +48,7 @@ const ALL_MODULES = [
   "machines",
   "slurm",
   "cairn",
+  "work",
   "merge_queue",
   "finalizers",
   "claims",
@@ -67,6 +70,10 @@ const cockpit = extract((state) => {
     document.querySelector("nav.modbar") !== null;
 
   const isVisible = (el: Element): boolean => {
+    const closedDetails = el.closest("details:not([open])");
+    if (closedDetails && !el.closest("summary")) {
+      return false;
+    }
     const style = window.getComputedStyle(el);
     if (
       style.display === "none" ||
@@ -224,6 +231,9 @@ const cockpit = extract((state) => {
   if (/pause\/drain\/pause/i.test(bodyText)) {
     staleVocabulary.push("text:pause/drain/pause");
   }
+  if (/launch slurm dag \(omp\)/i.test(bodyText)) {
+    staleVocabulary.push("text:misleading-launch-slurm-dag-(omp)");
+  }
 
   // 4b. Verify strict-CSP styling actually applied (catches `style-src 'self'` blocking inline CSS).
   const styleFailures: string[] = [];
@@ -351,6 +361,14 @@ const cockpit = extract((state) => {
       ) {
         invalidForms.push(
           `form[${idx}](slurm_launch_cairn_dag) bad repo="${repo}" options=${options.join(",")}`,
+        );
+      }
+    } else if (actionName === "claim_renew" || actionName === "claim_release") {
+      const identity = fieldVal("identity") ?? "";
+      const fence = fieldVal("fence") ?? "";
+      if (!identity || !/^[1-9]\d*$/.test(fence)) {
+        invalidForms.push(
+          `form[${idx}](${actionName}) bad identity="${identity}" fence="${fence}"`,
         );
       }
     } else if (actionName === "egglog_verify") {
@@ -539,10 +557,27 @@ const history = actions(() => [
   ...(cockpit.current.forward ? ["Forward" as const] : []),
 ]);
 
+const toggleCairnDetails = registerCustomAction(
+  "toggle-cairn-details",
+  async (document, _window, index: number) => {
+    const details = document.querySelectorAll<HTMLDetailsElement>("details.cairn-details");
+    const target = details[index];
+    if (target) {
+      target.open = !target.open;
+    }
+  },
+);
+
+const detailsToggles = actions(() => {
+  if (!cockpit.current.ready) return [];
+  return [toggleCairnDetails(0), toggleCairnDetails(1)];
+});
+
 const exploreReady = weighted([
   [5, modbarToggles],
   [5, presetLayouts],
   [4, viewports],
+  [3, detailsToggles],
   [2, scrolling],
   [1, history],
 ]);

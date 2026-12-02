@@ -109,22 +109,61 @@ def rich_fleet_fixtures() -> dict[str, object]:
     claims = {
         "claims": [
             {
+                "identity": "clm-web-cockpit-1948",
                 "scope": {
-                    "target": {
-                        "repository": "onixresearch/kiln/crates/kiln-web-service/src/cockpit.rs"
-                    }
+                    "target": {"repository": "onixresearch/kiln"},
+                    "path": {"path": "crates/kiln-web-service/src/cockpit.rs"},
                 },
-                "holder": {"tool": "antigravity", "host": "britton-desktop"},
+                "holder": {
+                    "tool": "antigravity",
+                    "host": "britton-desktop",
+                    "session": "1f9c6db8",
+                },
                 "fence": 1948,
                 "purpose": "Bombadil property exploration and layout hardening across viewports https://example.invalid/super-long-unbroken-identifier-0123456789abcdef0123456789abcdef0123456789abcdef",
             },
             {
+                "identity": "clm-cli-cockpit-1949",
+                "scope": {
+                    "target": {"repository": "onixresearch/kiln"},
+                    "path": {"path": "crates/kiln-cli/src/cockpit.rs"},
+                },
+                "holder": {
+                    "tool": "antigravity",
+                    "host": "britton-desktop",
+                    "session": "1f9c6db8",
+                },
+                "fence": 1949,
+                "purpose": "TUI cockpit live-data audit",
+            },
+            {
+                "identity": "clm-aspen3-1951",
                 "scope": {"target": {"machine": "aspen3"}},
-                "holder": {"tool": "claude", "host": "aspen3"},
+                "holder": {"tool": "claude", "host": "aspen3", "session": "aspen3-verify"},
                 "fence": 1951,
                 "purpose": "GPU verification suite",
             },
         ]
+    }
+    scheduling = {
+        "pauses": {
+            "britton-desktop": "Active",
+            "aspen3-gpu-worker-long-hostname": {
+                "Paused": {
+                    "reason": "maintenance window deploy",
+                    "since_ms": 1_700_000_000_000,
+                    "drain_deadline_ms": 1_700_000_600_000,
+                }
+            },
+            "aspen1": "Active",
+        },
+        "taints": {
+            "aspen3-gpu-worker-long-hostname": [
+                {"key": "gpu", "value": "rocm", "effect": "NoSchedule"},
+                {"key": "zone", "value": "rack-a", "effect": "PreferNoSchedule"},
+            ]
+        },
+        "disruption_budgets": [],
     }
     drift = {
         "aspen1": {
@@ -150,12 +189,70 @@ def rich_fleet_fixtures() -> dict[str, object]:
             "pending": ["artifact_flushed"],
         },
     }
+    tenant_names = [
+        "brittonr/aspen",
+        "brittonr/kiln-fleet-sandbox",
+        "onixcomputer/onix-core",
+        "onixcomputer/onix-modules",
+        "onixresearch/bounded-exec",
+        "onixresearch/cairn",
+        "onixresearch/kiln",
+        "onixresearch/lattice",
+        "onixresearch/mantle",
+        "onixresearch/mneme",
+        "onixresearch/noble-lang",
+        "onixresearch/valence",
+    ]
+    fairness = {
+        "total_attempt_slots": 4,
+        "active_attempts": 2,
+        "total_gpu_slots": 0,
+        "active_gpu_slots": 0,
+        "tenants": [
+            {
+                "tenant": name,
+                "weight": 1,
+                "active_attempts": 2 if idx == 1 else 0,
+                "max_active_attempts": 4,
+                "active_gpu_slots": 0,
+                "max_gpu_slots": 1,
+                "queued_work": (idx + 1) * 9,
+                "dominant_share_pct": 50 if idx == 1 else 0,
+            }
+            for idx, name in enumerate(tenant_names)
+        ],
+    }
+    work = {
+        "ready_unclaimed": 345,
+        "total_ranked": 346,
+        "total_blocked": 0,
+        "ranked": [
+            {
+                "identity": f"wk-{i:04d}",
+                "priority": 50,
+                "repository": tenant_names[i % len(tenant_names)],
+                "title": f"cairn:live-scale-work-item-{i:03d}-verification",
+                "interactive": i % 2 == 0,
+                "exhausted": False,
+                "attempt_count": 0,
+                "dispatch_target": "fleet",
+                "deferral_reason": (
+                    "work has no exact git base commit" if i % 3 != 0 else None
+                ),
+            }
+            for i in range(346)
+        ],
+        "blocked": [],
+        "truncated": False,
+    }
     snapshot = {
         "head_rv": 4207,
         "machines": machines,
         "claims": claims,
         "drift": drift,
+        "scheduling": scheduling,
         "finalizers": finalizers,
+        "work": work,
     }
     dispatch = {"state": "running"}
     slurm = {
@@ -222,32 +319,29 @@ def rich_fleet_fixtures() -> dict[str, object]:
     projects = {
         "projects": [
             {
-                "project": "kiln",
-                "repository": "onixresearch/kiln",
-                "mode": "dispatchable",
-                "open_changes": 4,
-                "spec_count": 3,
-                "tasks_done": 11,
-                "tasks_total": 14,
-            },
-            {
-                "project": "onix-core-infrastructure-monorepo",
-                "repository": "onixcomputer/onix-core",
-                "mode": "manual",
-            },
+                "project": name.split("/", 1)[1],
+                "repository": name,
+                "mode": "dispatchable" if idx % 5 != 0 else "manual",
+            }
+            for idx, name in enumerate(
+                tenant_names + ["onixresearch/octet", "onixresearch/onix-artifact"]
+            )
         ]
     }
     cairn_changes = {
         "changes": [
             {
-                "repository": "onixcomputer/onix-core",
-                "change_id": "slurm-rollout",
+                "repository": tenant_names[i % len(tenant_names)],
+                "change_id": f"cairn-change-wave-{i:03d}",
+                "stage": "ready",
                 "archived": False,
                 "has_proposal": True,
                 "has_design": True,
-                "task_done": 5,
-                "task_total": 8,
+                "task_done": (i % 7),
+                "task_total": 10,
+                "depends_on": [f"base-dep-{i % 4}"] if i % 3 == 0 else [],
             }
+            for i in range(201)
         ]
     }
     merge_train = {
@@ -369,6 +463,8 @@ def rich_fleet_fixtures() -> dict[str, object]:
         "/v1/snapshot": snapshot,
         "/v1/machines": machines,
         "/v1/claims": claims,
+        "/v1/work": work,
+        "/v1/fairness": fairness,
         "/v1/dispatch/status": dispatch,
         "/v1/slurm/status": slurm,
         "/v1/projects": projects,
@@ -389,6 +485,8 @@ def empty_fleet_fixtures() -> dict[str, object]:
         },
         "/v1/machines": {"machines": []},
         "/v1/claims": {"claims": []},
+        "/v1/work": {"ready_unclaimed": 0, "total_ranked": 0, "total_blocked": 0, "ranked": [], "blocked": []},
+        "/v1/fairness": {"total_attempt_slots": 0, "active_attempts": 0, "total_gpu_slots": 0, "active_gpu_slots": 0, "tenants": []},
         "/v1/dispatch/status": {"state": "paused"},
         "/v1/slurm/status": {"configured": False, "enabled": False},
         "/v1/projects": {"projects": []},

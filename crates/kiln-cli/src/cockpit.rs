@@ -16,8 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -57,14 +58,17 @@ const DEFAULT_TERMINAL_COLS: u16 = 110;
 const DEFAULT_TERMINAL_ROWS: u16 = 32;
 const WIDE_HEADER_MIN_COLS: usize = 120;
 const MEDIUM_HEADER_MIN_COLS: usize = 96;
-const WIDE_TABS_MIN_COLS: usize = 110;
-const WIDE_MACHINES_MIN_COLS: usize = 115;
-const MEDIUM_MACHINES_MIN_COLS: usize = 95;
-const WIDE_FOOTER_MIN_COLS: usize = 108;
-const WIDE_HELP_MIN_COLS: usize = 146;
-const MAX_PANE_LIST_ROWS: usize = 8;
+const WIDE_TABS_MIN_COLS: usize = 148;
+const MEDIUM_TABS_MIN_COLS: usize = 104;
+const WIDE_MACHINES_MIN_COLS: usize = 118;
+const MEDIUM_MACHINES_MIN_COLS: usize = 96;
+const WIDE_FOOTER_MIN_COLS: usize = 118;
+const WIDE_HELP_MIN_COLS: usize = 152;
+const MAX_PANE_LIST_ROWS_WITH_PREVIEW: usize = 8;
 const MAX_PANE_PREVIEW_LINES: usize = 8;
-const EVENT_POLL_INTERVAL_MS: u64 = 50;
+const PAGE_SCROLL_STEP: isize = 10;
+const EVENT_POLL_INTERVAL_MS: u64 = 20;
+const AGENT_KINDS: [&str; 4] = ["omp", "claude", "codex", "agy"];
 
 pub const USAGE: &str = "\
 usage: kiln cockpit [options]
@@ -72,31 +76,147 @@ usage: kiln cockpit [options]
 Native terminal Steering Cockpit for Kiln Factory (OSC 7501 + OSC 7577).
 
 Options:
-  --url URL          Fleet or Console base URL (default: auto 127.0.0.1:8095 or https://kiln.blr.dev)
-  --view VIEW        Initial view: machines | claims | work | panes | egglog (default: machines)
-  --filter TEXT      Initial live filter query (restored automatically by OSC 7577)
-  --once             Fetch once, print snapshot to stdout, and exit
-  --no-osc           Disable OSC 7501 / OSC 7577 terminal protocol emissions
-  --help, -h         Show this help
+  --url, --server URL  Fleet or Console base URL (default: auto 127.0.0.1:8095 or https://kiln.blr.dev)
+  --view VIEW          Initial view: machines|claims|work|panes|cairn|slurm|merge|egglog (default: machines)
+  --filter TEXT        Initial live filter query (restored automatically by OSC 7577)
+  --once               Fetch once, print snapshot to stdout, and exit
+  --no-osc             Disable OSC 7501 / OSC 7577 terminal protocol emissions
+  --help, -h           Show this help
 
 Keys (interactive):
-  1-5 / Tab          Switch view (Machines, Claims, Work, Panes, Egglog)
-  j / k / Up / Down  Move selection
-  /                  Live filter (Enter applies, Esc clears)
-  d                  Drain or undrain selected machine (inline y/n confirm)
-  P                  Pause or resume selected machine (inline y/n confirm)
-  p                  Pause or resume fleet dispatch (inline y/n confirm)
-  R / x              Renew (+30m) or release selected claim (inline y/n confirm)
-  Enter              Capture selected Herdr pane & parse agent OSC 7501 status
-  e / E              Run Egglog self-check (e) or repo .kiln/egglog-*.json check (E)
-  r                  Refresh immediately
-  ?                  Toggle command legend
-  q / Ctrl-C         Quit cleanly (clears OSC 7501 + OSC 7577 records)";
+  1-8 / Tab / S-Tab    Switch view (Machines, Claims, Work, Panes, Cairn, Slurm, Merge, Egglog)
+  j / k / Up / Down    Move selection
+  PgUp / PgDn / ^U/^D  Page up / down (10 rows)
+  g / G / Home / End   Jump to top / bottom of list
+  /                    Live filter (Enter applies, Esc clears)
+  d                    Drain or undrain selected machine (inline y/n confirm)
+  P                    Pause or resume selected machine (inline y/n confirm)
+  p                    Pause or resume fleet dispatch (inline y/n confirm)
+  R / x                Renew (+30m) or release selected claim (inline y/n confirm)
+  Enter                Capture selected Herdr pane & parse agent OSC 7501 status
+  v / a / t            [Cairn] Toggle Projects/Changes (v), cycle agent (a), cycle partition (t)
+  S / D / L            [Cairn] Sync all Cairns (S), Dry-run Slurm DAG (D), Launch Slurm DAG (L)
+  m / F                [Merge] Pause/Resume merge train (m), Flush batch (F)
+  e / E                Run Egglog self-check (e) or repo .kiln/egglog-*.json check (E)
+  r                    Refresh immediately
+  ?                    Toggle command legend
+  q / Ctrl-C           Quit cleanly (clears OSC 7501 + OSC 7577 records)";
+
+/// Active tab inside the native terminal cockpit (`1`..`8`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum TuiTab {
+    Machines,
+    Claims,
+    Work,
+    Panes,
+    Cairn,
+    Slurm,
+    Merge,
+    Egglog,
+}
+
+impl TuiTab {
+    #[cfg(test)]
+    pub const ALL: [Self; 8] = [
+        Self::Machines,
+        Self::Claims,
+        Self::Work,
+        Self::Panes,
+        Self::Cairn,
+        Self::Slurm,
+        Self::Merge,
+        Self::Egglog,
+    ];
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Machines => 0,
+            Self::Claims => 1,
+            Self::Work => 2,
+            Self::Panes => 3,
+            Self::Cairn => 4,
+            Self::Slurm => 5,
+            Self::Merge => 6,
+            Self::Egglog => 7,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Machines => "machines",
+            Self::Claims => "claims",
+            Self::Work => "work",
+            Self::Panes => "panes",
+            Self::Cairn => "cairn",
+            Self::Slurm => "slurm",
+            Self::Merge => "merge",
+            Self::Egglog => "egglog",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "machines" => Ok(Self::Machines),
+            "claims" => Ok(Self::Claims),
+            "work" => Ok(Self::Work),
+            "panes" => Ok(Self::Panes),
+            "cairn" | "projects" => Ok(Self::Cairn),
+            "slurm" => Ok(Self::Slurm),
+            "merge" | "merge_queue" | "merge-queue" | "merge_train" => Ok(Self::Merge),
+            "egglog" => Ok(Self::Egglog),
+            other => Err(format!(
+                "unknown view '{other}' (expected machines, claims, work, panes, cairn, slurm, merge, or egglog)"
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Machines => Self::Claims,
+            Self::Claims => Self::Work,
+            Self::Work => Self::Panes,
+            Self::Panes => Self::Cairn,
+            Self::Cairn => Self::Slurm,
+            Self::Slurm => Self::Merge,
+            Self::Merge => Self::Egglog,
+            Self::Egglog => Self::Machines,
+        }
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Machines => Self::Egglog,
+            Self::Claims => Self::Machines,
+            Self::Work => Self::Claims,
+            Self::Panes => Self::Work,
+            Self::Cairn => Self::Panes,
+            Self::Slurm => Self::Cairn,
+            Self::Merge => Self::Slurm,
+            Self::Egglog => Self::Merge,
+        }
+    }
+}
+
+impl From<CockpitView> for TuiTab {
+    fn from(view: CockpitView) -> Self {
+        match view {
+            CockpitView::Machines => Self::Machines,
+            CockpitView::Claims => Self::Claims,
+            CockpitView::Work => Self::Work,
+            CockpitView::Panes => Self::Panes,
+            CockpitView::Egglog => Self::Egglog,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CockpitOptions {
     pub url: Option<String>,
-    pub view: CockpitView,
+    pub view: TuiTab,
     pub filter: String,
     pub once: bool,
     pub osc_enabled: bool,
@@ -110,7 +230,7 @@ pub enum ParseOutcome {
 
 pub fn parse_options(arguments: impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
     let mut url: Option<String> = None;
-    let mut view = CockpitView::Machines;
+    let mut view = TuiTab::Machines;
     let mut filter = String::new();
     let mut once = false;
     let mut osc_enabled = true;
@@ -120,17 +240,17 @@ pub fn parse_options(arguments: impl Iterator<Item = String>) -> Result<ParseOut
             "--help" | "-h" => return Ok(ParseOutcome::Help),
             "--once" => once = true,
             "--no-osc" => osc_enabled = false,
-            "--url" => {
+            "--url" | "--server" => {
                 let value = iter
                     .next()
-                    .ok_or_else(|| "--url requires a URL argument".to_owned())?;
+                    .ok_or_else(|| format!("{arg} requires a URL argument"))?;
                 url = Some(value.trim_end_matches('/').to_owned());
             }
             "--view" => {
                 let value = iter.next().ok_or_else(|| {
-                    "--view requires machines|claims|work|panes|egglog".to_owned()
+                    "--view requires machines|claims|work|panes|cairn|slurm|merge|egglog".to_owned()
                 })?;
-                view = CockpitView::parse(&value)?;
+                view = TuiTab::parse(&value)?;
             }
             "--filter" => {
                 filter = iter
@@ -172,6 +292,150 @@ enum PendingConfirm {
         fence: u64,
         scope: String,
     },
+    CairnSyncAll,
+    SlurmLaunchCairnDag {
+        repository: String,
+        root_change_id: Option<String>,
+        agent_kind: String,
+        partition: Option<String>,
+        dry_run: bool,
+    },
+    MergeTrainPause {
+        pause: bool,
+    },
+    MergeTrainFlush,
+}
+
+/// Enrolled Cairn project summary parsed from `/v1/projects` + `/v1/cairn/changes`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CairnProjectRow {
+    pub name: String,
+    pub repository: String,
+    pub mode: String,
+    pub open_changes: usize,
+    pub tasks_done: u64,
+    pub tasks_total: u64,
+}
+
+/// Individual open Cairn change parsed from `/v1/cairn/changes`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CairnChangeRow {
+    pub repository: String,
+    pub change_id: String,
+    pub stage: String,
+    pub task_done: u64,
+    pub task_total: u64,
+    pub depends_on: Vec<String>,
+    pub summary: String,
+}
+
+/// Slurm partition row parsed from `/v1/slurm/status`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SlurmPartitionRow {
+    pub name: String,
+    pub state: String,
+    pub nodes_idle: u64,
+    pub nodes_allocated: u64,
+    pub nodes_total: u64,
+    pub cpus_idle: u64,
+    pub cpus_total: u64,
+    pub gpus_idle: u64,
+    pub gpus_total: u64,
+}
+
+/// Slurm job row parsed from `/v1/slurm/status`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SlurmJobRow {
+    pub job_id: String,
+    pub name: String,
+    pub partition: String,
+    pub state: String,
+    pub user: String,
+    pub elapsed: String,
+    pub time_limit: String,
+}
+
+/// Slurm cluster status parsed from `/v1/slurm/status`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SlurmStatusRow {
+    pub configured: bool,
+    pub enabled: bool,
+    pub cluster: String,
+    pub default_partition: String,
+    pub allowed_partitions: Vec<String>,
+    pub active_jobs: u64,
+    pub max_in_flight: u64,
+    pub error: Option<String>,
+    pub partitions: Vec<SlurmPartitionRow>,
+    pub jobs: Vec<SlurmJobRow>,
+}
+
+/// One queued or in-flight PR in the Merge Queue.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MergeQueueEntryRow {
+    pub state: String,
+    pub position: Option<u64>,
+    pub pr_number: u64,
+    pub author: String,
+    pub fifo_skips: u64,
+    pub paths_summary: String,
+}
+
+/// Merge Train status parsed from `/v1/snapshot` `merge_train` or `/v1/merge-train/status`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MergeQueueStatusRow {
+    pub repository: String,
+    pub target_branch: String,
+    pub target_base_sha: String,
+    pub paused: bool,
+    pub paused_reason: Option<String>,
+    pub grouping_mode: String,
+    pub active_batch_summary: Option<String>,
+    pub bisect_phase: Option<String>,
+    pub enqueued_total: u64,
+    pub landed_total: u64,
+    pub ci_runs_total: u64,
+    pub reorders_total: u64,
+    pub ejected_total: u64,
+    pub entries: Vec<MergeQueueEntryRow>,
+}
+
+/// Fair-share tenant row parsed from `/v1/fairness`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FairnessTenantRow {
+    pub tenant: String,
+    pub active_attempts: u64,
+    pub max_active_attempts: u64,
+    pub queued_work: u64,
+    pub dominant_share_pct: u64,
+}
+
+/// Fair-share cluster summary parsed from `/v1/fairness`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FairnessSummaryRow {
+    pub total_attempt_slots: u64,
+    pub active_attempts: u64,
+    pub total_gpu_slots: u64,
+    pub active_gpu_slots: u64,
+    pub tenants: Vec<FairnessTenantRow>,
+}
+
+/// Extended fleet telemetry fetched alongside [`CockpitSnapshot`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CockpitExtras {
+    pub machine_slots: BTreeMap<String, String>,
+    pub cairn_projects: Vec<CairnProjectRow>,
+    pub cairn_changes: Vec<CairnChangeRow>,
+    pub slurm: Option<SlurmStatusRow>,
+    pub merge_queue: Option<MergeQueueStatusRow>,
+    pub fairness: Option<FairnessSummaryRow>,
+}
+
+/// Sub-view mode inside the Cairn tab (`v` toggles).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CairnSubMode {
+    Projects,
+    Changes,
 }
 
 /// One typed machine condition extracted from `/v1/snapshot` or `/v1/machines/drift`.
@@ -229,43 +493,87 @@ pub enum DeltaApplyOutcome {
 #[derive(Clone, Debug)]
 struct CockpitUiState {
     url: String,
-    view: CockpitView,
+    view: TuiTab,
     filter: String,
     editing_filter: bool,
-    selected: usize,
+    selected_by_tab: [usize; 8],
     show_help: bool,
     pending: Option<PendingConfirm>,
     notice: Option<String>,
     egglog_summary: Option<String>,
     pane_preview: Option<String>,
     pane_osc_summary: Option<String>,
+    cairn_submode: CairnSubMode,
+    cairn_agent_idx: usize,
+    cairn_partition_idx: usize,
     snapshot: CockpitSnapshot,
     machine_drift: BTreeMap<String, MachineDriftSummary>,
+    extras: CockpitExtras,
     last_bookmark_rv: u64,
     active_alert_ids: BTreeSet<String>,
 }
 
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    let trimmed = needle.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    haystack
+        .to_ascii_lowercase()
+        .contains(&trimmed.to_ascii_lowercase())
+}
+
 impl CockpitUiState {
-    fn new(url: String, view: CockpitView, filter: String) -> Self {
+    fn new(url: String, view: TuiTab, filter: String) -> Self {
         Self {
             url,
             view,
             filter,
             editing_filter: false,
-            selected: 0,
+            selected_by_tab: [0; 8],
             show_help: false,
             pending: None,
             notice: None,
             egglog_summary: None,
             pane_preview: None,
             pane_osc_summary: None,
+            cairn_submode: CairnSubMode::Projects,
+            cairn_agent_idx: 0,
+            cairn_partition_idx: 0,
             snapshot: CockpitSnapshot {
                 dispatch_state: "connecting".to_owned(),
                 ..CockpitSnapshot::default()
             },
             machine_drift: BTreeMap::new(),
+            extras: CockpitExtras::default(),
             last_bookmark_rv: 0,
             active_alert_ids: BTreeSet::new(),
+        }
+    }
+
+    const fn selected(&self) -> usize {
+        self.selected_by_tab[self.view.index()]
+    }
+
+    fn set_selected(&mut self, value: usize) {
+        self.selected_by_tab[self.view.index()] = value;
+    }
+
+    const fn cairn_agent_kind(&self) -> &'static str {
+        AGENT_KINDS[self.cairn_agent_idx % AGENT_KINDS.len()]
+    }
+
+    fn cairn_partition(&self) -> Option<String> {
+        let parts = self
+            .extras
+            .slurm
+            .as_ref()
+            .map(|s| s.allowed_partitions.as_slice())
+            .unwrap_or(&[]);
+        if self.cairn_partition_idx == 0 || parts.is_empty() {
+            None
+        } else {
+            parts.get(self.cairn_partition_idx - 1).cloned()
         }
     }
 
@@ -285,33 +593,111 @@ impl CockpitUiState {
         self.snapshot.filtered_panes(&self.filter)
     }
 
+    fn filtered_cairn_projects(&self) -> Vec<&CairnProjectRow> {
+        self.extras
+            .cairn_projects
+            .iter()
+            .filter(|p| {
+                contains_ci(&p.name, &self.filter)
+                    || contains_ci(&p.repository, &self.filter)
+                    || contains_ci(&p.mode, &self.filter)
+            })
+            .collect()
+    }
+
+    fn filtered_cairn_changes(&self) -> Vec<&CairnChangeRow> {
+        self.extras
+            .cairn_changes
+            .iter()
+            .filter(|c| {
+                contains_ci(&c.repository, &self.filter)
+                    || contains_ci(&c.change_id, &self.filter)
+                    || contains_ci(&c.stage, &self.filter)
+                    || contains_ci(&c.summary, &self.filter)
+            })
+            .collect()
+    }
+
+    fn filtered_slurm_jobs(&self) -> Vec<&SlurmJobRow> {
+        self.extras
+            .slurm
+            .as_ref()
+            .map(|s| {
+                s.jobs
+                    .iter()
+                    .filter(|j| {
+                        contains_ci(&j.job_id, &self.filter)
+                            || contains_ci(&j.name, &self.filter)
+                            || contains_ci(&j.partition, &self.filter)
+                            || contains_ci(&j.state, &self.filter)
+                            || contains_ci(&j.user, &self.filter)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn filtered_merge_entries(&self) -> Vec<&MergeQueueEntryRow> {
+        self.extras
+            .merge_queue
+            .as_ref()
+            .map(|m| {
+                m.entries
+                    .iter()
+                    .filter(|e| {
+                        contains_ci(&e.author, &self.filter)
+                            || contains_ci(&e.state, &self.filter)
+                            || contains_ci(&e.paths_summary, &self.filter)
+                            || contains_ci(&format!("#{}", e.pr_number), &self.filter)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn current_list_len(&self) -> usize {
         match self.view {
-            CockpitView::Machines => self.filtered_machines().len(),
-            CockpitView::Claims => self.filtered_claims().len(),
-            CockpitView::Work => self.filtered_work().len(),
-            CockpitView::Panes => self.filtered_panes().len(),
-            CockpitView::Egglog => 0,
+            TuiTab::Machines => self.filtered_machines().len(),
+            TuiTab::Claims => self.filtered_claims().len(),
+            TuiTab::Work => self.filtered_work().len(),
+            TuiTab::Panes => self.filtered_panes().len(),
+            TuiTab::Cairn => match self.cairn_submode {
+                CairnSubMode::Projects => self.filtered_cairn_projects().len(),
+                CairnSubMode::Changes => self.filtered_cairn_changes().len(),
+            },
+            TuiTab::Slurm => self.filtered_slurm_jobs().len(),
+            TuiTab::Merge => self.filtered_merge_entries().len(),
+            TuiTab::Egglog => 0,
         }
     }
 
     fn clamp_selection(&mut self) {
         let len = self.current_list_len();
+        let cur = self.selected();
         if len == 0 {
-            self.selected = 0;
-        } else if self.selected >= len {
-            self.selected = len - 1;
+            self.set_selected(0);
+        } else if cur >= len {
+            self.set_selected(len - 1);
         }
     }
 
     fn move_cursor(&mut self, delta: isize) {
         let len = self.current_list_len();
         if len == 0 {
-            self.selected = 0;
+            self.set_selected(0);
             return;
         }
-        let next = self.selected.saturating_add_signed(delta);
-        self.selected = next.min(len - 1);
+        let next = self.selected().saturating_add_signed(delta);
+        self.set_selected(next.min(len - 1));
+    }
+
+    fn jump_top(&mut self) {
+        self.set_selected(0);
+    }
+
+    fn jump_bottom(&mut self) {
+        let len = self.current_list_len();
+        self.set_selected(len.saturating_sub(1));
     }
 
     fn is_fresh(&self, now_ms: u64) -> bool {
@@ -332,21 +718,10 @@ pub fn render_bar_gauge(pct: u64) -> String {
 }
 
 /// Pure function building the exact `argv` used in OSC 7577 Program Resume reports.
+#[cfg(test)]
 #[must_use]
 pub fn build_resume_argv(program: &str, url: &str, view: CockpitView, filter: &str) -> Vec<String> {
-    let mut argv = vec![
-        program.to_owned(),
-        "cockpit".to_owned(),
-        "--url".to_owned(),
-        url.to_owned(),
-        "--view".to_owned(),
-        view.as_str().to_owned(),
-    ];
-    if !filter.is_empty() {
-        argv.push("--filter".to_owned());
-        argv.push(filter.to_owned());
-    }
-    argv
+    build_resume_argv_for_tab(program, url, view.into(), filter)
 }
 
 /// Pure function deriving OSC 7501 root and per-host child status reports from
@@ -873,6 +1248,671 @@ pub fn parse_watch_poll_batch(raw: &str) -> Option<WatchPollBatch> {
     })
 }
 
+fn format_claim_scope_value(value: &Value) -> String {
+    let target = value
+        .pointer("/scope/target/repository")
+        .or_else(|| value.pointer("/scope/target/machine"))
+        .and_then(Value::as_str)
+        .unwrap_or("scope");
+    let path = value
+        .pointer("/scope/path/path")
+        .or_else(|| value.pointer("/scope/path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match path {
+        Some("whole") => format!("{target} ."),
+        Some(p) => format!("{target} {p}"),
+        None => target.to_owned(),
+    }
+}
+
+/// Enrich parsed [`ClaimRow`] entries with `/scope/path/path` from raw `/v1/snapshot`
+/// or `/v1/claims` JSON so distinct path claims on the same repository stay distinguishable.
+pub fn enrich_claim_scopes_from_json(claims: &mut [ClaimRow], raw: &str) {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    let arr = val
+        .pointer("/claims/claims")
+        .and_then(Value::as_array)
+        .or_else(|| val.get("claims").and_then(Value::as_array));
+    let Some(rows) = arr else {
+        return;
+    };
+    let mut by_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut by_fence: BTreeMap<u64, String> = BTreeMap::new();
+    for item in rows {
+        let scope = format_claim_scope_value(item);
+        if let Some(id) = item.get("identity").and_then(Value::as_str)
+            && !id.is_empty()
+        {
+            by_id.insert(id.to_owned(), scope.clone());
+        }
+        if let Some(fence) = item.get("fence").and_then(Value::as_u64)
+            && fence > 0
+        {
+            by_fence.insert(fence, scope);
+        }
+    }
+    for claim in claims {
+        if let Some(full) = by_id
+            .get(&claim.identity)
+            .or_else(|| by_fence.get(&claim.fence))
+        {
+            claim.scope = full.clone();
+        }
+    }
+}
+
+/// Parse per-machine agent slot summaries (`"aspen3" -> "omp 2/2 free"`) from
+/// `/v1/snapshot` or `/v1/machines`.
+#[must_use]
+pub fn parse_machine_slots_json(raw: &str) -> BTreeMap<String, String> {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return BTreeMap::new();
+    };
+    let arr = val
+        .pointer("/machines/machines")
+        .and_then(Value::as_array)
+        .or_else(|| val.get("machines").and_then(Value::as_array));
+    let Some(rows) = arr else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for m in rows {
+        let Some(name) = m.get("machine").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(slots_obj) = m.get("slots").and_then(Value::as_object) else {
+            continue;
+        };
+        let mut parts = Vec::new();
+        for (agent, info) in slots_obj {
+            let free = info.get("free").and_then(Value::as_u64).unwrap_or(0);
+            let cap = info.get("capacity").and_then(Value::as_u64).unwrap_or(0);
+            parts.push(format!("{agent} {free}/{cap} free"));
+        }
+        if !parts.is_empty() {
+            out.insert(name.to_owned(), parts.join(", "));
+        }
+    }
+    out
+}
+
+/// Pure parser combining `/v1/projects` and `/v1/cairn/changes` JSON into sorted
+/// project summaries and open Cairn change rows.
+#[must_use]
+pub fn parse_cairn_projects_and_changes_json(
+    projects_raw: Option<&str>,
+    changes_raw: Option<&str>,
+) -> (Vec<CairnProjectRow>, Vec<CairnChangeRow>) {
+    let mut changes = Vec::new();
+    if let Some(raw) = changes_raw
+        && let Ok(val) = serde_json::from_str::<Value>(raw)
+        && let Some(arr) = val.get("changes").and_then(Value::as_array)
+    {
+        for item in arr {
+            if item
+                .get("archived")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let repository = item
+                .get("repository")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .unwrap_or_default();
+            let change_id = item
+                .get("change_id")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .unwrap_or_default();
+            if repository.is_empty() || change_id.is_empty() {
+                continue;
+            }
+            let stage = item
+                .get("stage")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "open".to_owned());
+            let task_done = item.get("task_done").and_then(Value::as_u64).unwrap_or(0);
+            let task_total = item.get("task_total").and_then(Value::as_u64).unwrap_or(0);
+            let depends_on = item
+                .get("depends_on")
+                .and_then(Value::as_array)
+                .map(|deps| {
+                    deps.iter()
+                        .filter_map(Value::as_str)
+                        .map(clean_inline_text)
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let summary = item
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .unwrap_or_default();
+            changes.push(CairnChangeRow {
+                repository,
+                change_id,
+                stage,
+                task_done,
+                task_total,
+                depends_on,
+                summary,
+            });
+        }
+    }
+
+    let mut projects = Vec::new();
+    if let Some(raw) = projects_raw
+        && let Ok(val) = serde_json::from_str::<Value>(raw)
+        && let Some(arr) = val.get("projects").and_then(Value::as_array)
+    {
+        for item in arr {
+            let repository = item
+                .get("repository")
+                .or_else(|| item.get("repo"))
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .unwrap_or_default();
+            if repository.is_empty() {
+                continue;
+            }
+            let name = item
+                .get("project")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| repository.clone());
+            let mode = item
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "manual".to_owned());
+            let mut open_changes = 0usize;
+            let mut tasks_done = 0u64;
+            let mut tasks_total = 0u64;
+            for ch in &changes {
+                if ch.repository.eq_ignore_ascii_case(&repository) {
+                    open_changes += 1;
+                    tasks_done = tasks_done.saturating_add(ch.task_done);
+                    tasks_total = tasks_total.saturating_add(ch.task_total);
+                }
+            }
+            projects.push(CairnProjectRow {
+                name,
+                repository,
+                mode,
+                open_changes,
+                tasks_done,
+                tasks_total,
+            });
+        }
+    }
+    (projects, changes)
+}
+
+/// Pure parser for `/v1/slurm/status` JSON.
+#[must_use]
+pub fn parse_slurm_status_json(raw: &str) -> Option<SlurmStatusRow> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    let configured = obj
+        .get("configured")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let cluster = obj
+        .get("cluster")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "slurm".to_owned());
+    let default_partition = obj
+        .get("default_partition")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .unwrap_or_default();
+    let mut allowed_partitions: Vec<String> = obj
+        .get("allowed_partitions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(clean_inline_text)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let partitions: Vec<SlurmPartitionRow> = obj
+        .get("partitions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|p| {
+                    let name = p
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(clean_inline_text)
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    if !name.is_empty() && !allowed_partitions.iter().any(|x| x == &name) {
+                        allowed_partitions.push(name.clone());
+                    }
+                    SlurmPartitionRow {
+                        name,
+                        state: p
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .map(clean_inline_text)
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        nodes_idle: p.get("nodes_idle").and_then(Value::as_u64).unwrap_or(0),
+                        nodes_allocated: p
+                            .get("nodes_allocated")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        nodes_total: p.get("nodes_total").and_then(Value::as_u64).unwrap_or(0),
+                        cpus_idle: p.get("cpus_idle").and_then(Value::as_u64).unwrap_or(0),
+                        cpus_total: p.get("cpus_total").and_then(Value::as_u64).unwrap_or(0),
+                        gpus_idle: p.get("gpus_idle").and_then(Value::as_u64).unwrap_or(0),
+                        gpus_total: p.get("gpus_total").and_then(Value::as_u64).unwrap_or(0),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let jobs: Vec<SlurmJobRow> = obj
+        .get("jobs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|j| {
+                    let job_id = j
+                        .get("external_ref")
+                        .or_else(|| j.get("job_id"))
+                        .or_else(|| j.get("id"))
+                        .map(|v| match v {
+                            Value::String(s) => clean_inline_text(s),
+                            Value::Number(n) => n.to_string(),
+                            _ => "-".to_owned(),
+                        })
+                        .unwrap_or_else(|| "-".to_owned());
+                    let elapsed = j
+                        .get("elapsed")
+                        .and_then(Value::as_str)
+                        .map(clean_inline_text)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            j.get("elapsed_secs").and_then(Value::as_u64).map(|secs| {
+                                format!(
+                                    "{:02}:{:02}:{:02}",
+                                    secs / 3600,
+                                    (secs % 3600) / 60,
+                                    secs % 60
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| "-".to_owned());
+                    let time_limit = j
+                        .get("time_limit")
+                        .and_then(Value::as_str)
+                        .map(clean_inline_text)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            j.get("time_limit_minutes")
+                                .and_then(Value::as_u64)
+                                .map(|mins| format!("{:02}:{:02}:00", mins / 60, mins % 60))
+                        })
+                        .unwrap_or_else(|| "-".to_owned());
+                    SlurmJobRow {
+                        job_id,
+                        name: j
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(clean_inline_text)
+                            .unwrap_or_else(|| "-".to_owned()),
+                        partition: j
+                            .get("partition")
+                            .and_then(Value::as_str)
+                            .map(clean_inline_text)
+                            .unwrap_or_else(|| "-".to_owned()),
+                        state: j
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .map(clean_inline_text)
+                            .unwrap_or_else(|| "unknown".to_owned()),
+                        user: j
+                            .get("user")
+                            .or_else(|| j.get("tenant"))
+                            .and_then(Value::as_str)
+                            .map(clean_inline_text)
+                            .unwrap_or_else(|| "-".to_owned()),
+                        elapsed,
+                        time_limit,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let active_jobs = obj
+        .get("active_jobs")
+        .and_then(Value::as_u64)
+        .unwrap_or(jobs.len() as u64);
+    let max_in_flight = obj
+        .get("max_in_flight")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let error = obj
+        .get("error")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty());
+
+    Some(SlurmStatusRow {
+        configured,
+        enabled,
+        cluster,
+        default_partition,
+        allowed_partitions,
+        active_jobs,
+        max_in_flight,
+        error,
+        partitions,
+        jobs,
+    })
+}
+
+/// Pure parser for `/v1/merge-train/status` or `/v1/snapshot` `merge_train` JSON.
+#[must_use]
+pub fn parse_merge_queue_json(raw: &str) -> Option<MergeQueueStatusRow> {
+    let root: Value = serde_json::from_str(raw).ok()?;
+    let mt = root
+        .get("merge_train")
+        .and_then(Value::as_object)
+        .or_else(|| root.as_object())?;
+    if !mt.contains_key("repository") && !mt.contains_key("queue") {
+        return None;
+    }
+    let repository = mt
+        .get("repository")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "(unbound)".to_owned());
+    let target_branch = mt
+        .get("target_branch")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "dev".to_owned());
+    let target_base_sha = mt
+        .get("target_base_sha")
+        .and_then(Value::as_str)
+        .map(short_rev)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "none".to_owned());
+    let paused = mt.get("paused").and_then(Value::as_bool).unwrap_or(false);
+    let paused_reason = mt
+        .get("paused_reason")
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty());
+    let grouping_mode = mt
+        .get("policy")
+        .and_then(|p| p.get("grouping_mode"))
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "strict_fifo".to_owned());
+    let bisect_phase = mt
+        .get("bisect")
+        .and_then(|b| b.get("phase"))
+        .and_then(|p| p.get("kind"))
+        .and_then(Value::as_str)
+        .map(clean_inline_text)
+        .filter(|s| !s.is_empty());
+    let active_batch_summary = mt.get("active_batch").and_then(Value::as_object).map(|b| {
+        let id = b
+            .get("batch_id")
+            .and_then(Value::as_str)
+            .map(clean_inline_text)
+            .unwrap_or_else(|| "active".to_owned());
+        let cnt = b
+            .get("entries")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        format!("{id} ({cnt} PRs)")
+    });
+    let m = mt.get("metrics").and_then(Value::as_object);
+    let metric = |k: &str| {
+        m.and_then(|o| o.get(k))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let mut entries = Vec::new();
+    let format_paths = |entry: &Value| -> String {
+        let Some(arr) = entry.get("touched_paths").and_then(Value::as_array) else {
+            return "0".to_owned();
+        };
+        if arr.is_empty() {
+            return "0".to_owned();
+        }
+        let sample: Vec<String> = arr
+            .iter()
+            .take(2)
+            .filter_map(Value::as_str)
+            .map(clean_inline_text)
+            .collect();
+        let extra = arr.len().saturating_sub(sample.len());
+        if extra > 0 {
+            format!("{} ({}, +{extra})", arr.len(), sample.join(", "))
+        } else {
+            format!("{} ({})", arr.len(), sample.join(", "))
+        }
+    };
+    if let Some(batch) = mt.get("active_batch").and_then(Value::as_object)
+        && let Some(batch_entries) = batch.get("entries").and_then(Value::as_array)
+    {
+        let st = if batch
+            .get("is_bisect_probe")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "BISECT"
+        } else {
+            "ACTIVE"
+        };
+        for entry in batch_entries {
+            entries.push(MergeQueueEntryRow {
+                state: st.to_owned(),
+                position: None,
+                pr_number: entry.get("pr_number").and_then(Value::as_u64).unwrap_or(0),
+                author: entry
+                    .get("author")
+                    .and_then(Value::as_str)
+                    .map(clean_inline_text)
+                    .unwrap_or_else(|| "unknown".to_owned()),
+                fifo_skips: entry.get("fifo_skips").and_then(Value::as_u64).unwrap_or(0),
+                paths_summary: format_paths(entry),
+            });
+        }
+    }
+    if let Some(queue) = mt.get("queue").and_then(Value::as_array) {
+        for item in queue {
+            let pos = item.get("position").and_then(Value::as_u64);
+            let entry = item.get("entry").unwrap_or(item);
+            entries.push(MergeQueueEntryRow {
+                state: "QUEUED".to_owned(),
+                position: pos,
+                pr_number: entry.get("pr_number").and_then(Value::as_u64).unwrap_or(0),
+                author: entry
+                    .get("author")
+                    .and_then(Value::as_str)
+                    .map(clean_inline_text)
+                    .unwrap_or_else(|| "unknown".to_owned()),
+                fifo_skips: entry.get("fifo_skips").and_then(Value::as_u64).unwrap_or(0),
+                paths_summary: format_paths(entry),
+            });
+        }
+    }
+
+    Some(MergeQueueStatusRow {
+        repository,
+        target_branch,
+        target_base_sha,
+        paused,
+        paused_reason,
+        grouping_mode,
+        active_batch_summary,
+        bisect_phase,
+        enqueued_total: metric("enqueued_total"),
+        landed_total: metric("landed_total"),
+        ci_runs_total: metric("batch_ci_runs_total"),
+        reorders_total: metric("conflict_aware_reorders_total"),
+        ejected_total: metric("bisect_ejected_total")
+            .saturating_add(metric("interacting_pair_ejected_total")),
+        entries,
+    })
+}
+
+/// Pure parser for `/v1/fairness` JSON.
+#[must_use]
+pub fn parse_fairness_json(raw: &str) -> Option<FairnessSummaryRow> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    let tenants = obj
+        .get("tenants")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    let tenant = t
+                        .get("tenant")
+                        .and_then(Value::as_str)
+                        .map(clean_inline_text)
+                        .filter(|s| !s.is_empty())?;
+                    Some(FairnessTenantRow {
+                        tenant,
+                        active_attempts: t
+                            .get("active_attempts")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        max_active_attempts: t
+                            .get("max_active_attempts")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        queued_work: t.get("queued_work").and_then(Value::as_u64).unwrap_or(0),
+                        dominant_share_pct: t
+                            .get("dominant_share_pct")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(FairnessSummaryRow {
+        total_attempt_slots: obj
+            .get("total_attempt_slots")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        active_attempts: obj
+            .get("active_attempts")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        total_gpu_slots: obj
+            .get("total_gpu_slots")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        active_gpu_slots: obj
+            .get("active_gpu_slots")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        tenants,
+    })
+}
+
+/// Pure formatter for `POST /v1/slurm/cairn-dag/launch` responses (handles dry-run
+/// planned counts accurately when `submitted_count == 0`).
+#[must_use]
+pub fn format_slurm_cairn_dag_response(val: &Value) -> String {
+    let wave = val.get("wave_id").and_then(Value::as_str).unwrap_or("wave");
+    let repo = val
+        .get("repository")
+        .and_then(Value::as_str)
+        .unwrap_or("repo");
+    let agent = val
+        .get("agent_kind")
+        .and_then(Value::as_str)
+        .unwrap_or("omp");
+    let part = val
+        .get("partition")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|p| format!(" part={p}"))
+        .unwrap_or_default();
+    let dry_run = val.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let submitted = val
+        .get("submitted_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let skipped = val
+        .get("skipped_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if dry_run {
+        let planned_nodes = val
+            .get("nodes")
+            .and_then(Value::as_array)
+            .map_or(0u64, |nodes| {
+                nodes
+                    .iter()
+                    .filter(|n| {
+                        n.get("skipped_reason")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s.is_empty())
+                    })
+                    .count() as u64
+            })
+            .max(submitted);
+        format!(
+            "Slurm DAG (dry-run) {wave}: {planned_nodes} planned, {skipped} skipped ({repo} agent={agent}{part})"
+        )
+    } else {
+        format!(
+            "Slurm DAG {wave}: {submitted} submitted, {skipped} skipped ({repo} agent={agent}{part})"
+        )
+    }
+}
+
+/// Pure formatter for `POST /v1/projects/sync-cairns` responses.
+#[must_use]
+pub fn format_cairn_sync_response(val: &Value) -> String {
+    let imported = val
+        .get("total_imported")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let skipped = val
+        .get("total_skipped")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let failed = val.get("total_failed").and_then(Value::as_u64).unwrap_or(0);
+    let projects = val
+        .get("summaries")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    format!(
+        "Cairn sync complete: {imported} imported, {skipped} skipped, {failed} failed ({projects} projects)"
+    )
+}
+
 fn parse_claim_row_from_value(value: &Value, fallback_key: &str) -> Option<ClaimRow> {
     if !value.is_object() {
         return None;
@@ -886,12 +1926,7 @@ fn parse_claim_row_from_value(value: &Value, fallback_key: &str) -> Option<Claim
     if identity.is_empty() {
         return None;
     }
-    let scope = value
-        .pointer("/scope/target/repository")
-        .or_else(|| value.pointer("/scope/target/machine"))
-        .and_then(Value::as_str)
-        .unwrap_or("scope")
-        .to_owned();
+    let scope = format_claim_scope_value(value);
     let tool = value
         .pointer("/holder/tool")
         .and_then(Value::as_str)
@@ -1169,10 +2204,10 @@ pub fn run(arguments: impl Iterator<Item = String>) -> i32 {
     let url = options.url.unwrap_or_else(|| resolve_default_url(&client));
 
     if options.once || !io::stdout().is_terminal() {
-        let (snap, drift_map) = fetch_snapshot_bundle(&client, &url);
+        let (snap, drift_map, extras) = fetch_snapshot_bundle(&client, &url);
         print!(
             "{}",
-            format_plain_snapshot_with_drift(&url, &snap, &drift_map)
+            format_plain_snapshot_full(&url, &snap, &drift_map, &extras)
         );
         return i32::from(snap.error.is_some());
     }
@@ -1218,16 +2253,53 @@ fn fetch_text(client: &ureq::Agent, url: &str) -> Result<String, String> {
         .map_err(|err| format!("decode {url}: {err}"))
 }
 
+fn fetch_cockpit_extras(
+    client: &ureq::Agent,
+    base_url: &str,
+    prefix: &str,
+    snap_raw: Option<&str>,
+) -> CockpitExtras {
+    let machine_slots = snap_raw.map(parse_machine_slots_json).unwrap_or_default();
+    let projects_raw = fetch_text(client, &format!("{base_url}{prefix}/projects")).ok();
+    let changes_raw = fetch_text(client, &format!("{base_url}{prefix}/cairn/changes")).ok();
+    let (cairn_projects, cairn_changes) =
+        parse_cairn_projects_and_changes_json(projects_raw.as_deref(), changes_raw.as_deref());
+    let slurm = fetch_text(client, &format!("{base_url}{prefix}/slurm/status"))
+        .ok()
+        .and_then(|raw| parse_slurm_status_json(&raw));
+    let merge_queue = snap_raw.and_then(parse_merge_queue_json).or_else(|| {
+        fetch_text(client, &format!("{base_url}{prefix}/merge-train/status"))
+            .ok()
+            .and_then(|raw| parse_merge_queue_json(&raw))
+    });
+    let fairness = fetch_text(client, &format!("{base_url}{prefix}/fairness"))
+        .ok()
+        .and_then(|raw| parse_fairness_json(&raw));
+    CockpitExtras {
+        machine_slots,
+        cairn_projects,
+        cairn_changes,
+        slurm,
+        merge_queue,
+        fairness,
+    }
+}
+
 fn fetch_snapshot_bundle(
     client: &ureq::Agent,
     base_url: &str,
-) -> (CockpitSnapshot, BTreeMap<String, MachineDriftSummary>) {
+) -> (
+    CockpitSnapshot,
+    BTreeMap<String, MachineDriftSummary>,
+    CockpitExtras,
+) {
     let prefix = api_prefix(base_url);
     let now_ms = unix_now_ms();
     // Fast path: fetch the unified `/v1/snapshot` in ONE HTTP round-trip.
     if let Ok(snap_raw) = fetch_text(client, &format!("{base_url}{prefix}/snapshot"))
         && let Some(mut snap) = parse_unified_snapshot_json(&snap_raw, now_ms)
     {
+        enrich_claim_scopes_from_json(&mut snap.claims, &snap_raw);
         let drift_map = parse_drift_summaries_json(&snap_raw);
         for m in &mut snap.machines {
             if m.drift_state.is_none()
@@ -1251,7 +2323,8 @@ fn fetch_snapshot_bundle(
         {
             snap.dispatch_state = ds;
         }
-        return (snap, drift_map);
+        let extras = fetch_cockpit_extras(client, base_url, prefix, Some(&snap_raw));
+        return (snap, drift_map, extras);
     }
 
     let machines_res = fetch_text(client, &format!("{base_url}{prefix}/machines"));
@@ -1273,10 +2346,13 @@ fn fetch_snapshot_bundle(
                     m.drift_state.clone_from(&summary.drift_state);
                 }
             }
-            let claims = claims_res
+            let mut claims = claims_res
                 .as_deref()
                 .map(parse_claims_json)
                 .unwrap_or_default();
+            if let Ok(claims_raw) = claims_res.as_deref() {
+                enrich_claim_scopes_from_json(&mut claims, claims_raw);
+            }
             let work = work_res.as_deref().map(parse_work_json).unwrap_or_default();
             let mut panes = Vec::new();
             for m in &machines {
@@ -1293,6 +2369,8 @@ fn fetch_snapshot_bundle(
                 .ok()
                 .and_then(|raw| parse_dispatch_state_json(&raw))
                 .unwrap_or_else(|| "unknown".to_owned());
+            let mut extras = fetch_cockpit_extras(client, base_url, prefix, None);
+            extras.machine_slots = parse_machine_slots_json(&machines_raw);
             (
                 CockpitSnapshot {
                     machines,
@@ -1307,6 +2385,7 @@ fn fetch_snapshot_bundle(
                     ..CockpitSnapshot::default()
                 },
                 drift_map,
+                extras,
             )
         }
         Err(err) => (
@@ -1323,6 +2402,7 @@ fn fetch_snapshot_bundle(
                 ..CockpitSnapshot::default()
             },
             BTreeMap::new(),
+            CockpitExtras::default(),
         ),
     }
 }
@@ -1491,7 +2571,15 @@ fn format_plain_snapshot_with_drift(
     if !snap.work.is_empty() {
         out.push_str("WORK QUEUE:\n");
         for w in snap.work.iter().take(6) {
-            let tag = if w.blocked { "BLOCKED" } else { "READY" };
+            let tag = if w.blocked {
+                "BLOCKED"
+            } else if w.exhausted {
+                "EXHAUST"
+            } else if w.deferral_reason.is_some() {
+                "DEFERRED"
+            } else {
+                "READY"
+            };
             out.push_str(&format!(
                 "  - [p{:<2} {tag}] {} — {}\n",
                 w.priority, w.repository, w.title
@@ -1501,10 +2589,69 @@ fn format_plain_snapshot_with_drift(
     out
 }
 
+fn format_plain_snapshot_full(
+    url: &str,
+    snap: &CockpitSnapshot,
+    drift_map: &BTreeMap<String, MachineDriftSummary>,
+    extras: &CockpitExtras,
+) -> String {
+    let mut out = format_plain_snapshot_with_drift(url, snap, drift_map);
+    if snap.error.is_some() {
+        return out;
+    }
+    if let Some(slurm) = &extras.slurm {
+        out.push_str(&format!(
+            "SLURM ({}, {}, jobs {}/{}):\n",
+            slurm.cluster,
+            if slurm.enabled { "enabled" } else { "disabled" },
+            slurm.active_jobs,
+            slurm.max_in_flight,
+        ));
+        for p in &slurm.partitions {
+            out.push_str(&format!(
+                "  - {:<12} {:<8} nodes {}/{}/{} · cpus {}/{}\n",
+                p.name,
+                p.state,
+                p.nodes_idle,
+                p.nodes_allocated,
+                p.nodes_total,
+                p.cpus_idle,
+                p.cpus_total
+            ));
+        }
+    }
+    if !extras.cairn_projects.is_empty() {
+        out.push_str(&format!(
+            "CAIRN ({} projects, {} open changes):\n",
+            extras.cairn_projects.len(),
+            extras.cairn_changes.len()
+        ));
+        for p in extras.cairn_projects.iter().take(8) {
+            out.push_str(&format!(
+                "  - {:<24} {:<32} {} open · {}/{} tasks\n",
+                p.name, p.repository, p.open_changes, p.tasks_done, p.tasks_total
+            ));
+        }
+    }
+    if let Some(mq) = &extras.merge_queue {
+        out.push_str(&format!(
+            "MERGE QUEUE ({} -> {} @ {} · {} · {} entries · enqueued:{} landed:{}):\n",
+            mq.repository,
+            mq.target_branch,
+            mq.target_base_sha,
+            if mq.paused { "PAUSED" } else { "ACTIVE" },
+            mq.entries.len(),
+            mq.enqueued_total,
+            mq.landed_total,
+        ));
+    }
+    out
+}
+
 fn run_interactive(
     client: &ureq::Agent,
     url: &str,
-    initial_view: CockpitView,
+    initial_view: TuiTab,
     initial_filter: String,
     osc_enabled: bool,
 ) -> Result<(), String> {
@@ -1547,26 +2694,154 @@ fn run_interactive(
         );
     }
 
-    let mut last_poll = Instant::now()
-        .checked_sub(POLL_INTERVAL)
-        .unwrap_or_else(Instant::now);
-    let mut force_full_refresh = true;
+    enum PollRequest {
+        RefreshFull,
+        PollTick {
+            bookmark_rv: u64,
+            has_snapshot: bool,
+        },
+        Shutdown,
+    }
+
+    enum PollUpdate {
+        FullBundle(
+            CockpitSnapshot,
+            BTreeMap<String, MachineDriftSummary>,
+            CockpitExtras,
+        ),
+        GoneResyncBundle(
+            CockpitSnapshot,
+            BTreeMap<String, MachineDriftSummary>,
+            CockpitExtras,
+        ),
+        WatchBatch(WatchPollBatch),
+    }
+
+    let (req_tx, req_rx) = mpsc::channel::<PollRequest>();
+    let (upd_tx, upd_rx) = mpsc::channel::<PollUpdate>();
+    let bg_client = client.clone();
+    let bg_url = state.url.clone();
+    let _poller = thread::Builder::new()
+        .name("kiln-cockpit-poll".to_owned())
+        .spawn(move || {
+            while let Ok(first) = req_rx.recv() {
+                let mut latest = first;
+                while let Ok(next_req) = req_rx.try_recv() {
+                    match next_req {
+                        PollRequest::Shutdown => {
+                            latest = PollRequest::Shutdown;
+                            break;
+                        }
+                        PollRequest::RefreshFull => {
+                            latest = PollRequest::RefreshFull;
+                        }
+                        PollRequest::PollTick { .. } => {
+                            if !matches!(latest, PollRequest::RefreshFull) {
+                                latest = next_req;
+                            }
+                        }
+                    }
+                }
+                match latest {
+                    PollRequest::Shutdown => break,
+                    PollRequest::RefreshFull => {
+                        let (snap, drift_map, extras) = fetch_snapshot_bundle(&bg_client, &bg_url);
+                        if upd_tx
+                            .send(PollUpdate::FullBundle(snap, drift_map, extras))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    PollRequest::PollTick {
+                        bookmark_rv,
+                        has_snapshot,
+                    } => {
+                        if has_snapshot && bookmark_rv > 0 {
+                            match poll_watch_batch(&bg_client, &bg_url, bookmark_rv) {
+                                WatchHttpOutcome::Batch(batch) => {
+                                    if upd_tx.send(PollUpdate::WatchBatch(batch)).is_err() {
+                                        break;
+                                    }
+                                }
+                                WatchHttpOutcome::GoneResync => {
+                                    let (snap, drift_map, extras) =
+                                        fetch_snapshot_bundle(&bg_client, &bg_url);
+                                    if upd_tx
+                                        .send(PollUpdate::GoneResyncBundle(snap, drift_map, extras))
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                WatchHttpOutcome::Error => {
+                                    let (snap, drift_map, extras) =
+                                        fetch_snapshot_bundle(&bg_client, &bg_url);
+                                    if upd_tx
+                                        .send(PollUpdate::FullBundle(snap, drift_map, extras))
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            let (snap, drift_map, extras) =
+                                fetch_snapshot_bundle(&bg_client, &bg_url);
+                            if upd_tx
+                                .send(PollUpdate::FullBundle(snap, drift_map, extras))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+    let mut last_poll = Instant::now();
+    let mut poll_in_flight = true;
+    let _ = req_tx.send(PollRequest::RefreshFull);
     let mut user_quit = false;
     let (mut cols, mut rows) =
         terminal::size().unwrap_or((DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS));
+    let mut dirty = true;
 
     loop {
         if term_signal.load(Ordering::Acquire) {
             break;
         }
 
-        if last_poll.elapsed() >= POLL_INTERVAL {
-            let needs_full_resync = if !force_full_refresh
-                && state.snapshot.observed_at_ms > 0
-                && state.last_bookmark_rv > 0
-            {
-                match poll_watch_batch(client, &state.url, state.last_bookmark_rv) {
-                    WatchHttpOutcome::Batch(batch) => match apply_watch_batch(
+        while let Ok(update) = upd_rx.try_recv() {
+            match update {
+                PollUpdate::FullBundle(snap, drift_map, extras) => {
+                    state.last_bookmark_rv = snap.head_rv;
+                    state.snapshot = snap;
+                    state.machine_drift = drift_map;
+                    state.extras = extras;
+                    state.clamp_selection();
+                    if state.notice.as_deref() == Some("Refreshing...") {
+                        state.notice = None;
+                    }
+                    poll_in_flight = false;
+                    last_poll = Instant::now();
+                }
+                PollUpdate::GoneResyncBundle(snap, drift_map, extras) => {
+                    state.last_bookmark_rv = snap.head_rv;
+                    state.snapshot = snap;
+                    state.machine_drift = drift_map;
+                    state.extras = extras;
+                    state.clamp_selection();
+                    if state.pending.is_none() {
+                        state.notice =
+                            Some("Watch cursor expired (410); resynced full snapshot.".to_owned());
+                    }
+                    poll_in_flight = false;
+                    last_poll = Instant::now();
+                }
+                PollUpdate::WatchBatch(batch) => {
+                    match apply_watch_batch(
                         &mut state.snapshot,
                         &mut state.machine_drift,
                         state.last_bookmark_rv,
@@ -1582,31 +2857,15 @@ fn run_interactive(
                             if deltas_applied > 0 {
                                 state.clamp_selection();
                             }
-                            false
+                            poll_in_flight = false;
+                            last_poll = Instant::now();
                         }
-                        DeltaApplyOutcome::FullResyncRequired { .. } => true,
-                    },
-                    WatchHttpOutcome::GoneResync => {
-                        if state.pending.is_none() {
-                            state.notice = Some(
-                                "Watch cursor expired (410); resynced full snapshot.".to_owned(),
-                            );
+                        DeltaApplyOutcome::FullResyncRequired { .. } => {
+                            let _ = req_tx.send(PollRequest::RefreshFull);
+                            poll_in_flight = true;
                         }
-                        true
                     }
-                    WatchHttpOutcome::Error => true,
                 }
-            } else {
-                true
-            };
-
-            if needs_full_resync {
-                force_full_refresh = false;
-                let (snap, drift_map) = fetch_snapshot_bundle(client, &state.url);
-                state.last_bookmark_rv = snap.head_rv;
-                state.snapshot = snap;
-                state.machine_drift = drift_map;
-                state.clamp_selection();
             }
             if osc_enabled {
                 let (reports, next_alerts) =
@@ -1618,53 +2877,80 @@ fn run_interactive(
                     }
                 }
             }
-            last_poll = Instant::now();
-            (cols, rows) = terminal::size().unwrap_or((cols, rows));
-            let _ = draw_screen(&mut stdout, &state, osc7577_token.is_some(), cols, rows);
+            dirty = true;
         }
 
-        if event::poll(Duration::from_millis(EVENT_POLL_INTERVAL_MS)).unwrap_or(false)
-            && let Ok(ev) = event::read()
+        if !poll_in_flight && last_poll.elapsed() >= POLL_INTERVAL {
+            poll_in_flight = true;
+            let _ = req_tx.send(PollRequest::PollTick {
+                bookmark_rv: state.last_bookmark_rv,
+                has_snapshot: state.snapshot.observed_at_ms > 0,
+            });
+        }
+
+        if let Ok((cur_cols, cur_rows)) = terminal::size()
+            && (cur_cols != cols || cur_rows != rows)
         {
-            match ev {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    let prev_view = state.view;
-                    let prev_filter = state.filter.clone();
-                    match handle_key(client, &mut state, key) {
-                        LoopControl::Quit => {
-                            user_quit = true;
-                            break;
+            cols = cur_cols;
+            rows = cur_rows;
+            dirty = true;
+        }
+
+        if dirty {
+            let _ = draw_screen(&mut stdout, &state, osc7577_token.is_some(), cols, rows);
+            dirty = false;
+        }
+
+        if event::poll(Duration::from_millis(EVENT_POLL_INTERVAL_MS)).unwrap_or(false) {
+            let mut should_break = false;
+            loop {
+                match event::read() {
+                    Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
+                        let prev_view = state.view;
+                        let prev_filter = state.filter.clone();
+                        match handle_key(client, &mut state, key) {
+                            LoopControl::Quit => {
+                                user_quit = true;
+                                should_break = true;
+                                break;
+                            }
+                            LoopControl::RefreshNow => {
+                                poll_in_flight = true;
+                                let _ = req_tx.send(PollRequest::RefreshFull);
+                            }
+                            LoopControl::Continue => {}
                         }
-                        LoopControl::RefreshNow => {
-                            force_full_refresh = true;
-                            last_poll = Instant::now()
-                                .checked_sub(POLL_INTERVAL)
-                                .unwrap_or_else(Instant::now);
+                        if osc_enabled && (state.view != prev_view || state.filter != prev_filter) {
+                            emit_osc7577_resume(
+                                &mut stdout,
+                                osc7577_token.as_deref(),
+                                pid,
+                                &program,
+                                &state,
+                                cwd.as_deref(),
+                            );
                         }
-                        LoopControl::Continue => {}
+                        dirty = true;
                     }
-                    if osc_enabled && (state.view != prev_view || state.filter != prev_filter) {
-                        emit_osc7577_resume(
-                            &mut stdout,
-                            osc7577_token.as_deref(),
-                            pid,
-                            &program,
-                            &state,
-                            cwd.as_deref(),
-                        );
+                    Ok(Event::Resize(new_cols, new_rows)) => {
+                        cols = new_cols;
+                        rows = new_rows;
+                        dirty = true;
                     }
-                    (cols, rows) = terminal::size().unwrap_or((cols, rows));
-                    let _ = draw_screen(&mut stdout, &state, osc7577_token.is_some(), cols, rows);
+                    Ok(_) => {}
+                    Err(_) => break,
                 }
-                Event::Resize(new_cols, new_rows) => {
-                    cols = new_cols;
-                    rows = new_rows;
-                    let _ = draw_screen(&mut stdout, &state, osc7577_token.is_some(), cols, rows);
+                if !event::poll(Duration::ZERO).unwrap_or(false) {
+                    break;
                 }
-                _ => {}
+            }
+            if should_break {
+                break;
             }
         }
     }
+
+    let _ = req_tx.send(PollRequest::Shutdown);
 
     if osc_enabled && user_quit {
         if let Ok(clear_status) = ProgramStatusReport::clear(None).encode() {
@@ -1743,65 +3029,149 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
                     ));
                     return LoopControl::Continue;
                 }
-                let result = match pending {
-                    PendingConfirm::Drain { machine, draining } => post_fleet_action(
-                        client,
-                        &state.url,
-                        &format!("/machines/{machine}/drain"),
-                        &serde_json::json!({
-                            "draining": draining,
-                            "reason": "kiln cockpit operator action"
-                        }),
-                    ),
-                    PendingConfirm::Pause { machine, pause } => post_fleet_action(
-                        client,
-                        &state.url,
-                        &format!(
-                            "/machines/{machine}/{}",
-                            if pause { "pause" } else { "resume" }
+                let (result, custom_formatter): (
+                    Result<Value, String>,
+                    Option<fn(&Value) -> String>,
+                ) = match pending {
+                    PendingConfirm::Drain { machine, draining } => (
+                        post_fleet_action(
+                            client,
+                            &state.url,
+                            &format!("/machines/{machine}/drain"),
+                            &serde_json::json!({
+                                "draining": draining,
+                                "reason": "kiln cockpit operator action"
+                            }),
                         ),
-                        &if pause {
-                            serde_json::json!({ "reason": "kiln cockpit operator pause" })
-                        } else {
-                            serde_json::json!({})
-                        },
+                        None,
                     ),
-                    PendingConfirm::DispatchPause { pause } => post_fleet_action(
-                        client,
-                        &state.url,
-                        if pause {
-                            "/dispatch/pause"
-                        } else {
-                            "/dispatch/resume"
-                        },
-                        &serde_json::json!({ "reason": "kiln cockpit operator action" }),
+                    PendingConfirm::Pause { machine, pause } => (
+                        post_fleet_action(
+                            client,
+                            &state.url,
+                            &format!(
+                                "/machines/{machine}/{}",
+                                if pause { "pause" } else { "resume" }
+                            ),
+                            &if pause {
+                                serde_json::json!({ "reason": "kiln cockpit operator pause" })
+                            } else {
+                                serde_json::json!({})
+                            },
+                        ),
+                        None,
+                    ),
+                    PendingConfirm::DispatchPause { pause } => (
+                        post_fleet_action(
+                            client,
+                            &state.url,
+                            if pause {
+                                "/dispatch/pause"
+                            } else {
+                                "/dispatch/resume"
+                            },
+                            &serde_json::json!({ "reason": "kiln cockpit operator action" }),
+                        ),
+                        None,
                     ),
                     PendingConfirm::RenewClaim {
                         identity, fence, ..
-                    } => post_fleet_action(
-                        client,
-                        &state.url,
-                        &format!("/claims/{identity}/renew"),
-                        &serde_json::json!({
-                            "fence": fence,
-                            "lease_minutes": CLAIM_RENEW_MINUTES
-                        }),
+                    } => (
+                        post_fleet_action(
+                            client,
+                            &state.url,
+                            &format!("/claims/{identity}/renew"),
+                            &serde_json::json!({
+                                "fence": fence,
+                                "lease_minutes": CLAIM_RENEW_MINUTES
+                            }),
+                        ),
+                        None,
                     ),
                     PendingConfirm::ReleaseClaim {
                         identity, fence, ..
-                    } => post_fleet_action(
-                        client,
-                        &state.url,
-                        &format!("/claims/{identity}/release"),
-                        &serde_json::json!({
-                            "fence": fence,
-                            "note": "released from kiln cockpit"
-                        }),
+                    } => (
+                        post_fleet_action(
+                            client,
+                            &state.url,
+                            &format!("/claims/{identity}/release"),
+                            &serde_json::json!({
+                                "fence": fence,
+                                "note": "released from kiln cockpit"
+                            }),
+                        ),
+                        None,
+                    ),
+                    PendingConfirm::CairnSyncAll => (
+                        post_fleet_action(
+                            client,
+                            &state.url,
+                            "/projects/sync-cairns",
+                            &serde_json::json!({}),
+                        ),
+                        Some(format_cairn_sync_response),
+                    ),
+                    PendingConfirm::SlurmLaunchCairnDag {
+                        repository,
+                        root_change_id,
+                        agent_kind,
+                        partition,
+                        dry_run,
+                    } => {
+                        let mut payload = serde_json::json!({
+                            "repository": repository,
+                            "agent_kind": agent_kind,
+                            "dry_run": dry_run,
+                        });
+                        if let Some(cid) = root_change_id {
+                            payload["root_change_id"] = Value::String(cid);
+                        }
+                        if let Some(part) = partition {
+                            payload["partition"] = Value::String(part);
+                        }
+                        (
+                            post_fleet_action(
+                                client,
+                                &state.url,
+                                "/slurm/cairn-dag/launch",
+                                &payload,
+                            ),
+                            Some(format_slurm_cairn_dag_response),
+                        )
+                    }
+                    PendingConfirm::MergeTrainPause { pause } => (
+                        post_fleet_action(
+                            client,
+                            &state.url,
+                            if pause {
+                                "/merge-train/pause"
+                            } else {
+                                "/merge-train/resume"
+                            },
+                            &if pause {
+                                serde_json::json!({ "actor": "kiln-cockpit-tui", "reason": "operator pause" })
+                            } else {
+                                serde_json::json!({ "actor": "kiln-cockpit-tui" })
+                            },
+                        ),
+                        None,
+                    ),
+                    PendingConfirm::MergeTrainFlush => (
+                        post_fleet_action(
+                            client,
+                            &state.url,
+                            "/merge-train/flush",
+                            &serde_json::json!({ "actor": "kiln-cockpit-tui" }),
+                        ),
+                        None,
                     ),
                 };
                 match result {
-                    Ok(_) => {
-                        state.notice = Some("Operator action applied.".to_owned());
+                    Ok(val) => {
+                        state.notice = Some(match custom_formatter {
+                            Some(fmt) => fmt(&val),
+                            None => "Operator action applied.".to_owned(),
+                        });
                         return LoopControl::RefreshNow;
                     }
                     Err(err) => {
@@ -1819,30 +3189,59 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
         }
     }
 
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('d') => {
+                state.move_cursor(PAGE_SCROLL_STEP);
+                return LoopControl::Continue;
+            }
+            KeyCode::Char('u') => {
+                state.move_cursor(-PAGE_SCROLL_STEP);
+                return LoopControl::Continue;
+            }
+            _ => {}
+        }
+    }
+
     match key.code {
         KeyCode::Char('q') => LoopControl::Quit,
         KeyCode::Char('1') => {
-            state.view = CockpitView::Machines;
+            state.view = TuiTab::Machines;
             state.clamp_selection();
             LoopControl::Continue
         }
         KeyCode::Char('2') => {
-            state.view = CockpitView::Claims;
+            state.view = TuiTab::Claims;
             state.clamp_selection();
             LoopControl::Continue
         }
         KeyCode::Char('3') => {
-            state.view = CockpitView::Work;
+            state.view = TuiTab::Work;
             state.clamp_selection();
             LoopControl::Continue
         }
         KeyCode::Char('4') => {
-            state.view = CockpitView::Panes;
+            state.view = TuiTab::Panes;
             state.clamp_selection();
             LoopControl::Continue
         }
         KeyCode::Char('5') => {
-            state.view = CockpitView::Egglog;
+            state.view = TuiTab::Cairn;
+            state.clamp_selection();
+            LoopControl::Continue
+        }
+        KeyCode::Char('6') => {
+            state.view = TuiTab::Slurm;
+            state.clamp_selection();
+            LoopControl::Continue
+        }
+        KeyCode::Char('7') => {
+            state.view = TuiTab::Merge;
+            state.clamp_selection();
+            LoopControl::Continue
+        }
+        KeyCode::Char('8') => {
+            state.view = TuiTab::Egglog;
             state.clamp_selection();
             LoopControl::Continue
         }
@@ -1852,7 +3251,7 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             LoopControl::Continue
         }
         KeyCode::BackTab => {
-            state.view = prev_view(state.view);
+            state.view = state.view.prev();
             state.clamp_selection();
             LoopControl::Continue
         }
@@ -1871,12 +3270,34 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             state.show_help = false;
             LoopControl::Continue
         }
+        KeyCode::Esc if state.view == TuiTab::Panes && state.pane_preview.is_some() => {
+            state.pane_preview = None;
+            state.pane_osc_summary = None;
+            state.notice = Some("Closed pane preview.".to_owned());
+            LoopControl::Continue
+        }
         KeyCode::Char('j') | KeyCode::Down => {
             state.move_cursor(1);
             LoopControl::Continue
         }
         KeyCode::Char('k') | KeyCode::Up => {
             state.move_cursor(-1);
+            LoopControl::Continue
+        }
+        KeyCode::PageDown => {
+            state.move_cursor(PAGE_SCROLL_STEP);
+            LoopControl::Continue
+        }
+        KeyCode::PageUp => {
+            state.move_cursor(-PAGE_SCROLL_STEP);
+            LoopControl::Continue
+        }
+        KeyCode::Home | KeyCode::Char('g') => {
+            state.jump_top();
+            LoopControl::Continue
+        }
+        KeyCode::End | KeyCode::Char('G') => {
+            state.jump_bottom();
             LoopControl::Continue
         }
         KeyCode::Char('r') => {
@@ -1888,10 +3309,10 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             LoopControl::Continue
         }
         KeyCode::Char('d') => {
-            if state.view == CockpitView::Machines {
+            if state.view == TuiTab::Machines {
                 let target = state
                     .filtered_machines()
-                    .get(state.selected)
+                    .get(state.selected())
                     .map(|m| (m.name.clone(), !m.draining));
                 if let Some((machine, next)) = target {
                     state.pending = Some(PendingConfirm::Drain {
@@ -1908,10 +3329,10 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             LoopControl::Continue
         }
         KeyCode::Char('P') => {
-            if state.view == CockpitView::Machines {
+            if state.view == TuiTab::Machines {
                 let target = state
                     .filtered_machines()
-                    .get(state.selected)
+                    .get(state.selected())
                     .map(|m| (m.name.clone(), m.pause_reason.is_none()));
                 if let Some((machine, next_pause)) = target {
                     state.pending = Some(PendingConfirm::Pause {
@@ -1937,10 +3358,10 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             LoopControl::Continue
         }
         KeyCode::Char('R') => {
-            if state.view == CockpitView::Claims {
+            if state.view == TuiTab::Claims {
                 let target = state
                     .filtered_claims()
-                    .get(state.selected)
+                    .get(state.selected())
                     .map(|c| (c.identity.clone(), c.fence, c.scope.clone()));
                 if let Some((identity, fence, scope)) = target
                     && !identity.is_empty()
@@ -1958,10 +3379,10 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             LoopControl::Continue
         }
         KeyCode::Char('x') => {
-            if state.view == CockpitView::Claims {
+            if state.view == TuiTab::Claims {
                 let target = state
                     .filtered_claims()
-                    .get(state.selected)
+                    .get(state.selected())
                     .map(|c| (c.identity.clone(), c.fence, c.scope.clone()));
                 if let Some((identity, fence, scope)) = target
                     && !identity.is_empty()
@@ -1978,10 +3399,109 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             }
             LoopControl::Continue
         }
-        KeyCode::Enter if state.view == CockpitView::Panes => {
+        KeyCode::Char('v') if state.view == TuiTab::Cairn => {
+            state.cairn_submode = match state.cairn_submode {
+                CairnSubMode::Projects => CairnSubMode::Changes,
+                CairnSubMode::Changes => CairnSubMode::Projects,
+            };
+            state.set_selected(0);
+            state.clamp_selection();
+            state.notice = Some(match state.cairn_submode {
+                CairnSubMode::Projects => "Cairn view: Enrolled Projects".to_owned(),
+                CairnSubMode::Changes => "Cairn view: All Open Changes".to_owned(),
+            });
+            LoopControl::Continue
+        }
+        KeyCode::Char('a') if state.view == TuiTab::Cairn => {
+            state.cairn_agent_idx = (state.cairn_agent_idx + 1) % AGENT_KINDS.len();
+            state.notice = Some(format!(
+                "Cairn Slurm DAG agent set to: {}",
+                state.cairn_agent_kind()
+            ));
+            LoopControl::Continue
+        }
+        KeyCode::Char('t') if state.view == TuiTab::Cairn => {
+            let count = state
+                .extras
+                .slurm
+                .as_ref()
+                .map_or(0, |s| s.allowed_partitions.len());
+            if count > 0 {
+                state.cairn_partition_idx = (state.cairn_partition_idx + 1) % (count + 1);
+                let label = state
+                    .cairn_partition()
+                    .unwrap_or_else(|| "default".to_owned());
+                state.notice = Some(format!("Cairn Slurm partition set to: {label}"));
+            } else {
+                state.notice = Some("No Slurm partitions reported.".to_owned());
+            }
+            LoopControl::Continue
+        }
+        KeyCode::Char('S') if state.view == TuiTab::Cairn => {
+            state.pending = Some(PendingConfirm::CairnSyncAll);
+            state.notice = Some("Confirm SYNC all enrolled Cairn projects? [y/n]".to_owned());
+            LoopControl::Continue
+        }
+        KeyCode::Char(ch @ ('D' | 'L')) if state.view == TuiTab::Cairn => {
+            let dry_run = ch == 'D';
+            let target = match state.cairn_submode {
+                CairnSubMode::Projects => state
+                    .filtered_cairn_projects()
+                    .get(state.selected())
+                    .map(|p| (p.repository.clone(), None)),
+                CairnSubMode::Changes => state
+                    .filtered_cairn_changes()
+                    .get(state.selected())
+                    .map(|c| (c.repository.clone(), Some(c.change_id.clone()))),
+            };
+            if let Some((repository, root_change_id)) = target {
+                let agent_kind = state.cairn_agent_kind().to_owned();
+                let partition = state.cairn_partition();
+                let part_txt = partition.as_deref().unwrap_or("default").to_owned();
+                let scope_txt = match &root_change_id {
+                    Some(cid) => format!("{repository} ({cid})"),
+                    None => repository.clone(),
+                };
+                state.pending = Some(PendingConfirm::SlurmLaunchCairnDag {
+                    repository,
+                    root_change_id,
+                    agent_kind: agent_kind.clone(),
+                    partition,
+                    dry_run,
+                });
+                state.notice = Some(format!(
+                    "Confirm {} Slurm Cairn DAG for {scope_txt} [agent={agent_kind} part={part_txt}]? [y/n]",
+                    if dry_run { "DRY-RUN" } else { "LAUNCH" }
+                ));
+            }
+            LoopControl::Continue
+        }
+        KeyCode::Char('m') if state.view == TuiTab::Merge => {
+            if let Some(mq) = &state.extras.merge_queue {
+                let pause = !mq.paused;
+                state.pending = Some(PendingConfirm::MergeTrainPause { pause });
+                state.notice = Some(format!(
+                    "Confirm {} merge train ({})? [y/n]",
+                    if pause { "PAUSE" } else { "RESUME" },
+                    mq.repository
+                ));
+            }
+            LoopControl::Continue
+        }
+        KeyCode::Char('F') if state.view == TuiTab::Merge => {
+            if let Some(mq) = &state.extras.merge_queue {
+                state.pending = Some(PendingConfirm::MergeTrainFlush);
+                state.notice = Some(format!(
+                    "Confirm FLUSH merge train batch ({})? [y/n]",
+                    mq.repository
+                ));
+            }
+            LoopControl::Continue
+        }
+        KeyCode::Enter if state.view == TuiTab::Panes => {
             let target = state
                 .filtered_panes()
-                .get(state.selected)
+                .get(state.selected())
                 .map(|p| (p.machine.clone(), p.pane_id.clone()));
             if let Some((machine, pane_id)) = target {
                 match post_fleet_action(
@@ -2009,29 +3529,19 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             LoopControl::Continue
         }
         KeyCode::Char('e') => {
-            state.view = CockpitView::Egglog;
+            state.view = TuiTab::Egglog;
             state.egglog_summary = Some(run_local_egglog_self_check());
             state.notice = Some("Egglog self-check complete.".to_owned());
             LoopControl::Continue
         }
         KeyCode::Char('E') => {
-            state.view = CockpitView::Egglog;
+            state.view = TuiTab::Egglog;
             let cwd = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
             state.egglog_summary = Some(run_repo_egglog_check(&cwd));
             state.notice = Some("Repo Egglog check complete.".to_owned());
             LoopControl::Continue
         }
         _ => LoopControl::Continue,
-    }
-}
-
-const fn prev_view(view: CockpitView) -> CockpitView {
-    match view {
-        CockpitView::Machines => CockpitView::Egglog,
-        CockpitView::Claims => CockpitView::Machines,
-        CockpitView::Work => CockpitView::Claims,
-        CockpitView::Panes => CockpitView::Work,
-        CockpitView::Egglog => CockpitView::Panes,
     }
 }
 
@@ -2289,21 +3799,40 @@ fn build_header_lines(
     };
 
     let active_view = state.view.as_str().to_uppercase();
+    let slurm_jobs = state.extras.slurm.as_ref().map_or(0, |s| s.active_jobs);
+    let merge_entries = state
+        .extras
+        .merge_queue
+        .as_ref()
+        .map_or(0, |m| m.entries.len());
     let row1_text = if width >= WIDE_TABS_MIN_COLS {
         format!(
-            "[1] Machines ({})  [2] Claims ({})  [3] Work ({})  [4] Panes ({})  [5] Egglog  Finalizers:{active_finalizers}  Active: {active_view}",
+            "[1]Machines({}) [2]Claims({}) [3]Work({}) [4]Panes({}) [5]Cairn({}/{}) [6]Slurm({}) [7]Merge({}) [8]Egglog | Fin:{active_finalizers} | Active: {active_view}",
             state.snapshot.machines.len(),
             state.snapshot.claims.len(),
             state.snapshot.work.len(),
             state.snapshot.panes.len(),
+            state.extras.cairn_projects.len(),
+            state.extras.cairn_changes.len(),
+            slurm_jobs,
+            merge_entries,
+        )
+    } else if width >= MEDIUM_TABS_MIN_COLS {
+        format!(
+            "[1]Mach({}) [2]Clm({}) [3]Wrk({}) [4]Pane({}) [5]Crn({}) [6]Slm({}) [7]Mrg({}) [8]Egg | Active: {active_view}",
+            state.snapshot.machines.len(),
+            state.snapshot.claims.len(),
+            state.snapshot.work.len(),
+            state.snapshot.panes.len(),
+            state.extras.cairn_changes.len(),
+            slurm_jobs,
+            merge_entries,
         )
     } else {
         format!(
-            "[1]Mach({}) [2]Clm({}) [3]Wrk({}) [4]Pane({}) [5]Egg Fin:{active_finalizers} Active: {active_view}",
-            state.snapshot.machines.len(),
-            state.snapshot.claims.len(),
+            "[1]M [2]C [3]W [4]P [5]Cr [6]S [7]Mq [8]E | W:{} Cr:{} | Active: {active_view}",
             state.snapshot.work.len(),
-            state.snapshot.panes.len(),
+            state.extras.cairn_changes.len(),
         )
     };
 
@@ -2352,35 +3881,43 @@ fn build_footer_lines(state: &CockpitUiState, width: usize) -> Vec<FrameLine> {
     if state.show_help {
         if width >= WIDE_HELP_MIN_COLS {
             lines.push(FrameLine::plain(
-                "KEYS: 1-5/Tab views | / filter | j/k move | d drain | P pause host | p pause dispatch | R renew | x release | Enter capture | e/E egglog | q quit"
+                "KEYS: 1-8/Tab views | / filter | j/k/PgUp/PgDn/g/G scroll | d/P host | p dispatch | R/x claim | Cairn: v/a/t/S/D/L | Merge: m/F | e/E egglog | q quit"
                     .to_owned(),
                 width,
             ));
         } else {
             lines.push(FrameLine::plain(
-                "OPS: d drain | P pause host | p dispatch | R/x claim | Enter pane | e/E egglog"
+                "OPS: d/P host | p disp | R/x clm | Cairn: v/a/t/S/D/L | Merge: m/F | e/E egg"
                     .to_owned(),
                 width,
             ));
             lines.push(FrameLine::plain(
-                "KEYS: 1-5/Tab views | / filter | j/k move | r refresh | ? close | q quit"
+                "KEYS: 1-8/Tab | / filter | j/k/PgUp/PgDn/g/G | r refresh | ? close | q quit"
                     .to_owned(),
                 width,
             ));
         }
     } else if width >= WIDE_FOOTER_MIN_COLS {
         lines.push(FrameLine::plain(
-            "1-5 views · / filter · j/k move · d drain · P host · p dispatch · R/x claim · e/E egglog · ? help · q quit"
+            "1-8/Tab views · / filter · j/k/PgUp/Dn/g/G scroll · Cairn: v/a/t/S/D/L · Merge: m/F · ? help · q quit"
                 .to_owned(),
             width,
         ));
     } else {
         lines.push(FrameLine::plain(
-            "1-5/Tab views · / filter · j/k move · r refresh · ? help · q quit".to_owned(),
+            "1-8/Tab views · / filter · j/k/PgDn/G · r refresh · ? help · q quit".to_owned(),
             width,
         ));
     }
     lines
+}
+
+fn format_pos_tag(selected: usize, total: usize) -> String {
+    if total == 0 {
+        "[0/0]".to_owned()
+    } else {
+        format!("[{}/{total}]", selected.min(total - 1) + 1)
+    }
 }
 
 fn build_machines_body(state: &CockpitUiState, width: usize, body_budget: usize) -> Vec<FrameLine> {
@@ -2389,52 +3926,60 @@ fn build_machines_body(state: &CockpitUiState, width: usize, body_budget: usize)
     }
     let mut lines = Vec::new();
     let list = state.filtered_machines();
+    let sel = state.selected();
+    let pos_tag = format_pos_tag(sel, list.len());
 
     let col_header = if width >= WIDE_MACHINES_MIN_COLS {
-        "  HOST                STATE       RESOURCE PRESSURE"
+        format!("  HOST                STATE        RESOURCE PRESSURE  {pos_tag}")
     } else if width >= MEDIUM_MACHINES_MIN_COLS {
-        "  HOST              STATE      RESOURCE PRESSURE"
+        format!("  HOST              STATE        RESOURCE PRESSURE  {pos_tag}")
     } else {
-        "  HOST              STATE      PRESSURE"
+        format!("  HOST              STATE        PRESSURE  {pos_tag}")
     };
-    lines.push(FrameLine::plain(col_header.to_owned(), width));
+    lines.push(FrameLine::plain(col_header, width));
 
     let remaining = body_budget.saturating_sub(1);
     if remaining == 0 {
         return lines;
     }
 
-    let selected_drift = list.get(state.selected).and_then(|selected_machine| {
-        let summary = state.machine_drift.get(&selected_machine.name)?;
-        let detail = format_machine_conditions_summary(summary);
-        if detail.is_empty() {
-            return None;
+    let selected_detail = list.get(sel).and_then(|selected_machine| {
+        let mut parts = Vec::new();
+        let mut color = Color::Cyan;
+        if let Some(summary) = state.machine_drift.get(&selected_machine.name) {
+            let detail = format_machine_conditions_summary(summary);
+            if !detail.is_empty() {
+                parts.push(detail);
+            }
+            color = match summary.drift_state.as_deref() {
+                Some("degraded") => Color::Red,
+                Some("drifted" | "unknown") => Color::Yellow,
+                _ => Color::Cyan,
+            };
         }
-        let color = match summary.drift_state.as_deref() {
-            Some("degraded") => Color::Red,
-            Some("drifted" | "unknown") => Color::Yellow,
-            _ => Color::Cyan,
-        };
-        Some((selected_machine.name.clone(), detail, color))
+        if let Some(slots) = state.extras.machine_slots.get(&selected_machine.name) {
+            parts.push(format!("slots: {slots}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some((selected_machine.name.clone(), parts.join(" · "), color))
+        }
     });
 
-    let reserve_drift_rows = usize::from(selected_drift.is_some() && remaining >= 2);
+    let reserve_drift_rows = usize::from(selected_detail.is_some() && remaining >= 2);
     let max_list_rows = remaining.saturating_sub(reserve_drift_rows);
-    let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
+    let (start, end) = viewport_slice(list.len(), sel, max_list_rows);
 
     let host_col = if width >= WIDE_MACHINES_MIN_COLS {
         18
     } else {
         16
     };
-    let state_col = if width >= WIDE_MACHINES_MIN_COLS {
-        10
-    } else {
-        9
-    };
+    let state_col = 11;
 
     for (idx, m) in list.iter().enumerate().take(end).skip(start) {
-        let marker = if idx == state.selected { ">" } else { " " };
+        let marker = if idx == sel { ">" } else { " " };
         let st = if m.draining {
             "draining"
         } else {
@@ -2496,14 +4041,33 @@ fn build_machines_body(state: &CockpitUiState, width: usize, body_budget: usize)
         } else {
             Color::Green
         };
-        let badges = format_machine_badges(m);
-        let cond_inline = state
-            .machine_drift
-            .get(&m.name)
-            .map(format_machine_conditions_compact)
-            .filter(|s| !s.is_empty())
-            .map(|s| format!(" [{s}]"))
-            .unwrap_or_default();
+        let badges = if width >= MEDIUM_MACHINES_MIN_COLS {
+            format_machine_badges(m)
+        } else {
+            let mut compact = Vec::new();
+            if m.pause_reason.is_some() {
+                compact.push("[PAUSED]".to_owned());
+            }
+            if m.overloaded {
+                compact.push("[OVR]".to_owned());
+            }
+            if compact.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", compact.join(" "))
+            }
+        };
+        let cond_inline = if width >= WIDE_MACHINES_MIN_COLS {
+            state
+                .machine_drift
+                .get(&m.name)
+                .map(format_machine_conditions_compact)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         lines.push(fit_spans_to_width(
             vec![
                 StyledSpan {
@@ -2528,14 +4092,14 @@ fn build_machines_body(state: &CockpitUiState, width: usize, body_budget: usize)
             "  (no matching enrolled machines)".to_owned(),
             width,
         ));
-    } else if let Some((machine_name, detail, detail_color)) = selected_drift {
+    } else if let Some((machine_name, detail, detail_color)) = selected_detail {
         if lines.len() + 2 <= body_budget {
             lines.push(FrameLine::default());
         }
         if lines.len() < body_budget {
             lines.push(FrameLine::colored(
                 detail_color,
-                format!("  DRIFT ({}) : {detail}", clean_inline_text(&machine_name)),
+                format!("  DETAIL ({}) : {detail}", clean_inline_text(&machine_name)),
                 width,
             ));
         }
@@ -2548,22 +4112,30 @@ fn build_claims_body(state: &CockpitUiState, width: usize, body_budget: usize) -
     if body_budget == 0 {
         return Vec::new();
     }
-    let scope_w = if width >= 110 { 28 } else { 24 };
-    let holder_w = if width >= 110 { 21 } else { 18 };
+    let list = state.filtered_claims();
+    let sel = state.selected();
+    let pos_tag = format_pos_tag(sel, list.len());
+    let scope_w = if width >= 140 {
+        48
+    } else if width >= 110 {
+        36
+    } else {
+        28
+    };
+    let holder_w = if width >= 110 { 22 } else { 18 };
     let mut lines = vec![FrameLine::plain(
         format!(
-            "  FENCE  {}  {}  PURPOSE",
+            "  FENCE  {}  {}  PURPOSE  {pos_tag}",
             pad_right_to_width("SCOPE", scope_w),
             pad_right_to_width("HOLDER", holder_w),
         ),
         width,
     )];
 
-    let list = state.filtered_claims();
     let max_list_rows = body_budget.saturating_sub(1);
-    let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
+    let (start, end) = viewport_slice(list.len(), sel, max_list_rows);
     for (idx, c) in list.iter().enumerate().take(end).skip(start) {
-        let marker = if idx == state.selected { ">" } else { " " };
+        let marker = if idx == sel { ">" } else { " " };
         lines.push(FrameLine::plain(
             format!(
                 "{marker} {:<5}  {}  {}  {}",
@@ -2588,28 +4160,91 @@ fn build_work_body(state: &CockpitUiState, width: usize, body_budget: usize) -> 
     if body_budget == 0 {
         return Vec::new();
     }
+    let mut lines = Vec::new();
+    if let Some(fair) = &state.extras.fairness
+        && body_budget >= 3
+    {
+        let mut top_tenants: Vec<&FairnessTenantRow> = fair.tenants.iter().collect();
+        top_tenants.sort_by(|a, b| {
+            b.active_attempts
+                .cmp(&a.active_attempts)
+                .then_with(|| b.queued_work.cmp(&a.queued_work))
+        });
+        let top_txt = top_tenants
+            .iter()
+            .take(3)
+            .map(|t| {
+                format!(
+                    "{}({}/{} {}q)",
+                    t.tenant, t.active_attempts, t.max_active_attempts, t.queued_work
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(FrameLine::colored(
+            Color::Cyan,
+            format!(
+                "  FAIR-SHARE: slots {}/{} · {} tenants · {top_txt}",
+                fair.active_attempts,
+                fair.total_attempt_slots,
+                fair.tenants.len()
+            ),
+            width,
+        ));
+    }
+
+    let list = state.filtered_work();
+    let sel = state.selected();
+    let pos_tag = format_pos_tag(sel, list.len());
     let repo_w = if width >= 110 { 28 } else { 22 };
-    let mut lines = vec![FrameLine::plain(
+    lines.push(FrameLine::plain(
         format!(
-            "  PRI  STATUS   {}  TITLE",
+            "  PRI  STATUS   {}  TITLE  {pos_tag}",
             pad_right_to_width("REPOSITORY", repo_w)
         ),
         width,
-    )];
+    ));
 
-    let list = state.filtered_work();
-    let max_list_rows = body_budget.saturating_sub(1);
-    let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
-    for (idx, w) in list.iter().enumerate().take(end).skip(start) {
-        let marker = if idx == state.selected { ">" } else { " " };
-        let tag = if w.blocked {
-            "BLOCKED"
-        } else if w.interactive {
-            "INTERACT"
+    let remaining = body_budget.saturating_sub(lines.len());
+    let selected_detail = list.get(sel).map(|w| {
+        let mut parts = Vec::new();
+        if !w.dispatch_target.is_empty() {
+            parts.push(format!("target={}", clean_inline_text(&w.dispatch_target)));
+        }
+        if !w.source_kind.is_empty() {
+            parts.push(format!("source={}", clean_inline_text(&w.source_kind)));
+        }
+        parts.push(format!("attempts={}", w.attempt_count));
+        if let Some(reason) = w.deferral_reason.as_deref()
+            && !reason.trim().is_empty()
+        {
+            parts.push(format!("deferred: {}", clean_inline_text(reason)));
+        }
+        let color = if w.blocked || w.exhausted {
+            Color::Red
+        } else if w.deferral_reason.is_some() {
+            Color::Yellow
         } else {
-            "READY"
+            Color::Cyan
         };
-        let color = if w.blocked { Color::Red } else { Color::Green };
+        (parts.join(" · "), color)
+    });
+    let reserve_detail = usize::from(selected_detail.is_some() && remaining >= 2);
+    let max_list_rows = remaining.saturating_sub(reserve_detail);
+    let (start, end) = viewport_slice(list.len(), sel, max_list_rows);
+    for (idx, w) in list.iter().enumerate().take(end).skip(start) {
+        let marker = if idx == sel { ">" } else { " " };
+        let (tag, color) = if w.blocked {
+            ("BLOCKED", Color::Red)
+        } else if w.exhausted {
+            ("EXHAUST", Color::Red)
+        } else if w.deferral_reason.is_some() {
+            ("DEFERRED", Color::Yellow)
+        } else if w.interactive {
+            ("INTERACT", Color::Cyan)
+        } else {
+            ("READY", Color::Green)
+        };
         lines.push(fit_spans_to_width(
             vec![
                 StyledSpan {
@@ -2637,6 +4272,14 @@ fn build_work_body(state: &CockpitUiState, width: usize, body_budget: usize) -> 
             "  (no matching work items in queue)".to_owned(),
             width,
         ));
+    } else if let Some((detail, color)) = selected_detail
+        && lines.len() < body_budget
+    {
+        lines.push(FrameLine::colored(
+            color,
+            format!("  DETAIL: {detail}"),
+            width,
+        ));
     }
     lines
 }
@@ -2645,12 +4288,15 @@ fn build_panes_body(state: &CockpitUiState, width: usize, body_budget: usize) ->
     if body_budget == 0 {
         return Vec::new();
     }
+    let list = state.filtered_panes();
+    let sel = state.selected();
+    let pos_tag = format_pos_tag(sel, list.len());
     let host_w = if width >= 110 { 18 } else { 15 };
     let pane_w = if width >= 110 { 12 } else { 9 };
     let cmd_w = if width >= 110 { 20 } else { 13 };
     let mut lines = vec![FrameLine::plain(
         format!(
-            "  {}  {}  {}  TITLE",
+            "  {}  {}  {}  TITLE  {pos_tag}",
             pad_right_to_width("HOST", host_w),
             pad_right_to_width("PANE", pane_w),
             pad_right_to_width("COMMAND", cmd_w),
@@ -2658,7 +4304,6 @@ fn build_panes_body(state: &CockpitUiState, width: usize, body_budget: usize) ->
         width,
     )];
 
-    let list = state.filtered_panes();
     let remaining_after_header = body_budget.saturating_sub(1);
     let preview_lines: Vec<String> = state
         .pane_preview
@@ -2682,17 +4327,19 @@ fn build_panes_body(state: &CockpitUiState, width: usize, body_budget: usize) ->
         1 + preview_lines.len()
     };
     let extras_needed = osc_needed + preview_needed;
-    let max_list_rows = if remaining_after_header > extras_needed {
+    let max_list_rows = if preview_lines.is_empty() {
+        remaining_after_header.saturating_sub(osc_needed).max(1)
+    } else if remaining_after_header > extras_needed {
         remaining_after_header
             .saturating_sub(extras_needed)
-            .clamp(1, MAX_PANE_LIST_ROWS)
+            .clamp(1, MAX_PANE_LIST_ROWS_WITH_PREVIEW)
     } else {
-        remaining_after_header.min(MAX_PANE_LIST_ROWS)
+        remaining_after_header.min(MAX_PANE_LIST_ROWS_WITH_PREVIEW)
     };
-    let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
+    let (start, end) = viewport_slice(list.len(), sel, max_list_rows);
 
     for (idx, p) in list.iter().enumerate().take(end).skip(start) {
-        let marker = if idx == state.selected { ">" } else { " " };
+        let marker = if idx == sel { ">" } else { " " };
         lines.push(FrameLine::plain(
             format!(
                 "{marker} {}  {}  {}  {}",
@@ -2724,7 +4371,7 @@ fn build_panes_body(state: &CockpitUiState, width: usize, body_budget: usize) ->
     }
     if !preview_lines.is_empty() && lines.len() < body_budget {
         lines.push(FrameLine::plain(
-            "  PANE CAPTURE (last 8 lines):".to_owned(),
+            "  PANE CAPTURE (last 8 lines, Esc to close):".to_owned(),
             width,
         ));
         for preview_line in preview_lines {
@@ -2733,6 +4380,387 @@ fn build_panes_body(state: &CockpitUiState, width: usize, body_budget: usize) ->
             }
             lines.push(FrameLine::plain(format!("  | {preview_line}"), width));
         }
+    }
+    lines
+}
+
+fn build_cairn_body(state: &CockpitUiState, width: usize, body_budget: usize) -> Vec<FrameLine> {
+    if body_budget == 0 {
+        return Vec::new();
+    }
+    let agent = state.cairn_agent_kind();
+    let part = state
+        .cairn_partition()
+        .unwrap_or_else(|| "default".to_owned());
+    let mode_label = match state.cairn_submode {
+        CairnSubMode::Projects => "PROJECTS",
+        CairnSubMode::Changes => "CHANGES",
+    };
+    let banner = if width >= 110 {
+        format!(
+            "  CAIRN [{mode_label}] · projects:{} changes:{} · agent:{agent} part:{part} · [v] view [a] agent [t] part [S] sync [D] dry-run [L] launch",
+            state.extras.cairn_projects.len(),
+            state.extras.cairn_changes.len(),
+        )
+    } else {
+        format!(
+            "  CAIRN [{mode_label}] p:{} c:{} · {agent}/{part} · v/a/t S:sync D:dry L:run",
+            state.extras.cairn_projects.len(),
+            state.extras.cairn_changes.len(),
+        )
+    };
+    let mut lines = vec![FrameLine::colored(Color::Cyan, banner, width)];
+    if lines.len() >= body_budget {
+        return lines;
+    }
+
+    let sel = state.selected();
+    match state.cairn_submode {
+        CairnSubMode::Projects => {
+            let list = state.filtered_cairn_projects();
+            let pos_tag = format_pos_tag(sel, list.len());
+            let name_w = if width >= 110 { 22 } else { 16 };
+            let repo_w = if width >= 110 { 30 } else { 24 };
+            lines.push(FrameLine::plain(
+                format!(
+                    "  {}  {}  MODE          OPEN   TASKS  {pos_tag}",
+                    pad_right_to_width("PROJECT", name_w),
+                    pad_right_to_width("REPOSITORY", repo_w),
+                ),
+                width,
+            ));
+            let max_list_rows = body_budget.saturating_sub(lines.len());
+            let (start, end) = viewport_slice(list.len(), sel, max_list_rows);
+            for (idx, p) in list.iter().enumerate().take(end).skip(start) {
+                let marker = if idx == sel { ">" } else { " " };
+                let color = if p.open_changes > 0 {
+                    Color::Green
+                } else {
+                    Color::DarkGrey
+                };
+                let tasks_txt = if p.tasks_total > 0 {
+                    let pct = p.tasks_done.saturating_mul(100) / p.tasks_total;
+                    format!("{}/{} ({pct}%)", p.tasks_done, p.tasks_total)
+                } else {
+                    "0/0".to_owned()
+                };
+                lines.push(fit_spans_to_width(
+                    vec![
+                        StyledSpan {
+                            color: None,
+                            text: format!(
+                                "{marker} {}  {}  {}  ",
+                                pad_right_to_width(&p.name, name_w),
+                                pad_right_to_width(&p.repository, repo_w),
+                                pad_right_to_width(&p.mode, 12),
+                            ),
+                        },
+                        StyledSpan {
+                            color: Some(color),
+                            text: format!("{:<5}  {tasks_txt}", p.open_changes),
+                        },
+                    ],
+                    width,
+                ));
+            }
+            if list.is_empty() && lines.len() < body_budget {
+                lines.push(FrameLine::plain(
+                    "  (no enrolled Cairn projects — press S to sync or r to refresh)".to_owned(),
+                    width,
+                ));
+            }
+        }
+        CairnSubMode::Changes => {
+            let list = state.filtered_cairn_changes();
+            let pos_tag = format_pos_tag(sel, list.len());
+            let repo_w = if width >= 110 { 26 } else { 18 };
+            let cid_w = if width >= 110 { 36 } else { 22 };
+            lines.push(FrameLine::plain(
+                format!(
+                    "  {}  {}  STAGE    TASKS   DEPS  {pos_tag}",
+                    pad_right_to_width("REPOSITORY", repo_w),
+                    pad_right_to_width("CHANGE ID", cid_w),
+                ),
+                width,
+            ));
+            let remaining = body_budget.saturating_sub(lines.len());
+            let selected_summary = list
+                .get(sel)
+                .map(|c| {
+                    let deps = if c.depends_on.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        c.depends_on.join(", ")
+                    };
+                    format!("{} :: deps=[{deps}] :: {}", c.change_id, c.summary)
+                })
+                .filter(|s| !s.is_empty());
+            let reserve = usize::from(selected_summary.is_some() && remaining >= 2);
+            let max_list_rows = remaining.saturating_sub(reserve);
+            let (start, end) = viewport_slice(list.len(), sel, max_list_rows);
+            for (idx, c) in list.iter().enumerate().take(end).skip(start) {
+                let marker = if idx == sel { ">" } else { " " };
+                let color = match c.stage.as_str() {
+                    "ready" | "verified" => Color::Green,
+                    "blocked" | "failed" => Color::Red,
+                    _ => Color::Yellow,
+                };
+                let tasks = format!("{}/{}", c.task_done, c.task_total);
+                let deps_count = c.depends_on.len();
+                lines.push(fit_spans_to_width(
+                    vec![
+                        StyledSpan {
+                            color: None,
+                            text: format!(
+                                "{marker} {}  {}  ",
+                                pad_right_to_width(&c.repository, repo_w),
+                                pad_right_to_width(&c.change_id, cid_w),
+                            ),
+                        },
+                        StyledSpan {
+                            color: Some(color),
+                            text: format!("{:<7}  ", truncate_to_width(&c.stage, 7)),
+                        },
+                        StyledSpan {
+                            color: None,
+                            text: format!("{tasks:<7} {deps_count}"),
+                        },
+                    ],
+                    width,
+                ));
+            }
+            if list.is_empty() && lines.len() < body_budget {
+                lines.push(FrameLine::plain(
+                    "  (no matching open Cairn changes)".to_owned(),
+                    width,
+                ));
+            } else if let Some(summary) = selected_summary
+                && lines.len() < body_budget
+            {
+                lines.push(FrameLine::colored(
+                    Color::Cyan,
+                    format!("  DETAIL: {}", clean_inline_text(&summary)),
+                    width,
+                ));
+            }
+        }
+    }
+    lines
+}
+
+fn build_slurm_body(state: &CockpitUiState, width: usize, body_budget: usize) -> Vec<FrameLine> {
+    if body_budget == 0 {
+        return Vec::new();
+    }
+    let Some(slurm) = &state.extras.slurm else {
+        return vec![
+            FrameLine::plain("  SLURM CLUSTER & QUEUE".to_owned(), width),
+            FrameLine::plain("  (Slurm cluster status unavailable)".to_owned(), width),
+        ];
+    };
+    let mut lines = vec![FrameLine::colored(
+        if slurm.configured && slurm.enabled {
+            Color::Green
+        } else {
+            Color::Yellow
+        },
+        format!(
+            "  SLURM: {} · {} · {} · default={} · active jobs {}/{}",
+            slurm.cluster,
+            if slurm.configured {
+                "CONFIGURED"
+            } else {
+                "UNCONFIGURED"
+            },
+            if slurm.enabled { "ENABLED" } else { "DISABLED" },
+            if slurm.default_partition.is_empty() {
+                "-"
+            } else {
+                slurm.default_partition.as_str()
+            },
+            slurm.active_jobs,
+            slurm.max_in_flight,
+        ),
+        width,
+    )];
+    if let Some(err) = &slurm.error
+        && lines.len() < body_budget
+    {
+        lines.push(FrameLine::colored(
+            Color::Red,
+            format!("  ERROR: {}", clean_inline_text(err)),
+            width,
+        ));
+    }
+    if !slurm.partitions.is_empty() && lines.len() < body_budget {
+        lines.push(FrameLine::plain(
+            "  PARTITION         STATE      NODES (IDLE/ALLOC/TOT)   CPUS          GPUS".to_owned(),
+            width,
+        ));
+        for p in &slurm.partitions {
+            if lines.len() >= body_budget {
+                break;
+            }
+            let st_color =
+                if p.state.eq_ignore_ascii_case("up") || p.state.eq_ignore_ascii_case("idle") {
+                    Color::Green
+                } else {
+                    Color::Yellow
+                };
+            lines.push(fit_spans_to_width(
+                vec![
+                    StyledSpan {
+                        color: None,
+                        text: format!("  {}  ", pad_right_to_width(&p.name, 16)),
+                    },
+                    StyledSpan {
+                        color: Some(st_color),
+                        text: format!("{}  ", pad_right_to_width(&p.state, 9)),
+                    },
+                    StyledSpan {
+                        color: None,
+                        text: format!(
+                            "{:<23}  {:<12}  {}/{}",
+                            format!("{}/{}/{}", p.nodes_idle, p.nodes_allocated, p.nodes_total),
+                            format!("{}/{} idle", p.cpus_idle, p.cpus_total),
+                            p.gpus_idle,
+                            p.gpus_total,
+                        ),
+                    },
+                ],
+                width,
+            ));
+        }
+    }
+    if lines.len() + 2 <= body_budget {
+        lines.push(FrameLine::default());
+    }
+    let jobs = state.filtered_slurm_jobs();
+    let sel = state.selected();
+    let pos_tag = format_pos_tag(sel, jobs.len());
+    if lines.len() < body_budget {
+        lines.push(FrameLine::plain(
+            format!(
+                "  JOB ID      STATE      PARTITION     USER        ELAPSED/LIMIT  NAME  {pos_tag}"
+            ),
+            width,
+        ));
+    }
+    let max_rows = body_budget.saturating_sub(lines.len());
+    let (start, end) = viewport_slice(jobs.len(), sel, max_rows);
+    for (idx, j) in jobs.iter().enumerate().take(end).skip(start) {
+        let marker = if idx == sel { ">" } else { " " };
+        lines.push(FrameLine::plain(
+            format!(
+                "{marker} {}  {}  {}  {}  {}/{}  {}",
+                pad_right_to_width(&j.job_id, 10),
+                pad_right_to_width(&j.state, 9),
+                pad_right_to_width(&j.partition, 12),
+                pad_right_to_width(&j.user, 10),
+                j.elapsed,
+                j.time_limit,
+                j.name,
+            ),
+            width,
+        ));
+    }
+    if jobs.is_empty() && lines.len() < body_budget {
+        lines.push(FrameLine::plain(
+            "  (no active or recent Slurm jobs)".to_owned(),
+            width,
+        ));
+    }
+    lines
+}
+
+fn build_merge_body(state: &CockpitUiState, width: usize, body_budget: usize) -> Vec<FrameLine> {
+    if body_budget == 0 {
+        return Vec::new();
+    }
+    let Some(mq) = &state.extras.merge_queue else {
+        return vec![
+            FrameLine::plain("  MERGE QUEUE".to_owned(), width),
+            FrameLine::plain("  (Merge train status unavailable)".to_owned(), width),
+        ];
+    };
+    let status_txt = if mq.paused { "PAUSED" } else { "ACTIVE" };
+    let status_color = if mq.paused {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
+    let batch_txt = mq.active_batch_summary.as_deref().unwrap_or("IDLE");
+    let bisect_txt = mq
+        .bisect_phase
+        .as_deref()
+        .map(|b| format!(" · BISECT:{b}"))
+        .unwrap_or_default();
+    let header_line = if width >= 110 {
+        format!(
+            "  MERGE QUEUE: {} -> {} @ {} · {status_txt} · {} · {batch_txt}{bisect_txt} · [m] pause/resume [F] flush",
+            mq.repository, mq.target_branch, mq.target_base_sha, mq.grouping_mode
+        )
+    } else {
+        format!(
+            "  MERGE QUEUE: {} -> {} · {status_txt} · {batch_txt}{bisect_txt} · [m] pause [F] flush",
+            mq.repository, mq.target_branch
+        )
+    };
+    let mut lines = vec![FrameLine::colored(status_color, header_line, width)];
+    if lines.len() < body_budget {
+        lines.push(FrameLine::plain(
+            format!(
+                "  METRICS: enqueued:{} · landed:{} · ci_runs:{} · reorders:{} · ejected:{}",
+                mq.enqueued_total,
+                mq.landed_total,
+                mq.ci_runs_total,
+                mq.reorders_total,
+                mq.ejected_total
+            ),
+            width,
+        ));
+    }
+    if let Some(reason) = &mq.paused_reason
+        && lines.len() < body_budget
+    {
+        lines.push(FrameLine::colored(
+            Color::Yellow,
+            format!("  PAUSED REASON: {}", clean_inline_text(reason)),
+            width,
+        ));
+    }
+    let entries = state.filtered_merge_entries();
+    let sel = state.selected();
+    let pos_tag = format_pos_tag(sel, entries.len());
+    if lines.len() < body_budget {
+        lines.push(FrameLine::plain(
+            format!("  STATE     POS  PR       AUTHOR              SKIPS  PATHS  {pos_tag}"),
+            width,
+        ));
+    }
+    let max_rows = body_budget.saturating_sub(lines.len());
+    let (start, end) = viewport_slice(entries.len(), sel, max_rows);
+    for (idx, e) in entries.iter().enumerate().take(end).skip(start) {
+        let marker = if idx == sel { ">" } else { " " };
+        let pos_str = e.position.map_or_else(|| "-".to_owned(), |p| p.to_string());
+        lines.push(FrameLine::plain(
+            format!(
+                "{marker} {}  {:<3}  {:<7}  {}  {:<5}  {}",
+                pad_right_to_width(&e.state, 8),
+                pos_str,
+                format!("#{}", e.pr_number),
+                pad_right_to_width(&e.author, 18),
+                e.fifo_skips,
+                e.paths_summary,
+            ),
+            width,
+        ));
+    }
+    if entries.is_empty() && lines.len() < body_budget {
+        lines.push(FrameLine::plain(
+            "  (merge queue is empty)".to_owned(),
+            width,
+        ));
     }
     lines
 }
@@ -2793,11 +4821,14 @@ fn build_screen_frame(
     let body_budget = height.saturating_sub(chrome_rows);
 
     let mut body_lines = match state.view {
-        CockpitView::Machines => build_machines_body(state, width, body_budget),
-        CockpitView::Claims => build_claims_body(state, width, body_budget),
-        CockpitView::Work => build_work_body(state, width, body_budget),
-        CockpitView::Panes => build_panes_body(state, width, body_budget),
-        CockpitView::Egglog => build_egglog_body(state, width, body_budget),
+        TuiTab::Machines => build_machines_body(state, width, body_budget),
+        TuiTab::Claims => build_claims_body(state, width, body_budget),
+        TuiTab::Work => build_work_body(state, width, body_budget),
+        TuiTab::Panes => build_panes_body(state, width, body_budget),
+        TuiTab::Cairn => build_cairn_body(state, width, body_budget),
+        TuiTab::Slurm => build_slurm_body(state, width, body_budget),
+        TuiTab::Merge => build_merge_body(state, width, body_budget),
+        TuiTab::Egglog => build_egglog_body(state, width, body_budget),
     };
     body_lines.truncate(body_budget);
 
@@ -2851,6 +4882,22 @@ fn draw_screen(
     stdout.flush()
 }
 
+fn build_resume_argv_for_tab(program: &str, url: &str, view: TuiTab, filter: &str) -> Vec<String> {
+    let mut argv = vec![
+        program.to_owned(),
+        "cockpit".to_owned(),
+        "--url".to_owned(),
+        url.to_owned(),
+        "--view".to_owned(),
+        view.as_str().to_owned(),
+    ];
+    if !filter.is_empty() {
+        argv.push("--filter".to_owned());
+        argv.push(filter.to_owned());
+    }
+    argv
+}
+
 fn emit_osc7577_resume(
     stdout: &mut io::Stdout,
     token: Option<&str>,
@@ -2866,7 +4913,7 @@ fn emit_osc7577_resume(
         pid,
         time: unix_now_secs(),
         action: ProgramResumeAction::Resume {
-            argv: build_resume_argv(program, &state.url, state.view, &state.filter),
+            argv: build_resume_argv_for_tab(program, &state.url, state.view, &state.filter),
             cwd: cwd.map(ToOwned::to_owned),
         },
     };
@@ -3441,14 +5488,18 @@ mod tests {
     fn rich_test_ui_state() -> CockpitUiState {
         let mut state = CockpitUiState::new(
             "http://127.0.0.1:41234".to_owned(),
-            CockpitView::Machines,
+            TuiTab::Machines,
             String::new(),
         );
         state.snapshot = CockpitSnapshot {
             machines: (0..12)
                 .map(|i| MachineRow {
                     name: format!("aspen-worker-{i:02}"),
-                    health: "available".to_owned(),
+                    health: if i == 0 {
+                        "unavailable".to_owned()
+                    } else {
+                        "available".to_owned()
+                    },
                     draining: i == 2,
                     cpu_pct: Some(20 + (i * 7) % 80),
                     mem_pct: Some(30 + (i * 5) % 70),
@@ -3468,17 +5519,21 @@ mod tests {
                     purpose: format!("Long purpose string for bombadil viewport testing #{i}"),
                 })
                 .collect(),
-            work: (0..10)
+            work: (0..35)
                 .map(|i| WorkRow {
                     repository: format!("onixresearch/project-{i}"),
                     title: format!("Implement strict viewport clamping for terminal #{i}"),
                     priority: (i % 5) + 1,
                     blocked: i == 4,
                     interactive: i == 2,
+                    deferral_reason: (i % 3 == 0)
+                        .then(|| "work has no exact git base commit".to_owned()),
+                    dispatch_target: "fleet".to_owned(),
+                    source_kind: "cairn_artifact".to_owned(),
                     ..WorkRow::default()
                 })
                 .collect(),
-            panes: (0..10)
+            panes: (0..12)
                 .map(|i| PaneRow {
                     machine: format!("aspen-{i}"),
                     pane_id: format!("pane-{i:02}"),
@@ -3499,6 +5554,121 @@ mod tests {
                 last_error: None,
             }],
             ..CockpitSnapshot::default()
+        };
+        state.extras = CockpitExtras {
+            machine_slots: BTreeMap::from([(
+                "aspen-worker-00".to_owned(),
+                "omp 2/2 free".to_owned(),
+            )]),
+            cairn_projects: (0..14)
+                .map(|i| CairnProjectRow {
+                    name: format!("project-{i}"),
+                    repository: format!("onixresearch/project-{i}"),
+                    mode: "dispatchable".to_owned(),
+                    open_changes: i + 1,
+                    tasks_done: (i as u64) * 2,
+                    tasks_total: (i as u64) * 3 + 1,
+                })
+                .collect(),
+            cairn_changes: (0..40)
+                .map(|i| CairnChangeRow {
+                    repository: format!("onixresearch/project-{}", i % 14),
+                    change_id: format!("change-wave-{i:03}"),
+                    stage: "ready".to_owned(),
+                    task_done: 3,
+                    task_total: 5,
+                    depends_on: vec!["base-change".to_owned()],
+                    summary: format!("Summary for change #{i}"),
+                })
+                .collect(),
+            slurm: Some(SlurmStatusRow {
+                configured: true,
+                enabled: true,
+                cluster: "onix-fleet".to_owned(),
+                default_partition: "batch".to_owned(),
+                allowed_partitions: vec!["batch".to_owned(), "compute".to_owned()],
+                active_jobs: 1,
+                max_in_flight: 16,
+                error: None,
+                partitions: vec![
+                    SlurmPartitionRow {
+                        name: "batch".to_owned(),
+                        state: "up".to_owned(),
+                        nodes_idle: 3,
+                        nodes_allocated: 0,
+                        nodes_total: 3,
+                        cpus_idle: 96,
+                        cpus_total: 96,
+                        gpus_idle: 0,
+                        gpus_total: 0,
+                    },
+                    SlurmPartitionRow {
+                        name: "compute".to_owned(),
+                        state: "up".to_owned(),
+                        nodes_idle: 2,
+                        nodes_allocated: 0,
+                        nodes_total: 2,
+                        cpus_idle: 64,
+                        cpus_total: 64,
+                        gpus_idle: 0,
+                        gpus_total: 0,
+                    },
+                ],
+                jobs: vec![SlurmJobRow {
+                    job_id: "4201".to_owned(),
+                    name: "cairn-dag-kiln".to_owned(),
+                    partition: "batch".to_owned(),
+                    state: "RUNNING".to_owned(),
+                    user: "brittonr".to_owned(),
+                    elapsed: "00:12:00".to_owned(),
+                    time_limit: "02:00:00".to_owned(),
+                }],
+            }),
+            merge_queue: Some(MergeQueueStatusRow {
+                repository: "onixresearch/kiln".to_owned(),
+                target_branch: "dev".to_owned(),
+                target_base_sha: "abcdef12".to_owned(),
+                paused: false,
+                paused_reason: None,
+                grouping_mode: "strict_fifo".to_owned(),
+                active_batch_summary: None,
+                bisect_phase: None,
+                enqueued_total: 2,
+                landed_total: 1,
+                ci_runs_total: 1,
+                reorders_total: 0,
+                ejected_total: 0,
+                entries: vec![MergeQueueEntryRow {
+                    state: "QUEUED".to_owned(),
+                    position: Some(1),
+                    pr_number: 101,
+                    author: "alice".to_owned(),
+                    fifo_skips: 0,
+                    paths_summary: "1 (crates/kiln-cli/src/cockpit.rs)".to_owned(),
+                }],
+            }),
+            fairness: Some(FairnessSummaryRow {
+                total_attempt_slots: 4,
+                active_attempts: 2,
+                total_gpu_slots: 0,
+                active_gpu_slots: 0,
+                tenants: vec![
+                    FairnessTenantRow {
+                        tenant: "onixcomputer/onix-core".to_owned(),
+                        active_attempts: 0,
+                        max_active_attempts: 4,
+                        queued_work: 105,
+                        dominant_share_pct: 0,
+                    },
+                    FairnessTenantRow {
+                        tenant: "brittonr/kiln-fleet-sandbox".to_owned(),
+                        active_attempts: 2,
+                        max_active_attempts: 4,
+                        queued_work: 1,
+                        dominant_share_pct: 50,
+                    },
+                ],
+            }),
         };
         state.machine_drift.insert(
             "aspen-worker-00".to_owned(),
@@ -3534,17 +5704,10 @@ mod tests {
     #[test]
     fn screen_frame_fits_strict_viewport_bounds_across_all_views_and_sizes() {
         let mut state = rich_test_ui_state();
-        let views = [
-            CockpitView::Machines,
-            CockpitView::Claims,
-            CockpitView::Work,
-            CockpitView::Panes,
-            CockpitView::Egglog,
-        ];
-        let sizes = [(80u16, 24u16), (100, 30), (140, 40), (40, 12)];
+        let sizes = [(80u16, 24u16), (100, 30), (140, 40), (200, 55), (40, 12)];
 
         for (cols, rows) in sizes {
-            for view in views {
+            for view in TuiTab::ALL {
                 for show_help in [false, true] {
                     state.view = view;
                     state.show_help = show_help;
@@ -3585,7 +5748,7 @@ mod tests {
                         );
                         assert!(
                             row1.contains("[1]")
-                                && row1.contains("[5]")
+                                && row1.contains("[8]")
                                 && row1
                                     .contains(&format!("Active: {}", view.as_str().to_uppercase())),
                             "tabs missing at {cols}x{rows}: {row1:?}"
@@ -3609,7 +5772,7 @@ mod tests {
     #[test]
     fn screen_frame_strips_injected_ansi_and_preserves_filter_cursor_for_wide_input() {
         let mut state = rich_test_ui_state();
-        state.view = CockpitView::Panes;
+        state.view = TuiTab::Panes;
         state.snapshot.error = Some("bad\x1b[31merror\r\ninjected".to_owned());
         state.notice = Some("status\x1b]7501;spoof\x07line".to_owned());
         state.pane_preview = Some(
@@ -3644,22 +5807,90 @@ mod tests {
     }
 
     #[test]
-    fn handle_key_navigation_filter_help_and_clean_quit_transitions() {
+    fn handle_key_navigation_scrolling_cairn_slurm_merge_and_clean_quit() {
         let client = ureq::AgentBuilder::new().build();
         let mut state = rich_test_ui_state();
         let press = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
 
-        // Tab & BackTab cycle views cleanly.
+        // --server alias accepted alongside --url and all 8 views.
+        let parsed = parse_options(
+            [
+                "--server".to_owned(),
+                "http://127.0.0.1:8095/".to_owned(),
+                "--view".to_owned(),
+                "cairn".to_owned(),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            parsed,
+            Ok(ParseOutcome::Options(CockpitOptions {
+                url: Some("http://127.0.0.1:8095".to_owned()),
+                view: TuiTab::Cairn,
+                filter: String::new(),
+                once: false,
+                osc_enabled: true,
+            }))
+        );
+
+        // Tab & BackTab cycle views cleanly across all 8 tabs.
         assert!(matches!(
             handle_key(&client, &mut state, press(KeyCode::Tab)),
             LoopControl::Continue
         ));
-        assert_eq!(state.view, CockpitView::Claims);
+        assert_eq!(state.view, TuiTab::Claims);
         assert!(matches!(
             handle_key(&client, &mut state, press(KeyCode::BackTab)),
             LoopControl::Continue
         ));
-        assert_eq!(state.view, CockpitView::Machines);
+        assert_eq!(state.view, TuiTab::Machines);
+
+        // Work tab: PgDn / PgUp / G / g scroll cleanly and selection is per-tab.
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('3')));
+        assert_eq!(state.view, TuiTab::Work);
+        let _ = handle_key(&client, &mut state, press(KeyCode::PageDown));
+        assert_eq!(state.selected(), 10);
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('G')));
+        assert_eq!(state.selected(), 34);
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('g')));
+        assert_eq!(state.selected(), 0);
+        let _ = handle_key(&client, &mut state, press(KeyCode::PageDown));
+        assert_eq!(state.selected(), 10);
+        // Switching to Machines and back preserves Work cursor!
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('1')));
+        assert_eq!(state.selected(), 0);
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('3')));
+        assert_eq!(state.selected(), 10);
+
+        // Cairn tab: toggle Projects/Changes (v), cycle agent (a), partition (t), dry-run confirm (D).
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('5')));
+        assert_eq!(state.view, TuiTab::Cairn);
+        assert_eq!(state.cairn_submode, CairnSubMode::Projects);
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('v')));
+        assert_eq!(state.cairn_submode, CairnSubMode::Changes);
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('a')));
+        assert_eq!(state.cairn_agent_kind(), "claude");
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('t')));
+        assert_eq!(state.cairn_partition().as_deref(), Some("batch"));
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('D')));
+        assert!(matches!(
+            state.pending,
+            Some(PendingConfirm::SlurmLaunchCairnDag {
+                dry_run: true,
+                root_change_id: Some(_),
+                ..
+            })
+        ));
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('n')));
+        assert!(state.pending.is_none());
+
+        // Slurm (6), Merge (7), Egglog (8) reachable directly.
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('6')));
+        assert_eq!(state.view, TuiTab::Slurm);
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('7')));
+        assert_eq!(state.view, TuiTab::Merge);
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('8')));
+        assert_eq!(state.view, TuiTab::Egglog);
 
         // Help toggle with '?' and close with Esc when filter empty.
         assert!(!state.show_help);
@@ -3685,5 +5916,45 @@ mod tests {
             handle_key(&client, &mut state, press(KeyCode::Char('q'))),
             LoopControl::Quit
         ));
+    }
+
+    #[test]
+    fn enrich_claim_scopes_and_dry_run_dag_notice_handle_live_shapes() {
+        let raw_claims = r#"{
+            "claims": [
+                {
+                    "identity": "id-1",
+                    "scope": { "target": { "repository": "onixresearch/kiln" }, "path": { "path": "crates/kiln-cli" } },
+                    "fence": 1971
+                }
+            ]
+        }"#;
+        let mut rows = vec![ClaimRow {
+            identity: "id-1".to_owned(),
+            scope: "onixresearch/kiln".to_owned(),
+            holder: "antigravity@britton-desktop".to_owned(),
+            fence: 1971,
+            purpose: "audit".to_owned(),
+        }];
+        enrich_claim_scopes_from_json(&mut rows, raw_claims);
+        assert_eq!(rows[0].scope, "onixresearch/kiln crates/kiln-cli");
+
+        let dry_resp = serde_json::json!({
+            "wave_id": "wave-7",
+            "repository": "onixresearch/kiln",
+            "agent_kind": "omp",
+            "partition": "batch",
+            "dry_run": true,
+            "submitted_count": 0,
+            "skipped_count": 1,
+            "nodes": [
+                { "change_id": "c1", "stage": "ready" },
+                { "change_id": "c2", "stage": "ready" },
+                { "change_id": "c3", "stage": "archived", "skipped_reason": "archived" }
+            ]
+        });
+        let msg = format_slurm_cairn_dag_response(&dry_resp);
+        assert!(msg.contains("2 planned, 1 skipped"), "{msg}");
+        assert!(msg.contains("part=batch"), "{msg}");
     }
 }
