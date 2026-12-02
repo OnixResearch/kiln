@@ -12,7 +12,7 @@
     serde::Deserialize,
 )]
 pub enum AcpMode {
-    /// Full Kiln Factory control plane across all 117 Fleet RPCs.
+    /// Full Kiln Factory control plane across all 120 Fleet RPCs.
     #[default]
     #[serde(rename = "fleet-ops")]
     FleetOps,
@@ -58,7 +58,7 @@ impl AcpMode {
     pub const fn description(self) -> &'static str {
         match self {
             Self::FleetOps => {
-                "Full 117-RPC Kiln Factory steering (claims, work, merge train, machines, placement, Slurm, Cairn)."
+                "Full 120-RPC Kiln Factory steering (claims, work, merge train, machines, placement, Slurm, Cairn)."
             }
             Self::CairnDag => {
                 "Cairn change lifecycle inspection, auto-sync, validation, and Slurm DAG coding-agent waves."

@@ -3,7 +3,7 @@ use alloc::string::ToString;
 type Outcome = Result<(), alloc::string::String>;
 
 #[test]
-fn prompt_parser_routes_all_117_registered_rpcs() -> Outcome {
+fn prompt_parser_routes_all_120_registered_rpcs() -> Outcome {
     let cfg = super::super::AcpSessionConfig::initial();
     for spec in crate::rpc_registry::FLEET_RPC_REGISTRY {
         let tool = spec

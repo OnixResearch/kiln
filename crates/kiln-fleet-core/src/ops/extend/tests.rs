@@ -20,6 +20,7 @@ fn sample_claim(args: SampleClaimArgs<'_>) -> crate::types::CoreResult<crate::cl
     Ok(crate::claims::FleetClaim {
         identity,
         scope,
+        extra_scopes: alloc::vec::Vec::new(),
         holder: crate::claims::FleetAgent {
             tool: args.tool.to_string(),
             host: args.host.to_string(),
@@ -34,6 +35,11 @@ fn sample_claim(args: SampleClaimArgs<'_>) -> crate::types::CoreResult<crate::cl
         attempt: None,
         claim_mirror: crate::claims::MirrorStatus::Pending,
         release_mirror: crate::claims::MirrorStatus::Pending,
+        touched: alloc::vec::Vec::new(),
+        pinned: alloc::vec::Vec::new(),
+        carved_units: alloc::vec::Vec::new(),
+        renew_count: 0,
+        whole_reason: None,
     })
 }
 
@@ -239,29 +245,19 @@ fn sample_claim_set(
     now: u64,
 ) -> crate::types::CoreResult<alloc::vec::Vec<crate::claims::FleetClaim>> {
     let open = crate::claims::ClaimState::Open;
+    let released = crate::claims::ClaimState::Released {
+        at_ms: 9_000,
+        note: "done".to_string(),
+    };
+    let expired = crate::claims::ClaimState::Expired { at_ms: 9_500 };
     let codex = ("codex", "aspen3", "sess-1");
     Ok(alloc::vec![
         open_claim('b', codex, 12, 20_000, open.clone())?,
         open_claim('a', codex, 9, 15_000, open.clone())?,
         open_claim('c', ("omp", "aspen3", "sess-1"), 15, 25_000, open.clone())?,
         open_claim('d', codex, 16, now, open.clone())?,
-        open_claim(
-            'e',
-            codex,
-            17,
-            30_000,
-            crate::claims::ClaimState::Released {
-                at_ms: 9_000,
-                note: "done".to_string()
-            }
-        )?,
-        open_claim(
-            'f',
-            codex,
-            18,
-            30_000,
-            crate::claims::ClaimState::Expired { at_ms: 9_500 }
-        )?,
+        open_claim('e', codex, 17, 30_000, released)?,
+        open_claim('f', codex, 18, 30_000, expired)?,
         open_claim(
             '1',
             ("codex", "britton-desktop", "sess-1"),

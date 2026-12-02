@@ -31,6 +31,67 @@ pub fn decide(
             },
             context,
         ),
+        super::ClaimCommand::AcquireSet {
+            scopes,
+            holder,
+            purpose,
+            lease_ms,
+            attempt,
+            force_whole,
+            whole_reason,
+            pinned,
+            known_units,
+        } => super::batch::acquire_set(
+            registry,
+            super::batch::AcquireSetRequest {
+                scopes,
+                holder,
+                purpose,
+                lease_ms,
+                attempt,
+                force_whole,
+                whole_reason,
+                pinned,
+                known_units,
+            },
+            context,
+        ),
+        super::ClaimCommand::ReportTouched {
+            identity,
+            fence,
+            files,
+            pinned,
+        } => super::queue::report_touched(
+            registry,
+            &super::queue::TouchReport {
+                identity: &identity,
+                fence,
+                files: &files,
+                pinned: &pinned,
+            },
+            context.now_ms,
+        ),
+        other => decide_lifecycle(registry, other, context),
+    }
+}
+
+fn decide_lifecycle(
+    registry: &super::FleetClaimRegistry,
+    command: super::ClaimCommand,
+    context: &super::ClaimContext<'_>,
+) -> crate::types::CoreResult<super::Decided> {
+    match command {
+        super::ClaimCommand::RegisterWaiter {
+            claim_identity,
+            waiter,
+            requested_scope,
+        } => super::queue::register_waiter(
+            registry,
+            &claim_identity,
+            waiter,
+            requested_scope,
+            context.now_ms,
+        ),
         super::ClaimCommand::Renew {
             identity,
             fence,
@@ -67,48 +128,14 @@ pub fn decide(
             release,
             status,
         } => super::ops::mirror_observed(registry, &identity, release, status),
+        super::ClaimCommand::Acquire { .. }
+        | super::ClaimCommand::AcquireSet { .. }
+        | super::ClaimCommand::ReportTouched { .. } => Err(crate::support::refusal(
+            "fleet_claim_dispatch",
+            "command",
+            "command is handled by decide",
+        )),
     }
-}
-
-/// Articles still owed for claims whose mirror status is `Pending`.
-pub fn pending_mirror_effects(
-    registry: &super::FleetClaimRegistry,
-    coordinator: &str,
-) -> crate::types::CoreResult<alloc::vec::Vec<super::ClaimEffect>> {
-    let mut effects = alloc::vec::Vec::with_capacity(registry.claims.len() * 2);
-    for claim in registry.claims.values() {
-        if claim.claim_mirror == super::MirrorStatus::Pending {
-            effects.push(super::checks::claim_effect(claim, coordinator)?);
-        }
-        if claim.state != super::ClaimState::Open
-            && claim.release_mirror == super::MirrorStatus::Pending
-        {
-            effects.extend(super::checks::release_effect(claim, coordinator)?);
-        }
-    }
-    Ok(effects)
-}
-
-/// Deterministic claim identity over the scope subject, holder, grant time and fence.
-pub fn claim_identity(
-    scope: &crate::scope::FleetScope,
-    holder: &super::FleetAgent,
-    granted_ms: u64,
-    fence: u64,
-) -> crate::types::CoreResult<crate::types::ContentId> {
-    let mut bytes = alloc::vec::Vec::new();
-    crate::support::push_field(&mut bytes, super::FLEET_CLAIM_SCHEMA, "claim.identity")?;
-    crate::support::push_field(
-        &mut bytes,
-        &crate::scope::scope_subject(crate::scope::ClaimVerb::Claim, scope),
-        "claim.identity",
-    )?;
-    crate::support::push_field(&mut bytes, &holder.tool, "claim.identity")?;
-    crate::support::push_field(&mut bytes, &holder.host, "claim.identity")?;
-    crate::support::push_field(&mut bytes, &holder.session, "claim.identity")?;
-    bytes.extend_from_slice(&granted_ms.to_be_bytes());
-    bytes.extend_from_slice(&fence.to_be_bytes());
-    crate::support::content_identity(&bytes)
 }
 
 fn validate_acquisition(request: &Acquisition) -> crate::types::CoreResult<()> {
@@ -135,18 +162,20 @@ fn acquire(
 ) -> crate::types::CoreResult<super::Decided> {
     let now_ms = context.now_ms;
     validate_acquisition(&request)?;
-    if let Some(existing) = registry.live(now_ms).find(|claim| {
-        claim.holder == request.holder && crate::scope::contains_scope(&claim.scope, &request.scope)
-    }) {
+    if let Some(existing) = registry
+        .live(now_ms)
+        .find(|claim| claim.holder == request.holder && claim.covers_scope(&request.scope))
+    {
         return Ok((
             registry.clone(),
             super::ClaimOutcome::Existing(existing.clone()),
             alloc::vec::Vec::new(),
         ));
     }
-    if let Some(existing) = registry.live(now_ms).find(|claim| {
-        claim.holder == request.holder && crate::scope::overlaps(&claim.scope, &request.scope)
-    }) {
+    if let Some(existing) = registry
+        .live(now_ms)
+        .find(|claim| claim.holder == request.holder && claim.overlaps_scope(&request.scope))
+    {
         return Err(crate::support::refusal(
             "fleet_claim_overclaim",
             "scope",
@@ -157,7 +186,7 @@ fn acquire(
             ),
         ));
     }
-    if let Some(found) = find_conflict(registry, &request, context) {
+    if let Some(found) = super::checks::find_conflict(registry, &request, context) {
         return Ok((
             registry.clone(),
             super::ClaimOutcome::Conflict(found),
@@ -196,7 +225,7 @@ fn mint_acquired_claim(
             "claim lease overflows the clock",
         )
     })?;
-    let identity = claim_identity(&request.scope, &request.holder, now_ms, fence)?;
+    let identity = super::ops::claim_identity(&request.scope, &request.holder, now_ms, fence)?;
     if registry.claims.contains_key(&identity) {
         return Err(crate::support::refusal(
             "fleet_claim_identity",
@@ -207,6 +236,7 @@ fn mint_acquired_claim(
     let claim = super::FleetClaim {
         identity: identity.clone(),
         scope: request.scope,
+        extra_scopes: alloc::vec::Vec::new(),
         holder: request.holder,
         purpose: request.purpose,
         fence,
@@ -217,6 +247,11 @@ fn mint_acquired_claim(
         attempt: request.attempt,
         claim_mirror: super::MirrorStatus::Pending,
         release_mirror: super::MirrorStatus::Pending,
+        touched: alloc::vec::Vec::new(),
+        pinned: alloc::vec::Vec::new(),
+        carved_units: alloc::vec::Vec::new(),
+        renew_count: 0,
+        whole_reason: None,
     };
     let effect = super::checks::claim_effect(&claim, context.coordinator)?;
     let mut next = registry.clone();
@@ -227,42 +262,4 @@ fn mint_acquired_claim(
         super::ClaimOutcome::Granted(claim),
         alloc::vec![effect],
     ))
-}
-
-pub(super) fn find_conflict(
-    registry: &super::FleetClaimRegistry,
-    request: &Acquisition,
-    context: &super::ClaimContext<'_>,
-) -> Option<super::ClaimConflict> {
-    let now_ms = context.now_ms;
-    if let Some(claim) = registry.live(now_ms).find(|claim| {
-        claim.holder != request.holder && crate::scope::overlaps(&claim.scope, &request.scope)
-    }) {
-        return Some(super::ClaimConflict::Claim {
-            identity: claim.identity.clone(),
-            holder: claim.holder.label(),
-            scope: claim.scope.text(),
-        });
-    }
-    if let Some(active) = context.attempts.iter().find(|active| {
-        request.attempt.as_ref() != Some(&active.attempt)
-            && crate::scope::overlaps(&active.scope, &request.scope)
-    }) {
-        return Some(super::ClaimConflict::Attempt {
-            attempt: active.attempt.clone(),
-            scope: active.scope.text(),
-        });
-    }
-    context
-        .foreign
-        .iter()
-        .find(|foreign| {
-            now_ms.saturating_sub(foreign.date_unix_ms) <= super::FOREIGN_CLAIM_STALE_MS
-                && crate::scope::overlaps(&foreign.scope, &request.scope)
-        })
-        .map(|foreign| super::ClaimConflict::Foreign {
-            message_id: foreign.message_id.clone(),
-            author: foreign.author.clone(),
-            scope: foreign.scope.text(),
-        })
 }

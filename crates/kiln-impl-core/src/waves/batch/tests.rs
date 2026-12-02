@@ -191,6 +191,7 @@ fn find_claim_overlap_checks_live_unexpired_claims() {
         identity: crate::types::ContentId::from_blake3_hex("d".repeat(64))
             .unwrap_or_else(|_| unreachable!()),
         scope: claim_scope,
+        extra_scopes: alloc::vec::Vec::new(),
         holder: crate::fleet_claim_types::FleetAgent {
             tool: "codex".into(),
             host: "aspen3".into(),
@@ -205,6 +206,11 @@ fn find_claim_overlap_checks_live_unexpired_claims() {
         attempt: None,
         claim_mirror: crate::fleet_claim_types::MirrorStatus::Posted { message_id: None },
         release_mirror: crate::fleet_claim_types::MirrorStatus::Pending,
+        touched: alloc::vec::Vec::new(),
+        pinned: alloc::vec::Vec::new(),
+        carved_units: alloc::vec::Vec::new(),
+        renew_count: 0,
+        whole_reason: None,
     };
     let overlapping = crate::fleet_scope::parse_scope_text("onixresearch/kiln .")
         .unwrap_or_else(|_| unreachable!());

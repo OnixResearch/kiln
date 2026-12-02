@@ -4,7 +4,7 @@ fn registry_validates_cleanly() {
         super::super::check::validate_rpc_registry(super::super::model::FLEET_RPC_REGISTRY),
         Ok(())
     );
-    assert_eq!(super::super::model::FLEET_RPC_REGISTRY.len(), 117);
+    assert_eq!(super::super::model::FLEET_RPC_REGISTRY.len(), 120);
     assert_eq!(
         super::super::model::FLEET_RPC_REGISTRY.len(),
         crate::routes::FleetRpcId::COUNT
@@ -32,6 +32,13 @@ fn lookup_rpc_matches_core_and_work_routes() {
             "fleet.finalizers.force_clear",
         ),
         (post, "/v1/claims/abc/widen", "fleet.claims.widen"),
+        (post, "/v1/claims/abc/touched", "fleet.claims.touched"),
+        (get, "/v1/claims/units", "fleet.claims.units"),
+        (
+            post,
+            "/v1/claims/release-session",
+            "fleet.claims.release_session",
+        ),
         (
             post,
             "/v1/claims/renew-session",

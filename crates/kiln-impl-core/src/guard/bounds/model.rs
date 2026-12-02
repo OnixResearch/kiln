@@ -71,6 +71,12 @@ impl FleetScope {
         matches!(self.target, FleetTarget::Machine(_)) && self.path == ScopePath::Whole
     }
 
+    /// True when this scope covers an entire repository (`<owner>/<repo> .`).
+    #[must_use]
+    pub fn is_whole_repo(&self) -> bool {
+        matches!(self.target, FleetTarget::Repository(_)) && self.path == ScopePath::Whole
+    }
+
     /// Revalidate a scope that may have arrived through serde: it must be the
     /// exact normalized form [`super::parse_scope`] produces.
     ///

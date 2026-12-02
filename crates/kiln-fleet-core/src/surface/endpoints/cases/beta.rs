@@ -68,9 +68,33 @@ fn multi_user_work_watch_and_claims_query_kinds() {
         super::super::codes::FleetRpcId::PresenceHeartbeat,
         super::super::codes::FleetRpcId::FairnessStatus,
         super::super::codes::FleetRpcId::ClaimsRenewSession,
+        super::super::codes::FleetRpcId::ClaimsTouched,
+        super::super::codes::FleetRpcId::ClaimsReleaseSession,
     ] {
         assert_eq!(route.query_kind(), super::super::forms::QueryKind::None);
     }
+    assert_eq!(
+        super::super::codes::FleetRpcId::ClaimsUnits.query_kind(),
+        super::super::forms::QueryKind::ClaimsUnits
+    );
+    assert_eq!(
+        super::super::forms::QueryKind::ClaimsUnits.allowed_keys(),
+        &["repo", "repository"]
+    );
+    assert_eq!(
+        super::super::codes::FleetRpcId::ClaimsTouched.id_param_kind(),
+        super::super::forms::IdParamKind::HexIdentity
+    );
+    let hex = "0123456789abcdef".repeat(4);
+    assert!(
+        super::super::codes::FleetRpcId::ClaimsTouched
+            .validate_path_params(&alloc::format!("/v1/claims/{hex}/touched"))
+    );
+    assert!(super::super::codes::FleetRpcId::ClaimsUnits.validate_path_params("/v1/claims/units"));
+    assert!(
+        super::super::codes::FleetRpcId::ClaimsReleaseSession
+            .validate_path_params("/v1/claims/release-session")
+    );
     assert_eq!(
         super::super::codes::FleetRpcId::ClaimsRenewSession.id_param_kind(),
         super::super::forms::IdParamKind::None

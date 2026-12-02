@@ -78,6 +78,8 @@ pub enum QueryKind {
     Version,
     /// Optional `include`.
     ClaimsList,
+    /// Optional `repo`, `repository`.
+    ClaimsUnits,
     /// Optional `repo`, `owner`, `tenant`, `mine`.
     WorkList,
     /// Optional `lines`.
@@ -109,6 +111,7 @@ impl QueryKind {
             Self::Watch => &["since", "format", "wait_ms", "repo"],
             Self::Version => &["after", "wait_ms"],
             Self::ClaimsList => &["include"],
+            Self::ClaimsUnits => &["repo", "repository"],
             Self::WorkList => &["repo", "owner", "tenant", "mine"],
             Self::AttemptPane => &["lines"],
             Self::WindowCapture => &["lines", "format", "source", "connection"],

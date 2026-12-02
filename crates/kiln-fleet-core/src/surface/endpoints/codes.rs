@@ -31,6 +31,9 @@ pub enum FleetRpcId {
     ClaimsWiden,
     ClaimsNarrow,
     ClaimsRenewSession,
+    ClaimsTouched,
+    ClaimsUnits,
+    ClaimsReleaseSession,
     WorkList,
     WorkAdmit,
     WorkPriority,
@@ -122,7 +125,7 @@ pub enum FleetRpcId {
 
 impl FleetRpcId {
     /// Total number of registered Fleet `/v1/*` RPC routes.
-    pub const COUNT: usize = 117;
+    pub const COUNT: usize = 120;
 
     /// Canonical ordered list of every [`FleetRpcId`] variant.
     pub const ALL: [Self; Self::COUNT] = [
@@ -156,6 +159,9 @@ impl FleetRpcId {
         Self::ClaimsWiden,
         Self::ClaimsNarrow,
         Self::ClaimsRenewSession,
+        Self::ClaimsTouched,
+        Self::ClaimsUnits,
+        Self::ClaimsReleaseSession,
         Self::WorkList,
         Self::WorkAdmit,
         Self::WorkPriority,

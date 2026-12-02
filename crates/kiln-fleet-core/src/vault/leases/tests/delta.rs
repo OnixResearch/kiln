@@ -5,13 +5,14 @@ fn widen_to_whole(
     claim: &super::super::FleetClaim,
     ctx: &super::super::ClaimContext<'_>,
 ) -> (super::super::FleetClaimRegistry, super::super::ClaimOutcome) {
+    let whole = super::scope("OnixResearch/kiln .");
     let (next, outcome, _) = super::super::decide(
         reg,
         super::super::ClaimCommand::Widen {
             identity: claim.identity.clone(),
             fence: claim.fence,
-            new_scope: super::scope("OnixResearch/kiln ."),
-            lease_ms: super::super::DEFAULT_CLAIM_LEASE_MS,
+            lease_ms: super::super::default_lease_for(&whole),
+            new_scope: whole,
         },
         ctx,
     )

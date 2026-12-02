@@ -94,6 +94,9 @@ pub mod swarm {
 pub mod tokens {
     pub use crate::guard::keys::*;
 }
+pub mod units {
+    pub use crate::vault::slices::*;
+}
 pub mod watch {
     pub use crate::flow::stream::*;
 }
@@ -112,6 +115,7 @@ pub use prompt::*;
 pub use scope::*;
 pub use session::*;
 pub use swarm::*;
+pub use units::*;
 
 #[cfg(test)]
 pub(crate) mod inventory {

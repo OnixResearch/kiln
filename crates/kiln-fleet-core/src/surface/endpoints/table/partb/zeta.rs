@@ -228,3 +228,44 @@ pub(super) const HC_CONNECTIONS_REMOVE: crate::rpc_registry::FleetRpcSpec =
         web_proxy: crate::rpc_registry::WebProxyPolicy::ExactPath,
         authority_route: "POST /v1/hc/connections/remove",
     };
+
+pub(super) const CLAIMS_TOUCHED_TAG: u8 =
+    super::super::super::codes::FleetRpcId::ClaimsTouched as u8;
+pub(super) const CLAIMS_TOUCHED: crate::rpc_registry::FleetRpcSpec =
+    crate::rpc_registry::FleetRpcSpec {
+        id: "fleet.claims.touched",
+        method: crate::rpc_registry::HttpMethod::Post,
+        path: "/v1/claims/{id}/touched",
+        access: crate::rpc_registry::AccessTier::PeerWrite,
+        cli_command: Some("touched"),
+        mcp_tool: Some("kiln_touched"),
+        web_proxy: crate::rpc_registry::WebProxyPolicy::Parameterized,
+        authority_route: "POST /v1/claims/{id}/touched",
+    };
+
+pub(super) const CLAIMS_UNITS_TAG: u8 = super::super::super::codes::FleetRpcId::ClaimsUnits as u8;
+pub(super) const CLAIMS_UNITS: crate::rpc_registry::FleetRpcSpec =
+    crate::rpc_registry::FleetRpcSpec {
+        id: "fleet.claims.units",
+        method: crate::rpc_registry::HttpMethod::Get,
+        path: "/v1/claims/units",
+        access: crate::rpc_registry::AccessTier::PublicRead,
+        cli_command: None,
+        mcp_tool: Some("kiln_claim_units"),
+        web_proxy: crate::rpc_registry::WebProxyPolicy::ExactPath,
+        authority_route: "GET /v1/claims/units",
+    };
+
+pub(super) const CLAIMS_RELEASE_SESSION_TAG: u8 =
+    super::super::super::codes::FleetRpcId::ClaimsReleaseSession as u8;
+pub(super) const CLAIMS_RELEASE_SESSION: crate::rpc_registry::FleetRpcSpec =
+    crate::rpc_registry::FleetRpcSpec {
+        id: "fleet.claims.release_session",
+        method: crate::rpc_registry::HttpMethod::Post,
+        path: "/v1/claims/release-session",
+        access: crate::rpc_registry::AccessTier::PeerWrite,
+        cli_command: None,
+        mcp_tool: Some("kiln_release_session"),
+        web_proxy: crate::rpc_registry::WebProxyPolicy::ExactPath,
+        authority_route: "POST /v1/claims/release-session",
+    };

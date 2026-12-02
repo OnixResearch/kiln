@@ -1,3 +1,44 @@
+/// Deterministic claim identity over the scope subject, holder, grant time and fence.
+pub fn claim_identity(
+    scope: &crate::scope::FleetScope,
+    holder: &super::FleetAgent,
+    granted_ms: u64,
+    fence: u64,
+) -> crate::types::CoreResult<crate::types::ContentId> {
+    let mut bytes = alloc::vec::Vec::new();
+    crate::support::push_field(&mut bytes, super::FLEET_CLAIM_SCHEMA, "claim.identity")?;
+    crate::support::push_field(
+        &mut bytes,
+        &crate::scope::scope_subject(crate::scope::ClaimVerb::Claim, scope),
+        "claim.identity",
+    )?;
+    crate::support::push_field(&mut bytes, &holder.tool, "claim.identity")?;
+    crate::support::push_field(&mut bytes, &holder.host, "claim.identity")?;
+    crate::support::push_field(&mut bytes, &holder.session, "claim.identity")?;
+    bytes.extend_from_slice(&granted_ms.to_be_bytes());
+    bytes.extend_from_slice(&fence.to_be_bytes());
+    crate::support::content_identity(&bytes)
+}
+
+/// Articles still owed for claims whose mirror status is `Pending`.
+pub fn pending_mirror_effects(
+    registry: &super::FleetClaimRegistry,
+    coordinator: &str,
+) -> crate::types::CoreResult<alloc::vec::Vec<super::ClaimEffect>> {
+    let mut effects = alloc::vec::Vec::with_capacity(registry.claims.len() * 2);
+    for claim in registry.claims.values() {
+        if claim.claim_mirror == super::MirrorStatus::Pending {
+            effects.push(super::checks::claim_effect(claim, coordinator)?);
+        }
+        if claim.state != super::ClaimState::Open
+            && claim.release_mirror == super::MirrorStatus::Pending
+        {
+            effects.extend(super::checks::release_effect(claim, coordinator)?);
+        }
+    }
+    Ok(effects)
+}
+
 pub(super) fn renew(
     registry: &super::FleetClaimRegistry,
     identity: &crate::types::ContentId,
@@ -6,10 +47,20 @@ pub(super) fn renew(
     now_ms: u64,
 ) -> crate::types::CoreResult<super::Decided> {
     let claim = super::checks::current_claim(registry, identity, fence)?;
-    super::checks::admit_lease_for(&claim.scope, lease_ms)?;
     if claim.expires_ms <= now_ms {
         return Err(super::checks::stale("claim lease has already expired"));
     }
+    if super::queue::has_blocking_waiter(registry, claim) {
+        return Err(crate::support::refusal(
+            "fleet_claim_waiter_blocked",
+            "waiters",
+            "a waiter is queued on an untouched scope of this claim; narrow or release first",
+        ));
+    }
+    if claim.scope.is_whole_repo() {
+        return super::queue::extend::renew_whole(registry, claim, lease_ms, now_ms);
+    }
+    super::checks::admit_lease_for(&claim.scope, lease_ms)?;
     let mut renewed = claim.clone();
     renewed.expires_ms = now_ms.checked_add(lease_ms).ok_or_else(|| {
         crate::support::refusal(
@@ -18,6 +69,7 @@ pub(super) fn renew(
             "claim lease overflows the clock",
         )
     })?;
+    renewed.renew_count = renewed.renew_count.saturating_add(1);
     let mut next = registry.clone();
     next.claims.insert(identity.clone(), renewed.clone());
     Ok((
@@ -53,6 +105,8 @@ pub(super) fn release(
         .collect();
     let mut next = registry.clone();
     next.claims.insert(identity.clone(), released.clone());
+    next.waiters
+        .retain(|waiter| waiter.claim_identity != *identity);
     Ok((next, super::ClaimOutcome::Released(released), effects))
 }
 
@@ -74,6 +128,7 @@ pub(super) fn sweep(
             swept.push(claim.identity.clone());
         }
     }
+    effects.extend(super::queue::sweep_waiters(&mut next, context.now_ms));
     Ok((next, super::ClaimOutcome::Swept(swept), effects))
 }
 

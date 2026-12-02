@@ -1,16 +1,20 @@
 //! Fenced, leased fleet claims with Kiln as the only grantor.
 
+mod batch;
 mod checks;
 mod engine;
 mod ops;
+mod queue;
 mod resize;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{claim_identity, decide, pending_mirror_effects};
+pub use engine::decide;
 pub use kiln_impl_core::fleet_claim_types::{
-    ClaimConflict, ClaimState, FleetAgent, FleetClaim, MAX_AGENT_FIELD_BYTES, MirrorStatus,
+    ClaimConflict, ClaimState, ClaimWaiter, FleetAgent, FleetClaim, MAX_AGENT_FIELD_BYTES,
+    MirrorStatus, OpenNeighborView, TeachingConflict,
 };
+pub use ops::{claim_identity, pending_mirror_effects};
 
 pub const FLEET_CLAIM_SCHEMA: &str = "kiln.fleet-claim.v1";
 pub const MS_PER_MINUTE: u64 = 60 * 1_000;
@@ -19,6 +23,22 @@ pub const MIN_CLAIM_LEASE_MS: u64 = MS_PER_MINUTE;
 pub const MAX_CLAIM_LEASE_MS: u64 = 4 * 60 * MS_PER_MINUTE;
 /// Whole-machine (`<machine> system`) deploy locks are capped at 30 minutes.
 pub const MAX_WHOLE_MACHINE_LEASE_MS: u64 = 30 * MS_PER_MINUTE;
+/// Whole-repository (`<owner>/<repo> .`) claims are capped at 20 minutes.
+pub const MAX_WHOLE_REPO_LEASE_MS: u64 = 20 * MS_PER_MINUTE;
+/// Maximum renewals permitted for a whole-repository claim.
+pub const MAX_WHOLE_REPO_RENEWALS: u32 = 1;
+/// Minimum distinct touched units required to renew a whole-repository claim without auto-narrowing.
+pub const MIN_TOUCHED_UNITS_FOR_WHOLE_RENEW: usize = 3;
+/// Grace period before a registered waiter triggers an automatic carve on a whole-repository claim.
+pub const AUTO_CARVE_GRACE_MS: u64 = 5 * MS_PER_MINUTE;
+/// Maximum scopes (primary plus `extra_scopes`) under one atomic claim set.
+pub const MAX_SCOPES_PER_CLAIM: usize = 32;
+/// Maximum observed touched paths retained on one claim.
+pub const MAX_TOUCHED_PATHS_PER_CLAIM: usize = 256;
+/// Maximum byte length of a whole-repository claim justification.
+pub const MAX_WHOLE_REASON_BYTES: usize = 256;
+/// Maximum queued waiters stored across the registry.
+pub const MAX_CLAIM_WAITERS: usize = 256;
 pub const MAX_OPEN_FLEET_CLAIMS: usize = 256;
 /// Maximum simultaneous live claims one agent session may hold.
 pub const MAX_OPEN_CLAIMS_PER_HOLDER: usize = 6;
@@ -42,6 +62,8 @@ pub const DEFAULT_RELEASE_REASON: &str = "released";
 pub fn max_lease_for(scope: &crate::scope::FleetScope) -> u64 {
     if scope.is_whole_machine() {
         MAX_WHOLE_MACHINE_LEASE_MS
+    } else if scope.is_whole_repo() {
+        MAX_WHOLE_REPO_LEASE_MS
     } else {
         MAX_CLAIM_LEASE_MS
     }
@@ -58,6 +80,11 @@ pub fn default_lease_for(scope: &crate::scope::FleetScope) -> u64 {
 pub struct FleetClaimRegistry {
     pub claims: alloc::collections::BTreeMap<crate::types::ContentId, FleetClaim>,
     pub next_fence: u64,
+    #[serde(
+        default = "crate::support::vec",
+        skip_serializing_if = "alloc::vec::Vec::is_empty"
+    )]
+    pub waiters: alloc::vec::Vec<ClaimWaiter>,
 }
 
 impl Default for FleetClaimRegistry {
@@ -65,6 +92,7 @@ impl Default for FleetClaimRegistry {
         Self {
             claims: alloc::collections::BTreeMap::new(),
             next_fence: FIRST_FLEET_FENCE,
+            waiters: alloc::vec::Vec::new(),
         }
     }
 }
@@ -75,6 +103,22 @@ impl FleetClaimRegistry {
         self.claims
             .values()
             .filter(move |claim| claim.is_live(now_ms))
+    }
+
+    /// Number of live whole-repository (`.`) claims open at `now_ms`.
+    #[must_use]
+    pub fn whole_open_count(&self, now_ms: u64) -> u64 {
+        self.live(now_ms)
+            .filter(|claim| claim.scope.is_whole_repo())
+            .fold(0u64, |acc, _| acc.saturating_add(1))
+    }
+
+    /// Total number of currently registered claim waiters.
+    #[must_use]
+    pub fn waiter_count(&self) -> u64 {
+        self.waiters
+            .iter()
+            .fold(0u64, |acc, _| acc.saturating_add(1))
     }
 }
 
@@ -87,6 +131,33 @@ pub enum ClaimCommand {
         purpose: alloc::string::String,
         lease_ms: u64,
         attempt: Option<crate::types::ContentId>,
+    },
+    AcquireSet {
+        scopes: alloc::vec::Vec<crate::scope::FleetScope>,
+        holder: FleetAgent,
+        purpose: alloc::string::String,
+        lease_ms: u64,
+        attempt: Option<crate::types::ContentId>,
+        #[serde(default = "crate::support::false_flag")]
+        force_whole: bool,
+        #[serde(default = "crate::support::none")]
+        whole_reason: Option<alloc::string::String>,
+        #[serde(default = "crate::support::vec")]
+        pinned: alloc::vec::Vec<alloc::string::String>,
+        #[serde(default = "crate::support::vec")]
+        known_units: alloc::vec::Vec<alloc::string::String>,
+    },
+    ReportTouched {
+        identity: crate::types::ContentId,
+        fence: u64,
+        files: alloc::vec::Vec<alloc::string::String>,
+        #[serde(default = "crate::support::vec")]
+        pinned: alloc::vec::Vec<alloc::string::String>,
+    },
+    RegisterWaiter {
+        claim_identity: crate::types::ContentId,
+        waiter: FleetAgent,
+        requested_scope: crate::scope::FleetScope,
     },
     Renew {
         identity: crate::types::ContentId,
@@ -148,6 +219,8 @@ pub enum ClaimOutcome {
     Released(FleetClaim),
     Widened(FleetClaim),
     Narrowed(FleetClaim),
+    Touched(FleetClaim),
+    WaiterRegistered(ClaimWaiter),
     Swept(alloc::vec::Vec<crate::types::ContentId>),
     Recorded,
     Conflict(ClaimConflict),
@@ -166,6 +239,19 @@ pub enum ClaimEffect {
         subject: alloc::string::String,
         references: Option<alloc::string::String>,
         body: alloc::string::String,
+    },
+    CarveNotice {
+        claim_identity: crate::types::ContentId,
+        holder: FleetAgent,
+        carved_units: alloc::vec::Vec<alloc::string::String>,
+        requester: FleetAgent,
+    },
+    WaiterPing {
+        claim_identity: crate::types::ContentId,
+        holder: FleetAgent,
+        waiter: FleetAgent,
+        requested_scope: crate::scope::FleetScope,
+        auto_carve_at_ms: u64,
     },
 }
 

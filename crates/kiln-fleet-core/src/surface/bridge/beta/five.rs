@@ -84,7 +84,7 @@ fn parse_call_command(tail: &str) -> super::four::AcpPromptAction {
     invoke_known_tool(
         tool,
         raw_args,
-        alloc::format!("unknown Kiln RPC tool `{tool}` (use `/tools` to list all 117)"),
+        alloc::format!("unknown Kiln RPC tool `{tool}` (use `/tools` to list all 120)"),
     )
 }
 

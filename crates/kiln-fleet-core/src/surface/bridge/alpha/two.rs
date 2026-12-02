@@ -125,12 +125,12 @@ pub struct AcpAvailableCommand {
 const SLASH_COMMAND_SPECS: &[(&str, &str, Option<&str>)] = &[
     (
         "call",
-        "Invoke any of Kiln's 117 registered Fleet RPC tools directly by MCP tool name.",
+        "Invoke any of Kiln's 120 registered Fleet RPC tools directly by MCP tool name.",
         Some("<kiln_tool_name> [json_arguments]"),
     ),
     (
         "tools",
-        "List registered Kiln RPC tools (all 117), optionally filtered by substring.",
+        "List registered Kiln RPC tools (all 120), optionally filtered by substring.",
         Some("[filter]"),
     ),
     (

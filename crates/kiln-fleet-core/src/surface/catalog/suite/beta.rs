@@ -18,6 +18,9 @@ fn lookup_mcp_tool_resolves_registered_tools() {
         ("kiln_scale_plan", "fleet.compute.scale_plan"),
         ("kiln_scale_apply", "fleet.compute.scale_apply"),
         ("kiln_renew_session", "fleet.claims.renew_session"),
+        ("kiln_touched", "fleet.claims.touched"),
+        ("kiln_claim_units", "fleet.claims.units"),
+        ("kiln_release_session", "fleet.claims.release_session"),
     ] {
         assert_eq!(
             super::super::resolve::lookup_mcp_tool(tool).map(|spec| spec.id),
@@ -152,6 +155,9 @@ fn web_proxy_admission_admits_cairn_windows_slurm_and_rejects_denied() {
         (post, "/v1/presence"),
         (get, "/v1/fairness"),
         (post, "/v1/claims/renew-session"),
+        (post, "/v1/claims/abc/touched"),
+        (get, "/v1/claims/units"),
+        (post, "/v1/claims/release-session"),
         (get, "/v1/slurm/status"),
         (post, "/v1/slurm/submit"),
         (get, "/v1/slurm/jobs/job-42"),

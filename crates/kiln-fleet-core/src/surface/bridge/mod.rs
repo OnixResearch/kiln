@@ -3,7 +3,7 @@
 //! Models both sides of ACP (JSON-RPC 2.0, `protocolVersion: 1`) without I/O,
 //! clocks, or processes:
 //! - [`AcpServerMachine`]: Kiln acting as an ACP Agent exposing 100% of
-//!   [`crate::rpc_registry::FLEET_RPC_REGISTRY`] (`117/117` RPCs), modes,
+//!   [`crate::rpc_registry::FLEET_RPC_REGISTRY`] (`120/120` RPCs), modes,
 //!   config options, permission gating, and session history replay.
 //! - [`AcpClientMachine`]: Kiln acting as an ACP Client driving external
 //!   ACP-speaking coding agents (`omp`, `claude`, `codex`, `agy`) with

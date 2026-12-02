@@ -31,7 +31,7 @@ fn replace_claim(
         )
     })?;
     let new_identity =
-        super::engine::claim_identity(&input.new_scope, &input.old.holder, now_ms, new_fence)?;
+        super::ops::claim_identity(&input.new_scope, &input.old.holder, now_ms, new_fence)?;
     if registry.claims.contains_key(&new_identity) {
         return Err(crate::support::refusal(
             "fleet_claim_identity",
@@ -51,9 +51,15 @@ fn replace_claim(
     };
     retired.release_mirror = super::MirrorStatus::Pending;
 
+    let whole_reason = if input.new_scope.is_whole_repo() {
+        input.old.whole_reason.clone()
+    } else {
+        None
+    };
     let replacement = super::FleetClaim {
         identity: new_identity.clone(),
         scope: input.new_scope,
+        extra_scopes: alloc::vec::Vec::new(),
         holder: input.old.holder.clone(),
         purpose: input.old.purpose.clone(),
         fence: new_fence,
@@ -64,6 +70,11 @@ fn replace_claim(
         attempt: None,
         claim_mirror: super::MirrorStatus::Pending,
         release_mirror: super::MirrorStatus::Pending,
+        touched: input.old.touched.clone(),
+        pinned: input.old.pinned.clone(),
+        carved_units: alloc::vec::Vec::new(),
+        renew_count: input.old.renew_count,
+        whole_reason,
     };
 
     let mut effects = alloc::vec::Vec::with_capacity(2);
@@ -124,7 +135,7 @@ pub(super) fn widen(
         lease_ms: req.lease_ms,
         attempt: None,
     };
-    if let Some(found) = super::engine::find_conflict(registry, &probe, context) {
+    if let Some(found) = super::checks::find_conflict(registry, &probe, context) {
         return Ok((
             registry.clone(),
             super::ClaimOutcome::Conflict(found),
@@ -134,7 +145,7 @@ pub(super) fn widen(
     if let Some(sibling) = registry.live(now_ms).find(|claim| {
         claim.identity != *req.identity
             && claim.holder == old.holder
-            && crate::scope::overlaps(&claim.scope, &req.new_scope)
+            && claim.overlaps_scope(&req.new_scope)
     }) {
         return Err(crate::support::refusal(
             "fleet_claim_overclaim",

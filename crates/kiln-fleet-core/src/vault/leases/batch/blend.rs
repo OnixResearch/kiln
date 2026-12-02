@@ -1,0 +1,152 @@
+//! Idempotent same-session widening under an existing fence.
+
+pub(super) fn widen_existing(
+    registry: &super::super::FleetClaimRegistry,
+    existing: &super::super::FleetClaim,
+    req: &super::AcquireSetRequest,
+    norm: super::NormalizedSet,
+    context: &super::super::ClaimContext<'_>,
+) -> crate::types::CoreResult<super::super::Decided> {
+    let added_scopes: alloc::vec::Vec<crate::scope::FleetScope> = norm
+        .scopes
+        .into_iter()
+        .filter(|scope| !existing.covers_scope(scope))
+        .collect();
+    let added_pinned: alloc::vec::Vec<alloc::string::String> = norm
+        .pinned
+        .into_iter()
+        .filter(|unit| !existing.pinned.contains(unit))
+        .collect();
+
+    if added_scopes.is_empty() && added_pinned.is_empty() {
+        return Ok((
+            registry.clone(),
+            super::super::ClaimOutcome::Existing(existing.clone()),
+            alloc::vec::Vec::new(),
+        ));
+    }
+
+    let carves =
+        match super::trim::resolve_conflicts(registry, &added_scopes, &req.holder, None, context) {
+            super::trim::ConflictCheck::Conflict(found) => {
+                return Ok((
+                    registry.clone(),
+                    super::super::ClaimOutcome::Conflict(found),
+                    alloc::vec::Vec::new(),
+                ));
+            }
+            super::trim::ConflictCheck::Ready(carves) => carves,
+        };
+
+    if let Some(sibling) = registry.live(context.now_ms).find(|claim| {
+        claim.identity != existing.identity
+            && claim.holder == req.holder
+            && added_scopes.iter().any(|scope| claim.overlaps_scope(scope))
+    }) {
+        return Err(crate::support::refusal(
+            "fleet_claim_overclaim",
+            "scopes",
+            &alloc::format!(
+                "widened scope overlaps holder's sibling claim {} (fence {})",
+                sibling.scope.text(),
+                sibling.fence
+            ),
+        ));
+    }
+
+    let delta = MergeDelta {
+        added_scopes,
+        added_pinned,
+        whole_reason: norm.whole_reason,
+    };
+    let updated = merge_into_existing(registry, existing, delta, context.now_ms)?;
+    let mut next = registry.clone();
+    let effects = super::trim::apply_carves(&mut next, carves, &req.holder);
+    next.claims
+        .insert(updated.identity.clone(), updated.clone());
+    Ok((next, super::super::ClaimOutcome::Widened(updated), effects))
+}
+
+struct MergeDelta {
+    added_scopes: alloc::vec::Vec<crate::scope::FleetScope>,
+    added_pinned: alloc::vec::Vec<alloc::string::String>,
+    whole_reason: Option<alloc::string::String>,
+}
+
+fn merge_into_existing(
+    registry: &super::super::FleetClaimRegistry,
+    existing: &super::super::FleetClaim,
+    delta: MergeDelta,
+    now_ms: u64,
+) -> crate::types::CoreResult<super::super::FleetClaim> {
+    let mut updated = existing.clone();
+    if let Some(whole) = delta
+        .added_scopes
+        .iter()
+        .find(|scope| scope.is_whole())
+        .cloned()
+    {
+        super::super::checks::admit_holder_bounds(
+            registry,
+            &existing.holder,
+            &whole,
+            Some(&existing.identity),
+            now_ms,
+        )?;
+        let cap = now_ms.saturating_add(super::super::max_lease_for(&whole));
+        updated.expires_ms = updated.expires_ms.min(cap);
+        updated.scope = whole;
+        updated.extra_scopes.clear();
+        updated.carved_units.clear();
+        if delta.whole_reason.is_some() {
+            updated.whole_reason = delta.whole_reason;
+        }
+    } else {
+        append_narrow_scopes(&mut updated, delta.added_scopes)?;
+    }
+    append_pinned(&mut updated, delta.added_pinned)?;
+    Ok(updated)
+}
+
+fn append_narrow_scopes(
+    updated: &mut super::super::FleetClaim,
+    added_scopes: alloc::vec::Vec<crate::scope::FleetScope>,
+) -> crate::types::CoreResult<()> {
+    for scope in added_scopes {
+        if let crate::scope::ScopePath::Path(path) = &scope.path {
+            updated
+                .carved_units
+                .retain(|unit| !super::super::checks::path_contains(unit, path));
+        }
+        if !updated.covers_scope(&scope) {
+            updated.extra_scopes.push(scope);
+        }
+    }
+    if 1 + updated.extra_scopes.len() > super::super::MAX_SCOPES_PER_CLAIM {
+        return Err(crate::support::refusal(
+            "fleet_claim_scopes",
+            "scopes",
+            "widened claim exceeds maximum scopes per claim",
+        ));
+    }
+    Ok(())
+}
+
+fn append_pinned(
+    updated: &mut super::super::FleetClaim,
+    added_pinned: alloc::vec::Vec<alloc::string::String>,
+) -> crate::types::CoreResult<()> {
+    for unit in added_pinned {
+        if !updated.pinned.contains(&unit) {
+            updated.pinned.push(unit);
+        }
+    }
+    if updated.pinned.len() > super::super::MAX_SCOPES_PER_CLAIM {
+        return Err(crate::support::refusal(
+            "fleet_claim_pinned_limit",
+            "pinned",
+            "pinned units exceed maximum scope bound",
+        ));
+    }
+    Ok(())
+}

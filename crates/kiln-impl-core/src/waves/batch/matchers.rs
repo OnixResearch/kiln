@@ -33,7 +33,7 @@ pub fn find_claim_overlap(
 ) -> Option<crate::fleet_claim_types::ClaimConflict> {
     claims
         .iter()
-        .find(|claim| claim.is_live(now_ms) && crate::fleet_scope::overlaps(&claim.scope, scope))
+        .find(|claim| claim.is_live(now_ms) && claim.overlaps_scope(scope))
         .map(|claim| crate::fleet_claim_types::ClaimConflict::Claim {
             identity: claim.identity.clone(),
             holder: claim.holder.label(),
