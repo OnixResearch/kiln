@@ -12,6 +12,7 @@ extern crate alloc;
 pub mod acp;
 pub mod admission;
 pub mod autoscaler;
+pub mod cairn_dag;
 pub mod claims;
 pub mod decision;
 pub mod drift;

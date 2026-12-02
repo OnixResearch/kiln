@@ -1147,9 +1147,12 @@ pub fn launch_slurm_cairn_dag(
         });
     }
     if !req.dry_run
-        && ordered
-            .iter()
-            .all(|change| change.task_total > 0 && change.task_done >= change.task_total)
+        && ordered.iter().all(|change| {
+            kiln_fleet_core::cairn_dag::cairn_change_tasks_complete(
+                change.task_done,
+                change.task_total,
+            )
+        })
     {
         return Err(CairnDagError::InvalidInput {
             code: "cairn_dag_no_launchable_changes",
@@ -1188,7 +1191,10 @@ pub fn launch_slurm_cairn_dag(
             }
         }
 
-        if change.task_total > 0 && change.task_done >= change.task_total {
+        if kiln_fleet_core::cairn_dag::cairn_change_tasks_complete(
+            change.task_done,
+            change.task_total,
+        ) {
             skipped_count = skipped_count.saturating_add(1);
             active_dep_tokens.insert(change.change_id.clone(), resolved_parents);
             nodes.push(SlurmCairnDagNodeDto {

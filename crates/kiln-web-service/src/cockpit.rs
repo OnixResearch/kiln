@@ -1677,10 +1677,29 @@ fn render_cairn_section_with_options(
         };
 
         let escaped_repo = escape_html(repository);
+        let project_launchability = evaluate_json_cairn_launchability(changes, repository, None);
         let launch_form = if kiln_core::fleet::wire_types::RepoSlug::parse(repository).is_err() {
             String::new()
         } else if open_changes == 0 {
             "<span class=\"muted mono\">No open Cairn changes to launch.</span>".to_owned()
+        } else if let Some(verdict) = project_launchability
+            && !verdict.is_launchable()
+        {
+            let badge_cls = match verdict {
+                kiln_core::fleet::cairn_dag::CairnDagLaunchability::AllTasksCompleted {
+                    ..
+                } => "pill ok",
+                kiln_core::fleet::cairn_dag::CairnDagLaunchability::DependencyCycle => {
+                    "pill danger"
+                }
+                _ => "pill warn",
+            };
+            let reason = verdict.block_reason().unwrap_or("Not launchable.");
+            format!(
+                "<span class=\"{badge_cls}\">{}</span> <span class=\"muted mono\">{}</span>",
+                escape_html(verdict.badge_label()),
+                escape_html(reason),
+            )
         } else {
             format!(
                 "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{escaped_repo}\">{hidden_modules_input}<select name=\"agent_kind\" aria-label=\"Agent kind\" class=\"field\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select>{partition_select}<label class=\"check-label\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">dry_run</label><button class=\"btn\" type=\"submit\">Launch Slurm DAG</button></form>"
@@ -1709,6 +1728,57 @@ fn render_cairn_section_with_options(
 
     format!(
         "<section class=\"card\"><div class=\"row\"><div class=\"row-head\"><div class=\"card-title\">CAIRN PROJECTS ({project_count})</div>{total_changes_badge}</div><div class=\"actions\">{sync_all_form}</div></div>{projects_html}</section>"
+    )
+}
+
+fn evaluate_json_cairn_launchability(
+    all_changes: Option<&[Value]>,
+    repository: &str,
+    root_change_id: Option<&str>,
+) -> Option<kiln_core::fleet::cairn_dag::CairnDagLaunchability> {
+    let changes = all_changes?;
+    let owned: Vec<(String, String, bool, u32, u32, Vec<String>)> = changes
+        .iter()
+        .filter_map(|c| {
+            let repo = c.get("repository").and_then(Value::as_str)?;
+            let cid = c.get("change_id").and_then(Value::as_str)?;
+            let archived = c.get("archived").and_then(Value::as_bool).unwrap_or(false);
+            let done = u32::try_from(c.get("task_done").and_then(Value::as_u64).unwrap_or(0))
+                .unwrap_or(u32::MAX);
+            let total = u32::try_from(c.get("task_total").and_then(Value::as_u64).unwrap_or(0))
+                .unwrap_or(u32::MAX);
+            let deps: Vec<String> = c
+                .get("depends_on")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((repo.to_owned(), cid.to_owned(), archived, done, total, deps))
+        })
+        .collect();
+    let candidates: Vec<kiln_core::fleet::cairn_dag::CairnLaunchCandidate<'_>> = owned
+        .iter()
+        .map(|(repo, cid, archived, done, total, deps)| {
+            kiln_core::fleet::cairn_dag::CairnLaunchCandidate {
+                repository: repo.as_str(),
+                change_id: cid.as_str(),
+                archived: *archived,
+                task_done: *done,
+                task_total: *total,
+                depends_on: deps.as_slice(),
+            }
+        })
+        .collect();
+    Some(
+        kiln_core::fleet::cairn_dag::evaluate_cairn_dag_launchability(
+            &candidates,
+            repository,
+            root_change_id,
+        ),
     )
 }
 
@@ -1777,8 +1847,24 @@ fn render_project_cairn_changes_details(
             .unwrap_or_else(|| "-".to_owned());
 
         let escaped_cid = escape_html(change_id);
-        let launch_cell = if total > 0 && done >= total {
-            "<span class=\"pill ok\">ALL TASKS DONE</span>".to_owned()
+        let row_launchability =
+            evaluate_json_cairn_launchability(all_changes, repository, Some(change_id));
+        let launch_cell = if let Some(verdict) = row_launchability
+            && !verdict.is_launchable()
+        {
+            let badge_cls = match verdict {
+                kiln_core::fleet::cairn_dag::CairnDagLaunchability::AllTasksCompleted {
+                    ..
+                } => "pill ok",
+                kiln_core::fleet::cairn_dag::CairnDagLaunchability::DependencyCycle => {
+                    "pill danger"
+                }
+                _ => "pill warn",
+            };
+            format!(
+                "<span class=\"{badge_cls}\">{}</span>",
+                escape_html(verdict.badge_label())
+            )
         } else if kiln_core::fleet::wire_types::RepoSlug::parse(repository).is_ok()
             && parse_optional_change_id(Some(change_id))
                 .ok()
@@ -4129,6 +4215,33 @@ mod tests {
 
         // Egglog remains off by default when rendering the full cockpit page.
         assert!(!CockpitModules::default_enabled().is_enabled(CockpitModule::Egglog));
+
+        // All-completed open Cairn project must NEVER render a live Launch Slurm DAG form.
+        let all_done = serde_json::json!({
+            "projects": [{
+                "name": "onix-core",
+                "repository": "onixcomputer/onix-core",
+                "mode": "dispatchable",
+                "open_changes": 1,
+                "tasks_done": 60,
+                "tasks_total": 60
+            }],
+            "changes": [{
+                "repository": "onixcomputer/onix-core",
+                "change_id": "done-only",
+                "stage": "ready",
+                "archived": false,
+                "task_done": 60,
+                "task_total": 60,
+                "depends_on": []
+            }]
+        });
+        let done_html = render_cairn_section(Some(&all_done));
+        assert!(
+            !done_html.contains("slurm_launch_cairn_dag"),
+            "all-completed project must not expose Launch Slurm DAG form:\n{done_html}"
+        );
+        assert!(done_html.contains("ALL TASKS DONE"), "{done_html}");
     }
 
     #[test]

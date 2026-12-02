@@ -3801,6 +3801,45 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
                     .map(|c| (c.repository.clone(), Some(c.change_id.clone()))),
             };
             if let Some((repository, root_change_id)) = target {
+                if !dry_run {
+                    if state.extras.slurm.as_ref().is_some_and(|s| !s.enabled) {
+                        state.notice = Some(
+                            "Cannot launch Slurm Cairn DAG: Slurm integration is disabled."
+                                .to_owned(),
+                        );
+                        return LoopControl::Continue;
+                    }
+                    if !state.extras.cairn_changes.is_empty() {
+                        let candidates: Vec<kiln_core::fleet::cairn_dag::CairnLaunchCandidate<'_>> =
+                            state
+                                .extras
+                                .cairn_changes
+                                .iter()
+                                .map(|c| kiln_core::fleet::cairn_dag::CairnLaunchCandidate {
+                                    repository: c.repository.as_str(),
+                                    change_id: c.change_id.as_str(),
+                                    archived: false,
+                                    task_done: u32::try_from(c.task_done).unwrap_or(u32::MAX),
+                                    task_total: u32::try_from(c.task_total).unwrap_or(u32::MAX),
+                                    depends_on: c.depends_on.as_slice(),
+                                })
+                                .collect();
+                        let verdict = kiln_core::fleet::cairn_dag::evaluate_cairn_dag_launchability(
+                            &candidates,
+                            &repository,
+                            root_change_id.as_deref(),
+                        );
+                        if !verdict.is_launchable() {
+                            state.notice = Some(
+                                verdict
+                                    .block_reason()
+                                    .unwrap_or("Selection has no launchable Cairn tasks.")
+                                    .to_owned(),
+                            );
+                            return LoopControl::Continue;
+                        }
+                    }
+                }
                 let agent_kind = state.cairn_agent_kind().to_owned();
                 let partition = state.cairn_partition();
                 let part_txt = partition.as_deref().unwrap_or("default").to_owned();
@@ -6885,5 +6924,66 @@ mod tests {
             ),
             "{linear_out}"
         );
+    }
+
+    #[test]
+    fn tui_cairn_live_launch_refuses_completed_changes_before_confirm() {
+        let client = ureq::AgentBuilder::new().build();
+        let mut state = rich_test_ui_state();
+        state.view = TuiTab::Cairn;
+        state.cairn_submode = CairnSubMode::Changes;
+        state.extras.cairn_changes = vec![
+            CairnChangeRow {
+                repository: "onixcomputer/onix-core".into(),
+                change_id: "done-only".into(),
+                stage: "ready".into(),
+                task_done: 60,
+                task_total: 60,
+                depends_on: Vec::new(),
+                summary: String::new(),
+            },
+            CairnChangeRow {
+                repository: "onixcomputer/onix-core".into(),
+                change_id: "still-open".into(),
+                stage: "ready".into(),
+                task_done: 1,
+                task_total: 4,
+                depends_on: Vec::new(),
+                summary: String::new(),
+            },
+        ];
+
+        // Pressing 'L' on a 60/60 completed change must refuse locally without setting pending confirm.
+        state.set_selected(0);
+        let _ = handle_key(
+            &client,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE),
+        );
+        assert!(
+            state.pending.is_none(),
+            "completed Cairn change must never arm live Slurm launch confirm"
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("already complete")),
+            "expected refusal notice, got {:?}",
+            state.notice
+        );
+
+        // Pressing 'L' on an incomplete change DOES arm confirmation.
+        state.set_selected(1);
+        state.notice = None;
+        let _ = handle_key(
+            &client,
+            &mut state,
+            KeyEvent::new(KeyCode::Char('L'), KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            state.pending,
+            Some(PendingConfirm::SlurmLaunchCairnDag { dry_run: false, .. })
+        ));
     }
 }
