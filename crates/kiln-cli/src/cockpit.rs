@@ -2696,6 +2696,11 @@ fn format_plain_snapshot_with_drift(
             } else {
                 "READY"
             };
+            let source_suffix = if w.source_kind.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", clean_inline_text(&w.source_kind))
+            };
             let reason_suffix = w
                 .deferral_reason
                 .as_deref()
@@ -2704,7 +2709,7 @@ fn format_plain_snapshot_with_drift(
                 .map(|s| format!(" ({})", truncate_to_width(&s, 96)))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "  - [p{:<2} {tag}] {} — {}{reason_suffix}\n",
+                "  - [p{:<2} {tag}] {} — {}{source_suffix}{reason_suffix}\n",
                 w.priority,
                 clean_inline_text(&w.repository),
                 clean_inline_text(&w.title)
@@ -6862,5 +6867,23 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains('\x1b'), "raw ESC leaked:\n{rendered}");
+
+        let linear_snap = CockpitSnapshot {
+            work: vec![WorkRow {
+                priority: 100,
+                repository: "onixresearch/kiln".into(),
+                title: "ENG-123: Swappable Linear intake".into(),
+                source_kind: "linear_issue".into(),
+                ..WorkRow::default()
+            }],
+            ..CockpitSnapshot::default()
+        };
+        let linear_out = format_plain_snapshot("http://127.0.0.1:8095", &linear_snap);
+        assert!(
+            linear_out.contains(
+                "[p100 READY] onixresearch/kiln — ENG-123: Swappable Linear intake [linear_issue]"
+            ),
+            "{linear_out}"
+        );
     }
 }

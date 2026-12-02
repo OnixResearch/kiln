@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 use kiln_adapter_herdr::client::{MAX_PROMPT_BYTES, codes, pane_handle};
 use kiln_adapter_herdr::hc::{validate_window_keys, validate_window_text};
 use kiln_adapter_herdr::{FailureClass, HerdrClient, HerdrFailure, HerdrInventory, MachineLoad};
+use kiln_adapter_linear::mirror::{
+    LinearClaimMirror, LinearClaimMirrorEvent, extract_linear_issue_identifier,
+};
 use kiln_fleet_core::autoscaler::{AutoscaleObservation, AutoscalePoolSpec, plan_compute_scale};
 use kiln_fleet_core::drift::{
     ConditionStatus, DEFAULT_STATUS_STALE_AFTER_MS, MachineCondition, MachineConditionKind,
@@ -77,6 +80,7 @@ use kiln_fleet_core::{
 };
 use kiln_impl_core::{
     AdmissionDecision, AttemptLedger, Eligibility, INTERACTIVE_AGENT_EFFECT, WorkLedger,
+    WorkSourceKind,
 };
 use kiln_implementer::{OperatorWorkSpec, WorkMutationOutcome};
 use kiln_review_core::merge_train::{
@@ -294,6 +298,7 @@ pub struct Service {
     pub store: Store,
     pub identity: PeerIdentity,
     pub swarm: Option<Arc<SwarmLink>>,
+    pub linear_mirror: Option<Arc<LinearClaimMirror>>,
     pub clock: fn() -> u64,
     machine_observations: Mutex<BTreeMap<String, MachineObservation>>,
     core_observations: Mutex<CoreObservations>,
@@ -764,6 +769,13 @@ impl Service {
             Some(swarm) => Some(Arc::new(SwarmLink::new(swarm)?)),
             None => None,
         };
+        let linear_mirror = match config.active_linear_mirror() {
+            Some(mirror_cfg) => Some(Arc::new(
+                LinearClaimMirror::from_config(mirror_cfg.clone())
+                    .map_err(|error| format!("linear_mirror setup failed: {error:?}"))?,
+            )),
+            None => None,
+        };
         let controls = ControlStore::load(&config.implementer.database)?;
         let merge_train = MergeTrainStore::open(&config.implementer.database)?;
         let projects = ProjectRegistry::load(&config, &store.enrollment)?;
@@ -844,6 +856,7 @@ impl Service {
             config: Arc::new(config),
             store,
             swarm,
+            linear_mirror,
             clock: log::now_ms,
             machine_observations: Mutex::default(),
             core_observations: Mutex::default(),
@@ -883,6 +896,60 @@ impl Service {
         self.slurm_provisioner = Arc::new(SlurmComputeProvisioner::new(Arc::clone(&slurm)));
         self.slurm = slurm;
         self
+    }
+
+    /// Install an explicit Linear live claim mirror (for deterministic integration tests).
+    #[must_use]
+    pub fn with_linear_mirror(mut self, mirror: Option<Arc<LinearClaimMirror>>) -> Self {
+        self.linear_mirror = mirror;
+        self
+    }
+
+    /// Best-effort post-commit Linear claim mirror hook.
+    ///
+    /// Mirror failures are logged and isolated: they never fail an API request or
+    /// mutate Kiln's authoritative SQLite claim state.
+    pub(crate) fn mirror_linear_event(&self, event: LinearClaimMirrorEvent) {
+        let Some(mirror) = &self.linear_mirror else {
+            return;
+        };
+        if let Err(error) = mirror.mirror_event(&event) {
+            log::warn(
+                "linear.mirror_failed",
+                json!({
+                    "issue": event.issue_identifier(),
+                    "error": format!("{error:?}"),
+                }),
+            );
+        }
+    }
+
+    pub(crate) fn resolve_linear_issue_for_claim(
+        &self,
+        claim: &kiln_fleet_core::FleetClaim,
+        implementer: &mut kiln_implementer::Implementer,
+    ) -> Option<String> {
+        let mirror = self.linear_mirror.as_ref()?;
+        if let Some(attempt_id) = &claim.attempt
+            && let Some(issue) = self.resolve_linear_issue_for_attempt(attempt_id, implementer)
+        {
+            return Some(issue);
+        }
+        extract_linear_issue_identifier(&claim.purpose, &mirror.config().team_keys)
+    }
+
+    pub(crate) fn resolve_linear_issue_for_attempt(
+        &self,
+        attempt_id: &ContentId,
+        implementer: &mut kiln_implementer::Implementer,
+    ) -> Option<String> {
+        let attempt = implementer.attempt(attempt_id).ok().flatten()?;
+        let ledger = implementer.work().ok()?;
+        let work = ledger.get(&attempt.canonical_key)?;
+        work.aliases
+            .iter()
+            .find(|alias| alias.kind == WorkSourceKind::LinearIssue)
+            .map(|alias| alias.native_id.clone())
     }
 
     /// Shared Slurm cluster bridge.
@@ -3005,14 +3072,32 @@ impl Service {
             .map_err(|error| store_error(&error))?;
         let next_renew_after_ms = recommended_renew_after_ms(lease_ms);
         Ok(match outcome {
-            ClaimOutcome::Granted(claim) => Response::new(
-                201,
-                json!({
-                    "outcome": "granted",
-                    "claim": claim,
-                    "next_renew_after_ms": next_renew_after_ms,
-                }),
-            ),
+            ClaimOutcome::Granted(claim) => {
+                if let Some(mirror) = &self.linear_mirror
+                    && let Some(issue_identifier) =
+                        extract_linear_issue_identifier(&claim.purpose, &mirror.config().team_keys)
+                {
+                    self.mirror_linear_event(LinearClaimMirrorEvent::Grant {
+                        issue_identifier,
+                        holder: format!(
+                            "{}@{}/{}",
+                            claim.holder.tool, claim.holder.host, claim.holder.session
+                        ),
+                        scope: claim.scope.text(),
+                        fence: claim.fence,
+                        expires_ms: claim.expires_ms,
+                        purpose: claim.purpose.clone(),
+                    });
+                }
+                Response::new(
+                    201,
+                    json!({
+                        "outcome": "granted",
+                        "claim": claim,
+                        "next_renew_after_ms": next_renew_after_ms,
+                    }),
+                )
+            }
             ClaimOutcome::Existing(claim) => Response::new(
                 200,
                 json!({
@@ -3107,13 +3192,13 @@ impl Service {
         }
         let mut implementer = self.open("POST /v1/claims/{id}/renew")?;
         self.holder_check(&mut implementer, machine, &identity)?;
-        let claim_scope = implementer
+        let (claim_scope, previous_expires_ms) = implementer
             .fleet_state()
             .map_err(|error| store_error(&error))?
             .claims
             .claims
             .get(&identity)
-            .map(|claim| claim.scope.clone())
+            .map(|claim| (claim.scope.clone(), claim.expires_ms))
             .ok_or_else(|| Response::error(404, "fleet_claim_unknown", "no such fleet claim"))?;
         let lease_ms = self.lease_ms_for(&claim_scope, body.lease_minutes)?;
         let (outcome, _) = implementer
@@ -3128,6 +3213,22 @@ impl Service {
                 &[],
             )
             .map_err(|error| store_error(&error))?;
+        if let ClaimOutcome::Renewed(ref claim) = outcome
+            && let Some(issue_identifier) =
+                self.resolve_linear_issue_for_claim(claim, &mut implementer)
+        {
+            self.mirror_linear_event(LinearClaimMirrorEvent::Renew {
+                issue_identifier,
+                holder: format!(
+                    "{}@{}/{}",
+                    claim.holder.tool, claim.holder.host, claim.holder.session
+                ),
+                scope: claim.scope.text(),
+                fence: claim.fence,
+                previous_expires_ms,
+                expires_ms: claim.expires_ms,
+            });
+        }
         let mut response = claim_response(outcome);
         if response.status == 200
             && response.body.get("outcome").and_then(Value::as_str) == Some("renewed")
@@ -3214,6 +3315,7 @@ impl Service {
                 Some(minutes) => minutes.saturating_mul(MS_PER_MINUTE).min(scope_max),
                 None => self.config.policy.claim_lease_ms.min(scope_max),
             };
+            let previous_expires_ms = existing.expires_ms;
             match implementer.fleet_claim(
                 ClaimCommand::Renew {
                     identity,
@@ -3225,6 +3327,21 @@ impl Service {
                 &[],
             ) {
                 Ok((ClaimOutcome::Renewed(claim), _)) => {
+                    if let Some(issue_identifier) =
+                        self.resolve_linear_issue_for_claim(&claim, &mut implementer)
+                    {
+                        self.mirror_linear_event(LinearClaimMirrorEvent::Renew {
+                            issue_identifier,
+                            holder: format!(
+                                "{}@{}/{}",
+                                claim.holder.tool, claim.holder.host, claim.holder.session
+                            ),
+                            scope: claim.scope.text(),
+                            fence: claim.fence,
+                            previous_expires_ms,
+                            expires_ms: claim.expires_ms,
+                        });
+                    }
                     if let Ok(hex_id) = HexIdentity::parse(claim.identity.as_str()) {
                         renewed.push(RenewedClaimSummaryDto {
                             identity: hex_id,
@@ -3268,18 +3385,35 @@ impl Service {
         }
         let mut implementer = self.open("POST /v1/claims/{id}/release")?;
         self.holder_check(&mut implementer, machine, &identity)?;
+        let release_note = body.note.unwrap_or_default();
         let (outcome, _) = implementer
             .fleet_claim(
                 ClaimCommand::Release {
                     identity,
                     fence: body.fence,
-                    note: body.note.unwrap_or_default(),
+                    note: release_note.clone(),
                 },
                 now_ms,
                 &self.config.machine,
                 &[],
             )
             .map_err(|error| store_error(&error))?;
+        if let ClaimOutcome::Released(ref claim) = outcome
+            && let Some(issue_identifier) =
+                self.resolve_linear_issue_for_claim(claim, &mut implementer)
+        {
+            self.mirror_linear_event(LinearClaimMirrorEvent::Release {
+                issue_identifier,
+                holder: format!(
+                    "{}@{}/{}",
+                    claim.holder.tool, claim.holder.host, claim.holder.session
+                ),
+                scope: claim.scope.text(),
+                fence: claim.fence,
+                reason: release_note,
+                expired: false,
+            });
+        }
         let response = claim_response(outcome);
         self.record_idempotent(idemp, &response.body)?;
         Ok(response)
@@ -3510,6 +3644,7 @@ impl Service {
                             "work does not permit interactive_agent; left for Lattice".to_owned()
                         })
                     });
+                let source_kind = work.aliases.first().map(|alias| alias.kind.as_str());
                 Some(json!({
                     "identity": row.identity,
                     "priority": row.priority,
@@ -3518,6 +3653,7 @@ impl Service {
                     "requested_outcome": work.requested_outcome,
                     "revision": work.revision,
                     "permitted_paths": work.permitted_paths,
+                    "source_kind": source_kind,
                     "sources": work.aliases,
                     "interactive": interactive,
                     "exhausted": exhausted,
@@ -3570,6 +3706,7 @@ impl Service {
             .into_iter()
             .take(MAX_LISTED_WORK)
             .map(|(identity, work, reasons, owner, tenant)| {
+                let source_kind = work.aliases.first().map(|alias| alias.kind.as_str());
                 json!({
                     "identity": identity,
                     "priority": work.priority,
@@ -3578,6 +3715,7 @@ impl Service {
                     "requested_outcome": work.requested_outcome,
                     "revision": work.revision,
                     "permitted_paths": work.permitted_paths,
+                    "source_kind": source_kind,
                     "sources": work.aliases,
                     "reasons": reasons,
                     "tenant": tenant,
@@ -3948,6 +4086,7 @@ impl Service {
         implementer
             .authorize_current(&attempt, body.fence, now_ms)
             .map_err(|error| store_error(&error))?;
+        let handoff_commit = body.commit.clone();
         let observed = implementer
             .fleet_observe(
                 &session.identity,
@@ -3957,6 +4096,30 @@ impl Service {
                 now_ms,
             )
             .map_err(|error| store_error(&error))?;
+        if let Some(issue_identifier) =
+            self.resolve_linear_issue_for_attempt(&attempt, &mut implementer)
+        {
+            let claim_scope = state
+                .claims
+                .claims
+                .values()
+                .find(|claim| claim.attempt.as_ref() == Some(&attempt))
+                .map(|claim| claim.scope.text())
+                .unwrap_or_else(|| format!("attempt {}", attempt.as_str()));
+            self.mirror_linear_event(LinearClaimMirrorEvent::Handoff {
+                issue_identifier,
+                holder: format!(
+                    "{}@{}/{}",
+                    observed.kind,
+                    machine,
+                    observed.identity.as_str()
+                ),
+                scope: claim_scope,
+                fence: body.fence,
+                commit: handoff_commit,
+                attempt: attempt.as_str().to_owned(),
+            });
+        }
         log::info(
             "api.handoff",
             json!({ "attempt": attempt, "fence": body.fence, "session": observed.identity, "machine": machine }),

@@ -489,6 +489,24 @@
             mkdir -p "$out/bin"
             ln -s "${workspace}/bin/kiln-cairn-intake" "$out/bin/kiln-cairn-intake"
           '';
+      # Standalone Linear issue intake binary from the adapter package.
+      kilnLinearIntakePackageFor =
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          workspace = workspaceFor system;
+        in
+        pkgs.runCommand "kiln-linear-intake"
+          {
+            meta = {
+              description = "Admit Linear GraphQL issues and offline snapshots into the durable Kiln work ledger";
+              mainProgram = "kiln-linear-intake";
+            };
+          }
+          ''
+            mkdir -p "$out/bin"
+            ln -s "${workspace}/bin/kiln-linear-intake" "$out/bin/kiln-linear-intake"
+          '';
       # Fleet orchestration: claim authority, herdr dispatcher, MCP server and
       # client commands in one binary.
       # r[impl kiln.fleet.api]
@@ -1278,6 +1296,7 @@
           kiln = packageFor system;
           cairn = cairnPackageFor system;
           kiln-cairn-intake = kilnCairnIntakePackageFor system;
+          kiln-linear-intake = kilnLinearIntakePackageFor system;
           kiln-fleet = kilnFleetPackageFor system;
           web-service = webServicePackageFor system;
           implementation-fixtures = implementationFixturesPackageFor system;
@@ -1336,6 +1355,11 @@
           type = "app";
           program = "${kilnCairnIntakePackageFor system}/bin/kiln-cairn-intake";
           meta.description = "Admit complete Cairn implementation-ready snapshots into the durable Kiln work ledger";
+        };
+        kiln-linear-intake = {
+          type = "app";
+          program = "${kilnLinearIntakePackageFor system}/bin/kiln-linear-intake";
+          meta.description = "Admit Linear GraphQL issues and offline snapshots into the durable Kiln work ledger";
         };
         kiln-fleet = {
           type = "app";

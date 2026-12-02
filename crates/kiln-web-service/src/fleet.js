@@ -32,6 +32,7 @@
   const CORE_FIELDS = ["state", "observed_at_ms", "last_seen_at_ms", "terminals", "statuses"];
   const SOURCE_KINDS = new Map([
     ["github_issue", ["GitHub issue", "github", "issue"]],
+    ["linear_issue", ["Linear issue", "linear", "issue"]],
     ["cairn_task", ["Cairn task", "cairn", "task"]], ["cairn_artifact", ["Cairn artifact", "cairn", "artifact"]],
   ]);
   const AGGREGATE_REFRESH_MS = CAIRN_REFRESH_MS;

@@ -71,6 +71,11 @@ admits one complete `cairn.implementation-ready.v1` snapshot into the same
 ledger, reporting selected/admitted/duplicate/superseded counts. It is
 available as `nix run .#kiln-cairn-intake -- ...`.
 
+`kiln-linear-intake <policy-check|admit|poll> ...` admits Linear GraphQL
+issues (paginated live poll or offline snapshot) into the same ledger as
+`linear_issue` work items. It is available as `nix run .#kiln-linear-intake -- ...`
+(see [Linear issue intake and live claim mirror](linear-intake.md)).
+
 `poll --database PATH --enrollment FILE --policy FILE --secret-file FILE
 --max-pages N [--since-ms N] [--timeout-ms N]` performs one authenticated GitHub
 issue-polling recovery pass. `poll-run` performs the same pass on an operator

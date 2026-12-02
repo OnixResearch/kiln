@@ -21,6 +21,7 @@ use kiln_adapter_herdr::{
     HerdrFailure, HerdrInventory, HerdrMachine, MachineLoad, Occupancy, PressurePolicy, agent_name,
     attempt_short, evaluate_queued_rebalance, place, place_with_policy,
 };
+use kiln_adapter_linear::mirror::LinearClaimMirrorEvent;
 use kiln_adapter_swarm::Article;
 use kiln_fleet_core::finalizers::{FinalizerCommand, FinalizerKey, TargetOutcome};
 use kiln_fleet_core::placement::MoveRequest;
@@ -251,6 +252,30 @@ impl Dispatcher {
         if let ClaimOutcome::Swept(swept) = &outcome
             && !swept.is_empty()
         {
+            if self.service.linear_mirror.is_some()
+                && let Ok(state) = self.store.fleet_state()
+            {
+                for claim_id in swept {
+                    if let Some(claim) = state.claims.claims.get(claim_id)
+                        && let Some(issue_identifier) = self
+                            .service
+                            .resolve_linear_issue_for_claim(claim, &mut self.store)
+                    {
+                        self.service
+                            .mirror_linear_event(LinearClaimMirrorEvent::Release {
+                                issue_identifier,
+                                holder: format!(
+                                    "{}@{}/{}",
+                                    claim.holder.tool, claim.holder.host, claim.holder.session
+                                ),
+                                scope: claim.scope.text(),
+                                fence: claim.fence,
+                                reason: "lease expired".to_owned(),
+                                expired: true,
+                            });
+                    }
+                }
+            }
             log::info(
                 "claims.swept",
                 json!({
@@ -969,6 +994,24 @@ impl Dispatcher {
             );
             return Ok(true);
         }
+        if let ClaimOutcome::Granted(ref claim) = outcome
+            && let Some(issue_identifier) = self
+                .service
+                .resolve_linear_issue_for_claim(claim, &mut self.store)
+        {
+            self.service
+                .mirror_linear_event(LinearClaimMirrorEvent::Grant {
+                    issue_identifier,
+                    holder: format!(
+                        "{}@{}/{}",
+                        claim.holder.tool, claim.holder.host, claim.holder.session
+                    ),
+                    scope: claim.scope.text(),
+                    fence: claim.fence,
+                    expires_ms: claim.expires_ms,
+                    purpose: claim.purpose.clone(),
+                });
+        }
         log::info(
             "dispatch.claimed",
             json!({ "attempt": attempt.identity, "fence": attempt.fence, "work": attempt.work_identity, "machine": machine.label }),
@@ -1588,10 +1631,10 @@ impl Dispatcher {
             .claims
             .live(now_ms)
             .filter(|claim| claim.attempt.as_ref() == Some(attempt))
-            .map(|claim| (claim.identity.clone(), claim.fence))
+            .map(|claim| (claim.identity.clone(), claim.fence, claim.expires_ms))
             .collect();
-        for (identity, claim_fence) in claims {
-            if let Err(error) = self.store.fleet_claim(
+        for (identity, claim_fence, previous_expires_ms) in claims {
+            match self.store.fleet_claim(
                 ClaimCommand::Renew {
                     identity: identity.clone(),
                     fence: claim_fence,
@@ -1601,10 +1644,32 @@ impl Dispatcher {
                 &config.machine,
                 &[],
             ) {
-                log::warn(
-                    "dispatch.claim_renew_failed",
-                    json!({ "claim": identity, "error": error }),
-                );
+                Ok((ClaimOutcome::Renewed(ref claim), _)) => {
+                    if let Some(issue_identifier) = self
+                        .service
+                        .resolve_linear_issue_for_claim(claim, &mut self.store)
+                    {
+                        self.service
+                            .mirror_linear_event(LinearClaimMirrorEvent::Renew {
+                                issue_identifier,
+                                holder: format!(
+                                    "{}@{}/{}",
+                                    claim.holder.tool, claim.holder.host, claim.holder.session
+                                ),
+                                scope: claim.scope.text(),
+                                fence: claim.fence,
+                                previous_expires_ms,
+                                expires_ms: claim.expires_ms,
+                            });
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    log::warn(
+                        "dispatch.claim_renew_failed",
+                        json!({ "claim": identity, "error": error }),
+                    );
+                }
             }
         }
         Ok(true)
@@ -1798,7 +1863,7 @@ impl Dispatcher {
             .map(|claim| (claim.identity.clone(), claim.fence))
             .collect();
         for (identity, fence) in claims {
-            if let Err(error) = self.store.fleet_claim(
+            match self.store.fleet_claim(
                 ClaimCommand::Release {
                     identity,
                     fence,
@@ -1808,16 +1873,38 @@ impl Dispatcher {
                 &config.machine,
                 &[],
             ) {
-                let _ = self.store.fleet_step_finalizer(
-                    &attempt_key,
-                    FinalizerCommand::FailAttempt {
-                        key: FinalizerKey::ClaimReleased,
-                        error: error.clone(),
+                Ok((ClaimOutcome::Released(ref claim), _)) => {
+                    if let Some(issue_identifier) = self
+                        .service
+                        .resolve_linear_issue_for_claim(claim, &mut self.store)
+                    {
+                        self.service
+                            .mirror_linear_event(LinearClaimMirrorEvent::Release {
+                                issue_identifier,
+                                holder: format!(
+                                    "{}@{}/{}",
+                                    claim.holder.tool, claim.holder.host, claim.holder.session
+                                ),
+                                scope: claim.scope.text(),
+                                fence: claim.fence,
+                                reason: STOP_NOTE.to_owned(),
+                                expired: false,
+                            });
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let _ = self.store.fleet_step_finalizer(
+                        &attempt_key,
+                        FinalizerCommand::FailAttempt {
+                            key: FinalizerKey::ClaimReleased,
+                            error: error.clone(),
+                            now_ms,
+                        },
                         now_ms,
-                    },
-                    now_ms,
-                );
-                return Err(error);
+                    );
+                    return Err(error);
+                }
             }
         }
         let _ = self.store.fleet_step_finalizer(

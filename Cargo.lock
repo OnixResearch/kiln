@@ -3690,6 +3690,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-adapter-linear"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "kiln-forge-shell",
+ "kiln-implementer",
+ "kiln-provider-api",
+ "onix-kiln-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+ "zeroize",
+]
+
+[[package]]
 name = "kiln-adapter-mantle"
 version = "0.1.0"
 dependencies = [
@@ -4056,12 +4072,14 @@ dependencies = [
  "iroh-tickets",
  "kiln-adapter-basalt",
  "kiln-adapter-herdr",
+ "kiln-adapter-linear",
  "kiln-adapter-swarm",
  "kiln-ci-core",
  "kiln-fleet-core",
  "kiln-http-shell",
  "kiln-impl-core",
  "kiln-implementer",
+ "kiln-provider-api",
  "kiln-review-core",
  "kiln-types",
  "n0-watcher",

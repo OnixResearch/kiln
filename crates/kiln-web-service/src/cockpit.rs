@@ -2003,8 +2003,42 @@ pub fn render_work_section(work_json: Option<&Value>, fairness_json: Option<&Val
                     None => target.to_owned(),
                 }
             };
+            let source_badge = item
+                .get("source_kind")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    item.get("sources")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|s| s.get("kind"))
+                        .and_then(Value::as_str)
+                })
+                .filter(|kind| !kind.trim().is_empty())
+                .map(|kind| {
+                    let label = match kind {
+                        "linear_issue" => "Linear",
+                        "github_issue" => "GitHub",
+                        "cairn_task" => "Cairn",
+                        "cairn_artifact" => "Cairn artifact",
+                        other => other,
+                    };
+                    let native_id = item
+                        .get("sources")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|s| s.get("native_id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.trim().is_empty());
+                    match native_id {
+                        Some(id) if kind == "linear_issue" => {
+                            format!(" <span class=\"pill\">{label}: {}</span>", escape_html(id))
+                        }
+                        _ => format!(" <span class=\"pill\">{}</span>", escape_html(label)),
+                    }
+                })
+                .unwrap_or_default();
             rows_html.push_str(&format!(
-                "<tr><td class=\"col-nowrap\">p{pri}</td><td class=\"col-nowrap\"><span class=\"{status_cls}\">{status_txt}</span></td><td>{}</td><td><strong>{}</strong></td><td class=\"muted\">{}</td></tr>",
+                "<tr><td class=\"col-nowrap\">p{pri}</td><td class=\"col-nowrap\"><span class=\"{status_cls}\">{status_txt}</span></td><td>{}</td><td><strong>{}</strong>{source_badge}</td><td class=\"muted\">{}</td></tr>",
                 escape_html(repo),
                 escape_html(title),
                 escape_html(&detail),
@@ -4562,5 +4596,33 @@ mod tests {
         assert!(!rich_html.contains("Force Clear future_unknown_key"));
         assert!(rich_html.contains("&lt;script&gt;x&lt;/script&gt;"));
         assert!(!rich_html.contains("<script>x</script>"));
+
+        // Linear issue work items display cleanly with Linear identifier pill.
+        let linear_work = serde_json::json!({
+            "ready_unclaimed": 1,
+            "total_ranked": 1,
+            "total_blocked": 0,
+            "ranked": [{
+                "priority": 100,
+                "repository": "onixresearch/kiln",
+                "title": "ENG-123: Add swappable Linear intake",
+                "source_kind": "linear_issue",
+                "sources": [{ "kind": "linear_issue", "native_id": "ENG-123" }],
+                "interactive": true,
+                "dispatch_target": "fleet"
+            }],
+            "blocked": []
+        });
+        let linear_data = CockpitRenderData {
+            service_label: "kiln-linear",
+            work_json: Some(&linear_work),
+            ..CockpitRenderData::default()
+        };
+        let linear_html = String::from_utf8_lossy(
+            &render_html_full(&linear_data, &CockpitModules::default_enabled()).body,
+        )
+        .into_owned();
+        assert!(linear_html.contains("ENG-123: Add swappable Linear intake"));
+        assert!(linear_html.contains("Linear: ENG-123"));
     }
 }

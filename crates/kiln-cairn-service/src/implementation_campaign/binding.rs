@@ -397,7 +397,7 @@ fn bind_envelope(
     let kind = match source.kind {
         WorkSourceKind::CairnTask => "cairn_task",
         WorkSourceKind::CairnArtifact => "cairn_artifact",
-        WorkSourceKind::GitHubIssue => {
+        WorkSourceKind::GitHubIssue | WorkSourceKind::LinearIssue => {
             return Err("campaign selected an issue source instead of Cairn stage".into());
         }
     };

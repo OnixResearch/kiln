@@ -1578,6 +1578,24 @@ mod tests {
         assert_eq!(second.source_kind, "github_issue");
         assert!(second.matches("lattice"));
 
+        let linear_work = r#"{
+            "ready_unclaimed": 1,
+            "total_ranked": 1,
+            "ranked": [{
+                "repository": "onixresearch/kiln",
+                "title": "ENG-123: Linear intake",
+                "priority": 100,
+                "interactive": true,
+                "sources": [{ "kind": "linear_issue", "native_id": "ENG-123" }]
+            }],
+            "blocked": []
+        }"#;
+        let linear_parsed = parse_work_json(linear_work);
+        assert_eq!(linear_parsed.len(), 1);
+        let linear_item = linear_parsed.first().unwrap_or_else(|| unreachable!());
+        assert_eq!(linear_item.source_kind, "linear_issue");
+        assert!(linear_item.matches("linear_issue"));
+
         assert_eq!(parse_work_summary_json(rich_work), (1, 120, true));
 
         // Positive: unified /v1/snapshot propagates work summary counters.

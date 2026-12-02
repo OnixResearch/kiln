@@ -10,6 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use kiln_adapter_herdr::{AgentKind, HerdrInventory};
+use kiln_adapter_linear::mirror::LinearMirrorConfig;
 use kiln_adapter_swarm::SwarmConfig;
 use kiln_fleet_core::scheduling::{FleetDisruptionBudget, MachineTaint};
 use kiln_fleet_core::wire_types::{HcConnectionId, TenantId};
@@ -111,6 +112,9 @@ pub struct FleetConfig {
     pub(crate) herdr_core: Option<HerdrCoreConfig>,
     #[serde(default)]
     pub swarm: Option<SwarmConfig>,
+    /// Opt-in Linear live claim mirror (`enabled: false` by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_mirror: Option<LinearMirrorConfig>,
     #[serde(default = "default_decision_group")]
     pub decision_group: String,
     #[serde(default)]
@@ -678,6 +682,12 @@ impl FleetConfig {
         self.swarm.as_ref().filter(|swarm| swarm.enabled)
     }
 
+    /// The configured Linear live claim mirror, when present and enabled.
+    #[must_use]
+    pub fn active_linear_mirror(&self) -> Option<&LinearMirrorConfig> {
+        self.linear_mirror.as_ref().filter(|mirror| mirror.enabled)
+    }
+
     /// The configured Slurm cluster integration, when present and enabled.
     #[must_use]
     pub fn active_slurm(&self) -> Option<&SlurmFleetConfig> {
@@ -953,6 +963,11 @@ impl FleetConfig {
             if !seen_hook_ids.insert(hook.id.as_str()) {
                 return Err(format!("merge_train_hooks id {:?} is duplicated", hook.id));
             }
+        }
+        if let Some(linear_mirror) = &self.linear_mirror {
+            linear_mirror
+                .validate()
+                .map_err(|error| format!("linear_mirror is invalid: {error:?}"))?;
         }
         self.validate_policy()?;
         self.validate_dispatch()
@@ -1316,6 +1331,7 @@ pub struct ConfigCheckReport {
     pub listen: Vec<String>,
     pub dispatch: bool,
     pub swarm: bool,
+    pub linear_mirror: bool,
     pub slurm_enabled: bool,
     pub peers: usize,
     pub cairn_roots: usize,
@@ -1393,6 +1409,7 @@ pub fn validate_config_bundle(
         listen: config.listen.clone(),
         dispatch: config.dispatch.enabled,
         swarm: config.active_swarm().is_some(),
+        linear_mirror: config.active_linear_mirror().is_some(),
         slurm_enabled: config.active_slurm().is_some(),
         peers: config.peers.len(),
         cairn_roots: config.cairn_roots.len(),
@@ -2517,6 +2534,63 @@ mod tests {
             assert!(
                 parse(&bad_cfg).is_err(),
                 "expected reject for merge_train_hooks={bad_hooks}"
+            );
+        }
+    }
+
+    #[test]
+    fn linear_mirror_is_opt_in_and_validates_required_state_mappings() {
+        let base_bytes = serde_json::to_vec(&document()).unwrap_or_else(|_| unreachable!());
+        let base_report = validate_config_bundle(&base_bytes, None, None, true)
+            .unwrap_or_else(|error| unreachable!("{error}"));
+        assert!(!base_report.linear_mirror);
+
+        // Disabled mirror passes without secret_file or states.
+        let mut disabled = document();
+        set(&mut disabled, "/linear_mirror", json!({ "enabled": false }));
+        let disabled_cfg = parse(&disabled).unwrap_or_else(|error| unreachable!("{error}"));
+        assert!(disabled_cfg.active_linear_mirror().is_none());
+
+        // Enabled mirror with all required mappings succeeds and sets check-config report flag.
+        let mut enabled = document();
+        set(
+            &mut enabled,
+            "/linear_mirror",
+            json!({
+                "enabled": true,
+                "secret_file": "/run/secrets/linear-api-key",
+                "in_progress_state": "In Progress",
+                "in_review_state": "In Review",
+                "todo_state": "Todo",
+                "team_keys": ["ENG"]
+            }),
+        );
+        let enabled_bytes = serde_json::to_vec(&enabled).unwrap_or_else(|_| unreachable!());
+        let enabled_report = validate_config_bundle(&enabled_bytes, None, None, true)
+            .unwrap_or_else(|error| unreachable!("{error}"));
+        assert!(enabled_report.linear_mirror);
+
+        // Missing state mapping or relative secret path fails closed.
+        for bad in [
+            json!({
+                "enabled": true,
+                "secret_file": "/run/secrets/linear-api-key",
+                "in_progress_state": "In Progress",
+                "todo_state": "Todo"
+            }),
+            json!({
+                "enabled": true,
+                "secret_file": "relative/key",
+                "in_progress_state": "In Progress",
+                "in_review_state": "In Review",
+                "todo_state": "Todo"
+            }),
+        ] {
+            let mut bad_cfg = document();
+            set(&mut bad_cfg, "/linear_mirror", bad.clone());
+            assert!(
+                parse(&bad_cfg).is_err(),
+                "expected reject for linear_mirror={bad}"
             );
         }
     }

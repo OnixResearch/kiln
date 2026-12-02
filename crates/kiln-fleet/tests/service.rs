@@ -8747,3 +8747,223 @@ fn cairn_auto_import_on_enroll_sync_cairns_and_slurm_dag_launch_end_to_end()
 
     Ok(())
 }
+
+#[test]
+fn linear_work_items_list_cleanly_and_live_claim_mirror_isolates_failures() -> TestResult {
+    use kiln_adapter_linear::mirror::{
+        LinearClaimMirror, LinearMirrorConfig, LinearMirrorTransport,
+    };
+    use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    struct ScriptedLinearTransport {
+        responses: Mutex<Vec<PortResult<Vec<u8>>>>,
+        requests: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl LinearMirrorTransport for ScriptedLinearTransport {
+        fn post_graphql(&self, payload: &Value) -> PortResult<Vec<u8>> {
+            if let Ok(mut guard) = self.requests.lock() {
+                guard.push(payload.clone());
+            }
+            let mut guard = self.responses.lock().unwrap_or_else(|_| unreachable!());
+            if guard.is_empty() {
+                return Err(PortFailure::Infrastructure(InfrastructureFailure {
+                    code: "linear_server_error".to_owned(),
+                    message: "simulated 503".to_owned(),
+                }));
+            }
+            guard.remove(0)
+        }
+    }
+
+    let lookup_ok = || -> PortResult<Vec<u8>> {
+        Ok(serde_json::to_vec(&json!({
+            "data": {
+                "issue": {
+                    "id": "uuid-eng-777",
+                    "identifier": "ENG-777",
+                    "labelIds": [],
+                    "team": {
+                        "states": {
+                            "nodes": [
+                                { "id": "st-todo", "name": "Todo" },
+                                { "id": "st-prog", "name": "In Progress" },
+                                { "id": "st-rev", "name": "In Review" }
+                            ]
+                        }
+                    }
+                }
+            }
+        }))
+        .unwrap_or_else(|_| unreachable!()))
+    };
+    let update_ok = || -> PortResult<Vec<u8>> {
+        Ok(serde_json::to_vec(&json!({
+            "data": { "issueUpdate": { "success": true, "issue": { "id": "uuid-eng-777", "identifier": "ENG-777" } } }
+        }))
+        .unwrap_or_else(|_| unreachable!()))
+    };
+    let comment_ok = |id: &str| -> PortResult<Vec<u8>> {
+        Ok(serde_json::to_vec(&json!({
+            "data": { "commentCreate": { "success": true, "comment": { "id": id } } }
+        }))
+        .unwrap_or_else(|_| unreachable!()))
+    };
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let transport = ScriptedLinearTransport {
+        responses: Mutex::new(vec![
+            // 1. Grant ENG-777 -> lookup + update(In Progress) + comment
+            lookup_ok(),
+            update_ok(),
+            comment_ok("c-grant"),
+            // 2. Renew ENG-777 (new TTL) -> lookup + comment
+            lookup_ok(),
+            comment_ok("c-renew"),
+            // 3. Release ENG-777 -> simulated 401/429/500 failure (must NOT block Kiln SQLite!)
+            Err(PortFailure::Unknown(InfrastructureFailure {
+                code: "linear_rate_limited".to_owned(),
+                message: "HTTP 429".to_owned(),
+            })),
+        ]),
+        requests: Arc::clone(&requests),
+    };
+    let mirror_cfg = LinearMirrorConfig {
+        enabled: true,
+        endpoint: Some("http://127.0.0.1:18080/graphql".to_owned()),
+        secret_file: Some(std::path::PathBuf::from("/run/secrets/linear-api-key")),
+        timeout_ms: 5_000,
+        in_progress_state: Some("In Progress".to_owned()),
+        in_review_state: Some("In Review".to_owned()),
+        todo_state: Some("Todo".to_owned()),
+        claim_label_id: Some("lbl-claimed".to_owned()),
+        team_keys: BTreeSet::from(["ENG".to_owned()]),
+    };
+    let mirror = Arc::new(LinearClaimMirror::with_transport(
+        mirror_cfg,
+        Box::new(transport),
+    ));
+
+    let mut fixture = fixture()?;
+    let service = Arc::try_unwrap(fixture.service)
+        .map_err(|_| "fixture service unexpectedly shared")?
+        .with_linear_mirror(Some(mirror));
+    fixture.service = Arc::new(service);
+
+    // Admit a LinearIssue work item and verify /v1/work exposes source_kind=linear_issue.
+    let profile = common::content('b');
+    let mut linear_work = common::work(&"a".repeat(40), &profile, &["src"])?;
+    linear_work.title = "ENG-777: Wire Linear claim mirror".to_owned();
+    linear_work.aliases = vec![SourceRef {
+        kind: WorkSourceKind::LinearIssue,
+        source: ExternalRef::new("linear", "issue", "ENG-777").map_err(|error| error.message)?,
+        native_id: "ENG-777".to_owned(),
+        version: common::content('7'),
+    }];
+    let mut store = fixture.service.store.open_coordinator()?;
+    store.admit(&linear_work, None)?;
+    drop(store);
+
+    let work_resp = fixture.call(PEER, "GET", "/v1/work", None);
+    assert_eq!(work_resp.status, 200);
+    assert_eq!(
+        work_resp.body.pointer("/ranked/0/source_kind"),
+        Some(&json!("linear_issue"))
+    );
+    assert_eq!(
+        work_resp.body.pointer("/ranked/0/sources/0/kind"),
+        Some(&json!("linear_issue"))
+    );
+    assert_eq!(
+        work_resp.body.pointer("/ranked/0/sources/0/native_id"),
+        Some(&json!("ENG-777"))
+    );
+
+    // 1. Grant claim referencing ENG-777 -> 201 and mirrored to Linear.
+    let grant = fixture.service.route(
+        PEER,
+        &request(
+            "POST",
+            "/v1/claims",
+            Some(json!({
+                "scope": format!("{} src", common::REPOSITORY),
+                "tool": "antigravity",
+                "session": "sess-linear-1",
+                "purpose": "ENG-777 implement linear intake",
+                "lease_minutes": 30
+            })),
+        ),
+        1_000_000,
+    );
+    assert_eq!(grant.status, 201, "{}", grant.body);
+    let claim_id = text(&grant.body, "/claim/identity").to_owned();
+    let fence = grant
+        .body
+        .pointer("/claim/fence")
+        .and_then(Value::as_u64)
+        .ok_or("missing fence")?;
+
+    // 2. Renew with identical TTL (same timestamp + same 30m lease) -> 200, zero extra GraphQL calls!
+    let noop_renew = fixture.service.route(
+        PEER,
+        &request(
+            "POST",
+            &format!("/v1/claims/{claim_id}/renew"),
+            Some(json!({ "fence": fence, "lease_minutes": 30 })),
+        ),
+        1_000_000,
+    );
+    assert_eq!(noop_renew.status, 200, "{}", noop_renew.body);
+    let fence_2 = noop_renew
+        .body
+        .pointer("/claim/fence")
+        .and_then(Value::as_u64)
+        .ok_or("missing fence 2")?;
+
+    // 3. Renew with extended TTL (+10 minutes later) -> 200 and mirrored!
+    let real_renew = fixture.service.route(
+        PEER,
+        &request(
+            "POST",
+            &format!("/v1/claims/{claim_id}/renew"),
+            Some(json!({ "fence": fence_2, "lease_minutes": 30 })),
+        ),
+        1_600_000,
+    );
+    assert_eq!(real_renew.status, 200, "{}", real_renew.body);
+    let fence_3 = real_renew
+        .body
+        .pointer("/claim/fence")
+        .and_then(Value::as_u64)
+        .ok_or("missing fence 3")?;
+
+    // 4. Release when Linear returns 429 -> Kiln SQLite STILL commits and returns 200!
+    let release = fixture.service.route(
+        PEER,
+        &request(
+            "POST",
+            &format!("/v1/claims/{claim_id}/release"),
+            Some(json!({ "fence": fence_3, "note": "done" })),
+        ),
+        1_700_000,
+    );
+    assert_eq!(release.status, 200, "{}", release.body);
+    assert_eq!(text(&release.body, "/outcome"), "released");
+
+    // Verify exact GraphQL calls: 3 (grant) + 0 (identical TTL renew) + 2 (real renew) + 1 (failed release lookup) = 6.
+    let sent = requests.lock().unwrap_or_else(|_| unreachable!());
+    assert_eq!(sent.len(), 6, "unexpected GraphQL call count: {sent:?}");
+    assert_eq!(
+        sent.get(1)
+            .and_then(|v| v.pointer("/variables/input/stateId")),
+        Some(&json!("st-prog"))
+    );
+    assert_eq!(
+        sent.get(1)
+            .and_then(|v| v.pointer("/variables/input/labelIds")),
+        Some(&json!(["lbl-claimed"]))
+    );
+    Ok(())
+}

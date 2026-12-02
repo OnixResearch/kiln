@@ -846,6 +846,7 @@ fn run_with(
         || !work.aliases.iter().any(|source| {
             let kind = match source.kind {
                 kiln_core::implementation::WorkSourceKind::GitHubIssue => "github_issue",
+                kiln_core::implementation::WorkSourceKind::LinearIssue => "linear_issue",
                 kiln_core::implementation::WorkSourceKind::CairnTask => "cairn_task",
                 kiln_core::implementation::WorkSourceKind::CairnArtifact => "cairn_artifact",
             };

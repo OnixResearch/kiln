@@ -92,14 +92,18 @@ pub const MAX_ATTEMPTS_BOUND: u8 = 10;
 pub enum WorkSourceKind {
     #[serde(rename = "github_issue", alias = "git_hub_issue")]
     GitHubIssue,
+    #[serde(rename = "linear_issue")]
+    LinearIssue,
     CairnTask,
     CairnArtifact,
 }
 
 impl WorkSourceKind {
-    const fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::GitHubIssue => "github_issue",
+            Self::LinearIssue => "linear_issue",
             Self::CairnTask => "cairn_task",
             Self::CairnArtifact => "cairn_artifact",
         }
@@ -957,6 +961,7 @@ mod tests {
     fn source(kind: WorkSourceKind, native_id: &str, version: char) -> SourceRef {
         let (namespace, native_kind, id) = match kind {
             WorkSourceKind::GitHubIssue => ("github", "issue", native_id),
+            WorkSourceKind::LinearIssue => ("linear", "issue", native_id),
             WorkSourceKind::CairnTask => ("cairn", "task", native_id),
             WorkSourceKind::CairnArtifact => ("cairn", "artifact", native_id),
         };
@@ -1747,5 +1752,36 @@ mod tests {
                 assert_eq!(ledger.find_current_by_identity(id), Some(expected));
             }
         }
+    }
+
+    #[test]
+    fn linear_issue_source_kind_roundtrips_and_is_distinct_from_cairn_and_github() {
+        let encoded =
+            serde_json::to_string(&WorkSourceKind::LinearIssue).unwrap_or_else(|_| unreachable!());
+        assert_eq!(encoded, "\"linear_issue\"");
+        let decoded: WorkSourceKind =
+            serde_json::from_str(&encoded).unwrap_or_else(|_| unreachable!());
+        assert_eq!(decoded, WorkSourceKind::LinearIssue);
+        assert_eq!(WorkSourceKind::LinearIssue.as_str(), "linear_issue");
+
+        let mut ledger = WorkLedger::default();
+        let linear = work(vec![source(WorkSourceKind::LinearIssue, "ENG-123", '1')]);
+        let github = work(vec![source(WorkSourceKind::GitHubIssue, "ENG-123", '1')]);
+        assert_ne!(
+            linear.canonical_key().unwrap_or_else(|_| unreachable!()),
+            github.canonical_key().unwrap_or_else(|_| unreachable!())
+        );
+        assert!(matches!(
+            ledger.admit(&linear, None, &enrollment()),
+            Ok(AdmissionDecision::Admitted {
+                eligibility: Eligibility::Ready,
+                ..
+            })
+        ));
+        // Retiring missing Cairn work must never touch Linear issues.
+        let retired =
+            ledger.retire_missing_cairn_work("onix/kiln", &BTreeSet::new(), &BTreeSet::new());
+        assert!(retired.is_empty());
+        assert_eq!(ledger.current().count(), 1);
     }
 }
