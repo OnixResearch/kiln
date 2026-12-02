@@ -137,6 +137,10 @@ pub enum CairnError {
         code: &'static str,
         message: String,
     },
+    Forbidden {
+        code: &'static str,
+        message: String,
+    },
     NotFound {
         code: &'static str,
         message: String,
@@ -160,6 +164,13 @@ pub enum CairnError {
 impl CairnError {
     fn invalid(code: &'static str, message: impl Into<String>) -> Self {
         Self::Invalid {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn forbidden(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Forbidden {
             code,
             message: message.into(),
         }
@@ -271,41 +282,89 @@ pub fn validate_domain(domain: Option<&str>) -> Result<Option<String>, String> {
     Ok(Some(trimmed.to_owned()))
 }
 
-/// Pure task checklist parser extracting `- [x]` / `- [ ]` lines from `tasks.md`.
+/// Pure task checklist parser extracting markdown task lines (`- [x]`, `* [ ]`,
+/// `+ [X]`, `1. [ ]`, `1) [x]`) from `tasks.md` while ignoring fenced code blocks.
 #[must_use]
 pub fn parse_task_items(markdown: &str) -> Vec<TaskItem> {
     let mut items = Vec::new();
+    let mut active_fence: Option<(u8, usize)> = None;
     for line in markdown.lines() {
         let trimmed = line.trim_start();
-        let parsed = if let Some(rest) = trimmed
-            .strip_prefix("- [x]")
-            .or_else(|| trimmed.strip_prefix("- [X]"))
-            .or_else(|| trimmed.strip_prefix("* [x]"))
-            .or_else(|| trimmed.strip_prefix("* [X]"))
-        {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                Some((true, rest.trim().to_owned()))
-            } else {
-                None
+        if let Some((fence_byte, fence_len)) = detect_fence_marker(trimmed) {
+            match active_fence {
+                Some((open_byte, open_len)) if open_byte == fence_byte && fence_len >= open_len => {
+                    active_fence = None;
+                }
+                None => {
+                    active_fence = Some((fence_byte, fence_len));
+                }
+                _ => {}
             }
-        } else if let Some(rest) = trimmed
-            .strip_prefix("- [ ]")
-            .or_else(|| trimmed.strip_prefix("* [ ]"))
-        {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                Some((false, rest.trim().to_owned()))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some((done, text)) = parsed {
+            continue;
+        }
+        if active_fence.is_some() {
+            continue;
+        }
+        if let Some((done, text)) = parse_task_checkbox_line(trimmed) {
             let index = items.len();
             items.push(TaskItem { index, done, text });
         }
     }
     items
+}
+
+fn detect_fence_marker(trimmed: &str) -> Option<(u8, usize)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first).count();
+    (len >= 3).then_some((first, len))
+}
+
+fn strip_list_marker(trimmed: &str) -> Option<&str> {
+    let bytes = trimmed.as_bytes();
+    let first = *bytes.first()?;
+    if matches!(first, b'-' | b'*' | b'+') {
+        let after = trimmed.get(1..)?;
+        if after.starts_with(char::is_whitespace) {
+            return Some(after.trim_start());
+        }
+        return None;
+    }
+    if first.is_ascii_digit() {
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 6 {
+            return None;
+        }
+        let delim = *bytes.get(digits)?;
+        if delim == b'.' || delim == b')' {
+            let after = trimmed.get(digits + 1..)?;
+            if after.starts_with(char::is_whitespace) {
+                return Some(after.trim_start());
+            }
+        }
+    }
+    None
+}
+
+fn parse_task_checkbox_line(trimmed: &str) -> Option<(bool, String)> {
+    let after_marker = strip_list_marker(trimmed)?;
+    let (done, rest) = if let Some(rest) = after_marker
+        .strip_prefix("[x]")
+        .or_else(|| after_marker.strip_prefix("[X]"))
+    {
+        (true, rest)
+    } else if let Some(rest) = after_marker.strip_prefix("[ ]") {
+        (false, rest)
+    } else {
+        return None;
+    };
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some((done, rest.trim().to_owned()))
+    } else {
+        None
+    }
 }
 
 /// Pure stage classifier matching Cairn lifecycle progression.
@@ -720,6 +779,59 @@ fn collect_specs_recursive(root: &Path, current: &Path, out: &mut Vec<String>) {
     }
 }
 
+fn read_change_summary(
+    repository: &str,
+    change_id: &str,
+    dir: &Path,
+    archived: bool,
+) -> Result<CairnChangeSummary, CairnError> {
+    let proposal_path = dir.join("proposal.md");
+    let design_path = dir.join("design.md");
+    let tasks_path = dir.join("tasks.md");
+    let deps_path = dir.join("dependencies.json");
+    let metadata_path = dir.join("metadata.json");
+
+    let proposal = read_optional_bounded(&proposal_path)?.unwrap_or_default();
+    let design = read_optional_bounded(&design_path)?.unwrap_or_default();
+    let tasks = read_optional_bounded(&tasks_path)?.unwrap_or_default();
+    let deps_raw = read_optional_bounded(&deps_path)?;
+    let meta_raw = read_optional_bounded(&metadata_path)?;
+
+    let task_items = parse_task_items(&tasks);
+    let task_total = u32::try_from(task_items.len()).unwrap_or(u32::MAX);
+    let task_done =
+        u32::try_from(task_items.iter().filter(|item| item.done).count()).unwrap_or(u32::MAX);
+    let stage = classify_stage(archived, &proposal, &design, &tasks, task_total);
+    let depends_on = parse_dependencies(deps_raw.as_deref(), &proposal, meta_raw.as_deref());
+    let summary_text = extract_summary(&proposal, change_id);
+
+    let updated_ms = [
+        file_mtime_ms(dir),
+        file_mtime_ms(&proposal_path),
+        file_mtime_ms(&design_path),
+        file_mtime_ms(&tasks_path),
+        file_mtime_ms(&deps_path),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+
+    Ok(CairnChangeSummary {
+        repository: repository.to_owned(),
+        change_id: change_id.to_owned(),
+        stage,
+        archived,
+        has_proposal: !proposal.trim().is_empty(),
+        has_design: !design.trim().is_empty(),
+        has_tasks: !tasks.trim().is_empty(),
+        task_done,
+        task_total,
+        depends_on,
+        summary: summary_text,
+        updated_ms,
+    })
+}
+
 fn read_change_dir(
     repository: &str,
     change_id: &str,
@@ -802,6 +914,74 @@ fn read_change_dir(
     };
 
     Ok((summary, detail))
+}
+
+fn scan_repo_change_summaries(
+    project: &ProjectRecord,
+    include_archived: bool,
+) -> Result<Vec<CairnChangeSummary>, CairnError> {
+    let checkout = require_checkout(project)?;
+    let cairn_root = checkout.join(".cairn");
+    if !is_plain_dir(&cairn_root) {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    let changes_dir = cairn_root.join("changes");
+    if is_plain_dir(&changes_dir) {
+        collect_dir_change_summaries(&project.repository, &changes_dir, false, &mut out)?;
+    }
+    if include_archived {
+        let archive_dir = cairn_root.join("archive");
+        if is_plain_dir(&archive_dir) {
+            collect_dir_change_summaries(&project.repository, &archive_dir, true, &mut out)?;
+        }
+    }
+    out.sort_by(|a, b| {
+        a.archived
+            .cmp(&b.archived)
+            .then_with(|| a.change_id.cmp(&b.change_id))
+    });
+    Ok(out)
+}
+
+fn collect_dir_change_summaries(
+    repository: &str,
+    parent: &Path,
+    archived: bool,
+    out: &mut Vec<CairnChangeSummary>,
+) -> Result<(), CairnError> {
+    let entries = fs::read_dir(parent).map_err(|err| {
+        CairnError::internal(
+            "cairn_scan_failed",
+            format!("cannot read `{}`: {err}", parent.display()),
+        )
+    })?;
+    let mut dirs: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|v| v.path())).collect();
+    dirs.sort();
+    for path in dirs.into_iter().take(MAX_CAIRN_CHANGES_SCAN) {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let raw_id = if archived {
+            strip_archive_date_prefix(name)
+        } else {
+            name
+        };
+        let Ok(change_id) = validate_change_id(raw_id) else {
+            continue;
+        };
+        if let Ok(summary) = read_change_summary(repository, &change_id, &path, archived) {
+            out.push(summary);
+        }
+    }
+    Ok(())
 }
 
 fn scan_repo_changes(
@@ -937,6 +1117,24 @@ fn find_existing_archived_dir(checkout: &Path, change_id: &str) -> Option<String
     None
 }
 
+fn map_io_write_error(
+    fallback_code: &'static str,
+    context: String,
+    err: &std::io::Error,
+) -> CairnError {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        CairnError::forbidden(
+            "cairn_checkout_readonly",
+            format!("{context}: checkout is read-only or not writable ({err})"),
+        )
+    } else {
+        CairnError::internal(fallback_code, format!("{context}: {err}"))
+    }
+}
+
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CairnError> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -951,9 +1149,10 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CairnError> {
         _ => Path::new("."),
     };
     fs::create_dir_all(parent).map_err(|err| {
-        CairnError::internal(
+        map_io_write_error(
             "cairn_write_failed",
-            format!("cannot create directory `{}`: {err}", parent.display()),
+            format!("cannot create directory `{}`", parent.display()),
+            &err,
         )
     })?;
     let leaf = path
@@ -968,9 +1167,10 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CairnError> {
         .create_new(true)
         .open(&temp_path)
         .map_err(|err| {
-            CairnError::internal(
+            map_io_write_error(
                 "cairn_write_failed",
-                format!("cannot stage `{}`: {err}", temp_path.display()),
+                format!("cannot stage `{}`", temp_path.display()),
+                &err,
             )
         })?;
     let res = (|| -> Result<(), std::io::Error> {
@@ -981,16 +1181,18 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), CairnError> {
     drop(file);
     if let Err(err) = res {
         let _ = fs::remove_file(&temp_path);
-        return Err(CairnError::internal(
+        return Err(map_io_write_error(
             "cairn_write_failed",
-            format!("cannot write `{}`: {err}", path.display()),
+            format!("cannot write `{}`", path.display()),
+            &err,
         ));
     }
     if let Err(err) = fs::rename(&temp_path, path) {
         let _ = fs::remove_file(&temp_path);
-        return Err(CairnError::internal(
+        return Err(map_io_write_error(
             "cairn_write_failed",
-            format!("cannot rename `{}`: {err}", path.display()),
+            format!("cannot rename `{}`", path.display()),
+            &err,
         ));
     }
     Ok(())
@@ -1019,19 +1221,15 @@ pub fn list_changes(
             ));
         };
         repositories.push(project.repository.clone());
-        for (summary, _) in scan_repo_changes(project, include_archived)? {
-            changes.push(summary);
-        }
+        changes.extend(scan_repo_change_summaries(project, include_archived)?);
     } else {
         for project in projects {
             if project.checkout.is_none() {
                 continue;
             }
-            if let Ok(items) = scan_repo_changes(project, include_archived) {
+            if let Ok(items) = scan_repo_change_summaries(project, include_archived) {
                 repositories.push(project.repository.clone());
-                for (summary, _) in items {
-                    changes.push(summary);
-                }
+                changes.extend(items);
             }
         }
     }
@@ -1136,9 +1334,10 @@ pub fn create_change(
         }
     } else {
         fs::create_dir_all(change_dir.join("specs")).map_err(|err| {
-            CairnError::internal(
+            map_io_write_error(
                 "cairn_write_failed",
-                format!("cannot create `{}`: {err}", change_dir.display()),
+                format!("cannot create `{}`", change_dir.display()),
+                &err,
             )
         })?;
         let proposal = render_native_proposal(&change_id, &request, domain.as_deref());
@@ -1188,19 +1387,20 @@ pub fn update_artifact_cas(
     let target = change_dir.join(artifact.filename());
     if let Some(expected_raw) = expected_blake3 {
         let expected = expected_raw.trim();
-        if let Some(existing) = read_optional_bounded(&target)? {
-            let current_blake3 = blake3::hash(existing.as_bytes()).to_hex().to_string();
-            if !current_blake3.eq_ignore_ascii_case(expected) {
-                return Err(CairnError::CasConflict {
-                    code: "cairn_cas_conflict",
-                    message: format!(
-                        "cairn artifact `{}` was modified concurrently (expected {expected}, current {current_blake3})",
-                        artifact.filename()
-                    ),
-                    expected_blake3: expected.to_owned(),
-                    current_blake3,
-                });
-            }
+        let existing = read_optional_bounded(&target)?;
+        let current_blake3 = blake3::hash(existing.as_deref().unwrap_or("").as_bytes())
+            .to_hex()
+            .to_string();
+        if !current_blake3.eq_ignore_ascii_case(expected) {
+            return Err(CairnError::CasConflict {
+                code: "cairn_cas_conflict",
+                message: format!(
+                    "cairn artifact `{}` was modified concurrently (expected {expected}, current {current_blake3})",
+                    artifact.filename()
+                ),
+                expected_blake3: expected.to_owned(),
+                current_blake3,
+            });
         }
     }
     write_file_atomic(&target, content.as_bytes())?;
@@ -1424,12 +1624,10 @@ pub fn archive_change(
     let archived_id = format!("{date_prefix}-{change_id}");
     let archive_root = checkout.join(".cairn").join("archive");
     fs::create_dir_all(&archive_root).map_err(|err| {
-        CairnError::internal(
+        map_io_write_error(
             "cairn_archive_failed",
-            format!(
-                "cannot create archive dir `{}`: {err}",
-                archive_root.display()
-            ),
+            format!("cannot create archive dir `{}`", archive_root.display()),
+            &err,
         )
     })?;
     let dst_dir = archive_root.join(&archived_id);
@@ -1440,9 +1638,10 @@ pub fn archive_change(
         ));
     }
     fs::rename(&src_dir, &dst_dir).map_err(|err| {
-        CairnError::internal(
+        map_io_write_error(
             "cairn_archive_failed",
-            format!("cannot move change into archive: {err}"),
+            "cannot move change into archive".to_owned(),
+            &err,
         )
     })?;
     Ok(archived_id)
@@ -1997,5 +2196,196 @@ mod tests {
         assert!(validate_change_request("   \n\t  ").is_err());
         assert!(validate_change_request(&"r".repeat(MAX_CAIRN_REQUEST_BYTES + 1)).is_err());
         assert!(validate_change_request("Build\n\tclean\r\nrequest").is_ok());
+    }
+
+    #[test]
+    fn parse_task_items_supports_extended_markdown_bullets_and_skips_code_fences() {
+        let md = "\
+## Tasks
+- [x] Dash done
+*  [ ] Star multi-space todo
++ [X] Plus uppercase done
+1. [ ] Ordered dot todo
+2) [x] Ordered paren done
+```markdown
+- [ ] Not a real task inside backtick fence
++ [x] Also ignored
+```
+~~~
+1. [x] Ignored inside tilde fence
+~~~
+- [x]NoSpaceAfterCheckboxIgnored
+- [ ] Final real todo
+";
+        let items = parse_task_items(md);
+        let pairs: Vec<(bool, &str)> = items.iter().map(|i| (i.done, i.text.as_str())).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                (true, "Dash done"),
+                (false, "Star multi-space todo"),
+                (true, "Plus uppercase done"),
+                (false, "Ordered dot todo"),
+                (true, "Ordered paren done"),
+                (false, "Final real todo"),
+            ]
+        );
+        for (idx, item) in items.iter().enumerate() {
+            assert_eq!(item.index, idx);
+        }
+    }
+
+    #[test]
+    fn cas_update_checks_empty_file_digest_and_missing_cairn_fails_cleanly() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let project = test_project(dir.path());
+
+        // Missing .cairn: list_changes returns empty cleanly; mutations return NotFound.
+        let (listed, repos) = list_changes(
+            std::slice::from_ref(&project),
+            Some(&project.repository),
+            false,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(listed.is_empty());
+        assert_eq!(repos, vec!["onixresearch/kiln".to_owned()]);
+        assert!(matches!(
+            validate_change(&project, "ghost", None),
+            Err(CairnError::NotFound {
+                code: "cairn_change_unknown",
+                ..
+            })
+        ));
+        assert!(matches!(
+            update_artifact_cas(
+                &project,
+                "ghost",
+                CairnArtifactKind::Tasks,
+                "- [ ] a\n",
+                None
+            ),
+            Err(CairnError::NotFound {
+                code: "cairn_change_unknown",
+                ..
+            })
+        ));
+        assert!(matches!(
+            archive_change(&project, "ghost", 1_796_097_000_000),
+            Err(CairnError::NotFound {
+                code: "cairn_change_unknown",
+                ..
+            })
+        ));
+
+        // Create a change and remove design.md to simulate an absent artifact file.
+        create_change(&project, "cas-test", "Verify empty CAS", None, None)
+            .map_err(|e| format!("{e:?}"))?;
+        let design_path = dir
+            .path()
+            .join(".cairn")
+            .join("changes")
+            .join("cas-test")
+            .join("design.md");
+        fs::remove_file(&design_path).map_err(|e| e.to_string())?;
+
+        // Negative: bogus expected_blake3 on absent artifact must fail with CasConflict.
+        let empty_digest = blake3::hash(b"").to_hex().to_string();
+        assert!(matches!(
+            update_artifact_cas(
+                &project,
+                "cas-test",
+                CairnArtifactKind::Design,
+                "# New Design\n",
+                Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            ),
+            Err(CairnError::CasConflict {
+                code: "cairn_cas_conflict",
+                ref current_blake3,
+                ..
+            }) if current_blake3 == &empty_digest
+        ));
+
+        // Positive: matching empty-file BLAKE3 succeeds.
+        let (summary, new_hash) = update_artifact_cas(
+            &project,
+            "cas-test",
+            CairnArtifactKind::Design,
+            "# New Design\n",
+            Some(&empty_digest),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        assert!(summary.has_design);
+        assert_eq!(
+            new_hash,
+            blake3::hash(b"# New Design\n").to_hex().to_string()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_checkout_returns_forbidden_not_internal_error() -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let checkout = dir.path().join("ro-repo");
+        fs::create_dir_all(&checkout).map_err(|e| e.to_string())?;
+        let project = test_project(&checkout);
+        create_change(&project, "existing", "Initial", None, None).map_err(|e| format!("{e:?}"))?;
+
+        let change_dir = checkout.join(".cairn").join("changes").join("existing");
+        let changes_dir = checkout.join(".cairn").join("changes");
+        let cairn_dir = checkout.join(".cairn");
+
+        // Make directories read-only (0o555) to simulate a non-writable checkout.
+        for path in [&change_dir, &changes_dir, &cairn_dir, &checkout] {
+            let mut perms = fs::metadata(path).map_err(|e| e.to_string())?.permissions();
+            perms.set_mode(0o555);
+            fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
+        }
+
+        // Only assert Forbidden when the OS enforces read-only directory permissions
+        // (root / CAP_DAC_OVERRIDE bypasses 0o555 in privileged containers).
+        let can_write_probe = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(checkout.join(".probe"))
+            .is_ok();
+        if !can_write_probe {
+            assert!(matches!(
+                create_change(&project, "second", "Blocked", None, None),
+                Err(CairnError::Forbidden {
+                    code: "cairn_checkout_readonly",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                update_artifact(
+                    &project,
+                    "existing",
+                    CairnArtifactKind::Design,
+                    "# Blocked\n"
+                ),
+                Err(CairnError::Forbidden {
+                    code: "cairn_checkout_readonly",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                archive_change(&project, "existing", 1_796_097_000_000),
+                Err(CairnError::Forbidden {
+                    code: "cairn_checkout_readonly",
+                    ..
+                })
+            ));
+        }
+
+        // Restore writable permissions so TempDir cleanup always succeeds.
+        for path in [&checkout, &cairn_dir, &changes_dir, &change_dir] {
+            let mut perms = fs::metadata(path).map_err(|e| e.to_string())?.permissions();
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(path, perms);
+        }
+        Ok(())
     }
 }

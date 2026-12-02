@@ -59,6 +59,7 @@ const MAX_DISPLAYED_SHA_CHARS: usize = 12;
 pub const COCKPIT_CSS: &str = "\
 *,*::before,*::after{box-sizing:border-box}\
 body{margin:0;padding:18px;background:var(--background);color:var(--foreground);font-family:var(--sans)}\
+a{color:var(--link)}\
 .shell{max-width:1040px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:14px;min-width:0}\
 .bar{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid var(--foreground);padding-bottom:10px;flex-wrap:wrap;min-width:0}\
 .bar-title{min-width:0;flex:1 1 320px}\
@@ -82,6 +83,7 @@ details.cairn-details summary{cursor:pointer;font-family:var(--mono);font-size:1
 .inline-form{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0;max-width:100%}\
 .proof-form{display:flex;flex-direction:column;gap:8px;margin:0}\
 .field{padding:5px 7px;font:12px/1.2 var(--mono);border:1px solid var(--frame);background:var(--background);color:var(--foreground);max-width:100%;min-width:0}\
+.field::placeholder{color:var(--muted-foreground);opacity:1}\
 .check-label{display:inline-flex;align-items:center;gap:4px;white-space:nowrap;font-family:var(--mono);font-size:12px}\
 .pill{display:inline-block;padding:2px 6px;border:1px solid var(--border-emphasis);background:var(--muted);font:600 11px/1.3 var(--mono);text-transform:uppercase;white-space:nowrap}\
 .pill-banner{white-space:normal;overflow-wrap:anywhere}\
@@ -101,9 +103,12 @@ a.btn,button.btn{display:inline-block;padding:6px 10px;border:1px solid var(--fr
 button.btn-sm{padding:4px 7px;font-size:11px}\
 a.btn:hover,button.btn:hover{background:var(--muted)}\
 a.btn.mod-on{background:var(--foreground);color:var(--background);border-color:var(--foreground)}\
+a.btn.mod-on:hover{opacity:0.85}\
 a.btn.mod-off{opacity:0.75;border-style:dashed}\
 textarea.proof-in{width:100%;min-height:105px;padding:8px;border:1px solid var(--frame);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono)}\
 pre.proof-out{margin:0;padding:10px;border:1px solid var(--border-emphasis);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono);overflow:auto}\
+.cairn-change-id{min-width:13ch}\
+@media(max-width:720px){body{padding:12px}table.tbl{font-size:11.5px}table.tbl th,table.tbl td{padding:4px 5px}table.tbl .field{padding:3px 5px;font-size:11px;max-width:130px}}\
 ";
 
 const DEFAULT_EGGLOG_SAMPLE: &str = r#"{
@@ -525,23 +530,11 @@ pub fn parse_action(body: &[u8]) -> Result<CockpitAction, &'static str> {
         }
         "finalizer_force_clear" => {
             let attempt = fields.get("attempt").map(String::as_str).unwrap_or("");
-            if attempt.is_empty()
-                || attempt.len() > 128
-                || !attempt
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            {
+            if !valid_attempt_id(attempt) {
                 return Err("invalid_attempt");
             }
             let key = fields.get("key").map(String::as_str).unwrap_or("");
-            if !matches!(
-                key,
-                "worktree_pruned"
-                    | "claim_released"
-                    | "herdr_pane_closed"
-                    | "guest_stopped"
-                    | "artifact_flushed"
-            ) {
+            if !is_valid_finalizer_key(key) {
                 return Err("invalid_finalizer_key");
             }
             let reason = fields.get("reason").map(|r| r.trim()).unwrap_or("");
@@ -790,6 +783,7 @@ fn notice_pill_class(msg: &str) -> &'static str {
         || lower.starts_with("invalid_")
         || lower.starts_with("unknown_")
         || lower.starts_with("missing_")
+        || lower.starts_with("empty_")
     {
         "pill danger pill-banner"
     } else if lower.contains("dry_run") || lower.contains("409") {
@@ -960,6 +954,7 @@ pub struct CockpitRenderData<'a> {
     pub head_rv: u64,
     pub run_count: usize,
     pub notice: Option<&'a str>,
+    pub egglog_payload: Option<&'a str>,
     pub egglog_result: Option<&'a str>,
 }
 
@@ -1000,6 +995,7 @@ pub fn render_html_with_modules(
         head_rv,
         run_count,
         notice,
+        egglog_payload: None,
         egglog_result,
     };
     render_html_full(&data, modules)
@@ -1138,6 +1134,7 @@ pub fn render_html_full(data: &CockpitRenderData<'_>, modules: &CockpitModules) 
     }
     if effective_modules.is_enabled(CockpitModule::Egglog) {
         sections_html.push_str(&render_egglog_section(
+            data.egglog_payload,
             data.egglog_result,
             &hidden_modules_input,
         ));
@@ -1158,7 +1155,7 @@ pub fn render_html_full(data: &CockpitRenderData<'_>, modules: &CockpitModules) 
     };
 
     let html = format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Kiln Factory Steering Cockpit</title>\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n<link rel=\"stylesheet\" href=\"/identity.css\">\n<link rel=\"stylesheet\" href=\"{CSS_ROUTE}\">\n</head>\n<body>\n<main class=\"shell\">\n<header class=\"bar\">\n<div class=\"bar-title\"><h1 class=\"title\">Kiln Factory Steering Cockpit</h1><div class=\"muted mono\">{} · RV:{} · kiln-ui-core 4-tier safety · freshness &le; {}ms · {} runs · {} claims{extra_counts}</div></div>\n<div class=\"actions\"><span class=\"{dispatch_pill_cls}\">DISPATCH: {}</span>{dispatch_form}<a class=\"btn\" href=\"/\">Legacy Console</a><a class=\"btn\" href=\"/api/fleet/snapshot\">Snapshot JSON</a></div>\n</header>\n{module_bar_html}\n{notice_html}{sections_html}</main>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<title>Kiln Factory Steering Cockpit</title>\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n<link rel=\"stylesheet\" href=\"/identity.css\">\n<link rel=\"stylesheet\" href=\"{CSS_ROUTE}\">\n</head>\n<body>\n<main class=\"shell\">\n<header class=\"bar\">\n<div class=\"bar-title\"><h1 class=\"title\">Kiln Factory Steering Cockpit</h1><div class=\"muted mono\">{} · RV:{} · kiln-ui-core 4-tier safety · freshness &le; {}ms · {} runs · {} claims{extra_counts}</div></div>\n<div class=\"actions\"><span class=\"{dispatch_pill_cls}\">DISPATCH: {}</span>{dispatch_form}<a class=\"btn\" href=\"/\">Legacy Console</a><a class=\"btn\" href=\"/api/fleet/snapshot\">Snapshot JSON</a></div>\n</header>\n{module_bar_html}\n{notice_html}{sections_html}</main>\n</body>\n</html>\n",
         escape_html(data.service_label),
         data.head_rv,
         CONTROL_FRESHNESS_MS,
@@ -1385,10 +1382,20 @@ fn render_machines_section(
             let next_pause = if paused { "false" } else { "true" };
             let pause_label = if paused { "Resume" } else { "Pause" };
             let escaped_name = escape_html(name);
+            let control_forms = if valid_machine_label(name) {
+                format!(
+                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"pause\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"pause\" value=\"{next_pause}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">{pause_label}</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">{drain_label}</button></form>"
+                )
+            } else {
+                String::new()
+            };
             machines_html.push_str(&format!(
-                "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong>{escaped_name}</strong><span class=\"{state_cls}\">{}</span>{drift_badge}{pause_badge}{taint_badge}{slots_badges}{conditions_badges}</div></div><div class=\"actions\">{pressure_badge}<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"pause\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"pause\" value=\"{next_pause}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">{pause_label}</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\">{hidden_modules_input}<button class=\"btn\" type=\"submit\">{drain_label}</button></form></div></div>",
+                "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong>{escaped_name}</strong><span class=\"{state_cls}\">{}</span>{drift_badge}{pause_badge}{taint_badge}{slots_badges}{conditions_badges}</div></div><div class=\"actions\">{pressure_badge}{control_forms}</div></div>",
                 escape_html(state_txt),
             ));
+        }
+        if rows.is_empty() {
+            machines_html.push_str("<div class=\"muted\">No enrolled machines reported.</div>");
         }
     } else {
         machines_html.push_str("<div class=\"muted\">Fleet machine census unavailable.</div>");
@@ -1590,8 +1597,13 @@ fn render_cairn_section_with_options(
     );
 
     let Some(rows) = projects.filter(|arr| !arr.is_empty()) else {
+        let empty_msg = if cairn_json.is_some() {
+            "No Cairn projects reported."
+        } else {
+            "Cairn projects telemetry unavailable."
+        };
         return format!(
-            "<section class=\"card\"><div class=\"row\"><div class=\"card-title\">CAIRN PROJECTS (0)</div><div class=\"actions\">{sync_all_form}</div></div><div class=\"muted\">No Cairn projects reported.</div></section>"
+            "<section class=\"card\"><div class=\"row\"><div class=\"card-title\">CAIRN PROJECTS (0)</div><div class=\"actions\">{sync_all_form}</div></div><div class=\"muted\">{empty_msg}</div></section>"
         );
     };
 
@@ -1665,7 +1677,7 @@ fn render_cairn_section_with_options(
         };
 
         let escaped_repo = escape_html(repository);
-        let launch_form = if repository.is_empty() {
+        let launch_form = if kiln_core::fleet::wire_types::RepoSlug::parse(repository).is_err() {
             String::new()
         } else if open_changes == 0 {
             "<span class=\"muted mono\">No open Cairn changes to launch.</span>".to_owned()
@@ -1767,10 +1779,11 @@ fn render_project_cairn_changes_details(
         let escaped_cid = escape_html(change_id);
         let launch_cell = if total > 0 && done >= total {
             "<span class=\"pill ok\">ALL TASKS DONE</span>".to_owned()
-        } else if parse_optional_change_id(Some(change_id))
-            .ok()
-            .flatten()
-            .is_some()
+        } else if kiln_core::fleet::wire_types::RepoSlug::parse(repository).is_ok()
+            && parse_optional_change_id(Some(change_id))
+                .ok()
+                .flatten()
+                .is_some()
         {
             format!(
                 "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{escaped_repo}\"><input type=\"hidden\" name=\"root_change_id\" value=\"{escaped_cid}\">{hidden_modules_input}<select name=\"agent_kind\" aria-label=\"Agent kind for {escaped_cid}\" class=\"field\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select>{partition_select}<label class=\"check-label\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">dry</label><button class=\"btn btn-sm\" type=\"submit\">Launch</button></form>"
@@ -1780,7 +1793,7 @@ fn render_project_cairn_changes_details(
         };
 
         rows_html.push_str(&format!(
-            "<tr><td><strong>{escaped_cid}</strong></td><td class=\"col-nowrap\"><span class=\"{stage_cls}\">{}</span></td><td class=\"col-nowrap\">{done}/{total}</td><td>{deps}</td><td>{launch_cell}</td></tr>",
+            "<tr><td class=\"cairn-change-id\"><strong>{escaped_cid}</strong></td><td class=\"col-nowrap\"><span class=\"{stage_cls}\">{}</span></td><td class=\"col-nowrap\">{done}/{total}</td><td>{deps}</td><td>{launch_cell}</td></tr>",
             escape_html(stage),
         ));
     }
@@ -1913,12 +1926,14 @@ pub fn render_work_section(work_json: Option<&Value>, fairness_json: Option<&Val
         body.push_str(&format!("<div class=\"muted\">{empty_msg}</div>"));
     } else {
         let mut rows_html = String::new();
+        let mut displayed_rows = 0usize;
         for (item, from_blocked) in ranked
             .iter()
             .map(|i| (i, false))
             .chain(blocked.iter().map(|i| (i, true)))
             .take(MAX_DISPLAYED_WORK_ITEMS)
         {
+            displayed_rows += 1;
             let pri = item.get("priority").and_then(Value::as_u64).unwrap_or(0);
             let repo = item
                 .get("repository")
@@ -1996,9 +2011,9 @@ pub fn render_work_section(work_json: Option<&Value>, fairness_json: Option<&Val
             ));
         }
         let total_items = total_ranked.saturating_add(total_blocked);
-        let overflow_note = if total_items > MAX_DISPLAYED_WORK_ITEMS as u64 {
+        let overflow_note = if total_items > displayed_rows as u64 {
             format!(
-                "<div class=\"muted mono\">Showing {MAX_DISPLAYED_WORK_ITEMS} of {total_items} work items.</div>"
+                "<div class=\"muted mono\">Showing {displayed_rows} of {total_items} work items.</div>"
             )
         } else {
             String::new()
@@ -2779,15 +2794,21 @@ fn render_finalizers_section(
                 .map(|e| format!(" · {}", escape_html(e)))
                 .unwrap_or_default();
             let escaped_attempt = escape_html(attempt_id);
-            let force_form = pending_keys
-                .first()
-                .map(|first_key| {
-                    let ek = escape_html(first_key);
-                    format!(
-                        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"finalizer_force_clear\"><input type=\"hidden\" name=\"attempt\" value=\"{escaped_attempt}\"><input type=\"hidden\" name=\"key\" value=\"{ek}\">{hidden_modules_input}<input type=\"text\" name=\"reason\" placeholder=\"operator reason\" class=\"field\" required><button class=\"btn\" type=\"submit\">Force Clear {ek}</button></form>"
-                    )
-                })
-                .unwrap_or_default();
+            let force_form = if valid_attempt_id(attempt_id) {
+                pending_keys
+                    .iter()
+                    .copied()
+                    .find(|k| is_valid_finalizer_key(k))
+                    .map(|first_key| {
+                        let ek = escape_html(first_key);
+                        format!(
+                            "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"finalizer_force_clear\"><input type=\"hidden\" name=\"attempt\" value=\"{escaped_attempt}\"><input type=\"hidden\" name=\"key\" value=\"{ek}\">{hidden_modules_input}<input type=\"text\" name=\"reason\" placeholder=\"operator reason\" class=\"field\" required><button class=\"btn\" type=\"submit\">Force Clear {ek}</button></form>"
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             finalizers_html.push_str(&format!(
                 "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong class=\"mono\">{escaped_attempt}</strong><span class=\"{phase_cls}\">{}</span></div><div class=\"muted mono\">pending: {}{err_note}</div></div><div class=\"actions\">{force_form}</div></div>",
                 escape_html(phase),
@@ -2870,20 +2891,32 @@ fn render_claims_section(claims: Option<&[Value]>, hidden_modules_input: &str) -
         ));
     }
     if claims_html.is_empty() {
-        claims_html.push_str("<div class=\"muted\">No active claims reported.</div>");
+        let empty_msg = if claims.is_some() {
+            "No active claims reported."
+        } else {
+            "Fleet claims unavailable."
+        };
+        claims_html.push_str(&format!("<div class=\"muted\">{empty_msg}</div>"));
     }
     format!(
         "<section class=\"card\"><div class=\"card-title\">ACTIVE FLEET CLAIMS ({claim_count})</div>{claims_html}</section>"
     )
 }
 
-fn render_egglog_section(egglog_result: Option<&str>, hidden_modules_input: &str) -> String {
+fn render_egglog_section(
+    egglog_payload: Option<&str>,
+    egglog_result: Option<&str>,
+    hidden_modules_input: &str,
+) -> String {
+    let payload_value = egglog_payload
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_EGGLOG_SAMPLE);
     let egglog_output_html = egglog_result
         .map(|res| format!("<pre class=\"proof-out\">{}</pre>", escape_html(res)))
         .unwrap_or_default();
     format!(
         "<section class=\"card\"><div class=\"card-title\">EGGLOG FORMAL PROOF RUNNER (WORKFLOW EQUIVALENCE &amp; 4-VERSION MERGE)</div><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"proof-form\"><input type=\"hidden\" name=\"action\" value=\"egglog_verify\">{hidden_modules_input}<textarea class=\"proof-in\" name=\"payload\">{}</textarea><div><button class=\"btn\" type=\"submit\">Run Formal Proof</button></div></form>{egglog_output_html}</section>",
-        escape_html(DEFAULT_EGGLOG_SAMPLE),
+        escape_html(payload_value),
     )
 }
 
@@ -2895,9 +2928,33 @@ fn render_apis_section(egglog_enabled: bool) -> String {
     }
 }
 
+fn valid_attempt_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_valid_finalizer_key(key: &str) -> bool {
+    matches!(
+        key,
+        "worktree_pruned"
+            | "claim_released"
+            | "herdr_pane_closed"
+            | "guest_stopped"
+            | "artifact_flushed"
+    )
+}
+
 fn valid_machine_label(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= crate::fleet::MAX_MACHINE_LABEL_BYTES
+        && !value.contains("..")
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
@@ -3560,7 +3617,7 @@ mod tests {
         assert!(cairn_empty_html.contains("No Cairn projects reported"));
 
         let cairn_none_html = render_cairn_section(None);
-        assert!(cairn_none_html.contains("No Cairn projects reported"));
+        assert!(cairn_none_html.contains("Cairn projects telemetry unavailable."));
 
         // Malformed Cairn payload does not panic.
         let cairn_bad = serde_json::json!("not-an-object");
@@ -4020,14 +4077,15 @@ mod tests {
         assert!(html.contains("Launch Slurm DAG"));
         assert!(!html.contains("Launch Slurm DAG (omp)"));
 
-        // XSS strictly escaped in hidden input and text; zero raw `<script` or inline JS.
+        // XSS strictly escaped in text, and invalid repository slug omits the dead launch form.
         assert!(!html.contains("<script"));
         assert!(!html.contains("onclick"));
         assert!(!html.contains("onchange"));
         assert!(!html.contains("javascript:"));
-        assert!(html.contains(
-            "name=\"repository\" value=\"evil/repo&quot;&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;\""
-        ));
+        assert!(
+            html.contains("evil/repo&quot;&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;")
+        );
+        assert!(!html.contains("name=\"repository\" value=\"evil/"));
 
         // Empty state still exposes the Sync All Enrolled Cairns form.
         let empty_html = render_cairn_section(None);
@@ -4209,6 +4267,7 @@ mod tests {
             head_rv: 1001,
             run_count: 0,
             notice: None,
+            egglog_payload: None,
             egglog_result: None,
         };
         let custom_mods =
@@ -4404,5 +4463,104 @@ mod tests {
                 "/cockpit?modules=cairn&notice=0123456789abcdef".to_owned()
             )]
         );
+    }
+
+    #[test]
+    fn cockpit_rejects_dot_traversal_handles_empty_unavailable_overflow_and_egglog_payload() {
+        // Path traversal via `.` or `..` in machine label must be rejected!
+        for bad_machine in [".", "..", ".hidden", "a..b", "../dispatch"] {
+            let body = format!("action=drain&machine={bad_machine}&draining=true");
+            assert_eq!(
+                parse_action(body.as_bytes()),
+                Err("invalid_machine"),
+                "must reject machine={bad_machine}"
+            );
+            let pause_body = format!("action=pause&machine={bad_machine}&pause=true");
+            assert_eq!(
+                parse_action(pause_body.as_bytes()),
+                Err("invalid_machine"),
+                "must reject pause machine={bad_machine}"
+            );
+        }
+        assert_eq!(
+            parse_action(b"action=drain&machine=aspen3.local&draining=true"),
+            Ok(CockpitAction::DrainMachine {
+                machine: "aspen3.local".to_owned(),
+                draining: true,
+            })
+        );
+
+        // `empty_egglog_payload` renders as danger notice pill, not warn.
+        assert_eq!(
+            notice_pill_class("empty_egglog_payload"),
+            "pill danger pill-banner"
+        );
+
+        // Empty machines/claims/cairn render explicit empty messages (never blank cards).
+        let empty_machines = serde_json::json!({ "machines": [] });
+        let empty_claims = serde_json::json!({ "claims": [] });
+        let empty_cairn = serde_json::json!({ "projects": [], "changes": [] });
+        let empty_data = CockpitRenderData {
+            service_label: "kiln-empty",
+            machines_json: Some(&empty_machines),
+            claims_json: Some(&empty_claims),
+            cairn_json: Some(&empty_cairn),
+            ..CockpitRenderData::default()
+        };
+        let empty_html = String::from_utf8_lossy(
+            &render_html_full(&empty_data, &CockpitModules::default_enabled()).body,
+        )
+        .into_owned();
+        assert!(empty_html.contains("<meta name=\"color-scheme\" content=\"light dark\">"));
+        assert!(empty_html.contains("No enrolled machines reported."));
+        assert!(empty_html.contains("No active claims reported."));
+        assert!(empty_html.contains("No Cairn projects reported."));
+
+        // Unavailable (None) distinguishes unavailable from empty!
+        let unavail_data = CockpitRenderData {
+            service_label: "kiln-down",
+            ..CockpitRenderData::default()
+        };
+        let unavail_html = String::from_utf8_lossy(
+            &render_html_full(&unavail_data, &CockpitModules::default_enabled()).body,
+        )
+        .into_owned();
+        assert!(unavail_html.contains("Fleet machine census unavailable."));
+        assert!(unavail_html.contains("Fleet claims unavailable."));
+        assert!(unavail_html.contains("Cairn projects telemetry unavailable."));
+
+        // Work overflow shows actual displayed row count, finalizer skips unknown keys,
+        // and Egglog preserves custom submitted payload (HTML-escaped).
+        let work = serde_json::json!({
+            "ready_unclaimed": 100,
+            "total_ranked": 100,
+            "total_blocked": 1,
+            "ranked": [{ "priority": 10, "repository": "onixresearch/kiln", "title": "wk-1" }],
+            "blocked": [{ "priority": 20, "repository": "onixresearch/kiln", "title": "wk-2" }],
+        });
+        let finalizers = serde_json::json!({
+            "att-valid-1": {
+                "phase": { "phase": "draining" },
+                "pending": ["future_unknown_key", "artifact_flushed"]
+            }
+        });
+        let custom_payload = r#"{"mode":"workflow_equivalence","tag":"<script>x</script>"}"#;
+        let rich_data = CockpitRenderData {
+            service_label: "kiln-rich",
+            work_json: Some(&work),
+            finalizers_json: Some(&finalizers),
+            egglog_payload: Some(custom_payload),
+            egglog_result: Some("{\"verdict\":\"Verified\"}"),
+            ..CockpitRenderData::default()
+        };
+        let rich_html = String::from_utf8_lossy(
+            &render_html_full(&rich_data, &CockpitModules::default_enabled()).body,
+        )
+        .into_owned();
+        assert!(rich_html.contains("Showing 2 of 101 work items."));
+        assert!(rich_html.contains("Force Clear artifact_flushed"));
+        assert!(!rich_html.contains("Force Clear future_unknown_key"));
+        assert!(rich_html.contains("&lt;script&gt;x&lt;/script&gt;"));
+        assert!(!rich_html.contains("<script>x</script>"));
     }
 }

@@ -2472,8 +2472,9 @@
   async function loadFeeds() {
     stopFeedsTimer();
     const query = state.route?.feed_q || "";
-    const result = await api(`/api/feeds${query ? `?q=${encodeURIComponent(query)}` : ""}`);
     const root = $("feeds-content");
+    if (!root.childElementCount) root.replaceChildren(loadingState("Reading repository feeds…"));
+    const result = await api(`/api/feeds${query ? `?q=${encodeURIComponent(query)}` : ""}`);
     root.replaceChildren();
     if (!result?.configured) {
       root.append(emptyState("Feeds are not configured", "Add a feeds policy with a dedicated token file to the service profile, then restart the service."));
@@ -2627,7 +2628,7 @@
       if (!result.configured) return;
       state.feedsTimer = setTimeout(() => {
         state.feedsTimer = null;
-        if (state.session && state.route?.page === "feeds") void readAction(loadFeeds)();
+        if (state.session && activeSubPageFor(state.route) === "feeds") void readAction(loadFeeds)();
       }, 60_000);
     };
     const subscriptions = result.subscriptions || [];
@@ -3510,6 +3511,22 @@
       strip.append(row);
     }
   }
+  function claimScopeParts(scope) {
+    if (!scope || typeof scope !== "object") return { target: "", path: "" };
+    const target = typeof scope.target === "string"
+      ? scope.target
+      : (scope.target && typeof scope.target === "object" ? (scope.target.repository || scope.target.machine || "") : "");
+    const rawPath = typeof scope.path === "string"
+      ? scope.path
+      : (scope.path && typeof scope.path === "object" ? (scope.path.path || "") : "");
+    const path = rawPath && rawPath !== "whole" ? rawPath : "";
+    return { target, path };
+  }
+  function formatClaimScope(scope, fallback) {
+    const { target, path } = claimScopeParts(scope);
+    if (!target) return fallback;
+    return path ? `${target} ${path}` : target;
+  }
   function renderFactoryDeliverySpine() {
     const spine = $("factory-spine");
     if (!spine) return;
@@ -3522,7 +3539,12 @@
     const ranked = changes.map((ch) => {
       const changeId = ch.change || ch.id || "";
       const workIds = new Set(Array.isArray(ch.work_ids) ? ch.work_ids : (ch.work_id ? [ch.work_id] : []));
-      const matchingClaim = claims.find((c) => (ch.claim_id && c.identity === ch.claim_id) || (changeId && (c.scope?.path === changeId || c.scope?.change === changeId)));
+      const matchingClaim = claims.find((c) => {
+        if (ch.claim_id && c.identity === ch.claim_id) return true;
+        if (!changeId) return false;
+        const parts = claimScopeParts(c.scope);
+        return parts.path === changeId || c.scope?.change === changeId;
+      });
       const matchingAttempt = attempts.find((a) => (ch.attempt_id && a.attempt === ch.attempt_id) || (a.work && workIds.has(a.work)) || (changeId && a.change === changeId));
       const matchingReview = reviews.find((r) => (ch.review_id && r.id === ch.review_id) || (ch.jj_change_id && r.jj_change_id === ch.jj_change_id));
       const inspectTarget = matchingAttempt ? { kind: "attempt", id: matchingAttempt.attempt } : { kind: "cairn", id: `${ch.repository || ""}/${changeId}` };
@@ -3654,7 +3676,7 @@
     const renderClaimCard = (c, kind) => {
       const card = element("article", undefined, "factory-claim-card");
       card.dataset.kind = kind;
-      const scopeLabel = typeof c.scope?.target === "string" ? `${c.scope.target}${c.scope.path && c.scope.path !== "whole" ? ` ${c.scope.path}` : ""}` : shortIdentity(c.identity);
+      const scopeLabel = formatClaimScope(c.scope, shortIdentity(c.identity));
       const head = element("div", undefined, "factory-attention-head");
       head.append(element("strong", scopeLabel), when(c.expires_ms, { compact: true }));
       const actions = element("div", undefined, "factory-attention-actions");
@@ -3780,44 +3802,66 @@
   }
   async function loadOverview() {
     if (!$("overview-content")?.querySelector?.(".factory-cockpit")) buildOverview($("overview-content"));
-    const [overviewRes, activityRes, attentionRes, machinesRes, claimsRes, dispatchRes, cairnRes, attemptsRes, reviewRes, reposRes] = await Promise.all([
-      safeCall("/api/overview"),
-      safeCall(`/api/activity?${new URLSearchParams({ limit: String(OVERVIEW_ACTIVITY_LIMIT) })}`),
-      safeCall("/api/implementation/attention"),
-      safeCall("/api/fleet/machines"),
-      safeCall("/api/fleet/claims?include=foreign,expired"),
-      safeCall("/api/fleet/dispatch/status"),
+    const generation = state.pageGeneration;
+    const isCurrent = () => generation === state.pageGeneration && state.route?.page === "overview";
+    for (const id of ["factory-attention", "factory-machines", "factory-claims", "overview-activity"]) {
+      const el = $(id);
+      if (el && !el.childElementCount) el.replaceChildren(loadingState("Reading bounded observations…"));
+    }
+    const spineEl = $("factory-spine");
+    if (spineEl && !spineEl.childElementCount) spineEl.replaceChildren(loadingState("Reading delivery spine…"));
+
+    const pOverview = safeCall("/api/overview").then((overviewRes) => {
+      if (!isCurrent()) return;
+      if (overviewRes.ok && overviewRes.value?.totals) renderOverviewHealth(overviewRes.value);
+      else if (overviewRes.ok) $("overview-health")?.replaceChildren(emptyState("Overview unavailable", "Project overview payload is incomplete."));
+      else $("overview-health")?.replaceChildren(errorState(`${OVERVIEW_UNAVAILABLE.overview}: ${explain(overviewRes.error)}`));
+    });
+    const pActivity = safeCall(`/api/activity?${new URLSearchParams({ limit: String(OVERVIEW_ACTIVITY_LIMIT) })}`).then((activityRes) => {
+      if (!isCurrent()) return;
+      if (activityRes.ok && Array.isArray(activityRes.value?.items)) renderOverviewActivity(activityRes.value);
+      else if (activityRes.ok) $("overview-activity")?.replaceChildren(emptyState("Activity unavailable", "Activity feed is unavailable."));
+      else $("overview-activity")?.replaceChildren(errorState(`${OVERVIEW_UNAVAILABLE.activity}: ${explain(activityRes.error)}`));
+    });
+    const pAttention = safeCall("/api/implementation/attention").then((attentionRes) => {
+      if (!isCurrent()) return;
+      if (attentionRes.ok) renderFactoryAttention(attentionRes.value);
+      else $("factory-attention")?.replaceChildren(errorState(`Attention inbox unavailable: ${explain(attentionRes.error)}`));
+    });
+    const pMachines = safeCall("/api/fleet/machines").then((machinesRes) => {
+      if (!isCurrent()) return;
+      if (machinesRes.ok) renderFactoryMachines(machinesRes.value);
+      else $("factory-machines")?.replaceChildren(errorState(`Machine census unavailable: ${explain(machinesRes.error)}`));
+    });
+    const pClaims = safeCall("/api/fleet/claims?include=foreign,expired").then((claimsRes) => {
+      if (!isCurrent()) return;
+      if (claimsRes.ok) renderFactoryClaims(claimsRes.value);
+      else $("factory-claims")?.replaceChildren(errorState(`Claims unavailable: ${explain(claimsRes.error)}`));
+      renderFactoryDeliverySpine();
+    });
+    const pDispatch = safeCall("/api/fleet/dispatch/status").then((dispatchRes) => {
+      if (!isCurrent()) return;
+      state.factory.dispatch = dispatchRes.ok ? dispatchRes.value : null;
+      renderFactoryRibbon();
+    });
+    const pRepos = safeCall("/api/repositories").then((reposRes) => {
+      if (!isCurrent()) return;
+      state.factory.repositories = reposRes.ok ? reposRes.value : null;
+      renderFactoryRibbon();
+    });
+    const pDelivery = Promise.all([
       safeCall("/api/implementation/cairn"),
       safeCall("/api/fleet/attempts"),
       safeCall("/api/code-review"),
-      safeCall("/api/repositories"),
-    ]);
-    if (state.route?.page !== "overview") return;
-    if (overviewRes.ok && overviewRes.value?.totals) renderOverviewHealth(overviewRes.value);
-    else if (overviewRes.ok) $("overview-health")?.replaceChildren(emptyState("Overview unavailable", "Project overview payload is incomplete."));
-    else $("overview-health")?.replaceChildren(errorState(`${OVERVIEW_UNAVAILABLE.overview}: ${explain(overviewRes.error)}`));
-    if (activityRes.ok && Array.isArray(activityRes.value?.items)) renderOverviewActivity(activityRes.value);
-    else if (activityRes.ok) $("overview-activity")?.replaceChildren(emptyState("Activity unavailable", "Activity feed is unavailable."));
-    else $("overview-activity")?.replaceChildren(errorState(`${OVERVIEW_UNAVAILABLE.activity}: ${explain(activityRes.error)}`));
-
-    state.factory.dispatch = dispatchRes.ok ? dispatchRes.value : null;
-    state.factory.cairn = cairnRes.ok ? cairnRes.value : null;
-    state.factory.attempts = attemptsRes.ok ? (attemptsRes.value?.attempts || []) : [];
-    state.factory.codeReview = reviewRes.ok ? reviewRes.value : null;
-    state.factory.repositories = reposRes.ok ? reposRes.value : null;
-
-    if (attentionRes.ok) renderFactoryAttention(attentionRes.value);
-    else $("factory-attention")?.replaceChildren(errorState(`Attention inbox unavailable: ${explain(attentionRes.error)}`));
-
-    if (machinesRes.ok) renderFactoryMachines(machinesRes.value);
-    else $("factory-machines")?.replaceChildren(errorState(`Machine census unavailable: ${explain(machinesRes.error)}`));
-
-    if (claimsRes.ok) renderFactoryClaims(claimsRes.value);
-    else $("factory-claims")?.replaceChildren(errorState(`Claims unavailable: ${explain(claimsRes.error)}`));
-
-    renderFactoryMergeTrains(state.factory.codeReview);
-    renderFactoryDeliverySpine();
-    renderFactoryRibbon();
+    ]).then(([cairnRes, attemptsRes, reviewRes]) => {
+      if (!isCurrent()) return;
+      state.factory.cairn = cairnRes.ok ? cairnRes.value : null;
+      state.factory.attempts = attemptsRes.ok ? (attemptsRes.value?.attempts || []) : [];
+      state.factory.codeReview = reviewRes.ok ? reviewRes.value : null;
+      renderFactoryMergeTrains(state.factory.codeReview);
+      renderFactoryDeliverySpine();
+    });
+    await Promise.all([pOverview, pActivity, pAttention, pMachines, pClaims, pDispatch, pRepos, pDelivery]);
   }
   function renderAttentionPage(result) {
     const root = $("inbox-attention-content");
@@ -5682,12 +5726,12 @@
         if (!state.inspector.open || state.inspector.id !== id) return;
         const claim = (claimsRes?.claims || []).find((c) => c.identity === id) || (claimsRes?.expired_claims || []).find((c) => c.identity === id);
         if (!claim) { body.replaceChildren(errorState(`Claim ${id} not found.`)); return; }
-        titleEl.textContent = typeof claim.scope?.target === "string" ? claim.scope.target : shortIdentity(id);
+        titleEl.textContent = formatClaimScope(claim.scope, shortIdentity(id));
         const facts = element("dl", undefined, "facts");
         const claimState = typeof claim.state === "string" ? claim.state : claim.state && typeof claim.state === "object" ? Object.keys(claim.state)[0] || "unknown" : "unknown";
         addFacts(facts, [["Identity", claim.identity], ["Fence", claim.fence], ["State", claimState], ["Holder", `${claim.holder?.tool || ""} on ${claim.holder?.host || ""}`], ["Purpose", claim.purpose], ["Expires", timestamp(claim.expires_ms)]]);
         const nodes = [facts];
-        if (canOperate()) {
+        if (canOperate() && claimState === "open") {
           const row = element("div", undefined, "cluster");
           for (const mins of [30, 60]) {
             const btn = element("button", `Renew +${mins}m`, "quiet");

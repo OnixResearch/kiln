@@ -90,7 +90,8 @@ use serde_json::{Value, json};
 
 use crate::autoscaler::{SlurmComputeProvisioner, apply_compute_scale, provisioner_for_provider};
 use crate::cairn_dag_slurm::{
-    CairnDagError, launch_slurm_cairn_dag, sync_all_enrolled_cairns, sync_project_cairns,
+    CairnDagError, deterministic_cairn_auto_import_id, launch_slurm_cairn_dag,
+    promote_cairn_change_work, sync_all_enrolled_cairns, sync_project_cairns,
 };
 use crate::cairn_lifecycle::{
     CairnArtifactKind, CairnDependAction, CairnError, MAX_CAIRN_CHANGE_ID_BYTES, archive_change,
@@ -2337,6 +2338,11 @@ impl Service {
             })
             .collect();
 
+        let mut pauses: BTreeMap<String, PauseState> = state.machine_pauses.clone();
+        for name in self.config.machines() {
+            pauses.entry(name.to_owned()).or_insert(PauseState::Active);
+        }
+
         Ok(Response::new(
             200,
             json!({
@@ -2351,7 +2357,7 @@ impl Service {
                 "machines": machines_resp.body,
                 "drift": drift,
                 "scheduling": {
-                    "pauses": state.machine_pauses,
+                    "pauses": pauses,
                     "taints": state.machine_taints,
                     "disruption_budgets": state.disruption_budgets,
                 },
@@ -7274,25 +7280,43 @@ impl Service {
         }
         let detail =
             get_detail(&project, &validation.change_id, false).map_err(cairn_error_response)?;
-        let title = format!("cairn:{}", detail.change_id);
         let summary = extract_summary(&detail.proposal, &detail.change_id);
-        let requested_outcome = format!("cairn:{}: {summary}", detail.change_id);
-        let spec = OperatorWorkSpec {
-            repository: project.repository.clone(),
-            title,
-            requested_outcome,
-            priority: parsed.priority.as_u16(),
-            permitted_paths: parsed.permitted_paths,
-            interactive: parsed.interactive,
-            budget_attempts: parsed.budget_attempts.get(),
-        };
+        let priority = u8::try_from(parsed.priority.as_u16()).map_err(|_| {
+            Response::error(
+                400,
+                "work_priority_invalid",
+                "priority must be between 1 and 255",
+            )
+        })?;
+        let budget_attempts = u8::try_from(parsed.budget_attempts.get()).map_err(|_| {
+            Response::error(
+                400,
+                "work_budget_invalid",
+                format!(
+                    "budget_attempts must be between 1 and {}",
+                    kiln_impl_core::MAX_ATTEMPTS_BOUND
+                ),
+            )
+        })?;
         let actor = principal.display_name();
         let mut implementer = self.open("POST /v1/cairn/promote")?;
-        let (work_id, _decision, work) = implementer
-            .admit_operator_work(&spec, &actor, now_ms)
-            .map_err(|error| work_mutation_error(&error))?;
+        let (work_id, _decision, work) = promote_cairn_change_work(
+            &project,
+            &detail.change_id,
+            &summary,
+            priority,
+            parsed.permitted_paths,
+            parsed.interactive,
+            budget_attempts,
+            &mut implementer,
+            &self.store.enrollment.actors,
+            &actor,
+        )
+        .map_err(cairn_dag_error_response)?;
         self.record_work_meta(work_id.as_str(), None, actor.clone());
         let interactive = work.permitted_effects.contains(INTERACTIVE_AGENT_EFFECT);
+        let base_commit = crate::dispatch::git_base(&work);
+        let _ = now_ms;
         log::info(
             "api.cairn_promoted",
             json!({
@@ -7302,6 +7326,7 @@ impl Service {
                 "work_id": work_id,
                 "interactive": interactive,
                 "priority": work.priority,
+                "base_commit": base_commit,
             }),
         );
         Ok(Response::new(
@@ -7312,6 +7337,7 @@ impl Service {
                 "change_id": detail.change_id,
                 "interactive": interactive,
                 "priority": work.priority,
+                "base_commit": base_commit,
                 "outcome": "promoted",
             }),
         ))
@@ -7337,16 +7363,18 @@ impl Service {
             .filter(|s| !s.is_empty())
             .unwrap_or("cairn change archived");
         let change_prefix = format!("cairn:{}", parsed.change_id.as_str());
+        let auto_import_id =
+            deterministic_cairn_auto_import_id(&project.repository, parsed.change_id.as_str());
         let mut implementer = self.open("POST /v1/cairn/archive")?;
         let ledger = implementer.work().map_err(|error| store_error(&error))?;
         let mut matching_ids = Vec::new();
         for work in ledger.current() {
             if work.repository.eq_ignore_ascii_case(&project.repository)
                 && (work.title == change_prefix
-                    || work
-                        .aliases
-                        .iter()
-                        .any(|alias| alias.native_id == parsed.change_id.as_str()))
+                    || work.aliases.iter().any(|alias| {
+                        alias.native_id == parsed.change_id.as_str()
+                            || alias.native_id == auto_import_id
+                    }))
             {
                 let work_id = work
                     .identity()
@@ -7402,6 +7430,7 @@ fn project_error_response(error: ProjectError) -> Response {
 fn cairn_error_response(error: CairnError) -> Response {
     match error {
         CairnError::Invalid { code, message } => Response::error(400, code, message),
+        CairnError::Forbidden { code, message } => Response::error(403, code, message),
         CairnError::NotFound { code, message } => Response::error(404, code, message),
         CairnError::Conflict { code, message } => Response::error(409, code, message),
         CairnError::CasConflict {
@@ -8884,6 +8913,107 @@ mod tests {
         assert_eq!(first.get("attempt_count"), Some(&json!(1)));
         assert_eq!(first.get("exhausted"), Some(&json!(false)));
         assert_eq!(first.get("deferral_reason"), Some(&json!(null)));
+        Ok(())
+    }
+
+    #[test]
+    fn machine_pause_state_is_consistent_across_machines_and_snapshot() -> Result<(), String> {
+        use super::{CairnError, Request, Value, cairn_error_response};
+
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let service = test_service(dir.path())?;
+        let get = |path: &str| Request {
+            method: "GET".to_owned(),
+            path: path.to_owned(),
+            query: None,
+            body: Vec::new(),
+            authorization: None,
+            if_none_match: None,
+        };
+        let post = |path: &str, body: Value| Request {
+            method: "POST".to_owned(),
+            path: path.to_owned(),
+            query: None,
+            body: body.to_string().into_bytes(),
+            authorization: None,
+            if_none_match: None,
+        };
+
+        // Initially active: /v1/machines omits `pause` (active), while /v1/snapshot
+        // exposes explicit `scheduling.pauses.<machine> == "Active"`.
+        let m_active = service.route("britton-desktop", &get("/v1/machines"), 1_000);
+        assert_eq!(m_active.status, 200);
+        let s_active = service.route("britton-desktop", &get("/v1/snapshot"), 1_000);
+        assert_eq!(s_active.status, 200);
+        assert_eq!(m_active.body.pointer("/machines/0/pause"), None);
+        assert_eq!(s_active.body.pointer("/machines/machines/0/pause"), None);
+        assert_eq!(
+            s_active.body.pointer("/scheduling/pauses/britton-desktop"),
+            Some(&json!("Active"))
+        );
+
+        // Pause britton-desktop: both /v1/machines and /v1/snapshot report Paused with matching reason.
+        let paused = service.route(
+            "britton-desktop",
+            &post(
+                "/v1/machines/britton-desktop/pause",
+                json!({ "reason": "kernel upgrade" }),
+            ),
+            2_000,
+        );
+        assert_eq!(paused.status, 200, "{}", paused.body);
+        let m_paused = service.route("britton-desktop", &get("/v1/machines"), 2_100);
+        let s_paused = service.route("britton-desktop", &get("/v1/snapshot"), 2_100);
+        assert_eq!(
+            m_paused.body.pointer("/machines/0/pause/Paused/reason"),
+            Some(&json!("kernel upgrade"))
+        );
+        assert_eq!(
+            m_paused.body.pointer("/machines/0/pause"),
+            s_paused.body.pointer("/scheduling/pauses/britton-desktop")
+        );
+        assert_eq!(
+            s_paused.body.pointer("/machines/machines/0/pause"),
+            s_paused.body.pointer("/scheduling/pauses/britton-desktop")
+        );
+        assert_eq!(
+            m_paused.body.pointer("/machines/0/draining"),
+            Some(&json!(true))
+        );
+
+        // Resume britton-desktop: /v1/machines clears `pause`, /v1/snapshot reports "Active".
+        let resumed = service.route(
+            "britton-desktop",
+            &post("/v1/machines/britton-desktop/resume", json!({})),
+            3_000,
+        );
+        assert_eq!(resumed.status, 200, "{}", resumed.body);
+        let m_resumed = service.route("britton-desktop", &get("/v1/machines"), 3_100);
+        let s_resumed = service.route("britton-desktop", &get("/v1/snapshot"), 3_100);
+        assert_eq!(m_resumed.body.pointer("/machines/0/pause"), None);
+        assert_eq!(
+            s_resumed.body.pointer("/scheduling/pauses/britton-desktop"),
+            Some(&json!("Active"))
+        );
+        assert_eq!(
+            m_resumed.body.pointer("/machines/0/draining"),
+            Some(&json!(false))
+        );
+
+        // Negative: CairnError::Forbidden maps to HTTP 403 JSON with code and error.
+        let forbidden = cairn_error_response(CairnError::Forbidden {
+            code: "cairn_checkout_readonly",
+            message: "checkout is read-only".to_owned(),
+        });
+        assert_eq!(forbidden.status, 403);
+        assert_eq!(
+            forbidden.body.get("code"),
+            Some(&json!("cairn_checkout_readonly"))
+        );
+        assert_eq!(
+            forbidden.body.get("error"),
+            Some(&json!("checkout is read-only"))
+        );
         Ok(())
     }
 }

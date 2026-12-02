@@ -267,7 +267,12 @@
     const apiOpts = signal ? { signal } : undefined;
     const { isVerbQuery, targetFilter, allowVerb, fac, canOp } = verbEntries(query);
     const searchTerm = isVerbQuery ? targetFilter : query;
-    const claimScope = (c) => typeof c.scope?.target === "string" ? `${c.scope.target}${c.scope.path && c.scope.path !== "whole" ? ` ${c.scope.path}` : ""}` : c.identity;
+    const claimScope = (c) => {
+      const target = typeof c.scope?.target === "string" ? c.scope.target : (c.scope?.target?.repository || c.scope?.target?.machine || "");
+      const rawPath = typeof c.scope?.path === "string" ? c.scope.path : (c.scope?.path?.path || "");
+      if (!target) return c.identity;
+      return rawPath && rawPath !== "whole" ? `${target} ${rawPath}` : target;
+    };
     const safeFetch = async (path) => {
       try { return await bridge().api(path, apiOpts); } catch { return null; }
     };

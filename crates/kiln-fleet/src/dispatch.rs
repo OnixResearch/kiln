@@ -188,11 +188,14 @@ impl Dispatcher {
                     self.service.notify_watch();
                     log::info(
                         "dispatch.tick",
-                        json!({ "free_slots": report.free_slots, "performed": report.performed }),
+                        bounded_tick_log_fields(report.free_slots, &report.performed),
                     );
                 }
                 Ok(_) => {}
-                Err(error) => log::warn("dispatch.tick_failed", json!({ "error": error })),
+                Err(error) => log::warn(
+                    "dispatch.tick_failed",
+                    json!({ "error": bounded_reason(&error) }),
+                ),
             }
             let tick_ms = self
                 .service
@@ -214,7 +217,14 @@ impl Dispatcher {
         if self.herdr.is_some() {
             let recovery = self.store.recover(now_ms)?;
             if !recovery.expired.is_empty() {
-                log::info("dispatch.expired", json!({ "attempts": recovery.expired }));
+                log::info(
+                    "dispatch.expired",
+                    json!({
+                        "total": recovery.expired.len(),
+                        "truncated": recovery.expired.len() > MAX_LOGGED_TICK_ITEMS,
+                        "attempts": recovery.expired.iter().take(MAX_LOGGED_TICK_ITEMS).collect::<Vec<_>>(),
+                    }),
+                );
             }
         }
         let window = match &self.service.swarm {
@@ -241,7 +251,14 @@ impl Dispatcher {
         if let ClaimOutcome::Swept(swept) = &outcome
             && !swept.is_empty()
         {
-            log::info("claims.swept", json!({ "claims": swept }));
+            log::info(
+                "claims.swept",
+                json!({
+                    "total": swept.len(),
+                    "truncated": swept.len() > MAX_LOGGED_TICK_ITEMS,
+                    "claims": swept.iter().take(MAX_LOGGED_TICK_ITEMS).collect::<Vec<_>>(),
+                }),
+            );
         }
         self.mirror(window.as_deref())?;
         if config.dispatch.cairn_auto_import {
@@ -859,7 +876,7 @@ impl Dispatcher {
             if selection.deferred != self.last_deferred {
                 log::info(
                     "dispatch.deferred",
-                    json!({ "deferred": selection.deferred }),
+                    bounded_deferred_log_fields(&selection.deferred),
                 );
                 self.last_deferred = selection.deferred.clone();
             }
@@ -2045,6 +2062,68 @@ fn occupancy_for_repository(
     }
 }
 
+/// Maximum number of deferred items sampled into one `dispatch.deferred` log line.
+const MAX_LOGGED_DEFERRED_ITEMS: usize = 8;
+/// Maximum number of distinct deferral reasons included in `dispatch.deferred` summary counts.
+const MAX_LOGGED_DEFERRED_REASONS: usize = 8;
+/// Maximum byte length of a single deferral reason emitted in structured logs.
+const MAX_LOGGED_REASON_BYTES: usize = 128;
+/// Maximum number of items sampled into `dispatch.tick` / `dispatch.expired` / `claims.swept`.
+const MAX_LOGGED_TICK_ITEMS: usize = 8;
+
+fn truncate_log_text(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    raw.get(..end).unwrap_or_default().to_owned()
+}
+
+/// Pure bounded structured-log payload builder for `dispatch.deferred`.
+///
+/// Guarantees every emitted JSON field stays strictly within
+/// [`crate::log::MAX_LOG_FIELD_VALUE_BYTES`] even when hundreds of work items
+/// are deferred in one tick.
+#[must_use]
+pub fn bounded_deferred_log_fields(deferred: &[(String, String)]) -> serde_json::Value {
+    let mut reason_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, reason) in deferred {
+        let key = truncate_log_text(reason, MAX_LOGGED_REASON_BYTES);
+        *reason_counts.entry(key).or_insert(0) += 1;
+    }
+    let reasons: BTreeMap<String, usize> = reason_counts
+        .into_iter()
+        .take(MAX_LOGGED_DEFERRED_REASONS)
+        .collect();
+    let sample: Vec<[String; 2]> = deferred
+        .iter()
+        .take(MAX_LOGGED_DEFERRED_ITEMS)
+        .map(|(work, reason)| {
+            let short = work.get(..12).unwrap_or(work.as_str()).to_owned();
+            [short, truncate_log_text(reason, MAX_LOGGED_REASON_BYTES)]
+        })
+        .collect();
+    json!({
+        "total": deferred.len(),
+        "truncated": deferred.len() > MAX_LOGGED_DEFERRED_ITEMS,
+        "reasons": reasons,
+        "deferred": sample,
+    })
+}
+
+fn bounded_tick_log_fields(free_slots: u32, performed: &[FleetEffect]) -> serde_json::Value {
+    let sample: Vec<&FleetEffect> = performed.iter().take(MAX_LOGGED_TICK_ITEMS).collect();
+    json!({
+        "free_slots": free_slots,
+        "total": performed.len(),
+        "truncated": performed.len() > MAX_LOGGED_TICK_ITEMS,
+        "performed": sample,
+    })
+}
+
 /// The exact git base commit of the work.
 #[must_use]
 pub fn git_base(work: &ImplementationWork) -> Option<String> {
@@ -2511,6 +2590,48 @@ mod tests {
         assert_eq!(
             free_slots_with_overrides(&inventory, &occupancy, &[AgentKind::Claude], |_| Some(8)),
             0
+        );
+    }
+
+    #[test]
+    fn bounded_deferred_log_fields_stays_admissible_for_large_backlog() {
+        let large_backlog: Vec<(String, String)> = (0..400_u32)
+            .map(|idx| {
+                (
+                    format!("{idx:064x}"),
+                    "work has no exact git base commit".to_owned(),
+                )
+            })
+            .collect();
+
+        // Negative proof: raw unbounded deferred array triggers FieldOverBound.
+        assert_eq!(
+            crate::log::admit_log_fields(
+                "info",
+                "dispatch.deferred",
+                &json!({ "deferred": large_backlog }),
+            ),
+            Err(crate::log::LogAdmissionError::FieldOverBound)
+        );
+
+        // Positive proof: bounded summary is admitted cleanly by bounded-observability-core.
+        let bounded = bounded_deferred_log_fields(&large_backlog);
+        assert_eq!(bounded.get("total"), Some(&json!(400)));
+        assert_eq!(bounded.get("truncated"), Some(&json!(true)));
+        assert_eq!(
+            bounded.pointer("/reasons/work has no exact git base commit"),
+            Some(&json!(400))
+        );
+        assert_eq!(
+            bounded
+                .get("deferred")
+                .and_then(|v| v.as_array())
+                .map(Vec::len),
+            Some(MAX_LOGGED_DEFERRED_ITEMS)
+        );
+        assert!(
+            crate::log::admit_log_fields("info", "dispatch.deferred", &bounded).is_ok(),
+            "bounded dispatch.deferred payload must pass log admission"
         );
     }
 }

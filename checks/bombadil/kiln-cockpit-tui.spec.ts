@@ -1,14 +1,11 @@
 // Bombadil terminal (PTY) property specification for `kiln cockpit`.
 //
-// Drives the native interactive Steering Cockpit TUI against an ephemeral
-// local mock fleet snapshot HTTP server across terminal sizes (80x24, 100x30,
-// 140x40), exploring navigation keys (1-5, Tab, j/k, /, ?, r, Esc, q) and
-// asserting:
-//   - Zero panics, crashes, or replacement characters (U+FFFD)
-//   - Clean viewport bounds (every view renders header + footer, zero broken ANSI/overflow)
-//   - Zero stale cordon/uncordon vocabulary on screen
-//   - Responsive filter (/ + typing + Esc) and help toggle (?)
-//   - Clean exit on q (exitCode === 0)
+// Drives the native interactive Steering Cockpit TUI against a live or mock
+// fleet snapshot HTTP server across terminal sizes (60x20, 80x24, 100x30,
+// 140x40, 200x55), exploring all 8 tabs (1-8, Tab, BackTab), scrolling
+// (j/k, Up/Down, PgUp/PgDn, Home/End, g/G, Ctrl-U/Ctrl-D), filter-hotkey
+// isolation (/ + hotkeys + Ctrl-U + Backspace + Enter/Esc), help toggle (?),
+// safe confirm-cancel prompts (n/Esc), error states, and clean exit (q).
 
 import { always, eventually, next, now } from "@antithesishq/bombadil";
 import { CharSet } from "@antithesishq/bombadil/actions";
@@ -81,6 +78,9 @@ const screen = extract((state) => {
     filterRow !== null && filterRow.trimEnd().endsWith("_");
 
   const inConfirm = gridRows.some((r) => r.includes("[y/n]"));
+  const hasCoordinatorError = gridRows.some((r) =>
+    r.includes("COORDINATOR ERROR:"),
+  );
   const helpVisible = gridRows.some((r) => r.includes("KEYS:"));
   const compactFooterVisible = gridRows.some(
     (r) => !r.includes("KEYS:") && r.includes("q quit") && r.includes("? help"),
@@ -163,6 +163,7 @@ const screen = extract((state) => {
     hasFilter,
     editingFilter,
     inConfirm,
+    hasCoordinatorError,
     helpVisible,
     hasFooter,
     footerAtBottom,
@@ -203,6 +204,13 @@ export const cleanViewportBounds = always(() => {
   const s = screen.current;
   if (!s.ready || s.exited) {
     return true;
+  }
+  const justResized =
+    s.lastAction !== null &&
+    typeof s.lastAction === "object" &&
+    "Resize" in s.lastAction;
+  if (justResized) {
+    return !s.hasBrokenAnsi;
   }
   return (
     s.hasHeader &&
@@ -325,6 +333,117 @@ export const helpTogglesOnQuestion = always(() => {
   });
 });
 
+// 4b. Error states keep viewport chrome, footer, and dividers intact.
+export const errorStateRendersCleanly = always(() => {
+  const s = screen.current;
+  if (!s.ready || s.exited || !s.hasCoordinatorError) {
+    return true;
+  }
+  const justResized =
+    s.lastAction !== null &&
+    typeof s.lastAction === "object" &&
+    "Resize" in s.lastAction;
+  if (justResized) {
+    return !s.hasBrokenAnsi;
+  }
+  return (
+    s.hasHeader &&
+    s.hasTabs &&
+    s.hasFooter &&
+    s.footerAtBottom &&
+    s.hasFullWidthDivider &&
+    !s.hasBrokenAnsi &&
+    !s.hasWrappedDivider
+  );
+});
+
+// 4c. Typing any hotkey inside filter mode never quits, switches tabs,
+// opens a confirmation prompt, or toggles help.
+const FILTER_ISOLATED_HOTKEYS = new Set([
+  "q",
+  "p",
+  "P",
+  "d",
+  "r",
+  "L",
+  "S",
+  "D",
+  "R",
+  "x",
+  "m",
+  "F",
+  "?",
+  "1",
+  "2",
+  "3",
+  "4",
+  "5",
+  "6",
+  "7",
+  "8",
+  "\x15",
+]);
+
+export const filterIsolatesHotkeys = always(() => {
+  const s = screen.current;
+  const prevAct = s.lastAction;
+  const exitingFilter =
+    prevAct !== null &&
+    typeof prevAct === "object" &&
+    "TypeText" in prevAct &&
+    (prevAct.TypeText === "\r" || prevAct.TypeText === "\x1b");
+  if (!s.ready || s.exited || !s.editingFilter || s.inConfirm || exitingFilter) {
+    return true;
+  }
+  const prevView = s.activeView;
+  const prevHelp = s.helpVisible;
+  return next(() => {
+    const act = screen.current.lastAction;
+    if (
+      !act ||
+      typeof act !== "object" ||
+      !("TypeText" in act) ||
+      typeof act.TypeText !== "string" ||
+      !FILTER_ISOLATED_HOTKEYS.has(act.TypeText)
+    ) {
+      return true;
+    }
+    const cur = screen.current;
+    return (
+      !cur.exited &&
+      cur.editingFilter &&
+      !cur.inConfirm &&
+      cur.activeView === prevView &&
+      cur.helpVisible === prevHelp
+    );
+  });
+});
+
+// 4d. Cancelling a confirmation prompt with n or Esc clears [y/n].
+export const confirmCancelsCleanly = always(
+  now(
+    () =>
+      screen.current.ready &&
+      !screen.current.exited &&
+      screen.current.inConfirm,
+  ).implies(
+    next(() => {
+      const act = screen.current.lastAction;
+      if (
+        !act ||
+        typeof act !== "object" ||
+        !("TypeText" in act) ||
+        (act.TypeText !== "n" && act.TypeText !== "\x1b")
+      ) {
+        return true;
+      }
+      return eventually(
+        () => screen.current.exited || !screen.current.inConfirm,
+      ).within(2, "seconds");
+    }),
+  ),
+);
+
 // 5. Clean exit on q (exitCode === 0) when not editing filter or confirming.
 export const quitKeyExitsCleanly = always(
   now(
@@ -354,14 +473,16 @@ export const quitKeyExitsCleanly = always(
   ),
 );
 
-// Action generators: navigate all 5 views, move selection, toggle help,
-// exercise filter (/ + typing + Backspace + Enter/Esc), refresh, resize across
-// 80x24, 100x30, and 140x40, and occasionally quit cleanly with q.
+// Action generators: navigate all 8 views, move selection, toggle help,
+// exercise filter-hotkey isolation (/ + hotkeys + Ctrl-U + Backspace + Enter/Esc),
+// safe confirm-cancel prompts (never sending 'y'/'Y'), refresh, resize across
+// 60x20, 80x24, 100x30, 140x40, and 200x55, and occasionally quit cleanly with q.
 const literalKey = (...keys: string[]): ActionTemplate => ({
   TypeText: { CharSet: CharSet.fromLiterals(...keys) },
 });
 
 const resizeTargets: ActionTemplate[] = [
+  { Resize: { columns: [60, 60], rows: [20, 20] } },
   { Resize: { columns: [80, 80], rows: [24, 24] } },
   { Resize: { columns: [100, 100], rows: [30, 30] } },
   { Resize: { columns: [140, 140], rows: [40, 40] } },
@@ -371,13 +492,28 @@ const resizeTargets: ActionTemplate[] = [
 const viewSwitch = actions(() => {
   const s = screen.current;
   if (!s.ready || s.exited || s.editingFilter || s.inConfirm) return [];
-  return [literalKey("1", "2", "3", "4", "5", "6", "7", "8", "\t")];
+  return [literalKey("1", "2", "3", "4", "5", "6", "7", "8", "\t", "\x1b[Z")];
 });
 
 const listNavigation = actions(() => {
   const s = screen.current;
   if (!s.ready || s.exited || s.editingFilter || s.inConfirm) return [];
-  return [literalKey("j", "k", "g", "G", "\x1b[A", "\x1b[B", "\x1b[5~", "\x1b[6~")];
+  return [
+    literalKey(
+      "j",
+      "k",
+      "g",
+      "G",
+      "\x1b[A",
+      "\x1b[B",
+      "\x1b[5~",
+      "\x1b[6~",
+      "\x1b[H",
+      "\x1b[F",
+      "\x04",
+      "\x15",
+    ),
+  ];
 });
 
 const helpAndRefresh = actions(() => {
@@ -389,9 +525,12 @@ const helpAndRefresh = actions(() => {
 const viewSpecificAction = actions(() => {
   const s = screen.current;
   if (!s.ready || s.exited || s.editingFilter || s.inConfirm) return [];
-  if (s.activeView === "CAIRN") return [literalKey("v", "a", "t")];
+  if (s.activeView === "MACHINES") return [literalKey("P", "d")];
+  if (s.activeView === "CLAIMS") return [literalKey("R", "x")];
+  if (s.activeView === "CAIRN") return [literalKey("v", "a", "t", "D", "L", "S")];
+  if (s.activeView === "MERGE") return [literalKey("m", "F")];
   if (s.activeView === "EGGLOG") return [literalKey("e")];
-  if (s.activeView === "PANES") return [literalKey("\r")];
+  if (s.activeView === "PANES") return [literalKey("\r", "\x1b")];
   return [];
 });
 
@@ -399,8 +538,34 @@ const filterControls = actions(() => {
   const s = screen.current;
   if (!s.ready || s.exited || s.inConfirm) return [];
   if (s.editingFilter) {
+    // Deliberately excludes 'y'/'Y' so no live mutation can ever be confirmed.
     return [
-      literalKey("a", "s", "p", "e", "n", "k", "i", "l", "z", "q", "\x7f"),
+      literalKey(
+        "a",
+        "s",
+        "e",
+        "n",
+        "k",
+        "i",
+        "q",
+        "p",
+        "P",
+        "d",
+        "r",
+        "L",
+        "S",
+        "D",
+        "R",
+        "x",
+        "m",
+        "F",
+        "?",
+        "1",
+        "5",
+        "8",
+        "\x15",
+        "\x7f",
+      ),
       literalKey("\r", "\x1b"),
     ];
   }

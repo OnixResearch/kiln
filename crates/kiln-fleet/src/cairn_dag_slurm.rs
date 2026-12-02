@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use kiln_fleet_core::wire_types::{
     CairnAutoImportSummaryDto, ProjectsSyncCairnsResponse, SlurmCairnDagLaunchRequest,
@@ -26,12 +26,13 @@ use kiln_types::{ContentId, ExternalRef};
 use serde_json::json;
 
 use crate::cairn_lifecycle::{
-    CairnChangeSummary, CairnError, CairnStage, list_changes, validate_change_id,
+    CairnChangeSummary, CairnError, CairnStage, get_detail, list_changes, validate_change_id,
 };
 use crate::config::{
     MAX_SLURM_CPUS_LIMIT, MAX_SLURM_MEMORY_MB_LIMIT, MAX_SLURM_PARTITION_BYTES,
     MAX_SLURM_TIME_LIMIT_MINUTES, MIN_SLURM_MEMORY_MB,
 };
+use crate::exec::Child;
 use crate::log;
 use crate::projects::{
     ProjectError, ProjectMode, ProjectRecord, ProjectRegistry, validate_checkout_path,
@@ -63,6 +64,16 @@ pub const DEFAULT_CAIRN_IMPORT_PRIORITY: u8 = 50;
 pub const CAIRN_AUTO_IMPORT_DOMAIN: &str = "kiln.cairn-auto-import.v1";
 /// Domain tag for deterministic Slurm Cairn DAG wave BLAKE3 identifiers.
 pub const SLURM_CAIRN_WAVE_DOMAIN: &str = "kiln.slurm.cairn-dag-wave.v1";
+/// Minimum hex length of an exact git commit SHA (SHA-1).
+pub const MIN_GIT_COMMIT_HEX_BYTES: usize = 40;
+/// Maximum hex length of an exact git commit SHA (SHA-256).
+pub const MAX_GIT_COMMIT_HEX_BYTES: usize = 64;
+/// Bounded timeout for read-only `git rev-parse --verify HEAD`.
+pub const GIT_HEAD_RESOLVE_TIMEOUT_MS: u64 = 5_000;
+/// Maximum output bytes accepted from `git rev-parse --verify HEAD`.
+pub const GIT_HEAD_MAX_OUTPUT_BYTES: usize = 4_096;
+/// Default per-attempt wall-clock minutes for promoted Cairn work items.
+pub const DEFAULT_CAIRN_PROMOTE_MINUTES_PER_ATTEMPT: u32 = 30;
 
 const _: () = {
     assert!(DEFAULT_CAIRN_DAG_CPUS > 0);
@@ -71,12 +82,16 @@ const _: () = {
     assert!(DEFAULT_CAIRN_IMPORT_ATTEMPTS > 0);
     assert!(DEFAULT_CAIRN_IMPORT_MINUTES_PER_ATTEMPT > 0);
     assert!(DEFAULT_CAIRN_IMPORT_PRIORITY > 0);
+    assert!(MIN_GIT_COMMIT_HEX_BYTES == 40);
+    assert!(MAX_GIT_COMMIT_HEX_BYTES == 64);
+    assert!(GIT_HEAD_RESOLVE_TIMEOUT_MS > 0);
 };
 
 /// Typed failure returned by Cairn auto-import and Slurm DAG wave operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CairnDagError {
     InvalidInput { code: &'static str, message: String },
+    Forbidden { code: &'static str, message: String },
     NotFound { code: &'static str, message: String },
     Conflict { code: &'static str, message: String },
     NotConfigured { code: &'static str, message: String },
@@ -90,6 +105,7 @@ impl CairnDagError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::InvalidInput { code, .. }
+            | Self::Forbidden { code, .. }
             | Self::NotFound { code, .. }
             | Self::Conflict { code, .. }
             | Self::NotConfigured { code, .. }
@@ -103,6 +119,7 @@ impl CairnDagError {
     pub const fn status(&self) -> u16 {
         match self {
             Self::InvalidInput { .. } => 400,
+            Self::Forbidden { .. } => 403,
             Self::NotFound { .. } => 404,
             Self::Conflict { .. } => 409,
             Self::NotConfigured { .. } => 501,
@@ -116,6 +133,7 @@ impl CairnDagError {
     pub fn message(&self) -> &str {
         match self {
             Self::InvalidInput { message, .. }
+            | Self::Forbidden { message, .. }
             | Self::NotFound { message, .. }
             | Self::Conflict { message, .. }
             | Self::NotConfigured { message, .. }
@@ -139,6 +157,7 @@ impl From<CairnError> for CairnDagError {
     fn from(error: CairnError) -> Self {
         match error {
             CairnError::Invalid { code, message } => Self::InvalidInput { code, message },
+            CairnError::Forbidden { code, message } => Self::Forbidden { code, message },
             CairnError::NotFound { code, message } => Self::NotFound { code, message },
             CairnError::Conflict { code, message }
             | CairnError::CasConflict { code, message, .. } => Self::Conflict { code, message },
@@ -450,18 +469,137 @@ pub const fn cairn_stage_str(stage: CairnStage) -> &'static str {
     }
 }
 
+/// Pure validator for a git commit SHA returned by `git rev-parse --verify HEAD`.
+///
+/// Accepts 40..=64 ASCII hexadecimal digits (SHA-1 or SHA-256), trimming
+/// surrounding whitespace and normalizing to lowercase. Rejects abbreviated
+/// SHAs, multi-line strings, non-hex characters, or empty strings.
+#[must_use]
+pub fn parse_git_head_commit(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < MIN_GIT_COMMIT_HEX_BYTES || trimmed.len() > MAX_GIT_COMMIT_HEX_BYTES {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+/// Pure builder converting a validated git commit SHA into a canonical
+/// `ExternalRef("git", "commit", sha)`.
+///
+/// # Errors
+/// Returns [`CairnDagError::InvalidInput`] if `commit_sha` is not a valid full git SHA.
+pub fn git_base_ref(commit_sha: &str) -> Result<ExternalRef, CairnDagError> {
+    let normalized = parse_git_head_commit(commit_sha).ok_or_else(|| CairnDagError::InvalidInput {
+        code: "cairn_git_base_invalid",
+        message: format!(
+            "git base commit must be {MIN_GIT_COMMIT_HEX_BYTES}..={MAX_GIT_COMMIT_HEX_BYTES} hex characters"
+        ),
+    })?;
+    ExternalRef::new("git", "commit", &normalized).map_err(|err| CairnDagError::InvalidInput {
+        code: "cairn_git_base_invalid",
+        message: format!("{}: {}", err.code, err.message),
+    })
+}
+
+fn find_git_binary() -> Option<PathBuf> {
+    if let Some(env_path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&env_path) {
+            let candidate = dir.join("git");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for fallback in [
+        "/run/current-system/sw/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ] {
+        let candidate = Path::new(fallback).join("git");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Thin shell resolving the exact git `HEAD` commit SHA (`git rev-parse --verify HEAD`)
+/// of a local non-symlink checkout directory using read-only git flags.
+///
+/// Returns `None` cleanly when `checkout` is not a git repository, has an unborn
+/// `HEAD` (no commits yet), is unreadable, or `git` is unavailable.
+#[must_use]
+pub fn resolve_checkout_git_head(checkout: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(checkout).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let git_bin = find_git_binary()?;
+    let safe_dir_arg = format!("safe.directory={}", checkout.to_string_lossy());
+    let mut child = Child::new(
+        &git_bin,
+        checkout,
+        GIT_HEAD_RESOLVE_TIMEOUT_MS,
+        GIT_HEAD_MAX_OUTPUT_BYTES,
+    )
+    .env("GIT_OPTIONAL_LOCKS", "0")
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    .arg("-c")
+    .arg(safe_dir_arg)
+    .arg("-C")
+    .arg(checkout)
+    .arg("rev-parse")
+    .arg("--verify")
+    .arg("HEAD");
+    if let Some(path_env) = std::env::var_os("PATH") {
+        child = child.env("PATH", path_env);
+    }
+    let finished = child.run().ok()?.require_success().ok()?;
+    let stdout = finished.stdout_text().ok()?;
+    parse_git_head_commit(&stdout)
+}
+
 /// Pure builder constructing an idempotent [`ImplementationWork`] item for one
 /// auto-imported Cairn change using deterministic BLAKE3 work identity
 /// (`kiln.cairn-auto-import.v1\0<repo>\0<change_id>`).
 ///
 /// # Errors
-/// Returns [`CairnDagError::InvalidInput`] if `repository` or `change_id` is invalid.
+/// Returns [`CairnDagError::InvalidInput`] if `repository`, `change_id`, or `base_commit` is invalid.
 pub fn build_cairn_auto_import_work(
     project: &ProjectRecord,
     change: &CairnChangeSummary,
     actor: &str,
     verification_profile: ContentId,
 ) -> Result<ImplementationWork, CairnDagError> {
+    build_cairn_auto_import_work_with_base(project, change, actor, verification_profile, None, 1)
+}
+
+/// Pure builder constructing an idempotent [`ImplementationWork`] item for one
+/// auto-imported Cairn change with an optional exact git base commit SHA and
+/// explicit ledger `revision`.
+///
+/// # Errors
+/// Returns [`CairnDagError::InvalidInput`] if `base_commit` is malformed or `revision == 0`.
+pub fn build_cairn_auto_import_work_with_base(
+    project: &ProjectRecord,
+    change: &CairnChangeSummary,
+    actor: &str,
+    verification_profile: ContentId,
+    base_commit: Option<&str>,
+    revision: u64,
+) -> Result<ImplementationWork, CairnDagError> {
+    if revision == 0 {
+        return Err(CairnDagError::InvalidInput {
+            code: "cairn_import_revision",
+            message: "work revision must be >= 1".to_owned(),
+        });
+    }
+    let base = base_commit.map(git_base_ref).transpose()?;
     let native_id = deterministic_cairn_auto_import_id(&project.repository, &change.change_id);
     let source_version =
         ContentId::from_blake3_hex(&native_id).map_err(|err| CairnDagError::Internal {
@@ -492,11 +630,11 @@ pub fn build_cairn_auto_import_work(
 
     Ok(ImplementationWork {
         schema: IMPLEMENTATION_WORK_SCHEMA.to_owned(),
-        revision: 1,
+        revision,
         actor: actor.to_owned(),
         repository: project.repository.clone(),
         project: project_slug,
-        base: None,
+        base,
         title,
         requested_outcome,
         acceptance: vec![AcceptanceObligation {
@@ -518,6 +656,236 @@ pub fn build_cairn_auto_import_work(
         priority: DEFAULT_CAIRN_IMPORT_PRIORITY,
         aliases: vec![source_ref],
     })
+}
+
+/// Parameters for promoting one validated Cairn change into the work ledger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CairnPromoteWorkParams<'a> {
+    pub change_id: &'a str,
+    pub summary: &'a str,
+    pub priority: u8,
+    pub permitted_paths: Vec<String>,
+    pub interactive: bool,
+    pub budget_attempts: u8,
+    pub base_commit: Option<&'a str>,
+    pub revision: u64,
+}
+
+/// Pure builder constructing an [`ImplementationWork`] item for
+/// `POST /v1/cairn/promote`, binding the checkout's exact git `HEAD` commit
+/// when available and sharing the deterministic Cairn canonical key so
+/// promoting an already-synced change supersedes cleanly without duplicates.
+///
+/// # Errors
+/// Returns [`CairnDagError::InvalidInput`] on invalid `base_commit`, `priority`,
+/// `budget_attempts`, or `revision`.
+pub fn build_promoted_cairn_work(
+    project: &ProjectRecord,
+    params: CairnPromoteWorkParams<'_>,
+    actor: &str,
+    verification_profile: ContentId,
+) -> Result<ImplementationWork, CairnDagError> {
+    if params.revision == 0 {
+        return Err(CairnDagError::InvalidInput {
+            code: "cairn_promote_revision",
+            message: "work revision must be >= 1".to_owned(),
+        });
+    }
+    if params.priority == 0 {
+        return Err(CairnDagError::InvalidInput {
+            code: "work_priority_invalid",
+            message: "priority must be between 1 and 255".to_owned(),
+        });
+    }
+    if params.budget_attempts == 0 || params.budget_attempts > kiln_impl_core::MAX_ATTEMPTS_BOUND {
+        return Err(CairnDagError::InvalidInput {
+            code: "work_budget_invalid",
+            message: format!(
+                "budget_attempts must be between 1 and {}",
+                kiln_impl_core::MAX_ATTEMPTS_BOUND
+            ),
+        });
+    }
+    let base = params.base_commit.map(git_base_ref).transpose()?;
+    let native_id = deterministic_cairn_auto_import_id(&project.repository, params.change_id);
+    let source_version =
+        ContentId::from_blake3_hex(&native_id).map_err(|err| CairnDagError::Internal {
+            code: "cairn_promote_identity",
+            message: format!("{}: {}", err.code, err.message),
+        })?;
+    let external = ExternalRef::new("kiln", "cairn_auto_import", &native_id).map_err(|err| {
+        CairnDagError::Internal {
+            code: "cairn_promote_identity",
+            message: format!("{}: {}", err.code, err.message),
+        }
+    })?;
+    let source_ref = SourceRef {
+        kind: WorkSourceKind::CairnArtifact,
+        source: external,
+        native_id,
+        version: source_version,
+    };
+    let title = truncate_utf8_bytes(&format!("cairn:{}", params.change_id), MAX_TITLE_BYTES);
+    let raw_outcome = if params.summary.trim().is_empty() {
+        format!("cairn:{}", params.change_id)
+    } else {
+        format!("cairn:{}: {}", params.change_id, params.summary.trim())
+    };
+    let requested_outcome = truncate_utf8_bytes(&raw_outcome, MAX_OUTCOME_BYTES);
+    let acceptance_statement = truncate_utf8_bytes(&requested_outcome, MAX_OBLIGATION_BYTES);
+    let project_slug: String = project.project.chars().take(100).collect();
+    let mut permitted_effects = BTreeSet::from(["write_source".to_owned()]);
+    if params.interactive {
+        permitted_effects.insert(INTERACTIVE_AGENT_EFFECT.to_owned());
+    }
+
+    Ok(ImplementationWork {
+        schema: IMPLEMENTATION_WORK_SCHEMA.to_owned(),
+        revision: params.revision,
+        actor: actor.to_owned(),
+        repository: project.repository.clone(),
+        project: project_slug,
+        base,
+        title,
+        requested_outcome,
+        acceptance: vec![AcceptanceObligation {
+            id: "cairn_change".to_owned(),
+            statement: acceptance_statement,
+        }],
+        dependencies: Vec::new(),
+        permitted_paths: params.permitted_paths,
+        permitted_effects,
+        verification_profile,
+        budget: WorkBudget {
+            attempts: params.budget_attempts,
+            minutes_per_attempt: DEFAULT_CAIRN_PROMOTE_MINUTES_PER_ATTEMPT,
+        },
+        terminal_policy: TerminalPolicy::VerifiedPullRequest,
+        priority: params.priority,
+        aliases: vec![source_ref],
+    })
+}
+
+/// Promote one validated Cairn change into `implementer`'s durable `WorkLedger`,
+/// resolving the checkout's exact git `HEAD` commit as `base` when available.
+///
+/// # Errors
+/// Returns [`CairnDagError`] if actor enrollment, work construction, or ledger admission fails.
+pub fn promote_cairn_change_work(
+    project: &ProjectRecord,
+    change_id: &str,
+    summary: &str,
+    priority: u8,
+    permitted_paths: Vec<String>,
+    interactive: bool,
+    budget_attempts: u8,
+    implementer: &mut Implementer,
+    enrolled_actors: &BTreeSet<String>,
+    caller_actor: &str,
+) -> Result<(ContentId, AdmissionDecision, ImplementationWork), CairnDagError> {
+    let checkout_head = project
+        .checkout
+        .as_deref()
+        .and_then(resolve_checkout_git_head);
+    let ledger = implementer.work().map_err(|err| CairnDagError::Internal {
+        code: "cairn_promote_store",
+        message: err,
+    })?;
+    let verification_profile = ledger
+        .current()
+        .find(|existing| existing.repository == project.repository)
+        .map(|existing| existing.verification_profile.clone())
+        .unwrap_or_else(default_cairn_verification_profile);
+    let actor = resolve_enrolled_actor(enrolled_actors, caller_actor)?;
+
+    let probe = build_promoted_cairn_work(
+        project,
+        CairnPromoteWorkParams {
+            change_id,
+            summary,
+            priority,
+            permitted_paths: permitted_paths.clone(),
+            interactive,
+            budget_attempts,
+            base_commit: checkout_head.as_deref(),
+            revision: 1,
+        },
+        &actor,
+        verification_profile.clone(),
+    )?;
+    let canonical_key = probe
+        .canonical_key()
+        .map_err(|diag| CairnDagError::InvalidInput {
+            code: "work_invalid",
+            message: format!("{}: {}", diag.code, diag.message),
+        })?;
+    let existing = ledger.get(&canonical_key);
+    let work = match existing {
+        Some(prev) => {
+            // If identical at prev.revision, keep revision so admission is idempotent;
+            // otherwise bump revision + 1 so the promoted settings & git base supersede cleanly.
+            let at_same_rev = build_promoted_cairn_work(
+                project,
+                CairnPromoteWorkParams {
+                    change_id,
+                    summary,
+                    priority,
+                    permitted_paths: permitted_paths.clone(),
+                    interactive,
+                    budget_attempts,
+                    base_commit: checkout_head.as_deref(),
+                    revision: prev.revision,
+                },
+                &actor,
+                verification_profile.clone(),
+            )?;
+            let same_identity = prev.identity().ok() == at_same_rev.identity().ok();
+            if same_identity {
+                at_same_rev
+            } else {
+                build_promoted_cairn_work(
+                    project,
+                    CairnPromoteWorkParams {
+                        change_id,
+                        summary,
+                        priority,
+                        permitted_paths,
+                        interactive,
+                        budget_attempts,
+                        base_commit: checkout_head.as_deref(),
+                        revision: prev.revision.saturating_add(1),
+                    },
+                    &actor,
+                    verification_profile,
+                )?
+            }
+        }
+        None => probe,
+    };
+
+    let work_id = work
+        .identity()
+        .map_err(|diag| CairnDagError::InvalidInput {
+            code: "work_invalid",
+            message: format!("{}: {}", diag.code, diag.message),
+        })?;
+    let decision = implementer.admit(&work, None).map_err(|err| {
+        if err.contains("implementation_unenrolled")
+            || err.contains("work_invalid")
+            || err.contains("permitted_path")
+        {
+            CairnDagError::InvalidInput {
+                code: "work_invalid",
+                message: err,
+            }
+        } else {
+            CairnDagError::Internal {
+                code: "cairn_promote_store",
+                message: err,
+            }
+        }
+    })?;
+    Ok((work_id, decision, work))
 }
 
 /// Idempotently import eligible active Cairn changes for one enrolled project
@@ -580,9 +948,13 @@ pub fn sync_project_cairns(
         code: "cairn_import_store",
         message: err,
     })?;
-    let mut existing_keys: BTreeSet<String> = ledger
+    let mut existing_by_key: BTreeMap<String, (u64, bool)> = ledger
         .current()
-        .filter_map(|work| work.canonical_key().ok().map(|k| k.as_str().to_owned()))
+        .filter_map(|work| {
+            let key = work.canonical_key().ok()?.as_str().to_owned();
+            let has_git_base = crate::dispatch::git_base(work).is_some();
+            Some((key, (work.revision, has_git_base)))
+        })
         .collect();
     let verification_profile = ledger
         .current()
@@ -591,15 +963,22 @@ pub fn sync_project_cairns(
         .unwrap_or_else(default_cairn_verification_profile);
 
     let actor = resolve_enrolled_actor(enrolled_actors, caller_actor)?;
+    let checkout_head = resolve_checkout_git_head(checkout);
 
     for change in &changes {
         if change.archived || !is_cairn_change_eligible(change.stage, include_incomplete) {
             summary.skipped.push(change.change_id.clone());
             continue;
         }
-        let work =
-            build_cairn_auto_import_work(project, change, &actor, verification_profile.clone())?;
-        let canonical_key = match work.canonical_key() {
+        let probe = build_cairn_auto_import_work_with_base(
+            project,
+            change,
+            &actor,
+            verification_profile.clone(),
+            checkout_head.as_deref(),
+            1,
+        )?;
+        let canonical_key = match probe.canonical_key() {
             Ok(key) => key.as_str().to_owned(),
             Err(diag) => {
                 summary.failed.push(format!(
@@ -609,17 +988,33 @@ pub fn sync_project_cairns(
                 continue;
             }
         };
-        if existing_keys.contains(&canonical_key) {
-            summary.skipped.push(change.change_id.clone());
-            continue;
-        }
+        let work = match existing_by_key.get(&canonical_key).copied() {
+            None => probe,
+            Some((existing_rev, false)) if checkout_head.is_some() => {
+                // Heal previously imported work that lacked an exact git base commit
+                // by superseding it once with the checkout's resolved HEAD commit.
+                build_cairn_auto_import_work_with_base(
+                    project,
+                    change,
+                    &actor,
+                    verification_profile.clone(),
+                    checkout_head.as_deref(),
+                    existing_rev.saturating_add(1),
+                )?
+            }
+            Some(_) => {
+                summary.skipped.push(change.change_id.clone());
+                continue;
+            }
+        };
+        let has_base = work.base.is_some();
         match implementer.admit(&work, None) {
             Ok(AdmissionDecision::Admitted { .. } | AdmissionDecision::Superseded { .. }) => {
-                existing_keys.insert(canonical_key);
+                existing_by_key.insert(canonical_key, (work.revision, has_base));
                 summary.imported.push(change.change_id.clone());
             }
             Ok(AdmissionDecision::Duplicate { .. } | AdmissionDecision::Stale { .. }) => {
-                existing_keys.insert(canonical_key);
+                existing_by_key.insert(canonical_key, (work.revision, has_base));
                 summary.skipped.push(change.change_id.clone());
             }
             Err(err) => {
@@ -724,7 +1119,47 @@ pub fn launch_slurm_cairn_dag(
         Some(&project.repository),
         false,
     )?;
-    let ordered = plan_cairn_dag_order(&changes, req.root_change_id.as_deref())?;
+    let ordered = match plan_cairn_dag_order(&changes, req.root_change_id.as_deref()) {
+        Ok(ordered) => ordered,
+        Err(CairnDagError::NotFound { code, message }) => {
+            if let Some(raw_root) = req.root_change_id.as_deref()
+                && let Ok(valid_root) = validate_change_id(raw_root)
+                && get_detail(&project, &valid_root, true).is_ok()
+            {
+                return Err(CairnDagError::InvalidInput {
+                    code: "cairn_dag_root_archived",
+                    message: format!(
+                        "cairn change `{valid_root}` is archived and cannot be launched"
+                    ),
+                });
+            }
+            return Err(CairnDagError::NotFound { code, message });
+        }
+        Err(err) => return Err(err),
+    };
+    if ordered.is_empty() {
+        return Err(CairnDagError::InvalidInput {
+            code: "cairn_dag_empty",
+            message: format!(
+                "repository `{}` has no active cairn changes to launch",
+                project.repository
+            ),
+        });
+    }
+    if !req.dry_run
+        && ordered
+            .iter()
+            .all(|change| change.task_total > 0 && change.task_done >= change.task_total)
+    {
+        return Err(CairnDagError::InvalidInput {
+            code: "cairn_dag_no_launchable_changes",
+            message: format!(
+                "all {} active cairn changes in `{}` already have completed tasks",
+                ordered.len(),
+                project.repository
+            ),
+        });
+    }
 
     let (partition, cpus, memory_mb, time_limit_minutes) = resolve_dag_resources(slurm, req)?;
 
@@ -1671,5 +2106,330 @@ mod tests {
             "stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn parse_git_head_commit_and_git_base_ref_validate_strictly() {
+        let sha1 = "0123456789ABCDEF0123456789abcdef01234567";
+        assert_eq!(
+            parse_git_head_commit(&format!("  {sha1}\n")),
+            Some(sha1.to_ascii_lowercase())
+        );
+        let sha256 = "a".repeat(64);
+        assert_eq!(parse_git_head_commit(&sha256), Some(sha256.clone()));
+        let base = git_base_ref(sha1).unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(base.provider_namespace.as_str(), "git");
+        assert_eq!(base.native_kind.as_str(), "commit");
+        assert_eq!(base.native_id.as_str(), sha1.to_ascii_lowercase());
+
+        // Negative: empty, short, non-hex, multi-line, oversized rejected.
+        for bad in [
+            "",
+            "   ",
+            "deadbeef",
+            &"a".repeat(39),
+            &"a".repeat(65),
+            &format!("{}g", "a".repeat(39)),
+            &format!("{}\n{}", "a".repeat(40), "b".repeat(40)),
+        ] {
+            assert_eq!(
+                parse_git_head_commit(bad),
+                None,
+                "expected rejection for {bad:?}"
+            );
+            assert_eq!(
+                git_base_ref(bad).err().map(|e| e.code()),
+                Some("cairn_git_base_invalid")
+            );
+        }
+    }
+
+    #[test]
+    fn sync_and_promote_bind_exact_git_head_base_commit_and_heal_ungrounded_work() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let checkout = dir.path().join("git-repo");
+        fs::create_dir_all(&checkout).unwrap_or_else(|e| unreachable!("{e}"));
+        write_cairn_change(&checkout, "ready-git", CairnStage::Ready, &[], false);
+
+        // Initialize a real git repository with one commit.
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&checkout)
+            .status()
+            .unwrap_or_else(|e| unreachable!("git init failed: {e}"));
+        assert!(init.success());
+        let add = Command::new("git")
+            .args(["add", "."])
+            .current_dir(&checkout)
+            .status()
+            .unwrap_or_else(|e| unreachable!("git add failed: {e}"));
+        assert!(add.success());
+        let commit = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "initial",
+            ])
+            .current_dir(&checkout)
+            .status()
+            .unwrap_or_else(|e| unreachable!("git commit failed: {e}"));
+        assert!(commit.success());
+
+        let expected_head = resolve_checkout_git_head(&checkout)
+            .unwrap_or_else(|| unreachable!("expected resolved git HEAD"));
+        assert_eq!(expected_head.len(), 40);
+
+        let project = ProjectRecord {
+            repository: "onixresearch/kiln".to_owned(),
+            project: "kiln".to_owned(),
+            checkout: Some(checkout.clone()),
+            mode: ProjectMode::Dispatchable,
+            source: ProjectSource::Dynamic,
+            enabled: true,
+            cairn_detected: true,
+            added_at_ms: 1_000,
+        };
+        let enrollment = Enrollment {
+            repositories: BTreeSet::from(["onixresearch/kiln".to_owned()]),
+            actors: BTreeSet::from(["operator".to_owned()]),
+        };
+        let actors = enrollment.actors.clone();
+        let db = dir.path().join("impl.sqlite");
+        let mut implementer =
+            Implementer::open(&db, enrollment).unwrap_or_else(|e| unreachable!("{e}"));
+
+        // Pre-seed an ungrounded legacy auto-import (revision 1, base: None) to verify healing.
+        let legacy_change = summary("ready-git", CairnStage::Ready, false, &[]);
+        let legacy_work = build_cairn_auto_import_work(
+            &project,
+            &legacy_change,
+            "operator",
+            default_cairn_verification_profile(),
+        )
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert!(crate::dispatch::git_base(&legacy_work).is_none());
+        let _ = implementer
+            .admit(&legacy_work, None)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+
+        // First sync heals the legacy ungrounded item to revision 2 with exact git HEAD.
+        let healed = sync_project_cairns(
+            &project,
+            &mut implementer,
+            &actors,
+            "operator",
+            false,
+            10_000,
+        )
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(healed.imported, vec!["ready-git"]);
+        assert!(healed.failed.is_empty());
+        let current: Vec<_> = implementer
+            .work()
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .current()
+            .cloned()
+            .collect();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].revision, 2);
+        assert_eq!(
+            crate::dispatch::git_base(&current[0]).as_deref(),
+            Some(expected_head.as_str())
+        );
+
+        // Second sync is strictly idempotent: already grounded -> skipped, revision stays 2.
+        let again = sync_project_cairns(
+            &project,
+            &mut implementer,
+            &actors,
+            "operator",
+            false,
+            11_000,
+        )
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert!(again.imported.is_empty());
+        assert_eq!(again.skipped, vec!["ready-git"]);
+
+        // Promoting the same change with higher priority supersedes cleanly with exact git HEAD
+        // and creates zero duplicate work items.
+        let (_work_id, decision, promoted_work) = promote_cairn_change_work(
+            &project,
+            "ready-git",
+            "Implement ready-git.",
+            90,
+            vec!["crates/kiln-fleet".to_owned()],
+            true,
+            4,
+            &mut implementer,
+            &actors,
+            "operator",
+        )
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert!(matches!(decision, AdmissionDecision::Superseded { .. }));
+        assert_eq!(promoted_work.revision, 3);
+        assert_eq!(promoted_work.priority, 90);
+        assert_eq!(
+            crate::dispatch::git_base(&promoted_work).as_deref(),
+            Some(expected_head.as_str())
+        );
+        assert_eq!(
+            implementer
+                .work()
+                .unwrap_or_else(|e| unreachable!("{e}"))
+                .current()
+                .count(),
+            1
+        );
+
+        // Negative: non-git directory returns None cleanly.
+        let plain_dir = dir.path().join("not-a-git-repo");
+        fs::create_dir_all(&plain_dir).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(resolve_checkout_git_head(&plain_dir), None);
+    }
+
+    #[test]
+    fn launch_slurm_cairn_dag_rejects_empty_repo_archived_root_bad_partition_and_completed_live() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let checkout = dir.path().join("repo");
+        fs::create_dir_all(&checkout).unwrap_or_else(|e| unreachable!("{e}"));
+
+        let runner = Arc::new(SequentialMockSlurm::new(900));
+        let (registry, bridge) =
+            test_registry_and_bridge(dir.path(), &checkout, Arc::clone(&runner));
+
+        let base_req = SlurmCairnDagLaunchRequest {
+            repository: "onixresearch/kiln".to_owned(),
+            root_change_id: None,
+            agent_kind: Some("omp".to_owned()),
+            partition: None,
+            cpus: None,
+            memory_mb: None,
+            time_limit_minutes: None,
+            dry_run: true,
+        };
+
+        // 1. Missing/unenrolled repository -> 404.
+        let err = launch_slurm_cairn_dag(
+            &registry,
+            &bridge,
+            &SlurmCairnDagLaunchRequest {
+                repository: "onixresearch/unknown".to_owned(),
+                ..base_req.clone()
+            },
+            "operator",
+            1_000,
+        )
+        .err()
+        .unwrap_or_else(|| unreachable!("expected missing repo error"));
+        assert_eq!(err.status(), 404);
+
+        // 2. 0 active changes -> 400 cairn_dag_empty.
+        let err = launch_slurm_cairn_dag(&registry, &bridge, &base_req, "operator", 1_000)
+            .err()
+            .unwrap_or_else(|| unreachable!("expected empty dag error"));
+        assert_eq!(err.status(), 400);
+        assert_eq!(err.code(), "cairn_dag_empty");
+
+        // Create one completed active change and one archived change.
+        write_cairn_change(&checkout, "done-only", CairnStage::Ready, &[], true);
+        let archived_dir = checkout
+            .join(".cairn")
+            .join("archive")
+            .join("2026-12-01-old-feature");
+        fs::create_dir_all(&archived_dir).unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(archived_dir.join("proposal.md"), "# Old\nArchived.\n")
+            .unwrap_or_else(|e| unreachable!("{e}"));
+
+        // 3. Archived root_change_id -> 400 cairn_dag_root_archived.
+        let err = launch_slurm_cairn_dag(
+            &registry,
+            &bridge,
+            &SlurmCairnDagLaunchRequest {
+                root_change_id: Some("old-feature".to_owned()),
+                ..base_req.clone()
+            },
+            "operator",
+            1_000,
+        )
+        .err()
+        .unwrap_or_else(|| unreachable!("expected archived root error"));
+        assert_eq!(err.status(), 400);
+        assert_eq!(err.code(), "cairn_dag_root_archived");
+        assert!(err.message().contains("archived"));
+
+        // 4. Unknown root_change_id -> 404 cairn_dag_root_not_found.
+        let err = launch_slurm_cairn_dag(
+            &registry,
+            &bridge,
+            &SlurmCairnDagLaunchRequest {
+                root_change_id: Some("does-not-exist".to_owned()),
+                ..base_req.clone()
+            },
+            "operator",
+            1_000,
+        )
+        .err()
+        .unwrap_or_else(|| unreachable!("expected missing root error"));
+        assert_eq!(err.status(), 404);
+        assert_eq!(err.code(), "cairn_dag_root_not_found");
+
+        // 5. Invalid partition -> 400 slurm_partition_denied.
+        let err = launch_slurm_cairn_dag(
+            &registry,
+            &bridge,
+            &SlurmCairnDagLaunchRequest {
+                partition: Some("bogus".to_owned()),
+                ..base_req.clone()
+            },
+            "operator",
+            1_000,
+        )
+        .err()
+        .unwrap_or_else(|| unreachable!("expected invalid partition error"));
+        assert_eq!(err.status(), 400);
+        assert_eq!(err.code(), "slurm_partition_denied");
+
+        // 6. Invalid agent_kind -> 400 cairn_dag_agent_invalid.
+        let err = launch_slurm_cairn_dag(
+            &registry,
+            &bridge,
+            &SlurmCairnDagLaunchRequest {
+                agent_kind: Some("evil-sh".to_owned()),
+                ..base_req.clone()
+            },
+            "operator",
+            1_000,
+        )
+        .err()
+        .unwrap_or_else(|| unreachable!("expected invalid agent error"));
+        assert_eq!(err.status(), 400);
+        assert_eq!(err.code(), "cairn_dag_agent_invalid");
+
+        // 7. All active changes completed: dry_run previews skipped node; live fails with 400.
+        let dry = launch_slurm_cairn_dag(&registry, &bridge, &base_req, "operator", 1_000)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(dry.skipped_count, 1);
+        assert_eq!(dry.submitted_count, 0);
+        let live_err = launch_slurm_cairn_dag(
+            &registry,
+            &bridge,
+            &SlurmCairnDagLaunchRequest {
+                dry_run: false,
+                ..base_req
+            },
+            "operator",
+            1_000,
+        )
+        .err()
+        .unwrap_or_else(|| unreachable!("expected no launchable changes error"));
+        assert_eq!(live_err.status(), 400);
+        assert_eq!(live_err.code(), "cairn_dag_no_launchable_changes");
     }
 }

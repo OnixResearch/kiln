@@ -1997,13 +1997,22 @@ fn route(
                 (path, Some(query))
             });
         if cockpit_path == crate::cockpit::ROUTE {
-            if principal.is_none() {
+            let Some(principal) = principal else {
                 return denied(&request, context, None, 401, "unauthorized");
+            };
+            if principal.role == crate::engine::Role::Worker {
+                return denied(&request, context, Some(&principal), 403, "fleet_read_only");
             }
             let modules = crate::cockpit::CockpitModules::from_query(cockpit_query);
             let notice =
                 crate::cockpit::extract_notice_token(cockpit_query).and_then(lookup_cockpit_notice);
-            return render_cockpit_page_with_modules(context, &modules, notice.as_deref(), None);
+            return render_cockpit_page_with_modules(
+                context,
+                &modules,
+                notice.as_deref(),
+                None,
+                None,
+            );
         }
     }
     if request.method == "POST" && request.target == crate::cockpit::ACTION_ROUTE {
@@ -2038,12 +2047,9 @@ fn route(
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page_with_modules(
-                        context,
-                        &action_modules,
-                        Some("Fleet coordinator rejected drain update"),
-                        None,
-                    ),
+                    reply => {
+                        cockpit_fleet_rejection_redirect(&action_modules, "drain update", reply)
+                    }
                 }
             }
             Ok(crate::cockpit::CockpitAction::PauseMachine { machine, pause }) => {
@@ -2062,18 +2068,19 @@ fn route(
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    Some(Ok(reply)) if reply.status == 409 => render_cockpit_page_with_modules(
-                        context,
-                        &action_modules,
-                        Some("Pause/resume refused (409 disruption budget or degraded host)"),
-                        None,
-                    ),
-                    _ => render_cockpit_page_with_modules(
-                        context,
-                        &action_modules,
-                        Some("Fleet coordinator rejected pause update"),
-                        None,
-                    ),
+                    Some(Ok(reply)) if reply.status == 409 => {
+                        let msg = match fleet_reply_error_detail(&reply.body) {
+                            Some(detail) => format!(
+                                "Pause/resume refused (409 disruption budget or degraded host): {detail}"
+                            ),
+                            None => "Pause/resume refused (409 disruption budget or degraded host)"
+                                .to_owned(),
+                        };
+                        cockpit_notice_redirect(&action_modules, msg)
+                    }
+                    reply => {
+                        cockpit_fleet_rejection_redirect(&action_modules, "pause update", reply)
+                    }
                 }
             }
             Ok(crate::cockpit::CockpitAction::FinalizerForceClear {
@@ -2090,11 +2097,10 @@ fn route(
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page_with_modules(
-                        context,
+                    reply => cockpit_fleet_rejection_redirect(
                         &action_modules,
-                        Some("Fleet coordinator rejected finalizer force-clear"),
-                        None,
+                        "finalizer force-clear",
+                        reply,
                     ),
                 }
             }
@@ -2109,12 +2115,9 @@ fn route(
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page_with_modules(
-                        context,
-                        &action_modules,
-                        Some("Fleet coordinator rejected claim renewal"),
-                        None,
-                    ),
+                    reply => {
+                        cockpit_fleet_rejection_redirect(&action_modules, "claim renewal", reply)
+                    }
                 }
             }
             Ok(crate::cockpit::CockpitAction::ClaimRelease { identity, fence }) => {
@@ -2131,12 +2134,9 @@ fn route(
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page_with_modules(
-                        context,
-                        &action_modules,
-                        Some("Fleet coordinator rejected claim release"),
-                        None,
-                    ),
+                    reply => {
+                        cockpit_fleet_rejection_redirect(&action_modules, "claim release", reply)
+                    }
                 }
             }
             Ok(crate::cockpit::CockpitAction::DispatchPause) => {
@@ -2148,12 +2148,9 @@ fn route(
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page_with_modules(
-                        context,
-                        &action_modules,
-                        Some("Fleet coordinator rejected dispatch pause"),
-                        None,
-                    ),
+                    reply => {
+                        cockpit_fleet_rejection_redirect(&action_modules, "dispatch pause", reply)
+                    }
                 }
             }
             Ok(crate::cockpit::CockpitAction::DispatchResume) => {
@@ -2164,12 +2161,9 @@ fn route(
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page_with_modules(
-                        context,
-                        &action_modules,
-                        Some("Fleet coordinator rejected dispatch resume"),
-                        None,
-                    ),
+                    reply => {
+                        cockpit_fleet_rejection_redirect(&action_modules, "dispatch resume", reply)
+                    }
                 }
             }
             Ok(crate::cockpit::CockpitAction::MergeTrainPause { reason }) => {
@@ -2185,11 +2179,10 @@ fn route(
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page_with_modules(
-                        context,
+                    reply => cockpit_fleet_rejection_redirect(
                         &action_modules,
-                        Some("Fleet coordinator rejected merge train pause"),
-                        None,
+                        "merge train pause",
+                        reply,
                     ),
                 }
             }
@@ -2202,11 +2195,10 @@ fn route(
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page_with_modules(
-                        context,
+                    reply => cockpit_fleet_rejection_redirect(
                         &action_modules,
-                        Some("Fleet coordinator rejected merge train resume"),
-                        None,
+                        "merge train resume",
+                        reply,
                     ),
                 }
             }
@@ -2219,11 +2211,10 @@ fn route(
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page_with_modules(
-                        context,
+                    reply => cockpit_fleet_rejection_redirect(
                         &action_modules,
-                        Some("Fleet coordinator rejected merge train flush"),
-                        None,
+                        "merge train flush",
+                        reply,
                     ),
                 }
             }
@@ -2247,11 +2238,10 @@ fn route(
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page_with_modules(
-                        context,
+                    reply => cockpit_fleet_rejection_redirect(
                         &action_modules,
-                        Some("Fleet coordinator rejected merge train dequeue"),
-                        None,
+                        "merge train dequeue",
+                        reply,
                     ),
                 }
             }
@@ -2268,11 +2258,10 @@ fn route(
                     Some(Ok(reply)) if (200..300).contains(&reply.status) => {
                         crate::cockpit::redirect_to_cockpit_with_modules(&action_modules)
                     }
-                    _ => render_cockpit_page_with_modules(
-                        context,
+                    reply => cockpit_fleet_rejection_redirect(
                         &action_modules,
-                        Some("Fleet coordinator rejected merge train reorder"),
-                        None,
+                        "merge train reorder",
+                        reply,
                     ),
                 }
             }
@@ -2288,11 +2277,7 @@ fn route(
                     Some(Ok(reply)) => format_cairn_sync_notice(&reply),
                     _ => "Fleet coordinator unavailable for Cairn sync".to_owned(),
                 };
-                let token = store_cockpit_notice(notice);
-                crate::cockpit::redirect_to_cockpit_with_modules_and_notice(
-                    &action_modules,
-                    Some(&token),
-                )
+                cockpit_notice_redirect(&action_modules, notice)
             }
             Ok(crate::cockpit::CockpitAction::SlurmLaunchCairnDag {
                 repository,
@@ -2320,11 +2305,7 @@ fn route(
                     },
                     Err(_) => "Failed to encode Slurm Cairn DAG launch request".to_owned(),
                 };
-                let token = store_cockpit_notice(notice);
-                crate::cockpit::redirect_to_cockpit_with_modules_and_notice(
-                    &action_modules,
-                    Some(&token),
-                )
+                cockpit_notice_redirect(&action_modules, notice)
             }
             Ok(crate::cockpit::CockpitAction::EgglogVerify { payload }) => {
                 let verify = crate::egglog_verify::response("POST", payload.as_bytes());
@@ -2332,11 +2313,15 @@ fn route(
                     .ok()
                     .and_then(|value| serde_json::to_string_pretty(&value).ok())
                     .unwrap_or_else(|| String::from_utf8_lossy(&verify.body).into_owned());
-                render_cockpit_page_with_modules(context, &action_modules, None, Some(&pretty))
+                render_cockpit_page_with_modules(
+                    context,
+                    &action_modules,
+                    None,
+                    Some(&payload),
+                    Some(&pretty),
+                )
             }
-            Err(code) => {
-                render_cockpit_page_with_modules(context, &action_modules, Some(code), None)
-            }
+            Err(code) => cockpit_notice_redirect(&action_modules, code.to_owned()),
         };
     }
     if request.target.starts_with("/api/") {
@@ -4454,7 +4439,9 @@ fn fleet_bridge_call(
     let body = (!request.body.is_empty()).then_some(request.body.as_slice());
     let forward_headers = crate::fleet::ForwardHeaders {
         if_none_match: header(request, "if-none-match"),
-        authorization: header(request, "authorization"),
+        // Never leak kiln-web-service operator/worker bearer tokens to kiln-fleet;
+        // only forward explicit `kiln_*` fleet API tokens upstream.
+        authorization: header(request, "authorization").filter(|value| is_fleet_api_bearer(value)),
     };
     Ok(
         match client.call_with_headers(&request.method, &path, body, forward_headers) {
@@ -4474,6 +4461,13 @@ fn fleet_bridge_call(
             Err(()) => error_response(503, "fleet_unavailable"),
         },
     )
+}
+
+fn is_fleet_api_bearer(value: &str) -> bool {
+    let Some((scheme, token)) = value.trim().split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer") && token.trim_start().starts_with("kiln_")
 }
 
 // r[impl kiln.fleet.swarm.console]
@@ -5065,6 +5059,35 @@ fn format_slurm_cairn_dag_notice(reply: &crate::fleet::Reply) -> String {
     }
 }
 
+fn cockpit_notice_redirect(
+    modules: &crate::cockpit::CockpitModules,
+    notice: String,
+) -> ApiResponse {
+    let token = store_cockpit_notice(notice);
+    crate::cockpit::redirect_to_cockpit_with_modules_and_notice(modules, Some(&token))
+}
+
+fn cockpit_fleet_rejection_redirect(
+    modules: &crate::cockpit::CockpitModules,
+    action_label: &str,
+    reply: Option<Result<crate::fleet::Reply, ()>>,
+) -> ApiResponse {
+    let notice = match reply {
+        Some(Ok(reply)) => match fleet_reply_error_detail(&reply.body) {
+            Some(detail) => format!(
+                "Fleet coordinator rejected {action_label} (HTTP {}): {detail}",
+                reply.status
+            ),
+            None => format!(
+                "Fleet coordinator rejected {action_label} (HTTP {})",
+                reply.status
+            ),
+        },
+        _ => format!("Fleet coordinator unavailable for {action_label}"),
+    };
+    cockpit_notice_redirect(modules, notice)
+}
+
 #[allow(dead_code)]
 fn render_cockpit_page(
     context: &Context<'_>,
@@ -5075,6 +5098,7 @@ fn render_cockpit_page(
         context,
         &crate::cockpit::CockpitModules::default_enabled(),
         notice,
+        None,
         egglog_result,
     )
 }
@@ -5117,6 +5141,7 @@ fn render_cockpit_page_with_modules(
     context: &Context<'_>,
     modules: &crate::cockpit::CockpitModules,
     notice: Option<&str>,
+    egglog_payload: Option<&str>,
     egglog_result: Option<&str>,
 ) -> ApiResponse {
     // Fast path: fetch the unified `/v1/snapshot` in ONE round-trip.
@@ -5191,6 +5216,7 @@ fn render_cockpit_page_with_modules(
         head_rv,
         run_count,
         notice,
+        egglog_payload,
         egglog_result,
     };
     crate::cockpit::render_html_full(&data, modules)
@@ -6132,5 +6158,44 @@ mod tests {
             Some("Cairn sync complete: 1 imported")
         );
         assert_eq!(lookup_cockpit_notice("deadbeefcafebabe"), None);
+
+        // Only explicit `Bearer kiln_*` fleet API tokens may be forwarded upstream;
+        // 64-hex web-service operator/worker bearer tokens must never leak to kiln-fleet.
+        assert!(is_fleet_api_bearer("Bearer kiln_abc123"));
+        assert!(is_fleet_api_bearer("bearer kiln_test"));
+        assert!(!is_fleet_api_bearer(&format!("Bearer {}", "a".repeat(64))));
+        assert!(!is_fleet_api_bearer("Basic dXNlcjpwYXNz"));
+        assert!(!is_fleet_api_bearer(""));
+
+        // PRG error redirect preserves custom `?modules=` and stores detailed notice.
+        let custom_mods =
+            crate::cockpit::CockpitModules::from_query(Some("modules=machines,cairn"));
+        let err_redir = cockpit_fleet_rejection_redirect(
+            &custom_mods,
+            "drain update",
+            Some(Ok(crate::fleet::Reply {
+                status: 409,
+                content_type: "application/json",
+                etag: None,
+                body: br#"{"error":"disruption_budget"}"#.to_vec(),
+            })),
+        );
+        assert_eq!(err_redir.status, 303);
+        let loc = err_redir
+            .headers
+            .iter()
+            .find(|(k, _)| *k == "Location")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(
+            loc.starts_with("/cockpit?modules=machines,cairn&notice="),
+            "{loc}"
+        );
+        let notice_tok =
+            crate::cockpit::extract_notice_token(loc.split_once('?').map(|(_, q)| q)).unwrap_or("");
+        assert_eq!(
+            lookup_cockpit_notice(notice_tok).as_deref(),
+            Some("Fleet coordinator rejected drain update (HTTP 409): disruption_budget")
+        );
     }
 }

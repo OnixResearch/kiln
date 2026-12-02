@@ -767,14 +767,15 @@ impl SlurmClusterBridge {
     /// files exist strictly under `cfg.work_dir`.
     ///
     /// # Errors
-    /// Returns [`SlurmError::NotConfigured`] or [`SlurmError::NotFound`].
+    /// Returns [`SlurmError::NotConfigured`], [`SlurmError::InvalidInput`],
+    /// or [`SlurmError::NotFound`].
     pub fn job_detail(
         &self,
         id_or_correlation: &str,
         now_ms: u64,
     ) -> Result<SlurmJobDetailDto, SlurmError> {
         let cfg = self.require_enabled()?;
-        let normalized = id_or_correlation.trim();
+        let normalized = validate_slurm_job_lookup_id(id_or_correlation)?;
         let tracked = self.find_tracked_job(normalized);
         let status = self.status(now_ms);
         let live_job = status.jobs.into_iter().find(|job| {
@@ -798,6 +799,18 @@ impl SlurmClusterBridge {
                 read_bounded_tail_under(&cfg.work_dir, &meta.stdout_path, SLURM_LOG_TAIL_MAX_BYTES),
                 read_bounded_tail_under(&cfg.work_dir, &meta.stderr_path, SLURM_LOG_TAIL_MAX_BYTES),
             ),
+            None if is_blake3_hex_id(&job.correlation_id) => {
+                let stdout_path = cfg
+                    .work_dir
+                    .join(format!("kiln-{}.out", job.correlation_id));
+                let stderr_path = cfg
+                    .work_dir
+                    .join(format!("kiln-{}.err", job.correlation_id));
+                (
+                    read_bounded_tail_under(&cfg.work_dir, &stdout_path, SLURM_LOG_TAIL_MAX_BYTES),
+                    read_bounded_tail_under(&cfg.work_dir, &stderr_path, SLURM_LOG_TAIL_MAX_BYTES),
+                )
+            }
             None => (None, None),
         };
 
@@ -1452,6 +1465,34 @@ fn parse_sbatch_parsable_job_id(stdout: &str) -> Option<String> {
     extract_numeric_job_id(id).map(str::to_owned)
 }
 
+const MAX_SLURM_LOOKUP_ID_BYTES: usize = 128;
+
+fn validate_slurm_job_lookup_id(raw: &str) -> Result<&str, SlurmError> {
+    if raw.chars().any(char::is_control) {
+        return Err(SlurmError::InvalidInput {
+            code: "slurm_job_id_invalid",
+            message: "slurm job identifier must not contain control characters".to_owned(),
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_SLURM_LOOKUP_ID_BYTES
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err(SlurmError::InvalidInput {
+            code: "slurm_job_id_invalid",
+            message: "slurm job identifier must be non-empty bounded text without path separators or control characters".to_owned(),
+        });
+    }
+    Ok(trimmed)
+}
+
+fn is_blake3_hex_id(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn extract_numeric_job_id(raw: &str) -> Option<&str> {
     let candidate = raw.strip_prefix("slurm:").unwrap_or(raw).trim();
     if !candidate.is_empty()
@@ -1935,5 +1976,107 @@ gpu-fast|down|0/1/1/2|0/16/16/32|02:30:00|gpu:4
                 .map(|e| e.code()),
             Some("slurm_change_id_invalid")
         );
+    }
+
+    #[test]
+    fn job_detail_handles_pending_missing_logs_post_restart_logs_and_invalid_ids() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let work_dir = dir.path().join("slurm-work");
+        fs::create_dir_all(&work_dir).unwrap_or_else(|e| unreachable!("{e}"));
+        let cfg = test_config(work_dir.clone());
+
+        // Job 42 is live in squeue (simulating a job surviving a kiln-fleet restart).
+        let corr_42 = deterministic_observed_correlation_id("42");
+        let runner = Arc::new(MockRunner {
+            sinfo_stdout: "gpu-a100|up|0/2/0/2|0/32/0/32|infinite|(null)\n".to_owned(),
+            squeue_stdout:
+                "42|cairn-job|gpu-a100|RUNNING|4|8192M|gres:gpu:0|00:01:00|01:00:00|node1\n"
+                    .to_owned(),
+            sbatch_stdout: "77;test-cluster\n".to_owned(),
+            sinfo_calls: AtomicUsize::new(0),
+            squeue_calls: AtomicUsize::new(0),
+            sbatch_args: Mutex::new(Vec::new()),
+            scancel_args: Mutex::new(Vec::new()),
+        });
+        let bridge =
+            SlurmClusterBridge::with_runner(Some(cfg), runner as Arc<dyn SlurmCommandRunner>);
+
+        // 1. Submit a new tracked job whose log files do NOT exist yet (pending).
+        let submitted = bridge
+            .submit_job(
+                &SlurmSubmitRequest {
+                    partition: "gpu-a100".to_owned(),
+                    cpus: 2,
+                    memory_mb: 1_024,
+                    gpus: 0,
+                    time_limit_minutes: 15,
+                    command: vec!["/bin/true".to_owned()],
+                    work_id: None,
+                    tenant: None,
+                    job_label: Some("pending-job".to_owned()),
+                    expected_rv: None,
+                    depends_on_job_ids: Vec::new(),
+                    working_dir: None,
+                    repository: None,
+                    change_id: None,
+                },
+                "operator",
+                1_000,
+            )
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        let pending_detail = bridge
+            .job_detail(&submitted.correlation_id, 2_000)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(pending_detail.stdout_tail, None);
+        assert_eq!(pending_detail.stderr_tail, None);
+
+        // 2. Untracked live squeue job (42): missing logs -> None cleanly.
+        let live_no_logs = bridge
+            .job_detail("42", 2_000)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(live_no_logs.job.external_ref, "slurm:42");
+        assert_eq!(live_no_logs.stdout_tail, None);
+        assert_eq!(live_no_logs.stderr_tail, None);
+
+        // 3. When log files appear under work_dir for untracked live job 42, tailing succeeds.
+        fs::write(
+            work_dir.join(format!("kiln-{corr_42}.out")),
+            "hello stdout\n",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        fs::write(
+            work_dir.join(format!("kiln-{corr_42}.err")),
+            "hello stderr\n",
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let live_with_logs = bridge
+            .job_detail("42", 2_000)
+            .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(
+            live_with_logs.stdout_tail.as_deref(),
+            Some("hello stdout\n")
+        );
+        assert_eq!(
+            live_with_logs.stderr_tail.as_deref(),
+            Some("hello stderr\n")
+        );
+
+        // 4. Negative: empty / traversal / control IDs rejected with 400 slurm_job_id_invalid.
+        for bad in ["", "   ", "../etc", "a/b", "42\n"] {
+            let err = bridge
+                .job_detail(bad, 2_000)
+                .err()
+                .unwrap_or_else(|| unreachable!("expected invalid id error for {bad:?}"));
+            assert_eq!(err.status(), 400);
+            assert_eq!(err.code(), "slurm_job_id_invalid");
+        }
+
+        // 5. Negative: unknown numeric job ID returns 404 slurm_job_not_found.
+        let err = bridge
+            .job_detail("999999", 2_000)
+            .err()
+            .unwrap_or_else(|| unreachable!("expected not found error"));
+        assert_eq!(err.status(), 404);
+        assert_eq!(err.code(), "slurm_job_not_found");
     }
 }

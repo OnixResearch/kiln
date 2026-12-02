@@ -1,5 +1,5 @@
 // Property-based browser specification for the Kiln Factory Steering Cockpit (`/cockpit`).
-// Read-only exploration across desktop/compact viewports (900px, 1280px, 1440px):
+// Read-only exploration across compact/narrow/desktop viewports (640px, 900px, 1280px, 1440px):
 // navigates `/cockpit` and `?modules=...` layouts without submitting mutating forms.
 
 import { always, eventually } from "@antithesishq/bombadil";
@@ -272,6 +272,30 @@ const cockpit = extract((state) => {
   }
   const hasFaviconLink =
     document.querySelector('link[rel="icon"][href="/favicon.svg"]') !== null;
+  const hasColorSchemeMeta =
+    document.querySelector('meta[name="color-scheme"][content*="dark"]') !==
+    null;
+  const rootColorScheme = window.getComputedStyle(
+    document.documentElement,
+  ).colorScheme;
+  if (
+    !rootColorScheme.includes("light") ||
+    !rootColorScheme.includes("dark")
+  ) {
+    styleFailures.push(
+      `:root colorScheme="${rootColorScheme}" (expected light dark for dark-mode support)`,
+    );
+  }
+  const emptyCards: string[] = [];
+  for (const card of Array.from(document.querySelectorAll<HTMLElement>(".card"))) {
+    if (!isVisible(card)) continue;
+    const bodyChildren = Array.from(card.children).filter(
+      (child) => !child.classList.contains("card-title"),
+    );
+    if (bodyChildren.length === 0) {
+      emptyCards.push(describe(card));
+    }
+  }
 
   // 5. Every form renders valid action fields matching `cockpit::parse_action`.
   const invalidForms: string[] = [];
@@ -430,6 +454,8 @@ const cockpit = extract((state) => {
     staleVocabulary: [...new Set(staleVocabulary)],
     styleFailures,
     hasFaviconLink,
+    hasColorSchemeMeta,
+    emptyCards,
     formCount: forms.length,
     invalidForms,
     inlineScripts,
@@ -493,6 +519,13 @@ export const cockpitDeclaresFavicon = always(
   () => !cockpit.current.ready || cockpit.current.hasFaviconLink,
 );
 
+export const cockpitSupportsDarkModeAndNonEmptyCards = always(
+  () =>
+    !cockpit.current.ready ||
+    (cockpit.current.hasColorSchemeMeta &&
+      cockpit.current.emptyCards.length === 0),
+);
+
 // Custom strictly read-only actions: navigate `/cockpit` routes, resize viewports,
 // and scroll. Never submit any `<form>` or navigate away from `/cockpit`.
 const navigateCockpit = registerCustomAction(
@@ -540,6 +573,7 @@ const presetLayouts = actions(() => {
 });
 
 const viewports = actions(() => [
+  { SetViewport: { width: 640, height: 900 } },
   { SetViewport: { width: 900, height: 800 } },
   { SetViewport: { width: 1280, height: 900 } },
   { SetViewport: { width: 1440, height: 1000 } },
