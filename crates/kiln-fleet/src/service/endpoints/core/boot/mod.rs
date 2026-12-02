@@ -1,0 +1,187 @@
+//! Service construction, builder methods, store opening, and Herdr accessors.
+
+pub(in crate::gateway) mod seed;
+
+impl crate::gateway::core::Service {
+    /// Build the service from a validated configuration (defaults to rollback
+    /// journal unless `config.wal_mode` is explicitly set to `Some(true)`).
+    ///
+    /// # Errors
+    /// Returns the enrollment or swarm diagnostic.
+    pub fn new(config: crate::config::FleetConfig) -> Result<Self, String> {
+        let is_wal_mode = config.wal_mode.unwrap_or(false);
+        Self::new_with_wal(config, is_wal_mode)
+    }
+
+    /// Build the service from a validated configuration with an explicit SQLite
+    /// WAL journal mode selection.
+    ///
+    /// # Errors
+    /// Returns the enrollment or swarm diagnostic.
+    pub fn new_with_wal(
+        config: crate::config::FleetConfig,
+        is_wal_mode: bool,
+    ) -> Result<Self, String> {
+        if let Some(console_url) = &config.console_url {
+            crate::config::validate_console_url(console_url)?;
+        }
+        let store = crate::store::Store::load(
+            &config.implementer.database,
+            &config.implementer.enrollment,
+            config.authority_operator.as_deref(),
+            config.authority_config.as_deref(),
+        )?
+        .with_wal(is_wal_mode);
+        let swarm = match config.active_swarm() {
+            Some(swarm) => Some(std::sync::Arc::new(crate::swarm::SwarmLink::new(swarm)?)),
+            None => None,
+        };
+        let linear_mirror = match config.active_linear_mirror() {
+            Some(mirror_cfg) => Some(std::sync::Arc::new(
+                kiln_adapter_linear::mirror::LinearClaimMirror::from_config(mirror_cfg.clone())
+                    .map_err(|error| format!("linear_mirror setup failed: {error:?}"))?,
+            )),
+            None => None,
+        };
+        let controls = crate::controls::ControlStore::load(&config.implementer.database)?;
+        let merge_train = crate::merge_train::MergeTrainStore::open(&config.implementer.database)?;
+        let projects = crate::projects::ProjectRegistry::load(&config, &store.enrollment)?;
+        let hc_connections = crate::hc_connections::HcConnectionStore::load(&config)?;
+        seed::seed_initial_scheduling_state(&config, &store);
+        let (workload_identity_key_path, workload_issuer) = seed::build_workload_issuer(&config)?;
+        let initial_live_policy = seed::initial_live_policy(&config);
+        let slurm =
+            std::sync::Arc::new(crate::slurm::SlurmClusterBridge::new(config.slurm.clone()));
+        let slurm_provisioner = std::sync::Arc::new(
+            crate::autoscaler::SlurmComputeProvisioner::new(std::sync::Arc::clone(&slurm)),
+        );
+        Ok(Self {
+            identity: crate::identity::PeerIdentity::new(&config),
+            config: std::sync::Arc::new(config),
+            store,
+            swarm,
+            linear_mirror,
+            clock: crate::log::now_ms,
+            machine_observations: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            core_observations: std::sync::Mutex::new(
+                crate::gateway::core::HostObservations::empty(),
+            ),
+            controls,
+            herdr: std::sync::Mutex::new(None),
+            last_tick: std::sync::Mutex::new(None),
+            watch_notifier: std::sync::Arc::new((
+                std::sync::Mutex::new(0),
+                std::sync::Condvar::new(),
+            )),
+            workload_issuer: std::sync::Mutex::new(workload_issuer),
+            workload_identity_key_path,
+            live_policy: std::sync::RwLock::new(initial_live_policy),
+            merge_train,
+            projects,
+            pane_leases: std::sync::Mutex::new(
+                kiln_fleet_core::multi_user::PaneLeaseRegistry::new(),
+            ),
+            pane_cache: crate::pane_hub::PaneCache::new(crate::pane_hub::DEFAULT_PANE_CACHE_TTL_MS),
+            pane_stream_broker: std::sync::Arc::new(crate::pane_hub::PaneStreamBroker::new()),
+            hc_connections,
+            work_meta: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            slurm,
+            slurm_provisioner,
+        })
+    }
+
+    /// Reconfigure SQLite WAL journal mode on the service store.
+    #[must_use]
+    pub fn with_wal(mut self, is_enabled: bool) -> Self {
+        self.store = self.store.with_wal(is_enabled);
+        self
+    }
+
+    /// Replace the Slurm CLI runner (for deterministic integration tests).
+    #[must_use]
+    pub fn with_slurm_runner(
+        mut self,
+        runner: std::sync::Arc<dyn crate::slurm::SlurmCommandRunner>,
+    ) -> Self {
+        let slurm = std::sync::Arc::new(crate::slurm::SlurmClusterBridge::with_runner(
+            self.config.slurm.clone(),
+            runner,
+        ));
+        self.slurm_provisioner = std::sync::Arc::new(
+            crate::autoscaler::SlurmComputeProvisioner::new(std::sync::Arc::clone(&slurm)),
+        );
+        self.slurm = slurm;
+        self
+    }
+
+    /// Install an explicit Linear live claim mirror (for deterministic integration tests).
+    #[must_use]
+    pub fn with_linear_mirror(
+        mut self,
+        mirror: Option<std::sync::Arc<kiln_adapter_linear::mirror::LinearClaimMirror>>,
+    ) -> Self {
+        self.linear_mirror = mirror;
+        self
+    }
+
+    /// Shared Slurm cluster bridge.
+    #[must_use]
+    pub fn slurm_bridge(&self) -> std::sync::Arc<crate::slurm::SlurmClusterBridge> {
+        std::sync::Arc::clone(&self.slurm)
+    }
+
+    /// Attach the live `HerdrClient` and initialize machine observation slots.
+    pub fn set_herdr(&self, client: kiln_adapter_herdr::HerdrClient) {
+        self.configure_machine_observations(client.inventory());
+        self.projects
+            .refresh_from_inventory(client.inventory(), &self.config.machine);
+        if let Ok(mut guard) = self.herdr.lock() {
+            *guard = Some(client);
+        }
+    }
+
+    pub(crate) fn herdr_client(&self) -> Option<kiln_adapter_herdr::HerdrClient> {
+        self.herdr.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    #[must_use]
+    pub fn controls_snapshot(&self) -> crate::controls::FleetControls {
+        self.controls.snapshot()
+    }
+
+    #[must_use]
+    pub fn is_machine_draining(&self, machine: &str) -> bool {
+        self.controls.snapshot().is_draining(machine)
+    }
+
+    pub(crate) fn record_tick_summary(&self, summary: crate::controls::TickSummary) {
+        if let Ok(mut guard) = self.last_tick.lock() {
+            *guard = Some(summary);
+        }
+    }
+
+    /// Open only the holder seeds admitted for this route, merging active dynamic
+    /// enrolled repositories into the effective `Enrollment`.
+    pub(in crate::gateway) fn open(
+        &self,
+        route: &str,
+    ) -> Result<crate::store::PooledImplementer, crate::gateway::core::ReplyErr> {
+        let mut store = self.store.clone();
+        store.enrollment = self.projects.effective_enrollment(&self.store.enrollment);
+        store
+            .open_route(route)
+            .map_err(|error| crate::gateway::core::diag::store_error(&error).into())
+    }
+
+    pub(in crate::gateway) fn foreign(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<kiln_fleet_core::ForeignClaim>, crate::gateway::core::ReplyErr> {
+        match &self.swarm {
+            Some(swarm) => swarm.foreign(now_ms).map_err(|error| {
+                crate::gateway::core::err_reply(503, "fleet_swarm_unavailable", error)
+            }),
+            None => Ok(Vec::new()),
+        }
+    }
+}

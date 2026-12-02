@@ -1,0 +1,219 @@
+//! Core service state, constants, shared types, and internal error wrapper.
+
+pub(in crate::gateway) mod auth;
+pub(in crate::gateway) mod boot;
+pub(in crate::gateway) mod catalog;
+pub(in crate::gateway) mod diag;
+pub(in crate::gateway) mod mux;
+pub(in crate::gateway) mod policy;
+
+pub const API_VERSION: &str = "v1";
+pub const MAX_LISTED_WORK: usize = 500;
+pub const MAX_LISTED_ATTEMPTS: usize = 256;
+pub const MAX_LISTED_DECISIONS: usize = 256;
+pub const MS_PER_MINUTE: u64 = 60_000;
+/// Handoffs name a full SHA-1 commit, the only form the herdr receipt admits.
+pub const HANDOFF_COMMIT_HEX: usize = 40;
+/// A probe expires after three dispatch intervals without a new observation.
+pub(in crate::gateway) const MACHINE_STALE_TICKS: u64 = 3;
+// Core sends heartbeats every fifteen seconds; missing two expires the view.
+pub(in crate::gateway) const CORE_STALE_MS: u64 = 30_000;
+/// Maximum long-poll wait accepted by `/v1/watch` and `/v1/version`.
+pub const MAX_WATCH_WAIT_MS: u64 = 30_000;
+/// Maximum wake iterations for long-poll watch/version loops.
+pub(in crate::gateway) const MAX_WATCH_WAIT_SPINS: u32 = 1_024;
+/// Keep the escaped JSON transcript below the smallest Web bridge response cap.
+pub(in crate::gateway) const MAX_WINDOW_TEXT_BYTES: usize = 24 * 1_024;
+/// Raw bound for a visible-screen ANSI snapshot sent to the browser viewer.
+pub(in crate::gateway) const MAX_WINDOW_ANSI_BYTES: usize = 64 * 1_024;
+/// Bounded count of work tenant/owner attribution records cached in memory.
+pub(in crate::gateway) const MAX_WORK_META_ENTRIES: usize = 4_096;
+/// Maximum byte length of a `POST /v1/presence` view label.
+pub(in crate::gateway) const MAX_PRESENCE_VIEW_BYTES: usize = 64;
+
+/// Boxed HTTP error response wrapper to keep `Result` error variants small.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::gateway) struct ReplyErr(pub(in crate::gateway) Box<crate::http::Response>);
+
+impl ReplyErr {
+    pub(in crate::gateway) fn into_response(self) -> crate::http::Response {
+        *self.0
+    }
+}
+
+impl From<crate::http::Response> for ReplyErr {
+    fn from(response: crate::http::Response) -> Self {
+        Self(Box::new(response))
+    }
+}
+
+pub(in crate::gateway) type Handled = Result<crate::http::Response, ReplyErr>;
+
+pub(in crate::gateway) fn err_reply(
+    status: u16,
+    code: &str,
+    message: impl Into<String>,
+) -> ReplyErr {
+    ReplyErr(Box::new(crate::http::Response::error(
+        status, code, message,
+    )))
+}
+
+pub(in crate::gateway) fn checked_out(
+    pool: &crate::store::PooledImplementer,
+) -> Result<&kiln_implementer::Implementer, ReplyErr> {
+    pool.implementer()
+        .map_err(|error| diag::store_error(&error).into())
+}
+
+pub(in crate::gateway) fn checked_out_mut(
+    pool: &mut crate::store::PooledImplementer,
+) -> Result<&mut kiln_implementer::Implementer, ReplyErr> {
+    pool.implementer_mut()
+        .map_err(|error| diag::store_error(&error).into())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::gateway) struct WorkMeta {
+    pub(in crate::gateway) tenant: Option<String>,
+    pub(in crate::gateway) owner: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::gateway) struct WorkFilter {
+    pub(in crate::gateway) repo: Option<String>,
+    pub(in crate::gateway) owner: Option<String>,
+    pub(in crate::gateway) tenant: Option<String>,
+    pub(in crate::gateway) mine_principal: Option<String>,
+}
+
+impl WorkFilter {
+    pub(in crate::gateway) const fn empty() -> Self {
+        Self {
+            repo: None,
+            owner: None,
+            tenant: None,
+            mine_principal: None,
+        }
+    }
+}
+
+/// Verified parameters returned by [`Service::authorize_pane_stream`] for the
+/// async SSE PTY streamer in `server.rs`.
+#[derive(Clone, Debug)]
+pub struct AuthorizedPaneStream {
+    pub connection_id: String,
+    pub principal: String,
+    pub machine: String,
+    pub pane_id: String,
+    pub attach_spec: Result<crate::pane_hub::PaneAttachSpec, String>,
+}
+
+#[derive(Debug)]
+pub(in crate::gateway) struct HostObservations {
+    pub(in crate::gateway) latest:
+        std::collections::BTreeMap<String, crate::core_observer::CoreHost>,
+    pub(in crate::gateway) observed_at_ms: Option<u64>,
+    pub(in crate::gateway) last_seen: std::collections::BTreeMap<String, u64>,
+    pub(in crate::gateway) is_invalidated: bool,
+}
+
+impl HostObservations {
+    pub(in crate::gateway) const fn empty() -> Self {
+        Self {
+            latest: std::collections::BTreeMap::new(),
+            observed_at_ms: None,
+            last_seen: std::collections::BTreeMap::new(),
+            is_invalidated: false,
+        }
+    }
+
+    pub(in crate::gateway) fn update(
+        &mut self,
+        incoming: Option<std::collections::BTreeMap<String, crate::core_observer::CoreHost>>,
+        now: u64,
+    ) {
+        let Some(incoming) = incoming else {
+            self.is_invalidated = true;
+            return;
+        };
+        for (machine, observation) in &incoming {
+            if observation.connected {
+                self.last_seen.insert(machine.clone(), now);
+            }
+        }
+        self.latest = incoming;
+        self.observed_at_ms = Some(now);
+        self.is_invalidated = false;
+    }
+
+    pub(in crate::gateway) fn project(&self, machine: &str, now: u64) -> serde_json::Value {
+        let last_seen = self.last_seen.get(machine).copied();
+        let row = self.latest.get(machine);
+        let is_fresh = !self.is_invalidated
+            && self
+                .observed_at_ms
+                .and_then(|at| now.checked_sub(at))
+                .is_some_and(|age| age < CORE_STALE_MS);
+        let state = match (is_fresh, row, last_seen) {
+            (true, Some(row), _) if row.connected => "reporting",
+            (_, _, Some(_)) => "stale",
+            (true, None, _) => "not_reporting",
+            _ => "unreachable",
+        };
+        let reporting = row.filter(|_| state == "reporting");
+        serde_json::json!({
+            "state": state,
+            "observed_at_ms": row.and(self.observed_at_ms).or(last_seen),
+            "last_seen_at_ms": last_seen,
+            "terminals": reporting.and_then(|row| row.terminals),
+            "statuses": reporting.and_then(|row| row.statuses.as_ref()),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::gateway) struct MachineObservation {
+    pub(in crate::gateway) has_route: bool,
+    pub(in crate::gateway) observed_at_ms: Option<u64>,
+    pub(in crate::gateway) last_seen_at_ms: Option<u64>,
+    pub(in crate::gateway) sessions: Option<usize>,
+    pub(in crate::gateway) load: Option<kiln_adapter_herdr::MachineLoad>,
+    pub(in crate::gateway) pressure: Option<kiln_adapter_herdr::HostPressure>,
+}
+
+/// Shared service state for the API and the dispatch thread.
+#[derive(Debug)]
+pub struct Service {
+    pub config: std::sync::Arc<crate::config::FleetConfig>,
+    pub store: crate::store::Store,
+    pub identity: crate::identity::PeerIdentity,
+    pub swarm: Option<std::sync::Arc<crate::swarm::SwarmLink>>,
+    pub linear_mirror: Option<std::sync::Arc<kiln_adapter_linear::mirror::LinearClaimMirror>>,
+    pub clock: fn() -> u64,
+    pub(in crate::gateway) machine_observations:
+        std::sync::Mutex<std::collections::BTreeMap<String, MachineObservation>>,
+    pub(in crate::gateway) core_observations: std::sync::Mutex<HostObservations>,
+    pub(in crate::gateway) controls: crate::controls::ControlStore,
+    pub(in crate::gateway) herdr: std::sync::Mutex<Option<kiln_adapter_herdr::HerdrClient>>,
+    pub(in crate::gateway) last_tick: std::sync::Mutex<Option<crate::controls::TickSummary>>,
+    pub(in crate::gateway) watch_notifier:
+        std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    pub(in crate::gateway) workload_issuer:
+        std::sync::Mutex<crate::workload_identity::WorkloadIdentityIssuer>,
+    pub(in crate::gateway) workload_identity_key_path: Option<std::path::PathBuf>,
+    pub(in crate::gateway) live_policy:
+        std::sync::RwLock<kiln_fleet_core::live_policy::LivePolicyState>,
+    pub(in crate::gateway) merge_train: crate::merge_train::MergeTrainStore,
+    pub(crate) projects: crate::projects::ProjectRegistry,
+    pub(in crate::gateway) pane_leases:
+        std::sync::Mutex<kiln_fleet_core::multi_user::PaneLeaseRegistry>,
+    pub(in crate::gateway) pane_cache: crate::pane_hub::PaneCache,
+    pub(in crate::gateway) pane_stream_broker: std::sync::Arc<crate::pane_hub::PaneStreamBroker>,
+    pub(in crate::gateway) hc_connections: crate::hc_connections::HcConnectionStore,
+    pub(in crate::gateway) work_meta:
+        std::sync::Mutex<std::collections::BTreeMap<String, WorkMeta>>,
+    pub(in crate::gateway) slurm: std::sync::Arc<crate::slurm::SlurmClusterBridge>,
+    pub(in crate::gateway) slurm_provisioner:
+        std::sync::Arc<crate::autoscaler::SlurmComputeProvisioner>,
+}

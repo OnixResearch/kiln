@@ -1,0 +1,234 @@
+//! Request entry, peer/token principal resolution, and caller authorization checks.
+
+pub(in crate::gateway) mod stream;
+
+use std::borrow::ToOwned;
+
+impl crate::gateway::core::Service {
+    // r[impl kiln.fleet.api]
+    /// Authenticate the peer, resolve its [`kiln_fleet_core::multi_user::PrincipalIdentity`], then route.
+    #[must_use]
+    pub fn handle(
+        &self,
+        peer: std::net::IpAddr,
+        request: &crate::http::Request,
+    ) -> crate::http::Response {
+        if matches!(
+            request.path.as_str(),
+            "/.well-known/openid-configuration" | "/.well-known/jwks.json" | "/jwks.json"
+        ) {
+            return self.handle_well_known(request);
+        }
+        let now_ms = (self.clock)();
+        match self.identity.identify_principal(peer, now_ms) {
+            Ok(peer_principal) => self.route_after_peer_auth(
+                peer,
+                &peer_principal.machine,
+                peer_principal.user_login.as_deref(),
+                request,
+                now_ms,
+            ),
+            Err(error) => {
+                if request.bearer_token().is_some() {
+                    self.route_after_peer_auth(peer, "", None, request, now_ms)
+                } else {
+                    crate::log::warn(
+                        "api.refused_peer",
+                        serde_json::json!({ "peer": peer.to_string(), "reason": error }),
+                    );
+                    crate::http::Response::error(403, "fleet_peer", error)
+                }
+            }
+        }
+    }
+
+    fn handle_well_known(&self, request: &crate::http::Request) -> crate::http::Response {
+        if request.method != "GET" {
+            return crate::http::Response::error(
+                405,
+                "fleet_method",
+                "method not allowed on this route",
+            );
+        }
+        let Ok(issuer) = self.workload_issuer.lock() else {
+            return crate::http::Response::error(
+                500,
+                "workload_identity_lock",
+                "workload identity issuer lock is poisoned",
+            );
+        };
+        if request.path == "/.well-known/openid-configuration" {
+            match issuer.discovery_document() {
+                Ok(document) => crate::http::Response::new(200, serde_json::json!(document)),
+                Err(error) => {
+                    crate::http::Response::error(500, "workload_identity_discovery", error)
+                }
+            }
+        } else {
+            match issuer.jwks_document() {
+                Ok(jwks) => crate::http::Response::new(200, serde_json::json!(jwks)),
+                Err(error) => crate::http::Response::error(500, "workload_identity_jwks", error),
+            }
+        }
+    }
+
+    fn route_after_peer_auth(
+        &self,
+        peer: std::net::IpAddr,
+        peer_machine: &str,
+        peer_user_login: Option<&str>,
+        request: &crate::http::Request,
+        now_ms: u64,
+    ) -> crate::http::Response {
+        match self.resolve_principal_boxed(peer_machine, peer_user_login, request, now_ms) {
+            Ok(principal) => self.route_with_principal(&principal, request, now_ms),
+            Err(response) => {
+                crate::log::warn(
+                    "api.refused_token",
+                    serde_json::json!({ "peer": peer.to_string(), "path": request.path }),
+                );
+                response.into_response()
+            }
+        }
+    }
+
+    /// Resolve a caller's [`kiln_fleet_core::multi_user::PrincipalIdentity`] from either an explicit
+    /// `Authorization: Bearer kiln_...` token or the authenticated Tailscale/loopback
+    /// peer machine + optional Tailscale `UserProfile.LoginName`.
+    ///
+    /// # Errors
+    /// Returns `401 Unauthorized` when a Bearer token is supplied and fails
+    /// verification (invalid, expired, or revoked), or a store error if token
+    /// lookup fails.
+    pub fn resolve_principal(
+        &self,
+        peer_machine: &str,
+        peer_user_login: Option<&str>,
+        request: &crate::http::Request,
+        now_ms: u64,
+    ) -> Result<kiln_fleet_core::multi_user::PrincipalIdentity, Box<crate::http::Response>> {
+        self.resolve_principal_boxed(peer_machine, peer_user_login, request, now_ms)
+            .map_err(|err| err.0)
+    }
+
+    pub(in crate::gateway) fn resolve_principal_boxed(
+        &self,
+        peer_machine: &str,
+        peer_user_login: Option<&str>,
+        request: &crate::http::Request,
+        now_ms: u64,
+    ) -> Result<kiln_fleet_core::multi_user::PrincipalIdentity, crate::gateway::core::ReplyErr>
+    {
+        if let Some(bearer) = request.bearer_token() {
+            return self.resolve_bearer_principal(peer_machine, bearer, now_ms);
+        }
+        if self.config.is_operator(peer_machine) {
+            return Ok(kiln_fleet_core::multi_user::PrincipalIdentity {
+                machine: peer_machine.to_owned(),
+                user_login: peer_user_login.map(ToOwned::to_owned),
+                token_id: None,
+                role: kiln_fleet_core::tokens::TokenRole::Admin,
+                allowed_repos: vec!["*".to_owned()],
+            });
+        }
+        Ok(kiln_fleet_core::multi_user::PrincipalIdentity {
+            machine: peer_machine.to_owned(),
+            user_login: peer_user_login.map(ToOwned::to_owned),
+            token_id: None,
+            role: kiln_fleet_core::tokens::TokenRole::ReadOnly,
+            allowed_repos: Vec::new(),
+        })
+    }
+
+    fn resolve_bearer_principal(
+        &self,
+        peer_machine: &str,
+        bearer: &str,
+        now_ms: u64,
+    ) -> Result<kiln_fleet_core::multi_user::PrincipalIdentity, crate::gateway::core::ReplyErr>
+    {
+        let records = match self.store.list_api_tokens_read_only() {
+            Some(records) => records,
+            None => {
+                let pool = self.open("GET /v1/tokens")?;
+                crate::gateway::core::checked_out(&pool)?
+                    .list_api_tokens()
+                    .map_err(|error| crate::gateway::core::diag::store_error(&error))?
+            }
+        };
+        let auth = kiln_fleet_core::tokens::verify_api_token(
+            bearer,
+            &records,
+            kiln_fleet_core::tokens::ApiTokenAction::ReadFleet,
+            None,
+            now_ms,
+            None,
+        )
+        .map_err(|diagnostic| {
+            crate::gateway::core::err_reply(401, &diagnostic.code, diagnostic.message)
+        })?;
+        let allowed_repos = records
+            .iter()
+            .find(|record| record.token_id == auth.token_id)
+            .map(|record| record.allowed_repos.clone())
+            .unwrap_or_default();
+        let machine = if peer_machine.is_empty() {
+            format!("token:{}", auth.owner)
+        } else {
+            peer_machine.to_owned()
+        };
+        Ok(kiln_fleet_core::multi_user::PrincipalIdentity {
+            machine,
+            user_login: Some(auth.owner),
+            token_id: Some(auth.token_id),
+            role: auth.role,
+            allowed_repos,
+        })
+    }
+
+    pub(in crate::gateway) fn authorize_principal(
+        &self,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        action: kiln_fleet_core::tokens::ApiTokenAction,
+        repo: Option<&str>,
+    ) -> Result<(), crate::gateway::core::ReplyErr> {
+        principal.authorize(action, repo).map_err(|message| {
+            let code = if principal.token_id.is_some() {
+                "fleet_token"
+            } else {
+                "fleet_operator"
+            };
+            crate::gateway::core::err_reply(403, code, message)
+        })
+    }
+
+    pub(in crate::gateway) fn operator_or_token(
+        &self,
+        machine: &str,
+    ) -> Result<(), crate::gateway::core::ReplyErr> {
+        if self.config.is_operator(machine) || machine.starts_with("token:") {
+            Ok(())
+        } else {
+            Err(crate::gateway::core::err_reply(
+                403,
+                "fleet_operator",
+                "only an operator machine or authorized admin token may use this route",
+            ))
+        }
+    }
+
+    pub(in crate::gateway) fn operator(
+        &self,
+        machine: &str,
+    ) -> Result<(), crate::gateway::core::ReplyErr> {
+        if self.config.is_operator(machine) {
+            Ok(())
+        } else {
+            Err(crate::gateway::core::err_reply(
+                403,
+                "fleet_operator",
+                "only an operator machine may use this route",
+            ))
+        }
+    }
+}

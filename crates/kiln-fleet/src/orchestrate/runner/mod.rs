@@ -1,0 +1,30 @@
+//! The dispatch thread: one tick every `policy.tick_ms`.
+//!
+//! Each tick recovers expired attempts, sweeps claims, reconciles and
+//! performs swarm mirror posts, observes live herdr sessions, asks the pure
+//! core for effects (`fleet_plan`), performs them and records what it
+//! performed (`fleet_record_issued`). Every decision is the core's; this
+//! shell only performs effects and reports observations. Herdr outcomes that
+//! are unknown are reconciled by listing before any retry.
+
+pub mod placement {
+    pub use crate::orchestrate::capacity::scheduler::*;
+}
+
+mod cycle;
+mod effects;
+mod helpers;
+#[cfg(test)]
+mod tests;
+
+pub use self::cycle::{Dispatcher, TickReport};
+pub use self::helpers::{
+    DECISION_SUBJECT_PREFIX, EXPECTED_OUTPUT_SCHEMA, INTERACTIVE_INVOCATION_BUDGET,
+    INTERACTIVE_TOKEN_BUDGET, KILN_HOLDER_TOOL, MAX_INTERACTIVE_DEADLINE_MINUTES,
+    MAX_INVENTORY_BYTES, MAX_MIRROR_POSTS_PER_TICK, MAX_REASON_CHARS, MachineChoiceInput,
+    SESSION_REFERENCE_KIND, SESSION_REFERENCE_NAMESPACE, SHORT_IDENTITY_CHARS, STOP_NOTE,
+    WORKSPACE_CLOSED_KIND, WORKSPACE_IDENTITY_SCHEMA, WorkspaceIdentityInput,
+    bounded_deferred_log_fields, choose_machine, choose_machine_with_policy, core_observation,
+    free_slots, free_slots_with_overrides, git_base, interactive_plan, planned_machine,
+    work_scopes, workspace_identity, worktree_path,
+};

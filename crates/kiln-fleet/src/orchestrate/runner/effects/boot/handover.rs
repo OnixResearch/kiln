@@ -1,0 +1,168 @@
+//! Creating worktrees, starting Herdr agents, and delivering the first prompt.
+
+impl super::super::super::cycle::Dispatcher {
+    pub(super) fn create_and_start_agent(
+        &mut self,
+        herdr: &kiln_adapter_herdr::HerdrClient,
+        spec: &super::PlacingSpec,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let created = match herdr.create_worktree(
+            &spec.machine.label,
+            &spec.work.repository,
+            &spec.branch,
+            &spec.base,
+            &spec.attempt.identity,
+        ) {
+            Ok(created) => created,
+            Err(failure) => return self.start_failure(&spec.session, &failure, now_ms),
+        };
+        if let Err(failure) =
+            herdr.start_agent(&spec.machine.label, &created.pane_id, &spec.name, spec.kind)
+        {
+            if failure.class == kiln_adapter_herdr::FailureClass::Rejected
+                && let Err(close_error) =
+                    herdr.close_workspace(&spec.machine.label, &created.workspace_id)
+            {
+                crate::log::warn(
+                    "dispatch.workspace_cleanup_failed",
+                    serde_json::json!({
+                        "machine": spec.machine.label,
+                        "workspace": created.workspace_id,
+                        "error": close_error.to_string(),
+                    }),
+                );
+            }
+            return self.start_failure(&spec.session, &failure, now_ms);
+        }
+        let workspace = kiln_fleet_core::SessionWorkspace::new(
+            &created.workspace_id,
+            &created.pane_id,
+            &created.path,
+            &created.branch,
+            &spec.base,
+        )
+        .map_err(|error| error.message)?;
+        self.started(herdr, &spec.session, spec.name.clone(), workspace, now_ms)
+    }
+
+    fn start_failure(
+        &mut self,
+        session: &kiln_fleet_core::FleetSession,
+        failure: &kiln_adapter_herdr::HerdrFailure,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if failure.class == kiln_adapter_herdr::FailureClass::Rejected {
+            self.record_observation(
+                &session.identity,
+                kiln_fleet_core::Observation::StartFailed {
+                    reason: super::super::super::helpers::format::bounded_reason(
+                        &failure.to_string(),
+                    ),
+                },
+                now_ms,
+            );
+            return Ok(());
+        }
+        Err(failure.to_string())
+    }
+
+    pub(super) fn started(
+        &mut self,
+        herdr: &kiln_adapter_herdr::HerdrClient,
+        session: &kiln_fleet_core::FleetSession,
+        name: String,
+        workspace: kiln_fleet_core::SessionWorkspace,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if self
+            .record_observation(
+                &session.identity,
+                kiln_fleet_core::Observation::Started {
+                    agent_name: name,
+                    workspace,
+                },
+                now_ms,
+            )
+            .is_none()
+        {
+            return Err("the started agent could not be recorded".to_owned());
+        }
+        let reference = kiln_types::ExternalRef::new(
+            super::super::super::helpers::constants::SESSION_REFERENCE_NAMESPACE,
+            super::super::super::helpers::constants::SESSION_REFERENCE_KIND,
+            session.identity.as_str(),
+        )
+        .map_err(|error| error.message)?;
+        if let Err(error) =
+            self.store
+                .start_execution(&session.attempt, session.fence, now_ms, &reference)
+        {
+            crate::log::warn(
+                "dispatch.execution_failed",
+                serde_json::json!({ "session": session.identity, "error": error }),
+            );
+        }
+        self.send_first_prompt(herdr, &session.identity, now_ms);
+        Ok(())
+    }
+
+    /// Deliver a started agent's first prompt after re-authorizing the exact
+    /// Dispatch request.
+    pub(crate) fn send_first_prompt(
+        &mut self,
+        herdr: &kiln_adapter_herdr::HerdrClient,
+        session_id: &kiln_types::ContentId,
+        now_ms: u64,
+    ) {
+        match self.try_send_first_prompt(herdr, session_id, now_ms) {
+            Ok(()) => {
+                self.record_observation(session_id, kiln_fleet_core::Observation::Prompted, now_ms);
+            }
+            Err(error) => crate::log::warn(
+                "dispatch.first_prompt_failed",
+                serde_json::json!({ "session": session_id, "error": error }),
+            ),
+        }
+    }
+
+    fn try_send_first_prompt(
+        &mut self,
+        herdr: &kiln_adapter_herdr::HerdrClient,
+        session_id: &kiln_types::ContentId,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        self.store.fleet_authorize_launch(session_id, now_ms)?;
+        let state = self.store.fleet_state()?;
+        let session = state
+            .sessions
+            .sessions
+            .get(session_id)
+            .ok_or("session is not recorded")?;
+        let _explicit =
+            self.store
+                .fleet_check_explicit_launch(&session.attempt, session.fence, now_ms)?;
+        let workspace = session
+            .workspace
+            .as_ref()
+            .ok_or("session has no workspace")?;
+        let agent = session
+            .agent_name
+            .as_deref()
+            .ok_or("session has no agent")?;
+        let attempt = self
+            .store
+            .attempt(&session.attempt)?
+            .ok_or("attempt is not retained")?;
+        let work = self
+            .store
+            .active_work(&attempt.identity, attempt.fence, now_ms)?;
+        let instructions = super::super::super::helpers::constants::default_handoff_instructions();
+        let text =
+            kiln_fleet_core::render_attempt_prompt(&work, &attempt, workspace, &instructions)
+                .map_err(|error| error.message)?;
+        herdr
+            .prompt(&session.machine, agent, &text)
+            .map_err(|failure| failure.to_string())
+    }
+}

@@ -1,0 +1,255 @@
+//! Fleet `/v1/*` request routing with exact RPC-registry match anchors.
+
+pub(in crate::gateway) mod groups;
+pub(in crate::gateway) mod known;
+pub(in crate::gateway) mod ops;
+pub(in crate::gateway) mod tier;
+
+pub(in crate::gateway) struct DispatchCtx<'a> {
+    pub(in crate::gateway) principal: &'a kiln_fleet_core::multi_user::PrincipalIdentity,
+    pub(in crate::gateway) request: &'a crate::http::Request,
+    pub(in crate::gateway) now_ms: u64,
+}
+
+impl crate::gateway::core::Service {
+    // r[impl kiln.fleet.unified_console_surface]
+    /// Route one request from an authenticated `machine`.
+    #[must_use]
+    pub fn route(
+        &self,
+        machine: &str,
+        request: &crate::http::Request,
+        now_ms: u64,
+    ) -> crate::http::Response {
+        match self.resolve_principal_boxed(machine, None, request, now_ms) {
+            Ok(principal) => self.route_with_principal(&principal, request, now_ms),
+            Err(response) => response.into_response(),
+        }
+    }
+
+    /// Route one request with an already-resolved [`kiln_fleet_core::multi_user::PrincipalIdentity`].
+    #[must_use]
+    pub fn route_with_principal(
+        &self,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        request: &crate::http::Request,
+        now_ms: u64,
+    ) -> crate::http::Response {
+        if matches!(request.path.as_str(), "/" | "/ui") {
+            if request.method != "GET" {
+                return crate::http::Response::error(
+                    405,
+                    "fleet_method",
+                    "method not allowed on this route",
+                );
+            }
+            return crate::gateway::core::diag::html::console_pointer_response(
+                self.config.console_url.as_deref(),
+            );
+        }
+        let Some(rest) = request.path.strip_prefix("/v1/") else {
+            return crate::http::Response::error(404, "fleet_route", "no such route");
+        };
+        let method = request.method.as_str();
+        if let Err(response) = self.preflight_v1_request(principal, method, request) {
+            return response.into_response();
+        }
+        let ctx = DispatchCtx {
+            principal,
+            request,
+            now_ms,
+        };
+        let response = self.dispatch_v1(method, rest, &ctx);
+        if method != "GET" && (200..300).contains(&response.status) {
+            self.notify_watch();
+        }
+        response
+    }
+
+    fn preflight_v1_request(
+        &self,
+        principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
+        method: &str,
+        request: &crate::http::Request,
+    ) -> Result<(), crate::gateway::core::ReplyErr> {
+        if principal.token_id.is_some() {
+            let action = tier::required_token_action(method, &request.path);
+            if !kiln_fleet_core::tokens::role_permits(principal.role, action) {
+                return Err(crate::gateway::core::err_reply(
+                    403,
+                    "fleet_token",
+                    format!(
+                        "api token role `{:?}` does not permit `{:?}`",
+                        principal.role, action
+                    ),
+                ));
+            }
+        }
+        if let Some(spec) = crate::gateway::core::catalog::lookup_rpc_route(method, &request.path) {
+            self.enforce_rpc_access_tier(spec, principal)?;
+        }
+        if let Err((status, code, message)) = crate::gateway::core::catalog::match_rpc_endpoint(
+            method,
+            &request.path,
+            request.query.as_deref(),
+        ) {
+            return Err(crate::gateway::core::err_reply(status, code, message));
+        }
+        Ok(())
+    }
+
+    fn dispatch_v1(&self, method: &str, rest: &str, c: &DispatchCtx<'_>) -> crate::http::Response {
+        let segments: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+        let has_slash = rest.ends_with('/');
+        let m = c.principal.machine.as_str();
+        let b = &c.request.body;
+        let q = c.request.query.as_deref();
+        let t = c.now_ms;
+        let outcome = match (method, segments.as_slice()) {
+            (
+                "GET",
+                [
+                    "health" | "whoami" | "snapshot" | "watch" | "machines" | "windows"
+                    | "fairness" | "repositories" | "version" | "work" | "attempts" | "decisions"
+                    | "metrics" | "finalizers" | "approvals" | "projects",
+                ],
+            ) => self.d_get_root(&segments, c),
+            (
+                "GET" | "POST",
+                ["disruption-budgets" | "presence" | "claims" | "swarms" | "tokens"],
+            ) => self.d_rw_root(method, &segments, c),
+            ("GET", ["machines", "drift"]) => self.machines_drift(t),
+            ("GET", ["machines", name, "windows"]) if !has_slash => {
+                self.herdr_windows(c.principal, name, c.request, t)
+            }
+            (
+                "POST",
+                [
+                    "machines",
+                    name,
+                    "spec" | "status" | "pause" | "resume" | "taints" | "drain",
+                ],
+            ) => self.d_machine_post(&segments, name, m, b, t),
+            (
+                "POST",
+                [
+                    "machines",
+                    name,
+                    "windows",
+                    pane,
+                    "capture" | "send" | "keys" | "interrupt",
+                ],
+            ) if !has_slash => self.d_win_post(&segments, name, pane, c),
+            ("GET", ["machines", name, "windows", pane, "control" | "stream"]) if !has_slash => {
+                self.d_win_get(&segments, name, pane, c)
+            }
+            (
+                "POST",
+                [
+                    "machines",
+                    name,
+                    "windows",
+                    pane,
+                    "control",
+                    "acquire" | "release",
+                ],
+            ) if !has_slash => self.d_win_ctl(&segments, name, pane, c),
+            ("POST", ["finalizers", id, "confirm" | "force-clear"]) => {
+                self.d_finalizer_post(&segments, id, m, b, t)
+            }
+            ("POST", ["claims", "renew-session"]) => self.renew_session_claims(m, b, t),
+            ("POST", ["claims", id, "renew" | "release" | "widen" | "narrow"]) => {
+                self.d_claim_post(&segments, id, m, b, t)
+            }
+            ("POST", ["work", "admit"]) => self.admit_work(c.principal, b, t),
+            (
+                "POST",
+                [
+                    "work",
+                    id,
+                    "priority" | "reset-budget" | "promote-fleet" | "cancel",
+                ],
+            ) => self.d_work_post(&segments, id, c),
+            ("GET", ["attempts", id, "pane"]) => self.attempt_pane(id, q),
+            (
+                "POST",
+                [
+                    "attempts",
+                    id,
+                    "prompt" | "interrupt" | "handoff" | "cancel",
+                ],
+            ) => self.d_attempt_post(&segments, id, m, b, t),
+            ("POST", ["decisions", id, "answer"]) => self.answer(m, id, b, t),
+            ("GET", ["dispatch", "status"]) => Ok(self.dispatch_status()),
+            ("POST", ["dispatch", "pause" | "resume"]) => self.d_dispatch_post(&segments, m, b, t),
+            ("GET", ["placement", "capabilities" | "guest-move"]) => self.d_place_get(&segments, c),
+            ("POST", ["placement", "split" | "move" | "guest-move"]) => {
+                self.d_place_post(&segments, c)
+            }
+            ("POST", ["placement", "split" | "move" | "guest-move", "plan"]) => {
+                self.d_place_plan(&segments, c)
+            }
+            ("GET", ["placement", "split" | "move" | "guest-move", id]) if *id != "plan" => {
+                self.d_place_id(&segments, id, c)
+            }
+            ("GET", ["swarms", id]) => self.get_swarm(id),
+            ("GET", ["swarms", id, "board" | "graph"]) => self.d_swarm_get(&segments, id, q),
+            (
+                "POST",
+                [
+                    "swarms",
+                    id,
+                    "members" | "board" | "verdicts" | "watchdog" | "failover",
+                ],
+            ) => self.d_swarm_post(&segments, id, m, b, t),
+            ("GET", ["reconcile", "plan"]) => self.reconcile_plan(t),
+            ("POST", ["workload-identity", "token"]) => self.issue_workload_identity(m, b, t),
+            ("POST", ["tokens", id, "revoke"]) => self.revoke_token(m, id, t),
+            ("POST", ["approvals", id, "approve"]) => self.approve_pr(m, id, b, t),
+            ("POST", ["remediate", "plan" | "apply"]) => self.d_remediate(&segments, m, b, t),
+            ("POST", ["config", "reload"]) => self.reload_config(m, b, t),
+            ("POST", ["compute", "scale", "plan" | "apply"]) => self.d_scale(&segments, m, b, t),
+            ("GET", ["merge-train", "status"]) => self.merge_train_status(c.request, t),
+            (
+                "POST",
+                [
+                    "merge-train",
+                    "enqueue" | "dequeue" | "pause" | "resume" | "reorder" | "flush",
+                ],
+            ) => self.d_rail_post(&segments, c),
+            ("POST", ["projects", "enroll" | "remove" | "sync-cairns"]) => {
+                self.d_proj_post(&segments, c)
+            }
+            ("GET", ["cairn", "changes" | "detail"]) => self.d_cairn_get(&segments, c),
+            (
+                "POST",
+                [
+                    "cairn",
+                    "create" | "artifact" | "validate" | "depend" | "promote" | "archive",
+                ],
+            ) => self.d_cairn_post(&segments, c),
+            ("GET", ["slurm", "status"]) => self.slurm_status(c.principal, c.request, t),
+            ("POST", ["slurm", "submit"]) => self.slurm_submit(c.principal, b, t),
+            ("GET", ["slurm", "jobs", id]) => self.slurm_job_detail(c.principal, id, t),
+            ("POST", ["slurm", "jobs", id, "cancel"]) => {
+                self.slurm_job_cancel(c.principal, id, b, t)
+            }
+            ("POST", ["slurm", "cairn-dag", "launch"]) => {
+                self.slurm_cairn_dag_launch(c.principal, b, t)
+            }
+            ("GET", ["hc", "connections"]) => self.list_hc_connections(c.principal, c.request),
+            ("POST", ["hc", "connections", "register" | "remove"]) => self.d_hc_post(&segments, c),
+            _ if known::has_v1_route_path(&segments) => Err(crate::gateway::core::err_reply(
+                405,
+                "fleet_method",
+                "method not allowed on this route",
+            )),
+            _ => Err(crate::gateway::core::err_reply(
+                404,
+                "fleet_route",
+                "no such route",
+            )),
+        };
+        outcome.unwrap_or_else(crate::gateway::core::ReplyErr::into_response)
+    }
+}

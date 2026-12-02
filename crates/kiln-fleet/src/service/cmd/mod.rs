@@ -1,0 +1,53 @@
+//! Command line. Exit 0 with JSON on stdout; 1 for refusals, conflicts and
+//! HTTP errors with JSON on stderr; 2 for usage errors.
+
+mod actions;
+mod args;
+mod decode;
+mod dispatch;
+mod host;
+mod live;
+mod swarm;
+mod transport;
+
+#[cfg(test)]
+mod tests;
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_REFUSED: i32 = 1;
+pub const EXIT_USAGE: i32 = 2;
+
+pub const USAGE: &str = "usage:
+  kiln-fleet run --config FILE [--console-url URL] [--legacy-sync] [--no-wal]
+  kiln-fleet check-config --config FILE [--inventory FILE] [--enrollment FILE] [--skip-path-existence]
+  kiln-fleet mcp [--server URL] [--tool NAME]
+  kiln-fleet acp [--server URL] [--mode fleet-ops|cairn-dag|swarm|read-only] [--require-permission]
+  kiln-fleet claim --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N]
+  kiln-fleet hold --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N] [--server URL] -- <command> [args...]
+  kiln-fleet renew --claim ID --fence N [--lease-minutes N]
+  kiln-fleet renew-session --session S [--tool T] [--lease-minutes N] [--server URL]
+  kiln-fleet release --claim ID --fence N [--note TEXT]
+  kiln-fleet claims | work | attempts | decisions | snapshot | drift | budgets | finalizers | reconcile-plan | tokens | approvals
+  kiln-fleet id-token --audience AUD --repo OWNER/REPO --rev REV --branch BRANCH --candidate ID [--format oidc_jwt|ucan] [--ttl SECS] [--actor NAME] [--fence N] [--attempt ID] [--pr] [--cap WITH=CAN]... [--server URL]
+  kiln-fleet token-create --label LABEL --owner OWNER [--role admin|repo_writer|pr_author|read_only] [--repo PATTERN]... [--ttl-secs SECS] [--server URL]
+  kiln-fleet token-revoke TOKEN_ID [--server URL]
+  kiln-fleet approve APPROVAL_ID --candidate ID [--reject] [--reason TEXT] [--repo OWNER/REPO] [--pr NUM] [--rev REV] [--author NAME] [--association ASSOC] [--server URL]
+  kiln-fleet remediate-plan --repo OWNER/REPO --branch BRANCH --rev REV --candidate ID --summary TEXT [--attr NIX_ATTR] [--drv DRV_PATH] [--host HOST --failed-check NAME] [--gate NAME] [--log-tail TEXT] [--server URL]
+  kiln-fleet remediate-apply --repo OWNER/REPO --branch BRANCH --rev REV --candidate ID --summary TEXT [--attr NIX_ATTR] [--drv DRV_PATH] [--host HOST --failed-check NAME] [--gate NAME] [--log-tail TEXT] [--server URL]
+  kiln-fleet config-reload [--from-disk] [--slot MACHINE=MAX_SLOTS]... [--autonomous-reconcile true|false] [--auto-remediate true|false] [--tick-ms MS] [--audience AUD]... [--server URL]
+  kiln-fleet scale-plan --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|slurm|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--server URL]
+  kiln-fleet scale-apply --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|slurm|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--server URL]
+  kiln-fleet status [--format json|waybar|tmux] [--server URL]
+  kiln-fleet watch [--interval SECONDS] [--iterations N] [--server URL]
+  kiln-fleet events [--since RV] [--wait-ms MS] [--server URL]
+  kiln-fleet pause --machine HOST --reason TEXT [--force true|false] [--server URL]
+  kiln-fleet resume --machine HOST [--force true|false] [--server URL]
+  kiln-fleet force-clear --attempt ID --key KEY --reason TEXT [--server URL]
+  kiln-fleet handoff --attempt ID --fence N --commit SHA
+  kiln-fleet answer --decision ID --text TEXT
+  kiln-fleet cancel --attempt ID --reason TEXT
+  kiln-fleet swarm list | status | create | spawn | member-state | post | read | verdict | watchdog | failover | graph ...
+client commands take --server URL (default $KILN_FLEET_SERVER, git config kiln.url, or hosts.toml; Bearer token from $KILN_FLEET_TOKEN or hosts.toml)";
+
+pub use dispatch::main_with;
+pub use host::serve;

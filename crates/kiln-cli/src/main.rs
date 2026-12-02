@@ -2,18 +2,11 @@ mod cockpit;
 mod dashboard;
 mod dispatch;
 mod doctor;
+mod evidence;
 mod init;
-mod native_git;
+mod nativegit;
 mod qualification;
-
-use std::path::Path;
-
-use kiln_codec::identity_from_bytes;
-use kiln_core::domain::{Command, CommandEnvelope};
-use kiln_core::types::{
-    AttemptId, CONTRACT_VERSION_V1, CommandId, EffectId, ProviderProfileId, RunId,
-};
-use kiln_standalone::{CommitMode, MemoryJournal};
+mod runtime;
 
 const COMMAND_DEMO: &str = "demo";
 const COMMAND_INIT: &str = "init";
@@ -27,7 +20,7 @@ const COMMAND_HOST_QUALIFY: &str = "host-qualify";
 const COMMAND_COCKPIT: &str = "cockpit";
 const COMMAND_DASHBOARD: &str = "dashboard";
 const COMMAND_NATIVE_GIT: &str = "native-git";
-const COMMAND_NATIVE_GIT_WORKER: &str = "__native-git-worker";
+pub(crate) const COMMAND_NATIVE_GIT_WORKER: &str = "__native-git-worker";
 const COMMAND_HELP: &str = "help";
 const FLAG_HELP: &str = "--help";
 const FLAG_HELP_SHORT: &str = "-h";
@@ -87,7 +80,6 @@ related binaries:
   kiln-implementer   automated implementation ledger
   kiln-dashboard     standalone terminal/HTML dashboard report";
 const QUALIFICATION_USAGE: &str = "usage: kiln host-qualify COHORT RECEIPT ARTIFACT_ROOT";
-const NATIVE_GIT_USAGE: &str = "usage: kiln native-git <qualify --request PATH --enrollment PATH --service-profile PATH --review-profile PATH --execute | lifecycle-receipt --request PATH --enrollment PATH --service-profile PATH --review-profile PATH --repository PATH --report PATH>";
 const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
 
@@ -97,6 +89,12 @@ const EXIT_USAGE: i32 = 2;
 // r[impl kiln.cli.version]
 // r[impl kiln.cli.version.scenario.version]
 // r[impl kiln.cli.version.scenario.refused]
+#[allow(
+    unknown_lints,
+    ambient_env,
+    ambient_clock,
+    reason = "the binary composition root captures process env and injects system clock handles once"
+)]
 fn main() {
     // The streaming helper must retain non-UTF-8 reviewed command arguments.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("stream-child")) {
@@ -105,7 +103,25 @@ fn main() {
         ));
     }
 
-    let mut arguments = std::env::args().skip(1);
+    let mut arguments = std::env::args();
+    let arg0 = arguments.next();
+    let context = runtime::ProcessContext {
+        arg0,
+        current_exe: std::env::current_exe().ok(),
+        current_dir: std::env::current_dir().map_err(|error| error.to_string()),
+        path_var: std::env::var_os("PATH"),
+        osc7577_token: std::env::var(kiln_ui_core::terminal_protocol::OSC_7577_TOKEN_ENV)
+            .ok()
+            .filter(|value| !value.is_empty()),
+        clock: runtime::Clock {
+            now_instant: std::time::Instant::now,
+            now_system: std::time::SystemTime::now,
+        },
+    };
+    run_cli(arguments, &context);
+}
+
+fn run_cli(mut arguments: impl Iterator<Item = String>, context: &runtime::ProcessContext) {
     let Some(command) = arguments.next() else {
         fail(USAGE, EXIT_USAGE);
     };
@@ -118,75 +134,26 @@ fn main() {
             answer(arguments, VERSION);
             return;
         }
-        COMMAND_DEMO => demo(),
-        COMMAND_INIT => match init::run(arguments) {
+        COMMAND_DEMO => evidence::demo(),
+        COMMAND_INIT => match init::run(arguments, context) {
             Ok(output) => Ok(output),
-            Err(init::InitError::Usage(usage)) => fail(&usage, EXIT_USAGE),
-            Err(init::InitError::Failed(message)) => Err(message),
+            Err(init::Error::Usage(usage)) => fail(&usage, EXIT_USAGE),
+            Err(init::Error::Failed(message)) => Err(message),
         },
-        COMMAND_DOCTOR => {
-            std::process::exit(doctor::run(arguments));
-        }
+        COMMAND_DOCTOR => std::process::exit(doctor::run(arguments, context)),
         COMMAND_CHECK | COMMAND_SERVE => {
             std::process::exit(kiln_web_service::workspace_config::run_service_cli(
                 &command, arguments,
             ));
         }
-        COMMAND_FLEET => {
-            let args: Vec<String> = arguments.collect();
-            match dispatch::run_delegated("kiln-fleet", args) {
-                Ok(code) => std::process::exit(code),
-                Err(message) => fail(&format!("kiln fleet: {message}"), EXIT_FAILURE),
-            }
-        }
-        COMMAND_CI => {
-            let args: Vec<String> = arguments.collect();
-            let code = match kiln_web_service::developer::cli_main(&args) {
-                Ok(code) => code,
-                Err(message) => {
-                    eprintln!("kiln ci: {message}");
-                    EXIT_FAILURE
-                }
-            };
-            std::process::exit(code);
-        }
-        COMMAND_EVIDENCE => {
-            let Some(input) = arguments.next() else {
-                fail("usage: kiln evidence INPUT OUTPUT", EXIT_USAGE);
-            };
-            let Some(output) = arguments.next() else {
-                fail("usage: kiln evidence INPUT OUTPUT", EXIT_USAGE);
-            };
-            generate_evidence(Path::new(&input), Path::new(&output))
-        }
-        COMMAND_HOST_QUALIFY => {
-            let Some(cohort) = arguments.next() else {
-                fail(QUALIFICATION_USAGE, EXIT_USAGE);
-            };
-            let Some(receipt) = arguments.next() else {
-                fail(QUALIFICATION_USAGE, EXIT_USAGE);
-            };
-            let Some(artifacts) = arguments.next() else {
-                fail(QUALIFICATION_USAGE, EXIT_USAGE);
-            };
-            if arguments.next().is_some() {
-                fail(QUALIFICATION_USAGE, EXIT_USAGE);
-            }
-            qualification::qualify(
-                Path::new(&cohort),
-                Path::new(&receipt),
-                Path::new(&artifacts),
-            )
-        }
-        COMMAND_COCKPIT => {
-            std::process::exit(cockpit::run(arguments));
-        }
-        COMMAND_DASHBOARD => {
-            let code = dashboard::dashboard(arguments);
-            std::process::exit(code);
-        }
-        COMMAND_NATIVE_GIT => native_git::supervise(arguments),
-        COMMAND_NATIVE_GIT_WORKER => native_git_command(arguments),
+        COMMAND_FLEET => run_fleet(arguments, context),
+        COMMAND_CI => run_ci(arguments),
+        COMMAND_EVIDENCE => run_evidence(arguments),
+        COMMAND_HOST_QUALIFY => run_host_qualify(arguments),
+        COMMAND_COCKPIT => std::process::exit(cockpit::run(arguments, context)),
+        COMMAND_DASHBOARD => std::process::exit(dashboard::run(arguments)),
+        COMMAND_NATIVE_GIT => nativegit::supervise(arguments, context),
+        COMMAND_NATIVE_GIT_WORKER => nativegit::worker_command(arguments),
         _ => Err(format!("unsupported command: {command}")),
     };
     match result {
@@ -196,74 +163,62 @@ fn main() {
     }
 }
 
-fn fail(message: &str, code: i32) -> ! {
-    eprintln!("{message}");
+fn run_fleet(
+    arguments: impl Iterator<Item = String>,
+    context: &runtime::ProcessContext,
+) -> Result<String, String> {
+    let args: Vec<String> = arguments.collect();
+    match dispatch::run_delegated(context.current_exe.as_deref(), "kiln-fleet", &args) {
+        Ok(code) => std::process::exit(code),
+        Err(message) => fail(&format!("kiln fleet: {message}"), EXIT_FAILURE),
+    }
+}
+
+fn run_ci(arguments: impl Iterator<Item = String>) -> Result<String, String> {
+    let args: Vec<String> = arguments.collect();
+    let code = match kiln_web_service::developer::cli_main(&args) {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("kiln ci: {message}");
+            EXIT_FAILURE
+        }
+    };
     std::process::exit(code);
 }
 
-fn native_git_command(mut arguments: impl Iterator<Item = String>) -> Result<String, String> {
-    let action = arguments.next().ok_or(NATIVE_GIT_USAGE)?;
-    if matches!(action.as_str(), COMMAND_HELP | FLAG_HELP | FLAG_HELP_SHORT) {
-        return if arguments.next().is_none() {
-            Ok(NATIVE_GIT_USAGE.to_owned())
-        } else {
-            Err(NATIVE_GIT_USAGE.to_owned())
-        };
+fn run_evidence(mut arguments: impl Iterator<Item = String>) -> Result<String, String> {
+    let Some(input) = arguments.next() else {
+        fail("usage: kiln evidence INPUT OUTPUT", EXIT_USAGE);
+    };
+    let Some(output) = arguments.next() else {
+        fail("usage: kiln evidence INPUT OUTPUT", EXIT_USAGE);
+    };
+    evidence::generate(std::path::Path::new(&input), std::path::Path::new(&output))
+}
+
+fn run_host_qualify(mut arguments: impl Iterator<Item = String>) -> Result<String, String> {
+    let Some(cohort) = arguments.next() else {
+        fail(QUALIFICATION_USAGE, EXIT_USAGE);
+    };
+    let Some(receipt) = arguments.next() else {
+        fail(QUALIFICATION_USAGE, EXIT_USAGE);
+    };
+    let Some(artifacts) = arguments.next() else {
+        fail(QUALIFICATION_USAGE, EXIT_USAGE);
+    };
+    if arguments.next().is_some() {
+        fail(QUALIFICATION_USAGE, EXIT_USAGE);
     }
-    if !matches!(action.as_str(), "qualify" | "lifecycle-receipt") {
-        return Err(NATIVE_GIT_USAGE.to_owned());
-    }
-    let mut request = None;
-    let mut enrollment = None;
-    let mut service_profile = None;
-    let mut review_profile = None;
-    let mut repository = None;
-    let mut report = None;
-    let mut execute = false;
-    while let Some(flag) = arguments.next() {
-        if flag == "--execute" && !execute && action == "qualify" {
-            execute = true;
-            continue;
-        }
-        let slot = match flag.as_str() {
-            "--request" => &mut request,
-            "--enrollment" => &mut enrollment,
-            "--service-profile" => &mut service_profile,
-            "--review-profile" => &mut review_profile,
-            "--repository" if action == "lifecycle-receipt" => &mut repository,
-            "--report" if action == "lifecycle-receipt" => &mut report,
-            _ => return Err(NATIVE_GIT_USAGE.to_owned()),
-        };
-        let value = arguments
-            .next()
-            .filter(|value| !value.is_empty() && !value.starts_with("--"))
-            .ok_or(NATIVE_GIT_USAGE)?;
-        if slot.replace(value).is_some() {
-            return Err(NATIVE_GIT_USAGE.to_owned());
-        }
-    }
-    let request = request.ok_or(NATIVE_GIT_USAGE)?;
-    let enrollment = enrollment.ok_or(NATIVE_GIT_USAGE)?;
-    let service_profile = service_profile.ok_or(NATIVE_GIT_USAGE)?;
-    let review_profile = review_profile.ok_or(NATIVE_GIT_USAGE)?;
-    match action.as_str() {
-        "qualify" => native_git::run(
-            Path::new(&request),
-            Path::new(&enrollment),
-            Path::new(&service_profile),
-            Path::new(&review_profile),
-            execute,
-        ),
-        "lifecycle-receipt" => native_git::record_lifecycle(
-            Path::new(&request),
-            Path::new(&enrollment),
-            Path::new(&service_profile),
-            Path::new(&review_profile),
-            Path::new(&repository.ok_or(NATIVE_GIT_USAGE)?),
-            Path::new(&report.ok_or(NATIVE_GIT_USAGE)?),
-        ),
-        _ => Err(NATIVE_GIT_USAGE.to_owned()),
-    }
+    qualification::qualify(
+        std::path::Path::new(&cohort),
+        std::path::Path::new(&receipt),
+        std::path::Path::new(&artifacts),
+    )
+}
+
+fn fail(message: &str, code: i32) -> ! {
+    eprintln!("{message}");
+    std::process::exit(code);
 }
 
 /// Answers a request that takes no argument: prints `text`, or reports a usage
@@ -273,77 +228,4 @@ fn answer(mut rest: impl Iterator<Item = String>, text: &str) {
         fail(USAGE, EXIT_USAGE);
     }
     println!("{text}");
-}
-
-fn demo() -> Result<String, String> {
-    let command = CommandEnvelope {
-        contract_version: CONTRACT_VERSION_V1,
-        command_id: CommandId::new("demo-start").map_err(|error| error.message)?,
-        expected_revision: 0,
-        command: Command::StartRun {
-            run_id: RunId::new("demo-run").map_err(|error| error.message)?,
-            attempt_id: AttemptId::new("demo-attempt").map_err(|error| error.message)?,
-            provider_profile: ProviderProfileId::new("standalone-build-v1")
-                .map_err(|error| error.message)?,
-            effect_id: EffectId::new("demo-effect").map_err(|error| error.message)?,
-        },
-    };
-    let mut journal = MemoryJournal::default();
-    journal
-        .transact(&command, CommitMode::Commit)
-        .map_err(|error| error.message)?;
-    serde_json::to_string(&journal.snapshot().state).map_err(|error| error.to_string())
-}
-
-fn build_evidence(mut value: serde_json::Value) -> Result<(serde_json::Value, String), String> {
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| "evidence input must be a JSON object".to_string())?;
-    object.remove("receipt_hash");
-    let canonical = serde_json::to_vec(&value)
-        .map_err(|error| format!("evidence canonical encoding failed: {error}"))?;
-    let receipt_hash = identity_from_bytes(&canonical)
-        .map_err(|error| format!("evidence BLAKE3 identity failed: {error}"))?;
-    let receipt_hash_text = receipt_hash.as_str().to_string();
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| "evidence input must remain a JSON object".to_string())?;
-    object.insert(
-        "receipt_hash".to_string(),
-        serde_json::Value::String(receipt_hash_text.clone()),
-    );
-    Ok((value, receipt_hash_text))
-}
-
-fn generate_evidence(input: &Path, output: &Path) -> Result<String, String> {
-    let source =
-        std::fs::read(input).map_err(|error| format!("evidence input read failed: {error}"))?;
-    let value: serde_json::Value = serde_json::from_slice(&source)
-        .map_err(|error| format!("evidence JSON parse failed: {error}"))?;
-    let (evidence, receipt_hash) = build_evidence(value)?;
-    let rendered = serde_json::to_vec_pretty(&evidence)
-        .map_err(|error| format!("evidence output encoding failed: {error}"))?;
-    std::fs::write(output, rendered)
-        .map_err(|error| format!("evidence output write failed: {error}"))?;
-    Ok(receipt_hash)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn evidence_identity_is_deterministic() {
-        let value = serde_json::json!({"schema": "kiln.local-validation.v1", "valid": true});
-        assert_eq!(build_evidence(value.clone()), build_evidence(value));
-    }
-
-    #[test]
-    fn evidence_rejects_missing_input() {
-        let result = generate_evidence(
-            Path::new("fixtures/missing-evidence.json"),
-            Path::new("target/missing-evidence-output.json"),
-        );
-        assert!(result.is_err());
-    }
 }
