@@ -9,35 +9,100 @@
 
 extern crate alloc;
 
-pub mod acp;
-pub mod action_witnesses;
-pub mod admission;
-pub mod autoscaler;
-pub mod cairn_dag;
-pub mod claims;
-pub mod decision;
-pub mod drift;
-pub mod fairness;
-pub mod finalizers;
-pub mod git_ai;
-pub mod guest_move;
-pub mod live_policy;
-pub mod multi_user;
-pub mod placement;
-pub mod prompt;
-pub mod reconciler;
-pub mod remediation;
-pub mod renewal;
-pub mod routes;
-pub mod rpc_registry;
-pub mod scheduling;
-pub mod scope;
-pub mod session;
-pub mod swarm;
-pub mod tokens;
-pub mod watch;
-pub mod wire_types;
-pub mod workload_identity;
+mod flow;
+mod guard;
+mod ops;
+mod support;
+mod surface;
+mod vault;
+
+pub mod acp {
+    pub use crate::surface::bridge::*;
+}
+pub mod action_witnesses {
+    pub use crate::surface::attest::*;
+}
+pub mod admission {
+    pub use crate::guard::intake::*;
+}
+pub mod autoscaler {
+    pub use crate::flow::elastic::*;
+}
+pub mod cairn_dag {
+    pub use crate::flow::graph::*;
+}
+pub mod claims {
+    pub use crate::vault::leases::*;
+}
+pub mod decision {
+    pub use crate::vault::choices::*;
+}
+pub mod drift {
+    pub use crate::ops::skew::*;
+}
+pub mod fairness {
+    pub use crate::flow::balance::*;
+}
+pub mod finalizers {
+    pub use crate::ops::teardown::*;
+}
+pub mod git_ai {
+    pub use crate::guard::origins::*;
+}
+pub mod guest_move {
+    pub use crate::vault::migrate::*;
+}
+pub mod live_policy {
+    pub use crate::guard::rules::*;
+}
+pub mod multi_user {
+    pub use crate::guard::seats::*;
+}
+pub mod placement {
+    pub use crate::flow::assign::*;
+}
+pub mod prompt {
+    pub use crate::vault::brief::*;
+}
+pub mod reconciler {
+    pub use crate::ops::converge::*;
+}
+pub mod remediation {
+    pub use crate::ops::heal::*;
+}
+pub mod renewal {
+    pub use crate::ops::extend::*;
+}
+pub mod routes {
+    pub use crate::surface::endpoints::*;
+}
+pub mod rpc_registry {
+    pub use crate::surface::catalog::*;
+}
+pub mod scheduling {
+    pub use crate::flow::queue::*;
+}
+pub mod scope {
+    pub use crate::implementation::fleet_scope::*;
+}
+pub mod session {
+    pub use crate::vault::runs::*;
+}
+pub mod swarm {
+    pub use crate::vault::cluster::*;
+}
+pub mod tokens {
+    pub use crate::guard::keys::*;
+}
+pub mod watch {
+    pub use crate::flow::stream::*;
+}
+pub mod wire_types {
+    pub use crate::surface::frames::*;
+}
+pub mod workload_identity {
+    pub use crate::guard::creds::*;
+}
 
 pub use claims::*;
 pub use decision::*;
@@ -48,54 +113,14 @@ pub use scope::*;
 pub use session::*;
 pub use swarm::*;
 
-use alloc::string::ToString;
-use alloc::vec::Vec;
-
 #[cfg(test)]
-pub(crate) use kiln_ci_core::inventory;
-pub(crate) use kiln_impl_core as implementation;
+pub(crate) mod inventory {
+    pub use kiln_ci_core::inventory::*;
+}
+pub(crate) mod implementation {
+    pub use kiln_impl_core::*;
+}
 #[doc(hidden)]
-pub use kiln_types as types;
-
-use crate::types::{ContentId, CoreResult, Diagnostic};
-
-/// Append one length-prefixed field, as the implementation identities do.
-fn push_field(bytes: &mut Vec<u8>, value: &str, field: &str) -> CoreResult<()> {
-    let length = u32::try_from(value.len()).map_err(|_| {
-        Diagnostic::new(
-            "fleet_encoding",
-            field,
-            "fleet identity input exceeds the encoding bound",
-        )
-    })?;
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(value.as_bytes());
-    Ok(())
-}
-
-fn content_identity(bytes: &[u8]) -> CoreResult<ContentId> {
-    ContentId::from_blake3_hex(blake3::hash(bytes).to_hex().to_string())
-}
-
-/// Bounded single-line text: non-empty, within `maximum` bytes, no control
-/// characters and no surrounding whitespace.
-fn bounded_line(value: &str, maximum: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= maximum
-        && value.trim() == value
-        && !value.chars().any(char::is_control)
-}
-
-/// Bounded token: ASCII, no whitespace or control characters.
-fn bounded_token(value: &str, maximum: usize) -> bool {
-    !value.is_empty() && value.len() <= maximum && value.bytes().all(|byte| byte.is_ascii_graphic())
-}
-
-fn refusal(code: &str, field: &str, message: &str) -> Diagnostic {
-    Diagnostic::new(code, field, message)
-}
-
-/// First `count` characters of an identity, for human-facing labels.
-fn short(identity: &ContentId, count: usize) -> &str {
-    identity.as_str().get(..count).unwrap_or(identity.as_str())
+pub mod types {
+    pub use kiln_types::*;
 }

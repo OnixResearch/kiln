@@ -1,0 +1,131 @@
+//! Pure, single-source-of-truth Cairn DAG Slurm launchability evaluation.
+//!
+//! Shared across the coordinator (`kiln-fleet`), web cockpit (`kiln-web-service`),
+//! terminal cockpit (`kiln-cli`), and desktop GUI (`kiln-cockpit-gui`) so no UI
+//! surface can offer or dispatch a live Slurm Cairn DAG launch that the
+//! coordinator would reject as empty, archived, cyclic, or already completed.
+
+mod eval;
+#[cfg(test)]
+mod tests;
+
+pub use eval::evaluate_cairn_dag_launchability;
+
+/// Minimal projection of a Cairn change needed to evaluate live Slurm DAG launchability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CairnLaunchCandidate<'a> {
+    pub repository: &'a str,
+    pub change_id: &'a str,
+    pub archived: bool,
+    pub task_done: u32,
+    pub task_total: u32,
+    pub depends_on: &'a [alloc::string::String],
+}
+
+/// Deterministic launchability verdict for a live (`dry_run == false`) Slurm Cairn DAG request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CairnDagLaunchability {
+    /// At least one active node in the selected DAG subgraph still has incomplete tasks.
+    Launchable {
+        launchable_nodes: usize,
+        total_active_nodes: usize,
+    },
+    /// No repository was selected.
+    RepositoryEmpty,
+    /// Repository has no active (non-archived) Cairn changes.
+    NoActiveChanges,
+    /// Selected `root_change_id` does not match any active or archived change in the repository.
+    RootNotFound,
+    /// Selected `root_change_id` is already archived.
+    RootArchived,
+    /// Every active change in the selected DAG subgraph already has 100% completed tasks.
+    AllTasksCompleted { active_nodes: usize },
+    /// Active dependency graph in the selected subgraph contains a cycle.
+    DependencyCycle,
+}
+
+impl CairnDagLaunchability {
+    /// True only when a live (`dry_run == false`) launch would submit at least one Slurm job.
+    #[must_use]
+    pub const fn is_launchable(self) -> bool {
+        matches!(self, Self::Launchable { .. })
+    }
+
+    /// Number of incomplete active nodes that a live launch would submit (`0` when blocked).
+    #[must_use]
+    pub const fn launchable_nodes(self) -> u64 {
+        match self {
+            Self::Launchable {
+                launchable_nodes, ..
+            } => launchable_nodes as u64,
+            Self::RepositoryEmpty
+            | Self::NoActiveChanges
+            | Self::RootNotFound
+            | Self::RootArchived
+            | Self::AllTasksCompleted { .. }
+            | Self::DependencyCycle => 0,
+        }
+    }
+
+    /// Human-readable reason explaining why live launch is blocked (`None` when launchable).
+    #[must_use]
+    pub const fn block_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Launchable { .. } => None,
+            Self::RepositoryEmpty => Some("Select an enrolled repository before launching."),
+            Self::NoActiveChanges => Some("Repository has no active Cairn changes to launch."),
+            Self::RootNotFound => Some("Selected Cairn change was not found in active changes."),
+            Self::RootArchived => Some("Selected Cairn change is archived and cannot be launched."),
+            Self::AllTasksCompleted { .. } => Some(
+                "All active Cairn tasks in this selection are already complete — archive instead.",
+            ),
+            Self::DependencyCycle => {
+                Some("Active Cairn dependencies form a cycle; break the cycle before launching.")
+            }
+        }
+    }
+
+    /// Compact uppercase badge label for cockpit UI headers and action bars.
+    #[must_use]
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Launchable { .. } => "LAUNCHABLE",
+            Self::RepositoryEmpty => "NO REPO",
+            Self::NoActiveChanges => "NO ACTIVE CHANGES",
+            Self::RootNotFound => "ROOT NOT FOUND",
+            Self::RootArchived => "ARCHIVED",
+            Self::AllTasksCompleted { .. } => "ALL TASKS DONE",
+            Self::DependencyCycle => "DEPENDENCY CYCLE",
+        }
+    }
+}
+
+/// True when an active Cairn change has a non-empty task checklist with every
+/// task already checked off (`task_total > 0 && task_done >= task_total`).
+#[must_use]
+pub const fn cairn_change_tasks_complete(task_done: u32, task_total: u32) -> bool {
+    task_total > 0 && task_done >= task_total
+}
+
+/// Pure auto-import eligibility predicate for Cairn changes into `WorkLedger`.
+///
+/// Rejects archived changes, proposal-only drafts, and changes whose task
+/// checklist is already 100% completed (`cairn_change_tasks_complete`).
+#[must_use]
+pub const fn is_cairn_change_eligible_for_import(
+    stage: crate::wire_types::CairnStage,
+    task_done: u32,
+    task_total: u32,
+    include_incomplete: bool,
+) -> bool {
+    if cairn_change_tasks_complete(task_done, task_total) {
+        return false;
+    }
+    match stage {
+        crate::wire_types::CairnStage::Ready => true,
+        crate::wire_types::CairnStage::Tasks | crate::wire_types::CairnStage::Design => {
+            include_incomplete
+        }
+        crate::wire_types::CairnStage::Proposal | crate::wire_types::CairnStage::Archived => false,
+    }
+}

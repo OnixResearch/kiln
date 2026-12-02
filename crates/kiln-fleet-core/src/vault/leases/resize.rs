@@ -1,0 +1,216 @@
+pub(super) struct WidenRequest<'a> {
+    pub(super) identity: &'a crate::types::ContentId,
+    pub(super) fence: u64,
+    pub(super) new_scope: crate::scope::FleetScope,
+    pub(super) lease_ms: u64,
+}
+
+struct ReplacementInput<'a> {
+    old: &'a super::FleetClaim,
+    new_scope: crate::scope::FleetScope,
+    expires_ms: u64,
+    verb_label: &'static str,
+}
+
+fn replace_claim(
+    registry: &super::FleetClaimRegistry,
+    input: ReplacementInput<'_>,
+    context: &super::ClaimContext<'_>,
+) -> crate::types::CoreResult<(
+    super::FleetClaimRegistry,
+    super::FleetClaim,
+    alloc::vec::Vec<super::ClaimEffect>,
+)> {
+    let now_ms = context.now_ms;
+    let new_fence = registry.next_fence;
+    let next_fence = new_fence.checked_add(1).ok_or_else(|| {
+        crate::support::refusal(
+            "fleet_claim_fence",
+            "next_fence",
+            "fleet claim fences are exhausted",
+        )
+    })?;
+    let new_identity =
+        super::engine::claim_identity(&input.new_scope, &input.old.holder, now_ms, new_fence)?;
+    if registry.claims.contains_key(&new_identity) {
+        return Err(crate::support::refusal(
+            "fleet_claim_identity",
+            "claim.identity",
+            "claim identity already exists",
+        ));
+    }
+
+    let mut retired = input.old.clone();
+    retired.state = super::ClaimState::Released {
+        at_ms: now_ms,
+        note: alloc::format!(
+            "{} to {} (fence {new_fence})",
+            input.verb_label,
+            input.new_scope.text()
+        ),
+    };
+    retired.release_mirror = super::MirrorStatus::Pending;
+
+    let replacement = super::FleetClaim {
+        identity: new_identity.clone(),
+        scope: input.new_scope,
+        holder: input.old.holder.clone(),
+        purpose: input.old.purpose.clone(),
+        fence: new_fence,
+        initial_fence: Some(new_fence),
+        granted_ms: now_ms,
+        expires_ms: input.expires_ms,
+        state: super::ClaimState::Open,
+        attempt: None,
+        claim_mirror: super::MirrorStatus::Pending,
+        release_mirror: super::MirrorStatus::Pending,
+    };
+
+    let mut effects = alloc::vec::Vec::with_capacity(2);
+    if let Some(rel) = super::checks::release_effect(&retired, context.coordinator)? {
+        effects.push(rel);
+    }
+    effects.push(super::checks::claim_effect(
+        &replacement,
+        context.coordinator,
+    )?);
+
+    let mut next = registry.clone();
+    next.next_fence = next_fence;
+    next.claims.insert(input.old.identity.clone(), retired);
+    next.claims.insert(new_identity, replacement.clone());
+    Ok((next, replacement, effects))
+}
+
+fn validate_widen_target(
+    old: &super::FleetClaim,
+    req: &WidenRequest<'_>,
+    now_ms: u64,
+) -> crate::types::CoreResult<()> {
+    if old.expires_ms <= now_ms {
+        return Err(super::checks::stale("claim lease has already expired"));
+    }
+    if old.attempt.is_some() {
+        return Err(crate::support::refusal(
+            "fleet_claim_attempt_bound",
+            "identity",
+            "attempt-bound claims cannot be widened past their frozen permitted paths",
+        ));
+    }
+    if !crate::scope::contains_scope(&req.new_scope, &old.scope) || req.new_scope == old.scope {
+        return Err(crate::support::refusal(
+            "fleet_claim_widen",
+            "new_scope",
+            "widen requires a new scope that strictly contains the existing scope",
+        ));
+    }
+    super::checks::admit_lease_for(&req.new_scope, req.lease_ms)
+}
+
+pub(super) fn widen(
+    registry: &super::FleetClaimRegistry,
+    req: WidenRequest<'_>,
+    context: &super::ClaimContext<'_>,
+) -> crate::types::CoreResult<super::Decided> {
+    let now_ms = context.now_ms;
+    req.new_scope.validate()?;
+    let old = super::checks::current_claim(registry, req.identity, req.fence)?;
+    validate_widen_target(old, &req, now_ms)?;
+
+    let probe = super::engine::Acquisition {
+        scope: req.new_scope.clone(),
+        holder: old.holder.clone(),
+        purpose: old.purpose.clone(),
+        lease_ms: req.lease_ms,
+        attempt: None,
+    };
+    if let Some(found) = super::engine::find_conflict(registry, &probe, context) {
+        return Ok((
+            registry.clone(),
+            super::ClaimOutcome::Conflict(found),
+            alloc::vec::Vec::new(),
+        ));
+    }
+    if let Some(sibling) = registry.live(now_ms).find(|claim| {
+        claim.identity != *req.identity
+            && claim.holder == old.holder
+            && crate::scope::overlaps(&claim.scope, &req.new_scope)
+    }) {
+        return Err(crate::support::refusal(
+            "fleet_claim_overclaim",
+            "new_scope",
+            &alloc::format!(
+                "widened scope overlaps holder's sibling claim {} (fence {}); release sibling first",
+                sibling.scope.text(),
+                sibling.fence
+            ),
+        ));
+    }
+    super::checks::admit_holder_bounds(
+        registry,
+        &old.holder,
+        &req.new_scope,
+        Some(req.identity),
+        now_ms,
+    )?;
+    let expires_ms = now_ms.checked_add(req.lease_ms).ok_or_else(|| {
+        crate::support::refusal(
+            "fleet_claim_lease",
+            "lease_ms",
+            "claim lease overflows the clock",
+        )
+    })?;
+    let (next, replacement, effects) = replace_claim(
+        registry,
+        ReplacementInput {
+            old,
+            new_scope: req.new_scope,
+            expires_ms,
+            verb_label: "widened",
+        },
+        context,
+    )?;
+    Ok((next, super::ClaimOutcome::Widened(replacement), effects))
+}
+
+pub(super) fn narrow(
+    registry: &super::FleetClaimRegistry,
+    identity: &crate::types::ContentId,
+    fence: u64,
+    new_scope: crate::scope::FleetScope,
+    context: &super::ClaimContext<'_>,
+) -> crate::types::CoreResult<super::Decided> {
+    let now_ms = context.now_ms;
+    new_scope.validate()?;
+    let old = super::checks::current_claim(registry, identity, fence)?;
+    if old.expires_ms <= now_ms {
+        return Err(super::checks::stale("claim lease has already expired"));
+    }
+    if old.attempt.is_some() {
+        return Err(crate::support::refusal(
+            "fleet_claim_attempt_bound",
+            "identity",
+            "attempt-bound claims cannot be narrowed away from their frozen permitted paths",
+        ));
+    }
+    if !crate::scope::contains_scope(&old.scope, &new_scope) || new_scope == old.scope {
+        return Err(crate::support::refusal(
+            "fleet_claim_narrow",
+            "new_scope",
+            "narrow requires a new scope strictly contained within the existing scope",
+        ));
+    }
+    let max_expires = now_ms.saturating_add(super::max_lease_for(&new_scope));
+    let expires_ms = old.expires_ms.min(max_expires);
+    let (next, replacement, effects) = replace_claim(
+        registry,
+        ReplacementInput {
+            old,
+            new_scope,
+            expires_ms,
+            verb_label: "narrowed",
+        },
+        context,
+    )?;
+    Ok((next, super::ClaimOutcome::Narrowed(replacement), effects))
+}
