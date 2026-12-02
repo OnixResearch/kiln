@@ -254,6 +254,7 @@ const FEED_REFRESH_TICK: Duration = Duration::from_secs(10);
 const MAX_HEADER_FIELDS: usize = 64;
 // 'wasm-unsafe-eval' admits only WebAssembly compilation of same-origin bytes
 // (the Herdr viewer); JavaScript eval stays refused.
+const SECURITY_HEADERS_BASE: &str = "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nStrict-Transport-Security: max-age=31536000\r\n";
 const SECURITY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\nStrict-Transport-Security: max-age=31536000\r\n";
 
 pub fn run(path: &Path) -> Result<(), String> {
@@ -2741,7 +2742,7 @@ mod static_assets {
 
     static ASSETS: OnceLock<BTreeMap<&'static str, StaticAssetEntry>> = OnceLock::new();
 
-    fn static_asset_specs() -> [(&'static str, &'static str, &'static [u8]); 39] {
+    fn static_asset_specs() -> [(&'static str, &'static str, &'static [u8]); 40] {
         [
             ("/", "text/html; charset=utf-8", include_bytes!("web.html")),
             // r[impl kiln.web.design_system] Pinned Lucide icon data, served from Kiln's own origin.
@@ -2899,6 +2900,11 @@ mod static_assets {
                 "/swarm-view.css",
                 "text/css; charset=utf-8",
                 crate::swarm_view::SWARM_VIEW_CSS.as_bytes(),
+            ),
+            (
+                crate::cockpit::CSS_ROUTE,
+                "text/css; charset=utf-8",
+                crate::cockpit::COCKPIT_CSS.as_bytes(),
             ),
             (
                 "/fleet-runtime.js",
@@ -5147,6 +5153,15 @@ fn write_response<W: Write>(writer: &mut W, response: ApiResponse) -> std::io::R
     } else {
         "Cache-Control: no-store\r\n".to_string()
     };
+    let custom_csp = response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"));
+    let security_headers = if custom_csp {
+        SECURITY_HEADERS_BASE
+    } else {
+        SECURITY_HEADERS
+    };
     let mut additional = String::new();
     for (name, value) in &response.headers {
         if value.contains(['\r', '\n']) {
@@ -5164,7 +5179,7 @@ fn write_response<W: Write>(writer: &mut W, response: ApiResponse) -> std::io::R
     };
     write!(
         writer,
-        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\n{content_length}Connection: close\r\n{cache}{SECURITY_HEADERS}{additional}",
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\n{content_length}Connection: close\r\n{cache}{security_headers}{additional}",
         response.status, response.content_type,
     )?;
     if let Some(name) = response.download_name {
@@ -5869,6 +5884,52 @@ mod tests {
         assert_eq!(
             fleet_bridge_call(&dag_req, false, None, &operator).map(|r| r.status),
             Ok(503)
+        );
+    }
+
+    #[test]
+    fn cockpit_static_css_and_per_route_csp_form_action_self_preserve_default_strict_csp() {
+        let css = static_assets::serve(crate::cockpit::CSS_ROUTE, None, None)
+            .unwrap_or_else(|| unreachable!("/cockpit.css must be served as a static asset"));
+        assert_eq!(css.status, 200);
+        assert_eq!(css.content_type, "text/css; charset=utf-8");
+        assert_eq!(css.body, crate::cockpit::COCKPIT_CSS.as_bytes());
+
+        // Cockpit HTML response carries a single CSP header with form-action 'self' and script-src 'none'.
+        let cockpit_resp =
+            crate::cockpit::render_html("kiln-test", None, None, None, 0, None, None);
+        let mut cockpit_wire = Vec::new();
+        assert!(write_response(&mut cockpit_wire, cockpit_resp).is_ok());
+        let cockpit_head = String::from_utf8_lossy(&cockpit_wire);
+        let cockpit_csp_count = cockpit_head
+            .lines()
+            .filter(|line| line.starts_with("Content-Security-Policy:"))
+            .count();
+        assert_eq!(cockpit_csp_count, 1, "{cockpit_head}");
+        assert!(
+            cockpit_head.contains("form-action 'self'"),
+            "{cockpit_head}"
+        );
+        assert!(cockpit_head.contains("script-src 'none'"), "{cockpit_head}");
+        assert!(
+            !cockpit_head.contains("form-action 'none'"),
+            "{cockpit_head}"
+        );
+
+        // Non-cockpit responses retain default form-action 'none'.
+        let default_resp = ApiResponse {
+            status: 200,
+            content_type: "text/plain; charset=utf-8",
+            body: b"ok".to_vec(),
+            download_name: None,
+            headers: Vec::new(),
+        };
+        let mut default_wire = Vec::new();
+        assert!(write_response(&mut default_wire, default_resp).is_ok());
+        let default_head = String::from_utf8_lossy(&default_wire);
+        assert!(
+            default_head.contains("form-action 'none'"),
+            "{default_head}"
         );
     }
 }

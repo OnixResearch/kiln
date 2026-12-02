@@ -21,13 +21,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
-use crossterm::execute;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::{Color, Print, ResetColor, SetForegroundColor};
 use crossterm::terminal::{
     self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
     enable_raw_mode,
 };
+use crossterm::{execute, queue};
 pub use kiln_ui_core::fleet_snapshot::{
     ClaimSnapshot as ClaimRow, CockpitSection as CockpitView, CockpitSnapshot,
     FinalizerSnapshot as FinalizerRow, MachineSnapshot as MachineRow, PaneSnapshot as PaneRow,
@@ -48,9 +48,23 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const CLAIM_RENEW_MINUTES: u64 = 30;
 const GAUGE_WIDTH: usize = 10;
+const COMPACT_GAUGE_WIDTH: usize = 6;
 const MAX_CONDITIONS_SUMMARY: usize = 8;
 const MAX_WATCH_EVENTS_PER_BATCH: usize = 512;
 const SHORT_REV_CHARS: usize = 8;
+const MAX_FILTER_CHARS: usize = 64;
+const DEFAULT_TERMINAL_COLS: u16 = 110;
+const DEFAULT_TERMINAL_ROWS: u16 = 32;
+const WIDE_HEADER_MIN_COLS: usize = 120;
+const MEDIUM_HEADER_MIN_COLS: usize = 96;
+const WIDE_TABS_MIN_COLS: usize = 110;
+const WIDE_MACHINES_MIN_COLS: usize = 115;
+const MEDIUM_MACHINES_MIN_COLS: usize = 95;
+const WIDE_FOOTER_MIN_COLS: usize = 108;
+const WIDE_HELP_MIN_COLS: usize = 146;
+const MAX_PANE_LIST_ROWS: usize = 8;
+const MAX_PANE_PREVIEW_LINES: usize = 8;
+const EVENT_POLL_INTERVAL_MS: u64 = 50;
 
 pub const USAGE: &str = "\
 usage: kiln cockpit [options]
@@ -552,12 +566,72 @@ pub fn run_repo_egglog_check(root: &Path) -> String {
         .to_owned()
 }
 
+/// Pure ANSI/OSC/CSI/DCS escape sequence stripper so captured pane output and
+/// remote status strings never leak raw escape fragments or control characters
+/// into the terminal UI.
+fn strip_ansi_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                // CSI: ESC [ ... final_byte (0x40..=0x7E)
+                Some('[') => {
+                    let _ = chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ] ... (BEL | ST)
+                // DCS/SOS/PM/APC: ESC (P|X|^|_) ... ST
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    let _ = chars.next();
+                    let mut prev_esc = false;
+                    for next in chars.by_ref() {
+                        if next == '\x07' || (prev_esc && next == '\\') {
+                            break;
+                        }
+                        prev_esc = next == '\x1b';
+                    }
+                }
+                // Two-byte ESC sequence (e.g. ESC =, ESC >, ESC ( B)
+                Some(next) if (' '..='~').contains(&next) => {
+                    let _ = chars.next();
+                    if matches!(next, '(' | ')' | '*' | '+') {
+                        let _ = chars.next();
+                    }
+                }
+                _ => {}
+            },
+            // C1 8-bit CSI
+            '\u{009B}' => {
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            // C1 8-bit OSC / DCS / SOS / PM / APC
+            '\u{009D}' | '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => {
+                let mut prev_esc = false;
+                for next in chars.by_ref() {
+                    if next == '\x07' || next == '\u{009C}' || (prev_esc && next == '\\') {
+                        break;
+                    }
+                    prev_esc = next == '\x1b';
+                }
+            }
+            other if !other.is_control() => out.push(other),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn clean_inline_text(raw: &str) -> String {
-    raw.chars()
-        .filter(|ch| !ch.is_control())
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    strip_ansi_escapes(raw).trim().to_owned()
 }
 
 fn short_rev(rev: &str) -> String {
@@ -1478,6 +1552,8 @@ fn run_interactive(
         .unwrap_or_else(Instant::now);
     let mut force_full_refresh = true;
     let mut user_quit = false;
+    let (mut cols, mut rows) =
+        terminal::size().unwrap_or((DEFAULT_TERMINAL_COLS, DEFAULT_TERMINAL_ROWS));
 
     loop {
         if term_signal.load(Ordering::Acquire) {
@@ -1543,38 +1619,50 @@ fn run_interactive(
                 }
             }
             last_poll = Instant::now();
-            let _ = draw_screen(&mut stdout, &state, osc7577_token.is_some());
+            (cols, rows) = terminal::size().unwrap_or((cols, rows));
+            let _ = draw_screen(&mut stdout, &state, osc7577_token.is_some(), cols, rows);
         }
 
-        if event::poll(Duration::from_millis(120)).unwrap_or(false)
-            && let Ok(Event::Key(key)) = event::read()
+        if event::poll(Duration::from_millis(EVENT_POLL_INTERVAL_MS)).unwrap_or(false)
+            && let Ok(ev) = event::read()
         {
-            let prev_view = state.view;
-            let prev_filter = state.filter.clone();
-            match handle_key(client, &mut state, key) {
-                LoopControl::Quit => {
-                    user_quit = true;
-                    break;
+            match ev {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let prev_view = state.view;
+                    let prev_filter = state.filter.clone();
+                    match handle_key(client, &mut state, key) {
+                        LoopControl::Quit => {
+                            user_quit = true;
+                            break;
+                        }
+                        LoopControl::RefreshNow => {
+                            force_full_refresh = true;
+                            last_poll = Instant::now()
+                                .checked_sub(POLL_INTERVAL)
+                                .unwrap_or_else(Instant::now);
+                        }
+                        LoopControl::Continue => {}
+                    }
+                    if osc_enabled && (state.view != prev_view || state.filter != prev_filter) {
+                        emit_osc7577_resume(
+                            &mut stdout,
+                            osc7577_token.as_deref(),
+                            pid,
+                            &program,
+                            &state,
+                            cwd.as_deref(),
+                        );
+                    }
+                    (cols, rows) = terminal::size().unwrap_or((cols, rows));
+                    let _ = draw_screen(&mut stdout, &state, osc7577_token.is_some(), cols, rows);
                 }
-                LoopControl::RefreshNow => {
-                    force_full_refresh = true;
-                    last_poll = Instant::now()
-                        .checked_sub(POLL_INTERVAL)
-                        .unwrap_or_else(Instant::now);
+                Event::Resize(new_cols, new_rows) => {
+                    cols = new_cols;
+                    rows = new_rows;
+                    let _ = draw_screen(&mut stdout, &state, osc7577_token.is_some(), cols, rows);
                 }
-                LoopControl::Continue => {}
+                _ => {}
             }
-            if osc_enabled && (state.view != prev_view || state.filter != prev_filter) {
-                emit_osc7577_resume(
-                    &mut stdout,
-                    osc7577_token.as_deref(),
-                    pid,
-                    &program,
-                    &state,
-                    cwd.as_deref(),
-                );
-            }
-            let _ = draw_screen(&mut stdout, &state, osc7577_token.is_some());
         }
     }
 
@@ -1632,7 +1720,9 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
                 state.filter.pop();
                 state.clamp_selection();
             }
-            KeyCode::Char(ch) if !ch.is_control() && state.filter.len() < 64 => {
+            KeyCode::Char(ch)
+                if !ch.is_control() && state.filter.chars().count() < MAX_FILTER_CHARS =>
+            {
                 state.filter.push(ch);
                 state.clamp_selection();
             }
@@ -1753,10 +1843,16 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
         }
         KeyCode::Char('5') => {
             state.view = CockpitView::Egglog;
+            state.clamp_selection();
             LoopControl::Continue
         }
         KeyCode::Tab => {
             state.view = state.view.next();
+            state.clamp_selection();
+            LoopControl::Continue
+        }
+        KeyCode::BackTab => {
+            state.view = prev_view(state.view);
             state.clamp_selection();
             LoopControl::Continue
         }
@@ -1769,6 +1865,10 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
             state.filter.clear();
             state.clamp_selection();
             state.notice = Some("Filter cleared.".to_owned());
+            LoopControl::Continue
+        }
+        KeyCode::Esc if state.show_help => {
+            state.show_help = false;
             LoopControl::Continue
         }
         KeyCode::Char('j') | KeyCode::Down => {
@@ -1925,7 +2025,20 @@ fn handle_key(client: &ureq::Agent, state: &mut CockpitUiState, key: KeyEvent) -
     }
 }
 
+const fn prev_view(view: CockpitView) -> CockpitView {
+    match view {
+        CockpitView::Machines => CockpitView::Egglog,
+        CockpitView::Claims => CockpitView::Machines,
+        CockpitView::Work => CockpitView::Claims,
+        CockpitView::Panes => CockpitView::Work,
+        CockpitView::Egglog => CockpitView::Panes,
+    }
+}
+
 fn viewport_slice(total: usize, selected: usize, max_rows: usize) -> (usize, usize) {
+    if max_rows == 0 || total == 0 {
+        return (0, 0);
+    }
     if total <= max_rows {
         return (0, total);
     }
@@ -1936,16 +2049,172 @@ fn viewport_slice(total: usize, selected: usize, max_rows: usize) -> (usize, usi
     (start, (start + max_rows).min(total))
 }
 
-fn draw_screen(
-    stdout: &mut io::Stdout,
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct StyledSpan {
+    color: Option<Color>,
+    text: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct FrameLine {
+    spans: Vec<StyledSpan>,
+}
+
+impl FrameLine {
+    fn plain(text: String, max_cols: usize) -> Self {
+        fit_spans_to_width(vec![StyledSpan { color: None, text }], max_cols)
+    }
+
+    fn colored(color: Color, text: String, max_cols: usize) -> Self {
+        fit_spans_to_width(
+            vec![StyledSpan {
+                color: Some(color),
+                text,
+            }],
+            max_cols,
+        )
+    }
+
+    fn display_width(&self) -> usize {
+        self.spans.iter().map(|s| display_width(&s.text)).sum()
+    }
+
+    #[cfg(test)]
+    fn plain_text(&self) -> String {
+        let mut out = String::new();
+        for span in &self.spans {
+            out.push_str(&span.text);
+        }
+        out
+    }
+}
+
+/// Conservative terminal cell width for a single non-control Unicode scalar value.
+fn char_display_width(ch: char) -> usize {
+    if ch.is_control() {
+        return 0;
+    }
+    let cp = u32::from(ch);
+    // Zero-width combining marks and format characters.
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    ) {
+        return 0;
+    }
+    // Wide CJK, Hangul, Fullwidth forms, and common Emoji blocks.
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_display_width).sum()
+}
+
+/// Sanitize ANSI/control characters and truncate `text` so its terminal display
+/// width never exceeds `max_cols`.
+fn truncate_to_width(text: &str, max_cols: usize) -> String {
+    let clean = strip_ansi_escapes(text);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in clean.chars() {
+        let w = char_display_width(ch);
+        if used.saturating_add(w) > max_cols {
+            break;
+        }
+        out.push(ch);
+        used = used.saturating_add(w);
+    }
+    out
+}
+
+/// Sanitize ANSI/control characters and keep the rightmost suffix of `text` that
+/// fits within `max_cols` (used for active filter editing so newly typed
+/// characters stay visible).
+fn tail_to_width(text: &str, max_cols: usize) -> String {
+    let clean = strip_ansi_escapes(text);
+    let mut chars: Vec<char> = Vec::new();
+    let mut used = 0usize;
+    for ch in clean.chars().rev() {
+        let w = char_display_width(ch);
+        if used.saturating_add(w) > max_cols {
+            break;
+        }
+        chars.push(ch);
+        used = used.saturating_add(w);
+    }
+    chars.into_iter().rev().collect()
+}
+
+/// Truncate or right-pad `text` with ASCII spaces to exact terminal width `target_cols`.
+fn pad_right_to_width(text: &str, target_cols: usize) -> String {
+    let mut out = truncate_to_width(text, target_cols);
+    let used = display_width(&out);
+    if used < target_cols {
+        out.push_str(&" ".repeat(target_cols.saturating_sub(used)));
+    }
+    out
+}
+
+/// Enforce the hard viewport invariant: strip control characters from every span
+/// and clamp total display width across all spans to `max_cols`.
+fn fit_spans_to_width(spans: Vec<StyledSpan>, max_cols: usize) -> FrameLine {
+    let mut fitted = Vec::with_capacity(spans.len());
+    let mut remaining = max_cols;
+    for span in spans {
+        if remaining == 0 {
+            break;
+        }
+        let text = truncate_to_width(&span.text, remaining);
+        let used = display_width(&text);
+        if !text.is_empty() {
+            fitted.push(StyledSpan {
+                color: span.color,
+                text,
+            });
+            remaining = remaining.saturating_sub(used);
+        }
+    }
+    FrameLine { spans: fitted }
+}
+
+fn render_compact_bar_gauge(pct: u64, gauge_width: usize) -> String {
+    let clamped = pct.min(100);
+    let filled = usize::try_from((clamped * gauge_width as u64 + 50) / 100)
+        .unwrap_or(0)
+        .min(gauge_width);
+    let empty = gauge_width.saturating_sub(filled);
+    format!("[{}{}]", "#".repeat(filled), "-".repeat(empty))
+}
+
+fn build_header_lines(
     state: &CockpitUiState,
+    width: usize,
+    now_ms: u64,
     osc7577_active: bool,
-) -> io::Result<()> {
-    let (cols, rows) = terminal::size().unwrap_or((110, 32));
-    let width = usize::from(cols).max(40);
-    let max_list_rows = usize::from(rows).saturating_sub(11).max(6);
-    let rule = "-".repeat(width.min(114));
-    let now_ms = unix_now_ms();
+) -> Vec<FrameLine> {
     let age_secs = if state.snapshot.observed_at_ms > 0 {
         now_ms.saturating_sub(state.snapshot.observed_at_ms) / 1_000
     } else {
@@ -1956,304 +2225,629 @@ fn draw_screen(
     } else {
         format!("STALE {age_secs}s")
     };
+    let dispatch = clean_inline_text(&state.snapshot.dispatch_state).to_uppercase();
+    let url = clean_inline_text(&state.url);
+    let active_finalizers = state
+        .snapshot
+        .finalizers
+        .iter()
+        .filter(|f| f.phase != "terminal")
+        .count();
 
-    execute!(stdout, MoveTo(0, 0), Clear(ClearType::All))?;
-    execute!(
-        stdout,
-        SetForegroundColor(Color::Cyan),
-        Print("KILN FACTORY STEERING COCKPIT"),
-        ResetColor,
-        Print(format!(
-            "  {}  |  DISPATCH: {}  |  RV:{}  |  {}  |  OSC7501:ON  OSC7577:{}\r\n",
-            state.url,
-            state.snapshot.dispatch_state.to_uppercase(),
-            state.snapshot.head_rv,
-            fresh_tag,
-            if osc7577_active { "SIGNED" } else { "STANDBY" }
-        )),
-        Print(format!(
-            "[1] Machines ({})  [2] Claims ({})  [3] Work ({})  [4] Panes ({})  [5] Egglog  Finalizers:{}  Active: {}\r\n",
+    let row0 = if width >= WIDE_HEADER_MIN_COLS {
+        fit_spans_to_width(
+            vec![
+                StyledSpan {
+                    color: Some(Color::Cyan),
+                    text: "KILN FACTORY STEERING COCKPIT".to_owned(),
+                },
+                StyledSpan {
+                    color: None,
+                    text: format!(
+                        "  {url}  |  DISPATCH: {dispatch}  |  RV:{}  |  {fresh_tag}  |  OSC7501:ON  OSC7577:{}",
+                        state.snapshot.head_rv,
+                        if osc7577_active { "SIGNED" } else { "STANDBY" }
+                    ),
+                },
+            ],
+            width,
+        )
+    } else if width >= MEDIUM_HEADER_MIN_COLS {
+        fit_spans_to_width(
+            vec![
+                StyledSpan {
+                    color: Some(Color::Cyan),
+                    text: "KILN COCKPIT".to_owned(),
+                },
+                StyledSpan {
+                    color: None,
+                    text: format!(
+                        "  {url} | DISPATCH: {dispatch} | RV:{} | {fresh_tag}",
+                        state.snapshot.head_rv
+                    ),
+                },
+            ],
+            width,
+        )
+    } else {
+        fit_spans_to_width(
+            vec![
+                StyledSpan {
+                    color: Some(Color::Cyan),
+                    text: "KILN COCKPIT".to_owned(),
+                },
+                StyledSpan {
+                    color: None,
+                    text: format!(
+                        " | DISPATCH: {dispatch} | RV:{} | {fresh_tag} | {url}",
+                        state.snapshot.head_rv
+                    ),
+                },
+            ],
+            width,
+        )
+    };
+
+    let active_view = state.view.as_str().to_uppercase();
+    let row1_text = if width >= WIDE_TABS_MIN_COLS {
+        format!(
+            "[1] Machines ({})  [2] Claims ({})  [3] Work ({})  [4] Panes ({})  [5] Egglog  Finalizers:{active_finalizers}  Active: {active_view}",
             state.snapshot.machines.len(),
             state.snapshot.claims.len(),
             state.snapshot.work.len(),
             state.snapshot.panes.len(),
-            state
-                .snapshot
-                .finalizers
-                .iter()
-                .filter(|f| f.phase != "terminal")
-                .count(),
-            state.view.as_str().to_uppercase()
-        ))
-    )?;
+        )
+    } else {
+        format!(
+            "[1]Mach({}) [2]Clm({}) [3]Wrk({}) [4]Pane({}) [5]Egg Fin:{active_finalizers} Active: {active_view}",
+            state.snapshot.machines.len(),
+            state.snapshot.claims.len(),
+            state.snapshot.work.len(),
+            state.snapshot.panes.len(),
+        )
+    };
+
+    let mut lines = vec![row0, FrameLine::plain(row1_text, width)];
+
     if state.editing_filter || !state.filter.is_empty() {
-        execute!(
-            stdout,
-            SetForegroundColor(Color::Yellow),
-            Print(format!(
-                "FILTER: /{}{}\r\n",
-                state.filter,
-                if state.editing_filter { "_" } else { "" }
-            )),
-            ResetColor
-        )?;
+        let prefix = "FILTER: /";
+        let cursor = if state.editing_filter { "_" } else { "" };
+        let avail = width
+            .saturating_sub(prefix.len())
+            .saturating_sub(cursor.len());
+        let visible_filter = if state.editing_filter {
+            tail_to_width(&state.filter, avail)
+        } else {
+            truncate_to_width(&state.filter, avail)
+        };
+        lines.push(FrameLine::colored(
+            Color::Yellow,
+            format!("{prefix}{visible_filter}{cursor}"),
+            width,
+        ));
     }
-    execute!(stdout, Print(format!("{rule}\r\n")))?;
+
+    lines.push(FrameLine::plain("-".repeat(width), width));
 
     if let Some(err) = &state.snapshot.error {
-        execute!(
-            stdout,
-            SetForegroundColor(Color::Red),
-            Print(format!("COORDINATOR ERROR: {err}\r\n")),
-            ResetColor
-        )?;
+        lines.push(FrameLine::colored(
+            Color::Red,
+            format!("COORDINATOR ERROR: {}", clean_inline_text(err)),
+            width,
+        ));
     }
 
-    match state.view {
-        CockpitView::Machines => {
-            let list = state.filtered_machines();
-            let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
-            execute!(
-                stdout,
-                Print("  HOST                STATE       RESOURCE PRESSURE\r\n")
-            )?;
-            for (idx, m) in list.iter().enumerate().take(end).skip(start) {
-                let marker = if idx == state.selected { ">" } else { " " };
-                let st = if m.draining {
-                    "draining"
-                } else {
-                    m.health.as_str()
-                };
-                let pressure = match (m.cpu_pct, m.mem_pct, m.gpu_pct) {
-                    (Some(c), Some(mem), Some(g)) => format!(
-                        "CPU {} {:>3}%  RAM {} {:>3}%  GPU {:>3}%",
-                        render_bar_gauge(c),
-                        c,
-                        render_bar_gauge(mem),
-                        mem,
-                        g
-                    ),
-                    (Some(c), Some(mem), None) => format!(
-                        "CPU {} {:>3}%  RAM {} {:>3}%",
-                        render_bar_gauge(c),
-                        c,
-                        render_bar_gauge(mem),
-                        mem
-                    ),
-                    _ => "no pressure sample".to_owned(),
-                };
-                let color = if m.overloaded || m.drift_state.as_deref() == Some("degraded") {
-                    Color::Red
-                } else if m.draining
-                    || m.pause_reason.is_some()
-                    || m.drift_state.as_deref() == Some("drifted")
-                    || m.health != "available"
-                {
-                    Color::Yellow
-                } else {
-                    Color::Green
-                };
-                let badges = format_machine_badges(m);
-                let cond_inline = state
-                    .machine_drift
-                    .get(&m.name)
-                    .map(format_machine_conditions_compact)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!(" [{s}]"))
-                    .unwrap_or_default();
-                execute!(
-                    stdout,
-                    Print(format!("{marker} {:<18}  ", m.name)),
-                    SetForegroundColor(color),
-                    Print(format!("{:<10}  {pressure}", st)),
-                    ResetColor,
-                    Print(format!("{badges}{cond_inline}\r\n"))
-                )?;
-            }
-            if list.is_empty() {
-                execute!(stdout, Print("  (no matching enrolled machines)\r\n"))?;
-            } else if let Some(selected_machine) = list.get(state.selected)
-                && let Some(summary) = state.machine_drift.get(&selected_machine.name)
-            {
-                let detail = format_machine_conditions_summary(summary);
-                if !detail.is_empty() {
-                    let detail_color = match summary.drift_state.as_deref() {
-                        Some("degraded") => Color::Red,
-                        Some("drifted" | "unknown") => Color::Yellow,
-                        _ => Color::Cyan,
-                    };
-                    execute!(
-                        stdout,
-                        SetForegroundColor(detail_color),
-                        Print(format!(
-                            "\r\n  DRIFT ({}) : {detail}\r\n",
-                            selected_machine.name
-                        )),
-                        ResetColor
-                    )?;
-                }
-            }
-        }
-        CockpitView::Claims => {
-            let list = state.filtered_claims();
-            let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
-            execute!(
-                stdout,
-                Print("  FENCE  SCOPE                         HOLDER                 PURPOSE\r\n")
-            )?;
-            for (idx, c) in list.iter().enumerate().take(end).skip(start) {
-                let marker = if idx == state.selected { ">" } else { " " };
-                let purpose: String = c.purpose.chars().take(42).collect();
-                execute!(
-                    stdout,
-                    Print(format!(
-                        "{marker} {:<5}  {:<28}  {:<21}  {purpose}\r\n",
-                        c.fence,
-                        c.scope.chars().take(28).collect::<String>(),
-                        c.holder.chars().take(21).collect::<String>(),
-                    ))
-                )?;
-            }
-            if list.is_empty() {
-                execute!(stdout, Print("  (no matching fleet claims)\r\n"))?;
-            }
-        }
-        CockpitView::Work => {
-            let list = state.filtered_work();
-            let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
-            execute!(
-                stdout,
-                Print("  PRI  STATUS   REPOSITORY                    TITLE\r\n")
-            )?;
-            for (idx, w) in list.iter().enumerate().take(end).skip(start) {
-                let marker = if idx == state.selected { ">" } else { " " };
-                let tag = if w.blocked {
-                    "BLOCKED"
-                } else if w.interactive {
-                    "INTERACT"
-                } else {
-                    "READY"
-                };
-                let color = if w.blocked { Color::Red } else { Color::Green };
-                execute!(
-                    stdout,
-                    Print(format!("{marker} p{:<2}  ", w.priority)),
-                    SetForegroundColor(color),
-                    Print(format!("{:<8} ", tag)),
-                    ResetColor,
-                    Print(format!(
-                        "{:<28}  {}\r\n",
-                        w.repository.chars().take(28).collect::<String>(),
-                        w.title.chars().take(48).collect::<String>()
-                    ))
-                )?;
-            }
-            if list.is_empty() {
-                execute!(stdout, Print("  (no matching work items in queue)\r\n"))?;
-            }
-        }
-        CockpitView::Panes => {
-            let list = state.filtered_panes();
-            let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows.min(8));
-            execute!(
-                stdout,
-                Print("  HOST                PANE          COMMAND               TITLE\r\n")
-            )?;
-            for (idx, p) in list.iter().enumerate().take(end).skip(start) {
-                let marker = if idx == state.selected { ">" } else { " " };
-                execute!(
-                    stdout,
-                    Print(format!(
-                        "{marker} {:<18}  {:<12}  {:<20}  {}\r\n",
-                        p.machine.chars().take(18).collect::<String>(),
-                        p.pane_id.chars().take(12).collect::<String>(),
-                        p.command.chars().take(20).collect::<String>(),
-                        p.title.chars().take(36).collect::<String>(),
-                    ))
-                )?;
-            }
-            if list.is_empty() {
-                execute!(
-                    stdout,
-                    Print("  (no active Herdr panes in kiln session — press r to refresh)\r\n")
-                )?;
-            }
-            if let Some(osc) = &state.pane_osc_summary {
-                execute!(
-                    stdout,
-                    SetForegroundColor(Color::Cyan),
-                    Print(format!("\r\n  {osc}\r\n")),
-                    ResetColor
-                )?;
-            }
-            if let Some(preview) = &state.pane_preview {
-                execute!(stdout, Print("\r\n  PANE CAPTURE (last 8 lines):\r\n"))?;
-                for line in preview
-                    .lines()
-                    .rev()
-                    .take(8)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                {
-                    let clean: String = line
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(width.saturating_sub(4))
-                        .collect();
-                    execute!(stdout, Print(format!("  | {clean}\r\n")))?;
-                }
-            }
-        }
-        CockpitView::Egglog => {
-            execute!(
-                stdout,
-                Print("EGGLOG BOUNDED EQUALITY SATURATION (kiln-adapter-egglog)\r\n\r\n")
-            )?;
-            if let Some(summary) = &state.egglog_summary {
-                for line in summary.lines() {
-                    execute!(
-                        stdout,
-                        SetForegroundColor(Color::Green),
-                        Print(format!("  {line}\r\n")),
-                        ResetColor
-                    )?;
-                }
-            } else {
-                execute!(
-                    stdout,
-                    Print(
-                        "  Press [e] for built-in equivalence + 4-version merge self-check,\r\n  or [E] to verify .kiln/egglog-*.json in current working directory.\r\n"
-                    )
-                )?;
-            }
-        }
-    }
+    lines
+}
 
-    execute!(stdout, Print(format!("\r\n{rule}\r\n")))?;
+fn build_footer_lines(state: &CockpitUiState, width: usize) -> Vec<FrameLine> {
+    let mut lines = vec![FrameLine::plain("-".repeat(width), width)];
     if let Some(notice) = &state.notice {
-        execute!(
-            stdout,
-            SetForegroundColor(Color::Yellow),
-            Print(format!("STATUS: {notice}\r\n")),
-            ResetColor
-        )?;
+        lines.push(FrameLine::colored(
+            Color::Yellow,
+            format!("STATUS: {}", clean_inline_text(notice)),
+            width,
+        ));
     }
     if state.show_help {
-        execute!(
-            stdout,
-            Print(
-                "KEYS: 1-5/Tab views | / filter | j/k move | d drain | P pause host | p pause dispatch | R renew | x release | Enter capture | e/E egglog | q quit\r\n"
-            )
-        )?;
+        if width >= WIDE_HELP_MIN_COLS {
+            lines.push(FrameLine::plain(
+                "KEYS: 1-5/Tab views | / filter | j/k move | d drain | P pause host | p pause dispatch | R renew | x release | Enter capture | e/E egglog | q quit"
+                    .to_owned(),
+                width,
+            ));
+        } else {
+            lines.push(FrameLine::plain(
+                "OPS: d drain | P pause host | p dispatch | R/x claim | Enter pane | e/E egglog"
+                    .to_owned(),
+                width,
+            ));
+            lines.push(FrameLine::plain(
+                "KEYS: 1-5/Tab views | / filter | j/k move | r refresh | ? close | q quit"
+                    .to_owned(),
+                width,
+            ));
+        }
+    } else if width >= WIDE_FOOTER_MIN_COLS {
+        lines.push(FrameLine::plain(
+            "1-5 views · / filter · j/k move · d drain · P host · p dispatch · R/x claim · e/E egglog · ? help · q quit"
+                .to_owned(),
+            width,
+        ));
     } else {
-        execute!(
-            stdout,
-            Print(
-                "1-5 views · / filter · j/k move · d drain · P host · p dispatch · R/x claim · e/E egglog · ? help · q quit\r\n"
-            )
-        )?;
+        lines.push(FrameLine::plain(
+            "1-5/Tab views · / filter · j/k move · r refresh · ? help · q quit".to_owned(),
+            width,
+        ));
     }
+    lines
+}
+
+fn build_machines_body(state: &CockpitUiState, width: usize, body_budget: usize) -> Vec<FrameLine> {
+    if body_budget == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let list = state.filtered_machines();
+
+    let col_header = if width >= WIDE_MACHINES_MIN_COLS {
+        "  HOST                STATE       RESOURCE PRESSURE"
+    } else if width >= MEDIUM_MACHINES_MIN_COLS {
+        "  HOST              STATE      RESOURCE PRESSURE"
+    } else {
+        "  HOST              STATE      PRESSURE"
+    };
+    lines.push(FrameLine::plain(col_header.to_owned(), width));
+
+    let remaining = body_budget.saturating_sub(1);
+    if remaining == 0 {
+        return lines;
+    }
+
+    let selected_drift = list.get(state.selected).and_then(|selected_machine| {
+        let summary = state.machine_drift.get(&selected_machine.name)?;
+        let detail = format_machine_conditions_summary(summary);
+        if detail.is_empty() {
+            return None;
+        }
+        let color = match summary.drift_state.as_deref() {
+            Some("degraded") => Color::Red,
+            Some("drifted" | "unknown") => Color::Yellow,
+            _ => Color::Cyan,
+        };
+        Some((selected_machine.name.clone(), detail, color))
+    });
+
+    let reserve_drift_rows = usize::from(selected_drift.is_some() && remaining >= 2);
+    let max_list_rows = remaining.saturating_sub(reserve_drift_rows);
+    let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
+
+    let host_col = if width >= WIDE_MACHINES_MIN_COLS {
+        18
+    } else {
+        16
+    };
+    let state_col = if width >= WIDE_MACHINES_MIN_COLS {
+        10
+    } else {
+        9
+    };
+
+    for (idx, m) in list.iter().enumerate().take(end).skip(start) {
+        let marker = if idx == state.selected { ">" } else { " " };
+        let st = if m.draining {
+            "draining"
+        } else {
+            m.health.as_str()
+        };
+        let pressure = if width >= WIDE_MACHINES_MIN_COLS {
+            match (m.cpu_pct, m.mem_pct, m.gpu_pct) {
+                (Some(c), Some(mem), Some(g)) => format!(
+                    "CPU {} {:>3}%  RAM {} {:>3}%  GPU {:>3}%",
+                    render_bar_gauge(c),
+                    c,
+                    render_bar_gauge(mem),
+                    mem,
+                    g
+                ),
+                (Some(c), Some(mem), None) => format!(
+                    "CPU {} {:>3}%  RAM {} {:>3}%",
+                    render_bar_gauge(c),
+                    c,
+                    render_bar_gauge(mem),
+                    mem
+                ),
+                _ => "no pressure sample".to_owned(),
+            }
+        } else if width >= MEDIUM_MACHINES_MIN_COLS {
+            match (m.cpu_pct, m.mem_pct, m.gpu_pct) {
+                (Some(c), Some(mem), Some(g)) => format!(
+                    "CPU {} {:>3}% RAM {} {:>3}% GPU {:>3}%",
+                    render_compact_bar_gauge(c, COMPACT_GAUGE_WIDTH),
+                    c,
+                    render_compact_bar_gauge(mem, COMPACT_GAUGE_WIDTH),
+                    mem,
+                    g
+                ),
+                (Some(c), Some(mem), None) => format!(
+                    "CPU {} {:>3}% RAM {} {:>3}%",
+                    render_compact_bar_gauge(c, COMPACT_GAUGE_WIDTH),
+                    c,
+                    render_compact_bar_gauge(mem, COMPACT_GAUGE_WIDTH),
+                    mem
+                ),
+                _ => "no pressure sample".to_owned(),
+            }
+        } else {
+            match (m.cpu_pct, m.mem_pct, m.gpu_pct) {
+                (Some(c), Some(mem), Some(g)) => format!("CPU {c:>3}% RAM {mem:>3}% GPU {g:>3}%"),
+                (Some(c), Some(mem), None) => format!("CPU {c:>3}% RAM {mem:>3}%"),
+                _ => "no sample".to_owned(),
+            }
+        };
+        let color = if m.overloaded || m.drift_state.as_deref() == Some("degraded") {
+            Color::Red
+        } else if m.draining
+            || m.pause_reason.is_some()
+            || m.drift_state.as_deref() == Some("drifted")
+            || m.health != "available"
+        {
+            Color::Yellow
+        } else {
+            Color::Green
+        };
+        let badges = format_machine_badges(m);
+        let cond_inline = state
+            .machine_drift
+            .get(&m.name)
+            .map(format_machine_conditions_compact)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" [{s}]"))
+            .unwrap_or_default();
+        lines.push(fit_spans_to_width(
+            vec![
+                StyledSpan {
+                    color: None,
+                    text: format!("{marker} {}  ", pad_right_to_width(&m.name, host_col)),
+                },
+                StyledSpan {
+                    color: Some(color),
+                    text: format!("{}  {pressure}", pad_right_to_width(st, state_col)),
+                },
+                StyledSpan {
+                    color: None,
+                    text: format!("{badges}{cond_inline}"),
+                },
+            ],
+            width,
+        ));
+    }
+
+    if list.is_empty() && lines.len() < body_budget {
+        lines.push(FrameLine::plain(
+            "  (no matching enrolled machines)".to_owned(),
+            width,
+        ));
+    } else if let Some((machine_name, detail, detail_color)) = selected_drift {
+        if lines.len() + 2 <= body_budget {
+            lines.push(FrameLine::default());
+        }
+        if lines.len() < body_budget {
+            lines.push(FrameLine::colored(
+                detail_color,
+                format!("  DRIFT ({}) : {detail}", clean_inline_text(&machine_name)),
+                width,
+            ));
+        }
+    }
+
+    lines
+}
+
+fn build_claims_body(state: &CockpitUiState, width: usize, body_budget: usize) -> Vec<FrameLine> {
+    if body_budget == 0 {
+        return Vec::new();
+    }
+    let scope_w = if width >= 110 { 28 } else { 24 };
+    let holder_w = if width >= 110 { 21 } else { 18 };
+    let mut lines = vec![FrameLine::plain(
+        format!(
+            "  FENCE  {}  {}  PURPOSE",
+            pad_right_to_width("SCOPE", scope_w),
+            pad_right_to_width("HOLDER", holder_w),
+        ),
+        width,
+    )];
+
+    let list = state.filtered_claims();
+    let max_list_rows = body_budget.saturating_sub(1);
+    let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
+    for (idx, c) in list.iter().enumerate().take(end).skip(start) {
+        let marker = if idx == state.selected { ">" } else { " " };
+        lines.push(FrameLine::plain(
+            format!(
+                "{marker} {:<5}  {}  {}  {}",
+                c.fence,
+                pad_right_to_width(&c.scope, scope_w),
+                pad_right_to_width(&c.holder, holder_w),
+                clean_inline_text(&c.purpose),
+            ),
+            width,
+        ));
+    }
+    if list.is_empty() && lines.len() < body_budget {
+        lines.push(FrameLine::plain(
+            "  (no matching fleet claims)".to_owned(),
+            width,
+        ));
+    }
+    lines
+}
+
+fn build_work_body(state: &CockpitUiState, width: usize, body_budget: usize) -> Vec<FrameLine> {
+    if body_budget == 0 {
+        return Vec::new();
+    }
+    let repo_w = if width >= 110 { 28 } else { 22 };
+    let mut lines = vec![FrameLine::plain(
+        format!(
+            "  PRI  STATUS   {}  TITLE",
+            pad_right_to_width("REPOSITORY", repo_w)
+        ),
+        width,
+    )];
+
+    let list = state.filtered_work();
+    let max_list_rows = body_budget.saturating_sub(1);
+    let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
+    for (idx, w) in list.iter().enumerate().take(end).skip(start) {
+        let marker = if idx == state.selected { ">" } else { " " };
+        let tag = if w.blocked {
+            "BLOCKED"
+        } else if w.interactive {
+            "INTERACT"
+        } else {
+            "READY"
+        };
+        let color = if w.blocked { Color::Red } else { Color::Green };
+        lines.push(fit_spans_to_width(
+            vec![
+                StyledSpan {
+                    color: None,
+                    text: format!("{marker} p{:<2}  ", w.priority),
+                },
+                StyledSpan {
+                    color: Some(color),
+                    text: format!("{tag:<8} "),
+                },
+                StyledSpan {
+                    color: None,
+                    text: format!(
+                        "{}  {}",
+                        pad_right_to_width(&w.repository, repo_w),
+                        clean_inline_text(&w.title),
+                    ),
+                },
+            ],
+            width,
+        ));
+    }
+    if list.is_empty() && lines.len() < body_budget {
+        lines.push(FrameLine::plain(
+            "  (no matching work items in queue)".to_owned(),
+            width,
+        ));
+    }
+    lines
+}
+
+fn build_panes_body(state: &CockpitUiState, width: usize, body_budget: usize) -> Vec<FrameLine> {
+    if body_budget == 0 {
+        return Vec::new();
+    }
+    let host_w = if width >= 110 { 18 } else { 15 };
+    let pane_w = if width >= 110 { 12 } else { 9 };
+    let cmd_w = if width >= 110 { 20 } else { 13 };
+    let mut lines = vec![FrameLine::plain(
+        format!(
+            "  {}  {}  {}  TITLE",
+            pad_right_to_width("HOST", host_w),
+            pad_right_to_width("PANE", pane_w),
+            pad_right_to_width("COMMAND", cmd_w),
+        ),
+        width,
+    )];
+
+    let list = state.filtered_panes();
+    let remaining_after_header = body_budget.saturating_sub(1);
+    let preview_lines: Vec<String> = state
+        .pane_preview
+        .as_deref()
+        .map(|preview| {
+            preview
+                .lines()
+                .rev()
+                .take(MAX_PANE_PREVIEW_LINES)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(clean_inline_text)
+                .collect()
+        })
+        .unwrap_or_default();
+    let osc_needed = usize::from(state.pane_osc_summary.is_some());
+    let preview_needed = if preview_lines.is_empty() {
+        0
+    } else {
+        1 + preview_lines.len()
+    };
+    let extras_needed = osc_needed + preview_needed;
+    let max_list_rows = if remaining_after_header > extras_needed {
+        remaining_after_header
+            .saturating_sub(extras_needed)
+            .clamp(1, MAX_PANE_LIST_ROWS)
+    } else {
+        remaining_after_header.min(MAX_PANE_LIST_ROWS)
+    };
+    let (start, end) = viewport_slice(list.len(), state.selected, max_list_rows);
+
+    for (idx, p) in list.iter().enumerate().take(end).skip(start) {
+        let marker = if idx == state.selected { ">" } else { " " };
+        lines.push(FrameLine::plain(
+            format!(
+                "{marker} {}  {}  {}  {}",
+                pad_right_to_width(&p.machine, host_w),
+                pad_right_to_width(&p.pane_id, pane_w),
+                pad_right_to_width(&p.command, cmd_w),
+                clean_inline_text(&p.title),
+            ),
+            width,
+        ));
+    }
+    if list.is_empty() && lines.len() < body_budget {
+        lines.push(FrameLine::plain(
+            "  (no active Herdr panes in kiln session — press r to refresh)".to_owned(),
+            width,
+        ));
+    }
+    if let Some(osc) = &state.pane_osc_summary
+        && lines.len() < body_budget
+    {
+        if lines.len() + 2 <= body_budget && preview_lines.is_empty() {
+            lines.push(FrameLine::default());
+        }
+        lines.push(FrameLine::colored(
+            Color::Cyan,
+            format!("  {}", clean_inline_text(osc)),
+            width,
+        ));
+    }
+    if !preview_lines.is_empty() && lines.len() < body_budget {
+        lines.push(FrameLine::plain(
+            "  PANE CAPTURE (last 8 lines):".to_owned(),
+            width,
+        ));
+        for preview_line in preview_lines {
+            if lines.len() >= body_budget {
+                break;
+            }
+            lines.push(FrameLine::plain(format!("  | {preview_line}"), width));
+        }
+    }
+    lines
+}
+
+fn build_egglog_body(state: &CockpitUiState, width: usize, body_budget: usize) -> Vec<FrameLine> {
+    if body_budget == 0 {
+        return Vec::new();
+    }
+    let mut lines = vec![FrameLine::plain(
+        "EGGLOG BOUNDED EQUALITY SATURATION (kiln-adapter-egglog)".to_owned(),
+        width,
+    )];
+    if lines.len() + 1 < body_budget {
+        lines.push(FrameLine::default());
+    }
+    if let Some(summary) = &state.egglog_summary {
+        for line in summary.lines() {
+            if lines.len() >= body_budget {
+                break;
+            }
+            lines.push(FrameLine::colored(
+                Color::Green,
+                format!("  {}", clean_inline_text(line)),
+                width,
+            ));
+        }
+    } else {
+        for help_line in [
+            "  Press [e] for built-in equivalence + 4-version merge self-check,",
+            "  or [E] to verify .kiln/egglog-*.json in current working directory.",
+        ] {
+            if lines.len() >= body_budget {
+                break;
+            }
+            lines.push(FrameLine::plain(help_line.to_owned(), width));
+        }
+    }
+    lines
+}
+
+/// Pure frame builder that renders `state` into strictly bounded terminal lines:
+/// - `frame.len() <= usize::from(rows)`
+/// - every line's terminal display width is `<= usize::from(cols)`
+/// - zero raw control characters or ANSI escapes inside text spans.
+fn build_screen_frame(
+    state: &CockpitUiState,
+    cols: u16,
+    rows: u16,
+    now_ms: u64,
+    osc7577_active: bool,
+) -> Vec<FrameLine> {
+    let width = usize::from(cols).max(1);
+    let height = usize::from(rows).max(1);
+
+    let header_lines = build_header_lines(state, width, now_ms, osc7577_active);
+    let footer_lines = build_footer_lines(state, width);
+    let chrome_rows = header_lines.len().saturating_add(footer_lines.len());
+    let body_budget = height.saturating_sub(chrome_rows);
+
+    let mut body_lines = match state.view {
+        CockpitView::Machines => build_machines_body(state, width, body_budget),
+        CockpitView::Claims => build_claims_body(state, width, body_budget),
+        CockpitView::Work => build_work_body(state, width, body_budget),
+        CockpitView::Panes => build_panes_body(state, width, body_budget),
+        CockpitView::Egglog => build_egglog_body(state, width, body_budget),
+    };
+    body_lines.truncate(body_budget);
+
+    let mut frame = Vec::with_capacity(height);
+    frame.extend(header_lines);
+    frame.extend(body_lines);
+    if frame.len().saturating_add(footer_lines.len()) < height {
+        frame.push(FrameLine::default());
+    }
+    frame.extend(footer_lines);
+    frame.truncate(height);
+    frame
+}
+
+fn draw_screen(
+    stdout: &mut io::Stdout,
+    state: &CockpitUiState,
+    osc7577_active: bool,
+    cols: u16,
+    rows: u16,
+) -> io::Result<()> {
+    let frame = build_screen_frame(state, cols, rows, unix_now_ms(), osc7577_active);
+    let width = usize::from(cols);
+    let mut buf: Vec<u8> = Vec::with_capacity(width * usize::from(rows) + 512);
+    for row_idx in 0..rows {
+        queue!(buf, MoveTo(0, row_idx))?;
+        let written_cols = if let Some(line) = frame.get(usize::from(row_idx)) {
+            for span in &line.spans {
+                if let Some(color) = span.color {
+                    queue!(
+                        buf,
+                        SetForegroundColor(color),
+                        Print(&span.text),
+                        ResetColor
+                    )?;
+                } else {
+                    queue!(buf, Print(&span.text))?;
+                }
+            }
+            line.display_width()
+        } else {
+            0
+        };
+        // Avoid CSI 0 K when the cursor is in pending-wrap state at the final column,
+        // which would erase the last rendered cell on full-width lines.
+        if written_cols < width {
+            queue!(buf, Clear(ClearType::UntilNewLine))?;
+        }
+    }
+    stdout.write_all(&buf)?;
     stdout.flush()
 }
 
@@ -2842,5 +3436,254 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    fn rich_test_ui_state() -> CockpitUiState {
+        let mut state = CockpitUiState::new(
+            "http://127.0.0.1:41234".to_owned(),
+            CockpitView::Machines,
+            String::new(),
+        );
+        state.snapshot = CockpitSnapshot {
+            machines: (0..12)
+                .map(|i| MachineRow {
+                    name: format!("aspen-worker-{i:02}"),
+                    health: "available".to_owned(),
+                    draining: i == 2,
+                    cpu_pct: Some(20 + (i * 7) % 80),
+                    mem_pct: Some(30 + (i * 5) % 70),
+                    gpu_pct: (i % 2 == 0).then_some(50),
+                    overloaded: i == 3,
+                    drift_state: Some(if i == 1 { "drifted" } else { "in_sync" }.to_owned()),
+                    pause_reason: (i == 2).then(|| "maintenance".to_owned()),
+                    taint_count: usize::from(i == 3),
+                })
+                .collect(),
+            claims: (0..10)
+                .map(|i| ClaimRow {
+                    identity: format!("clm-{i}"),
+                    scope: format!("onixresearch/kiln crates/kiln-cli/sub-{i}"),
+                    holder: format!("antigravity@aspen-{i}"),
+                    fence: 1900 + i,
+                    purpose: format!("Long purpose string for bombadil viewport testing #{i}"),
+                })
+                .collect(),
+            work: (0..10)
+                .map(|i| WorkRow {
+                    repository: format!("onixresearch/project-{i}"),
+                    title: format!("Implement strict viewport clamping for terminal #{i}"),
+                    priority: (i % 5) + 1,
+                    blocked: i == 4,
+                    interactive: i == 2,
+                    ..WorkRow::default()
+                })
+                .collect(),
+            panes: (0..10)
+                .map(|i| PaneRow {
+                    machine: format!("aspen-{i}"),
+                    pane_id: format!("pane-{i:02}"),
+                    command: "antigravity".to_owned(),
+                    title: format!("Running test suite in pane #{i} with long title"),
+                    ..PaneRow::default()
+                })
+                .collect(),
+            dispatch_state: "running".to_owned(),
+            error: None,
+            observed_at_ms: 10_000,
+            head_rv: 42,
+            finalizers: vec![FinalizerRow {
+                attempt: "att-1".to_owned(),
+                phase: "stuck".to_owned(),
+                pending_count: 1,
+                stuck_key: Some("worktree_pruned".to_owned()),
+                last_error: None,
+            }],
+            ..CockpitSnapshot::default()
+        };
+        state.machine_drift.insert(
+            "aspen-worker-00".to_owned(),
+            MachineDriftSummary {
+                drift_state: Some("drifted".to_owned()),
+                detail: Some("rev 11223344->a735b146 gen 11/12".to_owned()),
+                conditions: vec![
+                    MachineConditionSummary {
+                        kind: "ready".to_owned(),
+                        status: "true".to_owned(),
+                        reason: "ok".to_owned(),
+                    },
+                    MachineConditionSummary {
+                        kind: "synced".to_owned(),
+                        status: "false".to_owned(),
+                        reason: "rev mismatch".to_owned(),
+                    },
+                ],
+            },
+        );
+        state.pane_osc_summary = Some("OSC 7501: omp:working (Testing cockpit)".to_owned());
+        state.pane_preview = Some(
+            (0..15)
+                .map(|i| format!("output line {i} with extra details"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        state.egglog_summary = Some(run_local_egglog_self_check());
+        state.notice = Some("Operator status notice for testing layout bounds.".to_owned());
+        state
+    }
+
+    #[test]
+    fn screen_frame_fits_strict_viewport_bounds_across_all_views_and_sizes() {
+        let mut state = rich_test_ui_state();
+        let views = [
+            CockpitView::Machines,
+            CockpitView::Claims,
+            CockpitView::Work,
+            CockpitView::Panes,
+            CockpitView::Egglog,
+        ];
+        let sizes = [(80u16, 24u16), (100, 30), (140, 40), (40, 12)];
+
+        for (cols, rows) in sizes {
+            for view in views {
+                for show_help in [false, true] {
+                    state.view = view;
+                    state.show_help = show_help;
+                    state.clamp_selection();
+
+                    let frame = build_screen_frame(&state, cols, rows, 11_000, true);
+                    assert!(
+                        frame.len() <= usize::from(rows),
+                        "vertical overflow at {cols}x{rows} view={view:?} help={show_help}: {} > {rows}",
+                        frame.len()
+                    );
+                    for (idx, line) in frame.iter().enumerate() {
+                        let plain = line.plain_text();
+                        assert!(
+                            display_width(&plain) <= usize::from(cols),
+                            "horizontal overflow at {cols}x{rows} row {idx} view={view:?}: width={} > {cols} ({plain:?})",
+                            display_width(&plain)
+                        );
+                        assert!(
+                            !plain.chars().any(char::is_control),
+                            "control char leaked on row {idx}: {plain:?}"
+                        );
+                        assert!(
+                            !plain.to_ascii_lowercase().contains("cordon"),
+                            "stale cordon vocabulary leaked on row {idx}: {plain:?}"
+                        );
+                    }
+
+                    if cols >= 80 && rows >= 24 {
+                        let row0 = frame.first().map(FrameLine::plain_text).unwrap_or_default();
+                        let row1 = frame.get(1).map(FrameLine::plain_text).unwrap_or_default();
+                        let last = frame.last().map(FrameLine::plain_text).unwrap_or_default();
+                        assert!(
+                            row0.contains("KILN")
+                                && row0.contains("DISPATCH:")
+                                && row0.contains("RV:"),
+                            "header missing at {cols}x{rows}: {row0:?}"
+                        );
+                        assert!(
+                            row1.contains("[1]")
+                                && row1.contains("[5]")
+                                && row1
+                                    .contains(&format!("Active: {}", view.as_str().to_uppercase())),
+                            "tabs missing at {cols}x{rows}: {row1:?}"
+                        );
+                        assert!(
+                            last.contains("q quit"),
+                            "footer missing at bottom for {cols}x{rows} help={show_help}: {last:?}"
+                        );
+                        if show_help {
+                            assert!(
+                                last.contains("KEYS:"),
+                                "help legend missing KEYS: at {cols}x{rows}: {last:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn screen_frame_strips_injected_ansi_and_preserves_filter_cursor_for_wide_input() {
+        let mut state = rich_test_ui_state();
+        state.view = CockpitView::Panes;
+        state.snapshot.error = Some("bad\x1b[31merror\r\ninjected".to_owned());
+        state.notice = Some("status\x1b]7501;spoof\x07line".to_owned());
+        state.pane_preview = Some(
+            "compiling...\n\x1b]7501;state=working:app=omp:msg=VGVzdA==\x1b\\\n\x1b[32mok\x1b[0m\n"
+                .to_owned(),
+        );
+        state.editing_filter = true;
+        state.filter = "日本語フィルタ_long_query_".repeat(4);
+
+        let frame = build_screen_frame(&state, 80, 24, 11_000, false);
+        assert!(frame.len() <= 24);
+        let mut full_text = String::new();
+        for line in &frame {
+            let plain = line.plain_text();
+            assert!(display_width(&plain) <= 80, "overflow: {plain:?}");
+            assert!(
+                !plain.chars().any(char::is_control),
+                "control char leaked: {plain:?}"
+            );
+            assert!(
+                !plain.contains("[31m") && !plain.contains("[32m") && !plain.contains("]7501;"),
+                "raw ANSI/OSC escape fragment leaked: {plain:?}"
+            );
+            full_text.push_str(&plain);
+            full_text.push('\n');
+        }
+        assert!(full_text.contains("baderrorinjected"), "{full_text}");
+        assert!(full_text.contains("statusline"), "{full_text}");
+        let filter_line = frame.get(2).map(FrameLine::plain_text).unwrap_or_default();
+        assert!(filter_line.starts_with("FILTER: /"), "{filter_line:?}");
+        assert!(filter_line.ends_with('_'), "{filter_line:?}");
+    }
+
+    #[test]
+    fn handle_key_navigation_filter_help_and_clean_quit_transitions() {
+        let client = ureq::AgentBuilder::new().build();
+        let mut state = rich_test_ui_state();
+        let press = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Tab & BackTab cycle views cleanly.
+        assert!(matches!(
+            handle_key(&client, &mut state, press(KeyCode::Tab)),
+            LoopControl::Continue
+        ));
+        assert_eq!(state.view, CockpitView::Claims);
+        assert!(matches!(
+            handle_key(&client, &mut state, press(KeyCode::BackTab)),
+            LoopControl::Continue
+        ));
+        assert_eq!(state.view, CockpitView::Machines);
+
+        // Help toggle with '?' and close with Esc when filter empty.
+        assert!(!state.show_help);
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('?')));
+        assert!(state.show_help);
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('?')));
+        assert!(!state.show_help);
+
+        // Filter editing: '/' opens, typing 'q' does NOT quit, Esc clears.
+        let _ = handle_key(&client, &mut state, press(KeyCode::Char('/')));
+        assert!(state.editing_filter);
+        assert!(matches!(
+            handle_key(&client, &mut state, press(KeyCode::Char('q'))),
+            LoopControl::Continue
+        ));
+        assert_eq!(state.filter, "q");
+        let _ = handle_key(&client, &mut state, press(KeyCode::Esc));
+        assert!(!state.editing_filter);
+        assert!(state.filter.is_empty());
+
+        // Plain 'q' exits cleanly.
+        assert!(matches!(
+            handle_key(&client, &mut state, press(KeyCode::Char('q'))),
+            LoopControl::Quit
+        ));
     }
 }

@@ -17,10 +17,16 @@ use crate::engine::ApiResponse;
 
 /// HTML entrypoint for the production Steering Cockpit.
 pub const ROUTE: &str = "/cockpit";
+/// Same-origin stylesheet route served under `style-src 'self'`.
+pub const CSS_ROUTE: &str = "/cockpit.css";
 /// Operator-authenticated HTML form action route (zero inline JS).
 pub const ACTION_ROUTE: &str = "/cockpit/action";
 /// Authenticated `kiln-ui-core` safety evaluator endpoint.
 pub const EVALUATE_ROUTE: &str = "/api/cockpit/evaluate";
+/// Strict Content-Security-Policy for `/cockpit`: zero scripts, same-origin
+/// stylesheets (`/identity.css`, `/cockpit.css`), and same-origin HTML5 form
+/// submission (`POST /cockpit/action`).
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'none'; style-src 'self'; connect-src 'none'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 /// Maximum request body accepted by `POST /api/cockpit/evaluate` (`16 KiB`).
 pub const MAX_BODY_BYTES: usize = 16_384;
 /// Maximum request body accepted by `POST /cockpit/action` (`128 KiB`).
@@ -44,7 +50,49 @@ const MAX_MERGE_TRAIN_REASON_BYTES: usize = 256;
 const MAX_SLURM_PARTITION_BYTES: usize = 64;
 const MAX_DISPLAYED_SHA_CHARS: usize = 12;
 
-const IDENTITY_CSS: &str = include_str!("../../kiln-dashboard/src/render/identity.css");
+/// Same-origin CSS served at `/cockpit.css` under `style-src 'self'` after `/identity.css`.
+pub const COCKPIT_CSS: &str = "\
+*,*::before,*::after{box-sizing:border-box}\
+body{margin:0;padding:18px;background:var(--background);color:var(--foreground);font-family:var(--sans)}\
+.shell{max-width:960px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:14px;min-width:0}\
+.bar{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid var(--foreground);padding-bottom:10px;flex-wrap:wrap;min-width:0}\
+.bar-title{min-width:0;flex:1 1 320px}\
+.title{margin:0;font-size:20px}\
+.modbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}\
+.card{border:1px solid var(--frame);background:var(--secondary);padding:12px;display:flex;flex-direction:column;gap:8px;min-width:0}\
+.card-title{font-family:var(--mono);font-size:12px;font-weight:700}\
+.sub-title{font-family:var(--mono);font-size:12px;font-weight:700;margin-bottom:6px}\
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--border);flex-wrap:wrap;min-width:0}\
+.row:first-child{border-top:none}\
+.row-main{min-width:0;flex:1 1 280px;display:flex;flex-direction:column;gap:4px}\
+.row-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}\
+.row-full{width:100%;min-width:0}\
+.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}\
+.inline-form{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0;max-width:100%}\
+.proof-form{display:flex;flex-direction:column;gap:8px;margin:0}\
+.field{padding:5px 7px;font:12px/1.2 var(--mono);border:1px solid var(--frame);background:var(--background);color:var(--foreground);max-width:100%;min-width:0}\
+.check-label{display:inline-flex;align-items:center;gap:4px;white-space:nowrap;font-family:var(--mono);font-size:12px}\
+.pill{display:inline-block;padding:2px 6px;border:1px solid var(--border-emphasis);background:var(--muted);font:600 11px/1.3 var(--mono);text-transform:uppercase;white-space:nowrap}\
+.pill-banner{white-space:normal;overflow-wrap:anywhere}\
+.pill.ok{color:var(--success);background:var(--success-background)}\
+.pill.warn{color:var(--warning);background:var(--warning-background)}\
+.pill.danger{color:var(--danger);background:var(--danger-background)}\
+.mono{font-family:var(--mono);font-size:12px;overflow-wrap:anywhere}\
+.muted{color:var(--muted-foreground);font-size:12.5px;overflow-wrap:anywhere}\
+.event-list{display:flex;flex-direction:column;gap:6px}\
+.event-item{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;min-width:0}\
+.tbl-wrap{width:100%;max-width:100%;overflow-x:auto}\
+table.tbl{width:100%;border-collapse:collapse;font:12px/1.4 var(--mono)}\
+table.tbl th,table.tbl td{text-align:left;padding:5px 8px;border-top:1px solid var(--border);vertical-align:top;overflow-wrap:anywhere}\
+table.tbl th{color:var(--muted-foreground);font-weight:700;text-transform:uppercase;font-size:11px;border-top:none;white-space:nowrap}\
+table.tbl td.col-nowrap{white-space:nowrap}\
+a.btn,button.btn{display:inline-block;padding:6px 10px;border:1px solid var(--frame);background:var(--secondary);color:var(--foreground);text-decoration:none;font:600 12px/1 var(--mono);text-transform:uppercase;cursor:pointer;white-space:nowrap}\
+a.btn:hover,button.btn:hover{background:var(--muted)}\
+a.btn.mod-on{background:var(--foreground);color:var(--background);border-color:var(--foreground)}\
+a.btn.mod-off{opacity:0.75;border-style:dashed}\
+textarea.proof-in{width:100%;min-height:105px;padding:8px;border:1px solid var(--frame);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono)}\
+pre.proof-out{margin:0;padding:10px;border:1px solid var(--border-emphasis);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono);overflow:auto}\
+";
 
 const DEFAULT_EGGLOG_SAMPLE: &str = r#"{
   "mode": "workflow_equivalence",
@@ -746,7 +794,7 @@ pub fn render_html_with_modules(
         ("dispatch_pause", "Pause Dispatch")
     };
     let dispatch_form = format!(
-        "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"{dispatch_action}\"><button class=\"btn\" type=\"submit\">{dispatch_btn_label}</button></form>"
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"{dispatch_action}\"><button class=\"btn\" type=\"submit\">{dispatch_btn_label}</button></form>"
     );
 
     let module_bar_html = render_module_bar(&effective_modules);
@@ -754,7 +802,7 @@ pub fn render_html_with_modules(
     let notice_html = notice
         .map(|msg| {
             format!(
-                "<section class=\"card\"><div class=\"pill warn\">{}</div></section>\n",
+                "<section class=\"card\"><div class=\"pill warn pill-banner\">{}</div></section>\n",
                 escape_html(msg)
             )
         })
@@ -797,7 +845,7 @@ pub fn render_html_with_modules(
     }
 
     let html = format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Kiln Factory Steering Cockpit</title>\n<style>\n{IDENTITY_CSS}\nbody{{margin:0;padding:18px;background:var(--background);color:var(--foreground);font-family:var(--sans);}}\n.shell{{max-width:960px;margin:0 auto;display:flex;flex-direction:column;gap:14px;}}\n.bar{{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:2px solid var(--foreground);padding-bottom:10px;flex-wrap:wrap;}}\n.modbar{{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}}\n.card{{border:1px solid var(--frame);background:var(--secondary);padding:12px;display:flex;flex-direction:column;gap:8px;}}\n.row{{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--border);flex-wrap:wrap;}}\n.row:first-child{{border-top:none;}}\n.actions{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}}\n.pill{{display:inline-block;padding:2px 6px;border:1px solid var(--border-emphasis);background:var(--muted);font:600 11px/1.3 var(--mono);text-transform:uppercase;}}\n.pill.ok{{color:var(--success);background:var(--success-background);}}\n.pill.warn{{color:var(--warning);background:var(--warning-background);}}\n.pill.danger{{color:var(--danger);background:var(--danger-background);}}\n.mono{{font-family:var(--mono);font-size:12px;}}\n.muted{{color:var(--muted-foreground);font-size:12.5px;}}\ntable.tbl{{width:100%;border-collapse:collapse;font:12px/1.4 var(--mono);}}\ntable.tbl th,table.tbl td{{text-align:left;padding:5px 8px;border-top:1px solid var(--border);vertical-align:top;}}\ntable.tbl th{{color:var(--muted-foreground);font-weight:700;text-transform:uppercase;font-size:11px;border-top:none;}}\na.btn,button.btn{{display:inline-block;padding:6px 10px;border:1px solid var(--frame);background:var(--secondary);color:var(--foreground);text-decoration:none;font:600 12px/1 var(--mono);text-transform:uppercase;cursor:pointer;}}\na.btn:hover,button.btn:hover{{background:var(--muted);}}\na.btn.mod-on{{background:var(--foreground);color:var(--background);border-color:var(--foreground);}}\na.btn.mod-off{{opacity:0.75;border-style:dashed;}}\ntextarea.proof-in{{width:100%;min-height:105px;box-sizing:border-box;padding:8px;border:1px solid var(--frame);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono);}}\npre.proof-out{{margin:0;padding:10px;border:1px solid var(--border-emphasis);background:var(--background);color:var(--foreground);font:12px/1.4 var(--mono);overflow:auto;}}\n</style>\n</head>\n<body>\n<main class=\"shell\">\n<header class=\"bar\">\n<div><h1 style=\"margin:0;font-size:20px\">Kiln Factory Steering Cockpit</h1><div class=\"muted mono\">{} · RV:{} · kiln-ui-core 4-tier safety · freshness &le; {}ms · {} runs · {} claims</div></div>\n<div class=\"actions\"><span class=\"{dispatch_pill_cls}\">DISPATCH: {}</span>{dispatch_form}<a class=\"btn\" href=\"/\">Legacy Console</a><a class=\"btn\" href=\"/api/fleet/snapshot\">Snapshot JSON</a></div>\n</header>\n{module_bar_html}\n{notice_html}{sections_html}</main>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>Kiln Factory Steering Cockpit</title>\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n<link rel=\"stylesheet\" href=\"/identity.css\">\n<link rel=\"stylesheet\" href=\"{CSS_ROUTE}\">\n</head>\n<body>\n<main class=\"shell\">\n<header class=\"bar\">\n<div class=\"bar-title\"><h1 class=\"title\">Kiln Factory Steering Cockpit</h1><div class=\"muted mono\">{} · RV:{} · kiln-ui-core 4-tier safety · freshness &le; {}ms · {} runs · {} claims</div></div>\n<div class=\"actions\"><span class=\"{dispatch_pill_cls}\">DISPATCH: {}</span>{dispatch_form}<a class=\"btn\" href=\"/\">Legacy Console</a><a class=\"btn\" href=\"/api/fleet/snapshot\">Snapshot JSON</a></div>\n</header>\n{module_bar_html}\n{notice_html}{sections_html}</main>\n</body>\n</html>\n",
         escape_html(service_label),
         head_rv,
         CONTROL_FRESHNESS_MS,
@@ -811,7 +859,10 @@ pub fn render_html_with_modules(
         content_type: "text/html; charset=utf-8",
         body: html.into_bytes(),
         download_name: None,
-        headers: Vec::new(),
+        headers: vec![(
+            "Content-Security-Policy",
+            CONTENT_SECURITY_POLICY.to_owned(),
+        )],
     }
 }
 
@@ -947,7 +998,7 @@ fn render_machines_section(machines: Option<&[Value]>, drift_json: Option<&Value
             let pause_label = if paused { "Resume" } else { "Pause" };
             let escaped_name = escape_html(name);
             machines_html.push_str(&format!(
-                "<div class=\"row\"><div><strong>{escaped_name}</strong> <span class=\"{state_cls}\">{}</span>{drift_badge}{pause_badge}{taint_badge}{conditions_badges}</div><div class=\"actions\">{pressure_badge}<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"pause\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"pause\" value=\"{next_pause}\"><button class=\"btn\" type=\"submit\">{pause_label}</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\"><button class=\"btn\" type=\"submit\">{drain_label}</button></form></div></div>",
+                "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong>{escaped_name}</strong><span class=\"{state_cls}\">{}</span>{drift_badge}{pause_badge}{taint_badge}{conditions_badges}</div></div><div class=\"actions\">{pressure_badge}<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"pause\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"pause\" value=\"{next_pause}\"><button class=\"btn\" type=\"submit\">{pause_label}</button></form><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"drain\"><input type=\"hidden\" name=\"machine\" value=\"{escaped_name}\"><input type=\"hidden\" name=\"draining\" value=\"{next_drain}\"><button class=\"btn\" type=\"submit\">{drain_label}</button></form></div></div>",
                 escape_html(state_txt),
             ));
         }
@@ -955,7 +1006,7 @@ fn render_machines_section(machines: Option<&[Value]>, drift_json: Option<&Value
         machines_html.push_str("<div class=\"muted\">Fleet machine census unavailable.</div>");
     }
     format!(
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">ENROLLED MACHINES, DRIFT &amp; LIVE RESOURCE PRESSURE</div>{machines_html}</section>"
+        "<section class=\"card\"><div class=\"card-title\">ENROLLED MACHINES, DRIFT &amp; LIVE RESOURCE PRESSURE</div>{machines_html}</section>"
     )
 }
 
@@ -964,14 +1015,14 @@ fn render_machines_section(machines: Option<&[Value]>, drift_json: Option<&Value
 #[must_use]
 pub fn render_slurm_section(slurm_json: Option<&Value>) -> String {
     let Some(slurm) = slurm_json.and_then(Value::as_object) else {
-        return "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">SLURM CLUSTER &amp; QUEUE</div><div class=\"muted\">Slurm cluster not configured.</div></section>".to_owned();
+        return "<section class=\"card\"><div class=\"card-title\">SLURM CLUSTER &amp; QUEUE</div><div class=\"muted\">Slurm cluster not configured.</div></section>".to_owned();
     };
     let configured = slurm
         .get("configured")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if !configured {
-        return "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">SLURM CLUSTER &amp; QUEUE</div><div class=\"row\"><div><span class=\"pill\">UNCONFIGURED</span></div></div><div class=\"muted\">Slurm cluster not configured.</div></section>".to_owned();
+        return "<section class=\"card\"><div class=\"card-title\">SLURM CLUSTER &amp; QUEUE</div><div class=\"row\"><div class=\"row-head\"><span class=\"pill\">UNCONFIGURED</span></div></div><div class=\"muted\">Slurm cluster not configured.</div></section>".to_owned();
     }
 
     let cluster = slurm
@@ -1016,11 +1067,16 @@ pub fn render_slurm_section(slurm_json: Option<&Value>) -> String {
         .get("error")
         .and_then(Value::as_str)
         .filter(|e| !e.trim().is_empty())
-        .map(|err| format!("<div class=\"pill danger\">{}</div>", escape_html(err)))
+        .map(|err| {
+            format!(
+                "<div class=\"pill danger pill-banner\">{}</div>",
+                escape_html(err)
+            )
+        })
         .unwrap_or_default();
 
     let mut body = format!(
-        "<div class=\"row\"><div><strong>{}</strong> <span class=\"pill ok\">CONFIGURED</span> <span class=\"{enabled_cls}\">{enabled_txt}</span>{default_partition_badge}</div><div class=\"actions\">{capacity_badge}</div></div>{error_html}",
+        "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong>{}</strong><span class=\"pill ok\">CONFIGURED</span><span class=\"{enabled_cls}\">{enabled_txt}</span>{default_partition_badge}</div></div><div class=\"actions\">{capacity_badge}</div></div>{error_html}",
         escape_html(cluster),
     );
 
@@ -1028,7 +1084,7 @@ pub fn render_slurm_section(slurm_json: Option<&Value>) -> String {
         && !partitions.is_empty()
     {
         body.push_str(
-            "<table class=\"tbl\"><thead><tr><th>Partition</th><th>State</th><th>Nodes</th><th>CPUs</th><th>GPUs</th></tr></thead><tbody>",
+            "<div class=\"tbl-wrap\"><table class=\"tbl\"><thead><tr><th>Partition</th><th>State</th><th>Nodes</th><th>CPUs</th><th>GPUs</th></tr></thead><tbody>",
         );
         for part in partitions.iter().take(MAX_DISPLAYED_SLURM_PARTITIONS) {
             let pname = part
@@ -1052,7 +1108,7 @@ pub fn render_slurm_section(slurm_json: Option<&Value>) -> String {
                 escape_html(&gpus_txt),
             ));
         }
-        body.push_str("</tbody></table>");
+        body.push_str("</tbody></table></div>");
     } else {
         body.push_str("<div class=\"muted\">No Slurm partitions reported.</div>");
     }
@@ -1061,7 +1117,7 @@ pub fn render_slurm_section(slurm_json: Option<&Value>) -> String {
         && !job_rows.is_empty()
     {
         body.push_str(
-            "<table class=\"tbl\"><thead><tr><th>Job ID</th><th>Name</th><th>Partition</th><th>State</th><th>User</th><th>Elapsed / Limit</th></tr></thead><tbody>",
+            "<div class=\"tbl-wrap\"><table class=\"tbl\"><thead><tr><th>Job ID</th><th>Name</th><th>Partition</th><th>State</th><th>User</th><th>Elapsed / Limit</th></tr></thead><tbody>",
         );
         for job in job_rows.iter().take(MAX_DISPLAYED_SLURM_JOBS) {
             let job_id = json_id_string(
@@ -1084,7 +1140,7 @@ pub fn render_slurm_section(slurm_json: Option<&Value>) -> String {
             let elapsed = format_slurm_elapsed(job);
             let limit = format_slurm_time_limit(job);
             body.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td><span class=\"{jstate_cls}\">{}</span></td><td>{}</td><td>{} / {}</td></tr>",
+                "<tr><td class=\"col-nowrap\">{}</td><td>{}</td><td>{}</td><td class=\"col-nowrap\"><span class=\"{jstate_cls}\">{}</span></td><td class=\"col-nowrap\">{}</td><td class=\"col-nowrap\">{} / {}</td></tr>",
                 escape_html(&job_id),
                 escape_html(jname),
                 escape_html(jpart),
@@ -1094,13 +1150,13 @@ pub fn render_slurm_section(slurm_json: Option<&Value>) -> String {
                 escape_html(&limit),
             ));
         }
-        body.push_str("</tbody></table>");
+        body.push_str("</tbody></table></div>");
     } else {
         body.push_str("<div class=\"muted\">No active or recent Slurm jobs.</div>");
     }
 
     format!(
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">SLURM CLUSTER &amp; QUEUE</div>{body}</section>"
+        "<section class=\"card\"><div class=\"card-title\">SLURM CLUSTER &amp; QUEUE</div>{body}</section>"
     )
 }
 
@@ -1120,12 +1176,12 @@ pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
         .map(Vec::as_slice);
 
     let sync_all_form = format!(
-        "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"cairn_sync_all\"><button class=\"btn\" type=\"submit\">Sync All Enrolled Cairns</button></form>"
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"cairn_sync_all\"><button class=\"btn\" type=\"submit\">Sync All Enrolled Cairns</button></form>"
     );
 
     let Some(rows) = projects.filter(|arr| !arr.is_empty()) else {
         return format!(
-            "<section class=\"card\"><div class=\"row\"><div class=\"mono\" style=\"font-weight:700\">CAIRN PROJECTS (0)</div><div class=\"actions\">{sync_all_form}</div></div><div class=\"muted\">No Cairn projects reported.</div></section>"
+            "<section class=\"card\"><div class=\"row\"><div class=\"card-title\">CAIRN PROJECTS (0)</div><div class=\"actions\">{sync_all_form}</div></div><div class=\"muted\">No Cairn projects reported.</div></section>"
         );
     };
 
@@ -1190,20 +1246,20 @@ pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
             String::new()
         } else {
             format!(
-                "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"actions\" style=\"display:inline-flex\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{}\"><select name=\"agent_kind\" aria-label=\"Agent kind\" style=\"padding:4px 6px;font:12px var(--mono);border:1px solid var(--frame);background:var(--background);color:var(--foreground)\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select><label class=\"mono\" style=\"display:inline-flex;align-items:center;gap:4px\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">dry_run</label><button class=\"btn\" type=\"submit\">Launch Slurm DAG (omp)</button></form>",
+                "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"slurm_launch_cairn_dag\"><input type=\"hidden\" name=\"repository\" value=\"{}\"><select name=\"agent_kind\" aria-label=\"Agent kind\" class=\"field\"><option value=\"omp\" selected>omp</option><option value=\"claude\">claude</option><option value=\"codex\">codex</option><option value=\"agy\">agy</option></select><label class=\"check-label\"><input type=\"checkbox\" name=\"dry_run\" value=\"true\">dry_run</label><button class=\"btn\" type=\"submit\">Launch Slurm DAG (omp)</button></form>",
                 escape_html(repository),
             )
         };
 
         projects_html.push_str(&format!(
-            "<div class=\"row\"><div><strong>{}</strong>{repo_html}{mode_badge}</div><div class=\"actions\"><span class=\"{open_cls}\">{open_label}</span><span class=\"pill\">{}</span>{launch_form}</div></div>",
+            "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong>{}</strong>{repo_html}{mode_badge}</div></div><div class=\"actions\"><span class=\"{open_cls}\">{open_label}</span><span class=\"pill\">{}</span>{launch_form}</div></div>",
             escape_html(name),
             escape_html(&progress_txt),
         ));
     }
 
     format!(
-        "<section class=\"card\"><div class=\"row\"><div class=\"mono\" style=\"font-weight:700\">CAIRN PROJECTS ({project_count})</div><div class=\"actions\">{sync_all_form}</div></div>{projects_html}</section>"
+        "<section class=\"card\"><div class=\"row\"><div class=\"card-title\">CAIRN PROJECTS ({project_count})</div><div class=\"actions\">{sync_all_form}</div></div>{projects_html}</section>"
     )
 }
 
@@ -1212,7 +1268,7 @@ pub fn render_cairn_section(cairn_json: Option<&Value>) -> String {
 #[must_use]
 pub fn render_merge_queue_section(merge_train_json: Option<&Value>) -> String {
     let Some(mt) = merge_train_json.and_then(Value::as_object) else {
-        return "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">MERGE QUEUE</div><div class=\"muted\">Merge train status unavailable.</div></section>".to_owned();
+        return "<section class=\"card\"><div class=\"card-title\">MERGE QUEUE</div><div class=\"muted\">Merge train status unavailable.</div></section>".to_owned();
     };
 
     let repository = mt
@@ -1329,19 +1385,19 @@ pub fn render_merge_queue_section(merge_train_json: Option<&Value>) -> String {
 
     let pause_resume_form = if paused {
         format!(
-            "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"merge_train_resume\"><button class=\"btn\" type=\"submit\">Resume Queue</button></form>"
+            "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_resume\"><button class=\"btn\" type=\"submit\">Resume Queue</button></form>"
         )
     } else {
         format!(
-            "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"merge_train_pause\"><input type=\"text\" name=\"reason\" placeholder=\"pause reason\" style=\"padding:4px 6px;font:12px var(--mono)\"><button class=\"btn\" type=\"submit\">Pause Queue</button></form>"
+            "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_pause\"><input type=\"text\" name=\"reason\" placeholder=\"pause reason\" class=\"field\"><button class=\"btn\" type=\"submit\">Pause Queue</button></form>"
         )
     };
     let flush_form = format!(
-        "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"merge_train_flush\"><button class=\"btn\" type=\"submit\">Flush Batch</button></form>"
+        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_flush\"><button class=\"btn\" type=\"submit\">Flush Batch</button></form>"
     );
 
     let mut body = format!(
-        "<div class=\"row\"><div><strong class=\"mono\">{} -&gt; {} @ {}</strong> {status_badge} {grouping_badge}{phase_badges}{paused_note}</div><div class=\"actions\">{pause_resume_form}{flush_form}</div></div>",
+        "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong class=\"mono\">{} -&gt; {} @ {}</strong>{status_badge}{grouping_badge}{phase_badges}</div>{paused_note}</div><div class=\"actions\">{pause_resume_form}{flush_form}</div></div>",
         escape_html(repository),
         escape_html(target_branch),
         escape_html(&base_sha),
@@ -1359,9 +1415,7 @@ pub fn render_merge_queue_section(merge_train_json: Option<&Value>) -> String {
     body.push_str(&render_merge_queue_table(mt, active_batch, barrier_pr));
     body.push_str(&render_merge_queue_events(mt));
 
-    format!(
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">MERGE QUEUE</div>{body}</section>"
-    )
+    format!("<section class=\"card\"><div class=\"card-title\">MERGE QUEUE</div>{body}</section>")
 }
 
 fn truncate_sha(sha: &str) -> String {
@@ -1471,7 +1525,7 @@ fn render_merge_queue_preview(preview: &serde_json::Map<String, Value>) -> Strin
     };
 
     format!(
-        "<div class=\"row\"><div><span class=\"mono\" style=\"font-weight:700\">NEXT BATCH PREVIEW</span> <span class=\"mono\">planned: {planned_txt}</span>{barrier_badge}{skipped_html}</div><div class=\"actions\">{readiness_badge}</div></div>"
+        "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><span class=\"card-title\">NEXT BATCH PREVIEW</span><span class=\"mono\">planned: {planned_txt}</span>{barrier_badge}</div>{skipped_html}</div><div class=\"actions\">{readiness_badge}</div></div>"
     )
 }
 
@@ -1556,13 +1610,13 @@ fn render_merge_queue_table(
             );
             let dequeue_form = if pr > 0 {
                 format!(
-                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\"><button class=\"btn\" type=\"submit\">Dequeue</button></form>"
+                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\"><button class=\"btn\" type=\"submit\">Dequeue</button></form>"
                 )
             } else {
                 String::new()
             };
             rows_html.push_str(&format!(
-                "<tr><td>{state_badge}</td><td>-</td><td><strong>#{pr}</strong></td><td>{}</td><td>{skips}</td><td>{paths}</td><td><div class=\"actions\">{dequeue_form}</div></td></tr>",
+                "<tr><td class=\"col-nowrap\">{state_badge}</td><td class=\"col-nowrap\">-</td><td class=\"col-nowrap\"><strong>#{pr}</strong></td><td>{}</td><td class=\"col-nowrap\">{skips}</td><td>{paths}</td><td><div class=\"actions\">{dequeue_form}</div></td></tr>",
                 escape_html(author),
             ));
         }
@@ -1599,21 +1653,21 @@ fn render_merge_queue_table(
             };
             let move_top_form = if pr > 0 && pos > 1 {
                 format!(
-                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"merge_train_move_top\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\"><button class=\"btn\" type=\"submit\">Move Top</button></form>"
+                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_move_top\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\"><button class=\"btn\" type=\"submit\">Move Top</button></form>"
                 )
             } else {
                 String::new()
             };
             let dequeue_form = if pr > 0 {
                 format!(
-                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\"><button class=\"btn\" type=\"submit\">Dequeue</button></form>"
+                    "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"merge_train_dequeue\"><input type=\"hidden\" name=\"pr_number\" value=\"{pr}\"><button class=\"btn\" type=\"submit\">Dequeue</button></form>"
                 )
             } else {
                 String::new()
             };
             displayed += 1;
             rows_html.push_str(&format!(
-                "<tr><td>{state_badge}</td><td>{pos}</td><td><strong>#{pr}</strong></td><td>{}</td><td>{skips_html}</td><td>{paths}</td><td><div class=\"actions\">{move_top_form}{dequeue_form}</div></td></tr>",
+                "<tr><td class=\"col-nowrap\">{state_badge}</td><td class=\"col-nowrap\">{pos}</td><td class=\"col-nowrap\"><strong>#{pr}</strong></td><td>{}</td><td class=\"col-nowrap\">{skips_html}</td><td>{paths}</td><td><div class=\"actions\">{move_top_form}{dequeue_form}</div></td></tr>",
                 escape_html(author),
             ));
         }
@@ -1623,7 +1677,7 @@ fn render_merge_queue_table(
         "<div class=\"muted\">Merge queue is empty.</div>".to_owned()
     } else {
         format!(
-            "<table class=\"tbl\"><thead><tr><th>State</th><th>Pos</th><th>PR</th><th>Author</th><th>Skips</th><th>Paths</th><th>Actions</th></tr></thead><tbody>{rows_html}</tbody></table>"
+            "<div class=\"tbl-wrap\"><table class=\"tbl\"><thead><tr><th>State</th><th>Pos</th><th>PR</th><th>Author</th><th>Skips</th><th>Paths</th><th>Actions</th></tr></thead><tbody>{rows_html}</tbody></table></div>"
         )
     }
 }
@@ -1691,12 +1745,12 @@ fn render_merge_queue_events(mt: &serde_json::Map<String, Value>) -> String {
             })
             .unwrap_or_default();
         rows.push_str(&format!(
-            "<div class=\"muted mono\"><span class=\"{cls}\">{}</span>{prs}{actor}{details}{conflicts}</div>",
+            "<div class=\"muted mono event-item\"><span class=\"{cls}\">{}</span><span>{prs}{actor}{details}{conflicts}</span></div>",
             escape_html(kind),
         ));
     }
     format!(
-        "<div class=\"row\"><div style=\"width:100%\"><div class=\"mono\" style=\"font-weight:700;margin-bottom:4px\">RECENT EVENTS (LAST {})</div>{rows}</div></div>",
+        "<div class=\"row\"><div class=\"row-full\"><div class=\"sub-title\">RECENT EVENTS (LAST {})</div><div class=\"event-list\">{rows}</div></div></div>",
         events.len().min(MAX_DISPLAYED_MERGE_QUEUE_EVENTS),
     )
 }
@@ -1964,12 +2018,12 @@ fn render_finalizers_section(finalizers_json: Option<&Value>) -> String {
                 .map(|first_key| {
                     let ek = escape_html(first_key);
                     format!(
-                        "<form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:inline\"><input type=\"hidden\" name=\"action\" value=\"finalizer_force_clear\"><input type=\"hidden\" name=\"attempt\" value=\"{escaped_attempt}\"><input type=\"hidden\" name=\"key\" value=\"{ek}\"><input type=\"text\" name=\"reason\" placeholder=\"operator reason\" style=\"padding:4px 6px;font:12px var(--mono)\" required><button class=\"btn\" type=\"submit\">Force Clear {ek}</button></form>"
+                        "<form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"inline-form\"><input type=\"hidden\" name=\"action\" value=\"finalizer_force_clear\"><input type=\"hidden\" name=\"attempt\" value=\"{escaped_attempt}\"><input type=\"hidden\" name=\"key\" value=\"{ek}\"><input type=\"text\" name=\"reason\" placeholder=\"operator reason\" class=\"field\" required><button class=\"btn\" type=\"submit\">Force Clear {ek}</button></form>"
                     )
                 })
                 .unwrap_or_default();
             finalizers_html.push_str(&format!(
-                "<div class=\"row\"><div><strong class=\"mono\">{escaped_attempt}</strong> <span class=\"{phase_cls}\">{}</span><div class=\"muted mono\">pending: {}{err_note}</div></div><div class=\"actions\">{force_form}</div></div>",
+                "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong class=\"mono\">{escaped_attempt}</strong><span class=\"{phase_cls}\">{}</span></div><div class=\"muted mono\">pending: {}{err_note}</div></div><div class=\"actions\">{force_form}</div></div>",
                 escape_html(phase),
                 escape_html(&pending_keys.join(", ")),
             ));
@@ -1980,7 +2034,7 @@ fn render_finalizers_section(finalizers_json: Option<&Value>) -> String {
             .push_str("<div class=\"muted\">No pending or stuck lifecycle finalizers.</div>");
     }
     format!(
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIFECYCLE FINALIZERS ({active_finalizer_count} ACTIVE)</div>{finalizers_html}</section>"
+        "<section class=\"card\"><div class=\"card-title\">LIFECYCLE FINALIZERS ({active_finalizer_count} ACTIVE)</div>{finalizers_html}</section>"
     )
 }
 
@@ -2005,7 +2059,7 @@ fn render_claims_section(claims: Option<&[Value]>) -> String {
             let fence = c.get("fence").and_then(Value::as_u64).unwrap_or(0);
             let purpose = c.get("purpose").and_then(Value::as_str).unwrap_or("");
             claims_html.push_str(&format!(
-                "<div class=\"row\"><div><strong>{}</strong> <span class=\"muted mono\">{}@{} · fence {}</span><div class=\"muted\">{}</div></div></div>",
+                "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong class=\"mono\">{}</strong><span class=\"muted mono\">{}@{} · fence {}</span></div><div class=\"muted\">{}</div></div></div>",
                 escape_html(repo),
                 escape_html(tool),
                 escape_html(host),
@@ -2018,7 +2072,7 @@ fn render_claims_section(claims: Option<&[Value]>) -> String {
         claims_html.push_str("<div class=\"muted\">No active claims reported.</div>");
     }
     format!(
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">ACTIVE FLEET CLAIMS ({claim_count})</div>{claims_html}</section>"
+        "<section class=\"card\"><div class=\"card-title\">ACTIVE FLEET CLAIMS ({claim_count})</div>{claims_html}</section>"
     )
 }
 
@@ -2027,16 +2081,16 @@ fn render_egglog_section(egglog_result: Option<&str>) -> String {
         .map(|res| format!("<pre class=\"proof-out\">{}</pre>", escape_html(res)))
         .unwrap_or_default();
     format!(
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">EGGLOG FORMAL PROOF RUNNER (WORKFLOW EQUIVALENCE &amp; 4-VERSION MERGE)</div><form method=\"post\" action=\"{ACTION_ROUTE}\" style=\"display:flex;flex-direction:column;gap:8px\"><input type=\"hidden\" name=\"action\" value=\"egglog_verify\"><textarea class=\"proof-in\" name=\"payload\">{}</textarea><div><button class=\"btn\" type=\"submit\">Run Formal Proof</button></div></form>{egglog_output_html}</section>",
+        "<section class=\"card\"><div class=\"card-title\">EGGLOG FORMAL PROOF RUNNER (WORKFLOW EQUIVALENCE &amp; 4-VERSION MERGE)</div><form method=\"post\" action=\"{ACTION_ROUTE}\" class=\"proof-form\"><input type=\"hidden\" name=\"action\" value=\"egglog_verify\"><textarea class=\"proof-in\" name=\"payload\">{}</textarea><div><button class=\"btn\" type=\"submit\">Run Formal Proof</button></div></form>{egglog_output_html}</section>",
         escape_html(DEFAULT_EGGLOG_SAMPLE),
     )
 }
 
 fn render_apis_section(egglog_enabled: bool) -> String {
     if egglog_enabled {
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIVE CONTROL &amp; FORMAL VERIFICATION APIS</div><div class=\"muted mono\">POST /cockpit/action (pause/drain/pause/finalizer/merge-train/egglog) · POST /api/verify/egglog · GET /api/fleet/merge-train/status · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
+        "<section class=\"card\"><div class=\"card-title\">LIVE CONTROL &amp; FORMAL VERIFICATION APIS</div><div class=\"muted mono\">POST /cockpit/action (pause/drain/dispatch/finalizer/merge-train/cairn/slurm/egglog) · POST /api/verify/egglog · GET /api/fleet/merge-train/status · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
     } else {
-        "<section class=\"card\"><div class=\"mono\" style=\"font-weight:700\">LIVE CONTROL APIS</div><div class=\"muted mono\">POST /cockpit/action (pause/drain/pause/finalizer/merge-train) · GET /api/fleet/merge-train/status · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
+        "<section class=\"card\"><div class=\"card-title\">LIVE CONTROL APIS</div><div class=\"muted mono\">POST /cockpit/action (pause/drain/dispatch/finalizer/merge-train/cairn/slurm) · GET /api/fleet/merge-train/status · GET /api/fleet/watch?since=0 · GET /api/fleet/machines/drift · POST /api/cockpit/evaluate</div></section>".to_owned()
     }
 }
 
@@ -3166,5 +3220,81 @@ mod tests {
 
         // Egglog remains off by default when rendering the full cockpit page.
         assert!(!CockpitModules::default_enabled().is_enabled(CockpitModule::Egglog));
+    }
+
+    #[test]
+    fn cockpit_html_is_strict_csp_compliant_with_external_css_favicon_and_clean_vocabulary() {
+        let all_modules = CockpitModules::default_enabled().with_egglog(true);
+        let machines = serde_json::json!({
+            "machines": [{
+                "machine": "aspen3",
+                "health": "available",
+                "draining": false,
+                "pause": { "Paused": { "reason": "deploy" } }
+            }]
+        });
+        let slurm = serde_json::json!({
+            "configured": true,
+            "enabled": true,
+            "cluster": "onix",
+            "partitions": [{ "name": "batch", "state": "UP", "nodes_total": 2 }],
+            "jobs": [{ "external_ref": "1", "name": "job", "partition": "batch", "state": "RUNNING" }]
+        });
+        let merge_train = serde_json::json!({
+            "repository": "onixresearch/kiln",
+            "target_branch": "dev",
+            "paused": false,
+            "queue": [{ "position": 1, "entry": { "pr_number": 42, "author": "alice", "touched_paths": ["a/b.rs"] } }],
+            "recent_events": [{ "kind": "batch_planned", "pr_numbers": [42] }]
+        });
+        let finalizers = serde_json::json!({
+            "att-1": { "phase": { "phase": "finalizer_stuck" }, "pending": ["worktree_pruned"] }
+        });
+        let page = render_html_with_modules(
+            "kiln-desktop",
+            Some(&machines),
+            None,
+            None,
+            None,
+            Some(&finalizers),
+            Some(&slurm),
+            None,
+            Some(&merge_train),
+            10,
+            1,
+            Some("test notice"),
+            Some("{\"verdict\":\"Verified\"}"),
+            &all_modules,
+        );
+        assert_eq!(page.status, 200);
+        let csp = page
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(csp.contains("style-src 'self'"), "{csp}");
+        assert!(csp.contains("script-src 'none'"), "{csp}");
+        assert!(csp.contains("form-action 'self'"), "{csp}");
+
+        let html = String::from_utf8(page.body).unwrap_or_default();
+        // Zero inline <style> tags or style="..." attributes blocked by style-src 'self'.
+        assert!(!html.contains("<style"), "inline <style> violates CSP");
+        assert!(!html.contains("style=\""), "inline style attr violates CSP");
+        assert!(!html.contains("<script"), "inline <script> violates CSP");
+        // External stylesheets & favicon declared.
+        assert!(html.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">"));
+        assert!(html.contains("<link rel=\"stylesheet\" href=\"/identity.css\">"));
+        assert!(html.contains("<link rel=\"stylesheet\" href=\"/cockpit.css\">"));
+        // Responsive table wrappers present for horizontal overflow safety.
+        assert!(html.contains("<div class=\"tbl-wrap\"><table class=\"tbl\">"));
+        // Zero stale cordon/uncordon or duplicated pause/drain/pause vocabulary.
+        let lower = html.to_ascii_lowercase();
+        assert!(!lower.contains("cordon"), "stale cordon vocabulary in HTML");
+        assert!(
+            !lower.contains("pause/drain/pause"),
+            "duplicated pause verb in APIs section"
+        );
+        assert!(html.contains("pause/drain/dispatch/finalizer/merge-train/cairn/slurm/egglog"));
     }
 }
