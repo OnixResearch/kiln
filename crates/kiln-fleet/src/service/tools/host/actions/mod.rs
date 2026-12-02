@@ -10,6 +10,7 @@ pub(super) enum ClaimTrackEffect {
     None,
     Claim { lease_minutes: Option<u64> },
     Renew { claim_id: String, used_fence: u64 },
+    Touch { claim_id: String, used_fence: u64 },
     Release { claim_id: String },
     RenewSession,
 }
@@ -47,6 +48,7 @@ pub(super) fn resolve_request(
         "kiln_decisions" => Ok(json_get("/v1/decisions".to_owned())),
         "kiln_claim" => self::leases::build_acquire(arguments, holder_tool),
         "kiln_renew" => self::leases::build_renew(arguments, tracker),
+        "kiln_touched" => self::leases::build_touched(arguments, tracker),
         "kiln_release" => self::leases::build_release(arguments, tracker),
         "kiln_renew_session" => self::leases::build_batch_renew(arguments),
         "kiln_handoff" => self::leases::build_handoff(arguments),

@@ -139,6 +139,10 @@ impl super::McpServer {
             super::super::actions::ClaimTrackEffect::Renew {
                 claim_id,
                 used_fence,
+            }
+            | super::super::actions::ClaimTrackEffect::Touch {
+                claim_id,
+                used_fence,
             } => {
                 self.apply_manual_renew(&claim_id, used_fence, meta, value);
             }
@@ -159,8 +163,9 @@ impl super::McpServer {
         meta: CallOutcomeMeta,
         value: &serde_json::Value,
     ) {
-        if meta.status != 201
-            || value.get("outcome").and_then(serde_json::Value::as_str) != Some("granted")
+        let outcome = value.get("outcome").and_then(serde_json::Value::as_str);
+        if !(200..300).contains(&meta.status)
+            || !matches!(outcome, Some("granted" | "widened" | "existing"))
         {
             return;
         }

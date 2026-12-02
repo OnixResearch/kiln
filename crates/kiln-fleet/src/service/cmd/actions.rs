@@ -2,28 +2,12 @@
 
 pub(super) fn handle_claims(command: &str, rest: &[String]) -> Result<i32, super::args::Usage> {
     match command {
-        "claim" => handle_claim_create(rest),
+        "claim" => super::guard::claims::handle_claim(rest),
         "renew" => handle_claim_renew(rest),
         "renew-session" => handle_claim_renew_session(rest),
-        "release" => handle_claim_release(rest),
+        "release" => super::guard::handle_release(rest),
         other => Err(super::args::Usage(format!("unknown command {other}"))),
     }
-}
-
-fn handle_claim_create(rest: &[String]) -> Result<i32, super::args::Usage> {
-    let parsed = super::args::flags(
-        rest,
-        &["--scope", "--tool", "--session", "--purpose"],
-        &["--lease-minutes", "--server"],
-    )?;
-    let mut body = serde_json::json!({
-        "scope": super::args::required(&parsed, "--scope")?,
-        "tool": super::args::required(&parsed, "--tool")?,
-        "session": super::args::required(&parsed, "--session")?,
-        "purpose": super::args::required(&parsed, "--purpose")?,
-    });
-    super::args::insert_number(&mut body, &parsed, "--lease-minutes", "lease_minutes")?;
-    super::transport::call(&parsed, "POST", "/v1/claims".to_owned(), Some(body))
 }
 
 fn handle_claim_renew(rest: &[String]) -> Result<i32, super::args::Usage> {
@@ -58,19 +42,6 @@ fn handle_claim_renew_session(rest: &[String]) -> Result<i32, super::args::Usage
         "/v1/claims/renew-session".to_owned(),
         Some(body),
     )
-}
-
-fn handle_claim_release(rest: &[String]) -> Result<i32, super::args::Usage> {
-    let parsed = super::args::flags(rest, &["--claim", "--fence"], &["--note", "--server"])?;
-    let mut body = serde_json::json!({ "fence": super::args::number(&parsed, "--fence")? });
-    if let (Some(note), Some(object)) = (parsed.get("--note"), body.as_object_mut()) {
-        object.insert("note".into(), serde_json::json!(note));
-    }
-    let path = format!(
-        "/v1/claims/{}/release",
-        super::args::identity(&parsed, "--claim")?
-    );
-    super::transport::call(&parsed, "POST", path, Some(body))
 }
 
 pub(super) fn handle_queries_and_machines(

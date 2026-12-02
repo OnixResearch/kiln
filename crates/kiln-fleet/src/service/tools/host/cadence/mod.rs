@@ -107,14 +107,27 @@ impl ClaimTracker {
         let mut seen_fences = std::collections::BTreeSet::new();
         seen_fences.insert(reg.fence);
         if let Ok(mut guard) = self.claims.lock() {
-            guard.insert(
-                reg.claim_id,
-                TrackedClaim {
-                    schedule,
-                    lease_minutes: reg.lease_minutes,
-                    seen_fences,
-                },
-            );
+            if let Some(existing) = guard.get_mut(&reg.claim_id) {
+                existing.seen_fences.insert(reg.fence);
+                if reg.lease_minutes.is_some() {
+                    existing.lease_minutes = reg.lease_minutes;
+                }
+                existing.schedule.record_renewed(
+                    reg.started_ms,
+                    reg.finished_ms,
+                    reg.fence,
+                    reg.expires_ms,
+                );
+            } else {
+                guard.insert(
+                    reg.claim_id,
+                    TrackedClaim {
+                        schedule,
+                        lease_minutes: reg.lease_minutes,
+                        seen_fences,
+                    },
+                );
+            }
         }
         self.ensure_heartbeat_started(client);
     }

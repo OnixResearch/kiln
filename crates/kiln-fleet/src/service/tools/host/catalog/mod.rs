@@ -5,6 +5,11 @@ mod group;
 mod leases;
 mod remedy;
 
+#[cfg(test)]
+pub(super) fn touched_entry() -> serde_json::Value {
+    self::leases::touched_entry()
+}
+
 pub(super) fn all_entries() -> serde_json::Value {
     let mut list = Vec::with_capacity(kiln_fleet_core::routes::FleetRpcId::COUNT);
     list.extend(self::leases::entries());

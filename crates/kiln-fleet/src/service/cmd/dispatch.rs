@@ -27,6 +27,8 @@ fn route_command(command: &str, rest: &[String]) -> Result<i32, super::args::Usa
         "claim" | "renew" | "renew-session" | "release" => {
             super::actions::handle_claims(command, rest)
         }
+        "guard" => super::guard::hook::handle(rest),
+        "touched" => super::guard::touched::handle(rest),
         "claims" | "work" | "attempts" | "decisions" | "snapshot" | "finalizers" => {
             super::args::flags(rest, &[], &["--server"]).and_then(|parsed| {
                 super::transport::call(&parsed, "GET", format!("/v1/{command}"), None)

@@ -5,6 +5,7 @@ mod actions;
 mod args;
 mod decode;
 mod dispatch;
+mod guard;
 mod host;
 mod live;
 mod swarm;
@@ -22,11 +23,14 @@ pub const USAGE: &str = "usage:
   kiln-fleet check-config --config FILE [--inventory FILE] [--enrollment FILE] [--skip-path-existence]
   kiln-fleet mcp [--server URL] [--tool NAME]
   kiln-fleet acp [--server URL] [--mode fleet-ops|cairn-dag|swarm|read-only] [--require-permission]
-  kiln-fleet claim --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N]
+  kiln-fleet claim [--scope '<target> <path>']... [--file PATH]... [--files CSV] [--repo OWNER/REPO] [--from-diff] [--from-cairn CHANGE] [--pin UNIT]... [--force-whole] [--reason TEXT] [--wait-secs 1..300] --tool T --session S --purpose TEXT [--lease-minutes N]
+  kiln-fleet guard FILE [--session S] [--tool T] [--repo OWNER/REPO] [--purpose TEXT] [--server URL]
+  kiln-fleet touched [--session S] [--claim ID] [--fence N] [--repo OWNER/REPO] [--files CSV] [--pin UNIT]... [--debounce-secs N] [--server URL]
   kiln-fleet hold --scope '<target> <path>' --tool T --session S --purpose TEXT [--lease-minutes N] [--server URL] -- <command> [args...]
   kiln-fleet renew --claim ID --fence N [--lease-minutes N]
   kiln-fleet renew-session --session S [--tool T] [--lease-minutes N] [--server URL]
-  kiln-fleet release --claim ID --fence N [--note TEXT]
+  kiln-fleet release --claim ID --fence N [--note TEXT] [--server URL]
+  kiln-fleet release --session S [--tool T] [--note TEXT] [--server URL]
   kiln-fleet claims | work | attempts | decisions | snapshot | drift | budgets | finalizers | reconcile-plan | tokens | approvals
   kiln-fleet id-token --audience AUD --repo OWNER/REPO --rev REV --branch BRANCH --candidate ID [--format oidc_jwt|ucan] [--ttl SECS] [--actor NAME] [--fence N] [--attempt ID] [--pr] [--cap WITH=CAN]... [--server URL]
   kiln-fleet token-create --label LABEL --owner OWNER [--role admin|repo_writer|pr_author|read_only] [--repo PATTERN]... [--ttl-secs SECS] [--server URL]
