@@ -32,6 +32,8 @@ impl crate::gateway::core::Service {
                 now_ms,
             )
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+        let claim_summary =
+            self.verify_and_release_handoff_claims(implementer, &attempt, &handoff_commit, now_ms);
         self.mirror_handoff_event(
             implementer,
             &state,
@@ -45,12 +47,23 @@ impl crate::gateway::core::Service {
                 "fence": body.fence,
                 "session": observed.identity,
                 "machine": machine,
+                "released_claims": claim_summary.released_claims,
+                "after_fence": claim_summary.after_fence,
             }),
         );
-        Ok(crate::http::Response::new(
-            202,
-            serde_json::json!({ "session": observed }),
-        ))
+        let mut reply = serde_json::json!({ "session": observed });
+        if let Some(obj) = reply.as_object_mut() {
+            if let Some(after_fence) = claim_summary.after_fence {
+                obj.insert("after_fence".to_owned(), serde_json::json!(after_fence));
+            }
+            if claim_summary.released_claims > 0 {
+                obj.insert(
+                    "released_claims".to_owned(),
+                    serde_json::json!(claim_summary.released_claims),
+                );
+            }
+        }
+        Ok(crate::http::Response::new(202, reply))
     }
 
     pub(in crate::gateway) fn cancel(

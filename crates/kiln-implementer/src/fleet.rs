@@ -860,9 +860,16 @@ impl Implementer {
     ) -> Result<(ClaimOutcome, Vec<ClaimEffect>), String> {
         self.with_fleet_ledgers_tx(Access::Write, |transaction, ledgers, fleet| {
             // Enforce Fleet Disruption Budgets on whole-machine (`<host> system`) claims.
-            if let ClaimCommand::Acquire { ref scope, .. } = command
-                && scope.is_whole_machine()
-            {
+            let whole_machine = match command {
+                ClaimCommand::Acquire { ref scope, .. } => {
+                    Some(scope).filter(|scope| scope.is_whole_machine())
+                }
+                ClaimCommand::AcquireSet { ref scopes, .. } => {
+                    scopes.iter().find(|scope| scope.is_whole_machine())
+                }
+                _ => None,
+            };
+            if let Some(scope) = whole_machine {
                 let host = scope.target_text();
                 let mut unavailable = unavailable_hosts(fleet, now_ms);
                 // Re-claiming a host already paused/unavailable is idempotent;
@@ -2637,7 +2644,8 @@ fn record_claim_watch_outcome(
         )),
         ClaimOutcome::Renewed(claim)
         | ClaimOutcome::Widened(claim)
-        | ClaimOutcome::Narrowed(claim) => Some((
+        | ClaimOutcome::Narrowed(claim)
+        | ClaimOutcome::Touched(claim) => Some((
             WatchEventKind::Modified,
             claim.identity.as_str().to_owned(),
             serde_json::to_string(claim).ok(),

@@ -157,6 +157,24 @@ fn claim_scope(
     arguments: &serde_json::Value,
     resolve_fence: super::super::ClaimFenceResolver<'_>,
 ) -> Result<Option<super::super::DispatchRoute>, String> {
+    if name == "kiln_claim_units" {
+        let mut query = Vec::with_capacity(1);
+        if let Some(repo) = super::super::check::opt_str(arguments, "repo")
+            .or_else(|| super::super::check::opt_str(arguments, "repository"))
+        {
+            query.push(("repo", repo.to_owned()));
+        } else {
+            return Err("kiln_claim_units requires repo or repository".to_owned());
+        }
+        return super::json_get(super::super::check::append_query(
+            "/v1/claims/units",
+            &query,
+        ));
+    }
+    if name == "kiln_release_session" {
+        super::super::check::require_str(arguments, name, "session")?;
+        return super::json_post("/v1/claims/release-session".to_owned(), arguments.clone());
+    }
     let suffix = match name {
         "kiln_claim_widen" => "widen",
         "kiln_claim_narrow" => "narrow",

@@ -10,7 +10,7 @@ fn registry_has_exact_bidirectional_parity_with_authority_entry_points()
         kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY.len(),
         kiln_fleet_core::routes::FleetRpcId::COUNT
     );
-    assert_eq!(kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY.len(), 117);
+    assert_eq!(kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY.len(), 120);
     let authority = crate::fixture::authority_fleet_map();
     assert_eq!(
         authority.len(),

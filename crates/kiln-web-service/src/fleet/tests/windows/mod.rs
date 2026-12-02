@@ -142,11 +142,11 @@ fn control_plane_proxy_routes_allow_valid_and_reject_malformed() {
 #[test]
 // r[verify kiln.fleet.rpc_registry.proxy_parity]
 fn upstream_path_delegates_to_rpc_registry_with_exact_parity() -> Result<(), String> {
-    assert_eq!(kiln_core::fleet::routes::FleetRpcId::COUNT, 117);
-    assert_eq!(kiln_core::fleet::routes::FLEET_RPC_SPECS.len(), 117);
+    assert_eq!(kiln_core::fleet::routes::FleetRpcId::COUNT, 120);
+    assert_eq!(kiln_core::fleet::routes::FLEET_RPC_SPECS.len(), 120);
     assert_eq!(
         kiln_core::fleet::rpc_registry::FLEET_RPC_REGISTRY.len(),
-        117
+        120
     );
     for spec in kiln_core::fleet::rpc_registry::FLEET_RPC_REGISTRY {
         verify_registry_spec_parity(spec)?;

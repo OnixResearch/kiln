@@ -7,6 +7,8 @@ const CLAIM_EXPIRY_HORIZON_MINUTES: u64 = 15;
 struct MetricsCounts {
     version: u64,
     claims: usize,
+    claims_whole_open: u64,
+    claim_waiters: u64,
     expiring: usize,
     ready: u32,
     blocked: usize,
@@ -54,6 +56,8 @@ impl crate::gateway::core::Service {
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?
             .len();
         let claims = state.claims.live(now_ms).count();
+        let claims_whole_open = state.claims.whole_open_count(now_ms);
+        let claim_waiters = state.claims.waiter_count();
         let horizon = now_ms
             .saturating_add(CLAIM_EXPIRY_HORIZON_MINUTES * crate::gateway::core::MS_PER_MINUTE);
         let expiring = state
@@ -87,6 +91,8 @@ impl crate::gateway::core::Service {
         Ok(MetricsCounts {
             version,
             claims,
+            claims_whole_open,
+            claim_waiters,
             expiring,
             ready,
             blocked,
@@ -124,6 +130,16 @@ fn format_metrics_text(counts: &MetricsCounts) -> Result<String, std::fmt::Error
         text,
         "# HELP kiln_fleet_claims Live claims.\n# TYPE kiln_fleet_claims gauge\nkiln_fleet_claims {}",
         counts.claims
+    )?;
+    writeln!(
+        text,
+        "# HELP kiln_fleet_claims_whole_open Live whole-repository (.) claims currently open.\n# TYPE kiln_fleet_claims_whole_open gauge\nkiln_fleet_claims_whole_open {}",
+        counts.claims_whole_open
+    )?;
+    writeln!(
+        text,
+        "# HELP kiln_fleet_claim_waiters Queued waiters waiting on live claims.\n# TYPE kiln_fleet_claim_waiters gauge\nkiln_fleet_claim_waiters {}",
+        counts.claim_waiters
     )?;
     writeln!(
         text,

@@ -2,7 +2,7 @@ use kiln_core::fleet::{
     AgentStatus, AttemptViewState, ClaimCommand, ClaimConflict, ClaimEffect, ClaimOutcome,
     ClaimState, DEFAULT_CLAIM_LEASE_MS, DEFAULT_NUDGE_AFTER_MS, DEFAULT_RENEW_BEFORE_MS,
     FleetAgent, FleetEffect, FleetPolicy, ForeignClaim, MirrorStatus, Observation, Placement,
-    SessionState, SessionWorkspace, parse_scope, parse_scope_text,
+    SessionState, SessionWorkspace, default_lease_for, parse_scope, parse_scope_text,
 };
 use kiln_core::implementation::{
     AcceptanceObligation, DEFAULT_LEASE_MS, DISPATCH_PLAN_SCHEMA, DispatchControls,
@@ -92,15 +92,17 @@ fn claimed(
 }
 
 fn acquire(scope: &str, session: &str) -> Result<ClaimCommand, String> {
+    let parsed = core(parse_scope_text(scope))?;
+    let lease_ms = default_lease_for(&parsed);
     Ok(ClaimCommand::Acquire {
-        scope: core(parse_scope_text(scope))?,
+        scope: parsed,
         holder: FleetAgent {
             tool: "omp".to_string(),
             host: "aspen3".to_string(),
             session: session.to_string(),
         },
         purpose: "fleet store test".to_string(),
-        lease_ms: DEFAULT_CLAIM_LEASE_MS,
+        lease_ms,
         attempt: None,
     })
 }

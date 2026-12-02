@@ -195,6 +195,7 @@ impl crate::gateway::core::Service {
             Some("release") => self.release(machine, id, body, now_ms),
             Some("widen") => self.widen(machine, id, body, now_ms),
             Some("narrow") => self.narrow(machine, id, body, now_ms),
+            Some("touched") => self.touch_claim(machine, id, body, now_ms),
             Some(_) | None => Err(crate::gateway::core::err_reply(
                 404,
                 "fleet_route",

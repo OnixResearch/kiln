@@ -6,6 +6,17 @@ mod args;
 mod decode;
 mod dispatch;
 mod guard;
+
+/// Parse a `.cairn/claim-units.ncl` source document into a core manifest.
+pub(crate) fn parse_claim_unit_manifest(source: &str) -> kiln_fleet_core::ClaimUnitManifest {
+    let parsed = self::guard::units::parse_nickel_manifest(source);
+    kiln_fleet_core::ClaimUnitManifest {
+        schema_version: kiln_fleet_core::CLAIM_UNIT_SCHEMA_VERSION,
+        units: parsed.units,
+        generated: parsed.generated,
+        shared_append: parsed.shared_append,
+    }
+}
 mod host;
 mod live;
 mod swarm;

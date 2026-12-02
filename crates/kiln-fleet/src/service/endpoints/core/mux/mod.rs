@@ -157,10 +157,17 @@ impl crate::gateway::core::Service {
             ("POST", ["finalizers", id, "confirm" | "force-clear"]) => {
                 self.d_finalizer_post(&segments, id, m, b, t)
             }
+            ("GET", ["claims", "units"]) => self.claim_units(q),
             ("POST", ["claims", "renew-session"]) => self.renew_session_claims(m, b, t),
-            ("POST", ["claims", id, "renew" | "release" | "widen" | "narrow"]) => {
-                self.d_claim_post(&segments, id, m, b, t)
-            }
+            ("POST", ["claims", "release-session"]) => self.release_session_claims(m, b, t),
+            (
+                "POST",
+                [
+                    "claims",
+                    id,
+                    "renew" | "release" | "widen" | "narrow" | "touched",
+                ],
+            ) => self.d_claim_post(&segments, id, m, b, t),
             ("POST", ["work", "admit"]) => self.admit_work(c.principal, b, t),
             (
                 "POST",

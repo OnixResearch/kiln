@@ -118,6 +118,10 @@ pub(in crate::gateway) fn claim_response(
             200,
             serde_json::json!({ "outcome": "narrowed", "claim": claim }),
         ),
+        kiln_fleet_core::ClaimOutcome::Touched(claim) => crate::http::Response::new(
+            200,
+            serde_json::json!({ "outcome": "touched", "claim": claim }),
+        ),
         kiln_fleet_core::ClaimOutcome::Conflict(conflict) => crate::http::Response::new(
             409,
             serde_json::json!({

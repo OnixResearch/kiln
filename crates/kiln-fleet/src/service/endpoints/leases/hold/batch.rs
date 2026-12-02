@@ -126,7 +126,11 @@ impl crate::gateway::core::Service {
             &self.config.machine,
             &[],
         ) {
-            Ok((kiln_fleet_core::ClaimOutcome::Renewed(claim), _)) => {
+            Ok((
+                kiln_fleet_core::ClaimOutcome::Renewed(claim)
+                | kiln_fleet_core::ClaimOutcome::Narrowed(claim),
+                _,
+            )) => {
                 self.mirror_renewed_claim(&claim, previous_expires_ms, implementer);
                 kiln_fleet_core::wire_types::HexIdentity::parse(claim.identity.as_str())
                     .map(

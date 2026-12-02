@@ -134,6 +134,12 @@ fn make_test_claim(
         attempt: None,
         claim_mirror: kiln_fleet_core::MirrorStatus::Pending,
         release_mirror: kiln_fleet_core::MirrorStatus::Pending,
+        extra_scopes: Vec::new(),
+        touched: Vec::new(),
+        pinned: Vec::new(),
+        carved_units: Vec::new(),
+        renew_count: 0,
+        whole_reason: None,
     })
 }
 

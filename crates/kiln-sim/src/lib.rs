@@ -181,6 +181,12 @@ mod tests {
                 attempt: None,
                 claim_mirror: MirrorStatus::Pending,
                 release_mirror: MirrorStatus::Pending,
+                extra_scopes: Vec::new(),
+                touched: Vec::new(),
+                pinned: Vec::new(),
+                carved_units: Vec::new(),
+                renew_count: 0,
+                whole_reason: None,
             },
         );
         world.claims.claims.insert(
@@ -198,6 +204,12 @@ mod tests {
                 attempt: None,
                 claim_mirror: MirrorStatus::Pending,
                 release_mirror: MirrorStatus::Pending,
+                extra_scopes: Vec::new(),
+                touched: Vec::new(),
+                pinned: Vec::new(),
+                carved_units: Vec::new(),
+                renew_count: 0,
+                whole_reason: None,
             },
         );
         let err = check_invariants(&world).err();

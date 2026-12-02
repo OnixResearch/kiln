@@ -220,6 +220,17 @@ const CAIRN_DETAIL_QUERY_BOUNDS: &[QueryParamSpec] = &[
     },
 ];
 
+const CLAIMS_UNITS_QUERY_BOUNDS: &[QueryParamSpec] = &[
+    QueryParamSpec {
+        key: "repo",
+        bound: QueryParamBound::RepoSlug,
+    },
+    QueryParamSpec {
+        key: "repository",
+        bound: QueryParamBound::RepoSlug,
+    },
+];
+
 /// Declarative query parameter bounds for one registered Fleet RPC identifier.
 #[must_use]
 pub fn rpc_query_bounds(rpc_id: &str) -> &'static [QueryParamSpec] {
@@ -230,6 +241,7 @@ pub fn rpc_query_bounds(rpc_id: &str) -> &'static [QueryParamSpec] {
         kiln_fleet_core::routes::QueryKind::Watch => WATCH_QUERY_BOUNDS,
         kiln_fleet_core::routes::QueryKind::Version => VERSION_QUERY_BOUNDS,
         kiln_fleet_core::routes::QueryKind::ClaimsList => CLAIMS_QUERY_BOUNDS,
+        kiln_fleet_core::routes::QueryKind::ClaimsUnits => CLAIMS_UNITS_QUERY_BOUNDS,
         kiln_fleet_core::routes::QueryKind::WorkList => WORK_LIST_QUERY_BOUNDS,
         kiln_fleet_core::routes::QueryKind::AttemptPane => PANE_QUERY_BOUNDS,
         kiln_fleet_core::routes::QueryKind::WindowCapture => WINDOW_CAPTURE_QUERY_BOUNDS,

@@ -118,7 +118,9 @@ impl crate::gateway::core::Service {
                 &[],
             )
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        if let kiln_fleet_core::ClaimOutcome::Renewed(ref claim) = outcome {
+        if let kiln_fleet_core::ClaimOutcome::Renewed(ref claim)
+        | kiln_fleet_core::ClaimOutcome::Narrowed(ref claim) = outcome
+        {
             self.mirror_renewed_claim(claim, previous_expires_ms, implementer);
         }
         let response = decorate_renew_response(outcome, lease_ms);
@@ -154,11 +156,13 @@ fn decorate_renew_response(
 ) -> crate::http::Response {
     let mut response = crate::gateway::core::diag::claim_response(outcome);
     if response.status == 200
-        && response
-            .body
-            .get("outcome")
-            .and_then(serde_json::Value::as_str)
-            == Some("renewed")
+        && matches!(
+            response
+                .body
+                .get("outcome")
+                .and_then(serde_json::Value::as_str),
+            Some("renewed" | "narrowed")
+        )
         && let Some(object) = response.body.as_object_mut()
     {
         object.insert(

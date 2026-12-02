@@ -5,3 +5,4 @@ mod hold;
 mod input;
 mod interact;
 mod runs;
+pub(in crate::gateway) mod scoping;

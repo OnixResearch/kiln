@@ -217,3 +217,15 @@ pub(super) fn validated_cairn_detail_query(raw: &str) -> Option<String> {
     }
     (!parts.is_empty()).then(|| parts.join("&"))
 }
+
+pub(super) fn validated_claims_units_query(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 256 || raw.contains('&') {
+        return None;
+    }
+    let (key, value) = raw.split_once('=')?;
+    if !matches!(key, "repo" | "repository") {
+        return None;
+    }
+    let repo = super::params::validated_repo_slug_param(value)?;
+    Some(format!("{key}={repo}"))
+}

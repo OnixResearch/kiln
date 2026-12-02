@@ -3,7 +3,14 @@
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::gateway::leases) struct ClaimBody {
-    pub(in crate::gateway::leases) scope: String,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) scope: Option<String>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) scopes: Option<Vec<String>>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) files: Option<Vec<String>>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) repo: Option<String>,
     pub(in crate::gateway::leases) tool: String,
     pub(in crate::gateway::leases) session: String,
     pub(in crate::gateway::leases) purpose: String,
@@ -13,6 +20,37 @@ pub(in crate::gateway::leases) struct ClaimBody {
     /// authenticated machine.
     #[serde(default = "crate::runtime::default_none")]
     pub(in crate::gateway::leases) host: Option<String>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) request_id: Option<String>,
+    #[serde(default = "crate::runtime::default_false")]
+    pub(in crate::gateway::leases) force_whole: bool,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) reason: Option<String>,
+    #[serde(default = "crate::runtime::default_empty_vec")]
+    pub(in crate::gateway::leases) pinned: Vec<String>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) wait_secs: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::gateway::leases) struct TouchedBody {
+    pub(in crate::gateway::leases) fence: u64,
+    pub(in crate::gateway::leases) files: Vec<String>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) pinned: Option<Vec<String>>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) request_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::gateway::leases) struct ReleaseSessionBody {
+    pub(in crate::gateway::leases) session: String,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) tool: Option<String>,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) note: Option<String>,
     #[serde(default = "crate::runtime::default_none")]
     pub(in crate::gateway::leases) request_id: Option<String>,
 }

@@ -51,7 +51,7 @@ fn has_root_or_ops_path(segments: &[&str]) -> bool {
                 "status" | "enqueue" | "dequeue" | "pause" | "resume" | "reorder" | "flush",
             ]
             | ["work", "admit"]
-            | ["claims", "renew-session"]
+            | ["claims", "units" | "renew-session" | "release-session"]
             | ["dispatch", "status" | "pause" | "resume"]
             | [
                 "placement",
@@ -103,7 +103,11 @@ fn has_resource_path(segments: &[&str]) -> bool {
                 _,
                 "members" | "board" | "verdicts" | "watchdog" | "failover" | "graph",
             ]
-            | ["claims", _, "renew" | "release" | "widen" | "narrow"]
+            | [
+                "claims",
+                _,
+                "renew" | "release" | "widen" | "narrow" | "touched"
+            ]
             | ["slurm", "jobs", _]
             | ["slurm", "jobs", _, "cancel"]
             | [

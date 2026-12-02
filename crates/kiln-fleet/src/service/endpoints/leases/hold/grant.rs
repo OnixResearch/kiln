@@ -1,4 +1,4 @@
-//! Claim duration policy, listing, and acquisition handlers.
+//! Claim duration policy and acquisition handlers (`POST /v1/claims`).
 
 impl crate::gateway::core::Service {
     pub(in crate::gateway) fn lease_ms_for(
@@ -29,83 +29,6 @@ impl crate::gateway::core::Service {
             })
     }
 
-    // r[impl kiln.fleet.live_pane_and_machine_census]
-    pub(in crate::gateway) fn list_claims(
-        &self,
-        query: Option<&str>,
-        now_ms: u64,
-    ) -> crate::gateway::core::Handled {
-        let include = crate::controls::parse_claims_query(query)
-            .map_err(|msg| crate::gateway::core::err_reply(400, "fleet_query", msg))?;
-        let mut pool = self.open("GET /v1/claims")?;
-        let state = crate::gateway::core::checked_out_mut(&mut pool)?
-            .fleet_state()
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        let claims: Vec<_> = state.claims.live(now_ms).cloned().collect();
-        let mut payload = serde_json::json!({ "claims": claims });
-        if include.foreign {
-            let (foreign_claims, foreign_mirror) = self.project_foreign_mirror(now_ms);
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert(
-                    "foreign_claims".to_owned(),
-                    serde_json::Value::Array(foreign_claims),
-                );
-                obj.insert("foreign_mirror".to_owned(), foreign_mirror);
-            }
-        }
-        if include.expired {
-            let (expired_claims, is_expired_truncated) = crate::controls::select_expired_claims(
-                &state.claims.claims,
-                now_ms,
-                crate::controls::MAX_EXPIRED_CLAIMS,
-            );
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert(
-                    "expired_claims".to_owned(),
-                    serde_json::json!(expired_claims),
-                );
-                obj.insert(
-                    "expired_truncated".to_owned(),
-                    serde_json::json!(is_expired_truncated),
-                );
-            }
-        }
-        Ok(crate::http::Response::new(200, payload))
-    }
-
-    fn project_foreign_mirror(&self, now_ms: u64) -> (Vec<serde_json::Value>, serde_json::Value) {
-        match &self.swarm {
-            Some(swarm) => match swarm.foreign(now_ms) {
-                Ok(rows) => (
-                    rows.iter()
-                        .map(|claim| crate::controls::project_foreign_claim(claim, now_ms))
-                        .collect::<Vec<_>>(),
-                    serde_json::json!({
-                        "configured": true,
-                        "status": "ok",
-                        "error": null,
-                    }),
-                ),
-                Err(error) => (
-                    Vec::new(),
-                    serde_json::json!({
-                        "configured": true,
-                        "status": "unavailable",
-                        "error": error,
-                    }),
-                ),
-            },
-            None => (
-                Vec::new(),
-                serde_json::json!({
-                    "configured": false,
-                    "status": "unconfigured",
-                    "error": null,
-                }),
-            ),
-        }
-    }
-
     // r[impl kiln.fleet.api.scenario.identity]
     pub(in crate::gateway) fn acquire(
         &self,
@@ -123,62 +46,159 @@ impl crate::gateway::core::Service {
                 serde_json::json!({ "declared": body.host, "machine": machine }),
             );
         }
-        let scope = kiln_fleet_core::parse_scope_text(&body.scope)
-            .map_err(|error| crate::gateway::core::err_reply(400, &error.code, error.message))?;
+        let set = match self.plan_claim(&body)? {
+            crate::gateway::leases::scoping::plan::ClaimTarget::SharedOnly {
+                repo,
+                shared_paths,
+                generated_paths,
+            } => {
+                return Ok(crate::http::Response::new(
+                    200,
+                    serde_json::json!({
+                        "outcome": "shared_only",
+                        "repo": repo,
+                        "shared_paths": shared_paths,
+                        "generated_paths": generated_paths,
+                    }),
+                ));
+            }
+            crate::gateway::leases::scoping::plan::ClaimTarget::Scopes(set) => set,
+        };
         let holder = kiln_fleet_core::FleetAgent {
             tool: body.tool,
             host: machine.to_owned(),
             session: body.session,
         };
-        let lease_ms = self.lease_ms_for(&scope, body.lease_minutes)?;
+        let lease_ms = self.lease_ms_for_set(&set.scopes, body.lease_minutes)?;
+        let spec = crate::gateway::leases::scoping::wait::AcquireSpec {
+            set: &set,
+            holder: &holder,
+            purpose: &body.purpose,
+            lease_ms,
+            force_whole: body.force_whole,
+            whole_reason: body.reason.as_deref(),
+            pinned: &body.pinned,
+        };
+        self.execute_acquire(&spec, body.wait_secs, now_ms)
+    }
+
+    fn execute_acquire(
+        &self,
+        spec: &crate::gateway::leases::scoping::wait::AcquireSpec<'_>,
+        wait_secs: Option<u64>,
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
         let foreign = self.foreign(now_ms)?;
+        let cmd = crate::gateway::leases::scoping::wait::build_acquire_set(spec);
         let mut pool = self.open("POST /v1/claims")?;
-        let (outcome, _) = crate::gateway::core::checked_out_mut(&mut pool)?
-            .fleet_claim(
-                kiln_fleet_core::ClaimCommand::Acquire {
-                    scope,
-                    holder,
-                    purpose: body.purpose,
-                    lease_ms,
-                    attempt: None,
-                },
+        let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
+        let (outcome, effects) =
+            match implementer.fleet_claim(cmd, now_ms, &self.config.machine, &foreign) {
+                Ok(result) => result,
+                Err(error) => {
+                    return self.map_acquire_error(implementer, error, spec, now_ms);
+                }
+            };
+        crate::gateway::leases::scoping::wait::log_claim_effects(&effects);
+        let kiln_fleet_core::ClaimOutcome::Conflict(conflict) = outcome else {
+            return Ok(self.acquire_outcome_response(outcome, spec.lease_ms, spec.set));
+        };
+        if let Some(secs) = wait_secs.filter(|secs| *secs > 0) {
+            let initial_waiter = self.register_conflict_waiter(
+                implementer,
+                &conflict,
+                spec.holder,
+                &spec.set.scopes,
                 now_ms,
-                &self.config.machine,
-                &foreign,
-            )
-            .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        Ok(self.acquire_outcome_response(outcome, lease_ms))
+            );
+            drop(pool);
+            return self.finish_waited_acquire(spec, (secs, now_ms), conflict, initial_waiter);
+        }
+        let claims = implementer
+            .fleet_state()
+            .map(|state| state.claims)
+            .unwrap_or_default();
+        Ok(conflict_reply(spec, &claims, Some(&conflict), None, now_ms))
+    }
+
+    fn map_acquire_error(
+        &self,
+        implementer: &mut kiln_implementer::Implementer,
+        error: String,
+        spec: &crate::gateway::leases::scoping::wait::AcquireSpec<'_>,
+        now_ms: u64,
+    ) -> crate::gateway::core::Handled {
+        let whole_code = crate::store::error_code(&error)
+            .filter(|code| {
+                matches!(
+                    *code,
+                    "fleet_claim_whole_refused" | "fleet_claim_whole_reason"
+                )
+            })
+            .map(str::to_owned);
+        if let Some(code) = whole_code {
+            let claims = implementer
+                .fleet_state()
+                .map(|state| state.claims)
+                .unwrap_or_default();
+            return Ok(crate::gateway::leases::scoping::teach::conflict_response(
+                &crate::gateway::leases::scoping::teach::ConflictDetail {
+                    code: &code,
+                    error,
+                    conflict: None,
+                    claims: &claims,
+                    holder: spec.holder,
+                    set: spec.set,
+                    waiter: None,
+                    now_ms,
+                },
+            ));
+        }
+        Err(crate::gateway::core::diag::store_error(&error).into())
+    }
+
+    fn finish_waited_acquire(
+        &self,
+        spec: &crate::gateway::leases::scoping::wait::AcquireSpec<'_>,
+        window: (u64, u64),
+        conflict: kiln_fleet_core::ClaimConflict,
+        initial_waiter: Option<kiln_fleet_core::ClaimWaiter>,
+    ) -> crate::gateway::core::Handled {
+        match self.poll_claim_wait(spec, window, conflict, initial_waiter)? {
+            crate::gateway::leases::scoping::wait::PollOutcome::Acquired(outcome) => {
+                Ok(self.acquire_outcome_response(outcome, spec.lease_ms, spec.set))
+            }
+            crate::gateway::leases::scoping::wait::PollOutcome::StillConflicting {
+                conflict,
+                waiter,
+                now_ms: end_ms,
+            } => {
+                let mut final_pool = self.open("POST /v1/claims")?;
+                let claims = crate::gateway::core::checked_out_mut(&mut final_pool)?
+                    .fleet_state()
+                    .map(|state| state.claims)
+                    .unwrap_or_default();
+                Ok(conflict_reply(
+                    spec,
+                    &claims,
+                    Some(&conflict),
+                    waiter.as_ref(),
+                    end_ms,
+                ))
+            }
+        }
     }
 
     fn acquire_outcome_response(
         &self,
         outcome: kiln_fleet_core::ClaimOutcome,
         lease_ms: u64,
+        set: &crate::gateway::leases::scoping::plan::ScopeSet,
     ) -> crate::http::Response {
         let next_renew_after_ms = kiln_fleet_core::renewal::recommended_renew_after_ms(lease_ms);
-        match outcome {
+        let mut response = match outcome {
             kiln_fleet_core::ClaimOutcome::Granted(claim) => {
-                if let Some(mirror) = &self.linear_mirror
-                    && let Some(issue_identifier) =
-                        kiln_adapter_linear::mirror::extract_linear_issue_identifier(
-                            &claim.purpose,
-                            &mirror.config().team_keys,
-                        )
-                {
-                    self.mirror_linear_event(
-                        kiln_adapter_linear::mirror::LinearClaimMirrorEvent::Grant {
-                            issue_identifier,
-                            holder: format!(
-                                "{}@{}/{}",
-                                claim.holder.tool, claim.holder.host, claim.holder.session
-                            ),
-                            scope: claim.scope.text(),
-                            fence: claim.fence,
-                            expires_ms: claim.expires_ms,
-                            purpose: claim.purpose.clone(),
-                        },
-                    );
-                }
+                self.mirror_granted_claim_linear(&claim);
                 crate::http::Response::new(
                     201,
                     serde_json::json!({
@@ -188,6 +208,14 @@ impl crate::gateway::core::Service {
                     }),
                 )
             }
+            kiln_fleet_core::ClaimOutcome::Widened(claim) => crate::http::Response::new(
+                200,
+                serde_json::json!({
+                    "outcome": "widened",
+                    "claim": claim,
+                    "next_renew_after_ms": next_renew_after_ms,
+                }),
+            ),
             kiln_fleet_core::ClaimOutcome::Existing(claim) => crate::http::Response::new(
                 200,
                 serde_json::json!({
@@ -196,16 +224,65 @@ impl crate::gateway::core::Service {
                     "next_renew_after_ms": next_renew_after_ms,
                 }),
             ),
-            kiln_fleet_core::ClaimOutcome::Conflict(conflict) => crate::http::Response::new(
-                409,
-                serde_json::json!({
-                    "outcome": "conflict",
-                    "code": "fleet_claim_conflict",
-                    "error": "the scope overlaps an existing claim",
-                    "conflict": conflict
-                }),
-            ),
             other => crate::http::Response::new(200, serde_json::json!({ "outcome": other })),
+        };
+        if let Some(obj) = response.body.as_object_mut() {
+            if !set.shared_paths.is_empty() {
+                obj.insert(
+                    "shared_paths".to_owned(),
+                    serde_json::json!(set.shared_paths),
+                );
+            }
+            if !set.generated_paths.is_empty() {
+                obj.insert(
+                    "generated_paths".to_owned(),
+                    serde_json::json!(set.generated_paths),
+                );
+            }
+        }
+        response
+    }
+
+    fn mirror_granted_claim_linear(&self, claim: &kiln_fleet_core::FleetClaim) {
+        if let Some(mirror) = &self.linear_mirror
+            && let Some(issue_identifier) =
+                kiln_adapter_linear::mirror::extract_linear_issue_identifier(
+                    &claim.purpose,
+                    &mirror.config().team_keys,
+                )
+        {
+            self.mirror_linear_event(kiln_adapter_linear::mirror::LinearClaimMirrorEvent::Grant {
+                issue_identifier,
+                holder: format!(
+                    "{}@{}/{}",
+                    claim.holder.tool, claim.holder.host, claim.holder.session
+                ),
+                scope: claim.scope.text(),
+                fence: claim.fence,
+                expires_ms: claim.expires_ms,
+                purpose: claim.purpose.clone(),
+            });
         }
     }
+}
+
+fn conflict_reply(
+    spec: &crate::gateway::leases::scoping::wait::AcquireSpec<'_>,
+    claims: &kiln_fleet_core::FleetClaimRegistry,
+    conflict: Option<&kiln_fleet_core::ClaimConflict>,
+    waiter: Option<&kiln_fleet_core::ClaimWaiter>,
+    now_ms: u64,
+) -> crate::http::Response {
+    crate::gateway::leases::scoping::teach::conflict_response(
+        &crate::gateway::leases::scoping::teach::ConflictDetail {
+            code: "fleet_claim_conflict",
+            error: "the scope overlaps an existing claim".to_owned(),
+            conflict,
+            claims,
+            holder: spec.holder,
+            set: spec.set,
+            waiter,
+            now_ms,
+        },
+    )
 }

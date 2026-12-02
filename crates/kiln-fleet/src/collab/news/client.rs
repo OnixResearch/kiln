@@ -107,6 +107,16 @@ impl SwarmLink {
                 body,
                 ..
             } => (subject, references.as_deref(), body),
+            kiln_fleet_core::ClaimEffect::CarveNotice { .. }
+            | kiln_fleet_core::ClaimEffect::WaiterPing { .. } => {
+                return kiln_adapter_swarm::PostReceipt {
+                    outcome: kiln_adapter_swarm::PostOutcome::Rejected,
+                    detail: Some(
+                        "carve and waiter notices are not claim mirror articles".to_owned(),
+                    ),
+                    message_id: None,
+                };
+            }
         };
         self.client.post(subject, references, body)
     }

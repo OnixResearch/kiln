@@ -161,6 +161,8 @@ impl super::Dispatcher {
                 kiln_fleet_core::ClaimEffect::PostRelease { identity, .. } => {
                     (identity.clone(), true)
                 }
+                kiln_fleet_core::ClaimEffect::CarveNotice { .. }
+                | kiln_fleet_core::ClaimEffect::WaiterPing { .. } => continue,
             };
             let receipt = swarm.post(&effect);
             crate::log::info(

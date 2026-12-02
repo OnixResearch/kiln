@@ -179,7 +179,7 @@ fn renew_session_renews_multiple_claims_filters_by_tool_and_reports_next_renew_a
     );
     let (_, c2) = acquire_claim(
         &f.service,
-        "OnixResearch/kiln crates/kiln-fleet-core",
+        "OnixResearch/aspen crates/aspen-core",
         "codex",
         "second slice",
         now,

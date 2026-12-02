@@ -4,7 +4,7 @@ pub(super) mod cache;
 pub(super) mod claims;
 pub(super) mod hook;
 pub(super) mod touched;
-pub(super) mod units;
+pub(crate) mod units;
 pub(super) mod vcs;
 
 /// Parsed CLI options for `kiln-fleet release`.

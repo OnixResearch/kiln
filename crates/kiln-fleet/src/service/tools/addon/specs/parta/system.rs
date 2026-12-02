@@ -1,7 +1,7 @@
 //! Observability, machine lifecycle, disruption budget, finalizer, and claim schemas.
 
 pub(super) fn all() -> Vec<serde_json::Value> {
-    let mut items = Vec::with_capacity(17);
+    let mut items = Vec::with_capacity(19);
     items.extend(observability());
     items.extend(machines_a());
     items.extend(machines_b());
@@ -215,6 +215,33 @@ fn claims() -> Vec<serde_json::Value> {
                     "request_id": { "type": "string" }
                 },
                 "required": ["claim", "scope"],
+                "additionalProperties": false
+            }),
+        ),
+        super::super::entry(
+            "kiln_claim_units",
+            "Resolve narrow claim units, generated exclusions, and shared-append paths for a repository (GET /v1/claims/units).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "repo": { "type": "string", "description": "Repository `<owner>/<repo>`" },
+                    "repository": { "type": "string", "description": "Alias for `repo`" }
+                },
+                "additionalProperties": false
+            }),
+        ),
+        super::super::entry(
+            "kiln_release_session",
+            "Release all live claims belonging to one agent session (POST /v1/claims/release-session).",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "Agent session identifier" },
+                    "tool": { "type": "string", "description": "Optional tool name filter" },
+                    "note": { "type": "string", "description": "Optional release note" },
+                    "request_id": { "type": "string" }
+                },
+                "required": ["session"],
                 "additionalProperties": false
             }),
         ),

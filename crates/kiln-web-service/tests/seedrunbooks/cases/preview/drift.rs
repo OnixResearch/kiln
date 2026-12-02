@@ -23,6 +23,12 @@ fn sample_claim() -> super::super::super::TestResult<kiln_core::fleet::FleetClai
         attempt: None,
         claim_mirror: kiln_core::fleet::MirrorStatus::Posted { message_id: None },
         release_mirror: kiln_core::fleet::MirrorStatus::Pending,
+        extra_scopes: Vec::new(),
+        touched: Vec::new(),
+        pinned: Vec::new(),
+        carved_units: Vec::new(),
+        renew_count: 0,
+        whole_reason: None,
     })
 }
 

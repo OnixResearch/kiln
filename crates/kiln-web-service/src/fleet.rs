@@ -116,6 +116,9 @@ fn validate_rpc_query(
             params::validated_windows_stream_query(raw)?
         }
         kiln_core::fleet::routes::QueryKind::ClaimsList => queryextra::validated_claims_query(raw)?,
+        kiln_core::fleet::routes::QueryKind::ClaimsUnits => {
+            queryextra::validated_claims_units_query(raw)?
+        }
         kiln_core::fleet::routes::QueryKind::AttemptPane => queryextra::validated_pane_query(raw)?,
         kiln_core::fleet::routes::QueryKind::SwarmBoard => queryextra::validated_board_query(raw)?,
         kiln_core::fleet::routes::QueryKind::SwarmGraph => queryextra::validated_graph_query(raw)?,

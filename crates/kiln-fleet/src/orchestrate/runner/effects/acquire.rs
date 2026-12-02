@@ -179,6 +179,11 @@ impl super::super::cycle::Dispatcher {
             .into_iter()
             .next()
             .ok_or("work has no claimable scope")?;
+        let lease_ms = env
+            .config
+            .policy
+            .claim_lease_ms
+            .min(kiln_fleet_core::max_lease_for(&scope));
         let (outcome, _) = self.store.fleet_claim(
             kiln_fleet_core::ClaimCommand::Acquire {
                 scope,
@@ -188,7 +193,7 @@ impl super::super::cycle::Dispatcher {
                     session: short.clone(),
                 },
                 purpose: format!("Kiln implementation attempt {short}"),
-                lease_ms: env.config.policy.claim_lease_ms,
+                lease_ms,
                 attempt: Some(attempt.identity.clone()),
             },
             env.now_ms,

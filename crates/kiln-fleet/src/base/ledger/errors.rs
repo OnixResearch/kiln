@@ -34,6 +34,12 @@ const NOT_FOUND: &[&str] = &[
 const CONFLICT: &[&str] = &[
     "fleet_claim_stale",
     "fleet_claim_limit",
+    "fleet_claim_waiter_blocked",
+    "fleet_claim_waiter_limit",
+    "fleet_claim_whole_refused",
+    "fleet_claim_whole_reason",
+    "fleet_claim_whole_renew_limit",
+    "fleet_claim_whole_untouched",
     "fleet_decision_answered",
     "fleet_decision_closed",
     "fleet_decision_open",
