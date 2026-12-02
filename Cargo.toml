@@ -29,6 +29,7 @@ members = [
   "crates/kiln-radicle-source-contract",
   "crates/kiln-adapter-radicle",
   "crates/kiln-adapter-swarm",
+  "crates/kiln-adapter-zulip",
   "crates/kiln-adapter-herdr",
   "crates/kiln-fleet",
   "crates/kiln-adapter-cob",
@@ -102,6 +103,7 @@ default-members = [
   "crates/kiln-radicle-source-contract",
   "crates/kiln-adapter-radicle",
   "crates/kiln-adapter-swarm",
+  "crates/kiln-adapter-zulip",
   "crates/kiln-adapter-herdr",
   "crates/kiln-fleet",
   "crates/kiln-adapter-cob",
@@ -302,6 +304,7 @@ kiln-adapter-slurm = { path = "crates/kiln-adapter-slurm" }
 kiln-adapter-aspen = { path = "crates/kiln-adapter-aspen" }
 kiln-adapter-sqlite = { path = "crates/kiln-adapter-sqlite" }
 kiln-adapter-webhook = { path = "crates/kiln-adapter-webhook" }
+kiln-adapter-zulip = { path = "crates/kiln-adapter-zulip" }
 kiln-aspen-extension = { path = "crates/kiln-aspen-extension" }
 iroh = { version = "=1.5.0", default-features = false, features = ["portmapper", "tls-ring", "metrics", "qlog"] }
 iroh-util = "=0.7.0"

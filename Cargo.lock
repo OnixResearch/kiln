@@ -3927,6 +3927,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-adapter-zulip"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "kiln-fleet-core",
+ "kiln-provider-api",
+ "kiln-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "kiln-aspen-extension"
 version = "0.1.0"
 dependencies = [

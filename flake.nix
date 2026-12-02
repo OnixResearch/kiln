@@ -527,6 +527,23 @@
             mkdir -p "$out/bin"
             ln -s "${workspace}/bin/kiln-fleet" "$out/bin/kiln-fleet"
           '';
+      kilnZulipBridgePackageFor =
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          workspace = workspaceFor system;
+        in
+        pkgs.runCommand "kiln-zulip-bridge"
+          {
+            meta = {
+              description = "Kiln Zulip bridge: operator command router, intake projector, and fleet/claim mirror";
+              mainProgram = "kiln-zulip-bridge";
+            };
+          }
+          ''
+            mkdir -p "$out/bin"
+            ln -s "${workspace}/bin/kiln-zulip-bridge" "$out/bin/kiln-zulip-bridge"
+          '';
       onixWorktreeGcPackageFor =
         system:
         let
@@ -1298,6 +1315,7 @@
           kiln-cairn-intake = kilnCairnIntakePackageFor system;
           kiln-linear-intake = kilnLinearIntakePackageFor system;
           kiln-fleet = kilnFleetPackageFor system;
+          kiln-zulip-bridge = kilnZulipBridgePackageFor system;
           web-service = webServicePackageFor system;
           implementation-fixtures = implementationFixturesPackageFor system;
           website-exploration = websiteExplorationPackageFor system;
@@ -1365,6 +1383,11 @@
           type = "app";
           program = "${kilnFleetPackageFor system}/bin/kiln-fleet";
           meta.description = "Kiln fleet orchestration: claim authority and herdr dispatcher for interactive agents";
+        };
+        kiln-zulip-bridge = {
+          type = "app";
+          program = "${kilnZulipBridgePackageFor system}/bin/kiln-zulip-bridge";
+          meta.description = "Kiln Zulip bridge: operator command router, intake projector, and fleet/claim mirror";
         };
         kiln-adapter-gitea = {
           type = "app";

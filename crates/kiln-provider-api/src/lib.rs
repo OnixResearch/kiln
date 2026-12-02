@@ -1,6 +1,7 @@
 pub mod change_review;
 pub mod inventory;
 pub mod issue_tracker;
+pub mod messaging;
 pub mod semantic_merge;
 pub mod workspace_branch;
 
