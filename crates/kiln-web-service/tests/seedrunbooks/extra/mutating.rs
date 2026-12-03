@@ -1,14 +1,18 @@
 fn run_worker_asset_scripts(dir: &std::path::Path) -> super::super::TestResult {
     let rb_dir = super::super::catalog_dir()?;
     let scaffold_repo = dir.join("repos/kiln-license-ci-scaffold");
+    let scaffold_target = dir.join("cargo-target/scaffold");
     let scaffold_script = rb_dir.join(
         "packs/kiln-seed-runbooks/workflow-templates/license-ci-scaffold/assets/run-license-ci-scaffold.py",
     );
-    let scaffold_out = std::process::Command::new("python3")
-        .arg(&scaffold_script)
-        .args(["mit-or-apache-2.0", "rust-and-nix", "false"])
-        .env("KILN_WORK_DIR", &scaffold_repo)
-        .output()?;
+    let scaffold_out = super::super::hermetic_asset_script_command(
+        std::ffi::OsStr::new("python3"),
+        &scaffold_script,
+        &scaffold_repo,
+        &scaffold_target,
+    )
+    .args(["mit-or-apache-2.0", "rust-and-nix", "false"])
+    .output()?;
     assert!(
         scaffold_out.status.success(),
         "stderr: {}",
@@ -16,19 +20,33 @@ fn run_worker_asset_scripts(dir: &std::path::Path) -> super::super::TestResult {
     );
     assert!(scaffold_repo.join("LICENSE").is_file());
     assert!(scaffold_repo.join(".github/workflows/ci.yml").is_file());
+    assert!(
+        scaffold_target.is_dir(),
+        "expected scaffold cargo check to use isolated CARGO_TARGET_DIR {}",
+        scaffold_target.display()
+    );
 
     let release_repo = dir.join("repos/kiln-release-cut");
+    let release_target = dir.join("cargo-target/release");
     let release_script = rb_dir
         .join("packs/kiln-seed-runbooks/workflow-templates/release-cut/assets/run-release-cut.py");
-    let release_out = std::process::Command::new("python3")
-        .arg(&release_script)
-        .args(["Cargo.toml", "rc", "patch", "true"])
-        .env("KILN_WORK_DIR", &release_repo)
-        .output()?;
+    let release_out = super::super::hermetic_asset_script_command(
+        std::ffi::OsStr::new("python3"),
+        &release_script,
+        &release_repo,
+        &release_target,
+    )
+    .args(["Cargo.toml", "rc", "patch", "true"])
+    .output()?;
     assert!(
         release_out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&release_out.stderr)
+    );
+    assert!(
+        release_target.is_dir(),
+        "expected release-cut cargo test to use isolated CARGO_TARGET_DIR {}",
+        release_target.display()
     );
     let release_bytes = std::fs::read(release_repo.join("release-cut-receipt.json"))?;
     let release_receipt: serde_json::Value = serde_json::from_slice(&release_bytes)?;

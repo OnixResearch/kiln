@@ -67,6 +67,36 @@ impl SwarmMemberState {
     }
 }
 
+/// Typed provider capacity or quota failure observed on a swarm member.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapacityFailureKind {
+    Http503Unavailable,
+    RateLimited,
+    QuotaExhausted,
+}
+
+impl CapacityFailureKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http503Unavailable => "http_503_unavailable",
+            Self::RateLimited => "rate_limited",
+            Self::QuotaExhausted => "quota_exhausted",
+        }
+    }
+
+    /// True iff this failure class requires immediate failover without waiting
+    /// for [`super::MAX_CONSECUTIVE_CAPACITY_ERRORS`] retries.
+    #[must_use]
+    pub const fn triggers_immediate_failover(self) -> bool {
+        match self {
+            Self::QuotaExhausted => true,
+            Self::Http503Unavailable | Self::RateLimited => false,
+        }
+    }
+}
+
 /// One member in a swarm run roster.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,6 +119,23 @@ pub struct SwarmMember {
     pub observed_ms: u64,
     #[serde(default = "crate::support::zero_u32")]
     pub failover_count: u32,
+    #[serde(default = "crate::support::zero_u32")]
+    pub consecutive_capacity_errors: u32,
+    #[serde(default = "crate::support::none")]
+    pub last_capacity_failure: Option<CapacityFailureKind>,
+}
+
+impl SwarmMember {
+    /// True iff recorded capacity/quota failures on this member have reached
+    /// the automatic failover threshold.
+    #[must_use]
+    pub const fn capacity_failover_due(&self) -> bool {
+        self.consecutive_capacity_errors >= super::MAX_CONSECUTIVE_CAPACITY_ERRORS
+            || matches!(
+                self.last_capacity_failure,
+                Some(CapacityFailureKind::QuotaExhausted)
+            )
+    }
 }
 
 /// Complete state of one Kiln-governed swarm run.

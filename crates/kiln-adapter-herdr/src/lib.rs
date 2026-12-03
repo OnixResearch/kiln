@@ -13,11 +13,13 @@ pub mod client;
 pub mod hc;
 pub mod inventory;
 pub mod placement;
+pub mod worktree;
 
 pub use client::{
     AgentObservation, AgentStatus, CreatedWorktree, FailureClass, HerdrAgent, HerdrClient,
     HerdrFailure, HerdrPane, PaneScroll, PaneSize, StartedAgent, WorktreeEntry,
 };
+pub use hc::hc_run_args_with_dev_shell;
 pub use inventory::{
     AgentKind, AgentSlots, HerdrBackend, HerdrEnvironment, HerdrInventory, HerdrMachine,
     INVENTORY_SCHEMA, detect_backend_from_executable,
@@ -29,4 +31,12 @@ pub use placement::{
     PressurePolicy, RebalanceDecision, RebalanceReason, agent_name, attempt_short, count_occupancy,
     evaluate_queued_rebalance, kiln_agent_name, parse_linux_proc_pressure, place,
     place_with_policy, valid_agent_name,
+};
+pub use worktree::{
+    DEFAULT_NIX_PROGRAM, DEFAULT_WORKTREE_STATE_SUBDIR, DevShellConfig, MAX_DEV_SHELL_FLAGS,
+    MAX_JJ_REVISION_BYTES, MAX_WORKTREE_SLUG_BYTES, WorktreeCommand, WorktreeProvisionSpec,
+    WorktreeVcsKind, build_worktree_create_command, build_worktree_forget_command,
+    canonical_worktree_path, git_worktree_add_args, git_worktree_remove_args,
+    herdr_git_worktree_create_args, jj_workspace_add_args, jj_workspace_forget_args,
+    valid_worktree_slug, validate_worktree_path, worktree_path_under_root, wrap_dev_shell_command,
 };

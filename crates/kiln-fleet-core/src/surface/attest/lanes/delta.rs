@@ -116,6 +116,7 @@ pub(super) fn validate_dag_common(
             return Err(crate::surface::attest::ActionBlock::CairnDag(verdict));
         }
         crate::cairn_dag::CairnDagLaunchability::Launchable { .. }
+        | crate::cairn_dag::CairnDagLaunchability::RootAlreadyCompleted { .. }
         | crate::cairn_dag::CairnDagLaunchability::AllTasksCompleted { .. } => {}
     }
 

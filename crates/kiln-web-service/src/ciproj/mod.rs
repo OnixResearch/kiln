@@ -7,8 +7,16 @@
 //! encodes JSON. Large matrices stay paginated in Kiln rather than on forges.
 // r[impl kiln.ci.forge.badges]
 
+pub mod logs;
 #[cfg(test)]
 mod tests;
+
+pub use logs::{
+    DEFAULT_LOG_READ_BYTES, LOG_RANGE_SCHEMA, LOG_TAIL_SCHEMA, LOGS_ROUTE, LogsFormat, LogsQuery,
+    LogsReadMode, MAX_LOGS_QUERY_BYTES, STEP_LOGS_SUBDIR, StepLogDiskError, error_no_store,
+    load_step_book_from_dir, logs_response, parse_logs_query, persist_step_book_to_dir,
+    step_dir_name,
+};
 
 use kiln_core::forge_projection::{
     AttributeRow, AttributeStatus, CommitState, MatrixPageRequest, MatrixPageResponse,
@@ -143,7 +151,9 @@ pub fn select_fact<'a>(
 ) -> Option<&'a kiln_core::change_review::CiFact> {
     facts
         .iter()
-        .filter(|fact| crate::badges::repository_matches(&fact.repository, &query.owner, &query.name))
+        .filter(|fact| {
+            crate::badges::repository_matches(&fact.repository, &query.owner, &query.name)
+        })
         .filter(|fact| {
             query
                 .revision

@@ -38,6 +38,8 @@ fn summary(
         },
         tasks_complete: false,
         launchable: !is_archived,
+        root_ready: !is_archived && deps.is_empty(),
+        incomplete_ancestors: u32::try_from(deps.len()).unwrap_or(u32::MAX),
         launch_block_reason: is_archived.then(|| "archived".to_owned()),
         depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
         summary: format!("Summary for {id}"),

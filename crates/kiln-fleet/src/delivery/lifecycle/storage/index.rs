@@ -4,7 +4,7 @@ fn populate_repo_launchability(
     repository: &str,
     items: &mut [super::super::model::CairnChangeSummary],
 ) {
-    let verdicts: Vec<(bool, Option<String>)> = {
+    let verdicts: Vec<(bool, bool, u32, Option<String>)> = {
         let candidates: Vec<kiln_fleet_core::cairn_dag::CairnLaunchCandidate<'_>> = items
             .iter()
             .map(|change| kiln_fleet_core::cairn_dag::CairnLaunchCandidate {
@@ -24,15 +24,23 @@ fn populate_repo_launchability(
                     repository,
                     Some(change.change_id.as_str()),
                 );
+                let incomplete_ancestors =
+                    u32::try_from(verdict.incomplete_ancestors()).unwrap_or(u32::MAX);
                 (
                     verdict.is_launchable(),
+                    verdict.root_ready(),
+                    incomplete_ancestors,
                     verdict.block_reason().map(str::to_owned),
                 )
             })
             .collect()
     };
-    for (item, (is_launchable, reason)) in items.iter_mut().zip(verdicts) {
+    for (item, (is_launchable, is_root_ready, incomplete_ancestors, reason)) in
+        items.iter_mut().zip(verdicts)
+    {
         item.launchable = is_launchable;
+        item.root_ready = is_root_ready;
+        item.incomplete_ancestors = incomplete_ancestors;
         item.launch_block_reason = reason;
     }
 }

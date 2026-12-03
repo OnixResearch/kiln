@@ -2576,7 +2576,13 @@ fn cairn_snapshot_batch_auto_compacts_and_vacuums_bloated_ledger_while_preservin
     let mut implementer = open(path.as_path());
     let c1_dup = cairn_work("autocompact/task:1", '1', 500);
     let report = implementer
-        .admit_cairn_snapshot_batch("onix/kiln", "ready", true, &[c1_dup.clone()], 2_000)
+        .admit_cairn_snapshot_batch(
+            "onix/kiln",
+            "ready",
+            true,
+            std::slice::from_ref(&c1_dup),
+            2_000,
+        )
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(report.admitted, 0);
     assert_eq!(report.duplicate, 1);

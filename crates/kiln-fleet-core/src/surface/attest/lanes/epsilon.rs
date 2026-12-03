@@ -48,6 +48,7 @@ pub fn prove_slurm_cairn_dag_launch(
         crate::cairn_dag::CairnDagLaunchability::Launchable {
             launchable_nodes,
             total_active_nodes,
+            ..
         } => (launchable_nodes, total_active_nodes),
         other => return Err(crate::surface::attest::ActionBlock::CairnDag(other)),
     };

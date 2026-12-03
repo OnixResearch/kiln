@@ -401,9 +401,11 @@ fn durable_grant_issuance_and_crash_recovery_survive_sqlite_reopen() {
 
     let auth_path = ok(authority_state_path(&db));
     let slots = ok(ok(SqliteAuthorityState::open(&auth_path)).grant_slots_for_work(&work_id));
-    assert_eq!(slots.len(), 1);
-    assert_eq!(slots[0].phase, GrantLifecyclePhase::Issued);
-    assert_eq!(slots[0].grant_ref, Some(proof_ref(1)));
+    let [slot] = slots.as_slice() else {
+        unreachable!("expected 1 grant slot, got {}", slots.len());
+    };
+    assert_eq!(slot.phase, GrantLifecyclePhase::Issued);
+    assert_eq!(slot.grant_ref, Some(proof_ref(1)));
 }
 
 #[test]
@@ -707,14 +709,14 @@ fn parent_revocation_cascades_across_restart_and_blocks_verified_authority() {
     )
     .unwrap_or_else(|e| unreachable!("{e}"));
     let rev_view = ok(SqliteRevocationView::open(&auth_path, feed_key, MAX_AGE_MS));
-    assert_eq!(
-        ok(rev_view.is_revoked(&ProofReference::new(root_proof.to_vec()), NOW + 2_000)),
-        true
-    );
-    assert_eq!(
-        ok(rev_view.is_revoked(&ProofReference::new(proof_ref(21).to_vec()), NOW + 2_000)),
-        true
-    );
+    assert!(ok(rev_view.is_revoked(
+        &ProofReference::new(root_proof.to_vec()),
+        NOW + 2_000,
+    )));
+    assert!(ok(rev_view.is_revoked(
+        &ProofReference::new(proof_ref(21).to_vec()),
+        NOW + 2_000,
+    )));
 
     // Pending child cannot be issued; new child cannot be admitted; verified claim/renew/request fail!
     assert!(

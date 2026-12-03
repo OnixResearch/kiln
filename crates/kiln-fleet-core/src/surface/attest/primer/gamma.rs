@@ -44,6 +44,7 @@ impl super::ActionBlock {
             Self::CairnDag(verdict) => match verdict {
                 crate::cairn_dag::CairnDagLaunchability::RootNotFound => 404,
                 crate::cairn_dag::CairnDagLaunchability::RootArchived
+                | crate::cairn_dag::CairnDagLaunchability::RootAlreadyCompleted { .. }
                 | crate::cairn_dag::CairnDagLaunchability::AllTasksCompleted { .. }
                 | crate::cairn_dag::CairnDagLaunchability::DependencyCycle => 409,
                 crate::cairn_dag::CairnDagLaunchability::RepositoryEmpty
@@ -146,6 +147,9 @@ impl super::ActionBlock {
                 crate::cairn_dag::CairnDagLaunchability::NoActiveChanges => "cairn_dag_empty",
                 crate::cairn_dag::CairnDagLaunchability::RootNotFound => "cairn_dag_root_not_found",
                 crate::cairn_dag::CairnDagLaunchability::RootArchived => "cairn_dag_root_archived",
+                crate::cairn_dag::CairnDagLaunchability::RootAlreadyCompleted { .. } => {
+                    "cairn_dag_root_completed"
+                }
                 crate::cairn_dag::CairnDagLaunchability::AllTasksCompleted { .. } => {
                     "cairn_dag_all_completed"
                 }

@@ -220,12 +220,62 @@ pub(crate) fn matrix_response_for_request(
     }
 }
 
+/// Authenticated CI step-log range / cursor-tail / SSE endpoint (`GET /api/v1/ci/logs`).
+// r[impl kiln.ci.logs.indexed]
+pub(crate) fn logs_response_for_request(
+    request: &crate::server::wire::framing::Request,
+    context: &crate::server::boot::runtime::Context<'_>,
+    principal: &crate::access::Principal,
+) -> crate::engine::ApiResponse {
+    if principal.role == crate::engine::Role::Worker {
+        let mut response =
+            super::bridge::denied(request, context, Some(principal), 403, "logs_forbidden");
+        response
+            .headers
+            .push(("Cache-Control", "no-store".to_owned()));
+        return response;
+    }
+    if request.method != "GET" || !request.body.is_empty() {
+        return crate::ci_projection::error_no_store(405, "logs_read_only");
+    }
+    let max_read = u64::try_from(context.profile.bounds.max_log_read_bytes)
+        .unwrap_or(kiln_core::ci_scheduler::step_logs::MAX_LOG_READ_BYTES);
+    let accept = crate::server::wire::framing::header(request, "accept");
+    let last_event_id = crate::server::wire::framing::header(request, "last-event-id");
+    let query = match crate::ci_projection::parse_logs_query(
+        &request.target,
+        accept,
+        last_event_id,
+        max_read,
+    ) {
+        Ok(query) => query,
+        Err(code) => return crate::ci_projection::error_no_store(400, code),
+    };
+    let logs_dir = context
+        .profile
+        .state_directory
+        .join(crate::ci_projection::STEP_LOGS_SUBDIR);
+    let book = match crate::ci_projection::load_step_book_from_dir(&logs_dir, &query.step) {
+        Ok(book) => book,
+        Err(crate::ci_projection::StepLogDiskError::NotFound) => {
+            return crate::ci_projection::error_no_store(404, "step_log_unknown_step");
+        }
+        Err(crate::ci_projection::StepLogDiskError::Corrupt(code)) => {
+            return crate::ci_projection::error_no_store(503, code);
+        }
+    };
+    crate::ci_projection::logs_response(&query, &book)
+}
+
 pub(crate) fn try_route_review_and_work(
     path: &str,
     request: &crate::server::wire::framing::Request,
     context: &crate::server::boot::runtime::Context<'_>,
     principal: &crate::access::Principal,
 ) -> Option<crate::engine::ApiResponse> {
+    if path == crate::ci_projection::LOGS_ROUTE {
+        return Some(logs_response_for_request(request, context, principal));
+    }
     // r[impl kiln.review.authority]
     if path == "/api/code-review" || path.starts_with("/api/code-review/") {
         let now = match crate::engine::host_time_ms().and_then(|value| {

@@ -1618,3 +1618,332 @@ fn separate_queues_isolate_issues_and_issue_comments_and_reject_conflicts_http()
     assert!(impl_queue.is_empty().unwrap_or_else(|_| unreachable!()));
     assert_eq!(rb_queue.len().unwrap_or_else(|_| unreachable!()), 2);
 }
+
+#[derive(Debug, Default)]
+struct ScriptedStatusPort {
+    failures: std::collections::VecDeque<kiln_provider_api::PortFailure>,
+    published: Vec<StatusPlan>,
+    reconciles: usize,
+}
+
+impl StatusPort for ScriptedStatusPort {
+    fn publish(&mut self, plan: &StatusPlan) -> PortResult<Publication> {
+        if let Some(failure) = self.failures.pop_front() {
+            return Err(failure);
+        }
+        self.published.push(plan.clone());
+        Ok(Publication {
+            status_id: u64::try_from(self.published.len()).unwrap_or(u64::MAX),
+            request_identity: request_identity(plan)?,
+        })
+    }
+
+    fn reconcile(&mut self, plan: &StatusPlan) -> PortResult<Option<Publication>> {
+        self.reconciles += 1;
+        Ok(self
+            .published
+            .iter()
+            .position(|written| written == plan)
+            .map(|index| Publication {
+                status_id: u64::try_from(index + 1).unwrap_or(u64::MAX),
+                request_identity: request_identity(plan).unwrap_or_else(|_| unreachable!()),
+            }))
+    }
+}
+
+#[test]
+// r[verify kiln.ci.forge.outbox]
+fn service_outbox_backs_off_on_429_coalesces_pending_to_success_and_persists_across_restart() {
+    use kiln_core::forge_projection::{ForgeKind, OutboxLimits, RetryPolicy};
+    use kiln_provider_api::{InfrastructureFailure, PortFailure};
+
+    let root = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let admitted = admit_config(config(&root)).unwrap_or_else(|_| unreachable!());
+    let ev = event(&admitted, 'a', 1);
+    let record = plan_event(&admitted, &ev).unwrap_or_else(|_| unreachable!());
+    let run = record.run_identity.clone();
+    open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .reserve(&ev, record)
+        .unwrap_or_else(|_| unreachable!());
+
+    let limits = OutboxLimits {
+        max_entries: 16,
+        retry: RetryPolicy {
+            base_delay_ms: 1_000,
+            max_delay_ms: 8_000,
+            max_attempts: 3,
+        },
+    };
+    let remote = Arc::new(Mutex::new(Remote::default()));
+    let mut port = ScriptedStatusPort::default();
+    port.failures
+        .push_back(PortFailure::Retryable(InfrastructureFailure {
+            code: "github_status_rate_limit".into(),
+            message: "HTTP 429".into(),
+        }));
+    let workflow = Workflow {
+        profile: admitted.lattice.provider.clone(),
+        remote: Arc::clone(&remote),
+        ambiguous: false,
+        stale: false,
+        unavailable: false,
+    };
+    let mut svc = GithubService::new(
+        workflow,
+        port,
+        open_store(&admitted).unwrap_or_else(|_| unreachable!()),
+        admitted.config.clone(),
+    )
+    .with_outbox_limits(limits)
+    .unwrap_or_else(|_| unreachable!());
+
+    // Tick 1 at t=10_000: workflow dispatches, Pending hits 429 -> stays Ready and opens rate-limit window.
+    assert!(svc.tick_at(10_000).unwrap_or_else(|_| unreachable!()));
+    assert_eq!(
+        svc.outbox().rate_limited_until(ForgeKind::GitHub, 10_000),
+        Some(11_000)
+    );
+    let after_429 = open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .load(&run)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        after_429.statuses.first().map(|status| status.phase),
+        Some(crate::service::PublicationPhase::Ready)
+    );
+
+    // Tick 2 at t=10_500: workflow finishes and appends Success. Pending coalesces to Superseded,
+    // and Success respects the forge-wide 429 backoff window (zero publish attempts).
+    assert!(svc.tick_at(10_500).unwrap_or_else(|_| unreachable!()));
+    let coalesced = open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .load(&run)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        coalesced
+            .statuses
+            .iter()
+            .map(|status| (status.plan.state, status.phase))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                StatusState::Pending,
+                crate::service::PublicationPhase::Superseded
+            ),
+            (
+                StatusState::Success,
+                crate::service::PublicationPhase::Ready
+            ),
+        ]
+    );
+
+    // Simulate daemon restart while rate-limit window is still open.
+    drop(svc);
+    let restarted_workflow = Workflow {
+        profile: admitted.lattice.provider.clone(),
+        remote: Arc::clone(&remote),
+        ambiguous: false,
+        stale: false,
+        unavailable: false,
+    };
+    let mut restarted = GithubService::new(
+        restarted_workflow,
+        ScriptedStatusPort::default(),
+        open_store(&admitted).unwrap_or_else(|_| unreachable!()),
+        admitted.config.clone(),
+    )
+    .with_outbox_limits(limits)
+    .unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        restarted
+            .outbox()
+            .rate_limited_until(ForgeKind::GitHub, 10_999),
+        Some(11_000)
+    );
+    // Still inside persisted rate-limit window: Success remains Ready.
+    assert!(restarted.tick_at(10_999).unwrap_or_else(|_| unreachable!()));
+    let still_waiting = open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .load(&run)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        still_waiting.statuses.get(1).map(|status| status.phase),
+        Some(crate::service::PublicationPhase::Ready)
+    );
+
+    // At t=11_000 the window expires: Success publishes and run finishes with no remaining work.
+    assert!(restarted.tick_at(11_000).unwrap_or_else(|_| unreachable!()));
+    let done = open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .load(&run)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        done.statuses
+            .iter()
+            .map(|status| (status.plan.state, status.phase))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                StatusState::Pending,
+                crate::service::PublicationPhase::Superseded
+            ),
+            (
+                StatusState::Success,
+                crate::service::PublicationPhase::Published
+            ),
+        ]
+    );
+    assert!(!done.has_work());
+}
+
+#[test]
+// r[verify kiln.ci.forge.outbox]
+fn service_outbox_suppresses_stale_generation_and_exhausts_5xx_retry_budget() {
+    use kiln_core::forge_projection::{Lane, LaneAdvance, OutboxLimits, RetryPolicy, RevisionSha};
+    use kiln_provider_api::{InfrastructureFailure, PortFailure};
+
+    let root = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let admitted = admit_config(config(&root)).unwrap_or_else(|_| unreachable!());
+    let ev = event(&admitted, 'a', 1);
+    let record = plan_event(&admitted, &ev).unwrap_or_else(|_| unreachable!());
+    let run = record.run_identity.clone();
+    open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .reserve(&ev, record)
+        .unwrap_or_else(|_| unreachable!());
+
+    let limits = OutboxLimits {
+        max_entries: 16,
+        retry: RetryPolicy {
+            base_delay_ms: 1_000,
+            max_delay_ms: 4_000,
+            max_attempts: 2,
+        },
+    };
+    let remote = Arc::new(Mutex::new(Remote::default()));
+    let mut port = ScriptedStatusPort::default();
+    port.failures
+        .push_back(PortFailure::Retryable(InfrastructureFailure {
+            code: "github_status_server".into(),
+            message: "HTTP 503".into(),
+        }));
+    port.failures
+        .push_back(PortFailure::Retryable(InfrastructureFailure {
+            code: "github_status_server".into(),
+            message: "HTTP 503".into(),
+        }));
+    let workflow = Workflow {
+        profile: admitted.lattice.provider.clone(),
+        remote: Arc::clone(&remote),
+        ambiguous: false,
+        stale: false,
+        unavailable: false,
+    };
+    let mut svc = GithubService::new(
+        workflow,
+        port,
+        open_store(&admitted).unwrap_or_else(|_| unreachable!()),
+        admitted.config.clone(),
+    )
+    .with_outbox_limits(limits)
+    .unwrap_or_else(|_| unreachable!());
+    svc.bind_run_lane(run.clone(), Lane::PullRequest(5), 1);
+
+    // Attempt 1 (t=0): Pending hits 503 -> retrying at t=1_000.
+    assert!(svc.tick_at(0).unwrap_or_else(|_| unreachable!()));
+    // Before backoff elapses (t=500): workflow finishes and appends Success (coalesces Pending).
+    assert!(svc.tick_at(500).unwrap_or_else(|_| unreachable!()));
+    // Force-push arrives for PR #5 at generation 2 before Success can drain!
+    let newer_rev = RevisionSha::parse(&"b".repeat(40)).unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        svc.advance_lane(Lane::PullRequest(5), &newer_rev, 2)
+            .unwrap_or_else(|_| unreachable!()),
+        LaneAdvance::Advanced { dropped: 1 }
+    );
+    // Tick at t=2_000: stale generation 1 Success is suppressed, NEVER published!
+    assert!(svc.tick_at(2_000).unwrap_or_else(|_| unreachable!()));
+    let suppressed = open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .load(&run)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        suppressed
+            .statuses
+            .iter()
+            .map(|status| status.phase)
+            .collect::<Vec<_>>(),
+        vec![
+            crate::service::PublicationPhase::Superseded,
+            crate::service::PublicationPhase::Superseded,
+        ]
+    );
+    assert!(!suppressed.has_work());
+
+    // Now test bounded 5xx retry exhaustion on a fresh revision (max_attempts = 2).
+    let ev2 = event(&admitted, 'b', 2);
+    let rec2 = plan_event(&admitted, &ev2).unwrap_or_else(|_| unreachable!());
+    let run2 = rec2.run_identity.clone();
+    open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .reserve(&ev2, rec2)
+        .unwrap_or_else(|_| unreachable!());
+    svc.bind_run_lane(run2.clone(), Lane::PullRequest(5), 2);
+    // Attempt 1 at t=3_000 fails 503 -> retries at t=4_000.
+    assert!(svc.tick_at(3_000).unwrap_or_else(|_| unreachable!()));
+    let mid = open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .load(&run2)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        mid.statuses.first().map(|status| status.phase),
+        Some(crate::service::PublicationPhase::Ready)
+    );
+    // Attempt 2 at t=4_000 succeeds? Wait: we only queued 2 failures (one used by run 1, one used by run 2),
+    // so push one more 503 for run 2's second attempt by constructing a fresh service on the same DB.
+    drop(svc);
+    let mut failing_port = ScriptedStatusPort::default();
+    failing_port
+        .failures
+        .push_back(PortFailure::Retryable(InfrastructureFailure {
+            code: "github_status_server".into(),
+            message: "HTTP 503".into(),
+        }));
+    let mut svc2 = GithubService::new(
+        Workflow {
+            profile: admitted.lattice.provider.clone(),
+            remote,
+            ambiguous: false,
+            stale: false,
+            unavailable: false,
+        },
+        failing_port,
+        open_store(&admitted).unwrap_or_else(|_| unreachable!()),
+        admitted.config.clone(),
+    )
+    .with_outbox_limits(limits)
+    .unwrap_or_else(|_| unreachable!());
+    assert!(svc2.tick_at(4_000).unwrap_or_else(|_| unreachable!()));
+    let exhausted = open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .load(&run2)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        exhausted.statuses.last().map(|status| status.phase),
+        Some(crate::service::PublicationPhase::Failed)
+    );
+    assert_eq!(
+        exhausted
+            .statuses
+            .last()
+            .and_then(|status| status.error_code.as_deref()),
+        Some("github_status_server")
+    );
+}

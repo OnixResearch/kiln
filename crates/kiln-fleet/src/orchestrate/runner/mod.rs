@@ -19,12 +19,16 @@ mod tests;
 
 pub use self::cycle::{Dispatcher, TickReport};
 pub use self::helpers::{
+    CARGO_INCREMENTAL_DISABLED, CARGO_INCREMENTAL_ENV, CARGO_TARGET_DIR_ENV,
     DECISION_SUBJECT_PREFIX, EXPECTED_OUTPUT_SCHEMA, INTERACTIVE_INVOCATION_BUDGET,
     INTERACTIVE_TOKEN_BUDGET, KILN_HOLDER_TOOL, MAX_INTERACTIVE_DEADLINE_MINUTES,
-    MAX_INVENTORY_BYTES, MAX_MIRROR_POSTS_PER_TICK, MAX_REASON_CHARS, MachineChoiceInput,
+    MAX_INVENTORY_BYTES, MAX_MIRROR_POSTS_PER_TICK, MAX_REASON_CHARS,
+    MAX_WORKTREE_CARGO_TARGET_DIR_BYTES, MachineChoiceInput, RUSTC_WRAPPER_ENV,
     SESSION_REFERENCE_KIND, SESSION_REFERENCE_NAMESPACE, SHORT_IDENTITY_CHARS, STOP_NOTE,
-    WORKSPACE_CLOSED_KIND, WORKSPACE_IDENTITY_SCHEMA, WorkspaceIdentityInput,
+    WORKSPACE_CLOSED_KIND, WORKSPACE_IDENTITY_SCHEMA, WORKTREE_CARGO_TARGET_SUBDIR,
+    WorkerBootEnvironment, WorkspaceIdentityInput, append_boot_environment_prompt,
     bounded_deferred_log_fields, choose_machine, choose_machine_with_policy, core_observation,
     free_slots, free_slots_with_overrides, git_base, interactive_plan, planned_machine,
-    work_scopes, workspace_identity, worktree_path,
+    work_scopes, worker_boot_environment, workspace_identity, worktree_cargo_target_dir,
+    worktree_path,
 };

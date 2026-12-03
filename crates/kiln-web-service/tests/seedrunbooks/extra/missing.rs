@@ -36,6 +36,7 @@ fn run_release_case(
     python3: &std::path::Path,
     release_script: &std::path::Path,
     repo: &std::path::Path,
+    cargo_target_dir: &std::path::Path,
     allow_dirty: &str,
     path_env: &std::ffi::OsStr,
 ) -> super::super::TestResult<(serde_json::Value, Vec<serde_json::Value>)> {
@@ -51,12 +52,15 @@ fn run_release_case(
         ("src/lib.rs", b"#[test]\nfn ok() { assert_eq!(1, 1); }\n"),
     ];
     let _rev = super::super::setup::init_git_repo(repo, &cargo_files)?;
-    let out = std::process::Command::new(python3)
-        .arg(release_script)
-        .args(["Cargo.toml", "rc", "patch", allow_dirty])
-        .env("KILN_WORK_DIR", repo)
-        .env("PATH", path_env)
-        .output()?;
+    let out = super::super::hermetic_asset_script_command(
+        python3.as_os_str(),
+        release_script,
+        repo,
+        cargo_target_dir,
+    )
+    .args(["Cargo.toml", "rc", "patch", allow_dirty])
+    .env("PATH", path_env)
+    .output()?;
     assert!(!out.status.success());
     let (rcpt, checks) = read_receipt_checks(&repo.join("release-cut-receipt.json"))?;
     assert_ne!(
@@ -77,6 +81,7 @@ fn check_release_absent_tools(
         python3,
         release_script,
         &tmp_path.join("repo-missing-git"),
+        &tmp_path.join("cargo-target/missing-git"),
         "false",
         bin_only_cargo.as_os_str(),
     )?;
@@ -87,6 +92,7 @@ fn check_release_absent_tools(
         python3,
         release_script,
         &tmp_path.join("repo-missing-cargo"),
+        &tmp_path.join("cargo-target/missing-cargo"),
         "true",
         bin_only_git.as_os_str(),
     )?;
@@ -99,6 +105,7 @@ fn check_release_absent_tools(
         python3,
         release_script,
         &tmp_path.join("repo-missing-both"),
+        &tmp_path.join("cargo-target/missing-both"),
         "false",
         std::ffi::OsStr::new(""),
     )?;
@@ -136,12 +143,15 @@ pub fn run_absent_tools_unavailable() -> super::super::TestResult {
         repo_c.join("Cargo.toml"),
         b"[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )?;
-    let out_c = std::process::Command::new(&python3)
-        .arg(&scaffold_script)
-        .args(["mit-or-apache-2.0", "rust-and-nix", "false"])
-        .env("KILN_WORK_DIR", &repo_c)
-        .env("PATH", "")
-        .output()?;
+    let out_c = super::super::hermetic_asset_script_command(
+        python3.as_os_str(),
+        &scaffold_script,
+        &repo_c,
+        &tmp.path().join("cargo-target/scaffold-missing-cargo"),
+    )
+    .args(["mit-or-apache-2.0", "rust-and-nix", "false"])
+    .env("PATH", "")
+    .output()?;
     assert!(!out_c.status.success());
     let (rcpt_c, checks_c) = read_receipt_checks(&repo_c.join("license-ci-scaffold-receipt.json"))?;
     assert_ne!(

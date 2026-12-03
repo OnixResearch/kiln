@@ -56,6 +56,24 @@ fn load_ordered_changes(
             ),
         });
     }
+    if !req.dry_run
+        && let Some(raw_root) = req.root_change_id.as_deref()
+        && let Ok(valid_root) = crate::cairn_lifecycle::validate_change_id(raw_root)
+        && ordered.iter().any(|change| {
+            change.change_id == valid_root
+                && kiln_fleet_core::cairn_dag::cairn_change_tasks_complete(
+                    change.task_done,
+                    change.task_total,
+                )
+        })
+    {
+        return Err(super::fault::CairnDagError::Conflict {
+            code: "cairn_dag_root_completed",
+            message: format!(
+                "cairn change `{valid_root}` already has all tasks complete — archive it or launch its incomplete prerequisites directly"
+            ),
+        });
+    }
     Ok(ordered)
 }
 

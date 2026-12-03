@@ -24,6 +24,19 @@ pub const DECISION_SUBJECT_PREFIX: &str = "DECISION";
 pub const SHORT_IDENTITY_CHARS: usize = 12;
 /// Characters of a stored failure reason.
 pub const MAX_REASON_CHARS: usize = 400;
+/// Subdirectory inside each Kiln-managed worktree for its isolated Cargo target directory.
+pub const WORKTREE_CARGO_TARGET_SUBDIR: &str = ".kiln-target";
+/// Environment variable controlling Cargo's build output directory.
+pub const CARGO_TARGET_DIR_ENV: &str = "CARGO_TARGET_DIR";
+/// Environment variable controlling Cargo's incremental compilation mode.
+pub const CARGO_INCREMENTAL_ENV: &str = "CARGO_INCREMENTAL";
+/// Disabled value for `CARGO_INCREMENTAL` to prevent concurrent incremental races.
+pub const CARGO_INCREMENTAL_DISABLED: &str = "0";
+/// Environment variable for shared rustc compilation caching (`kache`/`sccache`).
+pub const RUSTC_WRAPPER_ENV: &str = "RUSTC_WRAPPER";
+/// Maximum byte length of a validated worktree Cargo target directory path.
+pub const MAX_WORKTREE_CARGO_TARGET_DIR_BYTES: usize =
+    kiln_adapter_herdr::inventory::MAX_PATH_BYTES;
 /// Bounded number of planned reconcile actions included per structured telemetry log.
 pub(crate) const MAX_RECONCILE_LOG_ACTIONS: usize = 16;
 /// Maximum number of deferred items sampled into one `dispatch.deferred` log line.

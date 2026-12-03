@@ -5,6 +5,7 @@ mod beta;
 mod delta;
 mod eps;
 mod gamma;
+mod zeta;
 
 pub(super) fn test_project(checkout: &std::path::Path) -> crate::projects::ProjectRecord {
     crate::projects::ProjectRecord {

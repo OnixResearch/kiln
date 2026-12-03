@@ -22,6 +22,8 @@ fn build_spawned_member(
         spawned_ms: now_ms,
         observed_ms: now_ms,
         failover_count: 0,
+        consecutive_capacity_errors: 0,
+        last_capacity_failure: None,
     };
     (member, brief)
 }

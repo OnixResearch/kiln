@@ -894,3 +894,276 @@ fn unsupported_graph_controls_and_unbounded_acknowledgement_fail_before_resource
     assert!(admit_config(invalid).is_err());
     assert!(!root.path().join("gitea.sqlite").exists());
 }
+
+#[derive(Debug, Default)]
+struct ScriptedStatusPort {
+    failures: std::collections::VecDeque<kiln_provider_api::PortFailure>,
+    published: Vec<StatusPlan>,
+    reconciles: usize,
+}
+
+impl StatusPort for ScriptedStatusPort {
+    fn publish(&mut self, plan: &StatusPlan) -> PortResult<Publication> {
+        if let Some(failure) = self.failures.pop_front() {
+            return Err(failure);
+        }
+        self.published.push(plan.clone());
+        Ok(Publication {
+            status_id: u64::try_from(self.published.len()).unwrap_or(u64::MAX),
+            request_identity: request_identity(plan)?,
+        })
+    }
+
+    fn reconcile(&mut self, plan: &StatusPlan) -> PortResult<Option<Publication>> {
+        self.reconciles += 1;
+        Ok(self
+            .published
+            .iter()
+            .position(|written| written == plan)
+            .map(|index| Publication {
+                status_id: u64::try_from(index + 1).unwrap_or(u64::MAX),
+                request_identity: request_identity(plan).unwrap_or_else(|_| unreachable!()),
+            }))
+    }
+}
+
+#[test]
+// r[verify kiln.ci.forge.outbox]
+fn service_outbox_backs_off_on_429_coalesces_pending_to_success_and_persists_across_restart() {
+    use kiln_core::forge_projection::{ForgeKind, OutboxLimits, RetryPolicy};
+    use kiln_provider_api::{InfrastructureFailure, PortFailure};
+
+    let root = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let admitted = admit_config(config(&root)).unwrap_or_else(|_| unreachable!());
+    let ev = event(&admitted, 'a', 1);
+    let record = plan_event(&admitted, &ev).unwrap_or_else(|_| unreachable!());
+    let run = record.run_identity.clone();
+    open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .reserve(&ev, record)
+        .unwrap_or_else(|_| unreachable!());
+
+    let limits = OutboxLimits {
+        max_entries: 16,
+        retry: RetryPolicy {
+            base_delay_ms: 1_000,
+            max_delay_ms: 8_000,
+            max_attempts: 3,
+        },
+    };
+    let remote = Arc::new(Mutex::new(Remote::default()));
+    let mut port = ScriptedStatusPort::default();
+    port.failures
+        .push_back(PortFailure::Retryable(InfrastructureFailure {
+            code: "gitea_status_rate_limit".into(),
+            message: "HTTP 429".into(),
+        }));
+    let workflow = Workflow {
+        profile: admitted.lattice.provider.clone(),
+        remote: Arc::clone(&remote),
+        ambiguous: false,
+        stale: false,
+        unavailable: false,
+    };
+    let mut svc = GiteaService::new(
+        workflow,
+        port,
+        open_store(&admitted).unwrap_or_else(|_| unreachable!()),
+        admitted.config.clone(),
+    )
+    .with_outbox_limits(limits)
+    .unwrap_or_else(|_| unreachable!());
+
+    assert!(svc.tick_at(10_000).unwrap_or_else(|_| unreachable!()));
+    assert_eq!(
+        svc.outbox().rate_limited_until(ForgeKind::Gitea, 10_000),
+        Some(11_000)
+    );
+    assert!(svc.tick_at(10_500).unwrap_or_else(|_| unreachable!()));
+    let coalesced = open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .load(&run)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        coalesced
+            .statuses
+            .iter()
+            .map(|status| (status.plan.state, status.phase))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                StatusState::Pending,
+                crate::service::PublicationPhase::Superseded
+            ),
+            (
+                StatusState::Success,
+                crate::service::PublicationPhase::Ready
+            ),
+        ]
+    );
+
+    // Restart while the rate-limit window is still open.
+    drop(svc);
+    let mut restarted = GiteaService::new(
+        Workflow {
+            profile: admitted.lattice.provider.clone(),
+            remote,
+            ambiguous: false,
+            stale: false,
+            unavailable: false,
+        },
+        ScriptedStatusPort::default(),
+        open_store(&admitted).unwrap_or_else(|_| unreachable!()),
+        admitted.config.clone(),
+    )
+    .with_outbox_limits(limits)
+    .unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        restarted
+            .outbox()
+            .rate_limited_until(ForgeKind::Gitea, 10_999),
+        Some(11_000)
+    );
+    assert!(restarted.tick_at(10_999).unwrap_or_else(|_| unreachable!()));
+    let waiting = open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .load(&run)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        waiting.statuses.get(1).map(|status| status.phase),
+        Some(crate::service::PublicationPhase::Ready)
+    );
+
+    assert!(restarted.tick_at(11_000).unwrap_or_else(|_| unreachable!()));
+    let done = open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .load(&run)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        done.statuses
+            .iter()
+            .map(|status| (status.plan.state, status.phase))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                StatusState::Pending,
+                crate::service::PublicationPhase::Superseded
+            ),
+            (
+                StatusState::Success,
+                crate::service::PublicationPhase::Published
+            ),
+        ]
+    );
+    assert!(!done.has_work());
+}
+
+#[test]
+// r[verify kiln.ci.forge.outbox]
+fn service_outbox_suppresses_stale_generation_and_refuses_domain_rejection() {
+    use kiln_core::forge_projection::{Lane, LaneAdvance, OutboxLimits, RetryPolicy, RevisionSha};
+    use kiln_provider_api::{InfrastructureFailure, PortFailure};
+
+    let root = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let admitted = admit_config(config(&root)).unwrap_or_else(|_| unreachable!());
+    let ev = event(&admitted, 'a', 1);
+    let record = plan_event(&admitted, &ev).unwrap_or_else(|_| unreachable!());
+    let run = record.run_identity.clone();
+    open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .reserve(&ev, record)
+        .unwrap_or_else(|_| unreachable!());
+
+    let limits = OutboxLimits {
+        max_entries: 16,
+        retry: RetryPolicy {
+            base_delay_ms: 1_000,
+            max_delay_ms: 4_000,
+            max_attempts: 2,
+        },
+    };
+    let remote = Arc::new(Mutex::new(Remote::default()));
+    let mut port = ScriptedStatusPort::default();
+    port.failures
+        .push_back(PortFailure::Retryable(InfrastructureFailure {
+            code: "gitea_status_server".into(),
+            message: "HTTP 502".into(),
+        }));
+    port.failures.push_back(crate::domain(
+        "gitea_status_denied",
+        "status",
+        "HTTP 403 denied",
+    ));
+    let mut svc = GiteaService::new(
+        Workflow {
+            profile: admitted.lattice.provider.clone(),
+            remote,
+            ambiguous: false,
+            stale: false,
+            unavailable: false,
+        },
+        port,
+        open_store(&admitted).unwrap_or_else(|_| unreachable!()),
+        admitted.config.clone(),
+    )
+    .with_outbox_limits(limits)
+    .unwrap_or_else(|_| unreachable!());
+    svc.bind_run_lane(run.clone(), Lane::PullRequest(9), 1);
+
+    assert!(svc.tick_at(0).unwrap_or_else(|_| unreachable!()));
+    assert!(svc.tick_at(500).unwrap_or_else(|_| unreachable!()));
+    let newer_rev = RevisionSha::parse(&"b".repeat(40)).unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        svc.advance_lane(Lane::PullRequest(9), &newer_rev, 2)
+            .unwrap_or_else(|_| unreachable!()),
+        LaneAdvance::Advanced { dropped: 1 }
+    );
+    assert!(svc.tick_at(2_000).unwrap_or_else(|_| unreachable!()));
+    let suppressed = open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .load(&run)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        suppressed
+            .statuses
+            .iter()
+            .map(|status| status.phase)
+            .collect::<Vec<_>>(),
+        vec![
+            crate::service::PublicationPhase::Superseded,
+            crate::service::PublicationPhase::Superseded,
+        ]
+    );
+    assert!(!suppressed.has_work());
+
+    // Permanent 4xx domain refusal abandons immediately (never retries).
+    let ev2 = event(&admitted, 'b', 2);
+    let rec2 = plan_event(&admitted, &ev2).unwrap_or_else(|_| unreachable!());
+    let run2 = rec2.run_identity.clone();
+    open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .reserve(&ev2, rec2)
+        .unwrap_or_else(|_| unreachable!());
+    svc.bind_run_lane(run2.clone(), Lane::PullRequest(9), 2);
+    assert!(svc.tick_at(3_000).unwrap_or_else(|_| unreachable!()));
+    let refused = open_store(&admitted)
+        .unwrap_or_else(|_| unreachable!())
+        .load(&run2)
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        refused.statuses.first().map(|status| status.phase),
+        Some(crate::service::PublicationPhase::Failed)
+    );
+    assert_eq!(
+        refused
+            .statuses
+            .first()
+            .and_then(|status| status.error_code.as_deref()),
+        Some("gitea_status_denied")
+    );
+}

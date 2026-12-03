@@ -319,11 +319,7 @@ fn lattice_accepts(
     };
     let number = |name: &str| field(name).as_u64().unwrap_or_else(|| unreachable!());
     let object = lineage.as_object().ok_or("schema")?;
-    if object
-        .keys()
-        .map(String::as_str)
-        .ne(sorted(strings("fields")))
-    {
+    if sorted(object.keys().map(String::as_str).collect()).ne(sorted(strings("fields"))) {
         return Err("fields");
     }
     if lineage.get("schema").and_then(Value::as_str) != field("schema").as_str() {

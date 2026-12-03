@@ -404,7 +404,7 @@ fn session_name(value: &str) -> bool {
         && !value.starts_with('-')
 }
 
-fn repository_name(value: &str) -> bool {
+pub(crate) fn repository_name(value: &str) -> bool {
     let mut parts = value.split('/');
     let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;

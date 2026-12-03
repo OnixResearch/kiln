@@ -29,12 +29,16 @@ fn verify_case_symlinks(env: &SymlinkEnv<'_>, case: &ScriptCase<'_>) -> super::s
     seed_minimal_repo(&repo_a)?;
     let escaped_a = env.outside.join(format!("{}-default.json", case.name));
     std::os::unix::fs::symlink(&escaped_a, repo_a.join(case.default_receipt))?;
-    let out_a = std::process::Command::new(env.python3)
-        .arg(&script)
-        .args(case.args)
-        .env("KILN_WORK_DIR", &repo_a)
-        .env("PATH", "")
-        .output()?;
+    let out_a = super::super::hermetic_asset_script_command(
+        env.python3.as_os_str(),
+        &script,
+        &repo_a,
+        &env.tmp_path
+            .join(format!("cargo-target/{}-default", case.name)),
+    )
+    .args(case.args)
+    .env("PATH", "")
+    .output()?;
     assert_eq!(
         out_a.status.code(),
         Some(2),
@@ -51,13 +55,17 @@ fn verify_case_symlinks(env: &SymlinkEnv<'_>, case: &ScriptCase<'_>) -> super::s
         .tmp_path
         .join(format!("{}-explicit-link.json", case.name));
     std::os::unix::fs::symlink(&escaped_b, &explicit_link)?;
-    let out_b = std::process::Command::new(env.python3)
-        .arg(&script)
-        .args(case.args)
-        .env("KILN_WORK_DIR", &repo_b)
-        .env("KILN_RECEIPT_PATH", &explicit_link)
-        .env("PATH", "")
-        .output()?;
+    let out_b = super::super::hermetic_asset_script_command(
+        env.python3.as_os_str(),
+        &script,
+        &repo_b,
+        &env.tmp_path
+            .join(format!("cargo-target/{}-explicit", case.name)),
+    )
+    .args(case.args)
+    .env("KILN_RECEIPT_PATH", &explicit_link)
+    .env("PATH", "")
+    .output()?;
     assert_eq!(
         out_b.status.code(),
         Some(2),

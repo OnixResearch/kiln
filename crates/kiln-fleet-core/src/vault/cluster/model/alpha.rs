@@ -5,6 +5,9 @@ pub const MAX_MEMBER_NAME_BYTES: usize = 64;
 pub const MAX_HARNESS_FIELD_BYTES: usize = 64;
 pub const MAX_SWARM_CONCURRENCY: u32 = 32;
 pub const MAX_SWARM_REPAIR_ROUNDS: u32 = 16;
+/// Consecutive transient capacity errors (e.g. HTTP 503 / rate-limit) before
+/// the watchdog triggers automatic model/provider failover.
+pub const MAX_CONSECUTIVE_CAPACITY_ERRORS: u32 = 3;
 pub const MAX_ENVELOPE_SCOPES: usize = 32;
 pub const MAX_BOARD_POSTS: usize = 4_096;
 pub const MAX_POST_BODY_BYTES: usize = 16_384;

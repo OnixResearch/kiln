@@ -1,6 +1,11 @@
 /// Evaluate whether a live Slurm Cairn DAG launch for `repository` (optionally
 /// scoped to `root_change_id` and its transitive active `depends_on` ancestors)
 /// is valid and has at least one incomplete node to submit.
+///
+/// When `root_change_id` is selected and the root itself already has 100% completed
+/// tasks, the selection is never launchable (`AllTasksCompleted` if all transitive
+/// prerequisites are also complete, or `RootAlreadyCompleted` if unfinished
+/// prerequisites remain).
 #[must_use]
 pub fn evaluate_cairn_dag_launchability(
     candidates: &[super::CairnLaunchCandidate<'_>],
@@ -13,13 +18,43 @@ pub fn evaluate_cairn_dag_launchability(
     }
 
     let (active, archived) = partition_repo_candidates(candidates, repo);
-    let included = match select_subgraph(&active, &archived, root_change_id) {
+    let (included, resolved_root) = match select_subgraph(&active, &archived, root_change_id) {
         Ok(selected) => selected,
         Err(verdict) => return verdict,
     };
 
     if has_dependency_cycle(&active, &included) {
         return super::CairnDagLaunchability::DependencyCycle;
+    }
+
+    if let Some(root_key) = resolved_root {
+        let is_root_complete = active.get(root_key).is_some_and(|node| {
+            super::cairn_change_tasks_complete(node.task_done, node.task_total)
+        });
+        let incomplete_ancestors = included
+            .iter()
+            .filter(|&&id| id != root_key)
+            .filter_map(|id| active.get(id))
+            .filter(|node| !super::cairn_change_tasks_complete(node.task_done, node.task_total))
+            .count();
+
+        if is_root_complete {
+            return if incomplete_ancestors == 0 {
+                super::CairnDagLaunchability::AllTasksCompleted {
+                    active_nodes: included.len(),
+                }
+            } else {
+                super::CairnDagLaunchability::RootAlreadyCompleted {
+                    incomplete_ancestors,
+                }
+            };
+        }
+
+        return super::CairnDagLaunchability::Launchable {
+            launchable_nodes: incomplete_ancestors.saturating_add(1),
+            total_active_nodes: included.len(),
+            incomplete_ancestors,
+        };
     }
 
     let launchable_nodes = included
@@ -36,6 +71,7 @@ pub fn evaluate_cairn_dag_launchability(
         super::CairnDagLaunchability::Launchable {
             launchable_nodes,
             total_active_nodes: included.len(),
+            incomplete_ancestors: 0,
         }
     }
 }
@@ -62,16 +98,18 @@ fn partition_repo_candidates<'a>(
     (active, archived)
 }
 
+type SelectedSubgraph<'a> = (alloc::collections::BTreeSet<&'a str>, Option<&'a str>);
+
 fn select_subgraph<'a>(
     active: &alloc::collections::BTreeMap<&'a str, super::CairnLaunchCandidate<'a>>,
     archived: &alloc::collections::BTreeSet<&'a str>,
     root_change_id: Option<&str>,
-) -> Result<alloc::collections::BTreeSet<&'a str>, super::CairnDagLaunchability> {
+) -> Result<SelectedSubgraph<'a>, super::CairnDagLaunchability> {
     let Some(root) = root_change_id.map(str::trim).filter(|s| !s.is_empty()) else {
         if active.is_empty() {
             return Err(super::CairnDagLaunchability::NoActiveChanges);
         }
-        return Ok(active.keys().copied().collect());
+        return Ok((active.keys().copied().collect(), None));
     };
     let Some((&root_key, _)) = active.get_key_value(root) else {
         return Err(if archived.contains(root) {
@@ -99,7 +137,7 @@ fn select_subgraph<'a>(
             }
         }
     }
-    Ok(visited)
+    Ok((visited, Some(root_key)))
 }
 
 fn has_dependency_cycle<'a>(

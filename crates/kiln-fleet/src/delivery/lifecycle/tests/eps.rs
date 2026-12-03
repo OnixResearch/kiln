@@ -194,6 +194,8 @@ fn cairn_change_summary_wire_compat_preserves_ready_stage_and_legacy_subset_dto(
         task_total: 5,
         tasks_complete: true,
         launchable: false,
+        root_ready: false,
+        incomplete_ancestors: 0,
         launch_block_reason: Some("All active Cairn tasks complete.".to_owned()),
         depends_on: Vec::new(),
         summary: "Done".to_owned(),
@@ -203,7 +205,42 @@ fn cairn_change_summary_wire_compat_preserves_ready_stage_and_legacy_subset_dto(
     assert!(encoded.contains("\"stage\":\"ready\""), "{encoded}");
     assert!(encoded.contains("\"tasks_complete\":true"), "{encoded}");
     assert!(encoded.contains("\"launchable\":false"), "{encoded}");
+    assert!(encoded.contains("\"root_ready\":false"), "{encoded}");
+    assert!(encoded.contains("\"incomplete_ancestors\":0"), "{encoded}");
     assert!(encoded.contains("\"launch_block_reason\""), "{encoded}");
+
+    let dto: kiln_fleet_core::wire_types::CairnChangeSummaryDto =
+        serde_json::from_str(&encoded).map_err(|err| err.to_string())?;
+    assert!(!dto.launchable);
+    assert!(!dto.root_ready);
+    assert_eq!(dto.incomplete_ancestors, 0);
+
+    // Legacy JSON omitting `root_ready` and `incomplete_ancestors` must still deserialize cleanly.
+    let legacy_json = serde_json::json!({
+        "repository": "onixresearch/kiln",
+        "change_id": "legacy-row",
+        "stage": "ready",
+        "archived": false,
+        "has_proposal": true,
+        "has_design": true,
+        "has_tasks": true,
+        "task_done": 1,
+        "task_total": 3,
+        "tasks_complete": false,
+        "launchable": true,
+        "depends_on": [],
+        "summary": "Legacy",
+        "updated_ms": 10
+    })
+    .to_string();
+    let legacy_summary: super::super::CairnChangeSummary =
+        serde_json::from_str(&legacy_json).map_err(|err| err.to_string())?;
+    assert!(!legacy_summary.root_ready);
+    assert_eq!(legacy_summary.incomplete_ancestors, 0);
+    let legacy_dto: kiln_fleet_core::wire_types::CairnChangeSummaryDto =
+        serde_json::from_str(&legacy_json).map_err(|err| err.to_string())?;
+    assert!(!legacy_dto.root_ready);
+    assert_eq!(legacy_dto.incomplete_ancestors, 0);
 
     let decoded: Result<CompatRow, _> = serde_json::from_str(&encoded);
     assert_eq!(

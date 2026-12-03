@@ -325,16 +325,27 @@ valence-core = { path = "vendor/valence/crates/valence-core" }
 [workspace.metadata.octet]
 default_scope = [
   "-p", "kiln-types",
+  "-p", "kiln-ci-core",
   "-p", "onix-kiln-core",
   "-p", "kiln-provider-api",
   "-p", "kiln-impl-core",
   "-p", "kiln-fleet-core",
   "-p", "kiln-ui-core",
+  "-p", "kiln-observe-core",
+  "-p", "kiln-build-graph",
+  "-p", "kiln-implementer",
+  "-p", "kiln-adapter-nix-eval",
+  "-p", "kiln-adapter-nix",
+  "-p", "kiln-nix-build",
+  "-p", "kiln-nix-store",
+  "-p", "kiln-adapter-github",
+  "-p", "kiln-adapter-lattice",
   "-p", "kiln-adapter-linear",
   "-p", "kiln-adapter-zulip",
   "-p", "kiln-fleet",
   "-p", "onix-kiln-cli",
   "-p", "kiln-web-service",
+  "-p", "kiln-conformance",
 ]
 cargo_check_args = ["--all-targets", "--ignore-rust-version", "--locked"]
 

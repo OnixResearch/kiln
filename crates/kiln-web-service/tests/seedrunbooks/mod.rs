@@ -97,3 +97,21 @@ pub fn find_exe(name: &str) -> TestResult<std::path::PathBuf> {
     }
     Ok(std::path::PathBuf::from(trimmed))
 }
+
+/// Build a hermetic `python3` command for running a seed-runbook asset script
+/// inside `work_dir` with an isolated per-test `CARGO_TARGET_DIR` and
+/// `CARGO_INCREMENTAL=0`, so child Cargo commands never inherit or contend on
+/// the host's global `CARGO_TARGET_DIR` while preserving `RUSTC_WRAPPER`.
+pub fn hermetic_asset_script_command(
+    python3: &std::ffi::OsStr,
+    script: &std::path::Path,
+    work_dir: &std::path::Path,
+    cargo_target_dir: &std::path::Path,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(python3);
+    cmd.arg(script)
+        .env("KILN_WORK_DIR", work_dir)
+        .env("CARGO_TARGET_DIR", cargo_target_dir)
+        .env("CARGO_INCREMENTAL", "0");
+    cmd
+}

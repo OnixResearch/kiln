@@ -72,6 +72,14 @@ pub fn post_to_board(
     if let Some(updated_member) = next.members.get_mut(&sender_name) {
         updated_member.last_post_seq = Some(post.seq);
         updated_member.observed_ms = updated_member.observed_ms.max(now_ms);
+        if matches!(
+            updated_member.state,
+            super::super::model::SwarmMemberState::Working
+                | super::super::model::SwarmMemberState::Waiting { .. }
+        ) {
+            updated_member.consecutive_capacity_errors = 0;
+            updated_member.last_capacity_failure = None;
+        }
     }
     next.updated_ms = next.updated_ms.max(now_ms);
     Ok((next, post))

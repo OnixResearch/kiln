@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use crate::hc::{
     HC_LIVE_STATE, agent_from_hc_get, decode_hc_agent_list, decode_hc_get, decode_hc_pane_list,
     decode_hc_read, decode_hc_run_output, enrich_pane_from_hc_get, hc_get_args, hc_interrupt_args,
-    hc_keys_args, hc_kill_args, hc_ls_args, hc_read_args, hc_run_args, hc_send_args,
-    observation_from_hc_get, validate_window_keys, validate_window_text,
+    hc_keys_args, hc_kill_args, hc_ls_args, hc_read_args, hc_run_args, hc_run_args_with_dev_shell,
+    hc_send_args, observation_from_hc_get, validate_window_keys, validate_window_text,
 };
 pub use crate::hc::{MAX_WINDOW_KEY_BYTES, MAX_WINDOW_KEYS, MAX_WINDOW_TEXT_BYTES};
 use crate::inventory::{
@@ -36,6 +36,9 @@ use crate::inventory::{
 };
 use crate::placement::{
     AGENT_NAME_PREFIX, MachineLoad, Occupancy, attempt_short, count_occupancy, kiln_agent_name,
+};
+use crate::worktree::{
+    DevShellConfig, jj_workspace_add_args, jj_workspace_forget_args, worktree_path_under_root,
 };
 
 pub const MAX_DETAIL_BYTES: usize = 192;
@@ -861,6 +864,85 @@ impl HerdrClient {
             .collect())
     }
 
+    /// Provision a first-class Jujutsu workspace via `jj workspace add --name <slug> <path>`
+    /// under `<worktree_root>/<org>/<repo>/<slug>` (typically
+    /// `~/.local/state/worktrees/<org>/<repo>/<slug>`), enforcing worktree path
+    /// hygiene before spawning any child process.
+    ///
+    /// # Errors
+    /// Refuses unknown or remote machines, unknown repositories, invalid slugs,
+    /// non-absolute `jj` executables, or paths under `/tmp`, `/var/tmp`, or
+    /// canonical repository checkouts before running `jj`.
+    pub fn provision_jj_workspace(
+        &self,
+        machine: &str,
+        repository: &str,
+        slug: &str,
+        base_revision: Option<&str>,
+        jj_executable: &Path,
+    ) -> Result<String, HerdrFailure> {
+        let machine = self.machine(machine)?;
+        if machine.herdr_machine.is_some() {
+            return Err(HerdrFailure::rejected(
+                "local jj workspace provisioning requires a local machine entry",
+            ));
+        }
+        if !jj_executable.is_absolute() {
+            return Err(HerdrFailure::rejected(
+                "jj executable must be an absolute path",
+            ));
+        }
+        let checkout = machine.checkout(repository).ok_or_else(|| {
+            HerdrFailure::rejected(format!(
+                "repository {} is not configured on machine {}",
+                bounded(repository),
+                machine.label
+            ))
+        })?;
+        let path =
+            worktree_path_under_root(&machine.worktree_root, repository, slug, Some(checkout))?;
+        let args = jj_workspace_add_args(checkout, slug, &path, base_revision)?;
+        let _stdout =
+            self.execute_program(jj_executable, &args, Effect::Mutation, self.timeout())?;
+        Ok(path)
+    }
+
+    /// Forget a previously provisioned Jujutsu workspace via `jj workspace forget <slug>`.
+    ///
+    /// # Errors
+    /// Refuses unknown or remote machines, unknown repositories, invalid slugs,
+    /// or non-absolute `jj` executables before running `jj`.
+    pub fn forget_jj_workspace(
+        &self,
+        machine: &str,
+        repository: &str,
+        slug: &str,
+        jj_executable: &Path,
+    ) -> Result<(), HerdrFailure> {
+        let machine = self.machine(machine)?;
+        if machine.herdr_machine.is_some() {
+            return Err(HerdrFailure::rejected(
+                "local jj workspace forget requires a local machine entry",
+            ));
+        }
+        if !jj_executable.is_absolute() {
+            return Err(HerdrFailure::rejected(
+                "jj executable must be an absolute path",
+            ));
+        }
+        let checkout = machine.checkout(repository).ok_or_else(|| {
+            HerdrFailure::rejected(format!(
+                "repository {} is not configured on machine {}",
+                bounded(repository),
+                machine.label
+            ))
+        })?;
+        let args = jj_workspace_forget_args(checkout, slug)?;
+        let _stdout =
+            self.execute_program(jj_executable, &args, Effect::Mutation, self.timeout())?;
+        Ok(())
+    }
+
     /// Start one configured agent kind in an available shell pane.
     ///
     /// A replayed start, where `name` already names the same kind in the same
@@ -960,6 +1042,74 @@ impl HerdrClient {
                     Err(failure) => Err(failure),
                 }
             }
+        }
+    }
+
+    /// Start one configured agent kind in an available shell pane, optionally
+    /// wrapping the launch command in a hermetic `nix develop --command ...`
+    /// dev shell when `dev_shell` is `Some`.
+    ///
+    /// When `dev_shell` is `None`, behaves identically to [`Self::start_agent`].
+    ///
+    /// # Errors
+    /// Refuses invalid dev-shell configs, legacy `herdr` backends when
+    /// `dev_shell` is requested (unsupported capability fails closed before
+    /// external effects), unconfigured kinds, and invalid names/panes.
+    pub fn start_agent_with_dev_shell(
+        &self,
+        machine: &str,
+        pane: &str,
+        name: &str,
+        kind: AgentKind,
+        dev_shell: Option<&DevShellConfig>,
+    ) -> Result<StartedAgent, HerdrFailure> {
+        let Some(cfg) = dev_shell else {
+            return self.start_agent(machine, pane, name, kind);
+        };
+        cfg.validate()?;
+        let machine = self.machine(machine)?;
+        let configured = machine.agent(kind).ok_or_else(|| {
+            HerdrFailure::rejected(format!(
+                "agent kind {} is not configured on machine {}",
+                kind.as_str(),
+                machine.label
+            ))
+        })?;
+        if !kiln_agent_name(name) {
+            return Err(HerdrFailure::rejected("agent name is invalid"));
+        }
+        if self.inventory.effective_backend() != HerdrBackend::Hc {
+            return Err(HerdrFailure::rejected(
+                "hermetic dev-shell launch wrapping requires the hc backend",
+            ));
+        }
+        let cwd = if absolute_path(pane) {
+            pane
+        } else if handle(pane) {
+            let trimmed = machine.worktree_root.trim_end_matches('/');
+            if trimmed.is_empty() { "/" } else { trimmed }
+        } else {
+            return Err(HerdrFailure::rejected("pane id is invalid"));
+        };
+        let deadline = self
+            .inventory
+            .start_timeout_ms
+            .saturating_add(self.inventory.timeout_ms);
+        let args =
+            hc_run_args_with_dev_shell(machine, cwd, name, kind, &configured.args, Some(cfg))?;
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match self.execute(machine, &arg_refs, Effect::Mutation, deadline) {
+            Ok(stdout) => {
+                let agent = decode_hc_run_output(&stdout, machine, name, kind, pane)?;
+                Ok(StartedAgent {
+                    agent,
+                    replayed: false,
+                })
+            }
+            Err(failure) if failure.is_code(codes::AGENT_NAME_TAKEN) => {
+                self.reconcile_hc_start(machine, name, kind, failure)
+            }
+            Err(failure) => Err(failure),
         }
     }
 
@@ -1245,6 +1395,84 @@ impl HerdrClient {
 
     const fn timeout(&self) -> u64 {
         self.inventory.timeout_ms
+    }
+
+    fn execute_program(
+        &self,
+        program: &Path,
+        args: &[String],
+        effect: Effect,
+        timeout_ms: u64,
+    ) -> Result<Vec<u8>, HerdrFailure> {
+        let policy = OutcomePolicy::new(vec![0], true, false).map_err(|_| {
+            HerdrFailure::new(
+                FailureClass::Unavailable,
+                "herdr execution policy is invalid",
+            )
+        })?;
+        let request = RunRequest {
+            command: CommandSpec {
+                program: program.to_path_buf(),
+                args: args.iter().map(OsString::from).collect(),
+                current_dir: PathBuf::from(&self.inventory.environment.home),
+                environment_mode: EnvironmentMode::Clear,
+                environment: self
+                    .inventory
+                    .environment
+                    .entries()
+                    .into_iter()
+                    .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+                    .collect(),
+                input: Input::Null,
+            },
+            limits: ExecutionLimits {
+                timeout_ms,
+                stdin_max_bytes: STDIN_MAX_BYTES,
+                stdout_max_bytes: self.inventory.max_output_bytes,
+                stderr_max_bytes: self.inventory.max_output_bytes,
+                poll_interval_ms: POLL_INTERVAL_MS,
+                teardown_timeout_ms: TEARDOWN_TIMEOUT_MS,
+            },
+            termination_scope: TerminationScope::ProcessGroup,
+            outcome_policy: policy,
+        };
+        let result = match &self.cancellation {
+            Some(flag) => run_with_cancellation(request, flag),
+            None => run(request),
+        };
+        match result {
+            Ok(output) if output.disposition == Disposition::Succeeded => Ok(output.stdout.bytes),
+            Ok(output) => {
+                let text = detail(&output.stderr.bytes).or_else(|| detail(&output.stdout.bytes));
+                match (output.completion, output.disposition) {
+                    (Completion::TimedOut, _) | (_, Disposition::TimedOut) => {
+                        Err(HerdrFailure::new(
+                            effect.uncertain(),
+                            "worktree command exceeded its deadline",
+                        ))
+                    }
+                    (Completion::Cancelled, _) | (_, Disposition::Cancelled) => Err(
+                        HerdrFailure::new(effect.uncertain(), "worktree command was cancelled"),
+                    ),
+                    (_, Disposition::OutputLimitExceeded(_)) => Err(HerdrFailure::new(
+                        effect.malformed(),
+                        "worktree command output exceeds its bound",
+                    )),
+                    _ => Err(HerdrFailure::new(
+                        effect.uncertain(),
+                        text.unwrap_or_else(|| "worktree command exited with an error".to_owned()),
+                    )),
+                }
+            }
+            Err(error) if spawn_failed(&error) => Err(HerdrFailure::new(
+                FailureClass::Unavailable,
+                "worktree executable could not be started",
+            )),
+            Err(_) => Err(HerdrFailure::new(
+                effect.uncertain(),
+                "worktree command execution failed",
+            )),
+        }
     }
 
     fn execute(
@@ -1592,7 +1820,7 @@ pub fn pane_handle(value: &str) -> bool {
     is_legacy || is_hc
 }
 
-fn branch_name(value: &str) -> bool {
+pub(crate) fn branch_name(value: &str) -> bool {
     token(value, MAX_BRANCH_BYTES)
         && !value.starts_with(['-', '/', '.'])
         && !value.ends_with(['/', '.'])
@@ -1603,7 +1831,7 @@ fn branch_name(value: &str) -> bool {
         && !value.contains(['~', '^', ':', '?', '*', '[', '\\'])
 }
 
-fn commit_hex(value: &str) -> bool {
+pub(crate) fn commit_hex(value: &str) -> bool {
     COMMIT_HEX_LENGTHS.contains(&value.len())
         && value
             .bytes()
@@ -2132,5 +2360,120 @@ mod tests {
                 .unwrap_or_else(|| unreachable!("invalid window control input must be rejected"));
             assert_eq!(err.class, FailureClass::Rejected);
         }
+    }
+
+    #[test]
+    fn client_worktree_hygiene_and_jj_and_dev_shell_fail_closed_before_spawning() {
+        use std::collections::BTreeMap;
+
+        use crate::inventory::{AgentSlots, HerdrEnvironment, INVENTORY_SCHEMA};
+
+        let tmp_machine = HerdrMachine {
+            label: "bad-tmp".to_owned(),
+            herdr_machine: None,
+            ssh_target: None,
+            worktree_root: "/tmp/kiln-worktrees".to_owned(),
+            repositories: BTreeMap::from([(
+                "OnixResearch/kiln".to_owned(),
+                "/home/brittonr/git/OnixResearch/kiln".to_owned(),
+            )]),
+            agents: vec![AgentSlots {
+                kind: AgentKind::Omp,
+                slots: 1,
+                args: Vec::new(),
+            }],
+        };
+        let remote_machine = HerdrMachine {
+            label: "aspen3".to_owned(),
+            herdr_machine: Some("aspen3".to_owned()),
+            ssh_target: Some("brittonr@aspen3".to_owned()),
+            worktree_root: "/home/brittonr/.local/state/worktrees".to_owned(),
+            repositories: BTreeMap::from([(
+                "OnixResearch/kiln".to_owned(),
+                "/home/brittonr/git/OnixResearch/kiln".to_owned(),
+            )]),
+            agents: vec![AgentSlots {
+                kind: AgentKind::Omp,
+                slots: 1,
+                args: Vec::new(),
+            }],
+        };
+        let inv = HerdrInventory {
+            schema: INVENTORY_SCHEMA.to_owned(),
+            executable: PathBuf::from("/run/current-system/sw/bin/herdr"),
+            backend: Some(HerdrBackend::Herdr),
+            session: "kiln".to_owned(),
+            environment: HerdrEnvironment {
+                home: "/home/brittonr".to_owned(),
+                path: "/bin".to_owned(),
+                xdg_runtime_dir: None,
+                xdg_config_home: None,
+                ssh_auth_sock: None,
+            },
+            timeout_ms: 1_000,
+            start_timeout_ms: 1_000,
+            max_output_bytes: 4_096,
+            machines: vec![tmp_machine, remote_machine],
+        };
+        let client =
+            HerdrClient::new(inv).unwrap_or_else(|err| unreachable!("inventory must build: {err}"));
+
+        // /tmp worktree_root is rejected before spawning for jj workspace provisioning.
+        let jj_tmp_err = client
+            .provision_jj_workspace(
+                "bad-tmp",
+                "OnixResearch/kiln",
+                "fix-6",
+                None,
+                Path::new("/run/current-system/sw/bin/jj"),
+            )
+            .err()
+            .unwrap_or_else(|| unreachable!("jj workspace under /tmp must be rejected"));
+        assert_eq!(jj_tmp_err.class, FailureClass::Rejected);
+
+        // Remote machine refused for local jj workspace provisioning/forgetting.
+        let jj_remote_err = client
+            .provision_jj_workspace(
+                "aspen3",
+                "OnixResearch/kiln",
+                "fix-6",
+                None,
+                Path::new("/run/current-system/sw/bin/jj"),
+            )
+            .err()
+            .unwrap_or_else(|| unreachable!("remote jj workspace must be rejected"));
+        assert_eq!(jj_remote_err.class, FailureClass::Rejected);
+
+        let jj_forget_remote_err = client
+            .forget_jj_workspace(
+                "aspen3",
+                "OnixResearch/kiln",
+                "fix-6",
+                Path::new("/run/current-system/sw/bin/jj"),
+            )
+            .err()
+            .unwrap_or_else(|| unreachable!("remote jj forget must be rejected"));
+        assert_eq!(jj_forget_remote_err.class, FailureClass::Rejected);
+
+        // Relative jj binary path refused before spawning.
+        let jj_rel_err = client
+            .forget_jj_workspace("bad-tmp", "OnixResearch/kiln", "fix-6", Path::new("jj"))
+            .err()
+            .unwrap_or_else(|| unreachable!("relative jj binary must be rejected"));
+        assert_eq!(jj_rel_err.class, FailureClass::Rejected);
+
+        // Legacy herdr backend refuses dev-shell launch wrapping before external effects.
+        let dev_shell = DevShellConfig::new();
+        let legacy_dev_err = client
+            .start_agent_with_dev_shell(
+                "bad-tmp",
+                "w1:p1",
+                "kiln-0123456789ab",
+                AgentKind::Omp,
+                Some(&dev_shell),
+            )
+            .err()
+            .unwrap_or_else(|| unreachable!("legacy backend must reject dev-shell wrapping"));
+        assert_eq!(legacy_dev_err.class, FailureClass::Rejected);
     }
 }

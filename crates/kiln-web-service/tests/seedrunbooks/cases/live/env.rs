@@ -56,6 +56,8 @@ fn spawn_server(
                 &super::super::super::catalog_dir()?.to_string_lossy(),
             ])
             .env("NOTIFY_SOCKET", &notify_path)
+            .env("CARGO_TARGET_DIR", dir.join("cargo-target"))
+            .env("CARGO_INCREMENTAL", "0")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .spawn()?,

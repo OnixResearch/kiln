@@ -9,14 +9,18 @@ fn run_scan_script(
     );
     let target_checkout = dir.join("repos/kiln-security-audit");
     let receipt_out = dir.join("security-audit-receipt.json");
-    let script_output = std::process::Command::new("python3")
-        .arg(&script_path)
-        .args([".", "all", "false"])
-        .env("KILN_WORK_DIR", &target_checkout)
-        .env("KILN_RECEIPT_PATH", &receipt_out)
-        .env("LATTICE_SOURCE_REPOSITORY", "onixresearch/kiln")
-        .env("LATTICE_SOURCE_REVISION", expected_sec_rev)
-        .output()?;
+    let cargo_target = dir.join("cargo-target/security-audit");
+    let script_output = super::super::hermetic_asset_script_command(
+        std::ffi::OsStr::new("python3"),
+        &script_path,
+        &target_checkout,
+        &cargo_target,
+    )
+    .args([".", "all", "false"])
+    .env("KILN_RECEIPT_PATH", &receipt_out)
+    .env("LATTICE_SOURCE_REPOSITORY", "onixresearch/kiln")
+    .env("LATTICE_SOURCE_REVISION", expected_sec_rev)
+    .output()?;
     assert!(
         script_output.status.success(),
         "stderr: {}",

@@ -10,7 +10,7 @@ const MAX_DIRECT_CHILDREN: usize = 32;
 pub enum AgentLineage {
     Unsupported,
     Unobserved,
-    Recorded { receipt: LineageReceipt },
+    Recorded { receipt: Box<LineageReceipt> },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -74,8 +74,10 @@ impl LineageReceipt {
             edge.parent_id == self.root_id
                 && edge.child_id != self.root_id
                 && super::hash(&edge.child_id)
-                && !self.edges[..index]
+                && !self
+                    .edges
                     .iter()
+                    .take(index)
                     .any(|other| other.child_id == edge.child_id)
         })
     }

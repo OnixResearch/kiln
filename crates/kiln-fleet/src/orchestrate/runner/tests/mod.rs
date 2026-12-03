@@ -1,5 +1,6 @@
 //! Unit tests for the dispatch runner helpers.
 
+mod boot_env;
 mod routing;
 
 pub(super) fn machine(

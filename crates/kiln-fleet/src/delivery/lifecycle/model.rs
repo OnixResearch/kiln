@@ -83,6 +83,10 @@ pub struct CairnChangeSummary {
     pub tasks_complete: bool,
     #[serde(default = "crate::runtime::default_false")]
     pub launchable: bool,
+    #[serde(default = "crate::runtime::default_false")]
+    pub root_ready: bool,
+    #[serde(default = "crate::runtime::default_zero_u32")]
+    pub incomplete_ancestors: u32,
     #[serde(
         default = "crate::runtime::default_none",
         skip_serializing_if = "Option::is_none"

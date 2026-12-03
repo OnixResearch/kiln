@@ -71,6 +71,215 @@ pub fn worktree_path(
     ))
 }
 
+/// Deterministic, bounded Cargo target directory isolated to one worker worktree
+/// (`<worktree_path>/.kiln-target`).
+///
+/// # Errors
+/// Returns a diagnostic when `worktree_path` is empty, relative, root-only,
+/// contains parent traversal or control characters, or exceeds path bounds.
+pub fn worktree_cargo_target_dir(worktree_path: &str) -> Result<String, String> {
+    if worktree_path.is_empty() || worktree_path.trim().is_empty() {
+        return Err("worktree path is empty".to_owned());
+    }
+    if !worktree_path.starts_with('/') {
+        return Err("worktree path must be absolute".to_owned());
+    }
+    if worktree_path.chars().any(char::is_control) {
+        return Err("worktree path must not contain control characters".to_owned());
+    }
+    if worktree_path.split('/').any(|segment| segment == "..") {
+        return Err("worktree path must not contain parent traversal segments".to_owned());
+    }
+    let trimmed = worktree_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("worktree path must not be filesystem root".to_owned());
+    }
+    let target_dir = format!(
+        "{trimmed}/{}",
+        super::constants::WORKTREE_CARGO_TARGET_SUBDIR
+    );
+    if target_dir.len() > super::constants::MAX_WORKTREE_CARGO_TARGET_DIR_BYTES {
+        return Err("worktree cargo target directory exceeds maximum path length".to_owned());
+    }
+    Ok(target_dir)
+}
+
+/// Validated Cargo build-isolation environment for a Kiln-managed worker worktree.
+///
+/// Pins `CARGO_TARGET_DIR` to `<worktree_path>/.kiln-target` and sets
+/// `CARGO_INCREMENTAL=0` so concurrent workers never contend on a global
+/// target lock or race on shared incremental artifacts, while preserving
+/// `RUSTC_WRAPPER` (`kache`/`sccache`) for fast shared compilation caching.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerBootEnvironment {
+    cargo_target_dir: String,
+    cargo_incremental: String,
+    rustc_wrapper: Option<String>,
+}
+
+impl WorkerBootEnvironment {
+    /// Construct a validated boot environment for `worktree_path`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `worktree_path` or `rustc_wrapper` fails
+    /// validation.
+    pub fn for_worktree(worktree_path: &str, rustc_wrapper: Option<&str>) -> Result<Self, String> {
+        let cargo_target_dir = worktree_cargo_target_dir(worktree_path)?;
+        let validated_wrapper = match rustc_wrapper {
+            Some(wrapper) => {
+                if wrapper.is_empty() || wrapper.trim().is_empty() {
+                    return Err("RUSTC_WRAPPER must not be empty".to_owned());
+                }
+                if wrapper.chars().any(char::is_control) {
+                    return Err("RUSTC_WRAPPER must not contain control characters".to_owned());
+                }
+                if wrapper.len() > super::constants::MAX_WORKTREE_CARGO_TARGET_DIR_BYTES {
+                    return Err("RUSTC_WRAPPER exceeds maximum path length".to_owned());
+                }
+                Some(wrapper.to_owned())
+            }
+            None => None,
+        };
+        Ok(Self {
+            cargo_target_dir,
+            cargo_incremental: super::constants::CARGO_INCREMENTAL_DISABLED.to_owned(),
+            rustc_wrapper: validated_wrapper,
+        })
+    }
+
+    /// Isolated `CARGO_TARGET_DIR` bound to this worktree.
+    #[must_use]
+    pub fn cargo_target_dir(&self) -> &str {
+        &self.cargo_target_dir
+    }
+
+    /// Forced `CARGO_INCREMENTAL` value (`"0"`).
+    #[must_use]
+    pub fn cargo_incremental(&self) -> &str {
+        &self.cargo_incremental
+    }
+
+    /// Optional explicit `RUSTC_WRAPPER` preserved for shared compilation caching.
+    #[must_use]
+    pub fn rustc_wrapper(&self) -> Option<&str> {
+        self.rustc_wrapper.as_deref()
+    }
+
+    /// Deterministic environment variable entries enforced for this worker.
+    #[must_use]
+    pub fn env_entries(&self) -> Vec<(&'static str, &str)> {
+        let mut entries = Vec::with_capacity(3);
+        entries.push((
+            super::constants::CARGO_TARGET_DIR_ENV,
+            self.cargo_target_dir.as_str(),
+        ));
+        entries.push((
+            super::constants::CARGO_INCREMENTAL_ENV,
+            self.cargo_incremental.as_str(),
+        ));
+        if let Some(wrapper) = self.rustc_wrapper.as_deref() {
+            entries.push((super::constants::RUSTC_WRAPPER_ENV, wrapper));
+        }
+        entries
+    }
+
+    /// Inject isolated Cargo variables into `env`, overwriting any inherited
+    /// `CARGO_TARGET_DIR` / `CARGO_INCREMENTAL` while preserving an existing
+    /// `RUSTC_WRAPPER` unless this spec explicitly overrides it.
+    pub fn apply_to_env(&self, env: &mut std::collections::BTreeMap<String, String>) {
+        env.insert(
+            super::constants::CARGO_TARGET_DIR_ENV.to_owned(),
+            self.cargo_target_dir.clone(),
+        );
+        env.insert(
+            super::constants::CARGO_INCREMENTAL_ENV.to_owned(),
+            self.cargo_incremental.clone(),
+        );
+        if let Some(wrapper) = self.rustc_wrapper.as_ref() {
+            env.insert(
+                super::constants::RUSTC_WRAPPER_ENV.to_owned(),
+                wrapper.clone(),
+            );
+        }
+    }
+
+    /// Merge this isolated Cargo spec onto a base environment entry list,
+    /// replacing any inherited `CARGO_TARGET_DIR` or `CARGO_INCREMENTAL` while
+    /// preserving `RUSTC_WRAPPER` and all other entries in deterministic order.
+    #[must_use]
+    pub fn merge_env_entries(&self, base: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut merged = Vec::with_capacity(base.len().saturating_add(3));
+        for &(key, value) in base {
+            if key == super::constants::CARGO_TARGET_DIR_ENV
+                || key == super::constants::CARGO_INCREMENTAL_ENV
+                || (self.rustc_wrapper.is_some() && key == super::constants::RUSTC_WRAPPER_ENV)
+            {
+                continue;
+            }
+            merged.push((key.to_owned(), value.to_owned()));
+        }
+        for (key, value) in self.env_entries() {
+            merged.push((key.to_owned(), value.to_owned()));
+        }
+        merged
+    }
+
+    /// Render the isolated Cargo environment guidance for a worker's boot prompt.
+    #[must_use]
+    pub fn render_prompt_section(&self) -> String {
+        let mut section = format!(
+            "\nBuild isolation environment (use for all Cargo commands in this worktree):\n- {}={}\n- {}={}\n",
+            super::constants::CARGO_TARGET_DIR_ENV,
+            self.cargo_target_dir,
+            super::constants::CARGO_INCREMENTAL_ENV,
+            self.cargo_incremental,
+        );
+        if let Some(wrapper) = self.rustc_wrapper.as_deref() {
+            section.push_str(&format!(
+                "- {}={wrapper}\n",
+                super::constants::RUSTC_WRAPPER_ENV
+            ));
+        } else {
+            section.push_str(&format!(
+                "- Preserve {} if configured for shared compilation caching.\n",
+                super::constants::RUSTC_WRAPPER_ENV
+            ));
+        }
+        section
+    }
+}
+
+/// Build the validated [`WorkerBootEnvironment`] for `worktree_path`.
+///
+/// # Errors
+/// Returns a diagnostic when `worktree_path` or `rustc_wrapper` fails validation.
+pub fn worker_boot_environment(
+    worktree_path: &str,
+    rustc_wrapper: Option<&str>,
+) -> Result<WorkerBootEnvironment, String> {
+    WorkerBootEnvironment::for_worktree(worktree_path, rustc_wrapper)
+}
+
+/// Append the worktree's Cargo isolation section to an attempt prompt while
+/// enforcing `kiln_fleet_core::MAX_PROMPT_BYTES`.
+///
+/// # Errors
+/// Returns a diagnostic if the combined prompt exceeds `MAX_PROMPT_BYTES`.
+pub fn append_boot_environment_prompt(
+    base_prompt: &str,
+    boot_env: &WorkerBootEnvironment,
+) -> Result<String, String> {
+    let section = boot_env.render_prompt_section();
+    let total_len = base_prompt.len().saturating_add(section.len());
+    if total_len > kiln_fleet_core::MAX_PROMPT_BYTES {
+        return Err("attempt prompt with boot environment exceeds maximum prompt bytes".to_owned());
+    }
+    let mut combined = String::with_capacity(total_len);
+    combined.push_str(base_prompt);
+    combined.push_str(&section);
+    Ok(combined)
+}
+
 /// BLAKE3 over the attempt, fence, machine, worktree path, branch and base:
 /// the interactive plan's workspace identity, which the herdr receipt binds.
 ///

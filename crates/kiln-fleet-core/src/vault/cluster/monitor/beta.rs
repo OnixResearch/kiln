@@ -37,6 +37,46 @@ fn inspect_working_member(
     })
 }
 
+pub(super) fn default_capacity_failover_reason(
+    kind: super::super::model::CapacityFailureKind,
+    consecutive_errors: u32,
+) -> alloc::string::String {
+    match kind {
+        super::super::model::CapacityFailureKind::QuotaExhausted => {
+            alloc::format!("{} (immediate failover)", kind.as_str())
+        }
+        super::super::model::CapacityFailureKind::Http503Unavailable
+        | super::super::model::CapacityFailureKind::RateLimited => {
+            alloc::format!(
+                "{} after {consecutive_errors} consecutive capacity errors",
+                kind.as_str()
+            )
+        }
+    }
+}
+
+fn inspect_capacity_failover(
+    run: &super::super::model::SwarmRun,
+    member: &super::super::model::SwarmMember,
+) -> Option<super::WatchdogAction> {
+    if !member.capacity_failover_due() {
+        return None;
+    }
+    let failure_kind = member
+        .last_capacity_failure
+        .unwrap_or(super::super::model::CapacityFailureKind::Http503Unavailable);
+    let board_cursor = member.last_read_seq.min(run.board.head_seq());
+    let reason = default_capacity_failover_reason(failure_kind, member.consecutive_capacity_errors);
+    Some(super::WatchdogAction::CapacityFailoverCandidate {
+        member: member.name.clone(),
+        failure_kind,
+        consecutive_errors: member.consecutive_capacity_errors,
+        checkpoint_commit: None,
+        board_cursor,
+        reason,
+    })
+}
+
 fn inspect_waiting_member(
     run: &super::super::model::SwarmRun,
     member: &super::super::model::SwarmMember,
@@ -82,14 +122,22 @@ pub fn evaluate_watchdog(
         active_count = active_count.saturating_add(1);
         match &member.state {
             super::super::model::SwarmMemberState::Waiting { since_seq } => {
-                waiting_members.push(member.name.clone());
-                if let Some(action) = inspect_waiting_member(run, member, *since_seq) {
-                    has_any_wake = true;
+                if let Some(action) = inspect_capacity_failover(run, member) {
                     actions.push(action);
+                } else {
+                    waiting_members.push(member.name.clone());
+                    if let Some(action) = inspect_waiting_member(run, member, *since_seq) {
+                        has_any_wake = true;
+                        actions.push(action);
+                    }
                 }
             }
             super::super::model::SwarmMemberState::Working => {
-                if let Some(action) = inspect_working_member(run, member, fleet_claims, now_ms) {
+                if let Some(action) = inspect_capacity_failover(run, member) {
+                    actions.push(action);
+                } else if let Some(action) =
+                    inspect_working_member(run, member, fleet_claims, now_ms)
+                {
                     actions.push(action);
                 }
             }
@@ -99,12 +147,23 @@ pub fn evaluate_watchdog(
                 reason,
                 ..
             } => {
-                actions.push(super::WatchdogAction::QuotaFailoverCandidate {
-                    member: member.name.clone(),
-                    checkpoint_commit: checkpoint_commit.clone(),
-                    board_cursor: *board_cursor,
-                    paused_reason: reason.clone(),
-                });
+                if let Some(failure_kind) = member.last_capacity_failure {
+                    actions.push(super::WatchdogAction::CapacityFailoverCandidate {
+                        member: member.name.clone(),
+                        failure_kind,
+                        consecutive_errors: member.consecutive_capacity_errors,
+                        checkpoint_commit: checkpoint_commit.clone(),
+                        board_cursor: *board_cursor,
+                        reason: reason.clone(),
+                    });
+                } else {
+                    actions.push(super::WatchdogAction::QuotaFailoverCandidate {
+                        member: member.name.clone(),
+                        checkpoint_commit: checkpoint_commit.clone(),
+                        board_cursor: *board_cursor,
+                        paused_reason: reason.clone(),
+                    });
+                }
             }
             super::super::model::SwarmMemberState::Retired
             | super::super::model::SwarmMemberState::Terminal => {}
@@ -160,6 +219,41 @@ fn apply_watchdog_action(
             alloc::format!("quota_failover {member} (cursor {board_cursor})"),
             super::super::feed::MentionTarget::Role(super::super::model::SwarmRole::Coordinator),
         ),
+        super::WatchdogAction::CapacityFailoverCandidate {
+            member,
+            failure_kind,
+            consecutive_errors,
+            checkpoint_commit,
+            board_cursor,
+            reason,
+        } => {
+            if let Some(target) = next.members.get_mut(member)
+                && target.state.is_active()
+                && !matches!(
+                    target.state,
+                    super::super::model::SwarmMemberState::PausedQuota { .. }
+                )
+            {
+                target.state = super::super::model::SwarmMemberState::PausedQuota {
+                    checkpoint_commit: checkpoint_commit.clone(),
+                    board_cursor: *board_cursor,
+                    reason: reason.clone(),
+                    paused_ms: now_ms,
+                };
+                target.last_read_seq = *board_cursor;
+                target.last_capacity_failure = Some(*failure_kind);
+                target.observed_ms = target.observed_ms.max(now_ms);
+            }
+            (
+                alloc::format!(
+                    "capacity_failover {member} (kind={} errors={consecutive_errors} cursor={board_cursor})",
+                    failure_kind.as_str()
+                ),
+                super::super::feed::MentionTarget::Role(
+                    super::super::model::SwarmRole::Coordinator,
+                ),
+            )
+        }
     }
 }
 

@@ -54,7 +54,9 @@ impl NativeInventory {
     #[must_use]
     pub fn take_agent_lineage(&mut self) -> AgentLineage {
         match self.agent_lineage.take() {
-            Some(receipt) => AgentLineage::Recorded { receipt },
+            Some(receipt) => AgentLineage::Recorded {
+                receipt: Box::new(receipt),
+            },
             None if self.is_animus() => AgentLineage::Unobserved,
             None => AgentLineage::Unsupported,
         }
@@ -283,8 +285,8 @@ fn admit(inventory: NativeInventory, digest: &str) -> Result<NativeInventory, St
     {
         return Err("unsupported native Lattice inventory profile".into());
     }
-    if let Some(instance) = &inventory.instance {
-        if instance.schema != INSTANCE_SCHEMA
+    if let Some(instance) = &inventory.instance
+        && (instance.schema != INSTANCE_SCHEMA
             || instance.source != STATE_SOURCE
             || instance.profile_revision != inventory.profile.revision
             || instance.incarnation != digest
@@ -311,10 +313,9 @@ fn admit(inventory: NativeInventory, digest: &str) -> Result<NativeInventory, St
             .contains(&instance.cancellation.as_str())
             || ![&instance.host_reachability, &instance.allocation_liveness]
                 .iter()
-                .all(|fact| fact.support == "unknown" && fact.owner == "kiln#49")
-        {
-            return Err("native Lattice instance is crossed or unsupported".into());
-        }
+                .all(|fact| fact.support == "unknown" && fact.owner == "kiln#49"))
+    {
+        return Err("native Lattice instance is crossed or unsupported".into());
     }
     if let Some(receipt) = &inventory.agent_lineage
         && (!inventory.is_animus()
@@ -444,11 +445,44 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => unreachable!("unexpected error: {error:?}"),
+        }
+    }
+
+    fn set_ptr(root: &mut Value, pointer: &str, value: Value) {
+        let Some(slot) = root.pointer_mut(pointer) else {
+            unreachable!("missing JSON pointer {pointer}");
+        };
+        *slot = value;
+    }
+
+    fn insert_field(root: &mut Value, parent_pointer: &str, key: &str, value: Value) {
+        let Some(object) = root
+            .pointer_mut(parent_pointer)
+            .and_then(Value::as_object_mut)
+        else {
+            unreachable!("missing JSON object at pointer {parent_pointer}");
+        };
+        object.insert(key.to_owned(), value);
+    }
+
+    fn ptr<'a>(root: &'a Value, pointer: &str) -> &'a Value {
+        let Some(value) = root.pointer(pointer) else {
+            unreachable!("missing JSON pointer {pointer}");
+        };
+        value
+    }
+
     #[test]
     fn native_inventory_requires_own_schema_generation_and_incarnation() {
         let digest = "ab".repeat(32);
         let profile = json!({"schema": PROFILE_SCHEMA, "owner":"implementation_attempt", "revision": "cd".repeat(32)});
-        let inventory: NativeInventory = serde_json::from_value(json!({"schema": INVENTORY_SCHEMA, "profile": profile, "instance": null, "model_requests": null})).unwrap();
+        let inventory: NativeInventory = ok(serde_json::from_value(
+            json!({"schema": INVENTORY_SCHEMA, "profile": profile, "instance": null, "model_requests": null}),
+        ));
         assert!(admit(inventory.clone(), &digest).is_ok());
         let mut wrong = inventory.clone();
         wrong.profile.revision = "stale".into();
@@ -475,29 +509,47 @@ mod tests {
                 "allocation_liveness":{"support":"unknown","owner":"kiln#49"},
                 "observed_at_epoch_ms": 123, "state_digest":format!("blake3:{}", "56".repeat(32))}
         });
-        let parse = |v| serde_json::from_value::<NativeInventory>(v).unwrap();
+        let parse = |v| ok(serde_json::from_value::<NativeInventory>(v));
         assert!(admit(parse(sample.clone()), &digest).is_ok());
         let mut crossed = sample.clone();
-        crossed["instance"]["incarnation"] = serde_json::json!("00".repeat(32));
+        set_ptr(
+            &mut crossed,
+            "/instance/incarnation",
+            serde_json::json!("00".repeat(32)),
+        );
         assert!(admit(parse(crossed), &digest).is_err());
         let mut crossed = sample.clone();
-        crossed["instance"]["profile_revision"] = serde_json::json!("00".repeat(32));
+        set_ptr(
+            &mut crossed,
+            "/instance/profile_revision",
+            serde_json::json!("00".repeat(32)),
+        );
         assert!(admit(parse(crossed), &digest).is_err());
         let mut animus = sample.clone();
-        animus["profile"]["adapter"] = json!({"support":"declared", "value":ANIMUS_ADAPTER});
-        let mut unobserved = admit(parse(animus.clone()), &digest).unwrap();
+        insert_field(
+            &mut animus,
+            "/profile",
+            "adapter",
+            json!({"support":"declared", "value":ANIMUS_ADAPTER}),
+        );
+        let mut unobserved = ok(admit(parse(animus.clone()), &digest));
         assert!(matches!(
             unobserved.take_agent_lineage(),
             AgentLineage::Unobserved
         ));
         let root = "9a".repeat(32);
-        animus["agent_lineage"] = json!({
-            "schema":"animus.implementation-child-lineage.v1", "work_identity":"ef".repeat(32),
-            "attempt_identity":"12".repeat(32), "fence":7, "request_identity":digest,
-            "worker_incarnation":digest, "profile_revision":profile, "root_id":root, "coverage":"complete",
-            "edges":[{"parent_id":root, "child_id":"bc".repeat(32), "state":"completed"}],
-        });
-        let mut admitted = admit(parse(animus.clone()), &digest).unwrap();
+        insert_field(
+            &mut animus,
+            "",
+            "agent_lineage",
+            json!({
+                "schema":"animus.implementation-child-lineage.v1", "work_identity":"ef".repeat(32),
+                "attempt_identity":"12".repeat(32), "fence":7, "request_identity":digest,
+                "worker_incarnation":digest, "profile_revision":profile, "root_id":root, "coverage":"complete",
+                "edges":[{"parent_id":root, "child_id":"bc".repeat(32), "state":"completed"}],
+            }),
+        );
+        let mut admitted = ok(admit(parse(animus.clone()), &digest));
         assert!(matches!(
             admitted.take_agent_lineage(),
             AgentLineage::Recorded { .. }
@@ -509,12 +561,15 @@ mod tests {
             ("/profile/adapter/value", json!("omp-jsonl")),
         ] {
             let mut crossed = animus.clone();
-            *crossed.pointer_mut(path).unwrap() = value;
+            set_ptr(&mut crossed, path, value);
             assert!(admit(parse(crossed), &digest).is_err(), "accepted {path}");
         }
         let mut false_readiness = sample;
-        false_readiness["instance"]["host_reachability"]["support"] =
-            serde_json::json!("qualified");
+        set_ptr(
+            &mut false_readiness,
+            "/instance/host_reachability/support",
+            serde_json::json!("qualified"),
+        );
         assert!(admit(parse(false_readiness), &digest).is_err());
     }
 
@@ -529,16 +584,20 @@ mod tests {
                  "deployment_generation":17, "replica":null, "evidence":null}
             ]
         }]);
-        let project = |rows| project_served(false, serde_json::from_value(rows).unwrap());
-        let view = serde_json::to_value(project(rows.clone()).unwrap()).unwrap();
-        let service = &view["services"][0];
-        assert_eq!(service["expected_model"], "model-a");
-        assert_eq!(service["requests"][0]["class"], "completed");
-        assert_eq!(service["requests"][0]["evidence"], "fixture");
-        assert_eq!(service["requests"][0]["replica"], "rep-a");
-        assert!(service["requests"][0].get("private").is_none());
-        assert_eq!(service["requests"][1]["class"], "dispatch_unconfirmed");
-        rows[0]["requests"][0]["evidence"] = json!("no_upstream_contact");
+        let project = |rows| project_served(false, ok(serde_json::from_value(rows)));
+        let view = ok(serde_json::to_value(ok(project(rows.clone()))));
+        let service = ptr(&view, "/services/0");
+        assert_eq!(ptr(service, "/expected_model"), "model-a");
+        assert_eq!(ptr(service, "/requests/0/class"), "completed");
+        assert_eq!(ptr(service, "/requests/0/evidence"), "fixture");
+        assert_eq!(ptr(service, "/requests/0/replica"), "rep-a");
+        assert!(ptr(service, "/requests/0").get("private").is_none());
+        assert_eq!(ptr(service, "/requests/1/class"), "dispatch_unconfirmed");
+        set_ptr(
+            &mut rows,
+            "/0/requests/0/evidence",
+            json!("no_upstream_contact"),
+        );
         assert!(project(rows).is_err());
     }
 }

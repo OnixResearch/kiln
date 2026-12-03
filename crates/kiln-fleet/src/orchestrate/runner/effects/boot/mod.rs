@@ -13,6 +13,18 @@ pub(super) struct PlacingSpec {
     pub(super) name: String,
     pub(super) branch: String,
     pub(super) path: String,
+    pub(super) boot_env: super::super::helpers::blueprint::WorkerBootEnvironment,
+}
+
+/// Build the merged environment entries for a booted worker agent from the
+/// inventory's explicit base environment and the worktree's Cargo isolation spec.
+#[must_use]
+pub(crate) fn agent_boot_env_entries(
+    inventory: &kiln_adapter_herdr::HerdrInventory,
+    boot_env: &super::super::helpers::blueprint::WorkerBootEnvironment,
+) -> Vec<(String, String)> {
+    let base = inventory.environment.entries();
+    boot_env.merge_env_entries(&base)
 }
 
 impl super::super::cycle::Dispatcher {
@@ -125,6 +137,7 @@ impl super::super::cycle::Dispatcher {
             &attempt.identity,
         );
         let path = super::super::helpers::blueprint::worktree_path(&machine, &attempt.identity)?;
+        let boot_env = super::super::helpers::blueprint::worker_boot_environment(&path, None)?;
         Ok(Some(PlacingSpec {
             session,
             attempt,
@@ -136,6 +149,7 @@ impl super::super::cycle::Dispatcher {
             name,
             branch,
             path,
+            boot_env,
         }))
     }
 

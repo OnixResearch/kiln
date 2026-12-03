@@ -8,6 +8,8 @@ mod alpha;
 mod beta;
 mod gamma;
 
-pub use alpha::{QuotaFailoverRequest, WatchdogAction};
+pub use alpha::{
+    CapacityFailureInput, CapacityFailureOutcome, QuotaFailoverRequest, WatchdogAction,
+};
 pub use beta::{evaluate_watchdog, record_watchdog_pass};
-pub use gamma::apply_quota_failover;
+pub use gamma::{apply_capacity_failover, apply_quota_failover, record_capacity_failure};

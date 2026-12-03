@@ -61,6 +61,8 @@ fn load_change_core(
         task_total,
         tasks_complete: is_tasks_complete,
         launchable: is_launchable,
+        root_ready: is_launchable,
+        incomplete_ancestors: 0,
         launch_block_reason,
         depends_on: depends_on.clone(),
         summary: summary_text,

@@ -17,6 +17,20 @@ impl super::super::super::cycle::Dispatcher {
             Ok(created) => created,
             Err(failure) => return self.start_failure(&spec.session, &failure, now_ms),
         };
+        let created_boot_env = super::super::super::helpers::blueprint::worker_boot_environment(
+            &created.path,
+            spec.boot_env.rustc_wrapper(),
+        )?;
+        let boot_env_entries = super::agent_boot_env_entries(herdr.inventory(), &created_boot_env);
+        crate::log::info(
+            "dispatch.worktree_boot_env",
+            serde_json::json!({
+                "session": spec.session.identity,
+                "cargo_target_dir": created_boot_env.cargo_target_dir(),
+                "cargo_incremental": created_boot_env.cargo_incremental(),
+                "env_count": boot_env_entries.len(),
+            }),
+        );
         if let Err(failure) =
             herdr.start_agent(&spec.machine.label, &created.pane_id, &spec.name, spec.kind)
         {
@@ -158,9 +172,17 @@ impl super::super::super::cycle::Dispatcher {
             .store
             .active_work(&attempt.identity, attempt.fence, now_ms)?;
         let instructions = super::super::super::helpers::constants::default_handoff_instructions();
-        let text =
+        let base_prompt =
             kiln_fleet_core::render_attempt_prompt(&work, &attempt, workspace, &instructions)
                 .map_err(|error| error.message)?;
+        let boot_env = super::super::super::helpers::blueprint::worker_boot_environment(
+            &workspace.path,
+            None,
+        )?;
+        let text = super::super::super::helpers::blueprint::append_boot_environment_prompt(
+            &base_prompt,
+            &boot_env,
+        )?;
         herdr
             .prompt(&session.machine, agent, &text)
             .map_err(|failure| failure.to_string())

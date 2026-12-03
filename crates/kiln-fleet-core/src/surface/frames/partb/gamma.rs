@@ -22,6 +22,10 @@ pub struct CairnChangeSummaryDto {
     pub tasks_complete: bool,
     #[serde(default = "crate::support::false_flag")]
     pub launchable: bool,
+    #[serde(default = "crate::support::false_flag")]
+    pub root_ready: bool,
+    #[serde(default = "crate::support::zero_u32")]
+    pub incomplete_ancestors: u32,
     #[serde(
         default = "crate::support::none",
         skip_serializing_if = "Option::is_none"

@@ -926,7 +926,13 @@ fn some_string_literal(pat: &syn::Pat) -> Option<String> {
     None
 }
 
-fn collect_sub_dispatchers() -> BTreeMap<String, Vec<(Option<String>, String, Option<String>)>> {
+struct SubDispatcherArm {
+    method: Option<String>,
+    segment: String,
+    handler: Option<String>,
+}
+
+fn collect_sub_dispatchers() -> BTreeMap<String, Vec<SubDispatcherArm>> {
     let mut dispatchers = BTreeMap::new();
     for rel in [
         "crates/kiln-fleet/src/service/endpoints/core/mux/groups.rs",
@@ -951,14 +957,24 @@ fn collect_sub_dispatchers() -> BTreeMap<String, Vec<(Option<String>, String, Op
                     for arm in &expr_match.arms {
                         let handler = self_method_call(&arm.body);
                         if let Some(lit) = some_string_literal(&arm.pat) {
-                            arms.push((None, lit, handler));
-                        } else if let syn::Pat::Tuple(tuple) = &arm.pat
-                            && tuple.elems.len() == 2
-                            && let Some(m) =
-                                string_literals_from_pat(&tuple.elems[0]).into_iter().next()
-                            && let Some(lit) = some_string_literal(&tuple.elems[1])
-                        {
-                            arms.push((Some(m), lit, handler));
+                            arms.push(SubDispatcherArm {
+                                method: None,
+                                segment: lit,
+                                handler,
+                            });
+                        } else if let syn::Pat::Tuple(tuple) = &arm.pat {
+                            let mut elems = tuple.elems.iter();
+                            if let (Some(first), Some(second), None) =
+                                (elems.next(), elems.next(), elems.next())
+                                && let Some(m) = string_literals_from_pat(first).into_iter().next()
+                                && let Some(lit) = some_string_literal(second)
+                            {
+                                arms.push(SubDispatcherArm {
+                                    method: Some(m),
+                                    segment: lit,
+                                    handler,
+                                });
+                            }
                         }
                     }
                 }
@@ -1003,14 +1019,17 @@ fn fleet_routes() -> BTreeMap<String, Option<String>> {
                     let syn::Pat::Tuple(tuple) = &arm.pat else {
                         continue;
                     };
-                    if tuple.elems.len() != 2 {
+                    let mut elems = tuple.elems.iter();
+                    let (Some(method_pat), Some(path_pat), None) =
+                        (elems.next(), elems.next(), elems.next())
+                    else {
                         continue;
-                    }
-                    let methods = string_literals_from_pat(&tuple.elems[0]);
+                    };
+                    let methods = string_literals_from_pat(method_pat);
                     if methods.is_empty() {
                         continue;
                     }
-                    let syn::Pat::Slice(slice_pat) = &tuple.elems[1] else {
+                    let syn::Pat::Slice(slice_pat) = path_pat else {
                         continue;
                     };
                     let mut seg_choices: Vec<(bool, Vec<String>)> = Vec::new();
@@ -1045,20 +1064,24 @@ fn fleet_routes() -> BTreeMap<String, Option<String>> {
                         for (segs, disc) in &paths {
                             let route = format!("{http_method} /v1/{}", segs.join("/"));
                             let handler = match direct_handler.as_deref() {
-                                Some(name) if dispatchers.contains_key(name) => {
-                                    let arms = &dispatchers[name];
-                                    let key = disc
-                                        .as_deref()
-                                        .or_else(|| segs.first().map(String::as_str))
-                                        .unwrap_or_default();
-                                    arms.iter()
-                                        .find(|(m, lit, _)| {
-                                            lit == key
-                                                && m.as_deref().is_none_or(|mm| mm == http_method)
-                                        })
-                                        .and_then(|(_, _, h)| h.clone())
-                                }
-                                Some(name) => Some(name.to_owned()),
+                                Some(name) => match dispatchers.get(name) {
+                                    Some(arms) => {
+                                        let key = disc
+                                            .as_deref()
+                                            .or_else(|| segs.first().map(String::as_str))
+                                            .unwrap_or_default();
+                                        arms.iter()
+                                            .find(|arm| {
+                                                arm.segment == key
+                                                    && arm
+                                                        .method
+                                                        .as_deref()
+                                                        .is_none_or(|mm| mm == http_method)
+                                            })
+                                            .and_then(|arm| arm.handler.clone())
+                                    }
+                                    None => Some(name.to_owned()),
+                                },
                                 None => None,
                             };
                             routes.insert(route, handler);

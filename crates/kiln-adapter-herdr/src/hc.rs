@@ -14,6 +14,7 @@ use crate::client::{
     sanitize_pane,
 };
 use crate::inventory::{AgentKind, HerdrMachine};
+use crate::worktree::{DevShellConfig, wrap_dev_shell_command};
 
 /// Default workspace handle when an `hc` terminal has no `where` label.
 pub const HC_DEFAULT_WORKSPACE_ID: &str = "hc";
@@ -94,6 +95,39 @@ pub fn hc_run_args(
     args.push(kind.as_str().to_owned());
     args.extend(extra_args.iter().cloned());
     args
+}
+
+/// Build `hc run --bg [--on <alias>] --cwd <path> --name <agent_name> -- <cmd> <args...>` arguments,
+/// optionally wrapping the launched command in a hermetic `nix develop --command ...` dev shell.
+///
+/// When `dev_shell` is `None`, returns the exact same argv as [`hc_run_args`].
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` when `dev_shell` or any argument fails validation.
+pub fn hc_run_args_with_dev_shell(
+    machine: &HerdrMachine,
+    cwd: &str,
+    name: &str,
+    kind: AgentKind,
+    extra_args: &[String],
+    dev_shell: Option<&DevShellConfig>,
+) -> Result<Vec<String>, HerdrFailure> {
+    let mut inner = Vec::with_capacity(1usize.saturating_add(extra_args.len()));
+    inner.push(kind.as_str().to_owned());
+    inner.extend(extra_args.iter().cloned());
+    let wrapped = wrap_dev_shell_command(dev_shell, &inner)?;
+    let mut args = vec!["run".to_owned(), "--bg".to_owned()];
+    if let Some(alias) = &machine.herdr_machine {
+        args.push("--on".to_owned());
+        args.push(alias.clone());
+    }
+    args.push("--cwd".to_owned());
+    args.push(cwd.to_owned());
+    args.push("--name".to_owned());
+    args.push(name.to_owned());
+    args.push("--".to_owned());
+    args.extend(wrapped);
+    Ok(args)
 }
 
 /// Build `hc send <addr> <text>` arguments.
@@ -1126,6 +1160,61 @@ mod tests {
         assert_eq!(
             derive_workspace_and_tab(Some("  --- / !!!  ")),
             ("hc".to_owned(), "hc:t1".to_owned())
+        );
+    }
+
+    #[test]
+    fn hc_run_args_with_dev_shell_wraps_nix_develop_and_preserves_none_passthrough() {
+        let local = local_machine();
+        let extra = vec!["--model".to_owned(), "fast".to_owned()];
+        let plain = hc_run_args_with_dev_shell(
+            &local,
+            "/home/brittonr/.local/state/worktrees/onixresearch/kiln/fix-6",
+            "kiln-0123456789ab",
+            AgentKind::Omp,
+            &extra,
+            None,
+        )
+        .unwrap_or_else(|err| unreachable!("None dev_shell must pass through: {err}"));
+        assert_eq!(
+            plain,
+            hc_run_args(
+                &local,
+                "/home/brittonr/.local/state/worktrees/onixresearch/kiln/fix-6",
+                "kiln-0123456789ab",
+                AgentKind::Omp,
+                &extra,
+            )
+        );
+
+        let dev_shell = DevShellConfig::new().with_flake_ref(".#default");
+        let wrapped = hc_run_args_with_dev_shell(
+            &local,
+            "/home/brittonr/.local/state/worktrees/onixresearch/kiln/fix-6",
+            "kiln-0123456789ab",
+            AgentKind::Omp,
+            &extra,
+            Some(&dev_shell),
+        )
+        .unwrap_or_else(|err| unreachable!("dev_shell hc run args must build: {err}"));
+        assert_eq!(
+            wrapped,
+            vec![
+                "run",
+                "--bg",
+                "--cwd",
+                "/home/brittonr/.local/state/worktrees/onixresearch/kiln/fix-6",
+                "--name",
+                "kiln-0123456789ab",
+                "--",
+                "nix",
+                "develop",
+                ".#default",
+                "--command",
+                "omp",
+                "--model",
+                "fast",
+            ]
         );
     }
 }
