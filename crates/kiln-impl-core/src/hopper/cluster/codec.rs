@@ -72,6 +72,18 @@ fn subject(
     Ok(value)
 }
 
+const SECRET_MARKERS: [&str; 6] = [
+    "SECRETSPEC_",
+    "/run/secrets",
+    "ghp_",
+    "github_pat_",
+    "rad_",
+    "Bearer ",
+];
+
+const CLAIM_HEADER_CONTINUATIONS: [&str; 2] = ["through the Kiln fleet.\n", "for Kiln attempt "];
+const RELEASE_HEADER_CONTINUATIONS: [&str; 2] = ["through the Kiln fleet: ", "after Kiln attempt "];
+
 /// Render a redaction-checked claim body with the required signature line.
 ///
 /// # Errors
@@ -82,6 +94,11 @@ pub fn format_claim_body(
 ) -> Result<alloc::string::String, alloc::string::String> {
     if facts.lease_minutes == 0 {
         return Err("swarm claim lease must be positive".to_string());
+    }
+    if !admit_field(&facts.scope.repository, super::model::MAX_REPOSITORY_BYTES)
+        || !admit_field(&facts.scope.scope, super::model::MAX_SCOPE_BYTES)
+    {
+        return Err("swarm claim scope is invalid".to_string());
     }
     for field in [facts.work, facts.attempt, facts.base_revision, facts.host] {
         if !admit_field(field, super::model::MAX_SCOPE_BYTES) {
@@ -114,6 +131,11 @@ pub fn format_release_body(
     reason: &str,
     host: &str,
 ) -> Result<alloc::string::String, alloc::string::String> {
+    if !admit_field(&scope.repository, super::model::MAX_REPOSITORY_BYTES)
+        || !admit_field(&scope.scope, super::model::MAX_SCOPE_BYTES)
+    {
+        return Err("swarm claim scope is invalid".to_string());
+    }
     for field in [attempt, reason, host] {
         if !admit_field(field, super::model::MAX_SCOPE_BYTES) {
             return Err("swarm release fact is invalid".to_string());
@@ -135,6 +157,13 @@ pub fn format_release_body(
 /// Admit a body for publication. Rejects oversized bodies, control characters,
 /// secret references and token-shaped runs.
 ///
+/// Valid `<target> <path>` scope slots in Kiln's structured claim/release
+/// lead-in line are exempted from the generic token-run check so long
+/// `<owner>/<repo>` slugs and repo/machine paths are not misclassified as
+/// secrets, while still enforcing overall body bounds, control-char checks,
+/// secret-marker checks, and full token-run checks on all remaining text
+/// (`purpose`, `reason`, signature, etc.).
+///
 /// # Errors
 /// Returns a bounded diagnostic naming the refused class.
 pub fn admit_body(body: &str) -> Result<(), alloc::string::String> {
@@ -147,28 +176,11 @@ pub fn admit_body(body: &str) -> Result<(), alloc::string::String> {
     {
         return Err("swarm body contains a control character".to_string());
     }
-    for marker in [
-        "SECRETSPEC_",
-        "/run/secrets",
-        "ghp_",
-        "github_pat_",
-        "rad_",
-        "Bearer ",
-    ] {
-        if body.contains(marker) {
-            return Err("swarm body contains a secret reference".to_string());
-        }
+    if contains_secret_marker(body) {
+        return Err("swarm body contains a secret reference".to_string());
     }
-    for token in body.split(char::is_whitespace) {
-        if token.len() >= super::model::MAX_TOKEN_RUN
-            && token
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-_+/=".contains(&byte))
-        {
-            return Err("swarm body contains a token-shaped value".to_string());
-        }
-    }
-    Ok(())
+    let body_to_scan = strip_admitted_claim_header_scopes(body).unwrap_or(body);
+    reject_token_shaped_runs(body_to_scan)
 }
 
 /// Render a redaction-checked fleet claim body with the signature line
@@ -228,8 +240,11 @@ fn admit_fleet_facts(
     text: &str,
     signature: &super::model::FleetSignature<'_>,
 ) -> Result<(), alloc::string::String> {
-    if !admit_field(target, super::model::MAX_REPOSITORY_BYTES)
-        || !admit_field(path, super::model::MAX_SCOPE_BYTES)
+    if contains_secret_marker(target) || contains_secret_marker(path) {
+        return Err("swarm body contains a secret reference".to_string());
+    }
+    if !admit_scope_token(target, super::model::MAX_REPOSITORY_BYTES)
+        || !admit_scope_token(path, super::model::MAX_SCOPE_BYTES)
     {
         return Err("swarm claim scope is invalid".to_string());
     }
@@ -239,9 +254,7 @@ fn admit_fleet_facts(
         signature.host,
         signature.session,
     ] {
-        if !admit_field(field, super::model::MAX_SCOPE_BYTES)
-            || !field.bytes().all(|byte| byte.is_ascii_graphic())
-        {
+        if !admit_scope_token(field, super::model::MAX_SCOPE_BYTES) {
             return Err("swarm fleet signature fact is invalid".to_string());
         }
     }
@@ -265,6 +278,119 @@ fn fleet_signature_line(signature: &super::model::FleetSignature<'_>) -> alloc::
             .get(..super::model::SIGNATURE_SESSION_CHARS)
             .unwrap_or(signature.session),
     )
+}
+
+fn contains_secret_marker(value: &str) -> bool {
+    SECRET_MARKERS.iter().any(|marker| value.contains(marker))
+}
+
+fn reject_token_shaped_runs(text: &str) -> Result<(), alloc::string::String> {
+    for token in text.split(char::is_whitespace) {
+        if is_token_shaped(token) {
+            return Err("swarm body contains a token-shaped value".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn is_token_shaped(token: &str) -> bool {
+    token.len() >= super::model::MAX_TOKEN_RUN
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_+/=".contains(&byte))
+}
+
+fn strip_admitted_claim_header_scopes(body: &str) -> Option<&str> {
+    let (rest, continuations): (&str, &[&str]) = if let Some(rest) = body.strip_prefix("Claiming ")
+    {
+        (rest, &CLAIM_HEADER_CONTINUATIONS)
+    } else {
+        let rest = body.strip_prefix("Releasing ")?;
+        (rest, &RELEASE_HEADER_CONTINUATIONS)
+    };
+    let (target, after_target) = rest.split_once(' ')?;
+    let (path, after_path) = after_target.split_once(' ')?;
+    let tail = continuations
+        .iter()
+        .find_map(|prefix| after_path.strip_prefix(prefix))?;
+    if is_admitted_header_target(target) && is_admitted_header_path(path) {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+fn is_admitted_header_target(target: &str) -> bool {
+    if !admit_scope_token(target, super::model::MAX_REPOSITORY_BYTES) {
+        return false;
+    }
+    if let Some((owner, repo)) = target.split_once('/') {
+        return !repo.contains('/') && is_repository_part(owner) && is_repository_part(repo);
+    }
+    let mut bytes = target.bytes();
+    let is_machine = bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+    if !is_machine {
+        return false;
+    }
+    !is_token_shaped(target) || (target.contains('-') && !is_uuid_like(target))
+}
+
+fn is_repository_part(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+fn is_admitted_header_path(path: &str) -> bool {
+    if !admit_scope_token(path, super::model::MAX_SCOPE_BYTES) || path.contains('\\') {
+        return false;
+    }
+    if path == "." {
+        return true;
+    }
+    let normalized = path.strip_prefix('/').unwrap_or(path);
+    let segments_valid = !normalized.is_empty()
+        && normalized
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."));
+    if !segments_valid {
+        return false;
+    }
+    if !is_token_shaped(path) {
+        return true;
+    }
+    if path.contains('/') {
+        return !path.bytes().any(|byte| matches!(byte, b'+' | b'='));
+    }
+    !path.bytes().any(|byte| matches!(byte, b'+' | b'='))
+        && path.contains('-')
+        && !is_uuid_like(path)
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn is_uuid_like(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && bytes.get(8) == Some(&b'-')
+        && bytes.get(13) == Some(&b'-')
+        && bytes.get(18) == Some(&b'-')
+        && bytes.get(23) == Some(&b'-')
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(idx, byte)| matches!(idx, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit())
+}
+
+fn admit_scope_token(value: &str, maximum: usize) -> bool {
+    !value.is_empty() && value.len() <= maximum && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 fn admit_field(value: &str, maximum: usize) -> bool {

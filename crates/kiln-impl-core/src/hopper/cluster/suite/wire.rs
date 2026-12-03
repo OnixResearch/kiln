@@ -125,6 +125,220 @@ fn fleet_bodies_carry_the_signature_and_pass_redaction() {
 }
 
 #[test]
+// r[verify kiln.fleet.mirror]
+fn fleet_and_attempt_bodies_allow_long_repo_slugs_and_paths() {
+    let signature = super::super::FleetSignature {
+        coordinator: "britton-desktop",
+        tool: "antigravity",
+        host: "aspen3",
+        session: "30cf97c7-d416-4bd3-a690-d562f5a8ca4e",
+    };
+    let cases = [
+        (
+            "onixresearch/differential-execution-harness",
+            "crates/kiln-impl-core/src/hopper/cluster/codec.rs",
+        ),
+        (
+            "onixresearch/bounded-observability",
+            "crates/kiln-impl-core/src/hopper/cluster",
+        ),
+        (
+            "brittonr/hello-world-rust-wasm-cloudflare-workers",
+            "AGENTS.md",
+        ),
+        (
+            "britton-mac-pro",
+            "/nix/store/9qds9g8a27z80x3inz7nfn03nkb020dh-qemu-utils",
+        ),
+    ];
+    for (target, path) in cases {
+        let claim = super::super::format_fleet_claim_body(&super::super::FleetClaimBodyFacts {
+            target,
+            path,
+            purpose: "rising tide rollout",
+            fence: 42,
+            lease_minutes: 60,
+            signature,
+        })
+        .unwrap_or_else(|error| unreachable!("{target} {path}: {error}"));
+        assert!(claim.contains(&alloc::format!(
+            "Claiming {target} {path} through the Kiln fleet."
+        )));
+        assert!(
+            super::super::admit_body(&claim).is_ok(),
+            "admit_body must accept formatted fleet claim for {target} {path}"
+        );
+
+        let release =
+            super::super::format_fleet_release_body(&super::super::FleetReleaseBodyFacts {
+                target,
+                path,
+                reason: "rollout complete",
+                fence: 42,
+                signature,
+            })
+            .unwrap_or_else(|error| unreachable!("{target} {path}: {error}"));
+        assert!(release.contains(&alloc::format!(
+            "Releasing {target} {path} through the Kiln fleet: rollout complete"
+        )));
+        assert!(
+            super::super::admit_body(&release).is_ok(),
+            "admit_body must accept formatted fleet release for {target} {path}"
+        );
+
+        let scope = super::super::ClaimScope {
+            repository: target.to_string(),
+            scope: path.to_string(),
+        };
+        let attempt_claim = super::super::format_claim_body(&super::super::ClaimBodyFacts {
+            scope: &scope,
+            work: "kiln.implementation.work",
+            attempt: "attempt-a",
+            base_revision: "3a6047ef22ea",
+            lease_minutes: 60,
+            host: "aspen1",
+        })
+        .unwrap_or_else(|error| unreachable!("{target} {path}: {error}"));
+        assert!(super::super::admit_body(&attempt_claim).is_ok());
+
+        let attempt_release =
+            super::super::format_release_body(&scope, "attempt-a", "verified", "aspen1")
+                .unwrap_or_else(|error| unreachable!("{target} {path}: {error}"));
+        assert!(super::super::admit_body(&attempt_release).is_ok());
+    }
+}
+
+#[test]
+// r[verify kiln.fleet.mirror]
+fn fleet_bodies_still_reject_tokens_secrets_whitespace_and_bounds() {
+    let signature = super::super::FleetSignature {
+        coordinator: "britton-desktop",
+        tool: "antigravity",
+        host: "aspen3",
+        session: "30cf97c7-d416-4bd3-a690-d562f5a8ca4e",
+    };
+    let base_claim = super::super::FleetClaimBodyFacts {
+        target: "onixresearch/differential-execution-harness",
+        path: "crates/kiln-impl-core/src/hopper/cluster/codec.rs",
+        purpose: "rising tide rollout",
+        fence: 42,
+        lease_minutes: 60,
+        signature,
+    };
+    let base_release = super::super::FleetReleaseBodyFacts {
+        target: "onixresearch/differential-execution-harness",
+        path: "crates/kiln-impl-core/src/hopper/cluster/codec.rs",
+        reason: "rollout complete",
+        fence: 42,
+        signature,
+    };
+
+    // Real token-shaped values in purpose and reason must still be rejected.
+    let token_36 = "0123456789abcdef0123456789abcdef0123";
+    let mut token_purpose = base_claim;
+    token_purpose.purpose = "token 0123456789abcdef0123456789abcdef0123";
+    assert!(super::super::format_fleet_claim_body(&token_purpose).is_err());
+
+    let mut token_reason = base_release;
+    token_reason.reason = "done 0123456789abcdef0123456789abcdef0123";
+    assert!(super::super::format_fleet_release_body(&token_reason).is_err());
+
+    // Raw opaque tokens and base64-shaped values in target or path are rejected.
+    let mut token_target = base_claim;
+    token_target.target = token_36;
+    assert!(super::super::format_fleet_claim_body(&token_target).is_err());
+
+    let mut token_path = base_claim;
+    token_path.path = token_36;
+    assert!(super::super::format_fleet_claim_body(&token_path).is_err());
+
+    let mut b64_path = base_claim;
+    b64_path.path = "AbCdEf0123456789/qrstuvwxyz01234567=";
+    assert!(super::super::format_fleet_claim_body(&b64_path).is_err());
+
+    // Every secret marker is strictly rejected in target, path, purpose, and reason.
+    for marker in [
+        "ghp_secret123",
+        "github_pat_secret123",
+        "Bearer secret123",
+        "SECRETSPEC_GITHUB",
+        "/run/secrets/github",
+        "rad_secret123",
+    ] {
+        let mut in_target = base_claim;
+        in_target.target = marker;
+        assert!(
+            super::super::format_fleet_claim_body(&in_target).is_err(),
+            "target must reject {marker}"
+        );
+
+        let mut in_path = base_claim;
+        in_path.path = marker;
+        assert!(
+            super::super::format_fleet_claim_body(&in_path).is_err(),
+            "path must reject {marker}"
+        );
+
+        let mut in_purpose = base_claim;
+        in_purpose.purpose = marker;
+        assert!(
+            super::super::format_fleet_claim_body(&in_purpose).is_err(),
+            "purpose must reject {marker}"
+        );
+
+        let mut in_release_target = base_release;
+        in_release_target.target = marker;
+        assert!(
+            super::super::format_fleet_release_body(&in_release_target).is_err(),
+            "release target must reject {marker}"
+        );
+
+        let mut in_release_path = base_release;
+        in_release_path.path = marker;
+        assert!(
+            super::super::format_fleet_release_body(&in_release_path).is_err(),
+            "release path must reject {marker}"
+        );
+
+        let mut in_reason = base_release;
+        in_reason.reason = marker;
+        assert!(
+            super::super::format_fleet_release_body(&in_reason).is_err(),
+            "reason must reject {marker}"
+        );
+    }
+
+    // Whitespace, control characters, and oversized bounds in target/path/body are rejected.
+    let mut spaced_target = base_claim;
+    spaced_target.target = "onixresearch/kiln extra";
+    assert!(super::super::format_fleet_claim_body(&spaced_target).is_err());
+
+    let mut spaced_path = base_claim;
+    spaced_path.path = "crates/kiln core";
+    assert!(super::super::format_fleet_claim_body(&spaced_path).is_err());
+
+    let mut control_target = base_claim;
+    control_target.target = "onixresearch/kiln\n";
+    assert!(super::super::format_fleet_claim_body(&control_target).is_err());
+
+    let oversized_target =
+        alloc::format!("owner/{}", "a".repeat(super::super::MAX_REPOSITORY_BYTES));
+    let mut long_target = base_claim;
+    long_target.target = &oversized_target;
+    assert!(super::super::format_fleet_claim_body(&long_target).is_err());
+
+    let oversized_path = alloc::format!("crates/{}", "a".repeat(super::super::MAX_SCOPE_BYTES));
+    let mut long_path = base_claim;
+    long_path.path = &oversized_path;
+    assert!(super::super::format_fleet_claim_body(&long_path).is_err());
+
+    let oversized_purpose = "word ".repeat(super::super::MAX_BODY_BYTES / 4);
+    let mut long_body = base_claim;
+    long_body.purpose = &oversized_purpose;
+    assert!(super::super::format_fleet_claim_body(&long_body).is_err());
+}
+
+#[test]
 // r[verify kiln.implementation.swarm.transport.scenario.date]
 fn rfc2822_dates_parse() {
     assert_eq!(
