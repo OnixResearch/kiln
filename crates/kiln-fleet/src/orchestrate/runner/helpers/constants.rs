@@ -26,6 +26,14 @@ pub const SHORT_IDENTITY_CHARS: usize = 12;
 pub const MAX_REASON_CHARS: usize = 400;
 /// Subdirectory inside each Kiln-managed worktree for its isolated Cargo target directory.
 pub const WORKTREE_CARGO_TARGET_SUBDIR: &str = ".kiln-target";
+/// Canonical off-FUSE cache kind for BranchFS + Pijul `CARGO_TARGET_DIR`
+/// (`<cache_root>/<branch_id>/cargo-target`).
+pub const BRANCHFS_CARGO_TARGET_CACHE_KIND: &str =
+    kiln_adapter_herdr::DEFAULT_BRANCHFS_CARGO_CACHE_KIND;
+/// Canonical relative state directory under `$HOME` for BranchFS + Pijul state.
+pub const BRANCHFS_STATE_SUBDIR: &str = kiln_adapter_herdr::DEFAULT_BRANCHFS_STATE_SUBDIR;
+/// Default CLI executable name for BranchFS + Pijul mounts and control operations.
+pub const BRANCHFS_FUSE_PROGRAM: &str = kiln_adapter_herdr::DEFAULT_BRANCHFS_FUSE_PROGRAM;
 /// Environment variable controlling Cargo's build output directory.
 pub const CARGO_TARGET_DIR_ENV: &str = "CARGO_TARGET_DIR";
 /// Environment variable controlling Cargo's incremental compilation mode.

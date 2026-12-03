@@ -117,6 +117,24 @@ pub struct WorkerBootEnvironment {
     rustc_wrapper: Option<String>,
 }
 
+fn validate_rustc_wrapper(rustc_wrapper: Option<&str>) -> Result<Option<String>, String> {
+    match rustc_wrapper {
+        Some(wrapper) => {
+            if wrapper.is_empty() || wrapper.trim().is_empty() {
+                return Err("RUSTC_WRAPPER must not be empty".to_owned());
+            }
+            if wrapper.chars().any(char::is_control) {
+                return Err("RUSTC_WRAPPER must not contain control characters".to_owned());
+            }
+            if wrapper.len() > super::constants::MAX_WORKTREE_CARGO_TARGET_DIR_BYTES {
+                return Err("RUSTC_WRAPPER exceeds maximum path length".to_owned());
+            }
+            Ok(Some(wrapper.to_owned()))
+        }
+        None => Ok(None),
+    }
+}
+
 impl WorkerBootEnvironment {
     /// Construct a validated boot environment for `worktree_path`.
     ///
@@ -125,23 +143,37 @@ impl WorkerBootEnvironment {
     /// validation.
     pub fn for_worktree(worktree_path: &str, rustc_wrapper: Option<&str>) -> Result<Self, String> {
         let cargo_target_dir = worktree_cargo_target_dir(worktree_path)?;
-        let validated_wrapper = match rustc_wrapper {
-            Some(wrapper) => {
-                if wrapper.is_empty() || wrapper.trim().is_empty() {
-                    return Err("RUSTC_WRAPPER must not be empty".to_owned());
-                }
-                if wrapper.chars().any(char::is_control) {
-                    return Err("RUSTC_WRAPPER must not contain control characters".to_owned());
-                }
-                if wrapper.len() > super::constants::MAX_WORKTREE_CARGO_TARGET_DIR_BYTES {
-                    return Err("RUSTC_WRAPPER exceeds maximum path length".to_owned());
-                }
-                Some(wrapper.to_owned())
-            }
-            None => None,
-        };
+        let validated_wrapper = validate_rustc_wrapper(rustc_wrapper)?;
         Ok(Self {
             cargo_target_dir,
+            cargo_incremental: super::constants::CARGO_INCREMENTAL_DISABLED.to_owned(),
+            rustc_wrapper: validated_wrapper,
+        })
+    }
+
+    /// Construct a validated boot environment for a BranchFS + Pijul FUSE
+    /// mountpoint with an explicit off-FUSE `CARGO_TARGET_DIR`
+    /// (`<cache_root>/<branch_id>/cargo-target`).
+    ///
+    /// Rejects any `cargo_target_dir` that violates worktree path hygiene or
+    /// lives inside (or overlaps) the FUSE `mountpoint`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when `mountpoint`, `cargo_target_dir`, or
+    /// `rustc_wrapper` fails validation, or when `cargo_target_dir` overlaps
+    /// `mountpoint`.
+    pub fn for_branchfs(
+        mountpoint: &str,
+        cargo_target_dir: &str,
+        rustc_wrapper: Option<&str>,
+    ) -> Result<Self, String> {
+        kiln_adapter_herdr::validate_worktree_path(mountpoint, None)
+            .map_err(|err| err.to_string())?;
+        kiln_adapter_herdr::validate_worktree_path(cargo_target_dir, Some(mountpoint))
+            .map_err(|err| err.to_string())?;
+        let validated_wrapper = validate_rustc_wrapper(rustc_wrapper)?;
+        Ok(Self {
+            cargo_target_dir: cargo_target_dir.to_owned(),
             cargo_incremental: super::constants::CARGO_INCREMENTAL_DISABLED.to_owned(),
             rustc_wrapper: validated_wrapper,
         })
@@ -273,6 +305,224 @@ pub fn append_boot_environment_prompt(
     let total_len = base_prompt.len().saturating_add(section.len());
     if total_len > kiln_fleet_core::MAX_PROMPT_BYTES {
         return Err("attempt prompt with boot environment exceeds maximum prompt bytes".to_owned());
+    }
+    let mut combined = String::with_capacity(total_len);
+    combined.push_str(base_prompt);
+    combined.push_str(&section);
+    Ok(combined)
+}
+
+/// Inputs bound into [`branchfs_attempt_workspace_spec`].
+#[derive(Clone, Debug)]
+pub struct BranchFsAttemptWorkspaceInput<'a> {
+    /// Unique Kiln attempt identity (derives `branch_id = kiln-<attempt12>`).
+    pub attempt: &'a kiln_types::ContentId,
+    /// Kiln claim fence number (must be >= 1).
+    pub fence: u64,
+    /// Repository identifier (`<org>/<repo>`).
+    pub repository: &'a str,
+    /// Immutable base tree path mounted read-only beneath the CoW overlay.
+    pub base_checkout: &'a str,
+    /// Host user home directory (`$HOME`) for deriving the canonical
+    /// `$HOME/.local/state/kiln-branchfs/<org>/<repo>/...` layout.
+    pub home: &'a str,
+    /// Claim scopes held by this attempt; narrow scopes map to `--allow <scope>`,
+    /// while a whole-repo scope (`.`) omits `--allow` and keeps `.git`/`.pijul`/`.kiln`
+    /// unconditionally write-denied.
+    pub claim_scopes: &'a [kiln_fleet_core::FleetScope],
+    /// Optional CoW storage byte quota (`--quota-bytes`).
+    pub quota_bytes: Option<u64>,
+    /// Optional explicit `RUSTC_WRAPPER` preserved in the worker boot environment.
+    pub rustc_wrapper: Option<&'a str>,
+}
+
+/// Validated BranchFS + Pijul speculative workspace plan for one claimed Kiln
+/// attempt, pairing a claim-fenced `kiln-branchfs-fuse` mount specification
+/// with an off-FUSE `CARGO_TARGET_DIR` (`<cache_root>/<branch_id>/cargo-target`)
+/// and worker boot prompt instructions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BranchFsAttemptWorkspaceSpec {
+    pub branch_id: String,
+    pub fence: u64,
+    pub layout: kiln_adapter_herdr::BranchFsWorkspaceLayout,
+    pub mount_spec: kiln_adapter_herdr::BranchFsMountSpec,
+    pub mount_args: Vec<String>,
+    pub boot_env: WorkerBootEnvironment,
+}
+
+impl BranchFsAttemptWorkspaceSpec {
+    /// Claim-fenced FUSE-3 mountpoint for this attempt.
+    #[must_use]
+    pub fn mountpoint(&self) -> &str {
+        &self.layout.mountpoint
+    }
+
+    /// Out-of-band Unix domain control socket for this attempt.
+    #[must_use]
+    pub fn control_socket(&self) -> &str {
+        &self.layout.control_socket
+    }
+
+    /// Off-FUSE `CARGO_TARGET_DIR` (`<cache_root>/<branch_id>/cargo-target`).
+    #[must_use]
+    pub fn cargo_target_dir(&self) -> &str {
+        self.boot_env.cargo_target_dir()
+    }
+
+    /// Render prompt instructions telling the agent its claim-fenced BranchFS
+    /// mountpoint, allowed write scope, and off-FUSE `CARGO_TARGET_DIR`.
+    #[must_use]
+    pub fn render_prompt_section(&self) -> String {
+        let scope_summary = if self.mount_spec.allow_prefixes.is_empty() {
+            "whole repository (excluding write-denied .git, .pijul, .kiln)".to_owned()
+        } else {
+            self.mount_spec.allow_prefixes.join(", ")
+        };
+        let mut section = format!(
+            "\nBranchFS + Pijul workspace (claim-fenced FUSE-3 mount):\n\
+             - Branch ID: {} (claim fence {})\n\
+             - Mountpoint (working directory): {}\n\
+             - Allowed write prefixes: {}\n\
+             - Protected metadata directories (.git, .pijul, .kiln) are write-denied inside the mount.\n\
+             - Off-FUSE Cargo target directory (NEVER place CARGO_TARGET_DIR inside the FUSE mount):\n\
+               - {}={}\n\
+               - {}={}\n",
+            self.branch_id,
+            self.fence,
+            self.layout.mountpoint,
+            scope_summary,
+            super::constants::CARGO_TARGET_DIR_ENV,
+            self.boot_env.cargo_target_dir(),
+            super::constants::CARGO_INCREMENTAL_ENV,
+            self.boot_env.cargo_incremental(),
+        );
+        if let Some(wrapper) = self.boot_env.rustc_wrapper() {
+            section.push_str(&format!(
+                "  - {}={wrapper}\n",
+                super::constants::RUSTC_WRAPPER_ENV
+            ));
+        } else {
+            section.push_str(&format!(
+                "  - Preserve {} if configured for shared compilation caching.\n",
+                super::constants::RUSTC_WRAPPER_ENV
+            ));
+        }
+        section
+    }
+}
+
+/// Build a validated [`BranchFsAttemptWorkspaceSpec`] connecting Kiln attempt
+/// identity, claim fence, narrow claim scopes (`--allow <scope>`), canonical
+/// `$HOME/.local/state/kiln-branchfs/<org>/<repo>/...` layout, and off-FUSE
+/// `CARGO_TARGET_DIR` (`<cache_root>/<branch_id>/cargo-target`) +
+/// `CARGO_INCREMENTAL=0`.
+///
+/// Fails closed if `fence == 0`, `claim_scopes` is empty, any scope targets a
+/// machine or a different repository, any scope targets a forbidden metadata
+/// prefix (`.git`, `.pijul`, `.kiln`), or any path fails hygiene validation.
+///
+/// # Errors
+/// Returns a bounded diagnostic explaining why the workspace spec was rejected.
+pub fn branchfs_attempt_workspace_spec(
+    input: &BranchFsAttemptWorkspaceInput<'_>,
+) -> Result<BranchFsAttemptWorkspaceSpec, String> {
+    if input.fence == 0 {
+        return Err("branchfs attempt requires claim fence >= 1".to_owned());
+    }
+    if input.claim_scopes.is_empty() {
+        return Err("branchfs attempt requires at least one claim scope".to_owned());
+    }
+    let branch_id = kiln_adapter_herdr::agent_name(input.attempt)?;
+    let layout =
+        kiln_adapter_herdr::canonical_branchfs_layout(input.home, input.repository, &branch_id)
+            .map_err(|err| err.to_string())?;
+    layout
+        .validate(Some(input.base_checkout))
+        .map_err(|err| err.to_string())?;
+
+    let mut has_whole_repo = false;
+    let mut allow_prefixes = Vec::with_capacity(input.claim_scopes.len());
+    for scope in input.claim_scopes {
+        match &scope.target {
+            kiln_fleet_core::FleetTarget::Repository(repo) => {
+                if !repo.eq_ignore_ascii_case(input.repository) {
+                    return Err(format!(
+                        "claim scope repository '{repo}' does not match attempt repository '{}'",
+                        input.repository
+                    ));
+                }
+            }
+            kiln_fleet_core::FleetTarget::Machine(machine) => {
+                return Err(format!(
+                    "branchfs workspace cannot admit machine claim scope '{machine}'"
+                ));
+            }
+        }
+        match &scope.path {
+            kiln_fleet_core::ScopePath::Whole => {
+                has_whole_repo = true;
+            }
+            kiln_fleet_core::ScopePath::Path(raw_prefix) => {
+                kiln_adapter_herdr::validate_branchfs_allow_prefix(raw_prefix)
+                    .map_err(|err| err.to_string())?;
+                if !allow_prefixes.contains(raw_prefix) {
+                    allow_prefixes.push(raw_prefix.clone());
+                }
+            }
+        }
+    }
+    if has_whole_repo {
+        allow_prefixes.clear();
+    }
+
+    let mount_spec = kiln_adapter_herdr::BranchFsMountSpec {
+        base: input.base_checkout.to_owned(),
+        storage: layout.storage_dir.clone(),
+        mountpoint: layout.mountpoint.clone(),
+        socket: layout.control_socket.clone(),
+        branch: branch_id.clone(),
+        fence: input.fence,
+        allow_prefixes,
+        quota_bytes: input.quota_bytes,
+        cache_root: Some(layout.cache_root.clone()),
+    };
+    let mount_args =
+        kiln_adapter_herdr::branchfs_mount_args(&mount_spec).map_err(|err| err.to_string())?;
+    let cargo_target_dir = layout
+        .cargo_target_dir(&branch_id)
+        .map_err(|err| err.to_string())?;
+    let boot_env = WorkerBootEnvironment::for_branchfs(
+        &layout.mountpoint,
+        &cargo_target_dir,
+        input.rustc_wrapper,
+    )?;
+
+    Ok(BranchFsAttemptWorkspaceSpec {
+        branch_id,
+        fence: input.fence,
+        layout,
+        mount_spec,
+        mount_args,
+        boot_env,
+    })
+}
+
+/// Append a BranchFS + Pijul workspace guidance section to an attempt prompt
+/// while enforcing `kiln_fleet_core::MAX_PROMPT_BYTES`.
+///
+/// # Errors
+/// Returns a diagnostic if the combined prompt exceeds `MAX_PROMPT_BYTES`.
+pub fn append_branchfs_workspace_prompt(
+    base_prompt: &str,
+    spec: &BranchFsAttemptWorkspaceSpec,
+) -> Result<String, String> {
+    let section = spec.render_prompt_section();
+    let total_len = base_prompt.len().saturating_add(section.len());
+    if total_len > kiln_fleet_core::MAX_PROMPT_BYTES {
+        return Err(
+            "attempt prompt with branchfs workspace instructions exceeds maximum prompt bytes"
+                .to_owned(),
+        );
     }
     let mut combined = String::with_capacity(total_len);
     combined.push_str(base_prompt);

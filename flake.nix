@@ -1113,6 +1113,41 @@
             "--nocapture"
           ];
         };
+      kilnBranchFsFusePackageFor =
+        system:
+        let
+          base = workspaceBaseFor system;
+          inherit (base) pkgs rustPlatform;
+        in
+        rustPlatform.buildRustPackage {
+          pname = "kiln-branchfs-fuse";
+          version = "0.1.0";
+          src = self;
+          cargoRoot = "runtime/kiln-branchfs-fuse";
+          buildAndTestSubdir = "runtime/kiln-branchfs-fuse";
+          cargoLock = {
+            lockFile = ./runtime/kiln-branchfs-fuse/Cargo.lock;
+          };
+          nativeBuildInputs = [
+            pkgs.cmake
+            pkgs.pkg-config
+          ];
+          buildInputs = [
+            pkgs.fuse3
+            pkgs.zlib
+            pkgs.openssl
+          ];
+          cargoBuildFlags = [
+            "--bin"
+            "kiln-branchfs-fuse"
+          ];
+          # Live FUSE-3 mount tests require /dev/fuse outside the pure Nix sandbox.
+          doCheck = false;
+          meta = {
+            description = "Claim-fenced FUSE-3 BranchFS mount daemon and Pijul commutative delta CLI";
+            mainProgram = "kiln-branchfs-fuse";
+          };
+        };
       # r[impl kiln.dashboard.live.supervision]
       # r[impl kiln.dashboard.live.supervision.scenario.cadence]
       dashboardToolsPackageFor =
@@ -1324,6 +1359,7 @@
           kiln-aspen-host = kilnAspenHostPackageFor system;
           kiln-migration-bridge = kilnMigrationBridgePackageFor system;
           kiln-radicle-nix-provider = kilnRadicleNixProviderPackageFor system;
+          kiln-branchfs-fuse = kilnBranchFsFusePackageFor system;
           dashboard-tools = dashboardToolsPackageFor system;
           dashboard-index-assets = dashboardIndexPackageFor system;
           herdr-viewer-assets = herdrViewerPackageFor system;

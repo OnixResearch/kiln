@@ -38,7 +38,9 @@ use crate::placement::{
     AGENT_NAME_PREFIX, MachineLoad, Occupancy, attempt_short, count_occupancy, kiln_agent_name,
 };
 use crate::worktree::{
-    DevShellConfig, jj_workspace_add_args, jj_workspace_forget_args, worktree_path_under_root,
+    BranchFsWorkspaceLayout, DevShellConfig, branchfs_abort_args, branchfs_compose_args,
+    branchfs_export_delta_args, jj_workspace_add_args, jj_workspace_forget_args,
+    worktree_path_under_root,
 };
 
 pub const MAX_DETAIL_BYTES: usize = 192;
@@ -940,6 +942,113 @@ impl HerdrClient {
         let args = jj_workspace_forget_args(checkout, slug)?;
         let _stdout =
             self.execute_program(jj_executable, &args, Effect::Mutation, self.timeout())?;
+        Ok(())
+    }
+
+    /// Export a BranchFS workspace's commutative delta into its Pijul repository
+    /// via `kiln-branchfs-fuse export-delta ...`.
+    ///
+    /// # Errors
+    /// Refuses unknown or remote machines, non-absolute executables, invalid
+    /// layouts/sockets/branches, or malformed UTF-8 output before/after spawning.
+    pub fn export_branchfs_delta(
+        &self,
+        machine: &str,
+        layout: &BranchFsWorkspaceLayout,
+        branch: &str,
+        channel: Option<&str>,
+        message: Option<&str>,
+        branchfs_executable: &Path,
+    ) -> Result<String, HerdrFailure> {
+        let machine = self.machine(machine)?;
+        if machine.herdr_machine.is_some() {
+            return Err(HerdrFailure::rejected(
+                "local branchfs export-delta requires a local machine entry",
+            ));
+        }
+        if !branchfs_executable.is_absolute() {
+            return Err(HerdrFailure::rejected(
+                "kiln-branchfs-fuse executable must be an absolute path",
+            ));
+        }
+        layout.validate(None)?;
+        let args = branchfs_export_delta_args(
+            &layout.control_socket,
+            branch,
+            &layout.pijul_repo,
+            channel,
+            message,
+        )?;
+        let stdout =
+            self.execute_program(branchfs_executable, &args, Effect::Mutation, self.timeout())?;
+        String::from_utf8(stdout)
+            .map_err(|_| HerdrFailure::rejected("branchfs export-delta output is not UTF-8"))
+    }
+
+    /// Compose commutative Pijul changes onto a staging channel (and optionally
+    /// emit a deterministic 1-way Git mirror snapshot) via
+    /// `kiln-branchfs-fuse compose ...`.
+    ///
+    /// # Errors
+    /// Refuses unknown or remote machines, non-absolute executables, invalid
+    /// layouts/channels/changes, or malformed UTF-8 output.
+    pub fn compose_branchfs_staging(
+        &self,
+        machine: &str,
+        layout: &BranchFsWorkspaceLayout,
+        staging_channel: &str,
+        changes: &[String],
+        project_git: Option<&str>,
+        branchfs_executable: &Path,
+    ) -> Result<String, HerdrFailure> {
+        let machine = self.machine(machine)?;
+        if machine.herdr_machine.is_some() {
+            return Err(HerdrFailure::rejected(
+                "local branchfs compose requires a local machine entry",
+            ));
+        }
+        if !branchfs_executable.is_absolute() {
+            return Err(HerdrFailure::rejected(
+                "kiln-branchfs-fuse executable must be an absolute path",
+            ));
+        }
+        layout.validate(None)?;
+        let args =
+            branchfs_compose_args(&layout.pijul_repo, staging_channel, changes, project_git)?;
+        let stdout =
+            self.execute_program(branchfs_executable, &args, Effect::Mutation, self.timeout())?;
+        String::from_utf8(stdout)
+            .map_err(|_| HerdrFailure::rejected("branchfs compose output is not UTF-8"))
+    }
+
+    /// Abort a live BranchFS workspace branch over its out-of-band UDS control
+    /// socket via `kiln-branchfs-fuse abort ...`.
+    ///
+    /// # Errors
+    /// Refuses unknown or remote machines, non-absolute executables, or invalid
+    /// layouts/sockets/branches before spawning any child process.
+    pub fn abort_branchfs_workspace(
+        &self,
+        machine: &str,
+        layout: &BranchFsWorkspaceLayout,
+        branch: &str,
+        branchfs_executable: &Path,
+    ) -> Result<(), HerdrFailure> {
+        let machine = self.machine(machine)?;
+        if machine.herdr_machine.is_some() {
+            return Err(HerdrFailure::rejected(
+                "local branchfs abort requires a local machine entry",
+            ));
+        }
+        if !branchfs_executable.is_absolute() {
+            return Err(HerdrFailure::rejected(
+                "kiln-branchfs-fuse executable must be an absolute path",
+            ));
+        }
+        layout.validate(None)?;
+        let args = branchfs_abort_args(&layout.control_socket, branch)?;
+        let _stdout =
+            self.execute_program(branchfs_executable, &args, Effect::Mutation, self.timeout())?;
         Ok(())
     }
 
@@ -2475,5 +2584,51 @@ mod tests {
             .err()
             .unwrap_or_else(|| unreachable!("legacy backend must reject dev-shell wrapping"));
         assert_eq!(legacy_dev_err.class, FailureClass::Rejected);
+
+        // BranchFS local client operations fail closed on remote machines, relative executables,
+        // or unsafe layouts before spawning any child process.
+        let valid_layout = crate::worktree::canonical_branchfs_layout(
+            "/home/brittonr",
+            "onixresearch/kiln",
+            "kiln-0123456789ab",
+        )
+        .unwrap_or_else(|err| unreachable!("canonical branchfs layout must build: {err}"));
+
+        let remote_abort_err = client
+            .abort_branchfs_workspace(
+                "aspen3",
+                &valid_layout,
+                "kiln-0123456789ab",
+                Path::new("/run/current-system/sw/bin/kiln-branchfs-fuse"),
+            )
+            .err()
+            .unwrap_or_else(|| unreachable!("remote branchfs abort must be rejected"));
+        assert_eq!(remote_abort_err.class, FailureClass::Rejected);
+
+        let rel_export_err = client
+            .export_branchfs_delta(
+                "bad-tmp",
+                &valid_layout,
+                "kiln-0123456789ab",
+                Some("main"),
+                None,
+                Path::new("kiln-branchfs-fuse"),
+            )
+            .err()
+            .unwrap_or_else(|| unreachable!("relative branchfs executable must be rejected"));
+        assert_eq!(rel_export_err.class, FailureClass::Rejected);
+
+        let empty_compose_err = client
+            .compose_branchfs_staging(
+                "bad-tmp",
+                &valid_layout,
+                "staging-1",
+                &[],
+                None,
+                Path::new("/run/current-system/sw/bin/kiln-branchfs-fuse"),
+            )
+            .err()
+            .unwrap_or_else(|| unreachable!("empty compose changes must be rejected"));
+        assert_eq!(empty_compose_err.class, FailureClass::Rejected);
     }
 }

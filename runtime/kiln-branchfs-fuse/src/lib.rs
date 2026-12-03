@@ -6,6 +6,15 @@
 //! single `unsafe` block or `libfuse3` C library dependency.
 
 #![forbid(unsafe_code)]
+#![deny(
+    clippy::dbg_macro,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unwrap_used
+)]
 
 pub mod coordinator;
 
@@ -75,7 +84,7 @@ impl InodeTable {
 #[derive(Debug)]
 struct OpenEntry {
     path: String,
-    mode: OpenMode,
+    _mode: OpenMode,
     _backing: Option<BackingId>,
 }
 
@@ -345,7 +354,7 @@ impl Filesystem for BranchFuseFs {
                     fh,
                     OpenEntry {
                         path,
-                        mode,
+                        _mode: mode,
                         _backing: Some(backing_id),
                     },
                 );
@@ -355,7 +364,7 @@ impl Filesystem for BranchFuseFs {
 
         match self.alloc_fh(OpenEntry {
             path,
-            mode,
+            _mode: mode,
             _backing: None,
         }) {
             Ok(fh) => reply.opened(fh, FopenFlags::empty()),
@@ -394,7 +403,7 @@ impl Filesystem for BranchFuseFs {
         };
         match self.alloc_fh(OpenEntry {
             path,
-            mode: OpenMode::Write,
+            _mode: OpenMode::Write,
             _backing: None,
         }) {
             Ok(fh) => reply.created(
@@ -694,9 +703,4 @@ pub fn spawn_branch_mount(
     ]);
     let fs = BranchFuseFs::new(vfs, branch_id);
     fuser::spawn_mount(fs, mountpoint, &cfg)
-}
-
-#[allow(dead_code)]
-fn _keep_open_entry_fields(entry: &OpenEntry) -> (&str, OpenMode) {
-    (&entry.path, entry.mode)
 }

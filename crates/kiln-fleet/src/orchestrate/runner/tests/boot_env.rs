@@ -155,3 +155,289 @@ fn append_boot_environment_prompt_embeds_isolation_and_enforces_prompt_bound() -
     assert!(super::super::append_boot_environment_prompt(&huge, &boot).is_err());
     Ok(())
 }
+
+#[test]
+fn branchfs_attempt_workspace_spec_maps_claim_scopes_and_keeps_cargo_target_off_fuse()
+-> Result<(), String> {
+    let attempt =
+        kiln_types::ContentId::from_blake3_hex("a".repeat(64)).map_err(|err| err.message)?;
+    let scopes = vec![
+        kiln_fleet_core::parse_scope("onixresearch/kiln", "crates/kiln-adapter-herdr")
+            .map_err(|err| err.message)?,
+        kiln_fleet_core::parse_scope("onixresearch/kiln", "crates/kiln-fleet")
+            .map_err(|err| err.message)?,
+        // Duplicate narrow scope should be deduplicated cleanly.
+        kiln_fleet_core::parse_scope("onixresearch/kiln", "crates/kiln-fleet")
+            .map_err(|err| err.message)?,
+    ];
+    let spec = super::super::branchfs_attempt_workspace_spec(
+        &super::super::BranchFsAttemptWorkspaceInput {
+            attempt: &attempt,
+            fence: 2875,
+            repository: "onixresearch/kiln",
+            base_checkout: "/home/brittonr/git/OnixResearch/kiln",
+            home: "/home/brittonr",
+            claim_scopes: &scopes,
+            quota_bytes: Some(2_147_483_648),
+            rustc_wrapper: Some("/nix/store/fake-kache/bin/kache"),
+        },
+    )?;
+
+    assert_eq!(spec.branch_id, "kiln-aaaaaaaaaaaa");
+    assert_eq!(spec.fence, 2875);
+    assert_eq!(
+        spec.mountpoint(),
+        "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/mounts/kiln-aaaaaaaaaaaa"
+    );
+    assert_eq!(
+        spec.control_socket(),
+        "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/sockets/kiln-aaaaaaaaaaaa.sock"
+    );
+    assert_eq!(
+        spec.layout.cache_root,
+        "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/cache"
+    );
+    assert_eq!(
+        spec.cargo_target_dir(),
+        "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/cache/kiln-aaaaaaaaaaaa/cargo-target"
+    );
+    assert!(
+        !spec.cargo_target_dir().starts_with(spec.mountpoint()),
+        "CARGO_TARGET_DIR must live off-FUSE under cache_root, never inside mountpoint"
+    );
+    assert!(
+        spec.cargo_target_dir()
+            .starts_with(&format!("{}/", spec.layout.cache_root))
+    );
+    assert_eq!(spec.boot_env.cargo_incremental(), "0");
+    assert_eq!(
+        spec.boot_env.rustc_wrapper(),
+        Some("/nix/store/fake-kache/bin/kache")
+    );
+    assert_eq!(
+        spec.mount_spec.allow_prefixes,
+        vec![
+            "crates/kiln-adapter-herdr".to_owned(),
+            "crates/kiln-fleet".to_owned(),
+        ]
+    );
+    assert_eq!(
+        spec.mount_args,
+        vec![
+            "mount",
+            "--base",
+            "/home/brittonr/git/OnixResearch/kiln",
+            "--storage",
+            "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/storage",
+            "--mountpoint",
+            "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/mounts/kiln-aaaaaaaaaaaa",
+            "--socket",
+            "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/sockets/kiln-aaaaaaaaaaaa.sock",
+            "--branch",
+            "kiln-aaaaaaaaaaaa",
+            "--fence",
+            "2875",
+            "--allow",
+            "crates/kiln-adapter-herdr",
+            "--allow",
+            "crates/kiln-fleet",
+            "--quota-bytes",
+            "2147483648",
+            "--cache-root",
+            "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/cache",
+        ]
+    );
+
+    let prompt = super::super::append_branchfs_workspace_prompt("Base task.\n", &spec)?;
+    assert!(prompt.contains(spec.mountpoint()));
+    assert!(prompt.contains("claim fence 2875"));
+    assert!(prompt.contains("crates/kiln-adapter-herdr, crates/kiln-fleet"));
+    assert!(prompt.contains(&format!("CARGO_TARGET_DIR={}", spec.cargo_target_dir())));
+    assert!(prompt.contains("CARGO_INCREMENTAL=0"));
+    assert!(prompt.contains("RUSTC_WRAPPER=/nix/store/fake-kache/bin/kache"));
+
+    // Whole-repo claim (".") omits --allow flags while keeping .git/.pijul/.kiln write-denied.
+    let whole_scope = vec![
+        kiln_fleet_core::parse_scope("onixresearch/kiln", kiln_fleet_core::WHOLE_REPOSITORY_PATH)
+            .map_err(|err| err.message)?,
+    ];
+    let whole_spec = super::super::branchfs_attempt_workspace_spec(
+        &super::super::BranchFsAttemptWorkspaceInput {
+            attempt: &attempt,
+            fence: 7,
+            repository: "onixresearch/kiln",
+            base_checkout: "/home/brittonr/git/OnixResearch/kiln",
+            home: "/home/brittonr",
+            claim_scopes: &whole_scope,
+            quota_bytes: None,
+            rustc_wrapper: None,
+        },
+    )?;
+    assert!(whole_spec.mount_spec.allow_prefixes.is_empty());
+    assert!(!whole_spec.mount_args.iter().any(|arg| arg == "--allow"));
+
+    // Prompt bound enforced.
+    let huge = "x".repeat(kiln_fleet_core::MAX_PROMPT_BYTES);
+    assert!(super::super::append_branchfs_workspace_prompt(&huge, &spec).is_err());
+    Ok(())
+}
+
+#[test]
+fn branchfs_attempt_workspace_spec_fails_closed_on_forbidden_prefixes_and_on_fuse_target()
+-> Result<(), String> {
+    let attempt =
+        kiln_types::ContentId::from_blake3_hex("b".repeat(64)).map_err(|err| err.message)?;
+
+    // Forbidden metadata prefixes (.git, .pijul, .kiln) must ALWAYS fail closed,
+    // even if paired with a valid narrow scope or whole-repo scope.
+    for forbidden in [
+        ".git",
+        ".git/hooks",
+        "crates/foo/.git",
+        ".pijul",
+        ".pijul/pristine",
+        ".kiln",
+        ".kiln/state",
+    ] {
+        let bad_scope = kiln_fleet_core::FleetScope {
+            target: kiln_fleet_core::FleetTarget::Repository("onixresearch/kiln".to_owned()),
+            path: kiln_fleet_core::ScopePath::Path(forbidden.to_owned()),
+        };
+        let whole_scope = kiln_fleet_core::FleetScope {
+            target: kiln_fleet_core::FleetTarget::Repository("onixresearch/kiln".to_owned()),
+            path: kiln_fleet_core::ScopePath::Whole,
+        };
+        assert!(
+            super::super::branchfs_attempt_workspace_spec(
+                &super::super::BranchFsAttemptWorkspaceInput {
+                    attempt: &attempt,
+                    fence: 10,
+                    repository: "onixresearch/kiln",
+                    base_checkout: "/home/brittonr/git/OnixResearch/kiln",
+                    home: "/home/brittonr",
+                    claim_scopes: std::slice::from_ref(&bad_scope),
+                    quota_bytes: None,
+                    rustc_wrapper: None,
+                },
+            )
+            .is_err(),
+            "forbidden prefix {forbidden:?} must fail closed"
+        );
+        assert!(
+            super::super::branchfs_attempt_workspace_spec(
+                &super::super::BranchFsAttemptWorkspaceInput {
+                    attempt: &attempt,
+                    fence: 10,
+                    repository: "onixresearch/kiln",
+                    base_checkout: "/home/brittonr/git/OnixResearch/kiln",
+                    home: "/home/brittonr",
+                    claim_scopes: &[whole_scope, bad_scope],
+                    quota_bytes: None,
+                    rustc_wrapper: None,
+                },
+            )
+            .is_err(),
+            "forbidden prefix {forbidden:?} must fail closed even alongside whole-repo scope"
+        );
+    }
+
+    // Empty scopes, fence 0, wrong repository, machine scope, and /tmp home fail closed.
+    let valid_scope = kiln_fleet_core::parse_scope("onixresearch/kiln", "crates/kiln-fleet")
+        .map_err(|err| err.message)?;
+    let wrong_repo = kiln_fleet_core::parse_scope("onixresearch/other", "crates/foo")
+        .map_err(|err| err.message)?;
+    let machine_scope =
+        kiln_fleet_core::parse_scope("britton-desktop", "system").map_err(|err| err.message)?;
+
+    assert!(
+        super::super::branchfs_attempt_workspace_spec(
+            &super::super::BranchFsAttemptWorkspaceInput {
+                attempt: &attempt,
+                fence: 10,
+                repository: "onixresearch/kiln",
+                base_checkout: "/home/brittonr/git/OnixResearch/kiln",
+                home: "/home/brittonr",
+                claim_scopes: &[],
+                quota_bytes: None,
+                rustc_wrapper: None,
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        super::super::branchfs_attempt_workspace_spec(
+            &super::super::BranchFsAttemptWorkspaceInput {
+                attempt: &attempt,
+                fence: 0,
+                repository: "onixresearch/kiln",
+                base_checkout: "/home/brittonr/git/OnixResearch/kiln",
+                home: "/home/brittonr",
+                claim_scopes: std::slice::from_ref(&valid_scope),
+                quota_bytes: None,
+                rustc_wrapper: None,
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        super::super::branchfs_attempt_workspace_spec(
+            &super::super::BranchFsAttemptWorkspaceInput {
+                attempt: &attempt,
+                fence: 10,
+                repository: "onixresearch/kiln",
+                base_checkout: "/home/brittonr/git/OnixResearch/kiln",
+                home: "/home/brittonr",
+                claim_scopes: &[wrong_repo],
+                quota_bytes: None,
+                rustc_wrapper: None,
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        super::super::branchfs_attempt_workspace_spec(
+            &super::super::BranchFsAttemptWorkspaceInput {
+                attempt: &attempt,
+                fence: 10,
+                repository: "onixresearch/kiln",
+                base_checkout: "/home/brittonr/git/OnixResearch/kiln",
+                home: "/home/brittonr",
+                claim_scopes: &[machine_scope],
+                quota_bytes: None,
+                rustc_wrapper: None,
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        super::super::branchfs_attempt_workspace_spec(
+            &super::super::BranchFsAttemptWorkspaceInput {
+                attempt: &attempt,
+                fence: 10,
+                repository: "onixresearch/kiln",
+                base_checkout: "/home/brittonr/git/OnixResearch/kiln",
+                home: "/tmp",
+                claim_scopes: &[valid_scope],
+                quota_bytes: None,
+                rustc_wrapper: None,
+            }
+        )
+        .is_err()
+    );
+
+    // Direct WorkerBootEnvironment::for_branchfs rejects CARGO_TARGET_DIR inside FUSE mountpoint.
+    let mountpoint =
+        "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/mounts/kiln-bbbbbbbbbbbb";
+    assert!(
+        super::super::WorkerBootEnvironment::for_branchfs(
+            mountpoint,
+            &format!("{mountpoint}/.kiln-target"),
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        super::super::WorkerBootEnvironment::for_branchfs(mountpoint, mountpoint, None).is_err()
+    );
+    Ok(())
+}

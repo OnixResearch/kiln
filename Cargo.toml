@@ -69,10 +69,10 @@ members = [
   "crates/kiln-sim",
   "crates/kiln-cli",
 ]
-# Live Factory default tier: excludes experimental/off-by-default adapters
-# (`kiln-adapter-slurm`, `kiln-adapter-tangled`, `kiln-adapter-pijul`,
-# `kiln-adapter-gitea`), which remain in `members` for explicit `-p` and
-# `--workspace` builds/tests.
+# Live Factory default tier: includes `kiln-adapter-pijul` alongside
+# `kiln-workspace-branchfs`, and excludes experimental/off-by-default adapters
+# (`kiln-adapter-slurm`, `kiln-adapter-tangled`, `kiln-adapter-gitea`), which
+# remain in `members` for explicit `-p` and `--workspace` builds/tests.
 default-members = [
   "crates/kiln-types",
   "crates/kiln-ci-core",
@@ -109,6 +109,7 @@ default-members = [
   "crates/kiln-adapter-cob",
   "crates/kiln-adapter-jj",
   "crates/kiln-adapter-git",
+  "crates/kiln-adapter-pijul",
   "crates/kiln-workspace-branchfs",
   "crates/kiln-adapter-lattice",
   "crates/kiln-adapter-animus",
@@ -346,6 +347,8 @@ default_scope = [
   "-p", "onix-kiln-cli",
   "-p", "kiln-web-service",
   "-p", "kiln-conformance",
+  "-p", "kiln-workspace-branchfs",
+  "-p", "kiln-adapter-pijul",
 ]
 cargo_check_args = ["--all-targets", "--ignore-rust-version", "--locked"]
 

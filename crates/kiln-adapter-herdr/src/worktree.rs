@@ -1,5 +1,6 @@
-//! Pure Git and Jujutsu worktree hygiene, canonical ephemeral paths, command
-//! argument builders, and optional hermetic `nix develop` dev-shell wrapping.
+//! Pure Git, Jujutsu, and BranchFS + Pijul workspace hygiene, canonical
+//! ephemeral paths, command argument builders, and optional hermetic
+//! `nix develop` dev-shell wrapping.
 //!
 //! No I/O, child execution, clocks, or network calls live here.
 //! [`crate::client::HerdrClient`] owns bounded subprocess execution and calls
@@ -15,6 +16,13 @@ use crate::inventory::{
 /// Canonical relative directory under `$HOME` for ephemeral worktrees:
 /// `$HOME/.local/state/worktrees/<org>/<repo>/<slug>`.
 pub const DEFAULT_WORKTREE_STATE_SUBDIR: &str = ".local/state/worktrees";
+/// Canonical relative directory under `$HOME` for BranchFS + Pijul state:
+/// `$HOME/.local/state/kiln-branchfs/<org>/<repo>/...`.
+pub const DEFAULT_BRANCHFS_STATE_SUBDIR: &str = ".local/state/kiln-branchfs";
+/// Default executable name for Kiln's BranchFS + Pijul FUSE-3 CLI.
+pub const DEFAULT_BRANCHFS_FUSE_PROGRAM: &str = "kiln-branchfs-fuse";
+/// Canonical off-FUSE build cache kind for Rust `CARGO_TARGET_DIR`.
+pub const DEFAULT_BRANCHFS_CARGO_CACHE_KIND: &str = "cargo-target";
 /// Default `nix` executable name when wrapping worker launches in `nix develop`.
 pub const DEFAULT_NIX_PROGRAM: &str = "nix";
 /// Maximum byte length of an ephemeral worktree/workspace slug.
@@ -23,6 +31,20 @@ pub const MAX_WORKTREE_SLUG_BYTES: usize = 64;
 pub const MAX_JJ_REVISION_BYTES: usize = 128;
 /// Maximum number of extra flags passed to `nix develop` before `--command`.
 pub const MAX_DEV_SHELL_FLAGS: usize = 16;
+/// Maximum number of `--allow <PREFIX>` flags admitted on a single BranchFS mount.
+pub const MAX_BRANCHFS_ALLOW_PREFIXES: usize = 64;
+/// Maximum byte length of a single BranchFS `--allow` path prefix.
+pub const MAX_BRANCHFS_ALLOW_PREFIX_BYTES: usize = 256;
+/// Maximum number of change hashes admitted in one `compose --changes` command.
+pub const MAX_BRANCHFS_COMPOSE_CHANGES: usize = 256;
+/// Maximum byte length of a single Pijul change hash token.
+pub const MAX_BRANCHFS_CHANGE_HASH_BYTES: usize = 128;
+/// Maximum byte length of a Pijul channel name.
+pub const MAX_BRANCHFS_CHANNEL_BYTES: usize = 64;
+/// Maximum byte length of a Pijul delta commit message.
+pub const MAX_BRANCHFS_MESSAGE_BYTES: usize = 512;
+/// Metadata directory prefixes that can NEVER be passed to BranchFS `--allow`.
+pub const BRANCHFS_DENIED_PREFIXES: [&str; 3] = [".git", ".pijul", ".kiln"];
 
 /// Version-control backend used to provision and forget ephemeral workspaces.
 ///
@@ -34,6 +56,8 @@ pub enum WorktreeVcsKind {
     #[default]
     Git,
     Jujutsu,
+    #[serde(rename = "branchfs-pijul")]
+    BranchFsPijul,
 }
 
 impl WorktreeVcsKind {
@@ -49,6 +73,7 @@ impl WorktreeVcsKind {
         match self {
             Self::Git => "git",
             Self::Jujutsu => "jujutsu",
+            Self::BranchFsPijul => "branchfs-pijul",
         }
     }
 }
@@ -239,10 +264,35 @@ fn is_path_equal_or_under(candidate: &str, base: &str) -> bool {
 }
 
 fn is_under_canonical_git_tree(path: &str) -> bool {
-    if path.contains("/.local/state/worktrees/") || path.ends_with("/.local/state/worktrees") {
-        return false;
+    const WORKTREES_SEG: &str = "/.local/state/worktrees";
+    const BRANCHFS_SEG: &str = "/.local/state/kiln-branchfs";
+    let prefix = [WORKTREES_SEG, BRANCHFS_SEG]
+        .into_iter()
+        .find_map(|marker| {
+            let (before, after) = path.split_once(marker)?;
+            if after.is_empty() || after.starts_with('/') {
+                Some(before)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(path);
+    prefix.split('/').any(|segment| segment == "git")
+}
+
+fn validate_clean_absolute_path(path: &str, label: &str) -> Result<(), HerdrFailure> {
+    if !absolute_path(path)
+        || !token(path, MAX_PATH_BYTES)
+        || path.trim_end_matches('/').is_empty()
+        || path.split('/').any(|segment| segment == ".")
+    {
+        return Err(HerdrFailure::rejected(format!("{label} path is invalid")));
     }
-    path.split('/').any(|segment| segment == "git")
+    Ok(())
+}
+
+fn paths_overlap(left: &str, right: &str) -> bool {
+    is_path_equal_or_under(left, right) || is_path_equal_or_under(right, left)
 }
 
 /// Enforce worktree path hygiene:
@@ -499,11 +549,518 @@ pub fn herdr_git_worktree_create_args(
     ])
 }
 
-/// Build a typed VCS create command (`git` or `jj`) from [`WorktreeProvisionSpec`].
+/// Canonical BranchFS + Pijul state layout derived under
+/// `$HOME/.local/state/kiln-branchfs/<org>/<repo>/...`.
+///
+/// Every path is validated via [`validate_worktree_path`] (rejecting `/tmp`,
+/// `/var/tmp`, `~/git/...`, `..` traversal, and overlap with the canonical
+/// checkout). `cache_root` is guaranteed to live off-FUSE outside `mountpoint`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchFsWorkspaceLayout {
+    pub pijul_repo: String,
+    pub storage_dir: String,
+    pub mountpoint: String,
+    pub control_socket: String,
+    pub cache_root: String,
+}
+
+impl BranchFsWorkspaceLayout {
+    /// Derive and validate the canonical BranchFS + Pijul state layout under
+    /// `<home>/.local/state/kiln-branchfs/<org>/<repo>/...`.
+    ///
+    /// # Errors
+    /// Returns `FailureClass::Rejected` if `home`, `repository`, `branch`, or
+    /// any derived path fails hygiene validation.
+    pub fn canonical(home: &str, repository: &str, branch: &str) -> Result<Self, HerdrFailure> {
+        canonical_branchfs_layout(home, repository, branch)
+    }
+
+    /// Derive and validate a BranchFS + Pijul layout under `state_root`.
+    ///
+    /// # Errors
+    /// Returns `FailureClass::Rejected` if any component or derived path fails
+    /// hygiene validation or overlaps `canonical_checkout`.
+    pub fn under_root(
+        state_root: &str,
+        repository: &str,
+        branch: &str,
+        canonical_checkout: Option<&str>,
+    ) -> Result<Self, HerdrFailure> {
+        branchfs_layout_under_root(state_root, repository, branch, canonical_checkout)
+    }
+
+    /// Validate every path in this layout via [`validate_worktree_path`] and
+    /// verify off-FUSE isolation between `mountpoint`, `storage_dir`,
+    /// `control_socket`, and `cache_root`.
+    ///
+    /// # Errors
+    /// Returns `FailureClass::Rejected` if any path violates hygiene or
+    /// isolation invariants.
+    pub fn validate(&self, canonical_checkout: Option<&str>) -> Result<(), HerdrFailure> {
+        for path in [
+            &self.pijul_repo,
+            &self.storage_dir,
+            &self.mountpoint,
+            &self.control_socket,
+            &self.cache_root,
+        ] {
+            validate_worktree_path(path, canonical_checkout)?;
+        }
+        if paths_overlap(&self.mountpoint, &self.cache_root) {
+            return Err(HerdrFailure::rejected(
+                "branchfs cache_root must live off-FUSE outside mountpoint",
+            ));
+        }
+        if paths_overlap(&self.mountpoint, &self.control_socket) {
+            return Err(HerdrFailure::rejected(
+                "branchfs control_socket must live out-of-band outside mountpoint",
+            ));
+        }
+        if paths_overlap(&self.mountpoint, &self.storage_dir) {
+            return Err(HerdrFailure::rejected(
+                "branchfs storage_dir must not overlap mountpoint",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Derive and validate the off-FUSE `CARGO_TARGET_DIR` for `branch`:
+    /// `<cache_root>/<branch>/cargo-target`.
+    ///
+    /// # Errors
+    /// Returns `FailureClass::Rejected` if `branch` is invalid, the derived
+    /// target path fails [`validate_worktree_path`], or it overlaps
+    /// `self.mountpoint`.
+    pub fn cargo_target_dir(&self, branch: &str) -> Result<String, HerdrFailure> {
+        if !valid_worktree_slug(branch) {
+            return Err(HerdrFailure::rejected("branchfs branch slug is invalid"));
+        }
+        validate_worktree_path(&self.mountpoint, None)?;
+        validate_worktree_path(&self.cache_root, None)?;
+        let trimmed_cache = self.cache_root.trim_end_matches('/');
+        let target_dir = format!("{trimmed_cache}/{branch}/{DEFAULT_BRANCHFS_CARGO_CACHE_KIND}");
+        validate_worktree_path(&target_dir, Some(&self.mountpoint))?;
+        Ok(target_dir)
+    }
+}
+
+/// Construct and validate the canonical BranchFS + Pijul workspace layout under
+/// `<home>/.local/state/kiln-branchfs/<org>/<repo>/...`.
 ///
 /// # Errors
-/// Returns `FailureClass::Rejected` if the spec is incomplete or violates
-/// worktree hygiene.
+/// Returns `FailureClass::Rejected` if `home`, `repository`, `branch`, or any
+/// derived path fails [`validate_worktree_path`].
+pub fn canonical_branchfs_layout(
+    home: &str,
+    repository: &str,
+    branch: &str,
+) -> Result<BranchFsWorkspaceLayout, HerdrFailure> {
+    let trimmed_home = home.trim_end_matches('/');
+    if trimmed_home.is_empty()
+        || !absolute_path(trimmed_home)
+        || !token(trimmed_home, MAX_PATH_BYTES)
+    {
+        return Err(HerdrFailure::rejected("home directory path is invalid"));
+    }
+    let state_root = format!("{trimmed_home}/{DEFAULT_BRANCHFS_STATE_SUBDIR}");
+    branchfs_layout_under_root(&state_root, repository, branch, None)
+}
+
+/// Construct and validate a BranchFS + Pijul workspace layout under
+/// `<state_root>/<org>/<repo>/...`.
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` if any component or derived path fails
+/// [`validate_worktree_path`] or overlaps `canonical_checkout`.
+pub fn branchfs_layout_under_root(
+    state_root: &str,
+    repository: &str,
+    branch: &str,
+    canonical_checkout: Option<&str>,
+) -> Result<BranchFsWorkspaceLayout, HerdrFailure> {
+    if !repository_name(repository) {
+        return Err(HerdrFailure::rejected(
+            "repository must be formatted as <org>/<repo>",
+        ));
+    }
+    if !valid_worktree_slug(branch) {
+        return Err(HerdrFailure::rejected("branchfs branch slug is invalid"));
+    }
+    let trimmed_root = state_root.trim_end_matches('/');
+    if trimmed_root.is_empty() || !absolute_path(trimmed_root) {
+        return Err(HerdrFailure::rejected("branchfs state root is invalid"));
+    }
+    let repo_root = format!("{trimmed_root}/{repository}");
+    let layout = BranchFsWorkspaceLayout {
+        pijul_repo: format!("{repo_root}/pijul"),
+        storage_dir: format!("{repo_root}/storage"),
+        mountpoint: format!("{repo_root}/mounts/{branch}"),
+        control_socket: format!("{repo_root}/sockets/{branch}.sock"),
+        cache_root: format!("{repo_root}/cache"),
+    };
+    layout.validate(canonical_checkout)?;
+    Ok(layout)
+}
+
+/// Specification for mounting a capability-fenced BranchFS + Pijul workspace
+/// via `kiln-branchfs-fuse mount ...`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BranchFsMountSpec {
+    /// Immutable base directory mounted read-only under the CoW layer.
+    pub base: String,
+    /// Copy-on-write storage root directory.
+    pub storage: String,
+    /// FUSE-3 mountpoint directory.
+    pub mountpoint: String,
+    /// Out-of-band Unix domain socket for branch control commands.
+    pub socket: String,
+    /// Branch identifier (single leaf slug).
+    pub branch: String,
+    /// Kiln claim fence (must be >= 1).
+    pub fence: u64,
+    /// Claim-scoped allowed repository-relative write prefixes (`--allow <PREFIX>`).
+    /// Empty means whole-repository write scope (minus `.git`, `.pijul`, `.kiln`).
+    #[serde(default = "default_empty_vec", skip_serializing_if = "Vec::is_empty")]
+    pub allow_prefixes: Vec<String>,
+    /// Optional CoW storage byte quota (`--quota-bytes`, must be >= 1 when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<u64>,
+    /// Optional off-FUSE build cache root (`--cache-root`, must live outside `mountpoint`).
+    #[serde(
+        default = "default_none_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_root: Option<String>,
+}
+
+/// Validate a single repository-relative prefix passed to `kiln-branchfs-fuse mount --allow`.
+///
+/// Rejects empty, oversized, absolute, backslash, whitespace/control, flag-like
+/// (`-...`), `.` / `..` traversal, and ANY prefix targeting `.git`, `.pijul`,
+/// or `.kiln` (at any path component, ASCII case-insensitively).
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` if the prefix violates any confinement rule.
+pub fn validate_branchfs_allow_prefix(prefix: &str) -> Result<(), HerdrFailure> {
+    if prefix.is_empty()
+        || prefix.len() > MAX_BRANCHFS_ALLOW_PREFIX_BYTES
+        || prefix
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err(HerdrFailure::rejected(
+            "branchfs --allow prefix is empty, too long, or contains whitespace/controls",
+        ));
+    }
+    if prefix.starts_with('/')
+        || prefix.ends_with('/')
+        || prefix.starts_with('-')
+        || prefix.contains('\\')
+    {
+        return Err(HerdrFailure::rejected(
+            "branchfs --allow prefix must be a clean relative path not starting with '-'",
+        ));
+    }
+    for segment in prefix.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(HerdrFailure::rejected(
+                "branchfs --allow prefix must not contain empty, '.', or '..' segments",
+            ));
+        }
+        if BRANCHFS_DENIED_PREFIXES
+            .iter()
+            .any(|denied| segment.eq_ignore_ascii_case(denied))
+        {
+            return Err(HerdrFailure::rejected(format!(
+                "branchfs --allow prefix must never target protected metadata directory '{segment}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn valid_branchfs_channel(channel: &str) -> bool {
+    !channel.is_empty()
+        && channel.len() <= MAX_BRANCHFS_CHANNEL_BYTES
+        && channel
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && !channel.ends_with('/')
+        && !channel.ends_with('.')
+        && !channel.contains("..")
+        && !channel.contains("//")
+        && channel.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || byte == b'-'
+                || byte == b'_'
+                || byte == b'.'
+                || byte == b'/'
+        })
+}
+
+fn valid_branchfs_change_hash(hash: &str) -> bool {
+    !hash.is_empty()
+        && hash.len() <= MAX_BRANCHFS_CHANGE_HASH_BYTES
+        && !hash.starts_with('-')
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+/// Build pure argv for:
+/// `kiln-branchfs-fuse mount --base <DIR> --storage <DIR> --mountpoint <DIR>
+///  --socket <UDS> --branch <ID> --fence <N> [--allow <PREFIX>]...
+///  [--quota-bytes <N>] [--cache-root <DIR>]`.
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` if any path, branch slug, fence, quota,
+/// off-FUSE cache root, or `--allow` prefix (including `.git`/`.pijul`/`.kiln`)
+/// fails validation.
+pub fn branchfs_mount_args(spec: &BranchFsMountSpec) -> Result<Vec<String>, HerdrFailure> {
+    validate_clean_absolute_path(&spec.base, "branchfs base")?;
+    validate_worktree_path(&spec.storage, Some(&spec.base))?;
+    validate_worktree_path(&spec.mountpoint, Some(&spec.base))?;
+    validate_worktree_path(&spec.socket, Some(&spec.base))?;
+    if paths_overlap(&spec.mountpoint, &spec.socket) {
+        return Err(HerdrFailure::rejected(
+            "branchfs control socket must live out-of-band outside mountpoint",
+        ));
+    }
+    if paths_overlap(&spec.mountpoint, &spec.storage) {
+        return Err(HerdrFailure::rejected(
+            "branchfs storage directory must not overlap mountpoint",
+        ));
+    }
+    if !valid_worktree_slug(&spec.branch) {
+        return Err(HerdrFailure::rejected("branchfs branch slug is invalid"));
+    }
+    if spec.fence == 0 {
+        return Err(HerdrFailure::rejected("branchfs fence must be >= 1"));
+    }
+    if spec.allow_prefixes.len() > MAX_BRANCHFS_ALLOW_PREFIXES {
+        return Err(HerdrFailure::rejected(
+            "branchfs allow_prefixes exceeds its bound",
+        ));
+    }
+    for prefix in &spec.allow_prefixes {
+        validate_branchfs_allow_prefix(prefix)?;
+    }
+    if spec.quota_bytes == Some(0) {
+        return Err(HerdrFailure::rejected(
+            "branchfs quota_bytes must be greater than zero",
+        ));
+    }
+    if let Some(cache_root) = &spec.cache_root {
+        validate_worktree_path(cache_root, Some(&spec.base))?;
+        if paths_overlap(&spec.mountpoint, cache_root) {
+            return Err(HerdrFailure::rejected(
+                "branchfs cache_root must live off-FUSE outside mountpoint",
+            ));
+        }
+    }
+
+    let capacity = 13usize
+        .saturating_add(spec.allow_prefixes.len().saturating_mul(2))
+        .saturating_add(usize::from(spec.quota_bytes.is_some()).saturating_mul(2))
+        .saturating_add(usize::from(spec.cache_root.is_some()).saturating_mul(2));
+    let mut args = Vec::with_capacity(capacity);
+    args.push("mount".to_owned());
+    args.push("--base".to_owned());
+    args.push(spec.base.clone());
+    args.push("--storage".to_owned());
+    args.push(spec.storage.clone());
+    args.push("--mountpoint".to_owned());
+    args.push(spec.mountpoint.clone());
+    args.push("--socket".to_owned());
+    args.push(spec.socket.clone());
+    args.push("--branch".to_owned());
+    args.push(spec.branch.clone());
+    args.push("--fence".to_owned());
+    args.push(spec.fence.to_string());
+    for prefix in &spec.allow_prefixes {
+        args.push("--allow".to_owned());
+        args.push(prefix.clone());
+    }
+    if let Some(quota_bytes) = spec.quota_bytes {
+        args.push("--quota-bytes".to_owned());
+        args.push(quota_bytes.to_string());
+    }
+    if let Some(cache_root) = &spec.cache_root {
+        args.push("--cache-root".to_owned());
+        args.push(cache_root.clone());
+    }
+    Ok(args)
+}
+
+/// Build pure argv for:
+/// `kiln-branchfs-fuse export-delta --socket <UDS> --branch <ID> --pijul-repo <DIR>
+///  [--channel <CH>] [--message <MSG>]`.
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` if any path, branch slug, channel, or
+/// message fails validation.
+pub fn branchfs_export_delta_args(
+    socket: &str,
+    branch: &str,
+    pijul_repo: &str,
+    channel: Option<&str>,
+    message: Option<&str>,
+) -> Result<Vec<String>, HerdrFailure> {
+    validate_worktree_path(socket, None)?;
+    if !valid_worktree_slug(branch) {
+        return Err(HerdrFailure::rejected("branchfs branch slug is invalid"));
+    }
+    validate_worktree_path(pijul_repo, None)?;
+    if let Some(ch) = channel
+        && !valid_branchfs_channel(ch)
+    {
+        return Err(HerdrFailure::rejected("branchfs channel name is invalid"));
+    }
+    if let Some(msg) = message
+        && (msg.trim().is_empty()
+            || msg.len() > MAX_BRANCHFS_MESSAGE_BYTES
+            || msg.chars().any(char::is_control))
+    {
+        return Err(HerdrFailure::rejected(
+            "branchfs export-delta message is empty, too long, or contains control characters",
+        ));
+    }
+
+    let mut args = vec![
+        "export-delta".to_owned(),
+        "--socket".to_owned(),
+        socket.to_owned(),
+        "--branch".to_owned(),
+        branch.to_owned(),
+        "--pijul-repo".to_owned(),
+        pijul_repo.to_owned(),
+    ];
+    if let Some(ch) = channel {
+        args.push("--channel".to_owned());
+        args.push(ch.to_owned());
+    }
+    if let Some(msg) = message {
+        args.push("--message".to_owned());
+        args.push(msg.to_owned());
+    }
+    Ok(args)
+}
+
+/// Build pure argv for:
+/// `kiln-branchfs-fuse compose --pijul-repo <DIR> --staging <CH> --changes <H1,H2,...>
+///  [--project-git <DIR>]`.
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` if any path, staging channel, change hash
+/// list, or optional Git projection directory fails validation.
+pub fn branchfs_compose_args(
+    pijul_repo: &str,
+    staging_channel: &str,
+    changes: &[String],
+    project_git: Option<&str>,
+) -> Result<Vec<String>, HerdrFailure> {
+    validate_worktree_path(pijul_repo, None)?;
+    if !valid_branchfs_channel(staging_channel) {
+        return Err(HerdrFailure::rejected(
+            "branchfs staging channel name is invalid",
+        ));
+    }
+    if changes.is_empty() || changes.len() > MAX_BRANCHFS_COMPOSE_CHANGES {
+        return Err(HerdrFailure::rejected(
+            "branchfs compose changes list must be non-empty and within bounds",
+        ));
+    }
+    for hash in changes {
+        if !valid_branchfs_change_hash(hash) {
+            return Err(HerdrFailure::rejected(
+                "branchfs compose change hash is invalid",
+            ));
+        }
+    }
+    if let Some(git_dir) = project_git {
+        validate_clean_absolute_path(git_dir, "branchfs project-git")?;
+        if paths_overlap(git_dir, pijul_repo) {
+            return Err(HerdrFailure::rejected(
+                "branchfs project-git directory must not overlap pijul_repo",
+            ));
+        }
+    }
+
+    let mut args = vec![
+        "compose".to_owned(),
+        "--pijul-repo".to_owned(),
+        pijul_repo.to_owned(),
+        "--staging".to_owned(),
+        staging_channel.to_owned(),
+        "--changes".to_owned(),
+        changes.join(","),
+    ];
+    if let Some(git_dir) = project_git {
+        args.push("--project-git".to_owned());
+        args.push(git_dir.to_owned());
+    }
+    Ok(args)
+}
+
+/// Build pure argv for `kiln-branchfs-fuse abort --socket <UDS> --branch <ID>`.
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` if `socket` or `branch` fails validation.
+pub fn branchfs_abort_args(socket: &str, branch: &str) -> Result<Vec<String>, HerdrFailure> {
+    validate_worktree_path(socket, None)?;
+    if !valid_worktree_slug(branch) {
+        return Err(HerdrFailure::rejected("branchfs branch slug is invalid"));
+    }
+    Ok(vec![
+        "abort".to_owned(),
+        "--socket".to_owned(),
+        socket.to_owned(),
+        "--branch".to_owned(),
+        branch.to_owned(),
+    ])
+}
+
+/// Build a typed [`WorktreeCommand`] for `kiln-branchfs-fuse mount ...`.
+///
+/// # Errors
+/// Propagates validation failures from [`branchfs_mount_args`].
+pub fn build_branchfs_mount_command(
+    spec: &BranchFsMountSpec,
+) -> Result<WorktreeCommand, HerdrFailure> {
+    let args = branchfs_mount_args(spec)?;
+    Ok(WorktreeCommand {
+        program: DEFAULT_BRANCHFS_FUSE_PROGRAM.to_owned(),
+        args,
+    })
+}
+
+/// Build a typed [`WorktreeCommand`] for `kiln-branchfs-fuse abort ...`.
+///
+/// # Errors
+/// Propagates validation failures from [`branchfs_abort_args`].
+pub fn build_branchfs_abort_command(
+    socket: &str,
+    branch: &str,
+) -> Result<WorktreeCommand, HerdrFailure> {
+    let args = branchfs_abort_args(socket, branch)?;
+    Ok(WorktreeCommand {
+        program: DEFAULT_BRANCHFS_FUSE_PROGRAM.to_owned(),
+        args,
+    })
+}
+
+/// Build a typed VCS create command (`git` or `jj`) from [`WorktreeProvisionSpec`].
+///
+/// [`WorktreeVcsKind::BranchFsPijul`] fails closed here because BranchFS
+/// mounting requires explicit claim fence, storage, socket, and write-scope
+/// fields supplied via [`BranchFsMountSpec`] and [`branchfs_mount_args`].
+///
+/// # Errors
+/// Returns `FailureClass::Rejected` if the spec is incomplete, requests
+/// `BranchFsPijul` without a [`BranchFsMountSpec`], or violates worktree hygiene.
 pub fn build_worktree_create_command(
     spec: &WorktreeProvisionSpec,
 ) -> Result<WorktreeCommand, HerdrFailure> {
@@ -543,10 +1100,16 @@ pub fn build_worktree_create_command(
                 args,
             })
         }
+        WorktreeVcsKind::BranchFsPijul => Err(HerdrFailure::rejected(
+            "branchfs-pijul provisioning requires a BranchFsMountSpec via branchfs_mount_args",
+        )),
     }
 }
 
 /// Build a typed VCS teardown command (`git worktree remove` or `jj workspace forget`).
+///
+/// [`WorktreeVcsKind::BranchFsPijul`] fails closed here because BranchFS
+/// teardown requires the out-of-band UDS control socket via [`branchfs_abort_args`].
 ///
 /// # Errors
 /// Returns `FailureClass::Rejected` if required arguments are missing or invalid.
@@ -574,6 +1137,9 @@ pub fn build_worktree_forget_command(
                 args,
             })
         }
+        WorktreeVcsKind::BranchFsPijul => Err(HerdrFailure::rejected(
+            "branchfs-pijul teardown requires a control socket via branchfs_abort_args",
+        )),
     }
 }
 
@@ -868,5 +1434,311 @@ mod tests {
             .is_err()
         );
         assert!(wrap_dev_shell_command(Some(&default_cfg), &["omp\nsh".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn worktree_vcs_kind_branchfs_pijul_serde_and_fail_closed_legacy_builders() {
+        assert_eq!(WorktreeVcsKind::default(), WorktreeVcsKind::Git);
+        assert_eq!(WorktreeVcsKind::BranchFsPijul.as_str(), "branchfs-pijul");
+
+        let encoded = serde_json::to_string(&WorktreeVcsKind::BranchFsPijul)
+            .unwrap_or_else(|err| unreachable!("BranchFsPijul must serialize: {err}"));
+        assert_eq!(encoded, "\"branchfs-pijul\"");
+        let decoded: WorktreeVcsKind = serde_json::from_str(&encoded)
+            .unwrap_or_else(|err| unreachable!("BranchFsPijul must deserialize: {err}"));
+        assert_eq!(decoded, WorktreeVcsKind::BranchFsPijul);
+
+        let spec = WorktreeProvisionSpec {
+            vcs: WorktreeVcsKind::BranchFsPijul,
+            checkout: "/home/brittonr/git/OnixResearch/kiln".to_owned(),
+            repository: "onixresearch/kiln".to_owned(),
+            slug: "kiln-0123456789ab".to_owned(),
+            path: "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/mounts/kiln-0123456789ab"
+                .to_owned(),
+            branch: None,
+            base_revision: None,
+        };
+        let create_err = build_worktree_create_command(&spec)
+            .err()
+            .unwrap_or_else(|| unreachable!("legacy create must fail closed for branchfs-pijul"));
+        assert_eq!(create_err.class, FailureClass::Rejected);
+
+        let forget_err = build_worktree_forget_command(
+            WorktreeVcsKind::BranchFsPijul,
+            "/home/brittonr/git/OnixResearch/kiln",
+            "kiln-0123456789ab",
+            None,
+        )
+        .err()
+        .unwrap_or_else(|| unreachable!("legacy forget must fail closed for branchfs-pijul"));
+        assert_eq!(forget_err.class, FailureClass::Rejected);
+    }
+
+    #[test]
+    fn canonical_branchfs_layout_derives_paths_and_rejects_unsafe_roots() {
+        let layout =
+            canonical_branchfs_layout("/home/brittonr", "onixresearch/kiln", "kiln-abc123")
+                .unwrap_or_else(|err| {
+                    unreachable!("canonical branchfs layout must succeed: {err}")
+                });
+        assert_eq!(
+            layout.pijul_repo,
+            "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/pijul"
+        );
+        assert_eq!(
+            layout.storage_dir,
+            "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/storage"
+        );
+        assert_eq!(
+            layout.mountpoint,
+            "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/mounts/kiln-abc123"
+        );
+        assert_eq!(
+            layout.control_socket,
+            "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/sockets/kiln-abc123.sock"
+        );
+        assert_eq!(
+            layout.cache_root,
+            "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/cache"
+        );
+
+        let target_dir = layout
+            .cargo_target_dir("kiln-abc123")
+            .unwrap_or_else(|err| unreachable!("cargo target dir must build: {err}"));
+        assert_eq!(
+            target_dir,
+            "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/cache/kiln-abc123/cargo-target"
+        );
+        assert!(
+            layout
+                .validate(Some("/home/brittonr/git/OnixResearch/kiln"))
+                .is_ok()
+        );
+
+        // Repository named "git" under canonical .local/state/kiln-branchfs is admitted.
+        let git_repo = canonical_branchfs_layout("/home/brittonr", "owner/git", "slug-1")
+            .unwrap_or_else(|err| unreachable!("owner/git under kiln-branchfs must pass: {err}"));
+        assert_eq!(
+            git_repo.mountpoint,
+            "/home/brittonr/.local/state/kiln-branchfs/owner/git/mounts/slug-1"
+        );
+
+        // Negative cases: /tmp, /var/tmp, ~/git/..., traversal, invalid repo/branch.
+        for bad_root in [
+            "/tmp/kiln-branchfs",
+            "/var/tmp/kiln-branchfs",
+            "/private/tmp/kiln-branchfs",
+            "/home/brittonr/git/OnixResearch/kiln/.local/state/kiln-branchfs",
+            "/home/brittonr/git/branchfs",
+            "/home/brittonr/.local/state/../tmp/kiln-branchfs",
+            "relative/state",
+        ] {
+            let err = branchfs_layout_under_root(
+                bad_root,
+                "onixresearch/kiln",
+                "kiln-abc123",
+                Some("/home/brittonr/git/OnixResearch/kiln"),
+            )
+            .err()
+            .unwrap_or_else(|| unreachable!("unsafe root {bad_root:?} must be rejected"));
+            assert_eq!(err.class, FailureClass::Rejected, "root={bad_root:?}");
+        }
+
+        for bad_branch in ["", "../escape", "a/b", "-flag", "has space", "trailing."] {
+            let err = canonical_branchfs_layout("/home/brittonr", "onixresearch/kiln", bad_branch)
+                .err()
+                .unwrap_or_else(|| unreachable!("bad branch {bad_branch:?} must be rejected"));
+            assert_eq!(err.class, FailureClass::Rejected, "branch={bad_branch:?}");
+        }
+    }
+
+    #[test]
+    fn branchfs_argv_builders_match_cli_and_forbid_metadata_prefixes() {
+        let layout =
+            canonical_branchfs_layout("/home/brittonr", "onixresearch/kiln", "kiln-0123456789ab")
+                .unwrap_or_else(|err| unreachable!("layout must succeed: {err}"));
+
+        let mount_spec = BranchFsMountSpec {
+            base: "/home/brittonr/git/OnixResearch/kiln".to_owned(),
+            storage: layout.storage_dir.clone(),
+            mountpoint: layout.mountpoint.clone(),
+            socket: layout.control_socket.clone(),
+            branch: "kiln-0123456789ab".to_owned(),
+            fence: 42,
+            allow_prefixes: vec![
+                "crates/kiln-adapter-herdr".to_owned(),
+                "crates/kiln-fleet".to_owned(),
+            ],
+            quota_bytes: Some(1_073_741_824),
+            cache_root: Some(layout.cache_root.clone()),
+        };
+        let mount_cmd = build_branchfs_mount_command(&mount_spec)
+            .unwrap_or_else(|err| unreachable!("mount command must build: {err}"));
+        assert_eq!(mount_cmd.program, DEFAULT_BRANCHFS_FUSE_PROGRAM);
+        assert_eq!(
+            mount_cmd.args,
+            vec![
+                "mount",
+                "--base",
+                "/home/brittonr/git/OnixResearch/kiln",
+                "--storage",
+                "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/storage",
+                "--mountpoint",
+                "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/mounts/kiln-0123456789ab",
+                "--socket",
+                "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/sockets/kiln-0123456789ab.sock",
+                "--branch",
+                "kiln-0123456789ab",
+                "--fence",
+                "42",
+                "--allow",
+                "crates/kiln-adapter-herdr",
+                "--allow",
+                "crates/kiln-fleet",
+                "--quota-bytes",
+                "1073741824",
+                "--cache-root",
+                "/home/brittonr/.local/state/kiln-branchfs/onixresearch/kiln/cache",
+            ]
+        );
+
+        let export_args = branchfs_export_delta_args(
+            &layout.control_socket,
+            "kiln-0123456789ab",
+            &layout.pijul_repo,
+            Some("main"),
+            Some("feat: wire branchfs"),
+        )
+        .unwrap_or_else(|err| unreachable!("export-delta args must build: {err}"));
+        assert_eq!(
+            export_args,
+            vec![
+                "export-delta",
+                "--socket",
+                layout.control_socket.as_str(),
+                "--branch",
+                "kiln-0123456789ab",
+                "--pijul-repo",
+                layout.pijul_repo.as_str(),
+                "--channel",
+                "main",
+                "--message",
+                "feat: wire branchfs",
+            ]
+        );
+
+        let compose_args = branchfs_compose_args(
+            &layout.pijul_repo,
+            "staging-42",
+            &["HASHAAA111".to_owned(), "HASHBBB222".to_owned()],
+            Some("/home/brittonr/git/OnixResearch/kiln"),
+        )
+        .unwrap_or_else(|err| unreachable!("compose args must build: {err}"));
+        assert_eq!(
+            compose_args,
+            vec![
+                "compose",
+                "--pijul-repo",
+                layout.pijul_repo.as_str(),
+                "--staging",
+                "staging-42",
+                "--changes",
+                "HASHAAA111,HASHBBB222",
+                "--project-git",
+                "/home/brittonr/git/OnixResearch/kiln",
+            ]
+        );
+
+        let abort_cmd = build_branchfs_abort_command(&layout.control_socket, "kiln-0123456789ab")
+            .unwrap_or_else(|err| unreachable!("abort command must build: {err}"));
+        assert_eq!(abort_cmd.program, DEFAULT_BRANCHFS_FUSE_PROGRAM);
+        assert_eq!(
+            abort_cmd.args,
+            vec![
+                "abort",
+                "--socket",
+                layout.control_socket.as_str(),
+                "--branch",
+                "kiln-0123456789ab",
+            ]
+        );
+
+        // Forbidden --allow prefixes: .git, .pijul, .kiln (any case, nested, or traversal).
+        for forbidden in [
+            ".git",
+            ".git/config",
+            ".GIT/hooks",
+            "crates/foo/.git",
+            ".pijul",
+            ".pijul/pristine",
+            ".PIJUL",
+            ".kiln",
+            ".kiln/state",
+            "./.git",
+            "crates/../.git",
+            ".",
+            "..",
+            "/abs/path",
+            "--inject",
+            "crates/foo/",
+            "crates//foo",
+            "",
+        ] {
+            let mut bad_spec = mount_spec.clone();
+            bad_spec.allow_prefixes = vec![forbidden.to_owned()];
+            let err = branchfs_mount_args(&bad_spec)
+                .err()
+                .unwrap_or_else(|| unreachable!("forbidden allow prefix {forbidden:?} must fail"));
+            assert_eq!(err.class, FailureClass::Rejected, "prefix={forbidden:?}");
+        }
+
+        // Negative cases: fence 0, quota 0, cache_root inside mountpoint, socket inside mountpoint.
+        let mut zero_fence = mount_spec.clone();
+        zero_fence.fence = 0;
+        assert!(branchfs_mount_args(&zero_fence).is_err());
+
+        let mut zero_quota = mount_spec.clone();
+        zero_quota.quota_bytes = Some(0);
+        assert!(branchfs_mount_args(&zero_quota).is_err());
+
+        let mut on_fuse_cache = mount_spec.clone();
+        on_fuse_cache.cache_root = Some(format!("{}/cargo-target", layout.mountpoint));
+        assert!(branchfs_mount_args(&on_fuse_cache).is_err());
+
+        let mut in_band_socket = mount_spec;
+        in_band_socket.socket = format!("{}/.branchfs_ctl", layout.mountpoint);
+        assert!(branchfs_mount_args(&in_band_socket).is_err());
+
+        // Negative cases for compose / export-delta / abort.
+        assert!(branchfs_compose_args(&layout.pijul_repo, "staging", &[], None).is_err());
+        assert!(
+            branchfs_compose_args(
+                &layout.pijul_repo,
+                "staging",
+                &["HASH1,HASH2".to_owned()],
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            branchfs_compose_args(
+                &layout.pijul_repo,
+                "staging",
+                &["HASH1".to_owned()],
+                Some(&layout.pijul_repo),
+            )
+            .is_err()
+        );
+        assert!(
+            branchfs_export_delta_args(
+                "/tmp/bad.sock",
+                "kiln-0123456789ab",
+                &layout.pijul_repo,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(branchfs_abort_args("/tmp/bad.sock", "kiln-0123456789ab").is_err());
     }
 }
