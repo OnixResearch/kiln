@@ -66,7 +66,8 @@ pub use self::ops::{
     prove_work_cancel, prove_work_promote_fleet, prove_work_reprioritize,
 };
 pub use self::primer::{
-    ALLOWED_CAIRN_AGENT_KINDS, ActionBlock, CallerAuthContext, DEFAULT_CAIRN_DAG_AGENT_KIND,
+    ALLOWED_CAIRN_AGENT_KINDS, ActionBlock, CairnAgentKind, CallerAuthContext,
+    DEFAULT_CAIRN_DAG_AGENT_KIND,
     MAX_ACTION_TEXT_BYTES, MAX_ATTEMPT_PROMPT_BYTES, MAX_CAIRN_ARTIFACT_BYTES, MAX_CAIRN_DEPS,
     MAX_HC_CONNECTION_ID_BYTES, MAX_HC_HOST_BYTES, MAX_PANE_INPUT_BYTES, MAX_SLURM_ARG_BYTES,
     MAX_SLURM_COMMAND_ARGS, MAX_SLURM_CPUS_LIMIT, MAX_SLURM_JOB_LABEL_BYTES,

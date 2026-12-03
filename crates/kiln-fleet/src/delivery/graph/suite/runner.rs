@@ -75,11 +75,14 @@ fn verify_live_chain_response(
             .get(1)
             .is_some_and(|args| args.iter().any(|a| a == "--dependency=afterok:500"))
     );
-    let expected_chdir = format!("--chdir={}", checkout.display());
+    // Remote Slurm compute nodes (e.g. `aspen1`) may not have the coordinator's
+    // local checkout path; `submit_live_dag_node` must NOT pass `--chdir=<checkout>`
+    // so the self-bootstrapping script can resolve or clone the repo itself.
+    let local_chdir = format!("--chdir={}", checkout.display());
     assert!(
-        sbatch_calls
+        !sbatch_calls
             .get(1)
-            .is_some_and(|args| args.iter().any(|a| a == &expected_chdir))
+            .is_some_and(|args| args.iter().any(|a| a == &local_chdir))
     );
     Ok(())
 }

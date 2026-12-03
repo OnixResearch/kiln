@@ -146,6 +146,16 @@ fn parse_squeue_line(raw_line: &str) -> Option<kiln_fleet_core::wire_types::Slur
         .map(|s| s.trim())
         .filter(|s| !s.is_empty() && *s != "(null)" && *s != "N/A")
         .map(str::to_owned);
+    let reason = parts
+        .get(10)
+        .map(|s| s.trim())
+        .filter(|s| {
+            !s.is_empty()
+                && !s.eq_ignore_ascii_case("none")
+                && *s != "(null)"
+                && *s != "N/A"
+        })
+        .map(str::to_owned);
 
     Some(kiln_fleet_core::wire_types::SlurmJobSummaryDto {
         correlation_id: deterministic_observed_correlation_id(job_id),
@@ -163,6 +173,7 @@ fn parse_squeue_line(raw_line: &str) -> Option<kiln_fleet_core::wire_types::Slur
         time_limit_minutes,
         node_list,
         exit_code: None,
+        reason,
     })
 }
 

@@ -1,7 +1,64 @@
+/// Exhaustive allowlisted coding agent kinds for Cairn DAG Slurm launches.
+///
+/// Shared across `kiln-fleet-core`, `kiln-fleet`, and `kiln-cockpit-gui` so
+/// adding a new agent kind forces compile-time exhaustiveness in command
+/// builders and UI selectors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum CairnAgentKind {
+    /// Antigravity CLI launched with native swarm-coordinator instructions.
+    AgySwarm,
+    /// Single-agent Antigravity CLI (`agy --print`).
+    Agy,
+    /// Oh-My-Pi coding agent (`omp --print`).
+    Omp,
+    /// Claude Code CLI (`claude --print`).
+    Claude,
+    /// Codex CLI (`codex exec`).
+    Codex,
+}
+
+impl CairnAgentKind {
+    /// All allowlisted variants in UI display order.
+    pub const ALL: [Self; 5] = [
+        Self::AgySwarm,
+        Self::Agy,
+        Self::Omp,
+        Self::Claude,
+        Self::Codex,
+    ];
+
+    /// Canonical wire string for this agent kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AgySwarm => "agy-swarm",
+            Self::Agy => "agy",
+            Self::Omp => "omp",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    /// Parse a wire string (case-insensitive, trimmed) into [`Self`].
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|kind| trimmed.eq_ignore_ascii_case(kind.as_str()))
+    }
+}
+
 /// Allowlisted coding agent kinds for Cairn DAG Slurm launches.
-pub const ALLOWED_CAIRN_AGENT_KINDS: [&str; 4] = ["omp", "claude", "codex", "agy"];
+pub const ALLOWED_CAIRN_AGENT_KINDS: [&str; 5] = [
+    CairnAgentKind::AgySwarm.as_str(),
+    CairnAgentKind::Agy.as_str(),
+    CairnAgentKind::Omp.as_str(),
+    CairnAgentKind::Claude.as_str(),
+    CairnAgentKind::Codex.as_str(),
+];
 /// Default coding agent kind when omitted.
-pub const DEFAULT_CAIRN_DAG_AGENT_KIND: &str = "omp";
+pub const DEFAULT_CAIRN_DAG_AGENT_KIND: &str = CairnAgentKind::AgySwarm.as_str();
 /// Maximum dependencies permitted on one Cairn change.
 pub const MAX_CAIRN_DEPS: usize = 64;
 /// Maximum byte length for bounded single-line operator/UI text fields.

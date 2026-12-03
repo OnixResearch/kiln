@@ -144,10 +144,11 @@ fn generated_cairn_agent_shell_script_executes_with_worktree_path_and_flags() ->
         is_git_ready,
     };
     for (kind, expected_flag) in [
+        ("agy-swarm", "--dangerously-skip-permissions"),
+        ("agy", "--dangerously-skip-permissions"),
         ("omp", "--approval-mode=yolo"),
         ("claude", "--dangerously-skip-permissions"),
         ("codex", "workspace-write"),
-        ("agy", "--dangerously-skip-permissions"),
     ] {
         run_agent_case(&run_env, kind, expected_flag)?;
     }
@@ -155,7 +156,7 @@ fn generated_cairn_agent_shell_script_executes_with_worktree_path_and_flags() ->
     let missing = dir.path().join("does-not-exist");
     let argv = super::super::build_cairn_agent_command(
         "omp",
-        "onixresearch/kiln",
+        "nonexistent-offline-org/does-not-exist",
         "test-change",
         &missing,
     )

@@ -5,6 +5,7 @@ mod beta;
 mod delta;
 mod epsilon;
 mod gamma;
+mod slurm_id;
 
 pub use alpha::{
     AttemptBudget, DEFAULT_OPERATOR_ATTEMPT_BUDGET, DEFAULT_OPERATOR_WORK_PRIORITY,
@@ -14,6 +15,7 @@ pub use beta::{CairnChangeId, RepoSlug};
 pub use delta::{HexIdentity, TenantId};
 pub use epsilon::HcConnectionId;
 pub use gamma::{MachineLabel, PaneHandle};
+pub use slurm_id::SlurmJobId;
 
 const _: () = {
     assert!(WorkPriority::MIN == 1);
@@ -29,4 +31,5 @@ const _: () = {
     assert!(HexIdentity::LEN == 64);
     assert!(TenantId::MAX_BYTES == 96);
     assert!(HcConnectionId::MAX_BYTES == 64);
+    assert!(SlurmJobId::MAX_BYTES == 128);
 };

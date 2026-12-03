@@ -1,10 +1,10 @@
 //! Named constants, defaults, and compile-time invariant assertions for
 //! Cairn auto-import and Slurm coding-agent DAG execution.
 
-/// Allowlisted coding-agent kinds accepted for Slurm Cairn DAG execution.
-pub const ALLOWED_CAIRN_AGENT_KINDS: [&str; 4] = ["omp", "claude", "codex", "agy"];
-/// Default coding-agent kind when `SlurmCairnDagLaunchRequest.agent_kind` is omitted.
-pub const DEFAULT_CAIRN_DAG_AGENT_KIND: &str = "omp";
+/// Allowlisted coding-agent kinds accepted for Slurm Cairn DAG execution (re-exported from `kiln-fleet-core`).
+pub use kiln_fleet_core::action_witnesses::{
+    ALLOWED_CAIRN_AGENT_KINDS, DEFAULT_CAIRN_DAG_AGENT_KIND,
+};
 /// Default CPU count per Cairn DAG Slurm job when omitted.
 pub const DEFAULT_CAIRN_DAG_CPUS: u32 = 4;
 /// Default memory (MiB) per Cairn DAG Slurm job when omitted.

@@ -127,6 +127,11 @@ pub struct SlurmJobSummaryDto {
         skip_serializing_if = "Option::is_none"
     )]
     pub exit_code: Option<i32>,
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<alloc::string::String>,
 }
 
 /// Cluster-wide Slurm capacity, partition, and active-job snapshot returned by `GET /v1/slurm/status`.

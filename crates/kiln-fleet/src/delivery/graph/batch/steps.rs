@@ -149,7 +149,10 @@ fn submit_live_dag_node(
         job_label: Some(job_label),
         expected_rv: None,
         depends_on_job_ids: spec.resolved_parents,
-        working_dir: Some(ctx.checkout.to_string_lossy().into_owned()),
+        // Do not pin `--chdir` to the coordinator's local checkout path because
+        // remote Slurm compute nodes (e.g. `aspen1`) may not have that checkout
+        // locally; `shell.rs` resolves a worktree or clones the repo into `$WT`.
+        working_dir: None,
         repository: Some(ctx.repository.to_owned()),
         change_id: Some(spec.change.change_id.clone()),
     };

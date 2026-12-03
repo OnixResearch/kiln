@@ -129,6 +129,7 @@ fn slurm_cluster_status_and_job_detail_roundtrip() {
         time_limit_minutes: Some(60),
         node_list: Some("gpu01".to_string()),
         exit_code: None,
+        reason: None,
     };
     let status = crate::surface::frames::SlurmClusterStatusDto {
         configured: true,

@@ -25,7 +25,7 @@ pub const MAX_SLURM_DEPENDS_ON_JOBS: usize = 16;
 /// `sinfo` format string parsed by [`super::codec::parse_sinfo_partitions`].
 pub const SINFO_FORMAT: &str = "%P|%a|%F|%C|%l|%G";
 /// `squeue` format string parsed by [`super::codec::parse_squeue_jobs`].
-pub const SQUEUE_FORMAT: &str = "%i|%j|%P|%T|%C|%m|%b|%M|%l|%N";
+pub const SQUEUE_FORMAT: &str = "%i|%j|%P|%T|%C|%m|%b|%M|%l|%N|%r";
 
 const _: () = {
     assert!(DEFAULT_SLURM_CACHE_TTL_MS > 0);

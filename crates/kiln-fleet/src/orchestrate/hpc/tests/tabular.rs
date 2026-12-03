@@ -49,11 +49,18 @@ gpu-fast|down|0/1/1/2|0/16/16/32|02:30:00|gpu:4
 #[test]
 fn parse_squeue_jobs_preserves_blake3_correlation_and_external_ref() {
     let out = "\
-42001|kiln-train|gpu-a100|RUNNING|8|32G|gres/gpu:a100:2|01:02:03|04:00:00|gpu01
-42002|kiln-test|cpu|PENDING|4|4096M|N/A|00:00|30:00|(null)
+42001|kiln-train|gpu-a100|RUNNING|8|32G|gres/gpu:a100:2|01:02:03|04:00:00|gpu01|None
+42002|kiln-test|cpu|PENDING|4|4096M|N/A|00:00|30:00|(null)|DependencyNeverSatisfied
 ";
     let jobs = super::super::parse_squeue_jobs(out);
     assert_eq!(jobs.len(), 2);
+    for job in &jobs {
+        assert!(
+            kiln_fleet_core::wire_types::SlurmJobId::parse(&job.external_ref).is_ok(),
+            "every emitted external_ref must roundtrip through canonical SlurmJobId: {}",
+            job.external_ref
+        );
+    }
     let first = jobs.first();
     assert_eq!(first.map(|j| j.external_ref.as_str()), Some("slurm:42001"));
     assert_eq!(first.map(|j| j.correlation_id.len()), Some(64));
@@ -63,6 +70,7 @@ fn parse_squeue_jobs_preserves_blake3_correlation_and_external_ref() {
     assert_eq!(first.and_then(|j| j.elapsed_secs), Some(3_723));
     assert_eq!(first.and_then(|j| j.time_limit_minutes), Some(240));
     assert_eq!(first.and_then(|j| j.node_list.as_deref()), Some("gpu01"));
+    assert_eq!(first.and_then(|j| j.reason.as_deref()), None);
 
     let second = jobs.get(1);
     assert_eq!(second.map(|j| j.external_ref.as_str()), Some("slurm:42002"));
@@ -70,4 +78,8 @@ fn parse_squeue_jobs_preserves_blake3_correlation_and_external_ref() {
     assert_eq!(second.map(|j| j.memory_mb), Some(4_096));
     assert_eq!(second.map(|j| j.gpus), Some(0));
     assert_eq!(second.and_then(|j| j.node_list.as_deref()), None);
+    assert_eq!(
+        second.and_then(|j| j.reason.as_deref()),
+        Some("DependencyNeverSatisfied")
+    );
 }

@@ -19,7 +19,7 @@ pub(crate) const fn zero_usize() -> usize {
 pub use parta::{
     AttemptBudget, CairnChangeId, DEFAULT_OPERATOR_ATTEMPT_BUDGET, DEFAULT_OPERATOR_WORK_PRIORITY,
     HC_CONNECTION_ALL_ID, HcConnectionId, HexIdentity, MachineLabel, PaneHandle, RepoSlug,
-    TenantId, WorkPriority,
+    SlurmJobId, TenantId, WorkPriority,
 };
 pub use partb::{
     AttemptLifecycleState, CairnArchiveRequest, CairnArtifactKind, CairnArtifactRequest,

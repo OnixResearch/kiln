@@ -2,7 +2,6 @@
 
 const HEX_IDENTITY_LEN: usize = 64;
 const MAX_PANE_LEN: usize = 128;
-const MAX_SLURM_JOB_ID_LEN: usize = 64;
 const MAX_FINALIZER_ID_LEN: usize = 128;
 
 /// Validate a 64-character lowercase hex identity.
@@ -42,16 +41,9 @@ pub(super) fn valid_pane(value: &str) -> Result<String, String> {
 }
 
 pub(super) fn valid_slurm_job_id(value: &str) -> Result<String, String> {
-    if !value.is_empty()
-        && value.len() <= MAX_SLURM_JOB_ID_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-    {
-        Ok(value.to_owned())
-    } else {
-        Err("job_id must be a valid Slurm job identifier".to_owned())
-    }
+    kiln_fleet_core::wire_types::SlurmJobId::parse(value)
+        .map(kiln_fleet_core::wire_types::SlurmJobId::into_inner)
+        .map_err(|_| "job_id must be a valid Slurm job identifier".to_owned())
 }
 
 pub(super) fn valid_finalizer_id(value: &str) -> Result<String, String> {

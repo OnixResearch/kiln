@@ -74,6 +74,7 @@ impl super::service::SlurmClusterBridge {
                 time_limit_minutes: None,
                 node_list: None,
                 exit_code: None,
+                reason: None,
             };
             return Ok((numeric.to_owned(), summary));
         }

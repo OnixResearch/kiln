@@ -133,6 +133,7 @@ impl TrackedSlurmJob {
             time_limit_minutes: Some(self.time_limit_minutes),
             node_list: None,
             exit_code: None,
+            reason: None,
         }
     }
 }

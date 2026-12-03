@@ -1,20 +1,31 @@
 //! Pure coding-agent command construction, stage/eligibility predicates,
 //! git SHA validation, and read-only checkout `HEAD` resolution.
 
-fn agent_exec_line(kind: &str) -> Result<&'static str, super::fault::CairnDagError> {
+fn agent_cli_and_exec(
+    kind: kiln_fleet_core::action_witnesses::CairnAgentKind,
+) -> (&'static str, &'static str) {
     match kind {
-        "omp" => Ok("exec omp --print --no-pty --approval-mode=yolo \"$4\""),
-        "claude" => Ok("exec claude --print --dangerously-skip-permissions -- \"$4\""),
-        "codex" => Ok("exec codex exec --sandbox workspace-write --skip-git-repo-check -- \"$4\""),
-        "agy" => Ok("exec agy --dangerously-skip-permissions --mode auto --print \"$4\""),
-        _ => Err(super::fault::CairnDagError::InvalidInput {
-            code: "cairn_dag_agent_invalid",
-            message: format!("unsupported agent kind {kind:?}"),
-        }),
+        kiln_fleet_core::action_witnesses::CairnAgentKind::AgySwarm
+        | kiln_fleet_core::action_witnesses::CairnAgentKind::Agy => (
+            "agy",
+            "exec agy --dangerously-skip-permissions --mode auto --print \"$4\"",
+        ),
+        kiln_fleet_core::action_witnesses::CairnAgentKind::Omp => (
+            "omp",
+            "exec omp --print --no-pty --approval-mode=yolo \"$4\"",
+        ),
+        kiln_fleet_core::action_witnesses::CairnAgentKind::Claude => (
+            "claude",
+            "exec claude --print --dangerously-skip-permissions -- \"$4\"",
+        ),
+        kiln_fleet_core::action_witnesses::CairnAgentKind::Codex => (
+            "codex",
+            "exec codex exec --sandbox workspace-write --skip-git-repo-check -- \"$4\"",
+        ),
     }
 }
 
-fn render_agent_script(kind: &str, agent_exec: &str) -> String {
+fn render_agent_script(cli_bin: &str, agent_exec: &str) -> String {
     format!(
         "H=\"${{HOME:-/tmp}}\"; \
 ME=\"$(id -un 2>/dev/null || printf '%s' \"${{USER:-}}\")\"; \
@@ -25,10 +36,29 @@ if [ -d \"$WT/.git\" ] || [ -f \"$WT/.git\" ]; then cd \"$WT\"; \
 elif command -v onix-worktree-gc >/dev/null 2>&1 && onix-worktree-gc new --roots \"$1\" \"$2\" \"$3\" >/dev/null 2>&1 && ( [ -d \"$WT/.git\" ] || [ -f \"$WT/.git\" ] ); then cd \"$WT\"; \
 elif ( [ -d \"$1/.git\" ] || [ -f \"$1/.git\" ] ) && mkdir -p \"$(dirname \"$WT\")\" && git -c safe.directory=\"$1\" -C \"$1\" worktree add --detach \"$WT\" HEAD >/dev/null 2>&1 && ( [ -d \"$WT/.git\" ] || [ -f \"$WT/.git\" ] ); then cd \"$WT\"; \
 elif [ -d \"$1\" ]; then cd \"$1\"; \
-else printf 'kiln-slurm: checkout directory not found: %s\\n' \"$1\" >&2; exit 2; fi; \
-command -v {kind} >/dev/null 2>&1 || {{ printf 'kiln-slurm: agent CLI %s not found in PATH=%s\\n' '{kind}' \"$PATH\" >&2; exit 127; }}; \
+elif command -v git >/dev/null 2>&1 && mkdir -p \"$(dirname \"$WT\")\" && ( GIT_TERMINAL_PROMPT=0 git clone --quiet \"git@github.com:$2.git\" \"$WT\" >/dev/null 2>&1 || GIT_TERMINAL_PROMPT=0 git clone --quiet \"https://github.com/$2.git\" \"$WT\" >/dev/null 2>&1 ) && [ -d \"$WT/.git\" ]; then cd \"$WT\"; \
+else printf 'kiln-slurm: checkout directory not found and remote clone failed: %s (repo %s)\\n' \"$1\" \"$2\" >&2; exit 2; fi; \
+command -v {cli_bin} >/dev/null 2>&1 || {{ printf 'kiln-slurm: agent CLI %s not found in PATH=%s\\n' '{cli_bin}' \"$PATH\" >&2; exit 127; }}; \
 {agent_exec}"
     )
+}
+
+fn build_cairn_prompt(
+    kind: kiln_fleet_core::action_witnesses::CairnAgentKind,
+    valid_change: &str,
+    canonical_repo: &str,
+) -> String {
+    match kind {
+        kiln_fleet_core::action_witnesses::CairnAgentKind::AgySwarm => format!(
+            "Coordinate an Antigravity swarm (`swarm` tool) to complete Cairn change '{valid_change}' in repository '{canonical_repo}'. Read .cairn/changes/{valid_change}/proposal.md, .cairn/changes/{valid_change}/design.md, and .cairn/changes/{valid_change}/tasks.md, claim narrow disjoint scopes via Kiln, fan out parallel swarm workers across independent tasks, verify all tests/clippy/cairn gates, mark finished tasks checked, release claims, and report results."
+        ),
+        kiln_fleet_core::action_witnesses::CairnAgentKind::Agy
+        | kiln_fleet_core::action_witnesses::CairnAgentKind::Omp
+        | kiln_fleet_core::action_witnesses::CairnAgentKind::Claude
+        | kiln_fleet_core::action_witnesses::CairnAgentKind::Codex => format!(
+            "Implement Cairn change '{valid_change}' in repository '{canonical_repo}'. Read .cairn/changes/{valid_change}/proposal.md, .cairn/changes/{valid_change}/design.md, and .cairn/changes/{valid_change}/tasks.md, complete all unchecked tasks with tests and verification, and report results."
+        ),
+    }
 }
 
 /// Pure safe Slurm coding-agent command builder (`argv: Vec<String>`).
@@ -49,7 +79,13 @@ pub fn build_cairn_agent_command(
     change_id: &str,
     checkout: &std::path::Path,
 ) -> Result<Vec<String>, super::fault::CairnDagError> {
-    let kind = super::topo::validate_cairn_agent_kind(Some(agent_kind))?;
+    let kind_str = super::topo::validate_cairn_agent_kind(Some(agent_kind))?;
+    let kind = kiln_fleet_core::action_witnesses::CairnAgentKind::parse(kind_str).ok_or_else(
+        || super::fault::CairnDagError::InvalidInput {
+            code: "cairn_dag_agent_invalid",
+            message: format!("unsupported agent kind {kind_str:?}"),
+        },
+    )?;
     let canonical_repo = crate::projects::validate_repo_name(repository).map_err(|msg| {
         super::fault::CairnDagError::InvalidInput {
             code: "cairn_dag_repository_invalid",
@@ -77,12 +113,10 @@ pub fn build_cairn_agent_command(
         .to_string_lossy()
         .into_owned();
 
-    let agent_exec = agent_exec_line(kind)?;
+    let (cli_bin, agent_exec) = agent_cli_and_exec(kind);
     let worktree_slug = format!("{valid_change}-slurm");
-    let prompt = format!(
-        "Implement Cairn change '{valid_change}' in repository '{canonical_repo}'. Read .cairn/changes/{valid_change}/proposal.md, .cairn/changes/{valid_change}/design.md, and .cairn/changes/{valid_change}/tasks.md, complete all unchecked tasks with tests and verification, and report results."
-    );
-    let script = render_agent_script(kind, agent_exec);
+    let prompt = build_cairn_prompt(kind, &valid_change, &canonical_repo);
+    let script = render_agent_script(cli_bin, agent_exec);
 
     Ok(vec![
         "/bin/sh".to_owned(),
