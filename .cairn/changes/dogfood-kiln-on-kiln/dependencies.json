@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "stream-exact-build-discovery",
+    "qualify-distributed-nix-realization",
+    "retain-terminal-attribute-roots",
+    "extend-ci-triggers-and-step-plans",
+    "stream-indexed-step-logs",
+    "qualify-forge-ci-projections",
+    "fence-trusted-workflow-effects"
+  ]
+}
