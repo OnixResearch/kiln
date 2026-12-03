@@ -691,6 +691,26 @@ pub fn plan_latest_branch_gc_roots(
     })
 }
 
+pub mod effects;
+pub mod roots;
+
+pub use effects::{
+    AuthorizedEffect, CandidateDependencyEvidence, DependencyOutcome, EffectApprovalEvidence,
+    EffectAuthorizationRequest, EffectDenial, EffectLockMode, EffectMetadataSurface,
+    EffectSurfaceMetadata, FencedResourceLeaseProof, MAX_EFFECT_TARGET_BYTES,
+    MAX_REQUIRED_DEPENDENCIES, MAX_REQUIRED_RESOURCE_LEASES, MAX_SURFACE_METADATA_ENTRIES,
+    MAX_WORKLOAD_FIELD_BYTES, RequiredResourceLease, ReviewedPolicyEvidence,
+    ScopedWorkloadIdentity, SourceTrustFact, authorize_effect,
+};
+pub use roots::{
+    KILN_ROOT_LINK_PREFIX, MAX_DIAGNOSTICS_REF_BYTES, MAX_RETAINED_PATHS_PER_SLOT,
+    MAX_RETENTION_ENTRIES, MAX_RETENTION_KEY_FIELD_BYTES, MAX_STORE_PATH_BYTES, NIX_STORE_PREFIX,
+    ReconcileRootEntry, ReconciliationPlan, RetainedArtifactSet, RetentionKey, RetentionPointer,
+    RetentionRegistry, RetentionSlot, RootLinkEntry, RootSwapBeginOutcome, RootSwapCommitOutcome,
+    RootSwapPhase, RootSwapTransaction, RunGeneration, SlotRetentionState, begin_root_swap,
+    commit_root_swap, complete_root_release, plan_root_reconciliation, verify_root_swap,
+};
+
 #[cfg(test)]
 #[path = "nix_ci_tests.rs"]
 mod tests;

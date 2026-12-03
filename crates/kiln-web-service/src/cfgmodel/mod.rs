@@ -90,6 +90,23 @@ pub struct ProjectProfile {
     /// untrusted pull-request runs dispatch only to declared projects.
     #[serde(default = "default_false", skip_serializing_if = "std::ops::Not::not")]
     pub untrusted_capable: bool,
+    /// Declared repository visibility for public projections (SVG badges).
+    /// Absent means private: gate status is only revealed to authorized
+    /// principals until an operator explicitly declares the project public.
+    // r[impl kiln.ci.forge.badges]
+    #[serde(
+        default = "default_private_visibility",
+        skip_serializing_if = "is_private_visibility"
+    )]
+    pub visibility: kiln_core::forge_projection::RepoVisibility,
+}
+
+const fn default_private_visibility() -> kiln_core::forge_projection::RepoVisibility {
+    kiln_core::forge_projection::RepoVisibility::Private
+}
+
+const fn is_private_visibility(value: &kiln_core::forge_projection::RepoVisibility) -> bool {
+    value.is_private()
 }
 
 /// Explicit operator opt-in for a canonical native Nix CI build action.

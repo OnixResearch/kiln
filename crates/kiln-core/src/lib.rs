@@ -3,9 +3,10 @@
 extern crate alloc;
 
 pub use kiln_ci_core::{
-    build, convergence, discovery, domain, gating, interchange, inventory, monorepo, nix_ci,
-    operations, paths, preview, provider, remote, repository_catalog, source, source_graph,
-    task_ops, trigger, trigger_filter, untrusted, workflow,
+    build, ci_scheduler, convergence, discovery, domain, forge_projection, gating, interchange,
+    inventory, monorepo, nix_ci, operations, parity_cutover, paths, preview, provider, remote,
+    repository_catalog, source, source_graph, task_ops, trigger, trigger_filter, untrusted,
+    workflow,
 };
 pub use kiln_review_core::{change_review, cob, hosting, projection, review, semantic_merge};
 

@@ -4,6 +4,7 @@ pub mod job;
 pub mod merge_train;
 pub mod merge_train_driver;
 pub mod merge_train_hooks;
+pub mod outbox;
 pub mod profile;
 pub mod replay;
 pub mod secret;
@@ -26,5 +27,7 @@ pub(crate) fn infrastructure(code: &str, message: &str) -> PortFailure {
     })
 }
 
+#[cfg(test)]
+mod outbox_tests;
 #[cfg(test)]
 mod tests;

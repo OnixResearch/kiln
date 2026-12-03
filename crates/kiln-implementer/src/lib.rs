@@ -17,6 +17,7 @@ pub mod campaign;
 pub mod campaign_consumer;
 pub mod campaign_operator;
 pub mod fleet;
+pub mod gc_roots;
 pub mod grant_issuance;
 pub mod host_owner;
 pub mod native_publication;
@@ -26,6 +27,7 @@ pub mod queue;
 pub mod runbook_routing;
 pub mod stack_publication;
 pub mod verification;
+pub mod workflow_effects;
 pub mod workspace_branch;
 
 pub use fleet::{

@@ -6,6 +6,7 @@ mod engine;
 mod ops;
 mod queue;
 mod resize;
+pub mod resources;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +16,13 @@ pub use kiln_impl_core::fleet_claim_types::{
     MirrorStatus, OpenNeighborView, TeachingConflict,
 };
 pub use ops::{claim_identity, pending_mirror_effects};
+pub use resources::{
+    FLEET_RESOURCE_LEASE_SCHEMA, MAX_COUNTING_PERMIT_LIMIT, MAX_OPEN_RESOURCE_LEASES,
+    MAX_RESOURCE_NAME_BYTES, MAX_RESOURCES_PER_LEASE, ResourceLease, ResourceLeaseRequest,
+    ResourceLeaseState, ResourceLockError, ResourceLockMode, ResourceLockRequest,
+    acquire_resource_leases, lease_proofs_for, release_resource_lease, renew_resource_lease,
+    resource_lease_identity, sweep_resource_leases,
+};
 
 pub const FLEET_CLAIM_SCHEMA: &str = "kiln.fleet-claim.v1";
 pub const MS_PER_MINUTE: u64 = 60 * 1_000;
@@ -85,6 +93,11 @@ pub struct FleetClaimRegistry {
         skip_serializing_if = "alloc::vec::Vec::is_empty"
     )]
     pub waiters: alloc::vec::Vec<ClaimWaiter>,
+    #[serde(
+        default = "crate::support::map",
+        skip_serializing_if = "alloc::collections::BTreeMap::is_empty"
+    )]
+    pub resource_leases: alloc::collections::BTreeMap<crate::types::ContentId, ResourceLease>,
 }
 
 impl Default for FleetClaimRegistry {
@@ -93,6 +106,7 @@ impl Default for FleetClaimRegistry {
             claims: alloc::collections::BTreeMap::new(),
             next_fence: FIRST_FLEET_FENCE,
             waiters: alloc::vec::Vec::new(),
+            resource_leases: alloc::collections::BTreeMap::new(),
         }
     }
 }

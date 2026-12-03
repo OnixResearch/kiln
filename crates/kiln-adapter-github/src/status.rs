@@ -801,6 +801,75 @@ impl StatusPort for GithubStatusClient {
     }
 }
 
+// GitHub adds provider-owned fields; only the exact semantic projection is decoded.
+#[derive(Deserialize)]
+struct RemoteCheckRun {
+    id: u64,
+    name: String,
+    head_sha: String,
+    external_id: Option<String>,
+}
+
+impl crate::outbox::CheckRunPort for GithubStatusClient {
+    // r[impl kiln.ci.forge.outbox]
+    /// One POST per attribute check run on the admitted repository. Requires a
+    /// GitHub App installation token; 429 and secondary rate limits surface as
+    /// retryable failures for the outbox backoff.
+    fn publish_check_run(&mut self, request: &crate::outbox::CheckRunRequest) -> PortResult<u64> {
+        let exact_head = request.head_sha.len() == 40
+            && request
+                .head_sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !exact_head
+            || request.name.is_empty()
+            || request.name.len() > 100
+            || request.external_id.is_empty()
+        {
+            return Err(domain(
+                "github_check_run_plan",
+                "check_run",
+                "Check run requires an exact head SHA, bounded name and external id",
+            ));
+        }
+        let path = format!(
+            "/repos/{}/{}/check-runs",
+            self.config.owner, self.config.repository
+        );
+        let body = serde_json::to_vec(request).map_err(|_| {
+            infrastructure(
+                "github_check_run_encode",
+                "Check run request could not be encoded",
+            )
+        })?;
+        let response = self.response(
+            self.request("POST", &path)?
+                .set("Content-Type", "application/json")
+                .send_bytes(&body),
+            true,
+            201,
+        )?;
+        let remote: RemoteCheckRun =
+            serde_json::from_slice(&self.body(response, true)?).map_err(|_| {
+                unknown(
+                    "github_check_run_malformed_unknown",
+                    "Check run response was malformed; reconciliation is required",
+                )
+            })?;
+        if remote.id == 0
+            || remote.name != request.name
+            || remote.head_sha != request.head_sha
+            || remote.external_id.as_deref() != Some(request.external_id.as_str())
+        {
+            return Err(unknown(
+                "github_check_run_mismatch_unknown",
+                "Check run response did not match its request; reconciliation is required",
+            ));
+        }
+        Ok(remote.id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

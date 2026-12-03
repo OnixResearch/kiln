@@ -107,6 +107,9 @@ pub mod server {
 pub mod slurm {
     pub use crate::orchestrate::hpc::*;
 }
+pub mod step_logs {
+    pub use crate::service::observe::step_log_store::*;
+}
 pub mod store {
     pub use crate::base::ledger::*;
 }

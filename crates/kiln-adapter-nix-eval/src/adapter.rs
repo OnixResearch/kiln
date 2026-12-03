@@ -4,8 +4,8 @@ use std::sync::atomic::AtomicBool;
 
 use kiln_core::discovery::{
     DiscoveryCompletionFacts, DiscoveryEffectPlan, DiscoveryObservation, GcRootDecision,
-    GcRootObservation, GcRootState, ProcessCompletionFact, TaskProposal,
-    admit_discovery_observation, decide_gc_root_handoff,
+    GcRootObservation, GcRootState, ProcessCompletionFact, ReadyDerivation, StreamDiscoveryBounds,
+    TaskProposal, admit_discovery_observation, decide_gc_root_handoff,
 };
 use kiln_core::types::{Alias, Diagnostic, EffectId, ExternalRef, TaskId};
 use kiln_provider_api::{DiscoveryPort, PortFailure, PortResult};
@@ -16,6 +16,9 @@ use crate::mapping::{
 };
 use crate::profile::{NixEvalProfile, admit_profile};
 use crate::runtime::{NixEvalProcessOutput, NixEvalRuntime};
+use crate::stream::{
+    StreamProcessExit, StreamingDecoderConfig, StreamingDiscoveryOutcome, stream_nix_eval_bytes,
+};
 use crate::wire::{IncrementalDecoder, StreamAdmission};
 
 const STREAM_PARSE_CHUNK_BYTES: usize = 8_192;
@@ -59,6 +62,89 @@ impl<R: NixEvalRuntime> NixEvalAdapter<R> {
     #[must_use]
     pub fn into_runtime(self) -> R {
         self.runtime
+    }
+
+    /// Run the pinned `nix-eval-jobs` cohort and stream bounded attribute and
+    /// evaluation-error records into [`kiln_core::discovery::DiscoveryReducer`],
+    /// emitting ready derivations via `on_ready` before discovery completes.
+    ///
+    /// Fails closed on any evaluator crash, SIGKILL, timeout, cancellation,
+    /// truncated stream, conflicting record, or missing dependency edge.
+    // r[impl kiln.ci.discovery.sealed]
+    // r[impl kiln.ci.discovery.canonical]
+    pub fn discover_streaming(
+        &mut self,
+        plan: &DiscoveryEffectPlan,
+        on_ready: impl FnMut(&[ReadyDerivation]),
+    ) -> PortResult<StreamingDiscoveryOutcome> {
+        admit_plan(&self.profile, plan)?;
+        verify_runtime(&self.profile, &self.runtime)?;
+        let root_directory = gc_root_directory(&self.profile, plan);
+        self.runtime.prepare_gc_root_directory(&root_directory)?;
+        let process_result = self
+            .runtime
+            .run(&invocation(&self.profile, plan, &root_directory));
+        let process = match process_result {
+            Ok(process) => process,
+            Err(process_error) => {
+                let _ = self
+                    .runtime
+                    .cleanup_gc_root_directory(&root_directory, self.profile.limits.max_gc_roots);
+                return Err(process_error);
+            }
+        };
+        let bounds = StreamDiscoveryBounds {
+            max_records: self.profile.limits.max_records,
+            max_realizations: self.profile.limits.max_records,
+            max_eval_errors: self.profile.limits.max_job_errors,
+            max_attr_path_depth: StreamDiscoveryBounds::DEFAULT.max_attr_path_depth,
+            max_attr_segment_bytes: StreamDiscoveryBounds::DEFAULT.max_attr_segment_bytes,
+            max_outputs_per_attr: self.profile.limits.max_outputs_per_job,
+            max_input_edges_per_drv: self.profile.limits.max_dependencies_per_job,
+            max_error_bytes: self.profile.limits.max_diagnostic_bytes,
+            max_payload_bytes: self.profile.limits.max_line_bytes,
+        };
+        match process {
+            NixEvalProcessOutput::Exited {
+                process_status,
+                signal,
+                stdout,
+                stderr: _,
+            } => stream_nix_eval_bytes(
+                plan.source_identity.clone(),
+                StreamingDecoderConfig {
+                    max_line_bytes: self.profile.limits.max_line_bytes,
+                    max_total_stdout_bytes: self.profile.limits.max_total_stdout_bytes,
+                    bounds,
+                },
+                &stdout,
+                StreamProcessExit {
+                    exit_status: process_status,
+                    signal,
+                },
+                on_ready,
+            ),
+            NixEvalProcessOutput::TimedOut { .. } => Err(domain(
+                "nix_eval_stream_timed_out",
+                "nix_eval.process",
+                "nix-eval-jobs timed out before clean completion; discovery cannot seal",
+            )),
+            NixEvalProcessOutput::Cancelled { .. } => Err(domain(
+                "nix_eval_stream_cancelled",
+                "nix_eval.process",
+                "nix-eval-jobs was cancelled before clean completion; discovery cannot seal",
+            )),
+            NixEvalProcessOutput::OutputLimitExceeded { .. } => Err(domain(
+                "nix_eval_stream_output_limit",
+                "nix_eval.process",
+                "nix-eval-jobs exceeded its stdout/stderr bound; discovery cannot seal",
+            )),
+            NixEvalProcessOutput::Unknown => Err(domain(
+                "nix_eval_stream_unknown",
+                "nix_eval.process",
+                "nix-eval-jobs ended with an ambiguous status; discovery cannot seal",
+            )),
+        }
     }
 
     pub fn restore(

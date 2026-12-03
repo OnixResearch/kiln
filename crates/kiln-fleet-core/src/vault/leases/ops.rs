@@ -128,6 +128,13 @@ pub(super) fn sweep(
             swept.push(claim.identity.clone());
         }
     }
+    for lease in next.resource_leases.values_mut() {
+        if lease.state == super::ResourceLeaseState::Open && lease.expires_ms <= context.now_ms {
+            lease.state = super::ResourceLeaseState::Expired {
+                at_ms: context.now_ms,
+            };
+        }
+    }
     effects.extend(super::queue::sweep_waiters(&mut next, context.now_ms));
     Ok((next, super::ClaimOutcome::Swept(swept), effects))
 }

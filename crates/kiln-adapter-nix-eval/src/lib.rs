@@ -4,10 +4,15 @@ mod onix;
 mod onix_pins;
 mod profile;
 mod runtime;
+mod stream;
 mod wire;
 
 pub use adapter::NixEvalAdapter;
 pub use mapping::{CohortManifest, admit_cohort_manifest, admit_plan, gc_root_directory};
+pub use stream::{
+    StreamProcessExit, StreamRunMetrics, StreamingDecoderConfig, StreamingDiscoveryOutcome,
+    StreamingNixEvalDecoder, stream_nix_eval_bytes,
+};
 pub use onix::{
     ONIX_API_PATCH_BLAKE3, ONIX_DERIVATIONS_PATCH_BLAKE3, ONIX_EVALUATOR_KIND,
     ONIX_EVALUATOR_NAR_HASH, ONIX_EVALUATOR_REVISION, ONIX_EXECUTABLE_BLAKE3, ONIX_EXECUTABLE_PATH,

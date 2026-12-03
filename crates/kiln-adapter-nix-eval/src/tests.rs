@@ -1462,3 +1462,47 @@ fn gc_root_identity_bound_admits_the_boundary_and_rejects_overflow_before_dispat
         Err(PortFailure::Domain(reason)) if reason.code == "nix_eval_gc_root_identity"
     ));
 }
+
+// r[verify kiln.ci.discovery.sealed]
+// r[verify kiln.ci.discovery.canonical]
+#[test]
+fn pinned_adapter_discover_streaming_seals_and_fails_closed_on_sigkill() {
+    let stream_bytes = br#"{"attrPath":["packages","x86_64-linux","lib"],"system":"x86_64-linux","drvPath":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lib.drv","outputs":{"out":"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-lib"}}
+{"attrPath":["packages","x86_64-linux","app"],"system":"x86_64-linux","drvPath":"/nix/store/cccccccccccccccccccccccccccccccc-app.drv","outputs":{"out":"/nix/store/dddddddddddddddddddddddddddddddd-app"},"inputDrvs":{"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lib.drv":["out"]}}
+"#
+    .to_vec();
+    let mut adapter = NixEvalAdapter::new(
+        profile(),
+        FakeRuntime::new(vec![exited(stream_bytes.clone())]),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let mut emitted_ready = 0_usize;
+    let outcome = adapter
+        .discover_streaming(&plan(), |batch| {
+            emitted_ready = emitted_ready.saturating_add(batch.len());
+        })
+        .unwrap_or_else(|error| unreachable!("{error:?}"));
+    assert_eq!(emitted_ready, 1);
+    assert_eq!(outcome.sealed.deduplicated_realization_count(), 2);
+    assert_eq!(outcome.metrics.admitted_records, 2);
+
+    // SIGKILL before completion MUST fail closed and never return SealedDiscovery.
+    let mut sigkill_adapter = NixEvalAdapter::new(
+        profile(),
+        FakeRuntime::new(vec![NixEvalProcessOutput::Exited {
+            process_status: None,
+            signal: Some(TERMINATION_SIGNAL),
+            stdout: stream_bytes,
+            stderr: Vec::new(),
+        }]),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let err = sigkill_adapter
+        .discover_streaming(&plan(), |_| {})
+        .err()
+        .unwrap_or_else(|| unreachable!());
+    assert!(matches!(
+        err,
+        PortFailure::Domain(reason) if reason.code == "nix_eval_process_signalled"
+    ));
+}

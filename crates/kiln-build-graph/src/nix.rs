@@ -10,7 +10,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use kiln_core::discovery::{
+    DiscoveryReducer, ReadyDerivation, RealizationKey, SealedDiscovery, StreamDiscoveryBounds,
+    WireDiscoveryEvent,
+};
 use kiln_core::monorepo::{GraphFacts, GraphKind};
+use kiln_core::types::{ContentId, CoreResult};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -202,5 +207,216 @@ impl<'a> Lock<'a> {
         Ok(self
             .node_dir(name, 0)?
             .map(|resolved| (declaring, resolved)))
+    }
+}
+
+/// Incremental Nix derivation build graph driven by streaming discovery events.
+///
+/// Deduplicates realizations by `(drv_path, output_name)` while preserving all
+/// attribute aliases and emits [`ReadyDerivation`] nodes as soon as their
+/// admitted input edges clear—before full discovery completes.
+// r[impl kiln.ci.discovery.canonical]
+// r[impl kiln.ci.discovery.sealed]
+#[derive(Clone, Debug)]
+pub struct StreamingNixBuildGraph {
+    reducer: DiscoveryReducer,
+    dispatched: BTreeSet<RealizationKey>,
+    realized: BTreeSet<RealizationKey>,
+}
+
+impl StreamingNixBuildGraph {
+    pub fn new(source_identity: ContentId, bounds: StreamDiscoveryBounds) -> CoreResult<Self> {
+        let reducer = DiscoveryReducer::new(source_identity, bounds)?;
+        Ok(Self {
+            reducer,
+            dispatched: BTreeSet::new(),
+            realized: BTreeSet::new(),
+        })
+    }
+
+    /// Admit one discovery event and return any deduplicated derivations that
+    /// are immediately ready to build without waiting for discovery EOF.
+    pub fn push_event(&mut self, event: WireDiscoveryEvent) -> CoreResult<Vec<ReadyDerivation>> {
+        let step = self.reducer.push_event(event)?;
+        let mut newly_dispatched = Vec::with_capacity(step.newly_ready.len());
+        for ready in step.newly_ready {
+            if self.dispatched.insert(ready.key.clone()) {
+                newly_dispatched.push(ready);
+            }
+        }
+        Ok(newly_dispatched)
+    }
+
+    /// Record that one deduplicated realization completed, immediately emitting
+    /// any waiting downstream derivations whose admitted input edges are clear.
+    pub fn mark_realized(&mut self, key: &RealizationKey) -> CoreResult<Vec<ReadyDerivation>> {
+        self.realized.insert(key.clone());
+        let unblocked = self.reducer.mark_derivation_realized(&key.drv_path)?;
+        let mut newly_dispatched = Vec::with_capacity(unblocked.len());
+        for ready in unblocked {
+            if self.dispatched.insert(ready.key.clone()) {
+                newly_dispatched.push(ready);
+            }
+        }
+        Ok(newly_dispatched)
+    }
+
+    #[must_use]
+    pub fn dispatched_count(&self) -> usize {
+        self.dispatched.len()
+    }
+
+    #[must_use]
+    pub fn realized_count(&self) -> usize {
+        self.realized.len()
+    }
+
+    #[must_use]
+    pub fn deduplicated_realization_count(&self) -> usize {
+        self.reducer.deduplicated_realization_count()
+    }
+
+    /// Seal the completed discovery graph into a [`SealedDiscovery`] witness.
+    pub fn seal(self) -> CoreResult<SealedDiscovery> {
+        self.reducer.seal()
+    }
+}
+
+/// Project a [`SealedDiscovery`] witness into a canonical [`GraphFacts`]
+/// dependency graph over deduplicated derivations.
+// r[impl kiln.ci.discovery.canonical]
+#[must_use]
+pub fn sealed_discovery_to_build_graph(sealed: &SealedDiscovery) -> GraphFacts {
+    let mut packages = BTreeMap::new();
+    let mut edges = BTreeSet::new();
+    for (key, node) in sealed.realizations() {
+        packages.insert(key.drv_path.clone(), key.drv_path.clone());
+        for input in &node.input_drv_paths {
+            packages.insert(input.clone(), input.clone());
+            if key.drv_path != *input {
+                edges.insert((key.drv_path.clone(), input.clone()));
+            }
+        }
+    }
+    facts(
+        GraphKind::Nix,
+        finish_graph(packages, edges, &NIX_ROOTS_TOUCHING_ALL),
+    )
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use std::collections::BTreeMap;
+
+    use kiln_core::discovery::{
+        RealizationKey, StreamDiscoveryBounds, WireAttributeRecord, WireCompletionMarker,
+        WireDiscoveryEvent,
+    };
+    use kiln_core::monorepo::GraphResult;
+    use kiln_core::types::{BLAKE3_HEX_BYTES, ContentId};
+
+    use super::{StreamingNixBuildGraph, sealed_discovery_to_build_graph};
+
+    fn source_id() -> ContentId {
+        ContentId::from_blake3_hex("7".repeat(BLAKE3_HEX_BYTES))
+            .unwrap_or_else(|_| unreachable!())
+    }
+
+    fn attr(
+        path: &[&str],
+        drv: &str,
+        out: &str,
+        deps: &[&str],
+    ) -> WireDiscoveryEvent {
+        let mut outputs = BTreeMap::new();
+        outputs.insert("out".to_string(), out.to_string());
+        WireDiscoveryEvent::Attribute(WireAttributeRecord {
+            attr_path: path.iter().map(|s| (*s).to_string()).collect(),
+            system: "x86_64-linux".to_string(),
+            drv_path: drv.to_string(),
+            outputs,
+            input_drv_paths: deps.iter().map(|d| (*d).to_string()).collect(),
+            required: true,
+            cache_hint: None,
+            live_progress_seq: None,
+        })
+    }
+
+    // r[verify kiln.ci.discovery.canonical]
+    // r[verify kiln.ci.discovery.sealed]
+    #[test]
+    fn incremental_ready_dispatch_deduplicates_aliases_and_projects_sealed_graph() {
+        let lib_drv = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lib.drv";
+        let lib_out = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-lib";
+        let app_drv = "/nix/store/cccccccccccccccccccccccccccccccc-app.drv";
+        let app_out = "/nix/store/dddddddddddddddddddddddddddddddd-app";
+
+        let mut graph = StreamingNixBuildGraph::new(source_id(), StreamDiscoveryBounds::DEFAULT)
+            .unwrap_or_else(|_| unreachable!());
+
+        // App arrives first with unresolved dep -> 0 ready.
+        let r1 = graph
+            .push_event(attr(&["packages", "app"], app_drv, app_out, &[lib_drv]))
+            .unwrap_or_else(|_| unreachable!());
+        assert!(r1.is_empty());
+
+        // Lib arrives -> ready IMMEDIATELY before discovery completes.
+        let r2 = graph
+            .push_event(attr(&["packages", "lib"], lib_drv, lib_out, &[]))
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(r2.len(), 1);
+        assert_eq!(graph.dispatched_count(), 1);
+
+        // Alias for lib arrives -> deduplicated, NOT dispatched a second time.
+        let r3 = graph
+            .push_event(attr(&["aliases", "lib-default"], lib_drv, lib_out, &[]))
+            .unwrap_or_else(|_| unreachable!());
+        assert!(r3.is_empty());
+        assert_eq!(graph.dispatched_count(), 1);
+        assert_eq!(graph.deduplicated_realization_count(), 2);
+
+        // Realizing lib unblocks app immediately while stream is still open!
+        let unblocked = graph
+            .mark_realized(&RealizationKey::new(lib_drv, "out"))
+            .unwrap_or_else(|_| unreachable!());
+        assert_eq!(unblocked.len(), 1);
+        assert_eq!(graph.dispatched_count(), 2);
+        assert_eq!(graph.realized_count(), 1);
+
+        // Complete & seal.
+        let _ = graph
+            .push_event(WireDiscoveryEvent::Complete(WireCompletionMarker {
+                exit_status: 0,
+                evaluator_eof_clean: true,
+                expected_record_count: Some(3),
+            }))
+            .unwrap_or_else(|_| unreachable!());
+        let sealed = graph.seal().unwrap_or_else(|_| unreachable!());
+        let projected = sealed_discovery_to_build_graph(&sealed);
+        match projected.result {
+            GraphResult::Available(build_graph) => {
+                assert_eq!(build_graph.packages.len(), 2);
+                assert_eq!(
+                    build_graph.edges,
+                    vec![(app_drv.to_string(), lib_drv.to_string())]
+                );
+            }
+            GraphResult::Unavailable(reason) => unreachable!("unexpected unavailable: {reason}"),
+        }
+    }
+
+    #[test]
+    fn truncated_graph_refuses_to_seal() {
+        let mut graph = StreamingNixBuildGraph::new(source_id(), StreamDiscoveryBounds::DEFAULT)
+            .unwrap_or_else(|_| unreachable!());
+        let _ = graph
+            .push_event(attr(
+                &["packages", "lib"],
+                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lib.drv",
+                "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-lib",
+                &[],
+            ))
+            .unwrap_or_else(|_| unreachable!());
+        assert!(graph.seal().is_err());
     }
 }

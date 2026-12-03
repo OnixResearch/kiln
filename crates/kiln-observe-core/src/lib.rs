@@ -9,6 +9,7 @@ mod model;
 mod profile;
 mod projection;
 mod review;
+pub mod step_logs;
 
 #[cfg(test)]
 mod review_tests;

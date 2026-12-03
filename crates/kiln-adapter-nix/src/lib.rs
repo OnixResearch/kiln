@@ -1,6 +1,7 @@
 mod adapter;
 mod mapping;
 mod profile;
+pub mod realization;
 mod runtime;
 mod wire;
 
@@ -11,6 +12,10 @@ use kiln_provider_api::PortResult;
 
 pub use adapter::NixBuildAdapter;
 pub use profile::*;
+pub use realization::{
+    BinaryCachePublisher, BinaryCacheReader, CacheUploadReceipt, DaemonRealizationReport,
+    DistributedNixRealizer, NixDaemonRealizer, ReadOnlyCachePublisher, StoreFactCacheReader,
+};
 pub use runtime::{
     BoundedNixBuildRuntime, NixBuildProcessOutput, NixBuildRuntime, ProcessInvocation,
 };

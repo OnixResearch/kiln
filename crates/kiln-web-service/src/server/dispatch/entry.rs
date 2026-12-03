@@ -9,7 +9,16 @@ pub(crate) fn route(
     };
     let is_read_method = request.method == "GET" || request.method == "HEAD";
     if is_read_method && (request.target == "/badges" || request.target.starts_with("/badges/")) {
-        return super::api::badge_response_for_target(&request.target, context);
+        return super::api::badge_response_for_target(&request, context, principal.as_ref());
+    }
+    // Canonical badges admit anonymous readers of public repositories, so
+    // they are decided before the authenticated `/api/` admission.
+    if is_read_method && request.target.starts_with(crate::badges::CANONICAL_BADGE_PREFIX) {
+        return super::api::canonical_badge_response_for_target(
+            &request,
+            context,
+            principal.as_ref(),
+        );
     }
     if is_read_method
         && (request.target.starts_with("/feeds.xml")
@@ -133,6 +142,9 @@ fn route_api(
     }
     if let Some(resp) = try_route_authoring_and_eval(path, request, context, principal) {
         return resp;
+    }
+    if path == crate::ci_projection::MATRIX_ROUTE {
+        return super::api::matrix_response_for_request(request, context, principal);
     }
     super::coreapi::route_engine_api(path, request, context, principal)
 }

@@ -587,3 +587,465 @@ fn plan_latest_branch_gc_roots_sanitizes_and_prunes_stale_symlinks() {
         Some("gc_root_duplicate_symlink".to_string())
     );
 }
+
+fn sample_retention_key() -> RetentionKey {
+    RetentionKey {
+        repository: "OnixResearch/kiln".to_string(),
+        ref_scope: "refs/heads/main".to_string(),
+        attr_path: "checks.x86_64-linux.unit".to_string(),
+        system: "x86_64-linux".to_string(),
+        build_profile: "default".to_string(),
+    }
+}
+
+fn sample_content_id(ch: char) -> crate::types::ContentId {
+    crate::types::ContentId::from_blake3_hex(ch.to_string().repeat(64))
+        .unwrap_or_else(|_| unreachable!())
+}
+
+#[test]
+// r[verify kiln.ci.roots.cas_order] r[verify kiln.ci.roots.cas_order.scenario]
+fn retention_roots_independent_slots_and_strict_generation_cas_order() {
+    let key = sample_retention_key();
+    let registry = RetentionRegistry::default();
+
+    // Commit generation 10 to LastGreen through InstallPending -> Verified -> Committed -> ReleasedSuperseded.
+    let green_artifacts = RetainedArtifactSet::RealizedOutputs {
+        drv_path: Some("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-unit.drv".to_string()),
+        output_paths: vec!["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-unit".to_string()],
+        log_ref: Some("log://runs/10/unit".to_string()),
+    };
+    let Ok(RootSwapBeginOutcome::InstallPending(tx10)) = begin_root_swap(
+        &registry,
+        key.clone(),
+        RetentionSlot::LastGreen,
+        RunGeneration::new(10),
+        green_artifacts.clone(),
+    ) else {
+        unreachable!("expected InstallPending for gen 10");
+    };
+    let tx10 = *tx10;
+    assert_eq!(tx10.phase, RootSwapPhase::InstallPending);
+    assert_eq!(tx10.planned_links.len(), 2);
+
+    // Unverified commit MUST be rejected.
+    assert_eq!(
+        commit_root_swap(&registry, tx10.clone())
+            .err()
+            .map(|d| d.code),
+        Some("root_swap_unverified_commit".to_string())
+    );
+
+    // Partial verification MUST fail closed.
+    assert_eq!(
+        verify_root_swap(tx10.clone(), &[])
+            .err()
+            .map(|d| d.code),
+        Some("root_swap_verification_failed".to_string())
+    );
+
+    let Ok(tx10_verified) = verify_root_swap(tx10.clone(), &tx10.planned_links) else {
+        unreachable!("expected verify_root_swap to succeed");
+    };
+    assert_eq!(tx10_verified.phase, RootSwapPhase::Verified);
+
+    let Ok((registry, tx10_committed, RootSwapCommitOutcome::Committed { release_superseded_links })) =
+        commit_root_swap(&registry, tx10_verified)
+    else {
+        unreachable!("expected commit_root_swap to succeed");
+    };
+    assert!(release_superseded_links.is_empty());
+
+    let Ok(tx10_done) = complete_root_release(tx10_committed, &BTreeSet::new()) else {
+        unreachable!("expected complete_root_release to succeed");
+    };
+    assert_eq!(tx10_done.phase, RootSwapPhase::ReleasedSuperseded);
+
+    // Out-of-order older generation 9 finishing later MUST NOT overwrite LastGreen.
+    let older_green = RetainedArtifactSet::RealizedOutputs {
+        drv_path: None,
+        output_paths: vec!["/nix/store/cccccccccccccccccccccccccccccccc-old".to_string()],
+        log_ref: None,
+    };
+    assert_eq!(
+        begin_root_swap(
+            &registry,
+            key.clone(),
+            RetentionSlot::LastGreen,
+            RunGeneration::new(9),
+            older_green,
+        ),
+        Ok(RootSwapBeginOutcome::RejectedStaleGeneration {
+            current_generation: RunGeneration::new(10),
+            attempted_generation: RunGeneration::new(9),
+        })
+    );
+    assert_eq!(
+        registry
+            .pointer(&key, RetentionSlot::LastGreen)
+            .map(|p| p.generation),
+        Some(RunGeneration::new(10))
+    );
+
+    // Independent LastFailed slot accepts failed realization with NO output path.
+    let failed_artifacts = RetainedArtifactSet::FailedRealization {
+        drv_path: "/nix/store/dddddddddddddddddddddddddddddddd-unit.drv".to_string(),
+        input_paths: vec!["/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-src".to_string()],
+        realized_siblings: vec!["/nix/store/ffffffffffffffffffffffffffffffff-dep".to_string()],
+        log_ref: Some("log://runs/11/unit-stderr".to_string()),
+    };
+    let Ok(RootSwapBeginOutcome::InstallPending(tx11)) = begin_root_swap(
+        &registry,
+        key.clone(),
+        RetentionSlot::LastFailed,
+        RunGeneration::new(11),
+        failed_artifacts,
+    ) else {
+        unreachable!("expected InstallPending for gen 11 LastFailed");
+    };
+    let tx11 = *tx11;
+    assert_eq!(tx11.planned_links.len(), 3);
+    let Ok(tx11_verified) = verify_root_swap(tx11.clone(), &tx11.planned_links) else {
+        unreachable!("expected gen 11 verification");
+    };
+    let Ok((registry, _, RootSwapCommitOutcome::Committed { .. })) =
+        commit_root_swap(&registry, tx11_verified)
+    else {
+        unreachable!("expected gen 11 commit");
+    };
+
+    // LastGreen remains at gen 10 while LastFailed is at gen 11.
+    assert_eq!(
+        registry
+            .pointer(&key, RetentionSlot::LastGreen)
+            .map(|p| p.generation),
+        Some(RunGeneration::new(10))
+    );
+    assert_eq!(
+        registry
+            .pointer(&key, RetentionSlot::LastFailed)
+            .map(|p| p.generation),
+        Some(RunGeneration::new(11))
+    );
+}
+
+#[test]
+// r[verify kiln.ci.roots.gc_crash_safe]
+fn retention_roots_concurrent_cas_race_eval_failure_and_reconciliation() {
+    let key = sample_retention_key();
+    let registry = RetentionRegistry::default();
+
+    // Both gen 9 and gen 10 begin against empty registry concurrently.
+    let artifacts9 = RetainedArtifactSet::EvalFailure {
+        source_path: Some("/nix/store/11111111111111111111111111111111-source".to_string()),
+        diagnostics_ref: "diag://eval/9".to_string(),
+    };
+    let artifacts10 = RetainedArtifactSet::EvalFailure {
+        source_path: None,
+        diagnostics_ref: "diag://eval/10".to_string(),
+    };
+    let Ok(RootSwapBeginOutcome::InstallPending(tx9)) = begin_root_swap(
+        &registry,
+        key.clone(),
+        RetentionSlot::LastFailed,
+        RunGeneration::new(9),
+        artifacts9,
+    ) else {
+        unreachable!("expected tx9");
+    };
+    let tx9 = *tx9;
+    let Ok(RootSwapBeginOutcome::InstallPending(tx10)) = begin_root_swap(
+        &registry,
+        key.clone(),
+        RetentionSlot::LastFailed,
+        RunGeneration::new(10),
+        artifacts10,
+    ) else {
+        unreachable!("expected tx10");
+    };
+    let tx10 = *tx10;
+    assert!(tx10.planned_links.is_empty());
+
+    let Ok(tx9_v) = verify_root_swap(tx9.clone(), &tx9.planned_links) else {
+        unreachable!("expected tx9 verify");
+    };
+    let Ok(tx10_v) = verify_root_swap(tx10.clone(), &tx10.planned_links) else {
+        unreachable!("expected tx10 verify");
+    };
+
+    // Gen 10 commits first.
+    let Ok((registry, _, RootSwapCommitOutcome::Committed { .. })) =
+        commit_root_swap(&registry, tx10_v)
+    else {
+        unreachable!("expected tx10 commit");
+    };
+
+    // Gen 9 tries to commit afterward -> SupersededByNewer with candidate links to clean up.
+    let Ok((
+        registry_after,
+        _,
+        RootSwapCommitOutcome::SupersededByNewer {
+            winning_generation,
+            cleanup_candidate_links,
+        },
+    )) = commit_root_swap(&registry, tx9_v)
+    else {
+        unreachable!("expected SupersededByNewer");
+    };
+    assert_eq!(winning_generation, RunGeneration::new(10));
+    assert_eq!(registry_after, registry);
+    assert_eq!(cleanup_candidate_links.len(), 1);
+
+    // Reconciliation flags orphan from crashed candidate and keeps valid committed roots.
+    let green_out = RetainedArtifactSet::RealizedOutputs {
+        drv_path: None,
+        output_paths: vec!["/nix/store/22222222222222222222222222222222-green".to_string()],
+        log_ref: None,
+    };
+    let Ok(RootSwapBeginOutcome::InstallPending(tx12)) = begin_root_swap(
+        &registry,
+        key.clone(),
+        RetentionSlot::LastGreen,
+        RunGeneration::new(12),
+        green_out,
+    ) else {
+        unreachable!("expected tx12");
+    };
+    let tx12 = *tx12;
+    let Ok(tx12_v) = verify_root_swap(tx12.clone(), &tx12.planned_links) else {
+        unreachable!("expected tx12 verify");
+    };
+    let Ok((registry, _, _)) = commit_root_swap(&registry, tx12_v) else {
+        unreachable!("expected tx12 commit");
+    };
+    let Some(committed_link) = tx12.planned_links.first() else {
+        unreachable!("expected committed link");
+    };
+    let plan = plan_root_reconciliation(
+        &registry,
+        &[
+            ReconcileRootEntry {
+                link_name: committed_link.link_name.clone(),
+                target_store_path: committed_link.target_store_path.clone(),
+                target_exists: true,
+            },
+            ReconcileRootEntry {
+                link_name: "kiln-attr-root-orphan-g9-00".to_string(),
+                target_store_path: "/nix/store/11111111111111111111111111111111-source".to_string(),
+                target_exists: true,
+            },
+        ],
+    );
+    assert_eq!(plan.keep_links, vec![committed_link.link_name.clone()]);
+    assert_eq!(
+        plan.unlink_orphans,
+        vec!["kiln-attr-root-orphan-g9-00".to_string()]
+    );
+    assert!(plan.broken_committed_links.is_empty());
+}
+
+fn sample_effect_auth_request() -> EffectAuthorizationRequest {
+    let candidate_id = sample_content_id('a');
+    let policy_digest = sample_content_id('b');
+    let approval_digest = sample_content_id('c');
+    let lease_id = sample_content_id('d');
+    EffectAuthorizationRequest {
+        repository: "OnixResearch/kiln".to_string(),
+        candidate_id: candidate_id.clone(),
+        effect_name: "deploy-staging".to_string(),
+        attr_path: "effects.x86_64-linux.deploy-staging".to_string(),
+        drv_hash: "drv-deploy-staging-001".to_string(),
+        target_id: "staging-gateway".to_string(),
+        now_ms: 1_800_000_000_000,
+        source_trust: SourceTrustFact::TrustedCanonicalRef {
+            repository: "OnixResearch/kiln".to_string(),
+            canonical_ref: "refs/heads/main".to_string(),
+        },
+        policy: ReviewedPolicyEvidence {
+            policy_digest,
+            reviewed: true,
+            allowed_ref_patterns: vec!["main".to_string()],
+            allowed_audiences: vec!["kiln://effects/OnixResearch/kiln".to_string()],
+            approval_required: true,
+        },
+        approval: Some(EffectApprovalEvidence {
+            approval_digest,
+            candidate_id: candidate_id.clone(),
+            effect_name: "deploy-staging".to_string(),
+            approved_by: "brittonr".to_string(),
+        }),
+        required_dependencies: vec!["checks.x86_64-linux.unit".to_string()],
+        dependency_evidence: vec![CandidateDependencyEvidence {
+            dependency_name: "checks.x86_64-linux.unit".to_string(),
+            candidate_id,
+            outcome: DependencyOutcome::Green,
+        }],
+        workload_identity: ScopedWorkloadIdentity {
+            subject: "kiln:repo:OnixResearch/kiln:ref:refs/heads/main:effect:deploy-staging"
+                .to_string(),
+            audience: "kiln://effects/OnixResearch/kiln".to_string(),
+            repository: "OnixResearch/kiln".to_string(),
+            canonical_ref: "refs/heads/main".to_string(),
+            effect_name: "deploy-staging".to_string(),
+            issued_at_ms: 1_799_999_990_000,
+            expires_at_ms: 1_800_000_600_000,
+        },
+        required_leases: vec![RequiredResourceLease {
+            resource: "deploy/staging".to_string(),
+            mode: EffectLockMode::Exclusive,
+        }],
+        lease_proofs: vec![FencedResourceLeaseProof {
+            lease_identity: lease_id,
+            resource: "deploy/staging".to_string(),
+            mode: EffectLockMode::Exclusive,
+            lease_fence: 7,
+            current_authority_fence: 7,
+            expires_at_ms: 1_800_001_800_000,
+            active: true,
+        }],
+        surface_metadata: EffectSurfaceMetadata {
+            eval_inputs: BTreeMap::from([("target_env".to_string(), "staging".to_string())]),
+            step_properties: BTreeMap::from([("profile".to_string(), "default".to_string())]),
+            log_metadata: BTreeMap::from([("run_gen".to_string(), "42".to_string())]),
+            forbidden_secret_values: vec!["super-secret-deploy-key-xyz".to_string()],
+        },
+    }
+}
+
+#[test]
+// r[verify kiln.ci.effects.witness] r[verify kiln.ci.effects.witness.scenario]
+fn authorize_effect_mints_sealed_witness_and_enforces_all_invariants() {
+    let req = sample_effect_auth_request();
+    let Ok(witness) = authorize_effect(&req) else {
+        unreachable!("expected valid request to mint AuthorizedEffect");
+    };
+    assert_eq!(witness.repository(), "OnixResearch/kiln");
+    assert_eq!(witness.canonical_ref(), "refs/heads/main");
+    assert_eq!(witness.effect_name(), "deploy-staging");
+    assert_eq!(witness.target_id(), "staging-gateway");
+    assert_eq!(witness.highest_fence(), 7);
+    assert!(witness.approval_digest().is_some());
+
+    // Deterministic operation identity across identical re-authorizations.
+    let Ok(witness2) = authorize_effect(&req) else {
+        unreachable!("expected deterministic re-authorization");
+    };
+    assert_eq!(witness.operation_id(), witness2.operation_id());
+
+    // Fork PR MUST be denied.
+    let mut fork_req = sample_effect_auth_request();
+    fork_req.source_trust = SourceTrustFact::ForkPullRequest {
+        source_repository: "attacker/kiln".to_string(),
+        target_repository: "OnixResearch/kiln".to_string(),
+        pull_request_number: 404,
+    };
+    assert_eq!(
+        authorize_effect(&fork_req),
+        Err(EffectDenial::ForkPullRequestDenied {
+            source_repository: "attacker/kiln".to_string(),
+            target_repository: "OnixResearch/kiln".to_string(),
+            pull_request_number: 404,
+        })
+    );
+
+    // Stale fence MUST be denied.
+    let mut stale_fence = sample_effect_auth_request();
+    if let Some(proof) = stale_fence.lease_proofs.first_mut() {
+        proof.current_authority_fence = 8;
+    }
+    assert_eq!(
+        authorize_effect(&stale_fence),
+        Err(EffectDenial::StaleFence {
+            resource: "deploy/staging".to_string(),
+            lease_fence: 7,
+            current_authority_fence: 8,
+        })
+    );
+
+    // Non-green dependency MUST be denied.
+    let mut red_dep = sample_effect_auth_request();
+    if let Some(dep) = red_dep.dependency_evidence.first_mut() {
+        dep.outcome = DependencyOutcome::Failed;
+    }
+    assert_eq!(
+        authorize_effect(&red_dep),
+        Err(EffectDenial::DependencyNotGreen {
+            dependency_name: "checks.x86_64-linux.unit".to_string(),
+            outcome: DependencyOutcome::Failed,
+        })
+    );
+
+    // Dependency from stale candidate MUST be denied.
+    let mut wrong_cand_dep = sample_effect_auth_request();
+    let other_candidate = sample_content_id('f');
+    if let Some(dep) = wrong_cand_dep.dependency_evidence.first_mut() {
+        dep.candidate_id = other_candidate.clone();
+    }
+    assert_eq!(
+        authorize_effect(&wrong_cand_dep),
+        Err(EffectDenial::DependencyCandidateMismatch {
+            dependency_name: "checks.x86_64-linux.unit".to_string(),
+            expected: sample_content_id('a'),
+            actual: other_candidate,
+        })
+    );
+
+    // Missing approval when required MUST be denied.
+    let mut missing_approval = sample_effect_auth_request();
+    missing_approval.approval = None;
+    assert_eq!(
+        authorize_effect(&missing_approval),
+        Err(EffectDenial::ApprovalRequired)
+    );
+
+    // Expired workload identity MUST be denied.
+    let mut expired_wl = sample_effect_auth_request();
+    expired_wl.workload_identity.expires_at_ms = expired_wl.now_ms;
+    assert_eq!(
+        authorize_effect(&expired_wl),
+        Err(EffectDenial::WorkloadIdentityExpired {
+            expires_at_ms: expired_wl.now_ms,
+            now_ms: expired_wl.now_ms,
+        })
+    );
+
+    // Secret in eval inputs, step properties, or log metadata MUST be denied without echoing secret.
+    let mut secret_in_eval = sample_effect_auth_request();
+    secret_in_eval.surface_metadata.eval_inputs.insert(
+        "deploy_arg".to_string(),
+        "prefix-super-secret-deploy-key-xyz".to_string(),
+    );
+    assert_eq!(
+        authorize_effect(&secret_in_eval),
+        Err(EffectDenial::SecretLeakDetected {
+            surface: EffectMetadataSurface::EvalInputs,
+            key: "deploy_arg".to_string(),
+        })
+    );
+
+    let mut secret_key_in_props = sample_effect_auth_request();
+    secret_key_in_props
+        .surface_metadata
+        .step_properties
+        .insert("DEPLOY_API_TOKEN".to_string(), "opaque".to_string());
+    assert_eq!(
+        authorize_effect(&secret_key_in_props),
+        Err(EffectDenial::SecretLeakDetected {
+            surface: EffectMetadataSurface::StepProperties,
+            key: "DEPLOY_API_TOKEN".to_string(),
+        })
+    );
+
+    let mut secret_prefix_in_logs = sample_effect_auth_request();
+    secret_prefix_in_logs
+        .surface_metadata
+        .log_metadata
+        .insert("note".to_string(), "using ghp_1234567890abcdef".to_string());
+    assert_eq!(
+        authorize_effect(&secret_prefix_in_logs),
+        Err(EffectDenial::SecretLeakDetected {
+            surface: EffectMetadataSurface::LogMetadata,
+            key: "note".to_string(),
+        })
+    );
+}

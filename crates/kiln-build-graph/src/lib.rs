@@ -30,7 +30,7 @@ use kiln_core::monorepo::{
 };
 
 pub use cargo::{cargo_graph, cargo_layout};
-pub use nix::nix_graph;
+pub use nix::{StreamingNixBuildGraph, nix_graph, sealed_discovery_to_build_graph};
 
 /// Paths accepted in one tree listing.
 pub const MAX_TREE_PATHS: usize = 100_000;

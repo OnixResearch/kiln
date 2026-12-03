@@ -3,16 +3,19 @@
 extern crate alloc;
 
 pub mod build;
+pub mod ci_scheduler;
 pub mod convergence;
 pub mod discovery;
 pub mod domain;
 pub mod fair_admission;
+pub mod forge_projection;
 pub mod gating;
 pub mod interchange;
 pub mod inventory;
 pub mod monorepo;
 pub mod nix_ci;
 pub mod operations;
+pub mod parity_cutover;
 pub mod paths;
 pub mod preview;
 pub mod provider;

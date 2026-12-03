@@ -3,6 +3,7 @@ mod beta;
 mod delta;
 mod epsilon;
 mod gamma;
+mod resources;
 mod zeta;
 
 use alloc::string::ToString;

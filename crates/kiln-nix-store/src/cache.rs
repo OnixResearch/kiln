@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use kiln_core::build::{BuildEvaluationObservation, BuildEvaluationOutcome};
+use kiln_core::discovery::{CacheReadPolicy, RealizedOutputFact};
 use kiln_core::types::Diagnostic;
 use nix_derivation::{CAHash, HashAlgorithm, NixHash, StoreDir};
 use nix_narinfo::{Compression, NarInfo, NarInfoBuilder, NixSignature};
@@ -113,6 +114,62 @@ impl CacheProjection {
         admit(&projection)?;
         Ok(projection)
     }
+
+    /// Build a read-only cache projection from verified [`RealizedOutputFact`] items.
+    // r[impl kiln.ci.realize.store_boundary]
+    pub fn from_realized_outputs(
+        store_dir: impl Into<String>,
+        outputs: &[RealizedOutputFact],
+    ) -> Result<Self, Diagnostic> {
+        let store_dir = store_dir.into();
+        let mut products = Vec::with_capacity(outputs.len());
+        for fact in outputs {
+            fact.validate(&store_dir)?;
+            let mut references = fact.references.clone();
+            references.sort();
+            references.dedup();
+            products.push(CacheProduct {
+                name: fact.output_name.as_str().to_owned(),
+                path: PathBuf::from(&fact.store_path),
+                nar_path: None,
+                nar_sha256: fact.nar_sha256.clone(),
+                nar_size: fact.nar_size,
+                references,
+                references_complete: true,
+                deriver: None,
+                content_address: None,
+                signatures: fact.signatures.clone(),
+            });
+        }
+        let projection = Self {
+            schema: CACHE_PROJECTION_SCHEMA.to_owned(),
+            store_dir,
+            products,
+        };
+        admit(&projection)?;
+        Ok(projection)
+    }
+}
+
+/// Verify a binary-cache product's NAR facts and signatures strictly against a
+/// read-only [`CacheReadPolicy`] without holding any signing or upload authority.
+// r[impl kiln.ci.realize.store_boundary]
+pub fn verify_cache_read_facts(
+    policy: &CacheReadPolicy,
+    product: &CacheProduct,
+) -> Result<Vec<String>, Diagnostic> {
+    if !sha256(&product.nar_sha256)
+        || product.nar_size == 0
+        || product.nar_size > MAX_CACHE_NAR_BYTES
+        || !product.references_complete
+    {
+        return Err(diagnostic(
+            "nix_cache_read_invalid_facts",
+            "nix.cache.read.product",
+            "binary cache product lacks valid NAR SHA-256, positive size, or complete references",
+        ));
+    }
+    policy.verify_signatures(&product.signatures)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -715,5 +772,51 @@ mod observation_tests {
             .unwrap_or_else(|| unreachable!("product absent"));
         assert_eq!(product.name, "out");
         assert!(product.references_complete);
+    }
+
+    // r[verify kiln.ci.realize.store_boundary]
+    #[test]
+    fn verify_cache_read_facts_enforces_trusted_signatures_without_upload_authority() {
+        let store_path = format!(
+            "/nix/store/{}",
+            StorePath::from_parts([5_u8; 20], "read-verified")
+                .unwrap_or_else(|_| unreachable!())
+                .to_basename()
+        );
+        let policy = CacheReadPolicy {
+            trusted_substituters: vec!["https://cache.nixos.org".to_owned()],
+            trusted_public_keys: vec![
+                "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=".to_owned(),
+            ],
+            require_signatures: true,
+        };
+        let fact = RealizedOutputFact {
+            output_name: Alias::new("out").unwrap_or_else(|_| unreachable!()),
+            store_path,
+            nar_sha256: "c".repeat(64),
+            nar_size: 2048,
+            references: Vec::new(),
+            signatures: vec!["cache.nixos.org-1:dHJ1c3RlZA==".to_owned()],
+        };
+        let projection = CacheProjection::from_realized_outputs("/nix/store", &[fact])
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
+        let product = projection
+            .products
+            .first()
+            .unwrap_or_else(|| unreachable!());
+        let verified = verify_cache_read_facts(&policy, product)
+            .unwrap_or_else(|error| unreachable!("{error:?}"));
+        assert_eq!(verified.len(), 1);
+
+        let mut untrusted = product.clone();
+        untrusted.signatures = vec!["rogue-cache-1:dW50cnVzdGVk".to_owned()];
+        let err = verify_cache_read_facts(&policy, &untrusted)
+            .err()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(err.code, "realize_untrusted_substitution");
+
+        let mut unsigned = product.clone();
+        unsigned.signatures.clear();
+        assert!(verify_cache_read_facts(&policy, &unsigned).is_err());
     }
 }

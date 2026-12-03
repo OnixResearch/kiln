@@ -20,6 +20,10 @@ mod campaigncontrols;
 pub mod campaign_controls {
     pub use crate::campaigncontrols::*;
 }
+mod ciproj;
+pub mod ci_projection {
+    pub use crate::ciproj::*;
+}
 pub mod cobs;
 pub mod cockpit;
 pub mod code_review {

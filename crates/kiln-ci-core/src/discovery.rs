@@ -1,3 +1,25 @@
+pub mod realization;
+pub mod stream;
+
+#[cfg(test)]
+mod stream_realization_tests;
+
+pub use realization::{
+    BuildProfile, CANONICAL_NIX_STORE_DIR, CachePublishAuthority, CacheReadPolicy,
+    ClosureTransferMode, LogicalStoreEndpoint, MAX_REALIZED_REFERENCES, MAX_REALIZED_SIGNATURES,
+    MAX_SIGNATURE_ENTRY_BYTES, MAX_STORE_URI_BYTES, MAX_SUPPORTED_SYSTEMS, MAX_TRUSTED_PUBLIC_KEYS,
+    MAX_TRUSTED_SUBSTITUTERS, PublishAuthorization, QUALIFIED_MULTIARCH_SYSTEMS, RealizationOutcome,
+    RealizationProvenance, RealizedOutputFact,
+};
+pub use stream::{
+    AdmittedEvalError, AdmittedOutputRow, AttributeAlias, AttributeRowOutcome,
+    CANONICAL_DISCOVERY_MANIFEST_SCHEMA, CanonicalDiscoveryManifest, DiscoveryGateStatus,
+    DiscoveryReducer, GateRowFailure, ReadyDerivation, RealizationKey, RealizationNode,
+    SealedDiscovery, StreamDiscoveryBounds, StreamStepOutcome, WireAttributeRecord,
+    WireCompletionMarker, WireDiscoveryEvent, WireEvalErrorRecord, WireProgressRecord,
+    reduce_discovery_gate, reduce_sealed_gate,
+};
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::ToString;

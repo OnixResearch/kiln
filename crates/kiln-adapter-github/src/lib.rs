@@ -4,6 +4,7 @@ pub mod export;
 pub mod implementation;
 pub mod job;
 pub mod landing;
+pub mod outbox;
 pub mod poll;
 pub mod poll_http;
 pub mod profile;
@@ -31,5 +32,7 @@ pub(crate) fn infrastructure(code: &str, message: &str) -> PortFailure {
     })
 }
 
+#[cfg(test)]
+mod outbox_tests;
 #[cfg(test)]
 mod tests;

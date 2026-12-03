@@ -105,21 +105,119 @@ pub(crate) fn delivery_environments_response(
     }
 }
 
-pub(crate) fn badge_response_for_target(
-    target: &str,
+fn project_visibilities(
     context: &crate::server::boot::runtime::Context<'_>,
-) -> crate::engine::ApiResponse {
-    let Some((owner, repo, branch)) = crate::badges::parse_badge_target(target) else {
-        return crate::server::wire::framing::error_response(404, "not_found");
-    };
-    let ci = context
+) -> Vec<crate::badges::ProjectVisibility> {
+    context
+        .profile
+        .projects
+        .iter()
+        .map(|project| crate::badges::ProjectVisibility {
+            project_id: project.id.clone(),
+            repository: crate::cfgmodel::canonical_repository(&project.repository_path),
+            visibility: project.visibility,
+        })
+        .collect()
+}
+
+fn canonical_ci_facts(
+    context: &crate::server::boot::runtime::Context<'_>,
+) -> Result<Vec<kiln_core::change_review::CiFact>, crate::engine::ApiResponse> {
+    context
         .engine
         .lock()
-        .ok()
         .map(|engine| engine.code_review_ci())
-        .unwrap_or_default();
-    let status = crate::badges::status_from_ci_facts(&owner, &repo, &ci);
-    crate::badges::badge_response(&owner, &repo, branch.as_deref(), status)
+        .map_err(|_| crate::server::wire::framing::error_response(503, "service_unavailable"))
+}
+
+/// Legacy `/badges/{owner}/{repo}.svg`: never reveals non-public gate status.
+pub(crate) fn badge_response_for_target(
+    request: &crate::server::wire::framing::Request,
+    context: &crate::server::boot::runtime::Context<'_>,
+    principal: Option<&crate::access::Principal>,
+) -> crate::engine::ApiResponse {
+    let Some((owner, repo, branch)) = crate::badges::parse_badge_target(&request.target) else {
+        return crate::server::wire::framing::error_response(404, "not_found");
+    };
+    let ci = match canonical_ci_facts(context) {
+        Ok(ci) => ci,
+        Err(response) => return response,
+    };
+    let projects = project_visibilities(context);
+    crate::badges::legacy_badge_response(&crate::badges::BadgeRequest {
+        owner: &owner,
+        repo: &repo,
+        branch: branch.as_deref(),
+        viewer: crate::badges::viewer_access(
+            principal,
+            crate::server::wire::framing::header(request, "authorization").is_some(),
+        ),
+        projects: &projects,
+        facts: &ci,
+    })
+}
+
+/// Canonical `/api/v1/ci/badge/{owner}/{repo}.svg`: 404/401 + `no-store`
+/// for unknown, private-unauthorized or rejected-credential requests.
+// r[impl kiln.ci.forge.badges.scenario]
+pub(crate) fn canonical_badge_response_for_target(
+    request: &crate::server::wire::framing::Request,
+    context: &crate::server::boot::runtime::Context<'_>,
+    principal: Option<&crate::access::Principal>,
+) -> crate::engine::ApiResponse {
+    let denied_not_found = || crate::engine::ApiResponse {
+        status: 404,
+        content_type: "application/json",
+        body: b"{\"code\":\"not_found\"}".to_vec(),
+        download_name: None,
+        headers: vec![(
+            "Cache-Control",
+            kiln_core::forge_projection::BADGE_DENIED_CACHE_CONTROL.to_owned(),
+        )],
+    };
+    let Some((owner, repo, branch)) = crate::badges::parse_canonical_badge_target(&request.target)
+    else {
+        return denied_not_found();
+    };
+    let ci = match canonical_ci_facts(context) {
+        Ok(ci) => ci,
+        Err(response) => return response,
+    };
+    let projects = project_visibilities(context);
+    crate::badges::canonical_badge_response(&crate::badges::BadgeRequest {
+        owner: &owner,
+        repo: &repo,
+        branch: branch.as_deref(),
+        viewer: crate::badges::viewer_access(
+            principal,
+            crate::server::wire::framing::header(request, "authorization").is_some(),
+        ),
+        projects: &projects,
+        facts: &ci,
+    })
+}
+
+/// Authenticated paginated build matrix (`GET /api/v1/ci/matrix`).
+// r[impl kiln.ci.forge.badges]
+pub(crate) fn matrix_response_for_request(
+    request: &crate::server::wire::framing::Request,
+    context: &crate::server::boot::runtime::Context<'_>,
+    principal: &crate::access::Principal,
+) -> crate::engine::ApiResponse {
+    if principal.role == crate::engine::Role::Worker {
+        return super::bridge::denied(request, context, Some(principal), 403, "matrix_forbidden");
+    }
+    if request.method != "GET" || !request.body.is_empty() {
+        return crate::server::wire::framing::error_response(405, "matrix_read_only");
+    }
+    let query = match crate::ci_projection::parse_matrix_query(&request.target) {
+        Ok(query) => query,
+        Err(code) => return crate::server::wire::framing::error_response(400, code),
+    };
+    match canonical_ci_facts(context) {
+        Ok(ci) => crate::ci_projection::matrix_response(&query, &ci),
+        Err(response) => response,
+    }
 }
 
 pub(crate) fn try_route_review_and_work(
