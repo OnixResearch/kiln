@@ -1,0 +1,6 @@
+{
+  "depends_on": [
+    "qualify-forge-ci-projections",
+    "fence-trusted-workflow-effects"
+  ]
+}

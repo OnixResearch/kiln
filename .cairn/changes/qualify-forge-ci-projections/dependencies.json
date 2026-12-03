@@ -1,0 +1,6 @@
+{
+  "depends_on": [
+    "qualify-distributed-nix-realization",
+    "stream-indexed-step-logs"
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "depends_on": [
+    "extend-ci-triggers-and-step-plans",
+    "retain-terminal-attribute-roots"
+  ]
+}
