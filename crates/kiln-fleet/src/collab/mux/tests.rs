@@ -27,6 +27,10 @@ fn sample_pane(id: &str) -> kiln_adapter_herdr::HerdrPane {
         foreground_cmd: None,
         parent_pane_id: None,
         osc7501_reported: None,
+        backend: Some("hc".to_owned()),
+        listening_ports: None,
+        resume_program: None,
+        status_records_count: None,
     }
 }
 

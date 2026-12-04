@@ -98,6 +98,10 @@ fn live_panes_returns_mirror_snapshot_only_when_fresh_and_connected() {
         foreground_cmd: Some("claude".to_owned()),
         parent_pane_id: Some("t1".to_owned()),
         osc7501_reported: Some(true),
+        backend: Some("hc".to_owned()),
+        listening_ports: None,
+        resume_program: None,
+        status_records_count: None,
     };
 
     view.update(

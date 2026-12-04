@@ -48,9 +48,15 @@ impl PaneHandle {
                 && pane.bytes().all(|byte| byte.is_ascii_alphanumeric())
         });
         let is_hc = raw.bytes().all(|byte| byte.is_ascii_alphanumeric());
-        if !is_legacy && !is_hc {
+        let is_rex = raw.strip_prefix("block:").is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        });
+        if !is_legacy && !is_hc && !is_rex {
             return Err(
-                "pane handle must be legacy `<workspace>:p<id>` or ASCII alphanumeric `hc` handle"
+                "pane handle must be legacy `<workspace>:p<id>`, ASCII alphanumeric `hc`, or Rex `block:<id>` handle"
                     .to_string(),
             );
         }

@@ -217,3 +217,53 @@ const fn b64_val(byte: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode an OSC 7 working-directory URI (`file://hostname/abs/path`) or plain
+/// absolute path (as returned by Rex `com.superlogical.terminal.pwd`).
+///
+/// Rejects control characters, malformed percent-escapes, and relative paths.
+#[must_use]
+pub fn parse_osc7_pwd(raw: &str) -> Option<alloc::string::String> {
+    const MAX_PWD_BYTES: usize = 1_024;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PWD_BYTES || contains_control_char(trimmed) {
+        return None;
+    }
+    let path_part = if let Some(rest) = trimmed.strip_prefix("file://") {
+        let slash = rest.find('/')?;
+        rest.get(slash..)?
+    } else if trimmed.starts_with('/') {
+        trimmed
+    } else {
+        return None;
+    };
+    let bytes = path_part.as_bytes();
+    let mut out = alloc::vec::Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = *bytes.get(i)?;
+        if b == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    let decoded = alloc::string::String::from_utf8(out).ok()?;
+    if !decoded.starts_with('/') || contains_control_char(&decoded) {
+        return None;
+    }
+    Some(decoded)
+}

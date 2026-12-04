@@ -186,3 +186,61 @@ fn osc7501_parser_and_store_handle_roundtrip_inheritance_clear_and_malformed_inp
 
     assert_eq!(super::parse_osc7501_body("state=working:msg=YQpi"), None);
 }
+
+#[test]
+fn osc7577_parser_mac_verifier_store_and_osc7_pwd_handle_valid_and_forged_inputs() {
+    let token = "dummy-token-replace-me";
+    let stream = concat!(
+        "noise before ",
+        "\x1b]7577;pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b\x1b\\",
+        "\x1b]7577;pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1\x07",
+        "\x1b]7577;pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93\x1b\\",
+        // Forged MAC (last char flipped): parses structurally but fails verify_mac.
+        "\x1b]7577;pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b64\x1b\\",
+    );
+    let parsed = super::extract_osc7577_sequences(stream);
+    assert_eq!(parsed.len(), 4);
+
+    let first = parsed.first().unwrap_or_else(|| unreachable!("expected 4"));
+    assert!(first.verify_mac(token));
+    assert!(!first.verify_mac("wrong-token"));
+    assert_eq!(first.program_name(), Some("nvim"));
+
+    let second = parsed.get(1).unwrap_or_else(|| unreachable!("expected 4"));
+    assert!(second.verify_mac(token));
+    assert_eq!(second.program_name(), Some("lazygit"));
+
+    let clear = parsed.get(2).unwrap_or_else(|| unreachable!("expected 4"));
+    assert!(clear.verify_mac(token));
+    assert_eq!(clear.program_name(), None);
+
+    let forged = parsed.get(3).unwrap_or_else(|| unreachable!("expected 4"));
+    assert!(!forged.verify_mac(token));
+
+    let mut store = super::ProgramResumeStore::default();
+    assert!(store.apply_verified(first, token));
+    assert_eq!(store.len(), 1);
+    assert!(store.apply_verified(second, token));
+    assert_eq!(store.chosen(), Some(&second.report));
+    assert!(!store.apply_verified(forged, token));
+    assert_eq!(store.chosen(), Some(&second.report));
+    assert!(store.apply_verified(clear, token));
+    assert!(store.is_empty());
+
+    // Malformed OSC 7577 payloads are rejected.
+    assert_eq!(super::parse_osc7577_body("pid=0:time=1:clear=1:mac=0000000000000000000000000000000000000000000000000000000000000000"), None);
+    assert_eq!(super::parse_osc7577_body("pid=1:time=1:clear=1:mac=short"), None);
+
+    // OSC 7 working directory decoding (positive + negative).
+    assert_eq!(
+        super::parse_osc7_pwd("file://britton-desktop/home/brittonr/my%20repo"),
+        Some("/home/brittonr/my repo".to_string())
+    );
+    assert_eq!(
+        super::parse_osc7_pwd("/home/brittonr/git/kiln"),
+        Some("/home/brittonr/git/kiln".to_string())
+    );
+    assert_eq!(super::parse_osc7_pwd("relative/path"), None);
+    assert_eq!(super::parse_osc7_pwd("file://host/bad%ZZpath"), None);
+    assert_eq!(super::parse_osc7_pwd("file://host/bad%0Aline"), None);
+}

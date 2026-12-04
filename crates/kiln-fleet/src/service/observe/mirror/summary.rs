@@ -218,6 +218,10 @@ fn project_wire_pane(
         foreground_cmd: sanitize_text(fg_name, MAX_LABEL_BYTES),
         parent_pane_id: sanitize_text(term.parent.as_deref(), MAX_LABEL_BYTES),
         osc7501_reported: term.reported,
+        backend: Some("hc".to_owned()),
+        listening_ports: None,
+        resume_program: None,
+        status_records_count: None,
     }
 }
 

@@ -135,6 +135,30 @@ pub struct WireHerdrPane {
         skip_serializing_if = "Option::is_none"
     )]
     pub osc7501_reported: Option<bool>,
+    /// Terminal multiplexer backend owning this pane (`"hc"`, `"herdr"`, or `"rex"`).
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub backend: Option<alloc::string::String>,
+    /// TCP listening ports inside this terminal (from Rex `com.superlogical.terminal.ports`, bounded to 16).
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub listening_ports: Option<alloc::vec::Vec<u16>>,
+    /// Redacted program name from OSC 7577 Program Resume (e.g. `"claude"`, `"nvim"`; never argv flags or env secrets).
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resume_program: Option<alloc::string::String>,
+    /// Total active OSC 7501 status records on this terminal (root + hierarchical child `id` tasks).
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status_records_count: Option<u16>,
 }
 
 /// Coarse lifecycle classification for an attempt on the wire.

@@ -293,6 +293,10 @@ pub fn herdr_pane_to_wire(
         foreground_cmd: pane.foreground_cmd.clone(),
         parent_pane_id: pane.parent_pane_id.clone(),
         osc7501_reported: pane.osc7501_reported,
+        backend: pane.backend.clone(),
+        listening_ports: pane.listening_ports.clone(),
+        resume_program: pane.resume_program.clone(),
+        status_records_count: pane.status_records_count,
     }
 }
 

@@ -489,6 +489,10 @@ pub fn decode_hc_pane_list(
             foreground_cmd: None,
             parent_pane_id: None,
             osc7501_reported: None,
+            backend: Some("hc".to_owned()),
+            listening_ports: None,
+            resume_program: None,
+            status_records_count: None,
         };
         sanitize_pane(&mut pane);
         pane.terminal_title = None;

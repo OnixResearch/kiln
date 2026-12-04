@@ -131,23 +131,42 @@ impl super::ScopedHcExec {
         pane_id: &str,
         history: u32,
     ) -> Result<crate::pane_hub::PaneAttachSpec, String> {
-        if self.backend != kiln_adapter_herdr::inventory::HerdrBackend::Hc {
-            return Err("live PTY streaming requires the Herdr Core (hc) backend".to_owned());
+        if !matches!(
+            self.backend,
+            kiln_adapter_herdr::inventory::HerdrBackend::Hc
+                | kiln_adapter_herdr::inventory::HerdrBackend::Rex
+        ) {
+            return Err(
+                "live PTY streaming requires the Herdr Core (hc) or Rex backend".to_owned(),
+            );
         }
         let machine = self
             .effective_machine(host)
             .map_err(|failure| failure.detail)?;
-        let addr = kiln_adapter_herdr::hc::hc_address(&machine, pane_id);
-        let bounded_history = history.min(crate::pane_hub::PANE_STREAM_MAX_HISTORY);
+        let args = match self.backend {
+            kiln_adapter_herdr::inventory::HerdrBackend::Hc => {
+                let addr = kiln_adapter_herdr::hc::hc_address(&machine, pane_id);
+                let bounded_history = history.min(crate::pane_hub::PANE_STREAM_MAX_HISTORY);
+                vec![
+                    "attach".to_owned(),
+                    "--observe".to_owned(),
+                    "--history".to_owned(),
+                    bounded_history.to_string(),
+                    addr,
+                ]
+            }
+            kiln_adapter_herdr::inventory::HerdrBackend::Rex => {
+                kiln_adapter_herdr::rex::rex_stream_args(&machine, pane_id)
+            }
+            kiln_adapter_herdr::inventory::HerdrBackend::Herdr => {
+                return Err(
+                    "live PTY streaming requires the Herdr Core (hc) or Rex backend".to_owned(),
+                );
+            }
+        };
         Ok(crate::pane_hub::PaneAttachSpec {
             executable: self.executable.clone(),
-            args: vec![
-                "attach".to_owned(),
-                "--observe".to_owned(),
-                "--history".to_owned(),
-                bounded_history.to_string(),
-                addr,
-            ],
+            args,
             env: self
                 .environment
                 .iter()

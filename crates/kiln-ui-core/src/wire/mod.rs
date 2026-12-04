@@ -21,10 +21,14 @@ use alloc::string::ToString;
 
 pub use self::mac::sha256_hex;
 pub use self::reader::{ProgramStatusStore, extract_osc7501_sequences, parse_osc7501_body};
-pub use self::session::{ProgramResumeAction, ProgramResumeReport};
+pub use self::session::{
+    OSC_7577_MAX_ARGV, OSC_7577_MAX_BYTES, OSC_7577_MAX_RECORDS, ParsedProgramResume,
+    ProgramResumeAction, ProgramResumeReport, ProgramResumeStore, extract_osc7577_sequences,
+    parse_osc7577_body,
+};
 pub use self::text::{
     base64_decode, base64_encode, is_valid_osc7501_id, is_valid_osc7501_segment,
-    is_valid_osc7577_token, sanitize_osc7501_segment, sanitize_single_line,
+    is_valid_osc7577_token, parse_osc7_pwd, sanitize_osc7501_segment, sanitize_single_line,
 };
 
 /// Hard maximum byte length of a single OSC 7501 sequence (`OSC` through `ST`).

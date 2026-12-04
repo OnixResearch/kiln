@@ -41,21 +41,37 @@ pub fn build_hc_attach_spec(
     pane_id: &str,
     history: u32,
 ) -> Result<PaneAttachSpec, String> {
-    if inventory.effective_backend() != kiln_adapter_herdr::HerdrBackend::Hc {
-        return Err("live PTY streaming requires the Herdr Core (hc) backend".to_owned());
+    let backend = inventory.effective_backend();
+    if !matches!(
+        backend,
+        kiln_adapter_herdr::HerdrBackend::Hc | kiln_adapter_herdr::HerdrBackend::Rex
+    ) {
+        return Err(
+            "live PTY streaming requires the Herdr Core (hc) or Rex backend".to_owned(),
+        );
     }
     let host = inventory
         .machine(machine)
         .ok_or_else(|| format!("host `{machine}` is not present in Herdr inventory"))?;
-    let addr = kiln_adapter_herdr::hc::hc_address(host, pane_id);
-    let bounded_history = history.min(PANE_STREAM_MAX_HISTORY);
-    let args = vec![
-        "attach".to_owned(),
-        "--observe".to_owned(),
-        "--history".to_owned(),
-        bounded_history.to_string(),
-        addr,
-    ];
+    let args = match backend {
+        kiln_adapter_herdr::HerdrBackend::Hc => {
+            let addr = kiln_adapter_herdr::hc::hc_address(host, pane_id);
+            let bounded_history = history.min(PANE_STREAM_MAX_HISTORY);
+            vec![
+                "attach".to_owned(),
+                "--observe".to_owned(),
+                "--history".to_owned(),
+                bounded_history.to_string(),
+                addr,
+            ]
+        }
+        kiln_adapter_herdr::HerdrBackend::Rex => kiln_adapter_herdr::rex::rex_stream_args(host, pane_id),
+        kiln_adapter_herdr::HerdrBackend::Herdr => {
+            return Err(
+                "live PTY streaming requires the Herdr Core (hc) or Rex backend".to_owned(),
+            );
+        }
+    };
     let env = inventory
         .environment
         .entries()
