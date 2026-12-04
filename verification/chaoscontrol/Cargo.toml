@@ -1,0 +1,39 @@
+[workspace]
+
+[package]
+name = "kiln-chaos-guest"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "ChaosControl deterministic simulation guest and multi-seed campaign runner for Kiln"
+
+[lib]
+name = "kiln_chaos_guest"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kiln-chaos-guest"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1.8.2"
+chaoscontrol-sdk = { git = "ssh://git@github.com/brittonr/chaoscontrol.git", rev = "cbfe67f441c8202076ee8644005ed1baf8fa3baa" }
+kiln-adapter-rex = { path = "../../crates/kiln-adapter-rex" }
+kiln-fleet-core = { path = "../../crates/kiln-fleet-core" }
+kiln-sim = { path = "../../crates/kiln-sim" }
+kiln-ui-core = { path = "../../crates/kiln-ui-core" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"

@@ -172,6 +172,7 @@ exclude = [
   "vendor/durable-authority-state",
   "vendor/differential-execution-harness",
   "vendor/host-control",
+  "verification/chaoscontrol",
 ]
 resolver = "3"
 
