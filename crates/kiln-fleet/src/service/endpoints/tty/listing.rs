@@ -77,6 +77,19 @@ fn bulk_etag_response(
 }
 
 impl crate::gateway::core::Service {
+    fn rex_wire_panes(&self, host: &str) -> Vec<kiln_fleet_core::wire_types::WireHerdrPane> {
+        let Some(rex) = self.rex_client() else {
+            return Vec::new();
+        };
+        if !rex.has_host(host) {
+            return Vec::new();
+        }
+        match rex.list_panes(host) {
+            Ok(panes) => panes.iter().map(crate::pane_hub::rex_pane_to_wire).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     // r[impl kiln.sdlc.herdr_windows]
     pub(in crate::gateway) fn herdr_windows(
         &self,
@@ -98,30 +111,62 @@ impl crate::gateway::core::Service {
             ));
         }
         let connection_id = super::parse_optional_connection_query(request.query.as_deref())?;
-        let (resolved, client) = self.window_host_for(host, connection_id.as_deref(), principal)?;
-        let (windows_json, rv) = if matches!(client, crate::hc_connections::ScopedHcClient::Shared(_))
-            && let Some((live_panes, observed_at_ms)) = self
-                .core_observations
-                .lock()
-                .ok()
-                .and_then(|obs| obs.live_panes(host, now_ms))
-        {
-            (
-                serde_json::json!(live_panes),
-                self.pane_cache.rv().max(observed_at_ms),
-            )
-        } else {
-            let cached = self
-                .pane_cache
-                .get_or_fetch_for(&resolved.connection_id, host, now_ms, || {
-                    client.list_panes(host)
-                })
-                .map_err(crate::gateway::core::diag::html::window_read_error)?;
-            (serde_json::json!(cached.windows), self.pane_cache.rv())
-        };
+        let is_shared_connection = connection_id
+            .as_deref()
+            .is_none_or(|id| id == kiln_fleet_core::wire_types::HC_CONNECTION_ALL_ID);
+        let (resolved_connection_id, mut windows, rv) =
+            match self.window_host_for(host, connection_id.as_deref(), principal) {
+                Ok((resolved, client)) => {
+                    if matches!(client, crate::hc_connections::ScopedHcClient::Shared(_))
+                        && let Some((live_panes, observed_at_ms)) = self
+                            .core_observations
+                            .lock()
+                            .ok()
+                            .and_then(|obs| obs.live_panes(host, now_ms))
+                    {
+                        (
+                            resolved.connection_id,
+                            live_panes,
+                            self.pane_cache.rv().max(observed_at_ms),
+                        )
+                    } else {
+                        let cached = self
+                            .pane_cache
+                            .get_or_fetch_for(&resolved.connection_id, host, now_ms, || {
+                                client.list_panes(host)
+                            })
+                            .map_err(crate::gateway::core::diag::html::window_read_error)?;
+                        let wire = cached
+                            .windows
+                            .iter()
+                            .map(crate::pane_hub::herdr_pane_to_wire)
+                            .collect();
+                        (resolved.connection_id, wire, self.pane_cache.rv())
+                    }
+                }
+                Err(herdr_err) => {
+                    if is_shared_connection
+                        && crate::config::machine_label(host)
+                        && self.config.machines().contains(host)
+                        && self.rex_client().is_some_and(|rex| rex.has_host(host))
+                    {
+                        (
+                            kiln_fleet_core::wire_types::HC_CONNECTION_ALL_ID.to_owned(),
+                            Vec::new(),
+                            self.pane_cache.rv(),
+                        )
+                    } else {
+                        return Err(herdr_err);
+                    }
+                }
+            };
+        if is_shared_connection {
+            windows.extend(self.rex_wire_panes(host));
+        }
+        let windows_json = serde_json::json!(windows);
         let payload = serde_json::json!({ "machine": host, "windows": windows_json });
         let etag_payload = serde_json::json!({
-            "connection": resolved.connection_id,
+            "connection": resolved_connection_id,
             "machine": host,
             "windows": windows_json,
         });
@@ -249,7 +294,23 @@ impl crate::gateway::core::Service {
         host: &str,
         now_ms: u64,
     ) -> kiln_fleet_core::wire_types::BulkWindowsHostDto {
+        let is_shared_connection =
+            resolved.connection_id == kiln_fleet_core::wire_types::HC_CONNECTION_ALL_ID;
+        let rex_panes = if is_shared_connection {
+            self.rex_wire_panes(host)
+        } else {
+            Vec::new()
+        };
         let Some(client) = resolved.client.as_ref() else {
+            if !rex_panes.is_empty() {
+                return kiln_fleet_core::wire_types::BulkWindowsHostDto {
+                    machine: host.to_owned(),
+                    windows: rex_panes,
+                    cached_at_ms: now_ms,
+                    stale: false,
+                    error: None,
+                };
+            }
             return kiln_fleet_core::wire_types::BulkWindowsHostDto {
                 machine: host.to_owned(),
                 windows: Vec::new(),
@@ -259,6 +320,15 @@ impl crate::gateway::core::Service {
             };
         };
         if !resolved.has_route_for_host(host, &self.config.machine) {
+            if !rex_panes.is_empty() {
+                return kiln_fleet_core::wire_types::BulkWindowsHostDto {
+                    machine: host.to_owned(),
+                    windows: rex_panes,
+                    cached_at_ms: now_ms,
+                    stale: false,
+                    error: None,
+                };
+            }
             return kiln_fleet_core::wire_types::BulkWindowsHostDto {
                 machine: host.to_owned(),
                 windows: Vec::new(),
@@ -268,12 +338,13 @@ impl crate::gateway::core::Service {
             };
         }
         if matches!(client, crate::hc_connections::ScopedHcClient::Shared(_))
-            && let Some((windows, observed_at_ms)) = self
+            && let Some((mut windows, observed_at_ms)) = self
                 .core_observations
                 .lock()
                 .ok()
                 .and_then(|obs| obs.live_panes(host, now_ms))
         {
+            windows.extend(rex_panes);
             return kiln_fleet_core::wire_types::BulkWindowsHostDto {
                 machine: host.to_owned(),
                 windows,
@@ -282,9 +353,19 @@ impl crate::gateway::core::Service {
                 error: None,
             };
         }
-        self.pane_cache
-            .get_or_fetch_bulk_for(&resolved.connection_id, host, now_ms, || {
-                client.list_panes(host)
-            })
+        let mut entry =
+            self.pane_cache
+                .get_or_fetch_bulk_for(&resolved.connection_id, host, now_ms, || {
+                    client.list_panes(host)
+                });
+        if !rex_panes.is_empty() {
+            entry.windows.extend(rex_panes);
+            if entry.stale {
+                entry.stale = false;
+                entry.error = None;
+                entry.cached_at_ms = now_ms;
+            }
+        }
+        entry
     }
 }

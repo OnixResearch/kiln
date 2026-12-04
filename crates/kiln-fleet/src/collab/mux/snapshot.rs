@@ -293,8 +293,54 @@ pub fn herdr_pane_to_wire(
         foreground_cmd: pane.foreground_cmd.clone(),
         parent_pane_id: pane.parent_pane_id.clone(),
         osc7501_reported: pane.osc7501_reported,
-        backend: pane.backend.clone(),
-        listening_ports: pane.listening_ports.clone(),
+        backend: None,
+        listening_ports: None,
+        resume_program: None,
+        status_records_count: None,
+    }
+}
+
+/// Convert an adapter [`kiln_adapter_rex::RexPane`] into the wire-safe
+/// [`kiln_fleet_core::wire_types::WireHerdrPane`] DTO, tagging `backend = "rex"`
+/// and carrying OSC 7501, redacted OSC 7577, OSC 7, listening ports, and foreground process telemetry.
+#[must_use]
+pub fn rex_pane_to_wire(
+    pane: &kiln_adapter_rex::RexPane,
+) -> kiln_fleet_core::wire_types::WireHerdrPane {
+    kiln_fleet_core::wire_types::WireHerdrPane {
+        pane_id: pane.block_id.clone(),
+        workspace_id: if pane.session_label.is_empty() {
+            pane.session_id.clone()
+        } else {
+            pane.session_label.clone()
+        },
+        tab_id: pane
+            .window_id
+            .clone()
+            .unwrap_or_else(|| pane.session_id.clone()),
+        agent_status: pane.status.map(|status| status.as_str().to_owned()),
+        agent: pane.app.clone(),
+        name: pane.label.clone(),
+        pane_label: pane.label.clone(),
+        cwd: pane.cwd.clone(),
+        foreground_cwd: pane.foreground_cwd.clone(),
+        focused: Some(pane.focused),
+        seen: None,
+        terminal_title_stripped: pane.title_stripped.clone(),
+        scroll: None,
+        revision: None,
+        terminal_id: Some(pane.block_id.clone()),
+        status_kind: pane.status_kind.clone(),
+        status_msg: pane.status_msg.clone(),
+        status_progress: pane.status_progress,
+        status_ms: pane.status_ms,
+        turn: None,
+        unseen_turns: None,
+        foreground_cmd: pane.foreground_cmd.clone(),
+        parent_pane_id: None,
+        osc7501_reported: Some(pane.osc7501_reported),
+        backend: Some("rex".to_owned()),
+        listening_ports: (!pane.listening_ports.is_empty()).then(|| pane.listening_ports.clone()),
         resume_program: pane.resume_program.clone(),
         status_records_count: pane.status_records_count,
     }

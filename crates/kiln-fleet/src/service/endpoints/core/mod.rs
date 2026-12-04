@@ -219,6 +219,7 @@ pub struct Service {
     pub(in crate::gateway) core_observations: std::sync::Mutex<HostObservations>,
     pub(in crate::gateway) controls: crate::controls::ControlStore,
     pub(in crate::gateway) herdr: std::sync::Mutex<Option<kiln_adapter_herdr::HerdrClient>>,
+    pub(in crate::gateway) rex: std::sync::Mutex<Option<kiln_adapter_rex::RexClient>>,
     pub(in crate::gateway) last_tick: std::sync::Mutex<Option<crate::controls::TickSummary>>,
     pub(in crate::gateway) watch_notifier:
         std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,

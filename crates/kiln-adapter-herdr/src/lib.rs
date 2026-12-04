@@ -13,7 +13,6 @@ pub mod client;
 pub mod hc;
 pub mod inventory;
 pub mod placement;
-pub mod rex;
 pub mod worktree;
 
 pub use client::{

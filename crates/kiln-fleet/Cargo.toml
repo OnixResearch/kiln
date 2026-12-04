@@ -35,6 +35,7 @@ iroh-metrics.workspace = true
 iroh-tickets.workspace = true
 kiln-adapter-herdr.workspace = true
 kiln-adapter-linear.workspace = true
+kiln-adapter-rex.workspace = true
 kiln-adapter-swarm = { path = "../kiln-adapter-swarm" }
 kiln-ci-core.workspace = true
 kiln-fleet-core.workspace = true

@@ -31,6 +31,7 @@ members = [
   "crates/kiln-adapter-swarm",
   "crates/kiln-adapter-zulip",
   "crates/kiln-adapter-herdr",
+  "crates/kiln-adapter-rex",
   "crates/kiln-fleet",
   "crates/kiln-adapter-cob",
   "crates/kiln-adapter-jj",
@@ -105,6 +106,7 @@ default-members = [
   "crates/kiln-adapter-swarm",
   "crates/kiln-adapter-zulip",
   "crates/kiln-adapter-herdr",
+  "crates/kiln-adapter-rex",
   "crates/kiln-fleet",
   "crates/kiln-adapter-cob",
   "crates/kiln-adapter-jj",
@@ -285,6 +287,7 @@ kiln-workspace-branchfs = { path = "crates/kiln-workspace-branchfs" }
 kiln-adapter-lattice = { path = "crates/kiln-adapter-lattice" }
 kiln-adapter-animus = { path = "crates/kiln-adapter-animus" }
 kiln-adapter-herdr = { path = "crates/kiln-adapter-herdr" }
+kiln-adapter-rex = { path = "crates/kiln-adapter-rex" }
 kiln-fleet = { path = "crates/kiln-fleet" }
 kiln-adapter-cairn = { path = "crates/kiln-adapter-cairn" }
 kiln-adapter-linear = { path = "crates/kiln-adapter-linear" }
@@ -343,6 +346,7 @@ default_scope = [
   "-p", "kiln-adapter-lattice",
   "-p", "kiln-adapter-linear",
   "-p", "kiln-adapter-zulip",
+  "-p", "kiln-adapter-rex",
   "-p", "kiln-fleet",
   "-p", "onix-kiln-cli",
   "-p", "kiln-web-service",

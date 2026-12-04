@@ -116,24 +116,15 @@ impl StaticHcConnection {
         &self,
         default_herdr: Option<&kiln_adapter_herdr::HerdrClient>,
     ) -> kiln_adapter_herdr::inventory::HerdrBackend {
-        let detected =
-            kiln_adapter_herdr::inventory::detect_backend_from_executable(&self.executable);
-        if detected == kiln_adapter_herdr::inventory::HerdrBackend::Rex {
-            return kiln_adapter_herdr::inventory::HerdrBackend::Rex;
-        }
         if self.socket_path.is_some()
-            || detected == kiln_adapter_herdr::inventory::HerdrBackend::Hc
+            || kiln_adapter_herdr::inventory::detect_backend_from_executable(&self.executable)
+                == kiln_adapter_herdr::inventory::HerdrBackend::Hc
             || default_herdr.is_some_and(|client| {
                 client.inventory().effective_backend()
                     == kiln_adapter_herdr::inventory::HerdrBackend::Hc
             })
         {
             kiln_adapter_herdr::inventory::HerdrBackend::Hc
-        } else if default_herdr.is_some_and(|client| {
-            client.inventory().effective_backend()
-                == kiln_adapter_herdr::inventory::HerdrBackend::Rex
-        }) {
-            kiln_adapter_herdr::inventory::HerdrBackend::Rex
         } else {
             kiln_adapter_herdr::inventory::HerdrBackend::Herdr
         }
@@ -190,7 +181,6 @@ pub(super) const fn backend_label(
     match backend {
         kiln_adapter_herdr::inventory::HerdrBackend::Hc => "hc",
         kiln_adapter_herdr::inventory::HerdrBackend::Herdr => "herdr",
-        kiln_adapter_herdr::inventory::HerdrBackend::Rex => "rex",
     }
 }
 

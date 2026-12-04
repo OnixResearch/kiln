@@ -356,14 +356,6 @@ pub struct HerdrPane {
     pub parent_pane_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub osc7501_reported: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub listening_ports: Option<Vec<u16>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_program: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status_records_count: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -487,10 +479,6 @@ impl HerdrClient {
                 let stdout = self.execute(machine, &arg_refs, Effect::Read, self.timeout())?;
                 decode_hc_agent_list(&stdout, machine)
             }
-            HerdrBackend::Rex => {
-                let panes = self.rex_panes(machine)?;
-                Ok(crate::rex::agents_from_rex_panes(&panes))
-            }
         }
     }
 
@@ -515,71 +503,6 @@ impl HerdrClient {
                 let stdout = self.execute(machine, &arg_refs, Effect::Read, self.timeout())?;
                 decode_hc_pane_list(&stdout, machine)
             }
-            HerdrBackend::Rex => self.rex_panes(machine),
-        }
-    }
-
-    fn rex_panes(&self, machine: &HerdrMachine) -> Result<Vec<HerdrPane>, HerdrFailure> {
-        let ls_args = crate::rex::rex_ls_sessions_args();
-        let ls_refs: Vec<&str> = ls_args.iter().map(String::as_str).collect();
-        let ls_stdout = self.execute(machine, &ls_refs, Effect::Read, self.timeout())?;
-        let sessions = crate::rex::decode_rex_sessions(&ls_stdout)?;
-        let mut panes = Vec::new();
-        let mut enriched_count = 0usize;
-        for session in &sessions {
-            let blk_args = crate::rex::rex_list_blocks_args(&session.session_id);
-            let blk_refs: Vec<&str> = blk_args.iter().map(String::as_str).collect();
-            let Ok(blk_stdout) = self.execute(machine, &blk_refs, Effect::Read, self.timeout())
-            else {
-                continue;
-            };
-            let Ok(blocks) = crate::rex::decode_rex_terminal_blocks(&blk_stdout) else {
-                continue;
-            };
-            for block in &blocks {
-                if panes.len() >= MAX_LISTED_PANES {
-                    return Ok(panes);
-                }
-                let mut pane = crate::rex::base_pane_from_rex_block(session, block);
-                if enriched_count < crate::rex::MAX_REX_ENRICHED_BLOCKS {
-                    self.rex_enrich_block(machine, &session.session_id, &mut pane);
-                    enriched_count += 1;
-                }
-                panes.push(pane);
-            }
-        }
-        Ok(panes)
-    }
-
-    fn rex_enrich_block(&self, machine: &HerdrMachine, session_id: &str, pane: &mut HerdrPane) {
-        let pane_id = pane.pane_id.clone();
-        let call = |method: &str| {
-            let args = crate::rex::rex_block_call_args(session_id, &pane_id, method);
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            self.execute(machine, &refs, Effect::Read, self.timeout())
-                .ok()
-        };
-        if let Some(out) = call("com.superlogical.terminal.program_status") {
-            crate::rex::enrich_pane_from_rex_program_status(pane, &out);
-        }
-        if let Some(out) = call("com.superlogical.terminal.process") {
-            crate::rex::enrich_pane_from_rex_process(pane, &out);
-        }
-        if let Some(out) = call("com.superlogical.terminal.ports") {
-            crate::rex::enrich_pane_from_rex_ports(pane, &out);
-        }
-        if let Some(out) = call("com.superlogical.terminal.program_resume_records") {
-            crate::rex::enrich_pane_from_rex_resume_records(pane, &out);
-        }
-        if pane.cwd.is_none()
-            && let Some(out) = call("com.superlogical.terminal.pwd")
-        {
-            crate::rex::enrich_pane_from_rex_pwd(pane, &out);
-        }
-        if pane.terminal_title_stripped.is_none()
-            && let Some(out) = call("com.superlogical.terminal.title")
-        {
-            crate::rex::enrich_pane_from_rex_title(pane, &out);
         }
     }
 
@@ -621,13 +544,6 @@ impl HerdrClient {
                 let read_refs: Vec<&str> = read_args.iter().map(String::as_str).collect();
                 let stdout = self.execute(machine, &read_refs, Effect::Read, self.timeout())?;
                 let capture = decode_hc_read(&stdout)?;
-                Ok((pane, capture))
-            }
-            HerdrBackend::Rex => {
-                let cap_args = crate::rex::rex_capture_args(&pane.pane_id, false);
-                let cap_refs: Vec<&str> = cap_args.iter().map(String::as_str).collect();
-                let stdout = self.execute(machine, &cap_refs, Effect::Read, self.timeout())?;
-                let capture = String::from_utf8_lossy(&stdout).into_owned();
                 Ok((pane, capture))
             }
         }
@@ -682,24 +598,6 @@ impl HerdrClient {
                 let capture = decode_hc_read(&stdout)?;
                 Ok((pane, size, capture))
             }
-            HerdrBackend::Rex => {
-                let size_args = [
-                    "block",
-                    "call",
-                    "-b",
-                    pane.pane_id.as_str(),
-                    "com.superlogical.terminal.size",
-                ];
-                let size = self
-                    .execute(machine, &size_args, Effect::Read, self.timeout())
-                    .ok()
-                    .and_then(|out| crate::rex::decode_rex_pane_size(&out));
-                let cap_args = crate::rex::rex_capture_args(&pane.pane_id, true);
-                let cap_refs: Vec<&str> = cap_args.iter().map(String::as_str).collect();
-                let stdout = self.execute(machine, &cap_refs, Effect::Read, self.timeout())?;
-                let capture = String::from_utf8_lossy(&stdout).into_owned();
-                Ok((pane, size, capture))
-            }
         }
     }
 
@@ -738,30 +636,21 @@ impl HerdrClient {
         pane_id: &str,
         text: &str,
     ) -> Result<(), HerdrFailure> {
-        let backend = self.inventory.effective_backend();
-        if !matches!(backend, HerdrBackend::Hc | HerdrBackend::Rex) {
+        if self.inventory.effective_backend() != HerdrBackend::Hc {
             return Err(HerdrFailure::rejected(
-                "interactive window send requires the hc or rex backend",
+                "interactive window send requires the hc backend",
             ));
         }
         validate_window_text(text)?;
         let (machine, pane) = self.observed_pane_handle(machine, pane_id)?;
-        let args = match backend {
-            HerdrBackend::Hc => hc_send_args(machine, &pane.pane_id, text),
-            HerdrBackend::Rex => crate::rex::rex_send_args(&pane.pane_id, text),
-            HerdrBackend::Herdr => {
-                return Err(HerdrFailure::rejected(
-                    "interactive window send requires the hc or rex backend",
-                ));
-            }
-        };
+        let args = hc_send_args(machine, &pane.pane_id, text);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
         Ok(())
     }
 
-    /// Verify `pane_id` is currently observed in the host's live `hc`/`rex` inventory
-    /// and send validated key tokens to it.
+    /// Verify `pane_id` is currently observed in the host's live `hc` inventory
+    /// and send validated key tokens to it via `hc keys <addr> <keys...>`.
     ///
     /// # Errors
     /// Returns `FailureClass::Rejected` on legacy `herdr` backends, invalid
@@ -772,51 +661,33 @@ impl HerdrClient {
         pane_id: &str,
         keys: &[String],
     ) -> Result<(), HerdrFailure> {
-        let backend = self.inventory.effective_backend();
-        if !matches!(backend, HerdrBackend::Hc | HerdrBackend::Rex) {
+        if self.inventory.effective_backend() != HerdrBackend::Hc {
             return Err(HerdrFailure::rejected(
-                "interactive window keys require the hc or rex backend",
+                "interactive window keys require the hc backend",
             ));
         }
         validate_window_keys(keys)?;
         let (machine, pane) = self.observed_pane_handle(machine, pane_id)?;
-        let args = match backend {
-            HerdrBackend::Hc => hc_keys_args(machine, &pane.pane_id, keys),
-            HerdrBackend::Rex => crate::rex::rex_send_keys_args(&pane.pane_id, keys),
-            HerdrBackend::Herdr => {
-                return Err(HerdrFailure::rejected(
-                    "interactive window keys require the hc or rex backend",
-                ));
-            }
-        };
+        let args = hc_keys_args(machine, &pane.pane_id, keys);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
         Ok(())
     }
 
-    /// Verify `pane_id` is currently observed in the host's live `hc`/`rex` inventory
-    /// and send an interrupt signal.
+    /// Verify `pane_id` is currently observed in the host's live `hc` inventory
+    /// and send an interrupt signal via `hc interrupt <addr>`.
     ///
     /// # Errors
     /// Returns `FailureClass::Rejected` on legacy `herdr` backends, invalid
     /// machine/pane IDs, or unobserved panes. Provider failures propagate.
     pub fn interrupt_window(&self, machine: &str, pane_id: &str) -> Result<(), HerdrFailure> {
-        let backend = self.inventory.effective_backend();
-        if !matches!(backend, HerdrBackend::Hc | HerdrBackend::Rex) {
+        if self.inventory.effective_backend() != HerdrBackend::Hc {
             return Err(HerdrFailure::rejected(
-                "interactive window interrupt requires the hc or rex backend",
+                "interactive window interrupt requires the hc backend",
             ));
         }
         let (machine, pane) = self.observed_pane_handle(machine, pane_id)?;
-        let args = match backend {
-            HerdrBackend::Hc => hc_interrupt_args(machine, &pane.pane_id),
-            HerdrBackend::Rex => crate::rex::rex_interrupt_args(&pane.pane_id),
-            HerdrBackend::Herdr => {
-                return Err(HerdrFailure::rejected(
-                    "interactive window interrupt requires the hc or rex backend",
-                ));
-            }
-        };
+        let args = hc_interrupt_args(machine, &pane.pane_id);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
         Ok(())
@@ -908,12 +779,9 @@ impl HerdrClient {
         attempt: &ContentId,
     ) -> Result<CreatedWorktree, HerdrFailure> {
         let machine = self.machine(machine)?;
-        if matches!(
-            self.inventory.effective_backend(),
-            HerdrBackend::Hc | HerdrBackend::Rex
-        ) {
+        if self.inventory.effective_backend() == HerdrBackend::Hc {
             return Err(HerdrFailure::rejected(
-                "hc and rex backends do not support herdr worktree operations",
+                "hc backend does not support herdr worktree operations",
             ));
         }
         let checkout = machine.checkout(repository).ok_or_else(|| {
@@ -985,12 +853,9 @@ impl HerdrClient {
         repository: &str,
     ) -> Result<Vec<WorktreeEntry>, HerdrFailure> {
         let machine = self.machine(machine)?;
-        if matches!(
-            self.inventory.effective_backend(),
-            HerdrBackend::Hc | HerdrBackend::Rex
-        ) {
+        if self.inventory.effective_backend() == HerdrBackend::Hc {
             return Err(HerdrFailure::rejected(
-                "hc and rex backends do not support herdr worktree operations",
+                "hc backend does not support herdr worktree operations",
             ));
         }
         let checkout = machine.checkout(repository).ok_or_else(|| {
@@ -1304,30 +1169,6 @@ impl HerdrClient {
                     Err(failure) => Err(failure),
                 }
             }
-            HerdrBackend::Rex => {
-                let cwd = if absolute_path(pane) {
-                    pane
-                } else if handle(pane) {
-                    let trimmed = machine.worktree_root.trim_end_matches('/');
-                    if trimmed.is_empty() { "/" } else { trimmed }
-                } else {
-                    return Err(HerdrFailure::rejected("pane id is invalid"));
-                };
-                let args = crate::rex::rex_run_args(cwd, name, kind, &configured.args, None)?;
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let stdout = self.execute(machine, &arg_refs, Effect::Mutation, deadline)?;
-                let (block_id, session_id) = crate::rex::decode_rex_run_output(&stdout)?;
-                Ok(StartedAgent {
-                    agent: HerdrAgent {
-                        name: Some(name.to_owned()),
-                        kind: Some(kind.as_str().to_owned()),
-                        status: AgentStatus::Working,
-                        pane_id: block_id,
-                        workspace_id: session_id.unwrap_or_else(|| "rex".to_owned()),
-                    },
-                    replayed: false,
-                })
-            }
         }
     }
 
@@ -1364,10 +1205,9 @@ impl HerdrClient {
         if !kiln_agent_name(name) {
             return Err(HerdrFailure::rejected("agent name is invalid"));
         }
-        let backend = self.inventory.effective_backend();
-        if !matches!(backend, HerdrBackend::Hc | HerdrBackend::Rex) {
+        if self.inventory.effective_backend() != HerdrBackend::Hc {
             return Err(HerdrFailure::rejected(
-                "hermetic dev-shell launch wrapping requires the hc or rex backend",
+                "hermetic dev-shell launch wrapping requires the hc backend",
             ));
         }
         let cwd = if absolute_path(pane) {
@@ -1382,22 +1222,6 @@ impl HerdrClient {
             .inventory
             .start_timeout_ms
             .saturating_add(self.inventory.timeout_ms);
-        if backend == HerdrBackend::Rex {
-            let args = crate::rex::rex_run_args(cwd, name, kind, &configured.args, Some(cfg))?;
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let stdout = self.execute(machine, &arg_refs, Effect::Mutation, deadline)?;
-            let (block_id, session_id) = crate::rex::decode_rex_run_output(&stdout)?;
-            return Ok(StartedAgent {
-                agent: HerdrAgent {
-                    name: Some(name.to_owned()),
-                    kind: Some(kind.as_str().to_owned()),
-                    status: AgentStatus::Working,
-                    pane_id: block_id,
-                    workspace_id: session_id.unwrap_or_else(|| "rex".to_owned()),
-                },
-                replayed: false,
-            });
-        }
         let args =
             hc_run_args_with_dev_shell(machine, cwd, name, kind, &configured.args, Some(cfg))?;
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1520,16 +1344,6 @@ impl HerdrClient {
                 let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
                 Ok(())
             }
-            HerdrBackend::Rex => {
-                let args = crate::rex::rex_send_args(agent, text);
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
-                let enter = crate::rex::rex_send_keys_args(agent, &["enter".to_owned()]);
-                let enter_refs: Vec<&str> = enter.iter().map(String::as_str).collect();
-                let _stdout =
-                    self.execute(machine, &enter_refs, Effect::Mutation, self.timeout())?;
-                Ok(())
-            }
         }
     }
 
@@ -1568,19 +1382,6 @@ impl HerdrClient {
                     Err(failure) => Err(failure),
                 }
             }
-            HerdrBackend::Rex => {
-                let panes = self.rex_panes(machine)?;
-                match panes.into_iter().find(|p| {
-                    p.pane_id == agent
-                        || p.name.as_deref() == Some(agent)
-                        || p.pane_label.as_deref() == Some(agent)
-                }) {
-                    Some(found) => Ok(AgentObservation::Status(
-                        found.agent_status.unwrap_or(AgentStatus::Unknown),
-                    )),
-                    None => Ok(AgentObservation::Gone),
-                }
-            }
         }
     }
 
@@ -1617,12 +1418,6 @@ impl HerdrClient {
                 let stdout = self.execute(machine, &arg_refs, Effect::Read, self.timeout())?;
                 decode_hc_read(&stdout)
             }
-            HerdrBackend::Rex => {
-                let args = crate::rex::rex_capture_args(agent, false);
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let stdout = self.execute(machine, &arg_refs, Effect::Read, self.timeout())?;
-                Ok(String::from_utf8_lossy(&stdout).into_owned())
-            }
         }
     }
 
@@ -1646,17 +1441,11 @@ impl HerdrClient {
                 let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
                 Ok(())
             }
-            HerdrBackend::Rex => {
-                let args = crate::rex::rex_interrupt_args(agent);
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
-                Ok(())
-            }
         }
     }
 
-    /// Stop one live agent (maps to `hc kill <addr>` under `Hc`, `rex block close`
-    /// under `Rex`, or closing the agent's workspace under legacy `Herdr`).
+    /// Stop one live agent (maps to `hc kill <addr>` under `Hc`, or closing
+    /// the agent's workspace under legacy `Herdr`).
     ///
     /// # Errors
     /// Returns a classified failure when the machine or agent is invalid or
@@ -1677,16 +1466,10 @@ impl HerdrClient {
                 let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
                 Ok(())
             }
-            HerdrBackend::Rex => {
-                let args = crate::rex::rex_close_block_args(agent);
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
-                Ok(())
-            }
         }
     }
 
-    /// Close one workspace and its panes (`hc kill` under `Hc`, `rex block close` under `Rex`).
+    /// Close one workspace and its panes (maps to `hc kill <addr>` under `Hc`).
     ///
     /// # Errors
     /// Returns a classified failure; a closed workspace is `rejected` with
@@ -1704,12 +1487,6 @@ impl HerdrClient {
             }
             HerdrBackend::Hc => {
                 let args = hc_kill_args(machine, workspace);
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
-                Ok(())
-            }
-            HerdrBackend::Rex => {
-                let args = crate::rex::rex_close_block_args(workspace);
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let _stdout = self.execute(machine, &arg_refs, Effect::Mutation, self.timeout())?;
                 Ok(())
@@ -1913,10 +1690,6 @@ pub(crate) fn build_argv(
             ],
         },
         HerdrBackend::Hc => Vec::with_capacity(args.len()),
-        HerdrBackend::Rex => crate::rex::rex_global_args(machine)
-            .into_iter()
-            .map(OsString::from)
-            .collect(),
     };
     full.extend(args.iter().map(OsString::from));
     full
@@ -1963,7 +1736,7 @@ fn classify_output(
         }
         _ => match backend {
             HerdrBackend::Herdr => classify_exit(output, effect, remote),
-            HerdrBackend::Hc | HerdrBackend::Rex => classify_hc_exit(output, effect, remote),
+            HerdrBackend::Hc => classify_hc_exit(output, effect, remote),
         },
     }
 }
@@ -2171,13 +1944,7 @@ pub fn pane_handle(value: &str) -> bool {
                 && pane.bytes().all(|byte| byte.is_ascii_alphanumeric())
         });
     let is_hc = value.bytes().all(|byte| byte.is_ascii_alphanumeric());
-    let is_rex = value.strip_prefix("block:").is_some_and(|rest| {
-        !rest.is_empty()
-            && rest
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    });
-    is_legacy || is_hc || is_rex
+    is_legacy || is_hc
 }
 
 pub(crate) fn branch_name(value: &str) -> bool {
@@ -2246,12 +2013,6 @@ pub(crate) fn sanitize_pane(pane: &mut HerdrPane) {
         sanitize_optional_pane_text(pane.foreground_cmd.take(), MAX_PANE_LABEL_BYTES);
     pane.parent_pane_id =
         sanitize_optional_pane_text(pane.parent_pane_id.take(), MAX_PANE_LABEL_BYTES);
-    pane.backend = sanitize_optional_pane_text(pane.backend.take(), MAX_PANE_LABEL_BYTES);
-    pane.resume_program =
-        sanitize_optional_pane_text(pane.resume_program.take(), MAX_PANE_LABEL_BYTES);
-    if let Some(ports) = pane.listening_ports.as_mut() {
-        ports.truncate(crate::rex::MAX_REX_PORTS);
-    }
 }
 
 /// Strip Unicode control characters and bound UTF-8 byte length cleanly.
@@ -2571,15 +2332,7 @@ mod tests {
 
     #[test]
     fn pane_handle_accepts_legacy_and_hc_addresses_and_rejects_unsafe_inputs() {
-        for valid in [
-            "w1:p1",
-            "w12:pA",
-            "t2p",
-            "t1x",
-            "t5",
-            "abc123",
-            "block:01234567-89ab-cdef-0123-456789abcde1",
-        ] {
+        for valid in ["w1:p1", "w12:pA", "t2p", "t1x", "t5", "abc123"] {
             assert!(pane_handle(valid), "{valid:?} must be accepted");
         }
         let oversized = "t".repeat(MAX_HANDLE_BYTES + 1);

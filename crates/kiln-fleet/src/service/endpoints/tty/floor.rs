@@ -13,7 +13,7 @@ impl crate::gateway::core::Service {
                 "host is not configured for Herdr windows",
             ));
         }
-        if !kiln_adapter_herdr::client::pane_handle(pane_id) {
+        if kiln_fleet_core::wire_types::PaneHandle::parse(pane_id).is_err() {
             return Err(crate::gateway::core::err_reply(
                 400,
                 "fleet_herdr_window_invalid",

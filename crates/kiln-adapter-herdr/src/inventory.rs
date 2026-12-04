@@ -167,16 +167,13 @@ pub enum HerdrBackend {
     Herdr,
     /// Herdr Core `hc` CLI (`hc ls --json`, `hc get`, `hc read`, `hc run`, etc.).
     Hc,
-    /// Rex (by Superlogical) CLI (`rex ls --json`, `rex block call`, `rex capture`, `rex send`, etc.).
-    Rex,
 }
 
 /// Auto-detect the CLI backend from an executable path's basename.
 ///
 /// Basenames equal to `hc` or `herdr-core`, or containing `-hc` (such as
-/// `kiln-fleet-hc`), select [`HerdrBackend::Hc`]; basenames equal to `rex` or
-/// ending with `-rex` / `rex-cli` select [`HerdrBackend::Rex`]; all others
-/// default to [`HerdrBackend::Herdr`].
+/// `kiln-fleet-hc`), select [`HerdrBackend::Hc`]; all others default to
+/// [`HerdrBackend::Herdr`].
 #[must_use]
 pub fn detect_backend_from_executable(executable: &Path) -> HerdrBackend {
     let Some(name) = executable.file_name().and_then(std::ffi::OsStr::to_str) else {
@@ -184,8 +181,6 @@ pub fn detect_backend_from_executable(executable: &Path) -> HerdrBackend {
     };
     if name == "hc" || name == "herdr-core" || name.contains("-hc") {
         HerdrBackend::Hc
-    } else if name == "rex" || name == "rex-cli" || name.ends_with("-rex") {
-        HerdrBackend::Rex
     } else {
         HerdrBackend::Herdr
     }
@@ -273,9 +268,7 @@ impl HerdrInventory {
         }
         let session_valid = match self.effective_backend() {
             HerdrBackend::Herdr => session_name(&self.session),
-            HerdrBackend::Hc | HerdrBackend::Rex => {
-                self.session.is_empty() || session_name(&self.session)
-            }
+            HerdrBackend::Hc => self.session.is_empty() || session_name(&self.session),
         };
         if !session_valid {
             return Err("herdr session name is invalid".to_owned());
@@ -624,9 +617,6 @@ mod tests {
             ("/run/current-system/sw/bin/herdr-core", HerdrBackend::Hc),
             ("/run/current-system/sw/bin/kiln-fleet-hc", HerdrBackend::Hc),
             ("/usr/local/bin/my-hc-wrapper", HerdrBackend::Hc),
-            ("/run/current-system/sw/bin/rex", HerdrBackend::Rex),
-            ("/usr/local/bin/rex-cli", HerdrBackend::Rex),
-            ("/usr/local/bin/kiln-rex", HerdrBackend::Rex),
             ("/run/current-system/sw/bin/herdr", HerdrBackend::Herdr),
             ("/usr/bin/window-herdr", HerdrBackend::Herdr),
             ("/bin/hctool", HerdrBackend::Herdr),

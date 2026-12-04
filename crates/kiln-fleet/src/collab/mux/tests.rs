@@ -27,10 +27,6 @@ fn sample_pane(id: &str) -> kiln_adapter_herdr::HerdrPane {
         foreground_cmd: None,
         parent_pane_id: None,
         osc7501_reported: None,
-        backend: Some("hc".to_owned()),
-        listening_ports: None,
-        resume_program: None,
-        status_records_count: None,
     }
 }
 
@@ -246,4 +242,43 @@ async fn verify_broker_connection_isolation() -> Result<(), String> {
     drop(sub_alice);
     assert_eq!(broker.active_stream_count(), 0);
     Ok(())
+}
+
+#[test]
+fn rex_pane_to_wire_preserves_rex_backend_and_open_protocol_telemetry() {
+    let rex_pane = kiln_adapter_rex::RexPane {
+        block_id: "block:01234567-89ab-cdef-0123-456789abcde1".to_owned(),
+        session_id: "sess-1".to_owned(),
+        session_label: "kiln-dev".to_owned(),
+        window_id: Some("win-1".to_owned()),
+        label: Some("agent-1".to_owned()),
+        focused: true,
+        status: Some(kiln_adapter_rex::RexProgramState::Blocked),
+        status_kind: Some("permission".to_owned()),
+        status_msg: Some("Approve deploy?".to_owned()),
+        status_progress: Some(72),
+        status_ms: Some(1_733_000_000_000),
+        status_records_count: Some(2),
+        osc7501_reported: true,
+        app: Some("claude".to_owned()),
+        title_stripped: Some("Claude Code".to_owned()),
+        cwd: Some("/home/brittonr/git/kiln".to_owned()),
+        foreground_cwd: Some("/home/brittonr/git/kiln".to_owned()),
+        foreground_cmd: Some("claude".to_owned()),
+        listening_ports: vec![3000, 8095],
+        resume_program: Some("claude".to_owned()),
+    };
+    let wire = super::rex_pane_to_wire(&rex_pane);
+    assert_eq!(wire.backend.as_deref(), Some("rex"));
+    assert_eq!(
+        wire.pane_id,
+        "block:01234567-89ab-cdef-0123-456789abcde1"
+    );
+    assert_eq!(wire.agent_status.as_deref(), Some("blocked"));
+    assert_eq!(wire.status_kind.as_deref(), Some("permission"));
+    assert_eq!(wire.status_progress, Some(72));
+    assert_eq!(wire.listening_ports.as_deref(), Some(&[3000_u16, 8095][..]));
+    assert_eq!(wire.resume_program.as_deref(), Some("claude"));
+    assert_eq!(wire.status_records_count, Some(2));
+    assert_eq!(wire.osc7501_reported, Some(true));
 }

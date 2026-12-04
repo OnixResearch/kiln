@@ -68,6 +68,7 @@ impl crate::gateway::core::Service {
             ),
             controls,
             herdr: std::sync::Mutex::new(None),
+            rex: std::sync::Mutex::new(None),
             last_tick: std::sync::Mutex::new(None),
             watch_notifier: std::sync::Arc::new((
                 std::sync::Mutex::new(0),
@@ -142,6 +143,17 @@ impl crate::gateway::core::Service {
 
     pub(crate) fn herdr_client(&self) -> Option<kiln_adapter_herdr::HerdrClient> {
         self.herdr.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    /// Attach an independent live `RexClient` (by Superlogical) running side-by-side with Herdr.
+    pub fn set_rex(&self, client: kiln_adapter_rex::RexClient) {
+        if let Ok(mut guard) = self.rex.lock() {
+            *guard = Some(client);
+        }
+    }
+
+    pub(crate) fn rex_client(&self) -> Option<kiln_adapter_rex::RexClient> {
+        self.rex.lock().ok().and_then(|guard| guard.clone())
     }
 
     #[must_use]

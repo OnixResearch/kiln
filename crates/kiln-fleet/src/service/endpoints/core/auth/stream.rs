@@ -67,7 +67,7 @@ impl crate::gateway::core::Service {
                 "host is not configured for Herdr windows",
             ));
         }
-        if !kiln_adapter_herdr::client::pane_handle(pane_id) {
+        if kiln_fleet_core::wire_types::PaneHandle::parse(pane_id).is_err() {
             return Err(crate::gateway::core::err_reply(
                 400,
                 "fleet_herdr_window_invalid",
@@ -76,11 +76,35 @@ impl crate::gateway::core::Service {
         }
         let (history, connection_id) =
             crate::gateway::tty::parse_pane_stream_query(request.query.as_deref())?;
+        let display = principal.display_name();
+        if kiln_adapter_rex::is_rex_block_id(pane_id) {
+            if let Ok(mut registry) = self.pane_leases.lock() {
+                let _state = registry.record_observer(host, pane_id, &display, now_ms);
+            }
+            let attach_spec = match self.rex_client() {
+                Some(rex) => rex.build_stream_spec(host, pane_id).map(|spec| {
+                    crate::pane_hub::PaneAttachSpec {
+                        executable: spec.executable,
+                        args: spec.args,
+                        env: spec.env,
+                    }
+                }),
+                None => Err("Rex is not attached on this coordinator".to_owned()),
+            };
+            return Ok(crate::gateway::core::AuthorizedPaneStream {
+                connection_id: connection_id.unwrap_or_else(|| {
+                    kiln_fleet_core::wire_types::HC_CONNECTION_ALL_ID.to_owned()
+                }),
+                principal: display,
+                machine: host.to_owned(),
+                pane_id: pane_id.to_owned(),
+                attach_spec,
+            });
+        }
         let resolved = self
             .hc_connections
             .resolve_for(connection_id.as_deref(), &principal, self.herdr_client())
             .map_err(crate::gateway::core::diag::mappers::hc_connection_error_response)?;
-        let display = principal.display_name();
         if let Ok(mut registry) = self.pane_leases.lock() {
             let _state = registry.record_observer(host, pane_id, &display, now_ms);
         }

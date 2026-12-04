@@ -1,0 +1,17 @@
+[package]
+name = "kiln-adapter-rex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Standalone Rex (by Superlogical) terminal multiplexer adapter for Kiln Factory"
+
+[dependencies]
+bounded-exec.workspace = true
+kiln-ui-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

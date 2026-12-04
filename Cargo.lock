@@ -3840,6 +3840,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-adapter-rex"
+version = "0.1.0"
+dependencies = [
+ "bounded-exec",
+ "kiln-ui-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kiln-adapter-slurm"
 version = "0.1.0"
 dependencies = [
@@ -4090,6 +4100,7 @@ dependencies = [
  "kiln-adapter-basalt",
  "kiln-adapter-herdr",
  "kiln-adapter-linear",
+ "kiln-adapter-rex",
  "kiln-adapter-swarm",
  "kiln-ci-core",
  "kiln-fleet-core",

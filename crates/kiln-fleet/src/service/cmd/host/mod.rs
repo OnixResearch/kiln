@@ -72,6 +72,25 @@ fn load_config(
     Ok(config)
 }
 
+fn collect_rex_environment() -> Vec<(String, String)> {
+    const KEYS: [&str; 7] = [
+        "HOME",
+        "PATH",
+        "USER",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "REX_SERVER",
+        "REX_HOST",
+    ];
+    let mut env = Vec::with_capacity(KEYS.len());
+    for key in KEYS {
+        if let Some(val) = crate::runtime::env_var_os(key).and_then(|v| v.into_string().ok()) {
+            env.push((key.to_owned(), val));
+        }
+    }
+    env
+}
+
 fn serve_with_console_url(
     path: &std::path::Path,
     cli_console_url: Option<&str>,
@@ -82,6 +101,18 @@ fn serve_with_console_url(
     let has_wal = super::args::resolve_wal_mode(config.wal_mode, is_wal_allowed);
     let addresses = config.listen_addresses()?;
     let service = std::sync::Arc::new(crate::api::Service::new_with_wal(config, has_wal)?);
+    if let Some(rex) =
+        kiln_adapter_rex::RexClient::discover_local(&service.config.machine, collect_rex_environment())
+    {
+        crate::log::info(
+            "service.rex_attached",
+            serde_json::json!({
+                "machine": service.config.machine,
+                "executable": rex.config().executable.display().to_string(),
+            }),
+        );
+        service.set_rex(rex);
+    }
 
     let legacy_listeners = if is_async {
         None
