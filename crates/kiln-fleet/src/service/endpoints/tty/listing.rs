@@ -99,23 +99,33 @@ impl crate::gateway::core::Service {
         }
         let connection_id = super::parse_optional_connection_query(request.query.as_deref())?;
         let (resolved, client) = self.window_host_for(host, connection_id.as_deref(), principal)?;
-        let cached = self
-            .pane_cache
-            .get_or_fetch_for(&resolved.connection_id, host, now_ms, || {
-                client.list_panes(host)
-            })
-            .map_err(crate::gateway::core::diag::html::window_read_error)?;
-        let payload = serde_json::json!({ "machine": host, "windows": cached.windows });
+        let (windows_json, rv) = if matches!(client, crate::hc_connections::ScopedHcClient::Shared(_))
+            && let Some((live_panes, observed_at_ms)) = self
+                .core_observations
+                .lock()
+                .ok()
+                .and_then(|obs| obs.live_panes(host, now_ms))
+        {
+            (
+                serde_json::json!(live_panes),
+                self.pane_cache.rv().max(observed_at_ms),
+            )
+        } else {
+            let cached = self
+                .pane_cache
+                .get_or_fetch_for(&resolved.connection_id, host, now_ms, || {
+                    client.list_panes(host)
+                })
+                .map_err(crate::gateway::core::diag::html::window_read_error)?;
+            (serde_json::json!(cached.windows), self.pane_cache.rv())
+        };
+        let payload = serde_json::json!({ "machine": host, "windows": windows_json });
         let etag_payload = serde_json::json!({
             "connection": resolved.connection_id,
             "machine": host,
-            "windows": cached.windows,
+            "windows": windows_json,
         });
-        let etag = crate::gateway::core::diag::compute_json_etag(
-            "win",
-            self.pane_cache.rv(),
-            &etag_payload,
-        );
+        let etag = crate::gateway::core::diag::compute_json_etag("win", rv, &etag_payload);
         if request.matches_etag(&etag) {
             return Ok(crate::http::Response::not_modified(etag));
         }
@@ -255,6 +265,21 @@ impl crate::gateway::core::Service {
                 cached_at_ms: 0,
                 stale: true,
                 error: Some("no Herdr route is configured for this host".to_owned()),
+            };
+        }
+        if matches!(client, crate::hc_connections::ScopedHcClient::Shared(_))
+            && let Some((windows, observed_at_ms)) = self
+                .core_observations
+                .lock()
+                .ok()
+                .and_then(|obs| obs.live_panes(host, now_ms))
+        {
+            return kiln_fleet_core::wire_types::BulkWindowsHostDto {
+                machine: host.to_owned(),
+                windows,
+                cached_at_ms: observed_at_ms,
+                stale: false,
+                error: None,
             };
         }
         self.pane_cache

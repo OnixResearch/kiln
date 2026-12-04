@@ -13,11 +13,11 @@ fn assert_redirect_response(
     assert_eq!(response.status, 303, "{path}");
     assert_eq!(
         response.location.as_deref(),
-        Some("https://britton-desktop.bison-tailor.ts.net:9443/?page=fleet"),
+        Some("https://britton-desktop.bison-tailor.ts.net:9443/cockpit/"),
         "{path}"
     );
     let html = response.html.as_deref().unwrap_or_default();
-    assert!(html.contains("https://britton-desktop.bison-tailor.ts.net:9443/?page=fleet"));
+    assert!(html.contains("https://britton-desktop.bison-tailor.ts.net:9443/cockpit/"));
     assert!(!html.contains("<script"));
     assert!(!html.contains("prompt("));
     assert!(!html.contains("alert("));
@@ -28,7 +28,7 @@ fn assert_redirect_response(
     assert!(wire_text.starts_with("HTTP/1.1 303 See Other\r\n"));
     assert!(
         wire_text
-            .contains("Location: https://britton-desktop.bison-tailor.ts.net:9443/?page=fleet\r\n")
+            .contains("Location: https://britton-desktop.bison-tailor.ts.net:9443/cockpit/\r\n")
     );
     Ok(())
 }
@@ -79,7 +79,7 @@ fn serves_the_unified_console_pointer_only_to_authenticated_peers()
     assert!(page.location.is_none());
     let document = page.html.as_deref().unwrap_or_default();
     assert!(document.contains("Factory Control Plane"));
-    assert!(document.contains("/?page=fleet"));
+    assert!(document.contains("/cockpit/"));
     assert!(document.contains("console_url"));
     assert!(!document.contains("<script"));
     assert!(!document.contains("prompt("));

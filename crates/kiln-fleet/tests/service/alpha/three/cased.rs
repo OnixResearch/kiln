@@ -146,7 +146,7 @@ fn attempts_and_metrics_expose_session_observation_age() -> crate::support::harn
     assert_eq!(ui_response.status, 200);
     let ui_html = ui_response.html.as_deref().unwrap_or_default();
     assert!(ui_html.contains("Factory Control Plane"));
-    assert!(ui_html.contains("/?page=fleet"));
+    assert!(ui_html.contains("/cockpit/"));
     assert!(!ui_html.contains("<script"));
     Ok(())
 }

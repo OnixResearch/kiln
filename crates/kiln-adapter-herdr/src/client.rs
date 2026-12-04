@@ -338,6 +338,24 @@ pub struct HerdrPane {
     pub revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_msg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen_turns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub osc7501_reported: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1988,6 +2006,13 @@ pub(crate) fn sanitize_pane(pane: &mut HerdrPane) {
     pane.terminal_title_stripped =
         sanitize_optional_pane_text(pane.terminal_title_stripped.take(), MAX_PANE_TITLE_BYTES);
     pane.terminal_id = sanitize_optional_pane_text(pane.terminal_id.take(), MAX_PANE_LABEL_BYTES);
+    pane.status_kind = sanitize_optional_pane_text(pane.status_kind.take(), MAX_PANE_LABEL_BYTES);
+    pane.status_msg = sanitize_optional_pane_text(pane.status_msg.take(), MAX_PANE_TITLE_BYTES);
+    pane.status_progress = pane.status_progress.map(|pct| pct.min(100));
+    pane.foreground_cmd =
+        sanitize_optional_pane_text(pane.foreground_cmd.take(), MAX_PANE_LABEL_BYTES);
+    pane.parent_pane_id =
+        sanitize_optional_pane_text(pane.parent_pane_id.take(), MAX_PANE_LABEL_BYTES);
 }
 
 /// Strip Unicode control characters and bound UTF-8 byte length cleanly.

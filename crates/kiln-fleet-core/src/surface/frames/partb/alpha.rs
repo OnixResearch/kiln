@@ -81,6 +81,60 @@ pub struct WireHerdrPane {
         skip_serializing_if = "Option::is_none"
     )]
     pub terminal_id: Option<alloc::string::String>,
+    /// OSC 7501 blocked sub-kind (`permission`, `question`, `auth`).
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status_kind: Option<alloc::string::String>,
+    /// Agent's own OSC 7501 status message.
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status_msg: Option<alloc::string::String>,
+    /// OSC 7501 progress percentage (`0..=100`).
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status_progress: Option<u8>,
+    /// Epoch milliseconds when the OSC 7501 status last changed.
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub status_ms: Option<u64>,
+    /// Monotonic Herdr Core turn counter (increments when status leaves `working`).
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub turn: Option<u64>,
+    /// Completed turns since `herdr.seen` was last acknowledged.
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unseen_turns: Option<u64>,
+    /// Live foreground OS process name inside the terminal (`cargo`, `nix`, `omp`, etc.).
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub foreground_cmd: Option<alloc::string::String>,
+    /// Parent terminal address (`t3`) when spawned as a subagent.
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_pane_id: Option<alloc::string::String>,
+    /// Whether the program has emitted an OSC 7501 status report.
+    #[serde(
+        default = "crate::support::none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub osc7501_reported: Option<bool>,
 }
 
 /// Coarse lifecycle classification for an attempt on the wire.

@@ -72,6 +72,112 @@ fn list_without_machines_reports_local_zero_only() -> Result<(), String> {
 }
 
 #[test]
+fn projects_rich_herdr_core_osc7501_and_process_telemetry_into_wire_panes() -> Result<(), String> {
+    let list = serde_json::from_str(
+        r#"{
+            "terminals": [
+                {
+                    "address": "aspen3/t11",
+                    "state": "live",
+                    "name": "kiln-worker",
+                    "title": "Fallback title",
+                    "cwd": "/home/brittonr/git/kiln",
+                    "parent": "aspen3/t1",
+                    "reported": true,
+                    "status_ms": 1700000123456,
+                    "turn": 45,
+                    "foreground": {
+                        "pid": 12345,
+                        "name": "claude",
+                        "cwd": "/home/brittonr/git/kiln/crates"
+                    },
+                    "labels": {
+                        "where": "Dev / Agent 1",
+                        "herdr.seen": "42"
+                    },
+                    "status": {
+                        "state": "blocked",
+                        "app": "claude",
+                        "kind": "permission",
+                        "msg": "Allow cargo test?\u0007",
+                        "progress": 140,
+                        "title": "Waiting for approval"
+                    }
+                },
+                {
+                    "address": "aspen3/t12",
+                    "state": "live",
+                    "turn": 10,
+                    "labels": {
+                        "herdr.seen": "10"
+                    },
+                    "status": {
+                        "state": "done",
+                        "app": "omp"
+                    }
+                },
+                {
+                    "address": "aspen3/t13",
+                    "state": "live",
+                    "turn": 7,
+                    "labels": {
+                        "herdr.seen": "not-a-number"
+                    }
+                }
+            ],
+            "machines": [
+                {"name": "aspen3", "state": "connected"}
+            ]
+        }"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let hosts = super::super::summary::project(
+        list,
+        &super::fixture::aliases(&[("aspen3", "aspen3")]),
+    );
+    let host = hosts
+        .get("aspen3")
+        .ok_or_else(|| "missing aspen3 host".to_owned())?;
+    assert_eq!(host.panes.len(), 3);
+
+    let p0 = host.panes.first().ok_or_else(|| "missing pane 0".to_owned())?;
+    assert_eq!(p0.pane_id, "t11");
+    assert_eq!(p0.workspace_id, "dev");
+    assert_eq!(p0.tab_id, "dev:agent-1");
+    assert_eq!(p0.agent_status.as_deref(), Some("blocked"));
+    assert_eq!(p0.agent.as_deref(), Some("claude"));
+    assert_eq!(p0.status_kind.as_deref(), Some("permission"));
+    assert_eq!(p0.status_msg.as_deref(), Some("Allow cargo test?"));
+    // Progress is clamped at 100%.
+    assert_eq!(p0.status_progress, Some(100));
+    assert_eq!(p0.status_ms, Some(1_700_000_123_456));
+    assert_eq!(p0.turn, Some(45));
+    assert_eq!(p0.seen, Some(false));
+    assert_eq!(p0.unseen_turns, Some(3));
+    assert_eq!(p0.foreground_cmd.as_deref(), Some("claude"));
+    assert_eq!(
+        p0.foreground_cwd.as_deref(),
+        Some("/home/brittonr/git/kiln/crates")
+    );
+    assert_eq!(p0.parent_pane_id.as_deref(), Some("aspen3/t1"));
+    assert_eq!(p0.osc7501_reported, Some(true));
+    assert_eq!(
+        p0.terminal_title_stripped.as_deref(),
+        Some("Waiting for approval")
+    );
+
+    let p1 = host.panes.get(1).ok_or_else(|| "missing pane 1".to_owned())?;
+    assert_eq!(p1.seen, Some(true));
+    assert_eq!(p1.unseen_turns, Some(0));
+
+    // Malformed herdr.seen does not fabricate seen/unseen values.
+    let p2 = host.panes.get(2).ok_or_else(|| "missing pane 2".to_owned())?;
+    assert_eq!(p2.seen, None);
+    assert_eq!(p2.unseen_turns, None);
+    Ok(())
+}
+
+#[test]
 fn refreshes_after_missed_and_heartbeat_on_separate_connections() -> Result<(), String> {
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
     let socket = directory.path().join("core");

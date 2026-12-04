@@ -170,6 +170,29 @@ impl HostObservations {
             "statuses": reporting.and_then(|row| row.statuses.as_ref()),
         })
     }
+
+    /// Return the live `events.subscribe`-backed Herdr Core pane snapshot for
+    /// `machine` when the observer mirror is fresh and connected, together with
+    /// the observation timestamp in milliseconds.
+    pub(in crate::gateway) fn live_panes(
+        &self,
+        machine: &str,
+        now: u64,
+    ) -> Option<(Vec<kiln_fleet_core::wire_types::WireHerdrPane>, u64)> {
+        if self.is_invalidated {
+            return None;
+        }
+        let observed_at = self.observed_at_ms?;
+        let age = now.checked_sub(observed_at)?;
+        if age >= CORE_STALE_MS {
+            return None;
+        }
+        let row = self.latest.get(machine)?;
+        if !row.connected {
+            return None;
+        }
+        Some((row.panes.clone(), observed_at))
+    }
 }
 
 #[derive(Debug)]

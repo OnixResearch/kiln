@@ -3,17 +3,17 @@ fn console_url_validation_accepts_clean_http_urls_and_refuses_injection() {
     for (raw, expected) in [
         (
             "https://britton-desktop.bison-tailor.ts.net:9443",
-            "https://britton-desktop.bison-tailor.ts.net:9443/?page=fleet",
+            "https://britton-desktop.bison-tailor.ts.net:9443/cockpit/",
         ),
         (
             "https://britton-desktop.bison-tailor.ts.net:9443/",
-            "https://britton-desktop.bison-tailor.ts.net:9443/?page=fleet",
+            "https://britton-desktop.bison-tailor.ts.net:9443/cockpit/",
         ),
         (
             "http://127.0.0.1:8080/kiln/",
-            "http://127.0.0.1:8080/kiln/?page=fleet",
+            "http://127.0.0.1:8080/kiln/cockpit/",
         ),
-        ("http://[::1]:8080", "http://[::1]:8080/?page=fleet"),
+        ("http://[::1]:8080", "http://[::1]:8080/cockpit/"),
     ] {
         assert_eq!(
             super::super::fleet_console_target(raw).as_deref(),

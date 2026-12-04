@@ -284,6 +284,15 @@ pub fn herdr_pane_to_wire(
             }),
         revision: pane.revision,
         terminal_id: pane.terminal_id.clone(),
+        status_kind: pane.status_kind.clone(),
+        status_msg: pane.status_msg.clone(),
+        status_progress: pane.status_progress,
+        status_ms: pane.status_ms,
+        turn: pane.turn,
+        unseen_turns: pane.unseen_turns,
+        foreground_cmd: pane.foreground_cmd.clone(),
+        parent_pane_id: pane.parent_pane_id.clone(),
+        osc7501_reported: pane.osc7501_reported,
     }
 }
 

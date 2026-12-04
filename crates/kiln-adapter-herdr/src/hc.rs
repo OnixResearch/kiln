@@ -225,6 +225,8 @@ struct HcLsTerminal {
     state: String,
     #[serde(default)]
     status: Option<HcStatusField>,
+    #[serde(default)]
+    turn: Option<u64>,
     #[serde(default, rename = "where")]
     where_label: Option<String>,
 }
@@ -250,6 +252,27 @@ impl HcStatusField {
             Self::Object(obj) => obj.app.as_deref(),
         }
     }
+
+    pub(crate) fn kind_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(_) => None,
+            Self::Object(obj) => obj.kind.as_deref(),
+        }
+    }
+
+    pub(crate) fn msg_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(_) => None,
+            Self::Object(obj) => obj.msg.as_deref(),
+        }
+    }
+
+    pub(crate) fn progress_pct(&self) -> Option<u8> {
+        match self {
+            Self::Text(_) => None,
+            Self::Object(obj) => obj.progress.map(|p| p.min(100)),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -258,6 +281,12 @@ pub(crate) struct HcStatusObject {
     pub(crate) app: Option<String>,
     #[serde(default)]
     pub(crate) state: Option<String>,
+    #[serde(default)]
+    pub(crate) kind: Option<String>,
+    #[serde(default)]
+    pub(crate) msg: Option<String>,
+    #[serde(default)]
+    pub(crate) progress: Option<u8>,
 }
 
 /// Decoded payload of `hc get <addr> --json`.
@@ -278,11 +307,19 @@ pub(crate) struct HcGetResponse {
     #[serde(default)]
     pub(crate) name: Option<String>,
     #[serde(default)]
+    pub(crate) parent: Option<String>,
+    #[serde(default)]
+    pub(crate) reported: Option<bool>,
+    #[serde(default)]
     pub(crate) state: Option<String>,
     #[serde(default)]
     pub(crate) status: Option<HcStatusField>,
     #[serde(default)]
+    pub(crate) status_ms: Option<u64>,
+    #[serde(default)]
     pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) turn: Option<u64>,
 }
 
 /// Foreground process metadata inside `hc get <addr> --json`.
@@ -435,6 +472,23 @@ pub fn decode_hc_pane_list(
             scroll: None,
             revision: None,
             terminal_id: Some(term.address),
+            status_kind: term
+                .status
+                .as_ref()
+                .and_then(HcStatusField::kind_str)
+                .map(str::to_owned),
+            status_msg: term
+                .status
+                .as_ref()
+                .and_then(HcStatusField::msg_str)
+                .map(str::to_owned),
+            status_progress: term.status.as_ref().and_then(HcStatusField::progress_pct),
+            status_ms: None,
+            turn: term.turn,
+            unseen_turns: None,
+            foreground_cmd: None,
+            parent_pane_id: None,
+            osc7501_reported: None,
         };
         sanitize_pane(&mut pane);
         pane.terminal_title = None;
@@ -516,12 +570,44 @@ pub(crate) fn enrich_pane_from_hc_get(
     pane: &mut HerdrPane,
     detail: &HcGetResponse,
 ) -> Option<PaneSize> {
+    if let Some(turn) = detail.turn {
+        pane.turn = Some(turn);
+    }
     if let Some(raw_seen) = detail.labels.get("herdr.seen") {
-        match raw_seen.trim() {
-            "1" | "true" => pane.seen = Some(true),
-            "0" | "false" => pane.seen = Some(false),
-            _ => {}
+        let trimmed = raw_seen.trim();
+        if trimmed == "true" {
+            pane.seen = Some(true);
+        } else if trimmed == "false" {
+            pane.seen = Some(false);
+        } else if let Ok(seen_turn) = trimmed.parse::<u64>() {
+            if let Some(turn) = detail.turn.or(pane.turn) {
+                pane.seen = Some(seen_turn >= turn);
+                pane.unseen_turns = Some(turn.saturating_sub(seen_turn));
+            } else {
+                pane.seen = Some(seen_turn > 0);
+            }
         }
+    }
+    if let Some(status_ms) = detail.status_ms {
+        pane.status_ms = Some(status_ms);
+    }
+    if let Some(kind) = detail.status.as_ref().and_then(HcStatusField::kind_str) {
+        pane.status_kind = Some(kind.to_owned());
+    }
+    if let Some(msg) = detail.status.as_ref().and_then(HcStatusField::msg_str) {
+        pane.status_msg = Some(msg.to_owned());
+    }
+    if let Some(progress) = detail.status.as_ref().and_then(HcStatusField::progress_pct) {
+        pane.status_progress = Some(progress);
+    }
+    if let Some(fg_name) = detail.foreground.as_ref().and_then(|fg| fg.name.as_ref()) {
+        pane.foreground_cmd = Some(fg_name.clone());
+    }
+    if let Some(parent) = detail.parent.as_ref() {
+        pane.parent_pane_id = Some(parent.clone());
+    }
+    if let Some(reported) = detail.reported {
+        pane.osc7501_reported = Some(reported);
     }
     if let Some(cwd) = detail.cwd.as_ref() {
         pane.cwd = Some(cwd.clone());
@@ -1216,5 +1302,87 @@ mod tests {
                 "fast",
             ]
         );
+    }
+
+    #[test]
+    fn hc_get_enrichment_decodes_osc7501_fields_and_herdr_seen_turn_math() {
+        let local = local_machine();
+        let ls_json = br#"{
+            "terminals": [
+                {
+                    "address": "t11",
+                    "state": "live",
+                    "name": "kiln-worker",
+                    "cwd": "/home/brittonr/git/kiln",
+                    "turn": 45,
+                    "status": {
+                        "state": "blocked",
+                        "app": "claude",
+                        "kind": "permission",
+                        "msg": "Approve git push?",
+                        "progress": 60
+                    }
+                }
+            ]
+        }"#;
+        let mut panes = decode_hc_pane_list(ls_json, &local)
+            .unwrap_or_else(|err| unreachable!("valid hc ls json must decode: {err}"));
+        let pane = panes
+            .first_mut()
+            .unwrap_or_else(|| unreachable!("expected one pane"));
+        assert_eq!(pane.status_kind.as_deref(), Some("permission"));
+        assert_eq!(pane.status_msg.as_deref(), Some("Approve git push?"));
+        assert_eq!(pane.status_progress, Some(60));
+        assert_eq!(pane.turn, Some(45));
+
+        let get_json = br#"{
+            "address": "t11",
+            "state": "live",
+            "status_ms": 1700000123456,
+            "turn": 45,
+            "parent": "t1",
+            "reported": true,
+            "title": "Waiting on permission",
+            "foreground": {
+                "name": "claude",
+                "cwd": "/home/brittonr/git/kiln/crates"
+            },
+            "labels": {
+                "herdr.seen": "42"
+            },
+            "status": {
+                "state": "blocked",
+                "app": "claude",
+                "kind": "permission",
+                "msg": "Approve git push?",
+                "progress": 85
+            }
+        }"#;
+        let detail = decode_hc_get(get_json)
+            .unwrap_or_else(|err| unreachable!("valid hc get json must decode: {err}"));
+        enrich_pane_from_hc_get(pane, &detail);
+        assert_eq!(pane.seen, Some(false));
+        assert_eq!(pane.unseen_turns, Some(3));
+        assert_eq!(pane.status_progress, Some(85));
+        assert_eq!(pane.status_ms, Some(1_700_000_123_456));
+        assert_eq!(pane.foreground_cmd.as_deref(), Some("claude"));
+        assert_eq!(pane.parent_pane_id.as_deref(), Some("t1"));
+        assert_eq!(pane.osc7501_reported, Some(true));
+
+        // Caught-up turn marks pane as seen with zero unseen turns.
+        let caught_up = decode_hc_get(br#"{"turn":45,"labels":{"herdr.seen":"45"}}"#)
+            .unwrap_or_else(|err| unreachable!("valid hc get json must decode: {err}"));
+        enrich_pane_from_hc_get(pane, &caught_up);
+        assert_eq!(pane.seen, Some(true));
+        assert_eq!(pane.unseen_turns, Some(0));
+
+        // Malformed herdr.seen does not panic or overwrite seen with bogus value.
+        pane.seen = None;
+        pane.unseen_turns = None;
+        let malformed = decode_hc_get(br#"{"turn":45,"labels":{"herdr.seen":"bogus"}}"#)
+            .unwrap_or_else(|err| unreachable!("valid hc get json must decode: {err}"));
+        enrich_pane_from_hc_get(pane, &malformed);
+        assert_eq!(pane.seen, None);
+        assert_eq!(pane.unseen_turns, None);
     }
 }

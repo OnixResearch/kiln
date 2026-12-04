@@ -111,10 +111,10 @@ fn escape_markup(value: &str) -> String {
 fn redirect_markup(target: &str) -> String {
     let escaped = escape_markup(target);
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Kiln Fleet Console</title></head>\n<body>\n<h1>Kiln Fleet</h1>\n<p>The Fleet UI has moved to the unified Kiln Factory Control Plane.</p>\n<p><a href=\"{escaped}\">Open Factory Control Plane (Fleet)</a></p>\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Kiln Steering Cockpit</title></head>\n<body>\n<h1>Kiln Fleet</h1>\n<p>The Fleet UI has moved to the unified Kiln Factory Control Plane Steering Cockpit.</p>\n<p><a href=\"{escaped}\">Open Steering Cockpit</a></p>\n</body>\n</html>\n"
     )
 }
 
 fn unconfigured_pointer_markup() -> String {
-    "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Kiln Fleet Console</title></head>\n<body>\n<h1>Kiln Fleet</h1>\n<p>The standalone Fleet UI has been combined into the unified <code>kiln-web-service</code> Factory Control Plane (<code>/?page=fleet</code>).</p>\n<p>Configure <code>console_url</code> (or <code>KILN_CONSOLE_URL</code> / <code>--console-url</code>) on <code>kiln-fleet</code> to redirect <code>/</code> and <code>/ui</code> to your Factory Control Plane, or use the <code>kiln-fleet</code> CLI (<code>kiln-fleet status</code>, <code>kiln-fleet watch</code>, <code>kiln-fleet claims</code>) and <code>/v1/*</code> API endpoints.</p>\n</body>\n</html>\n".to_owned()
+    "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Kiln Steering Cockpit</title></head>\n<body>\n<h1>Kiln Fleet</h1>\n<p>The standalone Fleet UI has been combined into the unified <code>kiln-web-service</code> Factory Control Plane Steering Cockpit (<code>/cockpit/</code>).</p>\n<p>Configure <code>console_url</code> (or <code>KILN_CONSOLE_URL</code> / <code>--console-url</code>) on <code>kiln-fleet</code> to redirect <code>/</code> and <code>/ui</code> to your Steering Cockpit, or use the <code>kiln-fleet</code> CLI (<code>kiln-fleet status</code>, <code>kiln-fleet watch</code>, <code>kiln-fleet claims</code>) and <code>/v1/*</code> API endpoints.</p>\n</body>\n</html>\n".to_owned()
 }

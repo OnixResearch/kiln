@@ -107,11 +107,13 @@ fn html_rendering_escapes_xss_has_zero_cdn_and_supports_replay_cursor() -> Resul
     let list_html = super::render_swarm_list_html(std::slice::from_ref(&run));
     assert!(!list_html.contains("<script>"));
     assert!(list_html.contains("&lt;script&gt;alert(&#39;title&#39;)&lt;/script&gt;"));
+    assert!(list_html.contains("href=\"/cockpit/\""));
     assert!(!list_html.contains("http://"));
     assert!(!list_html.contains("https://"));
 
     // Full detail view at head (seq 3).
     let full_html = super::render_swarm_detail_html(&run, None);
+    assert!(full_html.contains("href=\"/cockpit/\""));
     assert!(!full_html.contains("<script>"));
     assert!(!full_html.contains("<img "));
     assert!(!full_html.contains("<svg onload="));

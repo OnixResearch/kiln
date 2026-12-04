@@ -98,6 +98,32 @@ pub(super) struct Terminal<'a> {
     pub(super) address: std::borrow::Cow<'a, str>,
     pub(super) state: Lifecycle,
     pub(super) status: Option<ProgramStatus>,
+    #[serde(default)]
+    pub(super) status_ms: Option<u64>,
+    #[serde(default)]
+    pub(super) turn: Option<u64>,
+    #[serde(default)]
+    pub(super) cwd: Option<String>,
+    #[serde(default)]
+    pub(super) foreground: Option<Foreground>,
+    #[serde(default)]
+    pub(super) labels: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub(super) name: Option<String>,
+    #[serde(default)]
+    pub(super) parent: Option<String>,
+    #[serde(default)]
+    pub(super) reported: Option<bool>,
+    #[serde(default)]
+    pub(super) title: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct Foreground {
+    #[serde(default)]
+    pub(super) name: Option<String>,
+    #[serde(default)]
+    pub(super) cwd: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -119,6 +145,16 @@ pub(super) enum Lifecycle {
 #[derive(serde::Deserialize)]
 pub(super) struct ProgramStatus {
     pub(super) state: ProgramState,
+    #[serde(default)]
+    pub(super) app: Option<String>,
+    #[serde(default)]
+    pub(super) kind: Option<String>,
+    #[serde(default)]
+    pub(super) msg: Option<String>,
+    #[serde(default)]
+    pub(super) progress: Option<u8>,
+    #[serde(default)]
+    pub(super) title: Option<String>,
 }
 
 #[derive(serde::Deserialize)]

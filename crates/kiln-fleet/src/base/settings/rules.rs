@@ -104,13 +104,13 @@ pub fn validate_console_url(raw: &str) -> Result<String, String> {
     Ok(format!("{scheme}{normalized_rest}"))
 }
 
-/// Resolve the unified Factory Control Plane Fleet destination URL (`<base>/?page=fleet`).
+/// Resolve the unified Factory Control Plane Steering Cockpit destination URL (`<base>/cockpit/`).
 ///
 /// # Errors
 /// Returns a diagnostic when `base_url` is malformed or unsafe.
 pub fn fleet_console_target(base_url: &str) -> Result<String, String> {
     let normalized = validate_console_url(base_url)?;
-    Ok(format!("{normalized}/?page=fleet"))
+    Ok(format!("{normalized}/cockpit/"))
 }
 
 pub(super) fn absolute(path: &std::path::Path, field: &str) -> Result<(), String> {

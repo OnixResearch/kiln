@@ -18,6 +18,15 @@ fn sample_pane(id: &str) -> kiln_adapter_herdr::HerdrPane {
         scroll: None,
         revision: Some(1),
         terminal_id: Some(id.to_owned()),
+        status_kind: None,
+        status_msg: None,
+        status_progress: None,
+        status_ms: None,
+        turn: None,
+        unseen_turns: None,
+        foreground_cmd: None,
+        parent_pane_id: None,
+        osc7501_reported: None,
     }
 }
 
