@@ -111,10 +111,10 @@ let adapters_cmd =
   "set -euo pipefail; %{ossl_prefix}; cargo test --lib -p kiln-adapter-herdr -p kiln-adapter-rex 2>&1 | tee \"%{out_root}/arm-adapters.log\""
 in
 let fleet_cmd =
-  "set -euo pipefail; %{ossl_prefix}; (cargo test --lib -p kiln-fleet && cargo test -p kiln-fleet --test service) 2>&1 | tee \"%{out_root}/arm-fleet.log\""
+  "set -euo pipefail; %{ossl_prefix}; (cargo test --lib -p kiln-fleet && cargo test -p kiln-fleet --test service -- --test-threads=1) 2>&1 | tee \"%{out_root}/arm-fleet.log\""
 in
 let sim_cmd =
-  "set -euo pipefail; %{ossl_prefix}; cargo test -p kiln-sim 2>&1 | tee \"%{out_root}/arm-sim.log\""
+  "set -euo pipefail; %{ossl_prefix}; cargo test -p kiln-sim -- --test-threads=1 2>&1 | tee \"%{out_root}/arm-sim.log\""
 in
 let chaos_offline_cmd =
   "set -euo pipefail; \"%{kiln_dir}/verification/chaoscontrol/target/release/kiln-chaos-guest\" --campaign --seeds 64 --steps 120 --emit-evidence \"%{out_root}/chaos-offline-evidence.json\" > \"%{out_root}/arm-chaos-offline.log\" 2>&1 && grep -q '\"verdict\": \"PASS\"' \"%{out_root}/chaos-offline-evidence.json\" && echo CHAOS_OFFLINE=PASS"

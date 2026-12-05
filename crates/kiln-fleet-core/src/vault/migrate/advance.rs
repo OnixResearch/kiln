@@ -1,4 +1,39 @@
 impl super::GuestMoveState {
+    pub(super) fn check_not_halted(&self) -> crate::types::CoreResult<()> {
+        if matches!(
+            self.outcome,
+            super::GuestMoveOutcome::Completed
+                | super::GuestMoveOutcome::RestoreFailedPaused
+                | super::GuestMoveOutcome::Aborted
+        ) {
+            return Err(crate::support::refusal(
+                "guest_move_halted",
+                "guest_move.outcome",
+                "guest move has already halted or completed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_prior_steps_observed(&self, kind: super::GuestMoveStepKind) -> crate::types::CoreResult<()> {
+        for prior in super::GuestMoveStepKind::ORDERED
+            .into_iter()
+            .take(kind.slot())
+        {
+            if !self
+                .step(prior)
+                .is_some_and(|step| step.status == super::GuestMoveStepStatus::Observed)
+            {
+                return Err(crate::support::refusal(
+                    "guest_move_order",
+                    "guest_move.step",
+                    "guest move steps must run strictly in order after observed completion of prior steps",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn check_step_preconditions(
         &self,
         kind: super::GuestMoveStepKind,
@@ -21,18 +56,7 @@ impl super::GuestMoveState {
                 "uncertain step blocks subsequent steps until native reconciliation completes",
             ));
         }
-        if matches!(
-            self.outcome,
-            super::GuestMoveOutcome::Completed
-                | super::GuestMoveOutcome::RestoreFailedPaused
-                | super::GuestMoveOutcome::Aborted
-        ) {
-            return Err(crate::support::refusal(
-                "guest_move_halted",
-                "guest_move.outcome",
-                "guest move has already halted or completed",
-            ));
-        }
+        self.check_not_halted()?;
         if self
             .plan
             .steps
@@ -45,21 +69,7 @@ impl super::GuestMoveState {
                 "another step is already requested and awaiting observation",
             ));
         }
-        for prior in super::GuestMoveStepKind::ORDERED
-            .into_iter()
-            .take(kind.slot())
-        {
-            if !self
-                .step(prior)
-                .is_some_and(|step| step.status == super::GuestMoveStepStatus::Observed)
-            {
-                return Err(crate::support::refusal(
-                    "guest_move_order",
-                    "guest_move.step",
-                    "guest move steps must run strictly in order after observed completion of prior steps",
-                ));
-            }
-        }
+        self.check_prior_steps_observed(kind)?;
         self.check_step_authority(kind)
     }
 
@@ -123,6 +133,7 @@ impl super::GuestMoveState {
         kind: super::GuestMoveStepKind,
         observation: super::GuestMoveStepObservation,
     ) -> crate::types::CoreResult<()> {
+        self.check_not_halted()?;
         if kind == super::GuestMoveStepKind::Reconnect
             && matches!(
                 observation,
@@ -179,6 +190,21 @@ impl super::GuestMoveState {
         kind: super::GuestMoveStepKind,
         cause: &str,
     ) -> crate::types::CoreResult<()> {
+        self.check_not_halted()?;
+        self.check_prior_steps_observed(kind)?;
+        if self.plan.steps.iter().any(|other| {
+            other.kind != kind
+                && matches!(
+                    other.status,
+                    super::GuestMoveStepStatus::Requested | super::GuestMoveStepStatus::Uncertain
+                )
+        }) {
+            return Err(crate::support::refusal(
+                "guest_move_step_in_flight",
+                "guest_move.step",
+                "another step is already requested or uncertain",
+            ));
+        }
         let cause = sanitize_diagnostic(cause)?;
         let step = self.step_mut(kind)?;
         if !matches!(
@@ -205,6 +231,14 @@ impl super::GuestMoveState {
         kind: super::GuestMoveStepKind,
         observation: super::GuestMoveReconcileObservation,
     ) -> crate::types::CoreResult<()> {
+        self.check_not_halted()?;
+        if matches!(
+            observation,
+            super::GuestMoveReconcileObservation::Observed { .. }
+        ) {
+            self.check_prior_steps_observed(kind)?;
+            self.check_step_authority(kind)?;
+        }
         if kind == super::GuestMoveStepKind::Reconnect
             && matches!(
                 observation,
@@ -235,7 +269,9 @@ impl super::GuestMoveState {
                 step.status = super::GuestMoveStepStatus::Observed;
                 step.evidence = Some(evidence);
                 step.diagnostic = None;
-                self.outcome = if kind == super::GuestMoveStepKind::RetireSource {
+                self.outcome = if self.has_uncertain_step() {
+                    super::GuestMoveOutcome::Uncertain
+                } else if kind == super::GuestMoveStepKind::RetireSource {
                     super::GuestMoveOutcome::Completed
                 } else {
                     super::GuestMoveOutcome::InProgress

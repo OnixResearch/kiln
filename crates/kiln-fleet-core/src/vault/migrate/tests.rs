@@ -289,3 +289,68 @@ fn lost_reply_enters_uncertain_and_failed_restore_keeps_source() -> crate::types
     );
     Ok(())
 }
+
+#[test]
+fn chaos_regressions_mark_uncertain_order_terminal_absorption_and_reconcile_authority()
+-> crate::types::CoreResult<()> {
+    let src = source();
+    let plan = super::plan_guest_move(&src, &request(&src, "host-b"), &destination("host-b"), &[])?;
+    let mut state = super::GuestMoveState::new(plan)?;
+
+    // 1. Out-of-order mark_step_uncertain must be refused (cannot jump straight to RetireSource).
+    assert_eq!(
+        state
+            .mark_step_uncertain(super::GuestMoveStepKind::RetireSource, "partition")
+            .err()
+            .map(|e| e.code),
+        Some("guest_move_order".into())
+    );
+
+    // 2. Marking Restore uncertain after Transfer (before grant) is valid, but reconciling Restore
+    //    as Observed without an Aspen grant must be refused!
+    for step in [
+        super::GuestMoveStepKind::Pause,
+        super::GuestMoveStepKind::Checkpoint,
+        super::GuestMoveStepKind::Transfer,
+    ] {
+        confirm_step(&mut state, step, &src, 'e')?;
+    }
+    state.mark_step_uncertain(super::GuestMoveStepKind::Restore, "grant lost reply")?;
+    assert_eq!(state.outcome, super::GuestMoveOutcome::Uncertain);
+    assert_eq!(
+        state
+            .reconcile_step(
+                super::GuestMoveStepKind::Restore,
+                super::GuestMoveReconcileObservation::Observed { evidence: id('f') }
+            )
+            .err()
+            .map(|e| e.code),
+        Some("guest_move_missing_grant".into())
+    );
+
+    // 3. Once Restore fails (RestoreFailedPaused), terminal outcome is strictly absorbing:
+    //    mark_step_uncertain, record_aspen_grant, and reconcile_step must all refuse!
+    state.reconcile_step(
+        super::GuestMoveStepKind::Restore,
+        super::GuestMoveReconcileObservation::Failed {
+            cause: "restore rejected".into(),
+        },
+    )?;
+    assert_eq!(state.outcome, super::GuestMoveOutcome::RestoreFailedPaused);
+    assert_eq!(
+        state
+            .mark_step_uncertain(super::GuestMoveStepKind::Reconnect, "late timeout")
+            .err()
+            .map(|e| e.code),
+        Some("guest_move_halted".into())
+    );
+    assert_eq!(
+        state
+            .record_aspen_grant(sample_grant(&state.plan.identity, &src))
+            .err()
+            .map(|e| e.code),
+        Some("guest_move_halted".into())
+    );
+    assert_eq!(state.outcome, super::GuestMoveOutcome::RestoreFailedPaused);
+    Ok(())
+}

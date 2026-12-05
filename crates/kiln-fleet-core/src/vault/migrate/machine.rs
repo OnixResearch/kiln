@@ -108,6 +108,7 @@ impl super::GuestMoveState {
         &mut self,
         grant: super::DestinationPlacementGrant,
     ) -> crate::types::CoreResult<()> {
+        self.check_not_halted()?;
         grant.plan.validate()?;
         grant.attempt.validate()?;
         grant.session.validate()?;
@@ -154,6 +155,7 @@ impl super::GuestMoveState {
         &mut self,
         fence_receipt: crate::types::ContentId,
     ) -> crate::types::CoreResult<()> {
+        self.check_not_halted()?;
         fence_receipt.validate()?;
         if self.aspen_grant.is_none() {
             return Err(crate::support::refusal(
@@ -178,6 +180,7 @@ impl super::GuestMoveState {
         &mut self,
         reconnect: super::ReconnectConfirmation,
     ) -> crate::types::CoreResult<()> {
+        self.check_not_halted()?;
         reconnect.plan.validate()?;
         reconnect.attempt.validate()?;
         reconnect.session.validate()?;
@@ -218,7 +221,11 @@ impl super::GuestMoveState {
         step.evidence = Some(reconnect.reconnect_id.clone());
         step.diagnostic = None;
         self.reconnect = Some(reconnect);
-        self.outcome = super::GuestMoveOutcome::InProgress;
+        self.outcome = if self.has_uncertain_step() {
+            super::GuestMoveOutcome::Uncertain
+        } else {
+            super::GuestMoveOutcome::InProgress
+        };
         Ok(())
     }
 }

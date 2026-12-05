@@ -62,6 +62,16 @@ pub fn plan_compute_scale(
     })
 }
 
+fn cooldown_remaining_ms(now_ms: u64, last_scale_ms: u64, cooldown_ms: u64) -> Option<u64> {
+    let deadline = u128::from(last_scale_ms).saturating_add(u128::from(cooldown_ms));
+    let now = u128::from(now_ms);
+    if now < deadline {
+        Some(u64::try_from(deadline.saturating_sub(now)).unwrap_or(u64::MAX))
+    } else {
+        None
+    }
+}
+
 fn plan_scale_up(
     spec: &super::AutoscalePoolSpec,
     obs: &super::AutoscaleObservation,
@@ -90,18 +100,17 @@ fn plan_scale_up(
         };
     }
 
-    if let Some(last_scale_ms) = obs.last_scale_ms {
-        let cooldown_until_ms = last_scale_ms.saturating_add(spec.scale_up_cooldown_ms);
-        if obs.now_ms < cooldown_until_ms {
-            let retry_after_ms = cooldown_until_ms.saturating_sub(obs.now_ms);
-            return super::AutoscaleDecision::CooldownActive {
-                pool_id: spec.pool_id.clone(),
-                retry_after_ms,
-                reason: alloc::format!(
-                    "scale-up cooldown active ({retry_after_ms}ms remaining before scaling from {current_workers} toward {clamped_desired})"
-                ),
-            };
-        }
+    if let Some(last_scale_ms) = obs.last_scale_ms
+        && let Some(retry_after_ms) =
+            cooldown_remaining_ms(obs.now_ms, last_scale_ms, spec.scale_up_cooldown_ms)
+    {
+        return super::AutoscaleDecision::CooldownActive {
+            pool_id: spec.pool_id.clone(),
+            retry_after_ms,
+            reason: alloc::format!(
+                "scale-up cooldown active ({retry_after_ms}ms remaining before scaling from {current_workers} toward {clamped_desired})"
+            ),
+        };
     }
 
     let budget_limited_desired = clamped_desired.min(max_affordable_workers);
@@ -162,18 +171,17 @@ fn plan_scale_down(
         };
     }
 
-    if let Some(last_scale_ms) = obs.last_scale_ms {
-        let cooldown_until_ms = last_scale_ms.saturating_add(spec.scale_down_cooldown_ms);
-        if obs.now_ms < cooldown_until_ms {
-            let retry_after_ms = cooldown_until_ms.saturating_sub(obs.now_ms);
-            return super::AutoscaleDecision::CooldownActive {
-                pool_id: spec.pool_id.clone(),
-                retry_after_ms,
-                reason: alloc::format!(
-                    "scale-down cooldown active ({retry_after_ms}ms remaining before scaling from {current_workers} toward {clamped_desired})"
-                ),
-            };
-        }
+    if let Some(last_scale_ms) = obs.last_scale_ms
+        && let Some(retry_after_ms) =
+            cooldown_remaining_ms(obs.now_ms, last_scale_ms, spec.scale_down_cooldown_ms)
+    {
+        return super::AutoscaleDecision::CooldownActive {
+            pool_id: spec.pool_id.clone(),
+            retry_after_ms,
+            reason: alloc::format!(
+                "scale-down cooldown active ({retry_after_ms}ms remaining before scaling from {current_workers} toward {clamped_desired})"
+            ),
+        };
     }
 
     let wanted_reduction = current_workers.saturating_sub(clamped_desired);

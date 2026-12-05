@@ -232,3 +232,40 @@ fn scale_down_never_runs_with_queue_never_kills_busy_and_respects_min_workers()
     ));
     Ok(())
 }
+
+#[test]
+fn chaos_regression_cooldown_not_bypassed_at_u64_max_clock_saturation()
+-> Result<(), crate::types::Diagnostic> {
+    let spec = sample_spec();
+
+    // Scale-up cooldown must remain active when last_scale_ms == now_ms == u64::MAX.
+    let up_obs = super::AutoscaleObservation {
+        queue_depth: 20,
+        active_workers: 2,
+        idle_workers: 0,
+        now_ms: u64::MAX,
+        last_scale_ms: Some(u64::MAX),
+        ..sample_obs()
+    };
+    assert!(matches!(
+        super::plan_compute_scale(&spec, &up_obs)?,
+        super::AutoscaleDecision::CooldownActive { retry_after_ms, .. }
+            if retry_after_ms == spec.scale_up_cooldown_ms
+    ));
+
+    // Scale-down cooldown must remain active near u64::MAX too.
+    let down_obs = super::AutoscaleObservation {
+        queue_depth: 0,
+        active_workers: 0,
+        idle_workers: 6,
+        now_ms: u64::MAX - 5_000,
+        last_scale_ms: Some(u64::MAX - 5_000),
+        ..sample_obs()
+    };
+    assert!(matches!(
+        super::plan_compute_scale(&spec, &down_obs)?,
+        super::AutoscaleDecision::CooldownActive { retry_after_ms, .. }
+            if retry_after_ms == spec.scale_down_cooldown_ms
+    ));
+    Ok(())
+}
