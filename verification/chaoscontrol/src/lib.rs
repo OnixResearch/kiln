@@ -27,6 +27,7 @@ pub mod ops_and_tokens_chaos;
 pub mod pane_lease_chaos;
 pub mod protocol_chaos;
 pub mod scheduler_and_migrate_chaos;
+pub mod swarm_remediation_units_dag_chaos;
 
 /// Deterministic entropy source: backed by ChaosControl VMM guided randomness
 /// (`random_choice_index` / `get_random`) inside KVM guests, or `SimRng` offline.
@@ -183,6 +184,8 @@ pub struct SeedRunReport {
     pub scheduler_migrate_digest: String,
     pub ops_tokens_steps: usize,
     pub ops_tokens_digest: String,
+    pub pass5_steps: usize,
+    pub pass5_digest: String,
     pub replay_exact: bool,
 }
 
@@ -237,6 +240,12 @@ pub fn execute_with_entropy(
         );
     let (ops_tokens_digest, ops_tokens_steps) =
         ops_and_tokens_chaos::run_ops_and_tokens_chaos(entropy, bounded_steps.min(96), oracle);
+    let (pass5_digest, pass5_steps) =
+        swarm_remediation_units_dag_chaos::run_swarm_remediation_units_dag_chaos(
+            entropy,
+            bounded_steps.min(96),
+            oracle,
+        );
 
     SeedRunReport {
         seed,
@@ -256,6 +265,8 @@ pub fn execute_with_entropy(
         scheduler_migrate_digest,
         ops_tokens_steps,
         ops_tokens_digest,
+        pass5_steps,
+        pass5_digest,
         replay_exact,
     }
 }
@@ -696,6 +707,7 @@ pub fn run_offline_campaign(
         digest_hasher.update(report.claim_authority_digest.as_bytes());
         digest_hasher.update(report.scheduler_migrate_digest.as_bytes());
         digest_hasher.update(report.ops_tokens_digest.as_bytes());
+        digest_hasher.update(report.pass5_digest.as_bytes());
     }
 
     let seed_digests_blake3 = format!("b3:{}", digest_hasher.finalize().to_hex());

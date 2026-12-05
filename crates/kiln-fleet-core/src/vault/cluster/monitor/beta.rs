@@ -12,6 +12,10 @@ fn inspect_working_member(
             !claim.is_live(now_ms)
                 || member.claim_fence.is_some_and(|fence| claim.fence != fence)
                 || claim.holder.host != member.host
+                || member
+                    .scope
+                    .as_ref()
+                    .is_some_and(|scope| !claim.covers_scope(scope))
         })
     });
     if stale_for_ms < run.config.stale_after_ms && !is_claim_invalid {

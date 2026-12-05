@@ -201,7 +201,7 @@ fn validate_claim_binding(
             if !claim.is_live(now_ms)
                 || claim.fence != fence
                 || claim.holder.host != request.host
-                || !crate::scope::contains_scope(&claim.scope, scope)
+                || !claim.covers_scope(scope)
             {
                 return Err(crate::support::refusal(
                     "fleet_swarm_claim_conflict",
@@ -231,7 +231,7 @@ fn check_live_claim_overlap(
             .claim_identity
             .as_ref()
             .is_some_and(|id| id == &claim.identity && request.claim_fence == Some(claim.fence));
-        if !has_same_claim && crate::scope::overlaps(&claim.scope, scope) {
+        if !has_same_claim && claim.overlaps_scope(scope) {
             return Err(crate::support::refusal(
                 "fleet_swarm_claim_conflict",
                 "scope",

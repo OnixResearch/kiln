@@ -270,8 +270,8 @@ fn apply_failover_transition(
         if let Some(host) = request.replacement_host.clone() {
             member.host = host;
         }
-        // Preserve board_cursor, scope/claim, and attempt_lineage verbatim.
-        member.last_read_seq = snapshot.board_cursor;
+        // Preserve board_cursor, scope/claim, and attempt_lineage verbatim without regressing last_read_seq.
+        member.last_read_seq = member.last_read_seq.max(snapshot.board_cursor);
         member.state = super::super::model::SwarmMemberState::Working;
         member.observed_ms = member.observed_ms.max(now_ms);
         member.failover_count = member.failover_count.saturating_add(1);

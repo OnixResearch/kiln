@@ -87,11 +87,10 @@ pub fn glob_matches_path(pattern: &str, path: &str) -> bool {
         return false;
     }
     if !pat.contains('/') && (pat.contains('*') || pat.contains('?')) {
-        return segment_matches(pat, norm)
-            || norm
-                .rsplit('/')
-                .next()
-                .is_some_and(|base| segment_matches(pat, base));
+        return norm
+            .rsplit('/')
+            .next()
+            .is_some_and(|base| segment_matches(pat, base));
     }
     let pat_segs: alloc::vec::Vec<&str> = pat.split('/').collect();
     let path_segs: alloc::vec::Vec<&str> = norm.split('/').collect();

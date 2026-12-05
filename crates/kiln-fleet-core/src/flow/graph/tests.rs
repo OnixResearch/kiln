@@ -357,3 +357,58 @@ fn dogfooding_completed_roots_never_launch_and_ancestor_blocked_waves_are_distin
     assert!(repo_wide.is_launchable());
     assert!(repo_wide.root_ready());
 }
+
+#[test]
+fn trimmed_depends_on_edges_are_respected_for_cycles_and_ancestors() {
+    let dep_root = alloc::vec![alloc::string::String::from(" dep-a ")];
+    let dep_cycle = alloc::vec![alloc::string::String::from("\troot-c\n")];
+    let no_deps: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+
+    let cyclic = [
+        super::CairnLaunchCandidate {
+            repository: "onixresearch/kiln",
+            change_id: " root-c ",
+            archived: false,
+            task_done: 0,
+            task_total: 2,
+            depends_on: &dep_root,
+        },
+        super::CairnLaunchCandidate {
+            repository: "onixresearch/kiln",
+            change_id: "dep-a",
+            archived: false,
+            task_done: 0,
+            task_total: 2,
+            depends_on: &dep_cycle,
+        },
+    ];
+    assert_eq!(
+        super::evaluate_cairn_dag_launchability(&cyclic, "onixresearch/kiln", Some("root-c")),
+        super::CairnDagLaunchability::DependencyCycle
+    );
+
+    let acyclic = [
+        super::CairnLaunchCandidate {
+            repository: "onixresearch/kiln",
+            change_id: "root-c",
+            archived: false,
+            task_done: 2,
+            task_total: 2,
+            depends_on: &dep_root,
+        },
+        super::CairnLaunchCandidate {
+            repository: "onixresearch/kiln",
+            change_id: "dep-a",
+            archived: false,
+            task_done: 0,
+            task_total: 2,
+            depends_on: &no_deps,
+        },
+    ];
+    assert_eq!(
+        super::evaluate_cairn_dag_launchability(&acyclic, "onixresearch/kiln", Some("root-c")),
+        super::CairnDagLaunchability::RootAlreadyCompleted {
+            incomplete_ancestors: 1
+        }
+    );
+}

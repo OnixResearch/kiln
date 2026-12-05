@@ -89,11 +89,17 @@ fn partition_repo_candidates<'a>(
     let active = matching
         .clone()
         .filter(|candidate| !candidate.archived)
-        .map(|candidate| (candidate.change_id, *candidate))
+        .filter_map(|candidate| {
+            let id = candidate.change_id.trim();
+            (!id.is_empty()).then_some((id, *candidate))
+        })
         .collect();
     let archived = matching
         .filter(|candidate| candidate.archived)
-        .map(|candidate| candidate.change_id)
+        .filter_map(|candidate| {
+            let id = candidate.change_id.trim();
+            (!id.is_empty()).then_some(id)
+        })
         .collect();
     (active, archived)
 }
@@ -130,7 +136,8 @@ fn select_subgraph<'a>(
             if visited.len() >= active.len() {
                 break;
             }
-            if let Some((&dep_key, _)) = active.get_key_value(dep.as_str())
+            let dep_trimmed = dep.trim();
+            if let Some((&dep_key, _)) = active.get_key_value(dep_trimmed)
                 && visited.insert(dep_key)
             {
                 queue.push_back(dep_key);
@@ -187,7 +194,7 @@ fn populate_dependency_edges<'a>(
         let unique_parents: alloc::collections::BTreeSet<&'a str> = node
             .depends_on
             .iter()
-            .filter_map(|dep| included.get(dep.as_str()).copied())
+            .filter_map(|dep| included.get(dep.trim()).copied())
             .collect();
         if let Some(deg) = in_degree.get_mut(id) {
             *deg = unique_parents.len();

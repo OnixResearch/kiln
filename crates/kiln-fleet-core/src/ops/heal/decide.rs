@@ -162,11 +162,13 @@ pub fn plan_remediation(
         });
     }
     if let Some(last_started_ms) = summary.latest_started_ms {
-        let cooldown_until_ms = last_started_ms.saturating_add(policy.cooldown_ms);
-        if now_ms < cooldown_until_ms {
+        let cooldown_until_ms = u128::from(last_started_ms) + u128::from(policy.cooldown_ms);
+        let now_u128 = u128::from(now_ms);
+        if now_u128 < cooldown_until_ms {
+            let retry_after_ms = u64::try_from(cooldown_until_ms - now_u128).unwrap_or(u64::MAX);
             return Ok(super::RemediationDecision::DeferCooldown {
                 fingerprint,
-                retry_after_ms: cooldown_until_ms.saturating_sub(now_ms),
+                retry_after_ms,
             });
         }
     }

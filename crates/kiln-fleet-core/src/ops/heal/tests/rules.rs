@@ -216,3 +216,29 @@ fn rejects_oversized_inputs_and_round_trips_serde() -> Result<(), serde_json::Er
     assert_eq!(decoded, decision);
     Ok(())
 }
+
+#[test]
+fn remediation_cooldown_is_not_bypassed_at_u64_max() -> crate::types::CoreResult<()> {
+    let policy = super::super::RemediationPolicy {
+        cooldown_ms: 60_000,
+        ..super::super::RemediationPolicy::default()
+    };
+    let report = super::sample_report(super::super::FailureSource::NixEval);
+    let fp = super::super::compute_failure_fingerprint(&report)?;
+    let history = alloc::vec![super::super::RemediationAttemptRecord {
+        fingerprint: fp,
+        candidate_id: alloc::string::String::from("cand-prev"),
+        attempt_number: 1,
+        started_ms: u64::MAX,
+        active: false,
+    }];
+    let decision = super::super::plan_remediation(&policy, &report, &history, u64::MAX)?;
+    assert!(matches!(
+        decision,
+        super::super::RemediationDecision::DeferCooldown {
+            retry_after_ms: 60_000,
+            ..
+        }
+    ));
+    Ok(())
+}

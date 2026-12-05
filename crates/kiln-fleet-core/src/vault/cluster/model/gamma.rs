@@ -175,11 +175,14 @@ pub fn update_member_state(
                 "member budget draw overflows u64",
             )
         })?;
+    let mut new_state = new_state;
     if let super::SwarmMemberState::Waiting { since_seq } = &new_state {
         member.last_read_seq = member.last_read_seq.max(*since_seq);
     }
-    if let super::SwarmMemberState::PausedQuota { board_cursor, .. } = &new_state {
-        member.last_read_seq = *board_cursor;
+    if let super::SwarmMemberState::PausedQuota { board_cursor, .. } = &mut new_state {
+        let monotonic_cursor = member.last_read_seq.max(*board_cursor);
+        *board_cursor = monotonic_cursor;
+        member.last_read_seq = monotonic_cursor;
     }
     member.state = new_state;
     member.observed_ms = member.observed_ms.max(now_ms);

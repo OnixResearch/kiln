@@ -84,6 +84,10 @@ fn glob_and_unit_patterns_match_expected_paths() {
     ));
     assert!(super::glob_matches_path("docs", "docs/arch/overview.md"));
     assert!(!super::glob_matches_path("docs", "docs-other/a.md"));
+    assert!(!super::glob_matches_path("a*b", "a/mid/b"));
+    assert!(!super::glob_matches_path("foo?bar", "foo/bar"));
+    assert!(!super::glob_matches_path("crates*rs", "crates/kiln/lib.rs"));
+    assert!(super::glob_matches_path("a*b", "dir/a_mid_b"));
     assert_eq!(
         super::match_unit_pattern(".cairn/changes/*", ".cairn/changes/narrow/tasks.md").as_deref(),
         Some(".cairn/changes/narrow")
