@@ -4,6 +4,7 @@ mod dispatch;
 mod doctor;
 mod evidence;
 mod init;
+mod mantle;
 mod nativegit;
 mod qualification;
 mod runtime;
@@ -15,6 +16,7 @@ const COMMAND_CHECK: &str = "check";
 const COMMAND_SERVE: &str = "serve";
 const COMMAND_FLEET: &str = "fleet";
 const COMMAND_CI: &str = "ci";
+const COMMAND_MANTLE: &str = "mantle";
 const COMMAND_EVIDENCE: &str = "evidence";
 const COMMAND_HOST_QUALIFY: &str = "host-qualify";
 const COMMAND_COCKPIT: &str = "cockpit";
@@ -48,6 +50,8 @@ Fleet & CI:
       multi-machine claims & agent dispatch (delegates to kiln-fleet)
   ci --profile PATH --identity BLAKE3 <subcommand> [arguments]
       explicit, profile-pinned HTTPS developer CI client
+  mantle <doctor|build> [options]
+      run live Mantle host preflight or sandboxed builds via kiln-adapter-mantle
   cockpit [--url URL] [--view machines|claims|work|panes|egglog] [--filter TEXT] [--once]
       launch the native terminal Steering Cockpit (OSC 7501 + OSC 7577)
   dashboard --journal PATH --profile PATH
@@ -148,6 +152,12 @@ fn main() {
         osc7577_token: std::env::var(kiln_ui_core::terminal_protocol::OSC_7577_TOKEN_ENV)
             .ok()
             .filter(|value| !value.is_empty()),
+        mantle_store: std::env::var_os("KILN_MANTLE_STORE")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from),
+        mantle_state: std::env::var_os("KILN_MANTLE_STATE")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from),
         clock: runtime::Clock {
             now_instant: std::time::Instant::now,
             now_system: std::time::SystemTime::now,
@@ -183,6 +193,7 @@ fn run_cli(mut arguments: impl Iterator<Item = String>, context: &runtime::Proce
         }
         COMMAND_FLEET => run_fleet(arguments, context),
         COMMAND_CI => run_ci(arguments),
+        COMMAND_MANTLE => std::process::exit(mantle::run(arguments, context)),
         COMMAND_EVIDENCE => run_evidence(arguments),
         COMMAND_HOST_QUALIFY => run_host_qualify(arguments),
         COMMAND_COCKPIT => std::process::exit(cockpit::run(arguments, context)),

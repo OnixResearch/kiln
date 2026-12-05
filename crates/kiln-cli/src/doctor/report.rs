@@ -1,4 +1,4 @@
-const PATH_TOOLS: [&str; 3] = ["git", "jj", "nickel"];
+const PATH_TOOLS: [&str; 5] = ["git", "jj", "nickel", "mantle", "bwrap"];
 const SIBLING_TOOLS: [&str; 2] = ["kiln-fleet", "kiln-web-service"];
 
 /// Evaluate diagnostic checks into a summary report (`is_ok` iff no `Error` checks).

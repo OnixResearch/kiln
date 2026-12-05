@@ -41,6 +41,8 @@ pub(crate) struct ProcessContext {
     pub(crate) current_dir: Result<std::path::PathBuf, String>,
     pub(crate) path_var: Option<std::ffi::OsString>,
     pub(crate) osc7577_token: Option<String>,
+    pub(crate) mantle_store: Option<std::path::PathBuf>,
+    pub(crate) mantle_state: Option<std::path::PathBuf>,
     pub(crate) clock: Clock,
 }
 

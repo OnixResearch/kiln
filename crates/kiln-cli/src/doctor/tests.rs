@@ -238,3 +238,29 @@ fn snapshot_checks_flag_degraded_drifted_and_stuck_finalizers() {
         check.name == "fleet.finalizers" && check.severity == super::CheckSeverity::Error
     }));
 }
+
+#[test]
+fn tool_availability_reports_optional_mantle_and_bwrap() {
+    let context = crate::runtime::ProcessContext {
+        arg0: Some("kiln".to_owned()),
+        current_exe: None,
+        current_dir: Ok(std::path::PathBuf::from(".")),
+        path_var: None,
+        osc7577_token: None,
+        mantle_store: None,
+        mantle_state: None,
+        clock: crate::runtime::Clock {
+            now_instant: std::time::Instant::now,
+            now_system: std::time::SystemTime::now,
+        },
+    };
+    let checks = super::report::check_tool_availability(&context);
+    for tool in ["tool.mantle", "tool.bwrap"] {
+        assert!(
+            checks.iter().any(|check| {
+                check.name == tool && check.severity == super::CheckSeverity::Warning
+            }),
+            "expected optional warning for {tool}, got {checks:?}"
+        );
+    }
+}

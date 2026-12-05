@@ -11,6 +11,8 @@ pub(super) fn process_context() -> crate::runtime::ProcessContext {
         current_dir: Ok(std::path::PathBuf::from(".")),
         path_var: None,
         osc7577_token: None,
+        mantle_store: None,
+        mantle_state: None,
         clock: crate::runtime::Clock {
             now_instant: std::time::Instant::now,
             now_system: fixed_system_time,

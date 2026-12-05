@@ -13,10 +13,13 @@ name = "kiln"
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
 bounded-exec.workspace = true
+kiln-adapter-mantle.workspace = true
 kiln-codec.workspace = true
 kiln-core.workspace = true
 kiln-dashboard.workspace = true
+kiln-provider-api.workspace = true
 kiln-standalone.workspace = true
 kiln-adapter-git.workspace = true
 kiln-implementer.workspace = true

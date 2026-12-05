@@ -13,7 +13,9 @@ use kiln_nix_store::nar::NarBounds;
 use kiln_provider_api::{BuildPort, PortFailure, PortResult};
 
 use crate::mapping::{NormalizedBuild, lower_request, normalize_native_report, shell_outcome};
-use crate::profile::{MantleProfile, admit_profile};
+use crate::profile::{
+    MantleAdmissionMode, MantleProfile, admit_profile, admit_profile_with_mode,
+};
 use crate::runtime::{MantleProcessOutput, MantleRuntime, ProcessInvocation};
 use crate::wire::BuildRequest;
 
@@ -37,6 +39,18 @@ pub struct MantleAdapter<R> {
 impl<R: MantleRuntime> MantleAdapter<R> {
     pub fn new(profile: MantleProfile, runtime: R) -> PortResult<Self> {
         admit_profile(&profile)?;
+        verify_runtime(&profile, &runtime)?;
+        Ok(Self {
+            profile,
+            runtime,
+            builds: BTreeMap::new(),
+        })
+    }
+
+    /// Construct a Mantle build adapter for an operator-installed host binary.
+    /// Still verifies exact executable, plan, and store identity hashes before dispatch.
+    pub fn new_operator_host(profile: MantleProfile, runtime: R) -> PortResult<Self> {
+        admit_profile_with_mode(&profile, MantleAdmissionMode::OperatorHost)?;
         verify_runtime(&profile, &runtime)?;
         Ok(Self {
             profile,
@@ -367,6 +381,13 @@ fn invocation(profile: &MantleProfile) -> ProcessInvocation {
         .plan_path
         .parent()
         .map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let mut environment = Vec::new();
+    if let Some(bwrap) = &profile.runtime.bwrap_executable {
+        environment.push((
+            OsString::from("SNIX_BUILD_BWRAP"),
+            bwrap.clone().into_os_string(),
+        ));
+    }
     ProcessInvocation {
         program: profile.runtime.executable_path.clone(),
         args: vec![
@@ -381,7 +402,7 @@ fn invocation(profile: &MantleProfile) -> ProcessInvocation {
             profile.runtime.plan_path.clone().into_os_string(),
         ],
         current_dir,
-        environment: Vec::new(),
+        environment,
         limits: ExecutionLimits {
             timeout_ms: profile.limits.timeout_milliseconds,
             stdin_max_bytes: profile.limits.stdin_max_bytes,

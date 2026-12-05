@@ -53,6 +53,15 @@ pub struct MantleAdapterLimits {
     pub teardown_timeout_milliseconds: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MantleAdmissionMode {
+    /// Enforce the repository-pinned contract cohort revision and executable binding.
+    PinnedCohort,
+    /// Enforce exact runtime file identities, schemas, capabilities, non-claims,
+    /// absolute paths, and bounds for an operator-installed host Mantle binary.
+    OperatorHost,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MantleRuntimeBinding {
     pub executable_path: PathBuf,
@@ -69,6 +78,10 @@ pub struct MantleRuntimeBinding {
     pub builder_identity: ContentId,
     pub worker_identity: ContentId,
     pub store_identity: ContentId,
+    /// Optional explicit bubblewrap executable passed as `SNIX_BUILD_BWRAP`
+    /// under `EnvironmentMode::Clear` for live host sandboxed builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bwrap_executable: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -133,18 +146,71 @@ impl MantleProfile {
                 .collect(),
         })
     }
+
+    /// Construct a Mantle build profile for an operator-installed host binary.
+    /// Runtime file identities, schemas, capabilities, non-claims, absolute paths,
+    /// and bounds remain strictly enforced by `admit_profile_with_mode(..., OperatorHost)`.
+    pub fn operator_host(
+        profile_id: ProviderProfileId,
+        revision: impl Into<String>,
+        runtime: MantleRuntimeBinding,
+        limits: MantleAdapterLimits,
+    ) -> PortResult<Self> {
+        let revision = revision.into();
+        if revision.trim().is_empty() {
+            return Err(domain(
+                "mantle_profile_revision",
+                "mantle.profile.revision",
+                "Mantle operator-host profile requires a non-empty revision label",
+            ));
+        }
+        Ok(Self {
+            source: PINNED_MANTLE_SOURCE.to_string(),
+            revision: revision.clone(),
+            contract_license: PINNED_MANTLE_CONTRACT_LICENSE.to_string(),
+            cli_license: PINNED_MANTLE_CLI_LICENSE.to_string(),
+            bounded_exec_source: PINNED_BOUNDED_EXEC_SOURCE.to_string(),
+            bounded_exec_revision: PINNED_BOUNDED_EXEC_REVISION.to_string(),
+            bounded_exec_license: PINNED_BOUNDED_EXEC_LICENSE.to_string(),
+            request_schema: REQUEST_SCHEMA.to_string(),
+            observation_schema: OBSERVATION_SCHEMA.to_string(),
+            receipt_schema: RECEIPT_SCHEMA.to_string(),
+            native_report_schema: NATIVE_REPORT_SCHEMA.to_string(),
+            command: PINNED_MANTLE_COMMAND.to_string(),
+            platform: PINNED_MANTLE_PLATFORM.to_string(),
+            provider: CapabilityProfile {
+                contract_version: CONTRACT_VERSION_V1,
+                profile_id,
+                role: ProviderRole::Build,
+                namespace: ExternalRef::new("mantle", "build-provider", &revision)?,
+                operations: required_operations(),
+                outcomes: required_outcomes(),
+                limits: ProviderLimits {
+                    max_request_bytes: limits.max_request_bytes,
+                    max_result_bytes: limits.max_result_bytes,
+                    max_in_flight: limits.max_in_flight,
+                },
+            },
+            runtime,
+            limits,
+            required_non_claims: REQUIRED_NON_CLAIMS
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+        })
+    }
 }
 
 // r[impl kiln.mantle.profile] r[impl kiln.mantle.nonclaims]
 pub fn admit_profile(profile: &MantleProfile) -> PortResult<()> {
-    if profile.source != PINNED_MANTLE_SOURCE
-        || profile.revision != PINNED_MANTLE_REVISION
-        || profile.contract_license != PINNED_MANTLE_CONTRACT_LICENSE
-        || profile.cli_license != PINNED_MANTLE_CLI_LICENSE
-        || profile.bounded_exec_source != PINNED_BOUNDED_EXEC_SOURCE
-        || profile.bounded_exec_revision != PINNED_BOUNDED_EXEC_REVISION
-        || profile.bounded_exec_license != PINNED_BOUNDED_EXEC_LICENSE
-        || profile.request_schema != REQUEST_SCHEMA
+    admit_profile_with_mode(profile, MantleAdmissionMode::PinnedCohort)
+}
+
+pub fn admit_profile_with_mode(
+    profile: &MantleProfile,
+    mode: MantleAdmissionMode,
+) -> PortResult<()> {
+    if profile.request_schema != REQUEST_SCHEMA
         || profile.observation_schema != OBSERVATION_SCHEMA
         || profile.receipt_schema != RECEIPT_SCHEMA
         || profile.native_report_schema != NATIVE_REPORT_SCHEMA
@@ -154,16 +220,50 @@ pub fn admit_profile(profile: &MantleProfile) -> PortResult<()> {
         return Err(domain(
             "mantle_profile_cohort",
             "mantle.profile",
-            "Mantle profile differs from the pinned contract cohort",
+            "Mantle profile differs from the admitted schema, command, or platform",
         ));
     }
-    if profile.runtime.executable_path != *PINNED_MANTLE_EXECUTABLE_PATH
-        || profile.runtime.executable_identity.as_str() != PINNED_MANTLE_EXECUTABLE_BLAKE3
-        || profile.required_non_claims
-            != REQUIRED_NON_CLAIMS
-                .iter()
-                .map(|value| (*value).to_string())
-                .collect::<Vec<_>>()
+    match mode {
+        MantleAdmissionMode::PinnedCohort => {
+            if profile.source != PINNED_MANTLE_SOURCE
+                || profile.revision != PINNED_MANTLE_REVISION
+                || profile.contract_license != PINNED_MANTLE_CONTRACT_LICENSE
+                || profile.cli_license != PINNED_MANTLE_CLI_LICENSE
+                || profile.bounded_exec_source != PINNED_BOUNDED_EXEC_SOURCE
+                || profile.bounded_exec_revision != PINNED_BOUNDED_EXEC_REVISION
+                || profile.bounded_exec_license != PINNED_BOUNDED_EXEC_LICENSE
+            {
+                return Err(domain(
+                    "mantle_profile_cohort",
+                    "mantle.profile",
+                    "Mantle profile differs from the pinned contract cohort",
+                ));
+            }
+            if profile.runtime.executable_path != *PINNED_MANTLE_EXECUTABLE_PATH
+                || profile.runtime.executable_identity.as_str() != PINNED_MANTLE_EXECUTABLE_BLAKE3
+            {
+                return Err(domain(
+                    "mantle_profile_binding",
+                    "mantle.profile",
+                    "Mantle profile identities, capabilities, or non-claims differ from the cohort",
+                ));
+            }
+        }
+        MantleAdmissionMode::OperatorHost => {
+            if profile.source.trim().is_empty() || profile.revision.trim().is_empty() {
+                return Err(domain(
+                    "mantle_profile_cohort",
+                    "mantle.profile",
+                    "Mantle operator-host profile requires non-empty source and revision",
+                ));
+            }
+        }
+    }
+    if profile.required_non_claims
+        != REQUIRED_NON_CLAIMS
+            .iter()
+            .map(|value| (*value).to_string())
+            .collect::<Vec<_>>()
         || profile.provider.operations != required_operations()
         || profile.provider.outcomes != required_outcomes()
         || profile.provider.limits
@@ -206,11 +306,15 @@ fn validate_paths(profile: &MantleProfile) -> PortResult<()> {
         || !runtime.store_path.is_absolute()
         || !runtime.state_path.is_absolute()
         || !runtime.store_identity_path.is_absolute()
+        || runtime
+            .bwrap_executable
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
     {
         return Err(domain(
             "mantle_profile_path",
             "mantle.profile.runtime",
-            "Mantle executable, plan, store prefix, store, and state paths must be absolute",
+            "Mantle executable, plan, store prefix, store, state, and bwrap paths must be absolute",
         ));
     }
     Ok(())

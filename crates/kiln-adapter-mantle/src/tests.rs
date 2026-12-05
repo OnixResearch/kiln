@@ -83,6 +83,7 @@ fn profile() -> MantleProfile {
             builder_identity: content('4'),
             worker_identity: content('5'),
             store_identity: content('6'),
+            bwrap_executable: None,
         },
         limits(),
     )
@@ -210,6 +211,7 @@ fn exited_with_status(process_status: i32, bytes: Vec<u8>) -> MantleProcessOutpu
 
 #[derive(Debug)]
 struct FakeRuntime {
+    executable_path: PathBuf,
     executable_identity: ContentId,
     plan_identity: ContentId,
     identity_checks: Cell<usize>,
@@ -222,6 +224,7 @@ struct FakeRuntime {
 impl FakeRuntime {
     fn with_outputs(outputs: impl IntoIterator<Item = MantleProcessOutput>) -> Self {
         Self {
+            executable_path: PathBuf::from(PINNED_MANTLE_EXECUTABLE_PATH),
             executable_identity: ContentId::from_blake3_hex(PINNED_MANTLE_EXECUTABLE_BLAKE3)
                 .unwrap_or_else(|_| unreachable!()),
             plan_identity: content('2'),
@@ -238,7 +241,7 @@ impl MantleRuntime for FakeRuntime {
     fn file_identity(&self, path: &Path, _max_bytes: u64) -> PortResult<ContentId> {
         self.identity_checks
             .set(self.identity_checks.get().saturating_add(1));
-        if path == Path::new(PINNED_MANTLE_EXECUTABLE_PATH) {
+        if path == self.executable_path.as_path() {
             Ok(self.executable_identity.clone())
         } else if path == Path::new("/etc/kiln/mantle-plan.ncl") {
             Ok(self.plan_identity.clone())
@@ -1091,4 +1094,90 @@ fn wire_contract_rejects_malformed_deserialization_and_non_success_products() {
         *path = serde_json::json!("/var/lib/kiln/mantle-store/./binary");
     }
     assert!(report_is_rejected(curdir_store));
+}
+
+#[test]
+fn operator_host_mode_admits_host_binary_and_passes_bwrap_while_pinned_cohort_rejects_it() {
+    let host_exe = PathBuf::from("/run/current-system/sw/bin/mantle");
+    let host_bwrap = PathBuf::from("/run/current-system/sw/bin/bwrap");
+    let host_exe_id = content('a');
+    let binding = MantleRuntimeBinding {
+        executable_path: host_exe.clone(),
+        executable_identity: host_exe_id.clone(),
+        plan_path: PathBuf::from("/etc/kiln/mantle-plan.ncl"),
+        plan_identity: content('2'),
+        policy_identity: content('3'),
+        store_prefix: PathBuf::from("/mantle/store"),
+        store_path: PathBuf::from("/var/lib/kiln/mantle-store"),
+        state_path: PathBuf::from("/var/lib/kiln/mantle-state"),
+        store_identity_path: PathBuf::from("/var/lib/kiln/mantle-state/store-identity.json"),
+        builder_identity: content('4'),
+        worker_identity: content('5'),
+        store_identity: content('6'),
+        bwrap_executable: Some(host_bwrap.clone()),
+    };
+    let host_profile = MantleProfile::operator_host(
+        ProviderProfileId::new("mantle-build-v1").unwrap_or_else(|_| unreachable!()),
+        "e940020ad766152a0bbda8f8b5b99542af7f01c7",
+        binding,
+        limits(),
+    )
+    .unwrap_or_else(|_| unreachable!());
+
+    // Strict pinned cohort must still refuse non-cohort revision/executable.
+    assert!(admit_profile(&host_profile).is_err());
+    assert!(
+        admit_profile_with_mode(&host_profile, crate::MantleAdmissionMode::OperatorHost).is_ok()
+    );
+
+    // Negative: relative bwrap path is rejected.
+    let mut bad_bwrap = host_profile.clone();
+    bad_bwrap.runtime.bwrap_executable = Some(PathBuf::from("bwrap"));
+    assert!(
+        admit_profile_with_mode(&bad_bwrap, crate::MantleAdmissionMode::OperatorHost).is_err()
+    );
+
+    // Negative: empty revision or drifted schema is rejected even in OperatorHost mode.
+    assert!(
+        MantleProfile::operator_host(
+            ProviderProfileId::new("mantle-build-v1").unwrap_or_else(|_| unreachable!()),
+            "   ",
+            host_profile.runtime.clone(),
+            limits(),
+        )
+        .is_err()
+    );
+    let mut bad_schema = host_profile.clone();
+    bad_schema.native_report_schema = "drifted-schema-v9".to_string();
+    assert!(
+        admit_profile_with_mode(&bad_schema, crate::MantleAdmissionMode::OperatorHost).is_err()
+    );
+
+    // Positive: live dispatch through MantleAdapter::new_operator_host propagates SNIX_BUILD_BWRAP.
+    let mut runtime = FakeRuntime::with_outputs([MantleProcessOutput::Exited {
+        process_status: Some(0),
+        stdout: success_report(false, true),
+        stderr: Vec::new(),
+    }]);
+    runtime.executable_path = host_exe;
+    runtime.executable_identity = host_exe_id;
+    let mut adapter = MantleAdapter::new_operator_host(host_profile, runtime)
+        .unwrap_or_else(|_| unreachable!());
+    let observation = adapter.dispatch(&plan()).unwrap_or_else(|_| unreachable!());
+    assert_eq!(observation.outcome, BuildEvaluationOutcome::Success);
+    assert_eq!(adapter.runtime().invocations.len(), 1);
+    assert_eq!(
+        adapter
+            .runtime()
+            .invocations
+            .first()
+            .map(|invocation| invocation.environment.as_slice()),
+        Some(
+            [(
+                std::ffi::OsString::from("SNIX_BUILD_BWRAP"),
+                host_bwrap.into_os_string(),
+            )]
+            .as_slice()
+        )
+    );
 }
