@@ -66,6 +66,38 @@ pub(in crate::cockpit) fn json_response(
     }
 }
 
+pub(in crate::cockpit) fn sanitize_service_label(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "local-coordinator";
+    }
+    let without_scheme = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "0.0.0.0"
+        || host == "::1"
+    {
+        "local-coordinator"
+    } else {
+        trimmed
+    }
+}
+
 pub(in crate::cockpit) fn escape_html(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {

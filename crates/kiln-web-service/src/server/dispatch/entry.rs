@@ -158,6 +158,9 @@ fn route_api(
     if path == crate::cockpit::EVENTS_ROUTE {
         return crate::server::bus::sse::cockpit_events_response(request, context, principal);
     }
+    if path == crate::pulse::PULSE_ROUTE {
+        return crate::pulse::pulse_response(request, context, principal);
+    }
     if path == crate::ci_projection::MATRIX_ROUTE {
         return super::api::matrix_response_for_request(request, context, principal);
     }

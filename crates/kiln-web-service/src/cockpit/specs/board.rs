@@ -70,17 +70,29 @@ pub(in crate::cockpit) fn render_cairn_section_with_options(
         hidden_modules_input,
     };
     let limit = crate::cockpit::core::constants::MAX_DISPLAYED_CAIRN_PROJECTS;
+    let mut remaining_inline_changes = crate::cockpit::core::constants::MAX_INLINE_ROWS;
+    let mut displayed_inline_changes = 0usize;
     let mut projects_html = String::new();
     for proj in rows.iter().take(limit) {
-        projects_html.push_str(&render_project_row(proj, changes, &ctx));
+        let (row_html, shown) =
+            render_project_row(proj, changes, &ctx, &mut remaining_inline_changes);
+        displayed_inline_changes = displayed_inline_changes.saturating_add(shown);
+        projects_html.push_str(&row_html);
     }
     if project_count > limit {
         projects_html.push_str(&format!(
             "<div class=\"muted mono\">Showing {limit} of {project_count} enrolled projects.</div>"
         ));
     }
+    let changes_cap_badge = if total_open_changes > displayed_inline_changes {
+        format!(
+            " <span class=\"pill\">Showing {displayed_inline_changes} of {total_open_changes} total</span>"
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "<section class=\"card\"><div class=\"row\"><div class=\"row-head\"><div class=\"card-title\">CAIRN PROJECTS ({project_count})</div>{total_changes_badge}</div><div class=\"actions\">{sync_all_form}</div></div>{projects_html}</section>"
+        "<section class=\"card\"><div class=\"row\"><div class=\"row-head\"><div class=\"card-title\">CAIRN PROJECTS ({project_count})</div>{total_changes_badge}{changes_cap_badge}</div><div class=\"actions\">{sync_all_form}</div></div>{projects_html}</section>"
     )
 }
 
@@ -144,7 +156,8 @@ fn render_project_row(
     proj: &serde_json::Value,
     changes: Option<&[serde_json::Value]>,
     ctx: &super::ledger::ChangesContext<'_>,
-) -> String {
+    remaining_inline_changes: &mut usize,
+) -> (String, usize) {
     let repository = proj
         .get("repository")
         .or_else(|| proj.get("repo"))
@@ -191,12 +204,20 @@ fn render_project_row(
         String::new()
     };
     let launch_form = render_project_launch_form(repository, has_checkout, open_changes, ctx);
-    let changes_details_html =
-        super::ledger::render_project_cairn_changes_details(repository, has_checkout, changes, ctx);
-    format!(
-        "<div class=\"row row-cairn\"><div class=\"cairn-top\"><div class=\"row-head\"><strong>{}</strong>{repo_html}{mode_badge}</div><div class=\"actions\"><span class=\"{open_cls}\">{open_label}</span><span class=\"pill\">{}</span></div></div><div class=\"cairn-controls\">{launch_form}</div>{changes_details_html}</div>",
-        crate::cockpit::core::util::escape_html(name),
-        crate::cockpit::core::util::escape_html(&progress_txt),
+    let (changes_details_html, shown) = super::ledger::render_project_cairn_changes_details(
+        repository,
+        has_checkout,
+        changes,
+        ctx,
+        remaining_inline_changes,
+    );
+    (
+        format!(
+            "<div class=\"row row-cairn\"><div class=\"cairn-top\"><div class=\"row-head\"><strong>{}</strong>{repo_html}{mode_badge}</div><div class=\"actions\"><span class=\"{open_cls}\">{open_label}</span><span class=\"pill\">{}</span></div></div><div class=\"cairn-controls\">{launch_form}</div>{changes_details_html}</div>",
+            crate::cockpit::core::util::escape_html(name),
+            crate::cockpit::core::util::escape_html(&progress_txt),
+        ),
+        shown,
     )
 }
 

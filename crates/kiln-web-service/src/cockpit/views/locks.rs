@@ -134,16 +134,7 @@ fn format_claim_scope(c: &serde_json::Value) -> String {
 }
 
 fn claim_json_is_open(c: &serde_json::Value) -> bool {
-    match c.get("state") {
-        None | Some(serde_json::Value::Null) => true,
-        Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("open"),
-        Some(serde_json::Value::Object(map)) => {
-            map.contains_key("open") || map.contains_key("Open")
-        }
-        Some(
-            serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::Array(_),
-        ) => false,
-    }
+    super::agents::claim_is_open(c)
 }
 
 pub(in crate::cockpit) fn render_claims_section(

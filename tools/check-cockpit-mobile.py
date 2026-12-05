@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Zero-dependency Cockpit Mobile & Desktop visual gate verifier.
+"""Zero-dependency Cockpit Mobile, Desktop & Fleet-Pulse truth gate verifier.
 
 Modes:
   --self-test   Runs offline pure-logic & contract tests (no browser/network needed).
   --url <URL>   Checks HTTP 200 and drives headless Chromium at mobile (390x844)
                 and desktop (1440x900) viewports via DevTools Protocol (CDP),
                 asserting zero horizontal overflow, presence of
-                "MANTLE EXECUTOR TELEMETRY", and zero uncaught page/JS errors.
+                "MANTLE EXECUTOR TELEMETRY", zero uncaught page/JS errors, and
+                zero leaked "https://localhost:9443" URLs.
+  --pulse-url   Optional GET /api/cockpit/pulse URL to verify live
+                `kiln.fleet-pulse.v1` payload truth alongside viewport checks.
 """
 
 from __future__ import annotations
@@ -29,6 +32,15 @@ from dataclasses import dataclass
 from typing import Any
 
 REQUIRED_MARKER = "MANTLE EXECUTOR TELEMETRY"
+FORBIDDEN_URL_LEAK = "https://localhost:9443"
+FLEET_PULSE_SCHEMA = "kiln.fleet-pulse.v1"
+FLEET_PULSE_LIST_FIELDS: tuple[str, ...] = (
+    "active_agents",
+    "hosts",
+    "swarm_news",
+    "deploy_receipts",
+    "lattice_runs",
+)
 VIEWPORTS: tuple[tuple[str, int, int], ...] = (
     ("mobile", 390, 844),
     ("desktop", 1440, 900),
@@ -47,6 +59,29 @@ class ViewportMetrics:
     inner_width: int
     marker_present: bool
     uncaught_errors: tuple[str, ...]
+    leaked_localhost_url: bool = False
+
+
+@dataclass(frozen=True)
+class PulseValidationResult:
+    passed: bool
+    failures: tuple[str, ...]
+    schema: str | None = None
+    host_count: int = 0
+    active_agent_count: int = 0
+    http_status: int | None = None
+    url: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "schema": self.schema,
+            "host_count": self.host_count,
+            "active_agent_count": self.active_agent_count,
+            "http_status": self.http_status,
+            "url": self.url,
+            "failures": list(self.failures),
+        }
 
 
 @dataclass(frozen=True)
@@ -54,9 +89,10 @@ class GateEvaluation:
     passed: bool
     failures: tuple[str, ...]
     viewports: tuple[ViewportMetrics, ...]
+    pulse: PulseValidationResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": "kiln.cockpit-mobile-gate.v1",
             "verdict": "PASS" if self.passed else "FAIL",
             "failures": list(self.failures),
@@ -70,11 +106,120 @@ class GateEvaluation:
                     "inner_width": v.inner_width,
                     "overflow_px": max(0, v.scroll_width - v.inner_width),
                     "marker_present": v.marker_present,
+                    "leaked_localhost_url": v.leaked_localhost_url,
                     "uncaught_errors": list(v.uncaught_errors),
                 }
                 for v in self.viewports
             ],
         }
+        if self.pulse is not None:
+            payload["pulse"] = self.pulse.to_dict()
+        return payload
+
+
+def detect_forbidden_url_leak(rendered_html_or_text: str) -> bool:
+    """Pure detector for leaked https://localhost:9443 references in rendered HTML/text."""
+    return FORBIDDEN_URL_LEAK in rendered_html_or_text
+
+
+def validate_fleet_pulse_payload(
+    payload_bytes: bytes | bytearray | str,
+) -> PulseValidationResult:
+    """Pure fail-closed validator for `kiln.fleet-pulse.v1` JSON payloads."""
+    if isinstance(payload_bytes, (bytes, bytearray)):
+        try:
+            text = bytes(payload_bytes).decode("utf-8", errors="strict")
+        except UnicodeDecodeError as err:
+            return PulseValidationResult(
+                passed=False,
+                failures=(f"fleet_pulse: payload is not valid UTF-8: {err}",),
+            )
+    elif isinstance(payload_bytes, str):
+        text = payload_bytes
+    else:
+        return PulseValidationResult(
+            passed=False,
+            failures=(
+                f"fleet_pulse: expected bytes or str payload, got {type(payload_bytes).__name__}",
+            ),
+        )
+
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as err:
+        return PulseValidationResult(
+            passed=False,
+            failures=(f"fleet_pulse: malformed JSON: {err}",),
+        )
+
+    if not isinstance(parsed, dict):
+        return PulseValidationResult(
+            passed=False,
+            failures=(
+                f"fleet_pulse: top-level JSON must be an object, got {type(parsed).__name__}",
+            ),
+        )
+
+    failures: list[str] = []
+    schema_val = parsed.get("schema")
+    schema_str = schema_val if isinstance(schema_val, str) else None
+    if schema_val != FLEET_PULSE_SCHEMA:
+        failures.append(
+            f"fleet_pulse: expected schema {FLEET_PULSE_SCHEMA!r}, got {schema_val!r}"
+        )
+
+    for field in FLEET_PULSE_LIST_FIELDS:
+        if field not in parsed or not isinstance(parsed[field], list):
+            failures.append(f"fleet_pulse: field {field!r} must be a JSON list")
+
+    hosts = parsed.get("hosts")
+    host_count = len(hosts) if isinstance(hosts, list) else 0
+    if isinstance(hosts, list) and host_count == 0:
+        failures.append("fleet_pulse: field 'hosts' must be non-empty")
+
+    active_agents = parsed.get("active_agents")
+    active_agent_count = len(active_agents) if isinstance(active_agents, list) else 0
+
+    return PulseValidationResult(
+        passed=len(failures) == 0,
+        failures=tuple(failures),
+        schema=schema_str,
+        host_count=host_count,
+        active_agent_count=active_agent_count,
+    )
+
+
+def evaluate_pulse_probe(
+    url: str,
+    http_status: int,
+    payload_bytes: bytes,
+    transport_error: str | None = None,
+) -> PulseValidationResult:
+    """Pure evaluator for a live GET /api/cockpit/pulse HTTP response."""
+    if transport_error is not None:
+        return PulseValidationResult(
+            passed=False,
+            failures=(f"fleet_pulse ({url}): request failed: {transport_error}",),
+            http_status=http_status,
+            url=url,
+        )
+    if http_status != 200:
+        return PulseValidationResult(
+            passed=False,
+            failures=(f"fleet_pulse ({url}): expected HTTP 200, got {http_status}",),
+            http_status=http_status,
+            url=url,
+        )
+    validated = validate_fleet_pulse_payload(payload_bytes)
+    return PulseValidationResult(
+        passed=validated.passed,
+        failures=validated.failures,
+        schema=validated.schema,
+        host_count=validated.host_count,
+        active_agent_count=validated.active_agent_count,
+        http_status=http_status,
+        url=url,
+    )
 
 
 def evaluate_viewport(metrics: ViewportMetrics) -> list[str]:
@@ -98,6 +243,10 @@ def evaluate_viewport(metrics: ViewportMetrics) -> list[str]:
         failures.append(
             f"{metrics.name}: missing required marker {REQUIRED_MARKER!r}"
         )
+    if metrics.leaked_localhost_url:
+        failures.append(
+            f"{metrics.name}: rendered page leaked forbidden URL {FORBIDDEN_URL_LEAK!r}"
+        )
     if metrics.uncaught_errors:
         failures.append(
             f"{metrics.name}: {len(metrics.uncaught_errors)} uncaught error(s): "
@@ -106,8 +255,11 @@ def evaluate_viewport(metrics: ViewportMetrics) -> list[str]:
     return failures
 
 
-def evaluate_gate(viewports: tuple[ViewportMetrics, ...]) -> GateEvaluation:
-    """Pure functional evaluator across all required viewports."""
+def evaluate_gate(
+    viewports: tuple[ViewportMetrics, ...],
+    pulse: PulseValidationResult | None = None,
+) -> GateEvaluation:
+    """Pure functional evaluator across all required viewports and optional pulse probe."""
     failures: list[str] = []
     seen = {v.name for v in viewports}
     for req_name, _, _ in VIEWPORTS:
@@ -115,10 +267,13 @@ def evaluate_gate(viewports: tuple[ViewportMetrics, ...]) -> GateEvaluation:
             failures.append(f"missing required viewport evaluation: {req_name}")
     for v in viewports:
         failures.extend(evaluate_viewport(v))
+    if pulse is not None and not pulse.passed:
+        failures.extend(pulse.failures)
     return GateEvaluation(
         passed=len(failures) == 0,
         failures=tuple(failures),
         viewports=viewports,
+        pulse=pulse,
     )
 
 
@@ -129,6 +284,22 @@ def check_http_status(url: str, timeout_secs: float) -> int:
             return int(resp.status)
     except urllib.error.HTTPError as err:
         return int(err.code)
+
+
+def fetch_fleet_pulse(url: str, timeout_secs: float) -> tuple[int, bytes, str | None]:
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_secs) as resp:
+            return int(resp.status), resp.read(), None
+    except urllib.error.HTTPError as err:
+        body = err.read() if err.fp is not None else b""
+        return int(err.code), body, None
+    except (urllib.error.URLError, OSError) as err:
+        return 0, b"", str(err)
 
 
 def discover_chromium(explicit_path: str | None) -> str:
@@ -353,10 +524,13 @@ def probe_viewport_with_chromium(
             expr = (
                 "(() => {"
                 "  const bodyText = (document.body && document.body.innerText) || '';"
+                "  const html = (document.documentElement && document.documentElement.outerHTML) || '';"
+                f"  const forbidden = {json.dumps(FORBIDDEN_URL_LEAK)};"
                 "  return {"
                 "    scrollWidth: document.documentElement ? document.documentElement.scrollWidth : 0,"
                 "    innerWidth: window.innerWidth || 0,"
-                f"    markerPresent: bodyText.includes({json.dumps(REQUIRED_MARKER)})"
+                f"    markerPresent: bodyText.includes({json.dumps(REQUIRED_MARKER)}),"
+                "    leakedLocalhostUrl: html.includes(forbidden) || bodyText.includes(forbidden)"
                 "  };"
                 "})()"
             )
@@ -374,6 +548,7 @@ def probe_viewport_with_chromium(
                 inner_width=int(val.get("innerWidth", 0)),
                 marker_present=bool(val.get("markerPresent", False)),
                 uncaught_errors=tuple(client.exceptions),
+                leaked_localhost_url=bool(val.get("leakedLocalhostUrl", False)),
             )
         finally:
             if client is not None:
@@ -391,7 +566,7 @@ def probe_viewport_with_chromium(
 
 
 def run_self_test() -> GateEvaluation:
-    """Offline positive & negative contract tests for the Cockpit mobile visual gate."""
+    """Offline positive & negative contract tests for the Cockpit visual & pulse truth gate."""
     # Positive: clean mobile (390x844) + desktop (1440x900) snapshots must PASS.
     good_mobile = ViewportMetrics(
         name="mobile",
@@ -402,6 +577,7 @@ def run_self_test() -> GateEvaluation:
         inner_width=390,
         marker_present=True,
         uncaught_errors=(),
+        leaked_localhost_url=False,
     )
     good_desktop = ViewportMetrics(
         name="desktop",
@@ -412,6 +588,7 @@ def run_self_test() -> GateEvaluation:
         inner_width=1440,
         marker_present=True,
         uncaught_errors=(),
+        leaked_localhost_url=False,
     )
     ok_eval = evaluate_gate((good_mobile, good_desktop))
     assert ok_eval.passed, f"expected clean viewports to pass, got {ok_eval.failures}"
@@ -426,6 +603,7 @@ def run_self_test() -> GateEvaluation:
         inner_width=390,
         marker_present=True,
         uncaught_errors=(),
+        leaked_localhost_url=False,
     )
     overflow_eval = evaluate_gate((overflow_mobile, good_desktop))
     assert not overflow_eval.passed, "expected mobile overflow to fail"
@@ -441,6 +619,7 @@ def run_self_test() -> GateEvaluation:
         inner_width=1440,
         marker_present=False,
         uncaught_errors=(),
+        leaked_localhost_url=False,
     )
     marker_eval = evaluate_gate((good_mobile, missing_marker))
     assert not marker_eval.passed, "expected missing marker to fail"
@@ -456,6 +635,7 @@ def run_self_test() -> GateEvaluation:
         inner_width=390,
         marker_present=True,
         uncaught_errors=("ReferenceError: mantleStatus is not defined",),
+        leaked_localhost_url=False,
     )
     err_eval = evaluate_gate((js_err, good_desktop))
     assert not err_eval.passed, "expected uncaught JS error to fail"
@@ -470,6 +650,7 @@ def run_self_test() -> GateEvaluation:
         inner_width=390,
         marker_present=True,
         uncaught_errors=(),
+        leaked_localhost_url=False,
     )
     http_eval = evaluate_gate((bad_http, good_desktop))
     assert not http_eval.passed, "expected HTTP 503 to fail"
@@ -478,22 +659,164 @@ def run_self_test() -> GateEvaluation:
     partial_eval = evaluate_gate((good_mobile,))
     assert not partial_eval.passed, "expected partial viewport set to fail"
 
-    return ok_eval
+    # Positive & Negative 6: https://localhost:9443 HTML leak detector.
+    clean_html = (
+        "<html><body><main>MANTLE EXECUTOR TELEMETRY "
+        "<a href=\"https://kiln.blr.dev\">Kiln</a></main></body></html>"
+    )
+    assert not detect_forbidden_url_leak(clean_html), "clean HTML must not trigger leak detector"
+
+    leaked_html = (
+        "<html><body><main>MANTLE EXECUTOR TELEMETRY "
+        "<a href=\"https://localhost:9443/api/cockpit/pulse\">broken</a></main></body></html>"
+    )
+    assert detect_forbidden_url_leak(leaked_html), "leaked https://localhost:9443 must trigger detector"
+
+    leaked_mobile = ViewportMetrics(
+        name="mobile",
+        width=390,
+        height=844,
+        http_status=200,
+        scroll_width=390,
+        inner_width=390,
+        marker_present=True,
+        uncaught_errors=(),
+        leaked_localhost_url=True,
+    )
+    leak_eval = evaluate_gate((leaked_mobile, good_desktop))
+    assert not leak_eval.passed, "expected leaked https://localhost:9443 viewport to fail"
+    assert any(FORBIDDEN_URL_LEAK in f for f in leak_eval.failures)
+
+    # Positive & Negative 7: validate_fleet_pulse_payload & evaluate_pulse_probe.
+    valid_pulse_bytes = json.dumps(
+        {
+            "schema": FLEET_PULSE_SCHEMA,
+            "generated_at": "2026-12-05T21:33:00Z",
+            "active_agents": [
+                {
+                    "host": "britton-desktop",
+                    "tool": "antigravity",
+                    "scope": "onixresearch/kiln",
+                }
+            ],
+            "hosts": [
+                {"host": "britton-desktop", "status": "online"},
+                {"host": "aspen3", "status": "online"},
+            ],
+            "swarm_news": [{"group": "bots.announce", "subject": "Phase 6 live"}],
+            "deploy_receipts": [{"host": "britton-desktop", "smoke_ok": True}],
+            "lattice_runs": [{"workflow": "kiln-test-loop", "verdict": "PASS"}],
+        }
+    ).encode("utf-8")
+    valid_pulse = validate_fleet_pulse_payload(valid_pulse_bytes)
+    assert valid_pulse.passed, f"expected valid fleet pulse to pass, got {valid_pulse.failures}"
+    assert valid_pulse.schema == FLEET_PULSE_SCHEMA
+    assert valid_pulse.host_count == 2
+    assert valid_pulse.active_agent_count == 1
+
+    pulse_probe_ok = evaluate_pulse_probe(
+        "http://127.0.0.1:4173/api/cockpit/pulse", 200, valid_pulse_bytes
+    )
+    assert pulse_probe_ok.passed, f"expected HTTP 200 valid pulse probe to pass, got {pulse_probe_ok.failures}"
+    combined_ok = evaluate_gate((good_mobile, good_desktop), pulse=pulse_probe_ok)
+    assert combined_ok.passed, f"expected combined viewport+pulse gate to pass, got {combined_ok.failures}"
+
+    # Negative pulse A: malformed JSON must fail closed.
+    bad_json_pulse = validate_fleet_pulse_payload(b"{not-valid-json")
+    assert not bad_json_pulse.passed, "expected malformed JSON pulse to fail"
+    assert any("malformed JSON" in f for f in bad_json_pulse.failures)
+
+    # Negative pulse B: invalid UTF-8 bytes must fail closed.
+    bad_utf8_pulse = validate_fleet_pulse_payload(b"\xff\xfe")
+    assert not bad_utf8_pulse.passed, "expected invalid UTF-8 pulse to fail"
+
+    # Negative pulse C: non-object top-level JSON must fail closed.
+    non_obj_pulse = validate_fleet_pulse_payload(b"[]")
+    assert not non_obj_pulse.passed, "expected non-object JSON pulse to fail"
+
+    # Negative pulse D: wrong schema must fail closed.
+    wrong_schema_bytes = json.dumps(
+        {
+            "schema": "kiln.fleet-pulse.v0",
+            "active_agents": [],
+            "hosts": [{"host": "britton-desktop"}],
+            "swarm_news": [],
+            "deploy_receipts": [],
+            "lattice_runs": [],
+        }
+    ).encode("utf-8")
+    wrong_schema_pulse = validate_fleet_pulse_payload(wrong_schema_bytes)
+    assert not wrong_schema_pulse.passed, "expected wrong pulse schema to fail"
+    assert any("schema" in f for f in wrong_schema_pulse.failures)
+
+    # Negative pulse E: empty hosts list must fail closed.
+    empty_hosts_bytes = json.dumps(
+        {
+            "schema": FLEET_PULSE_SCHEMA,
+            "active_agents": [],
+            "hosts": [],
+            "swarm_news": [],
+            "deploy_receipts": [],
+            "lattice_runs": [],
+        }
+    ).encode("utf-8")
+    empty_hosts_pulse = validate_fleet_pulse_payload(empty_hosts_bytes)
+    assert not empty_hosts_pulse.passed, "expected empty hosts list to fail"
+    assert any("non-empty" in f for f in empty_hosts_pulse.failures)
+
+    # Negative pulse F: missing or non-list required list fields must fail closed.
+    bad_fields_bytes = json.dumps(
+        {
+            "schema": FLEET_PULSE_SCHEMA,
+            "active_agents": {},
+            "hosts": [{"host": "britton-desktop"}],
+            "swarm_news": [],
+            "deploy_receipts": "not-a-list",
+        }
+    ).encode("utf-8")
+    bad_fields_pulse = validate_fleet_pulse_payload(bad_fields_bytes)
+    assert not bad_fields_pulse.passed, "expected non-list/missing fields to fail"
+    assert any("active_agents" in f for f in bad_fields_pulse.failures)
+    assert any("deploy_receipts" in f for f in bad_fields_pulse.failures)
+    assert any("lattice_runs" in f for f in bad_fields_pulse.failures)
+
+    # Negative pulse G: non-200 HTTP or transport error in pulse probe must fail gate.
+    bad_pulse_http = evaluate_pulse_probe(
+        "http://127.0.0.1:4173/api/cockpit/pulse", 502, b""
+    )
+    assert not bad_pulse_http.passed, "expected HTTP 502 pulse probe to fail"
+    bad_pulse_gate = evaluate_gate((good_mobile, good_desktop), pulse=bad_pulse_http)
+    assert not bad_pulse_gate.passed, "expected gate with failed pulse probe to fail"
+
+    bad_pulse_net = evaluate_pulse_probe(
+        "http://127.0.0.1:4173/api/cockpit/pulse",
+        0,
+        b"",
+        transport_error="connection refused",
+    )
+    assert not bad_pulse_net.passed, "expected transport error pulse probe to fail"
+
+    return combined_ok
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify Kiln Cockpit mobile (390x844) & desktop (1440x900) layout invariants."
+        description="Verify Kiln Cockpit mobile (390x844), desktop (1440x900), and live fleet-pulse truth invariants."
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
         "--self-test",
         action="store_true",
-        help="Run offline positive/negative visual gate self-tests without launching Chromium.",
+        help="Run offline positive/negative visual & pulse truth gate self-tests without launching Chromium.",
     )
     mode.add_argument(
         "--url",
         help="Cockpit URL to verify (e.g. http://127.0.0.1:4173/).",
+    )
+    parser.add_argument(
+        "--pulse-url",
+        default=None,
+        help="Optional GET /api/cockpit/pulse URL to validate kiln.fleet-pulse.v1 payload alongside viewport checks.",
     )
     parser.add_argument(
         "--chromium",
@@ -531,7 +854,11 @@ def main(argv: list[str] | None = None) -> int:
                     timeout_secs=args.timeout,
                 )
             )
-        result = evaluate_gate(tuple(metrics))
+        pulse_result: PulseValidationResult | None = None
+        if args.pulse_url:
+            p_status, p_body, p_err = fetch_fleet_pulse(args.pulse_url, args.timeout)
+            pulse_result = evaluate_pulse_probe(args.pulse_url, p_status, p_body, p_err)
+        result = evaluate_gate(tuple(metrics), pulse=pulse_result)
 
     if args.json:
         print(json.dumps(result.to_dict(), indent=2))
@@ -542,7 +869,14 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"  {vp.name} ({vp.width}x{vp.height}): http={vp.http_status} "
                 f"scrollWidth={vp.scroll_width} innerWidth={vp.inner_width} "
-                f"marker={vp.marker_present} errors={len(vp.uncaught_errors)}"
+                f"marker={vp.marker_present} leaked_localhost={vp.leaked_localhost_url} "
+                f"errors={len(vp.uncaught_errors)}"
+            )
+        if result.pulse is not None:
+            print(
+                f"  pulse ({result.pulse.url or 'offline'}): passed={result.pulse.passed} "
+                f"schema={result.pulse.schema} hosts={result.pulse.host_count} "
+                f"active_agents={result.pulse.active_agent_count}"
             )
         for failure in result.failures:
             print(f"  FAIL: {failure}", file=sys.stderr)

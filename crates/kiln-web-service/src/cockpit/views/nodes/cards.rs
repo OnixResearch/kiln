@@ -6,6 +6,7 @@ struct MachineContext<'a> {
     scheduling_json: Option<&'a serde_json::Value>,
     budgets: &'a [kiln_core::fleet::scheduling::FleetDisruptionBudget],
     unavailable_hosts: &'a std::collections::BTreeSet<String>,
+    active_agents_by_host: &'a std::collections::BTreeMap<String, usize>,
     hidden_modules_input: &'a str,
 }
 
@@ -74,6 +75,7 @@ pub(in crate::cockpit) fn render_machines_section(
     machines: Option<&[serde_json::Value]>,
     drift_json: Option<&serde_json::Value>,
     scheduling_json: Option<&serde_json::Value>,
+    active_agents_by_host: &std::collections::BTreeMap<String, usize>,
     hidden_modules_input: &str,
 ) -> String {
     let (budgets, unavailable_hosts) = extract_disruption_context(machines, scheduling_json);
@@ -83,6 +85,7 @@ pub(in crate::cockpit) fn render_machines_section(
         scheduling_json,
         budgets: &budgets,
         unavailable_hosts: &unavailable_hosts,
+        active_agents_by_host,
         hidden_modules_input,
     };
     let mut machines_html = String::new();
@@ -130,7 +133,15 @@ fn render_machine_row(m: &serde_json::Value, ctx: &MachineContext<'_>) -> String
                 .and_then(|entry| entry.pointer("/drift/state"))
         })
         .and_then(serde_json::Value::as_str);
-    let drift_badge = super::pills::format_drift_badge(drift_state);
+    let is_healthy_false_drift =
+        super::pills::is_healthy_false_drift(m, ctx.drift_json, name);
+    let drift_badge = super::pills::format_drift_badge(drift_state, is_healthy_false_drift);
+    let active_agents_count = ctx
+        .active_agents_by_host
+        .get(&name.to_ascii_lowercase())
+        .copied()
+        .unwrap_or(0);
+    let active_agents_badge = super::pills::format_active_agents_badge(active_agents_count);
     let sched_pause = ctx
         .scheduling_json
         .and_then(|s| s.get("pauses"))
@@ -148,7 +159,7 @@ fn render_machine_row(m: &serde_json::Value, ctx: &MachineContext<'_>) -> String
     let is_degraded = drift_state == Some("degraded");
     let control_forms = render_machine_controls(name, is_paused, is_degraded, is_draining, ctx);
     format!(
-        "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong>{escaped_name}</strong><span class=\"{state_cls}\">{}</span>{drift_badge}{pause_badge}{taint_badge}{slots_badges}{conditions_badges}</div></div><div class=\"actions\">{pressure_badge}{control_forms}</div></div>",
+        "<div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><strong>{escaped_name}</strong><span class=\"{state_cls}\">{}</span>{drift_badge}{pause_badge}{taint_badge}{active_agents_badge}{slots_badges}{conditions_badges}</div></div><div class=\"actions\">{pressure_badge}{control_forms}</div></div>",
         crate::cockpit::core::util::escape_html(state_txt),
     )
 }

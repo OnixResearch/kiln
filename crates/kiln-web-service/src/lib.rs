@@ -109,6 +109,7 @@ mod cfgmodel;
 pub mod profile {
     pub use crate::cfgmodel::*;
 }
+pub mod pulse;
 pub use kiln_review_service::reports;
 mod repocatalog;
 pub mod repository_catalog {

@@ -37,7 +37,9 @@ pub fn render_html_full(
     let css_route = crate::cockpit::core::constants::CSS_ROUTE;
     let html = format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\n<meta name=\"color-scheme\" content=\"light dark\">\n<title>Kiln Factory Steering Cockpit</title>\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n<link rel=\"stylesheet\" href=\"/identity.css\">\n<link rel=\"stylesheet\" href=\"{css_route}\">\n</head>\n<body>\n<main class=\"shell\">\n<header class=\"bar kiln-rule\">\n<div class=\"bar-brand\"><span class=\"brand-mark\" aria-hidden=\"true\"></span><div class=\"bar-title\"><div class=\"kiln-label\">KILN FACTORY // STEERING COCKPIT</div><h1 class=\"title\">Kiln Factory Steering Cockpit</h1><div class=\"muted mono\">{} · RV:{} · kiln-ui-core 4-tier safety · freshness &le; {}ms · {} runs · {} claims{extra_counts}</div></div></div>\n<div class=\"actions\"><span class=\"{dispatch_pill_cls}\">DISPATCH: {}</span>{dispatch_form}<a class=\"btn mod-on\" href=\"/cockpit/\">Interactive Cockpit</a><a class=\"btn\" href=\"/fleet/swarms\">Swarms</a><a class=\"btn\" href=\"/?page=runs\">Legacy Console</a><a class=\"btn\" href=\"/api/fleet/snapshot\">Snapshot JSON</a></div>\n</header>\n{module_bar_html}\n{notice_html}{sections_html}</main>\n</body>\n</html>\n",
-        crate::cockpit::core::util::escape_html(data.service_label),
+        crate::cockpit::core::util::escape_html(
+            crate::cockpit::core::util::sanitize_service_label(data.service_label),
+        ),
         data.head_rv,
         kiln_ui_core::safety::CONTROL_FRESHNESS_MS,
         data.run_count,
@@ -158,15 +160,26 @@ fn render_selected_sections(
         .and_then(|v| v.get("machines"))
         .and_then(serde_json::Value::as_array)
         .map(Vec::as_slice);
+    let claims = data
+        .claims_json
+        .and_then(|v| v.get("claims"))
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice);
+    let active_agents_by_host = super::agents::count_active_agents_by_host(claims);
     let slurm_readiness = super::batchfmt::extract_slurm_readiness(data.slurm_json);
     let slurm_partitions = super::batchfmt::extract_slurm_partition_names(data.slurm_json);
     let mut out = String::new();
+    if modules.is_enabled(crate::cockpit::core::tabs::CockpitModule::Claims) {
+        out.push_str(&super::agents::render_active_agents_section(claims));
+        out.push('\n');
+    }
     if modules.is_enabled(crate::cockpit::core::tabs::CockpitModule::Machines) {
         out.push_str(&super::nodes::cards::render_machines_section(
             op_cap,
             machines,
             data.drift_json,
             data.scheduling_json,
+            &active_agents_by_host,
             hidden,
         ));
         out.push('\n');

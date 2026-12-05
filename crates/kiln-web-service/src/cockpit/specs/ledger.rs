@@ -6,19 +6,49 @@ pub(super) struct ChangesContext<'a> {
     pub(super) hidden_modules_input: &'a str,
 }
 
+fn cairn_change_activity_rank(ch: &serde_json::Value) -> u8 {
+    let stage = ch
+        .get("stage")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("open");
+    let done = ch
+        .get("task_done")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let total = ch
+        .get("task_total")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if total > 0 && done >= total {
+        return 3;
+    }
+    if matches!(
+        stage.to_ascii_lowercase().as_str(),
+        "in_progress" | "in-progress" | "active" | "implementing"
+    ) || (done > 0 && done < total)
+    {
+        return 0;
+    }
+    if matches!(stage.to_ascii_lowercase().as_str(), "blocked" | "failed") {
+        return 2;
+    }
+    1
+}
+
 pub(super) fn render_project_cairn_changes_details(
     repository: &str,
     has_checkout: bool,
     all_changes: Option<&[serde_json::Value]>,
     ctx: &ChangesContext<'_>,
-) -> String {
+    remaining_inline_budget: &mut usize,
+) -> (String, usize) {
     let Some(changes) = all_changes else {
-        return String::new();
+        return (String::new(), 0);
     };
     if repository.is_empty() {
-        return String::new();
+        return (String::new(), 0);
     }
-    let matching: Vec<&serde_json::Value> = changes
+    let mut matching: Vec<&serde_json::Value> = changes
         .iter()
         .filter(|c| {
             !c.get("archived")
@@ -30,24 +60,44 @@ pub(super) fn render_project_cairn_changes_details(
         })
         .collect();
     if matching.is_empty() {
-        return String::new();
+        return (String::new(), 0);
     }
-    let limit = crate::cockpit::core::constants::MAX_DISPLAYED_CAIRN_CHANGES_PER_PROJECT;
+    matching.sort_by_key(|ch| cairn_change_activity_rank(ch));
+    let limit = (*remaining_inline_budget)
+        .min(crate::cockpit::core::constants::MAX_DISPLAYED_CAIRN_CHANGES_PER_PROJECT);
+    if limit == 0 {
+        return (
+            format!(
+                "<div class=\"muted mono\">{} open change(s) omitted (inline cap reached).</div>",
+                matching.len(),
+            ),
+            0,
+        );
+    }
     let mut rows_html = String::new();
+    let mut displayed = 0usize;
     for ch in matching.iter().take(limit) {
-        rows_html.push_str(&render_change_row(ch, repository, has_checkout, ctx));
+        let row = render_change_row(ch, repository, has_checkout, ctx);
+        if !row.is_empty() {
+            displayed += 1;
+            rows_html.push_str(&row);
+        }
     }
-    let overflow_note = if matching.len() > limit {
+    *remaining_inline_budget = remaining_inline_budget.saturating_sub(displayed);
+    let overflow_note = if matching.len() > displayed {
         format!(
-            "<div class=\"muted mono\">Showing {limit} of {} open changes.</div>",
+            "<div class=\"muted mono\">Showing {displayed} of {} open changes.</div>",
             matching.len(),
         )
     } else {
         String::new()
     };
-    format!(
-        "<details class=\"cairn-details\"><summary>Inspect {} open Cairn change(s) &amp; launch single change</summary><div class=\"tbl-wrap\"><table class=\"tbl\"><thead><tr><th>Change ID</th><th>Stage</th><th>Tasks</th><th>Depends On</th><th>Launch Change</th></tr></thead><tbody>{rows_html}</tbody></table></div>{overflow_note}</details>",
-        matching.len(),
+    (
+        format!(
+            "<details class=\"cairn-details\"><summary>Inspect {} open Cairn change(s) &amp; launch single change</summary><div class=\"tbl-wrap\"><table class=\"tbl\"><thead><tr><th>Change ID</th><th>Stage</th><th>Tasks</th><th>Depends On</th><th>Launch Change</th></tr></thead><tbody>{rows_html}</tbody></table></div>{overflow_note}</details>",
+            matching.len(),
+        ),
+        displayed,
     )
 }
 

@@ -1,14 +1,55 @@
+fn work_item_activity_rank(item: &serde_json::Value, is_from_blocked: bool) -> u8 {
+    let is_blocked = is_from_blocked
+        || item
+            .get("blocked")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    if is_blocked {
+        return 4;
+    }
+    let is_exhausted = item
+        .get("exhausted")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if is_exhausted {
+        return 3;
+    }
+    let state = item
+        .get("state")
+        .or_else(|| item.get("status"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if matches!(
+        state.to_ascii_lowercase().as_str(),
+        "in_progress" | "in-progress" | "active" | "running" | "claimed"
+    ) {
+        return 0;
+    }
+    let has_deferral = item
+        .get("deferral_reason")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_deferral {
+        return 2;
+    }
+    1
+}
+
 pub(super) fn render_work_table(
     ranked: &[serde_json::Value],
     blocked: &[serde_json::Value],
     total_items: u64,
 ) -> String {
-    let mut rows_html = String::new();
-    let mut displayed_rows = 0usize;
-    for (item, is_from_blocked) in ranked
+    let mut ordered: Vec<(&serde_json::Value, bool)> = ranked
         .iter()
         .map(|i| (i, false))
         .chain(blocked.iter().map(|i| (i, true)))
+        .collect();
+    ordered.sort_by_key(|(item, is_blocked)| work_item_activity_rank(item, *is_blocked));
+    let mut rows_html = String::new();
+    let mut displayed_rows = 0usize;
+    for (item, is_from_blocked) in ordered
+        .into_iter()
         .take(crate::cockpit::core::constants::MAX_DISPLAYED_WORK_ITEMS)
     {
         displayed_rows += 1;
@@ -16,7 +57,7 @@ pub(super) fn render_work_table(
     }
     let overflow_note = if total_items > displayed_rows as u64 {
         format!(
-            "<div class=\"muted mono\">Showing {displayed_rows} of {total_items} work items.</div>"
+            "<div class=\"row-head\"><span class=\"pill\">Showing {displayed_rows} of {total_items} total</span><span class=\"muted mono\">Showing {displayed_rows} of {total_items} work items.</span></div>"
         )
     } else {
         String::new()

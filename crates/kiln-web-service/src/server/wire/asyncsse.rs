@@ -123,23 +123,32 @@ async fn pump_cockpit_sse_stream(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let emit_snapshot = |ctx: &super::state::ServiceContext| {
+        let observed_at_ms = crate::host::wall_ms();
         let mantle = ctx.mantle.status_snapshot(ctx.fleet.as_ref());
+        let pulse =
+            crate::pulse::collect_pulse_snapshot(ctx.fleet.as_ref(), &mantle, observed_at_ms);
+        let pulse_payload = crate::server::bus::sse::encode_fleet_pulse_payload(&pulse);
         let (ci_ver, fleet_ver) = ctx.events.versions_snapshot();
-        crate::server::bus::sse::build_cockpit_event_frames(
+        let frames = crate::server::bus::sse::build_cockpit_event_frames(
             &mantle,
             ctx.fleet.is_some(),
             ci_ver,
             fleet_ver.as_deref(),
-            crate::host::wall_ms(),
-        )
+            observed_at_ms,
+        );
+        (frames, pulse_payload)
     };
-    let initial = emit_snapshot(&context);
+    let (initial, initial_pulse) = emit_snapshot(&context);
     if sender
         .send_event(Some("mantle_status"), &initial.mantle_status)
         .await
         .is_err()
         || sender
             .send_event(Some("fleet_summary"), &initial.fleet_summary)
+            .await
+            .is_err()
+        || sender
+            .send_event(Some(crate::pulse::PULSE_SSE_EVENT), &initial_pulse)
             .await
             .is_err()
         || sender
@@ -161,9 +170,10 @@ async fn pump_cockpit_sse_stream(
             item = subscription.recv() => {
                 match item {
                     Some(_) => {
-                        let frames = emit_snapshot(&context);
+                        let (frames, pulse_payload) = emit_snapshot(&context);
                         if sender.send_event(Some("mantle_status"), &frames.mantle_status).await.is_err()
                             || sender.send_event(Some("fleet_summary"), &frames.fleet_summary).await.is_err()
+                            || sender.send_event(Some(crate::pulse::PULSE_SSE_EVENT), &pulse_payload).await.is_err()
                         {
                             break;
                         }
@@ -172,8 +182,10 @@ async fn pump_cockpit_sse_stream(
                 }
             }
             _ = heartbeat.tick() => {
-                let frames = emit_snapshot(&context);
-                if sender.send_event(Some("heartbeat"), &frames.heartbeat).await.is_err() {
+                let (frames, pulse_payload) = emit_snapshot(&context);
+                if sender.send_event(Some(crate::pulse::PULSE_SSE_EVENT), &pulse_payload).await.is_err()
+                    || sender.send_event(Some("heartbeat"), &frames.heartbeat).await.is_err()
+                {
                     break;
                 }
             }

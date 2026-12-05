@@ -291,6 +291,11 @@ pub(crate) fn build_cockpit_event_frames(
     }
 }
 
+/// Serialize one [`crate::pulse::core::FleetPulseSnapshot`] as a single-line JSON SSE payload.
+pub(crate) fn encode_fleet_pulse_payload(pulse: &crate::pulse::core::FleetPulseSnapshot) -> String {
+    serde_json::to_string(pulse).unwrap_or_else(|_| "{}".to_owned())
+}
+
 /// One-shot / direct-dispatch handler for `GET /api/cockpit/events`.
 pub(crate) fn cockpit_events_response(
     request: &crate::server::wire::framing::Request,
@@ -309,7 +314,10 @@ pub(crate) fn cockpit_events_response(
     if request.method != "GET" || !request.body.is_empty() {
         return crate::server::wire::framing::error_response(405, "cockpit_events_get_only");
     }
+    let observed_at_ms = crate::host::wall_ms();
     let mantle = context.mantle.status_snapshot(context.fleet);
+    let pulse = crate::pulse::collect_pulse_snapshot(context.fleet, &mantle, observed_at_ms);
+    let pulse_payload = encode_fleet_pulse_payload(&pulse);
     let (ci_version, fleet_version) = context
         .events
         .map_or((0, None), super::fanout::EventHub::versions_snapshot);
@@ -318,11 +326,16 @@ pub(crate) fn cockpit_events_response(
         context.fleet.is_some(),
         ci_version,
         fleet_version.as_deref(),
-        crate::host::wall_ms(),
+        observed_at_ms,
     );
     let mut body = Vec::new();
     let _ = write_frame(&mut body, "mantle_status", frames.mantle_status.as_bytes());
     let _ = write_frame(&mut body, "fleet_summary", frames.fleet_summary.as_bytes());
+    let _ = write_frame(
+        &mut body,
+        crate::pulse::PULSE_SSE_EVENT,
+        pulse_payload.as_bytes(),
+    );
     let _ = write_frame(&mut body, "heartbeat", frames.heartbeat.as_bytes());
     crate::engine::ApiResponse {
         status: 200,
@@ -383,7 +396,11 @@ pub(crate) fn cockpit_events_stream<S: std::io::Read + std::io::Write>(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n{}\r\n",
         crate::server::boot::runtime::SECURITY_HEADERS
     )?;
+    let initial_observed_ms = crate::host::wall_ms();
     let initial_mantle = context.mantle.status_snapshot(context.fleet);
+    let initial_pulse =
+        crate::pulse::collect_pulse_snapshot(context.fleet, &initial_mantle, initial_observed_ms);
+    let initial_pulse_payload = encode_fleet_pulse_payload(&initial_pulse);
     let (ci_version, fleet_version) = context
         .events
         .map_or((0, None), super::fanout::EventHub::versions_snapshot);
@@ -392,7 +409,7 @@ pub(crate) fn cockpit_events_stream<S: std::io::Read + std::io::Write>(
         context.fleet.is_some(),
         ci_version,
         fleet_version.as_deref(),
-        crate::host::wall_ms(),
+        initial_observed_ms,
     );
     write_frame(
         stream,
@@ -403,6 +420,11 @@ pub(crate) fn cockpit_events_stream<S: std::io::Read + std::io::Write>(
         stream,
         "fleet_summary",
         initial_frames.fleet_summary.as_bytes(),
+    )?;
+    write_frame(
+        stream,
+        crate::pulse::PULSE_SSE_EVENT,
+        initial_pulse_payload.as_bytes(),
     )?;
     write_frame(stream, "heartbeat", initial_frames.heartbeat.as_bytes())?;
     stream.flush()?;
@@ -423,7 +445,10 @@ pub(crate) fn cockpit_events_stream<S: std::io::Read + std::io::Write>(
             continue;
         }
         last_tick_ms = crate::host::mono_ms();
+        let tick_observed_ms = crate::host::wall_ms();
         let mantle = context.mantle.status_snapshot(context.fleet);
+        let pulse = crate::pulse::collect_pulse_snapshot(context.fleet, &mantle, tick_observed_ms);
+        let pulse_payload = encode_fleet_pulse_payload(&pulse);
         let (ci_ver, fleet_ver) = context
             .events
             .map_or((0, None), super::fanout::EventHub::versions_snapshot);
@@ -432,7 +457,7 @@ pub(crate) fn cockpit_events_stream<S: std::io::Read + std::io::Write>(
             context.fleet.is_some(),
             ci_ver,
             fleet_ver.as_deref(),
-            crate::host::wall_ms(),
+            tick_observed_ms,
         );
         if frames.mantle_status != last_mantle_payload {
             if write_frame(stream, "mantle_status", frames.mantle_status.as_bytes()).is_err() {
@@ -441,6 +466,12 @@ pub(crate) fn cockpit_events_stream<S: std::io::Read + std::io::Write>(
             last_mantle_payload = frames.mantle_status;
         }
         if write_frame(stream, "fleet_summary", frames.fleet_summary.as_bytes()).is_err()
+            || write_frame(
+                stream,
+                crate::pulse::PULSE_SSE_EVENT,
+                pulse_payload.as_bytes(),
+            )
+            .is_err()
             || write_frame(stream, "heartbeat", frames.heartbeat.as_bytes()).is_err()
             || stream.flush().is_err()
         {

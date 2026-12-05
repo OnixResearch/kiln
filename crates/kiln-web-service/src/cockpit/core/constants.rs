@@ -21,14 +21,15 @@ pub const MAX_MODULES_QUERY_BYTES: usize = 512;
 /// Maximum comma-separated module tokens inspected in `?modules=...`.
 pub const MAX_MODULE_TOKENS: usize = 16;
 
+pub(in crate::cockpit) const MAX_INLINE_ROWS: usize = 25;
 pub(in crate::cockpit) const MAX_FORM_FIELDS: usize = 128;
 pub(in crate::cockpit) const MAX_DISPLAYED_CONDITIONS: usize = 6;
 pub(in crate::cockpit) const MAX_DISPLAYED_CLAIMS: usize = 12;
 pub(in crate::cockpit) const MAX_DISPLAYED_SLURM_PARTITIONS: usize = 16;
 pub(in crate::cockpit) const MAX_DISPLAYED_SLURM_JOBS: usize = 24;
 pub(in crate::cockpit) const MAX_DISPLAYED_CAIRN_PROJECTS: usize = 24;
-pub(in crate::cockpit) const MAX_DISPLAYED_CAIRN_CHANGES_PER_PROJECT: usize = 24;
-pub(in crate::cockpit) const MAX_DISPLAYED_WORK_ITEMS: usize = 25;
+pub(in crate::cockpit) const MAX_DISPLAYED_CAIRN_CHANGES_PER_PROJECT: usize = MAX_INLINE_ROWS;
+pub(in crate::cockpit) const MAX_DISPLAYED_WORK_ITEMS: usize = MAX_INLINE_ROWS;
 pub(in crate::cockpit) const MAX_DISPLAYED_FAIRNESS_TENANTS: usize = 24;
 pub(in crate::cockpit) const MAX_DISPLAYED_MERGE_QUEUE_PRS: usize = 32;
 pub(in crate::cockpit) const MAX_DISPLAYED_MERGE_QUEUE_SKIPPED: usize = 16;

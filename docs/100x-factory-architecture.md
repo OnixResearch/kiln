@@ -97,3 +97,18 @@ Phase 2 connects the pure Phase 1 cores directly into live production shells acr
   - `src/core/data/beta/mantle.rs` & `src/views/machines/mantle.rs`: extends `MantleStatusSnapshot` with backward-compatible `recent_builds`, `last_cache_diff`, `reproducibility` (`VERIFIED 2-HOST` / `SINGLE HOST` / `EQUIVOCATION` / `NONE`), and `provenance` (`commit -> aterm -> nar -> host`) telemetry rendering.
 - **`onixcomputer/onix-core`**:
   - `modules/mantle-fleet/default.nix`: aligns live Tailscale CAS peer IPs and pins updated `kiln`, `mantle`, and `kiln-cockpit-gui` revisions for fleet rollout via `onix-deploy`.
+
+## Phase 6: Fleet-Truth Mission Control UI (`kiln.fleet-pulse.v1`)
+
+Phase 6 replaces stale placeholder cockpit readouts with a single authoritative, live fleet-truth stream consumed identically by native desktop and WASM browser builds:
+
+- **Unified Live Pulse Schema (`kiln.fleet-pulse.v1`)**:
+  - Served via `GET /api/cockpit/pulse` and streamed continuously over `GET /api/cockpit/events` as SSE `event: fleet_pulse`.
+  - Aggregates five live collections in one typed snapshot: `active_agents` (real active fences, tool/host/repo/scope, touched file counts, expiry), `hosts` (per-host active agent count, GPU/VRAM utilization, active KVM microVMs, Tailscale CAS `:7780` reachability, and true config sync state), `swarm_news` (`bots.announce` fleet feed), `deploy_receipts` (persisted `onix-deploy` and `kiln ship` bundle receipts with host, commit, smoke status, and timestamp), and `lattice_runs` (typed workflow DAG verdicts and node counts).
+- **Elimination of False `DRIFTED` / `2/2 FREE` Noise & URL Leaks**:
+  - Host cards render real active agent counts (`N ACTIVE AGENTS`), GPU/VRAM telemetry, VM counts, and `SYNCED` when `config_synced == true` instead of synthetic `DRIFTED` badges or misleading `omp: 2/2 FREE` slot counters.
+  - Rendered cockpit HTML and links are gated against leaking local development URLs (`https://localhost:9443`).
+- **`kiln-cockpit-gui` WASM & Native Mission Control Panels**:
+  - Shared `FleetPulseSnapshot` decoding in `kiln-cockpit-gui` (`src/sse.rs` + `src/client/`) populates **HAPPENING RIGHT NOW — ACTIVE AGENTS**, **LIVE SWARM FEED (`bots.announce`)**, and **RECENT DEPLOYS & LATTICE RUNS** panels across both `1440x900` desktop and `390x844` mobile layouts.
+- **Automated Fleet-Truth & Visual Gate (`tools/check-cockpit-mobile.py`)**:
+  - `tools/check-cockpit-mobile.py` enforces fail-closed `validate_fleet_pulse_payload` schema/list/non-empty-`hosts` checks via `--pulse-url <url>`, zero `https://localhost:9443` HTML leaks, zero horizontal overflow, required `MANTLE EXECUTOR TELEMETRY` marker presence, and offline `--self-test --json` contract verification.
