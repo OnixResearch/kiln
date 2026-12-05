@@ -22,6 +22,7 @@ use chaoscontrol_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+pub mod claim_authority_chaos;
 pub mod pane_lease_chaos;
 pub mod protocol_chaos;
 
@@ -174,6 +175,8 @@ pub struct SeedRunReport {
     pub pane_lease_digest: String,
     pub rex_chaos_steps: usize,
     pub rex_chaos_digest: String,
+    pub claim_authority_steps: usize,
+    pub claim_authority_digest: String,
     pub replay_exact: bool,
 }
 
@@ -218,6 +221,8 @@ pub fn execute_with_entropy(
         pane_lease_chaos::run_pane_lease_chaos(entropy, bounded_steps.min(64), oracle);
     let (rex_chaos_digest, rex_chaos_steps) =
         protocol_chaos::run_protocol_and_rex_chaos(entropy, bounded_steps.min(64), oracle);
+    let (claim_authority_digest, claim_authority_steps) =
+        claim_authority_chaos::run_claim_authority_chaos(entropy, bounded_steps.min(96), oracle);
 
     SeedRunReport {
         seed,
@@ -231,6 +236,8 @@ pub fn execute_with_entropy(
         pane_lease_digest,
         rex_chaos_steps,
         rex_chaos_digest,
+        claim_authority_steps,
+        claim_authority_digest,
         replay_exact,
     }
 }
@@ -668,6 +675,7 @@ pub fn run_offline_campaign(
         digest_hasher.update(report.protocol_digest.as_bytes());
         digest_hasher.update(report.pane_lease_digest.as_bytes());
         digest_hasher.update(report.rex_chaos_digest.as_bytes());
+        digest_hasher.update(report.claim_authority_digest.as_bytes());
     }
 
     let seed_digests_blake3 = format!("b3:{}", digest_hasher.finalize().to_hex());

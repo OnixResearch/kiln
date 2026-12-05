@@ -58,7 +58,18 @@ fn auto_narrow_whole(
     let mut scopes =
         alloc::vec::Vec::with_capacity(units.len().min(super::super::MAX_SCOPES_PER_CLAIM));
     for unit in units.into_iter().take(super::super::MAX_SCOPES_PER_CLAIM) {
-        scopes.push(crate::scope::parse_scope(repo, &unit)?);
+        if super::super::checks::is_path_protected_by(&claim.carved_units, &unit) {
+            continue;
+        }
+        let parsed = crate::scope::parse_scope(repo, &unit)?;
+        let conflicts_other = registry.live(now_ms).any(|other| {
+            other.identity != claim.identity
+                && other.holder != claim.holder
+                && other.overlaps_scope(&parsed)
+        });
+        if !conflicts_other {
+            scopes.push(parsed);
+        }
     }
     let mut scopes_iter = scopes.into_iter();
     let primary = scopes_iter.next().ok_or_else(|| {

@@ -95,6 +95,11 @@ fn merge_into_existing(
         )?;
         let cap = now_ms.saturating_add(super::super::max_lease_for(&whole));
         updated.expires_ms = updated.expires_ms.min(cap);
+        if whole.is_whole_repo() {
+            updated.renew_count = updated
+                .renew_count
+                .min(super::super::MAX_WHOLE_REPO_RENEWALS);
+        }
         updated.scope = whole;
         updated.extra_scopes.clear();
         updated.carved_units.clear();

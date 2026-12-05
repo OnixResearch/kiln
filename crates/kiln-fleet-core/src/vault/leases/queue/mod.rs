@@ -23,6 +23,15 @@ pub(in super::super) fn report_touched(
     let mut updated = claim.clone();
     for raw in report.files {
         let norm = super::checks::validate_relative_path(raw, "fleet_claim_touched", "files")?;
+        if updated.scope.is_whole_repo()
+            && super::checks::is_path_protected_by(&updated.carved_units, &norm)
+        {
+            return Err(crate::support::refusal(
+                "fleet_claim_carved",
+                "files",
+                "path was already carved from this whole-repository claim",
+            ));
+        }
         if !updated.touched.contains(&norm) {
             updated.touched.push(norm);
         }
@@ -36,6 +45,15 @@ pub(in super::super) fn report_touched(
     }
     for raw in report.pinned {
         let norm = super::checks::validate_relative_path(raw, "fleet_claim_pinned", "pinned")?;
+        if updated.scope.is_whole_repo()
+            && super::checks::is_path_protected_by(&updated.carved_units, &norm)
+        {
+            return Err(crate::support::refusal(
+                "fleet_claim_carved",
+                "pinned",
+                "path was already carved from this whole-repository claim",
+            ));
+        }
         if !updated.pinned.contains(&norm) {
             updated.pinned.push(norm);
         }
@@ -181,6 +199,10 @@ pub(in super::super) fn sweep_waiters(
         }
         if now_ms >= waiter.auto_carve_at_ms && claim.scope.is_whole_repo() {
             if let crate::scope::ScopePath::Path(unit) = &waiter.requested_scope.path {
+                // Never auto-carve a unit the holder actively touched during the grace window.
+                if super::checks::is_path_protected_by(&claim.touched, unit) {
+                    continue;
+                }
                 if !claim.carved_units.contains(unit) {
                     claim.carved_units.push(unit.clone());
                 }

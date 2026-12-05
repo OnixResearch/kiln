@@ -8,6 +8,7 @@ pub(super) struct WidenRequest<'a> {
 struct ReplacementInput<'a> {
     old: &'a super::FleetClaim,
     new_scope: crate::scope::FleetScope,
+    extra_scopes: alloc::vec::Vec<crate::scope::FleetScope>,
     expires_ms: u64,
     verb_label: &'static str,
 }
@@ -56,10 +57,15 @@ fn replace_claim(
     } else {
         None
     };
+    let renew_count = if input.new_scope.is_whole_repo() {
+        input.old.renew_count.min(super::MAX_WHOLE_REPO_RENEWALS)
+    } else {
+        input.old.renew_count
+    };
     let replacement = super::FleetClaim {
         identity: new_identity.clone(),
         scope: input.new_scope,
-        extra_scopes: alloc::vec::Vec::new(),
+        extra_scopes: input.extra_scopes,
         holder: input.old.holder.clone(),
         purpose: input.old.purpose.clone(),
         fence: new_fence,
@@ -73,7 +79,7 @@ fn replace_claim(
         touched: input.old.touched.clone(),
         pinned: input.old.pinned.clone(),
         carved_units: alloc::vec::Vec::new(),
-        renew_count: input.old.renew_count,
+        renew_count,
         whole_reason,
     };
 
@@ -89,7 +95,20 @@ fn replace_claim(
     let mut next = registry.clone();
     next.next_fence = next_fence;
     next.claims.insert(input.old.identity.clone(), retired);
-    next.claims.insert(new_identity, replacement.clone());
+    next.claims.insert(new_identity.clone(), replacement.clone());
+    // Migrate still-overlapping waiters to the replacement claim and drop waiters
+    // whose requested scope no longer conflicts (never leave orphaned waiters on
+    // retired claim identities).
+    let mut updated_waiters = alloc::vec::Vec::with_capacity(next.waiters.len());
+    for mut waiter in core::mem::take(&mut next.waiters) {
+        if waiter.claim_identity != input.old.identity {
+            updated_waiters.push(waiter);
+        } else if replacement.overlaps_scope(&waiter.requested_scope) {
+            waiter.claim_identity = new_identity.clone();
+            updated_waiters.push(waiter);
+        }
+    }
+    next.waiters = updated_waiters;
     Ok((next, replacement, effects))
 }
 
@@ -171,11 +190,18 @@ pub(super) fn widen(
             "claim lease overflows the clock",
         )
     })?;
+    let preserved_extra: alloc::vec::Vec<crate::scope::FleetScope> = old
+        .extra_scopes
+        .iter()
+        .filter(|extra| !crate::scope::contains_scope(&req.new_scope, extra))
+        .cloned()
+        .collect();
     let (next, replacement, effects) = replace_claim(
         registry,
         ReplacementInput {
             old,
             new_scope: req.new_scope,
+            extra_scopes: preserved_extra,
             expires_ms,
             verb_label: "widened",
         },
@@ -204,11 +230,11 @@ pub(super) fn narrow(
             "attempt-bound claims cannot be narrowed away from their frozen permitted paths",
         ));
     }
-    if !crate::scope::contains_scope(&old.scope, &new_scope) || new_scope == old.scope {
+    if !old.covers_scope(&new_scope) || new_scope == old.scope {
         return Err(crate::support::refusal(
             "fleet_claim_narrow",
             "new_scope",
-            "narrow requires a new scope strictly contained within the existing scope",
+            "narrow requires a new scope strictly contained within the active uncovered scope",
         ));
     }
     let max_expires = now_ms.saturating_add(super::max_lease_for(&new_scope));
@@ -218,6 +244,7 @@ pub(super) fn narrow(
         ReplacementInput {
             old,
             new_scope,
+            extra_scopes: alloc::vec::Vec::new(),
             expires_ms,
             verb_label: "narrowed",
         },

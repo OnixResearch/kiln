@@ -284,3 +284,193 @@ fn register_waiter_and_sweep_auto_carve_after_grace_and_legacy_registry_decodes(
     assert_eq!(decoded.next_fence, 9);
     assert_eq!(decoded.waiter_count(), 0);
 }
+
+#[test]
+fn chaos_regressions_widen_waiters_carve_protection_and_narrow_exclusion() {
+    let holder = super::agent("omp", "aspen3", "s-holder");
+    let other = super::agent("claude", "britton-desktop", "s-other");
+    let ctx = super::context(super::NOW, &[], &[]);
+
+    // 1. Widen preserves non-subsumed extra_scopes on multi-scope claims.
+    let (reg, multi, _) = super::granted(
+        &super::super::FleetClaimRegistry::default(),
+        super::super::ClaimCommand::AcquireSet {
+            scopes: alloc::vec![
+                super::scope("OnixResearch/kiln crates/a/sub"),
+                super::scope("OnixResearch/kiln crates/b"),
+            ],
+            holder: holder.clone(),
+            purpose: "multi-unit".to_string(),
+            lease_ms: super::super::MIN_CLAIM_LEASE_MS * 10,
+            attempt: None,
+            force_whole: false,
+            whole_reason: None,
+            pinned: alloc::vec::Vec::new(),
+            known_units: alloc::vec::Vec::new(),
+        },
+        &ctx,
+    );
+    let Ok((reg_w, super::super::ClaimOutcome::Widened(widened), _)) = super::super::decide(
+        &reg,
+        super::super::ClaimCommand::Widen {
+            identity: multi.identity.clone(),
+            fence: multi.fence,
+            new_scope: super::scope("OnixResearch/kiln crates/a"),
+            lease_ms: super::super::MIN_CLAIM_LEASE_MS * 10,
+        },
+        &ctx,
+    ) else {
+        unreachable!("expected Widened");
+    };
+    assert!(widened.covers_scope(&super::scope("OnixResearch/kiln crates/a/sub")));
+    assert!(widened.covers_scope(&super::scope("OnixResearch/kiln crates/b")));
+
+    // 2. Widen/Narrow migrates overlapping waiters and never leaves orphaned waiters on retired IDs.
+    let (reg_wait, _, _) = super::super::decide(
+        &reg_w,
+        super::super::ClaimCommand::RegisterWaiter {
+            claim_identity: widened.identity.clone(),
+            waiter: other.clone(),
+            requested_scope: super::scope("OnixResearch/kiln crates/a/sub"),
+        },
+        &ctx,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let Ok((reg_n, super::super::ClaimOutcome::Narrowed(narrowed), _)) = super::super::decide(
+        &reg_wait,
+        super::super::ClaimCommand::Narrow {
+            identity: widened.identity.clone(),
+            fence: widened.fence,
+            new_scope: super::scope("OnixResearch/kiln crates/a/sub"),
+        },
+        &ctx,
+    ) else {
+        unreachable!("expected Narrowed");
+    };
+    assert!(
+        reg_n
+            .waiters
+            .iter()
+            .all(|w| w.claim_identity == narrowed.identity)
+    );
+    assert_eq!(reg_n.waiters.len(), 1);
+
+    // 3. Promoting a repeatedly renewed narrow claim to whole-repo clamps renew_count to MAX_WHOLE_REPO_RENEWALS.
+    let (reg_narrow, mut narrow_claim, _) = super::granted(
+        &super::super::FleetClaimRegistry::default(),
+        super::acquire_command("OnixResearch/kiln crates/a", &holder),
+        &ctx,
+    );
+    let mut reg_nr = reg_narrow;
+    for step in 1..=3u64 {
+        let Ok((next, super::super::ClaimOutcome::Renewed(renewed), _)) = super::super::decide(
+            &reg_nr,
+            super::super::ClaimCommand::Renew {
+                identity: narrow_claim.identity.clone(),
+                fence: narrow_claim.fence,
+                lease_ms: super::super::MIN_CLAIM_LEASE_MS * 10,
+            },
+            &super::context(super::NOW + step * 1_000, &[], &[]),
+        ) else {
+            unreachable!("narrow renew should succeed");
+        };
+        reg_nr = next;
+        narrow_claim = renewed;
+    }
+    assert_eq!(narrow_claim.renew_count, 3);
+    let Ok((_, super::super::ClaimOutcome::Widened(promoted_whole), _)) = super::super::decide(
+        &reg_nr,
+        super::super::ClaimCommand::Widen {
+            identity: narrow_claim.identity,
+            fence: narrow_claim.fence,
+            new_scope: super::scope("OnixResearch/kiln ."),
+            lease_ms: super::super::MAX_WHOLE_REPO_LEASE_MS,
+        },
+        &super::context(super::NOW + 4_000, &[], &[]),
+    ) else {
+        unreachable!("widen to whole should succeed");
+    };
+    assert!(promoted_whole.renew_count <= super::super::MAX_WHOLE_REPO_RENEWALS);
+
+    // 4. Sweep NEVER auto-carves an actively touched unit out from under the holder.
+    let (reg_whole, whole) = grant_whole(&holder, alloc::vec::Vec::new());
+    let (reg_whole, _, _) = super::super::decide(
+        &reg_whole,
+        super::super::ClaimCommand::ReportTouched {
+            identity: whole.identity.clone(),
+            fence: whole.fence,
+            files: alloc::vec!["crates/a/lib.rs".to_string()],
+            pinned: alloc::vec::Vec::new(),
+        },
+        &super::context(super::NOW + 500, &[], &[]),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let Ok((reg_whole, super::super::ClaimOutcome::WaiterRegistered(waiter_entry), _)) =
+        super::super::decide(
+            &reg_whole,
+            super::super::ClaimCommand::RegisterWaiter {
+                claim_identity: whole.identity.clone(),
+                waiter: other.clone(),
+                requested_scope: super::scope("OnixResearch/kiln crates/a"),
+            },
+            &super::context(super::NOW + 1_000, &[], &[]),
+        )
+    else {
+        unreachable!("expected WaiterRegistered");
+    };
+    let (reg_swept, _, eff_swept) = super::super::decide(
+        &reg_whole,
+        super::super::ClaimCommand::Sweep,
+        &super::context(waiter_entry.auto_carve_at_ms, &[], &[]),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    assert!(eff_swept.is_empty());
+    assert!(
+        reg_swept
+            .claims
+            .get(&whole.identity)
+            .is_some_and(|c| c.carved_units.is_empty())
+    );
+
+    // 5. After another agent carves crates/b, holder cannot ReportTouched or Narrow into crates/b.
+    let (reg_carved, _, _) = super::granted(
+        &reg_swept,
+        super::super::ClaimCommand::AcquireSet {
+            scopes: alloc::vec![super::scope("OnixResearch/kiln crates/b")],
+            holder: other,
+            purpose: "carve b".to_string(),
+            lease_ms: super::super::MIN_CLAIM_LEASE_MS * 10,
+            attempt: None,
+            force_whole: false,
+            whole_reason: None,
+            pinned: alloc::vec::Vec::new(),
+            known_units: alloc::vec::Vec::new(),
+        },
+        &super::context(waiter_entry.auto_carve_at_ms + 1_000, &[], &[]),
+    );
+    assert_eq!(
+        super::refused_code(
+            &reg_carved,
+            super::super::ClaimCommand::ReportTouched {
+                identity: whole.identity.clone(),
+                fence: whole.fence,
+                files: alloc::vec!["crates/b/mod.rs".to_string()],
+                pinned: alloc::vec::Vec::new(),
+            },
+            &super::context(waiter_entry.auto_carve_at_ms + 2_000, &[], &[]),
+        ),
+        "fleet_claim_carved"
+    );
+    assert_eq!(
+        super::refused_code(
+            &reg_carved,
+            super::super::ClaimCommand::Narrow {
+                identity: whole.identity,
+                fence: whole.fence,
+                new_scope: super::scope("OnixResearch/kiln crates/b"),
+            },
+            &super::context(waiter_entry.auto_carve_at_ms + 2_000, &[], &[]),
+        ),
+        "fleet_claim_narrow"
+    );
+}
