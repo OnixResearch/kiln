@@ -22,6 +22,60 @@ use chaoscontrol_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+pub mod pane_lease_chaos;
+pub mod protocol_chaos;
+
+/// Deterministic entropy source: backed by ChaosControl VMM guided randomness
+/// (`random_choice_index` / `get_random`) inside KVM guests, or `SimRng` offline.
+pub trait ChaosEntropy {
+    fn choose(&mut self, upper_exclusive: usize) -> usize;
+    fn next_u64(&mut self) -> u64;
+}
+
+/// Offline deterministic entropy backed by `kiln_sim::SimRng`.
+pub struct SeededEntropy {
+    rng: kiln_sim::SimRng,
+}
+
+impl SeededEntropy {
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
+        Self {
+            rng: kiln_sim::SimRng::new(seed),
+        }
+    }
+}
+
+impl ChaosEntropy for SeededEntropy {
+    fn choose(&mut self, upper_exclusive: usize) -> usize {
+        if upper_exclusive <= 1 {
+            return 0;
+        }
+        let bound = u64::try_from(upper_exclusive).unwrap_or(1);
+        usize::try_from(self.rng.next_u64() % bound).unwrap_or(0)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.rng.next_u64()
+    }
+}
+
+/// KVM VMM guided entropy backed directly by `chaoscontrol_sdk::random`.
+pub struct VmGuidedEntropy;
+
+impl ChaosEntropy for VmGuidedEntropy {
+    fn choose(&mut self, upper_exclusive: usize) -> usize {
+        if upper_exclusive <= 1 {
+            return 0;
+        }
+        chaoscontrol_sdk::random::random_choice_index(upper_exclusive)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        chaoscontrol_sdk::random::get_random()
+    }
+}
+
 /// Stable schema identifier for Kiln's offline ChaosControl evidence receipt.
 pub const EVIDENCE_SCHEMA: &str = "kiln.chaoscontrol-evidence.v1";
 
@@ -106,7 +160,7 @@ impl AssertionOracle {
     }
 }
 
-/// Summary of one deterministic seed run across all three Kiln scenarios.
+/// Summary of one deterministic seed run across all Kiln ChaosControl domains.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SeedRunReport {
     pub seed: u64,
@@ -116,6 +170,10 @@ pub struct SeedRunReport {
     pub workflow_digest: String,
     pub protocol_rounds: usize,
     pub protocol_digest: String,
+    pub pane_lease_steps: usize,
+    pub pane_lease_digest: String,
+    pub rex_chaos_steps: usize,
+    pub rex_chaos_digest: String,
     pub replay_exact: bool,
 }
 
@@ -134,15 +192,32 @@ pub struct CampaignEvidenceReceipt {
     pub non_claims: Vec<String>,
 }
 
-/// Execute one deterministic seed across all three Kiln ChaosControl domains,
-/// emitting real ChaosControl SDK assertions AND recording them in `oracle`.
+/// Execute one deterministic seed across all Kiln ChaosControl domains using
+/// offline seeded entropy.
 pub fn execute_seed(seed: u64, steps: usize, oracle: &mut AssertionOracle) -> SeedRunReport {
+    let mut entropy = SeededEntropy::new(seed ^ 0xC4A0_5000_0000_0001);
+    execute_with_entropy(seed, steps, &mut entropy, oracle)
+}
+
+/// Execute one round across all Kiln ChaosControl domains with explicit
+/// [`ChaosEntropy`] (ChaosControl VMM guided randomness in KVM mode, or
+/// `SeededEntropy` offline).
+pub fn execute_with_entropy(
+    seed: u64,
+    steps: usize,
+    entropy: &mut dyn ChaosEntropy,
+    oracle: &mut AssertionOracle,
+) -> SeedRunReport {
     let bounded_steps = steps.clamp(16, 2_000);
     let (fleet_digest, fleet_steps) = run_fleet_domain(seed, bounded_steps, oracle);
     let (workflow_digest, workflow_steps, replay_exact) =
         run_workflow_domain(seed, bounded_steps, oracle);
     let (protocol_digest, protocol_rounds) =
         run_terminal_protocol_domain(seed, bounded_steps.min(128), oracle);
+    let (pane_lease_digest, pane_lease_steps) =
+        pane_lease_chaos::run_pane_lease_chaos(entropy, bounded_steps.min(64), oracle);
+    let (rex_chaos_digest, rex_chaos_steps) =
+        protocol_chaos::run_protocol_and_rex_chaos(entropy, bounded_steps.min(64), oracle);
 
     SeedRunReport {
         seed,
@@ -152,6 +227,10 @@ pub fn execute_seed(seed: u64, steps: usize, oracle: &mut AssertionOracle) -> Se
         workflow_digest,
         protocol_rounds,
         protocol_digest,
+        pane_lease_steps,
+        pane_lease_digest,
+        rex_chaos_steps,
+        rex_chaos_digest,
         replay_exact,
     }
 }
@@ -587,6 +666,8 @@ pub fn run_offline_campaign(
         digest_hasher.update(report.fleet_digest.as_bytes());
         digest_hasher.update(report.workflow_digest.as_bytes());
         digest_hasher.update(report.protocol_digest.as_bytes());
+        digest_hasher.update(report.pane_lease_digest.as_bytes());
+        digest_hasher.update(report.rex_chaos_digest.as_bytes());
     }
 
     let seed_digests_blake3 = format!("b3:{}", digest_hasher.finalize().to_hex());

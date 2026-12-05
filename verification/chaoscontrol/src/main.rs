@@ -28,6 +28,7 @@ fn run_kvm_pid1_guest() -> ! {
     }));
 
     let mut oracle = kiln_chaos_guest::AssertionOracle::new();
+    let mut vm_entropy = kiln_chaos_guest::VmGuidedEntropy;
     let mut iteration: u64 = 0;
 
     loop {
@@ -39,7 +40,8 @@ fn run_kvm_pid1_guest() -> ! {
             _ => 96,
         };
 
-        let report = kiln_chaos_guest::execute_seed(guided_seed, steps, &mut oracle);
+        let report =
+            kiln_chaos_guest::execute_with_entropy(guided_seed, steps, &mut vm_entropy, &mut oracle);
         chaoscontrol_sdk::lifecycle::send_event(
             "kiln_chaos_round",
             &json!({

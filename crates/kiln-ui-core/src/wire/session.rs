@@ -213,22 +213,29 @@ pub struct ProgramResumeStore {
 }
 
 impl ProgramResumeStore {
+    fn select_latest_pid(&self) -> Option<u32> {
+        self.records
+            .iter()
+            .max_by_key(|(pid, rec)| (rec.time, **pid))
+            .map(|(pid, _)| *pid)
+    }
+
     /// Verify `parsed` against `token` and apply it (`Resume` inserts/updates,
-    /// `Clear` removes that PID's resume record). Returns `true` when accepted.
+    /// `Clear` removes that PID's resume record). Rejects forged MACs and stale
+    /// timestamps older than an already-stored record for the same PID.
     pub fn apply_verified(&mut self, parsed: &ParsedProgramResume, token: &str) -> bool {
         if !parsed.verify_mac(token) {
+            return false;
+        }
+        if let Some(existing) = self.records.get(&parsed.report.pid)
+            && parsed.report.time < existing.time
+        {
             return false;
         }
         match &parsed.report.action {
             ProgramResumeAction::Clear => {
                 self.records.remove(&parsed.report.pid);
-                if self.latest_pid == Some(parsed.report.pid) {
-                    self.latest_pid = self
-                        .records
-                        .iter()
-                        .max_by_key(|(_, rec)| rec.time)
-                        .map(|(&pid, _)| pid);
-                }
+                self.latest_pid = self.select_latest_pid();
             }
             ProgramResumeAction::Resume { .. } => {
                 if !self.records.contains_key(&parsed.report.pid)
@@ -236,13 +243,13 @@ impl ProgramResumeStore {
                     && let Some(oldest_pid) = self
                         .records
                         .iter()
-                        .min_by_key(|(_, rec)| rec.time)
-                        .map(|(&pid, _)| pid)
+                        .min_by_key(|(pid, rec)| (rec.time, **pid))
+                        .map(|(pid, _)| *pid)
                 {
                     self.records.remove(&oldest_pid);
                 }
                 self.records.insert(parsed.report.pid, parsed.report.clone());
-                self.latest_pid = Some(parsed.report.pid);
+                self.latest_pid = self.select_latest_pid();
             }
         }
         true
@@ -332,4 +339,65 @@ fn encode_resume_body(
         parts.push_str(&super::base64_encode(dir.as_bytes()));
     }
     Ok(parts)
+}
+
+#[cfg(test)]
+mod chaos_regressions {
+    use super::*;
+
+    #[test]
+    fn program_resume_store_rejects_stale_updates_and_keeps_max_timestamp_chosen() {
+        let token = "test-secret-token";
+        let mut store = ProgramResumeStore::default();
+
+        let newer = ProgramResumeReport {
+            pid: 100,
+            time: 2_000,
+            action: ProgramResumeAction::Resume {
+                argv: alloc::vec!["claude".to_string()],
+                cwd: None,
+            },
+        };
+        let older_other = ProgramResumeReport {
+            pid: 200,
+            time: 1_500,
+            action: ProgramResumeAction::Resume {
+                argv: alloc::vec!["omp".to_string()],
+                cwd: None,
+            },
+        };
+        let stale_same_pid = ProgramResumeReport {
+            pid: 100,
+            time: 1_000,
+            action: ProgramResumeAction::Resume {
+                argv: alloc::vec!["stale".to_string()],
+                cwd: None,
+            },
+        };
+        let stale_clear = ProgramResumeReport {
+            pid: 100,
+            time: 1_999,
+            action: ProgramResumeAction::Clear,
+        };
+
+        let parse = |r: &ProgramResumeReport| {
+            let seq = r.encode(token).unwrap_or_else(|e| unreachable!("{e}"));
+            extract_osc7577_sequences(&seq)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| unreachable!("must parse"))
+        };
+
+        assert!(store.apply_verified(&parse(&newer), token));
+        assert_eq!(store.chosen().map(|r| (r.pid, r.time)), Some((100, 2_000)));
+
+        // Out-of-order older record for another PID must not hijack `chosen()`.
+        assert!(store.apply_verified(&parse(&older_other), token));
+        assert_eq!(store.chosen().map(|r| (r.pid, r.time)), Some((100, 2_000)));
+
+        // Stale update or stale clear for PID 100 must be rejected.
+        assert!(!store.apply_verified(&parse(&stale_same_pid), token));
+        assert!(!store.apply_verified(&parse(&stale_clear), token));
+        assert_eq!(store.chosen().map(|r| (r.pid, r.time)), Some((100, 2_000)));
+    }
 }

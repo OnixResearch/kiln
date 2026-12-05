@@ -158,3 +158,57 @@ fn observers_presence_and_sweep_respect_ttls_and_bounds() -> Result<(), super::P
     );
     Ok(())
 }
+
+#[test]
+fn chaoscontrol_regression_clock_saturation_and_monotonic_fence_after_release_and_sweep() {
+    let mut reg = super::PaneLeaseRegistry::new();
+    let t0 = 1_733_000_000_000_u64;
+
+    // 1. Saturated u64::MAX clock must fail closed rather than granting a dead-on-arrival lease.
+    assert!(
+        reg.acquire(&super::PaneLeaseAcquireInput {
+            machine: "aspen3",
+            pane_id: "t11",
+            principal: "alice@onix.dev",
+            holder_machine: "aspen3",
+            ttl_ms: Some(15_000),
+            force_admin: false,
+            now_ms: u64::MAX,
+        })
+        .is_err()
+    );
+
+    // 2. Per-pane fence must never regress to 0 after release or sweep_expired.
+    let acquired = reg
+        .acquire(&super::PaneLeaseAcquireInput {
+            machine: "aspen3",
+            pane_id: "t11",
+            principal: "alice@onix.dev",
+            holder_machine: "aspen3",
+            ttl_ms: Some(15_000),
+            force_admin: false,
+            now_ms: t0,
+        })
+        .unwrap_or_else(|e| unreachable!("acquire failed: {e:?}"));
+    assert!(acquired.fence > 0);
+
+    let released = reg
+        .release("aspen3", "t11", "alice@onix.dev", false, t0 + 1_000)
+        .unwrap_or_else(|e| unreachable!("release failed: {e:?}"));
+    assert_eq!(released.fence, acquired.fence);
+    assert_eq!(
+        reg.state("aspen3", "t11", t0 + 2_000).fence,
+        acquired.fence
+    );
+
+    reg.sweep_expired(t0 + 60_000);
+    assert_eq!(
+        reg.state("aspen3", "t11", t0 + 60_000).fence,
+        acquired.fence
+    );
+    assert_eq!(
+        reg.record_observer("aspen3", "t11", "bob@onix.dev", t0 + 61_000)
+            .fence,
+        acquired.fence
+    );
+}

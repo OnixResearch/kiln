@@ -102,28 +102,28 @@ let make_pass_gate = fun id => {
   timeout_secs = 30, pipe_stdin = false,
 } in
 let build_cmd =
-  "set -euo pipefail; mkdir -p \"%{out_root}\"; rm -f \"%{out_root}/PASS.ok\"; %{ossl_prefix}; cargo clippy --no-deps -p kiln-ui-core -p kiln-fleet-core -p kiln-adapter-herdr -p kiln-adapter-rex -p kiln-sim -p kiln-fleet --all-targets -- -D warnings; cargo test --no-run --lib -p kiln-ui-core -p kiln-fleet-core -p kiln-adapter-herdr -p kiln-adapter-rex -p kiln-sim -p kiln-fleet; cargo test --no-run -p kiln-fleet --test service; CARGO_TARGET_DIR=\"%{kiln_dir}/verification/chaoscontrol/target\" cargo clippy --manifest-path \"%{kiln_dir}/verification/chaoscontrol/Cargo.toml\" --all-targets -- -D warnings; CARGO_TARGET_DIR=\"%{kiln_dir}/verification/chaoscontrol/target\" cargo build --release --manifest-path \"%{kiln_dir}/verification/chaoscontrol/Cargo.toml\"; chaoscontrol-explore pack-initrd --bundle-shared-libs --guest-bin \"%{kiln_dir}/verification/chaoscontrol/target/release/kiln-chaos-guest\" --output \"%{out_root}/kiln-chaos-guest.initrd\" --json > \"%{out_root}/initrd-pack.json\""
+  "set -euo pipefail; mkdir -p \"%{out_root}\"; rm -f \"%{out_root}/PASS.ok\" \"%{out_root}\"/arm-*.log; %{ossl_prefix}; cargo clippy --no-deps -p kiln-ui-core -p kiln-fleet-core -p kiln-adapter-herdr -p kiln-adapter-rex -p kiln-sim -p kiln-fleet --all-targets -- -D warnings; cargo test --no-run --lib -p kiln-ui-core -p kiln-fleet-core; cargo test --no-run --lib -p kiln-adapter-herdr -p kiln-adapter-rex; cargo test --no-run --lib -p kiln-fleet; cargo test --no-run -p kiln-fleet --test service; cargo test --no-run -p kiln-sim; CARGO_TARGET_DIR=\"%{kiln_dir}/verification/chaoscontrol/target\" cargo clippy --manifest-path \"%{kiln_dir}/verification/chaoscontrol/Cargo.toml\" --all-targets -- -D warnings; CARGO_TARGET_DIR=\"%{kiln_dir}/verification/chaoscontrol/target\" cargo build --release --manifest-path \"%{kiln_dir}/verification/chaoscontrol/Cargo.toml\"; chaoscontrol-explore pack-initrd --bundle-shared-libs --guest-bin \"%{kiln_dir}/verification/chaoscontrol/target/release/kiln-chaos-guest\" --output \"%{out_root}/kiln-chaos-guest.initrd\" --json > \"%{out_root}/initrd-pack.json\""
 in
 let protocols_cmd =
-  "set -euo pipefail; %{ossl_prefix}; cargo test --lib -p kiln-ui-core -p kiln-fleet-core"
+  "set -euo pipefail; %{ossl_prefix}; cargo test --lib -p kiln-ui-core -p kiln-fleet-core 2>&1 | tee \"%{out_root}/arm-protocols.log\""
 in
 let adapters_cmd =
-  "set -euo pipefail; %{ossl_prefix}; cargo test --lib -p kiln-adapter-herdr -p kiln-adapter-rex"
+  "set -euo pipefail; %{ossl_prefix}; cargo test --lib -p kiln-adapter-herdr -p kiln-adapter-rex 2>&1 | tee \"%{out_root}/arm-adapters.log\""
 in
 let fleet_cmd =
-  "set -euo pipefail; %{ossl_prefix}; cargo test --lib -p kiln-fleet && cargo test -p kiln-fleet --test service"
+  "set -euo pipefail; %{ossl_prefix}; (cargo test --lib -p kiln-fleet && cargo test -p kiln-fleet --test service) 2>&1 | tee \"%{out_root}/arm-fleet.log\""
 in
 let sim_cmd =
-  "set -euo pipefail; %{ossl_prefix}; cargo test -p kiln-sim"
+  "set -euo pipefail; %{ossl_prefix}; cargo test -p kiln-sim 2>&1 | tee \"%{out_root}/arm-sim.log\""
 in
 let chaos_offline_cmd =
-  "set -euo pipefail; \"%{kiln_dir}/verification/chaoscontrol/target/release/kiln-chaos-guest\" --campaign --seeds 64 --steps 120 --emit-evidence \"%{out_root}/chaos-offline-evidence.json\" > /dev/null && grep -q '\"verdict\": \"PASS\"' \"%{out_root}/chaos-offline-evidence.json\" && echo CHAOS_OFFLINE=PASS"
+  "set -euo pipefail; \"%{kiln_dir}/verification/chaoscontrol/target/release/kiln-chaos-guest\" --campaign --seeds 64 --steps 120 --emit-evidence \"%{out_root}/chaos-offline-evidence.json\" > \"%{out_root}/arm-chaos-offline.log\" 2>&1 && grep -q '\"verdict\": \"PASS\"' \"%{out_root}/chaos-offline-evidence.json\" && echo CHAOS_OFFLINE=PASS"
 in
 let chaos_kvm_cmd =
-  "set -euo pipefail; export PATH=\"$HOME/.local/bin:$PATH\"; rm -rf \"%{out_root}/kvm-explore\" \"%{out_root}/kvm-repeat\" \"%{out_root}/kvm-repeat-receipt.json\"; chaoscontrol-explore run --vcpus 1 --vms 1 --rounds 4 --branches 2 --ticks 80 --quantum 50 --seed 42 --kernel \"%{chaos_kernel}\" --initrd \"%{out_root}/kiln-chaos-guest.initrd\" --output \"%{out_root}/kvm-explore\" --json > \"%{out_root}/kvm-explore-summary.json\"; chaoscontrol-explore repeatability-gate --workload kiln-chaos-guest --kernel \"%{chaos_kernel}\" --initrd \"%{out_root}/kiln-chaos-guest.initrd\" --seed 42 --rounds 2 --branches 2 --ticks 60 --quantum 50 --vms 1 --output-root \"%{out_root}/kvm-repeat\" --receipt \"%{out_root}/kvm-repeat-receipt.json\" --json > \"%{out_root}/kvm-repeat-stdout.json\"; echo CHAOS_KVM=PASS"
+  "set -euo pipefail; export PATH=\"$HOME/.local/bin:$PATH\"; rm -rf \"%{out_root}/kvm-explore\" \"%{out_root}/kvm-repeat\" \"%{out_root}/kvm-repeat-receipt.json\"; chaoscontrol-explore run --vcpus 1 --vms 1 --rounds 4 --branches 2 --ticks 80 --quantum 50 --seed 42 --kernel \"%{chaos_kernel}\" --initrd \"%{out_root}/kiln-chaos-guest.initrd\" --output \"%{out_root}/kvm-explore\" --json > \"%{out_root}/kvm-explore-summary.json\" 2>\"%{out_root}/arm-chaos-kvm.log\"; chaoscontrol-explore repeatability-gate --workload kiln-chaos-guest --kernel \"%{chaos_kernel}\" --initrd \"%{out_root}/kiln-chaos-guest.initrd\" --seed 42 --rounds 2 --branches 2 --ticks 60 --quantum 50 --vms 1 --output-root \"%{out_root}/kvm-repeat\" --receipt \"%{out_root}/kvm-repeat-receipt.json\" --json > \"%{out_root}/kvm-repeat-stdout.json\" 2>>\"%{out_root}/arm-chaos-kvm.log\"; echo CHAOS_KVM=PASS"
 in
 let cockpit_cmd =
-  "set -euo pipefail; CARGO_TARGET_DIR=\"%{cockpit_dir}/target\" CARGO_INCREMENTAL=0 cargo test --lib --ignore-rust-version --locked"
+  "set -euo pipefail; CARGO_TARGET_DIR=\"%{cockpit_dir}/target\" CARGO_INCREMENTAL=0 cargo test --lib --ignore-rust-version --locked 2>&1 | tee \"%{out_root}/arm-cockpit.log\""
 in
 let summary_cmd =
   "set -euo pipefail; test -s \"%{out_root}/initrd-pack.json\"; test -s \"%{out_root}/chaos-offline-evidence.json\"; test -s \"%{out_root}/kvm-explore-summary.json\"; test -s \"%{out_root}/kvm-repeat-receipt.json\"; printf 'TEST_LOOP_VERDICT=PASS\\narms=7/7\\nchaos_offline=PASS\\nchaos_kvm=PASS\\n' | tee \"%{out_root}/PASS.ok\""

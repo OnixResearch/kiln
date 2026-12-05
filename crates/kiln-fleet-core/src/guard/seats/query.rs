@@ -11,16 +11,22 @@ impl super::PaneLeaseRegistry {
         now_ms: u64,
     ) -> crate::wire_types::PaneControlStateDto {
         let key = (machine.to_string(), pane_id.to_string());
+        let high_water_fence = self.pane_fence(&key);
         if !self.panes.contains_key(&key) && self.panes.len() >= super::MAX_TRACKED_PANES {
             self.sweep_expired(now_ms);
             if self.panes.len() >= super::MAX_TRACKED_PANES {
-                return super::ledger::empty_pane_state(machine, pane_id);
+                return super::ledger::empty_pane_state_with_fence(
+                    machine,
+                    pane_id,
+                    high_water_fence,
+                );
             }
         }
-        let slot = self
-            .panes
-            .entry(key)
-            .or_insert_with(super::ledger::PaneSlot::empty);
+        let slot = self.panes.entry(key).or_insert_with(|| {
+            let mut empty = super::ledger::PaneSlot::empty();
+            empty.last_fence = high_water_fence;
+            empty
+        });
         slot.prune_expired(now_ms);
         let expires_ms = now_ms.saturating_add(super::OBSERVER_TTL_MS);
         if slot.observers.contains_key(principal)
@@ -97,7 +103,11 @@ impl super::PaneLeaseRegistry {
         let key = (machine.to_string(), pane_id.to_string());
         match self.panes.get(&key) {
             Some(slot) => slot.to_dto(machine, pane_id, now_ms),
-            None => super::ledger::empty_pane_state(machine, pane_id),
+            None => super::ledger::empty_pane_state_with_fence(
+                machine,
+                pane_id,
+                self.pane_fence(&key),
+            ),
         }
     }
 

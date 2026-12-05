@@ -791,20 +791,41 @@ fn strip_ansi(raw: &str) -> String {
     out.trim().to_owned()
 }
 
+fn parse_fixed_ascii_u64(raw: &str, width: usize) -> Option<u64> {
+    if raw.len() != width || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+fn days_in_month(year: i64, month: i64) -> Option<i64> {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 if is_leap => Some(29),
+        2 => Some(28),
+        _ => None,
+    }
+}
+
 /// Pure RFC 3339 UTC timestamp parser (`YYYY-MM-DDTHH:MM:SS[.frac]Z`) -> Unix epoch ms.
 #[must_use]
 pub fn parse_rfc3339_to_epoch_ms(raw: &str) -> Option<u64> {
     let s = raw.trim();
     let (date, rest) = s.split_once('T')?;
     let mut d_parts = date.split('-');
-    let year: i64 = d_parts.next()?.parse().ok()?;
-    let month: i64 = d_parts.next()?.parse().ok()?;
-    let day: i64 = d_parts.next()?.parse().ok()?;
-    if d_parts.next().is_some()
-        || !(1970..=9999).contains(&year)
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-    {
+    let year_u = parse_fixed_ascii_u64(d_parts.next()?, 4)?;
+    let month_u = parse_fixed_ascii_u64(d_parts.next()?, 2)?;
+    let day_u = parse_fixed_ascii_u64(d_parts.next()?, 2)?;
+    if d_parts.next().is_some() {
+        return None;
+    }
+    let year = i64::try_from(year_u).ok()?;
+    let month = i64::try_from(month_u).ok()?;
+    let day = i64::try_from(day_u).ok()?;
+    let max_day = days_in_month(year, month)?;
+    if !(1970..=9999).contains(&year) || !(1..=max_day).contains(&day) {
         return None;
     }
     let time_z = rest.strip_suffix('Z')?;
@@ -813,9 +834,9 @@ pub fn parse_rfc3339_to_epoch_ms(raw: &str) -> Option<u64> {
         None => (time_z, None),
     };
     let mut t_parts = hms.split(':');
-    let hour: u64 = t_parts.next()?.parse().ok()?;
-    let min: u64 = t_parts.next()?.parse().ok()?;
-    let sec: u64 = t_parts.next()?.parse().ok()?;
+    let hour = parse_fixed_ascii_u64(t_parts.next()?, 2)?;
+    let min = parse_fixed_ascii_u64(t_parts.next()?, 2)?;
+    let sec = parse_fixed_ascii_u64(t_parts.next()?, 2)?;
     if t_parts.next().is_some() || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
@@ -975,5 +996,24 @@ mod tests {
             })
         );
         assert_eq!(parse_rex_event_line("not json"), None);
+
+        // ChaosControl regression: impossible Gregorian dates and malformed widths must be rejected.
+        for bad in [
+            "2026-02-29T00:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "2026-02-31T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2026-2-5T00:00:00Z",
+            "+2026-01-01T00:00:00Z",
+        ] {
+            assert_eq!(
+                parse_rfc3339_to_epoch_ms(bad),
+                None,
+                "invalid RFC3339 date must be rejected: {bad}"
+            );
+        }
+        assert!(parse_rfc3339_to_epoch_ms("2024-02-29T00:00:00Z").is_some());
+        assert!(parse_rfc3339_to_epoch_ms("2000-02-29T00:00:00Z").is_some());
     }
 }
