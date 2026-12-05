@@ -1,0 +1,493 @@
+//! Live Mantle executor status & canary build API (`GET /api/mantle/status`, `POST /api/mantle/canary`).
+//!
+//! Pure data/parsing/projection lives in [`core`]; this shell owns bounded file reads,
+//! executable discovery via `crate::host`, TTL-cached `mantle --json doctor`, and
+//! `MantleAdapter::new_operator_host` canary execution.
+
+pub mod core;
+
+#[cfg(test)]
+mod tests;
+
+use std::ffi::OsString;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use bounded_exec::{
+    CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, OutcomePolicy, RunRequest,
+    TerminationScope, run as run_bounded,
+};
+use kiln_adapter_mantle::{
+    BoundedMantleRuntime, MantleAdapter, MantleAdapterLimits, MantleProfile, MantleRuntime,
+    MantleRuntimeBinding,
+};
+use kiln_core::build::{BuildEffectPlan, BuildEvaluationObservation};
+use kiln_core::types::{
+    Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
+};
+use kiln_provider_api::BuildPort;
+
+pub const STATUS_ROUTE: &str = "/api/mantle/status";
+pub const CANARY_ROUTE: &str = "/api/mantle/canary";
+
+const DOCTOR_TIMEOUT_MS: u64 = 15_000;
+const CANARY_TIMEOUT_MS: u64 = 120_000;
+const POLL_INTERVAL_MS: u64 = 10;
+const TEARDOWN_TIMEOUT_MS: u64 = 2_000;
+const MAX_REPORT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 256 * 1024;
+const MAX_LOG_BYTES: usize = 1024 * 1024;
+const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PLAN_BYTES: u64 = 1024 * 1024;
+const MAX_STORE_IDENTITY_BYTES: u64 = 64 * 1024;
+
+const STORE_IDENTITY_FILENAME: &str = "kiln-web-mantle-store-identity.json";
+const PROFILE_ID: &str = "mantle-web-canary";
+const REVISION_LABEL: &str = "mantle-web-v1";
+const PLATFORM_LINUX_X86_64: &str = "x86_64-linux";
+const POLICY_DOMAIN: &str = "kiln.mantle.web.policy.v1";
+const BUILDER_DOMAIN: &str = "kiln.mantle.web.builder.v1";
+const WORKER_DOMAIN: &str = "kiln.mantle.web.worker.v1";
+const IDEMPOTENCY_DOMAIN: &str = "kiln.mantle.web.idempotency.v1";
+
+const DEFAULT_SYSTEM_BIN_DIRS: &[&str] = &["/run/current-system/sw/bin", "/usr/bin", "/bin"];
+
+/// Thread-safe in-process state for Mantle doctor TTL caching and canary telemetry.
+#[derive(Debug, Default)]
+pub struct MantleService {
+    state: Mutex<core::MantleMetricsState>,
+}
+
+impl MantleService {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Observe current Mantle availability, TTL-cached doctor status, builders, projects,
+    /// and in-process canary counters.
+    #[must_use]
+    pub fn status_snapshot(&self) -> core::MantleStatus {
+        let cfg = HostMantleConfig::from_host_env();
+        let now_mono = crate::host::mono_ms();
+        let doctor_ok = match (&cfg.mantle_bin, self.cached_doctor_ok(now_mono)) {
+            (None, _) => false,
+            (Some(_), Some(cached)) => cached,
+            (Some(mantle_bin), None) => {
+                let fresh = run_bounded_doctor(
+                    mantle_bin,
+                    cfg.bwrap_bin.as_deref(),
+                    Path::new(&cfg.store_dir),
+                    Path::new(&cfg.state_dir),
+                );
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.update_doctor_cache(fresh, now_mono);
+                }
+                fresh
+            }
+        };
+        self.build_snapshot(&cfg, doctor_ok)
+    }
+
+    /// Execute the configured Mantle canary derivation through `MantleAdapter::new_operator_host`,
+    /// update in-process hit/miss/last-build metrics, and return the updated `MantleStatus`.
+    ///
+    /// # Errors
+    /// Returns `(http_status, error_code)` when Mantle is unavailable, the canary plan is missing,
+    /// or adapter admission/dispatch fails.
+    pub fn run_canary(&self) -> Result<core::MantleStatus, (u16, &'static str)> {
+        let cfg = HostMantleConfig::from_host_env();
+        let Some(mantle_bin) = cfg.mantle_bin.as_deref() else {
+            return Err((503, "mantle_unavailable"));
+        };
+        let plan_path = PathBuf::from(&cfg.canary_plan);
+        if !plan_path.is_absolute() || !plan_path.is_file() {
+            return Err((503, "mantle_canary_plan_missing"));
+        }
+        let observation = execute_canary_build(
+            mantle_bin,
+            cfg.bwrap_bin.as_deref(),
+            &plan_path,
+            Path::new(&cfg.store_dir),
+            Path::new(&cfg.state_dir),
+            Path::new(&cfg.store_prefix),
+        )?;
+        let now_wall = crate::host::wall_ms();
+        let now_mono = crate::host::mono_ms();
+        let doctor_ok = observation.outcome == kiln_core::build::BuildEvaluationOutcome::Success;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.record_observation(&cfg.canary_plan, &observation, now_wall);
+            if doctor_ok {
+                guard.update_doctor_cache(true, now_mono);
+            }
+        }
+        Ok(self.build_snapshot(&cfg, doctor_ok))
+    }
+
+    fn cached_doctor_ok(&self, now_mono: u64) -> Option<bool> {
+        let guard = self.state.lock().ok()?;
+        guard.cached_doctor_ok(now_mono, core::DOCTOR_CACHE_TTL_MS)
+    }
+
+    fn build_snapshot(&self, cfg: &HostMantleConfig, doctor_ok: bool) -> core::MantleStatus {
+        let metrics = self
+            .state
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        let rust_cache_online = is_unix_socket(Path::new(&cfg.rust_cache_socket));
+        let builder_pool = cfg
+            .builders_file
+            .as_deref()
+            .and_then(|path| read_bounded_file(Path::new(path), core::MAX_CONFIG_FILE_BYTES))
+            .and_then(|bytes| core::parse_builders_json(&bytes).ok())
+            .unwrap_or_default();
+        let enrolled_projects = cfg
+            .projects_file
+            .as_deref()
+            .and_then(|path| read_bounded_file(Path::new(path), core::MAX_CONFIG_FILE_BYTES))
+            .and_then(|bytes| core::parse_projects_json(&bytes).ok())
+            .unwrap_or_default();
+        core::build_status_snapshot(
+            core::MantleHostFacts {
+                mantle_bin: cfg
+                    .mantle_bin
+                    .as_ref()
+                    .map(|path| path.display().to_string()),
+                bwrap_bin: cfg
+                    .bwrap_bin
+                    .as_ref()
+                    .map(|path| path.display().to_string()),
+                doctor_ok,
+                store_dir: cfg.store_dir.clone(),
+                state_dir: cfg.state_dir.clone(),
+                rust_cache_socket: cfg.rust_cache_socket.clone(),
+                rust_cache_online,
+                builder_pool,
+                enrolled_projects,
+            },
+            &metrics,
+        )
+    }
+}
+
+/// HTTP handler for `GET /api/mantle/status`.
+pub(crate) fn status_response(
+    request: &crate::server::wire::framing::Request,
+    service: &MantleService,
+    principal: &crate::access::Principal,
+) -> crate::engine::ApiResponse {
+    if principal.role == crate::engine::Role::Worker {
+        return crate::server::wire::framing::error_response(403, "mantle_status_forbidden");
+    }
+    if request.method != "GET" || !request.body.is_empty() {
+        return crate::server::wire::framing::error_response(405, "mantle_status_read_only");
+    }
+    let snapshot = service.status_snapshot();
+    encode_status_response(&snapshot)
+}
+
+/// HTTP handler for `POST /api/mantle/canary` (operator-only).
+pub(crate) fn canary_response(
+    request: &crate::server::wire::framing::Request,
+    service: &MantleService,
+    principal: &crate::access::Principal,
+) -> crate::engine::ApiResponse {
+    if principal.role != crate::engine::Role::Operator {
+        return crate::server::wire::framing::error_response(403, "mantle_canary_operator_required");
+    }
+    if request.method != "POST" {
+        return crate::server::wire::framing::error_response(405, "mantle_canary_post_only");
+    }
+    match service.run_canary() {
+        Ok(snapshot) => encode_status_response(&snapshot),
+        Err((status, code)) => crate::server::wire::framing::error_response(status, code),
+    }
+}
+
+fn encode_status_response(snapshot: &core::MantleStatus) -> crate::engine::ApiResponse {
+    match serde_json::to_vec(snapshot) {
+        Ok(body) => crate::engine::ApiResponse {
+            status: 200,
+            content_type: "application/json",
+            body,
+            download_name: None,
+            headers: vec![("Cache-Control", "no-store".to_owned())],
+        },
+        Err(_) => crate::server::wire::framing::error_response(500, "mantle_status_encode_failed"),
+    }
+}
+
+struct HostMantleConfig {
+    mantle_bin: Option<PathBuf>,
+    bwrap_bin: Option<PathBuf>,
+    store_dir: String,
+    state_dir: String,
+    store_prefix: String,
+    rust_cache_socket: String,
+    builders_file: Option<String>,
+    projects_file: Option<String>,
+    canary_plan: String,
+}
+
+impl HostMantleConfig {
+    fn from_host_env() -> Self {
+        let path_var = crate::host::env_var("PATH");
+        let mantle_bin = crate::host::env_var(core::ENV_MANTLE_BIN)
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|path| is_executable_file(path))
+            .or_else(|| find_executable("mantle", path_var.as_deref()));
+        let bwrap_bin = crate::host::env_var(core::ENV_BWRAP_BIN)
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .filter(|path| is_executable_file(path))
+            .or_else(|| find_executable("bwrap", path_var.as_deref()));
+        let store_dir = non_empty_env(core::ENV_STORE_DIR)
+            .unwrap_or_else(|| core::DEFAULT_STORE_DIR.to_owned());
+        let state_dir = non_empty_env(core::ENV_STATE_DIR)
+            .unwrap_or_else(|| core::DEFAULT_STATE_DIR.to_owned());
+        let store_prefix = non_empty_env(core::ENV_STORE_PREFIX)
+            .unwrap_or_else(|| core::DEFAULT_STORE_PREFIX.to_owned());
+        let rust_cache_socket = non_empty_env(core::ENV_RUST_CACHE_SOCKET)
+            .unwrap_or_else(|| core::DEFAULT_RUST_CACHE_SOCKET.to_owned());
+        let builders_file = non_empty_env(core::ENV_BUILDERS_FILE);
+        let projects_file = non_empty_env(core::ENV_PROJECTS_FILE);
+        let canary_plan = non_empty_env(core::ENV_CANARY_PLAN)
+            .unwrap_or_else(|| core::DEFAULT_CANARY_PLAN.to_owned());
+        Self {
+            mantle_bin,
+            bwrap_bin,
+            store_dir,
+            state_dir,
+            store_prefix,
+            rust_cache_socket,
+            builders_file,
+            projects_file,
+            canary_plan,
+        }
+    }
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    crate::host::env_var(key).filter(|value| !value.trim().is_empty())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+}
+
+fn is_unix_socket(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+fn find_executable(name: &str, path_var: Option<&str>) -> Option<PathBuf> {
+    if let Some(paths) = path_var {
+        for dir in paths.split(':').filter(|entry| !entry.is_empty()) {
+            let candidate = Path::new(dir).join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for dir in DEFAULT_SYSTEM_BIN_DIRS {
+        let candidate = Path::new(dir).join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn read_bounded_file(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    let max_u64 = u64::try_from(max_bytes).ok()?;
+    if !meta.is_file() || meta.len() > max_u64 {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+fn run_bounded_doctor(
+    mantle_bin: &Path,
+    bwrap_bin: Option<&Path>,
+    store_dir: &Path,
+    state_dir: &Path,
+) -> bool {
+    let Ok(outcome_policy) = OutcomePolicy::new(vec![0], true, true) else {
+        return false;
+    };
+    let mut environment = Vec::new();
+    if let Some(bwrap) = bwrap_bin {
+        environment.push((
+            OsString::from("SNIX_BUILD_BWRAP"),
+            bwrap.as_os_str().to_os_string(),
+        ));
+    }
+    let request = RunRequest {
+        command: CommandSpec {
+            program: mantle_bin.to_path_buf(),
+            args: vec![
+                OsString::from("--json"),
+                OsString::from("--store"),
+                store_dir.as_os_str().to_os_string(),
+                OsString::from("--state-dir"),
+                state_dir.as_os_str().to_os_string(),
+                OsString::from("doctor"),
+            ],
+            current_dir: PathBuf::from("/"),
+            environment_mode: EnvironmentMode::Clear,
+            environment,
+            input: Input::Null,
+        },
+        limits: ExecutionLimits {
+            timeout_ms: DOCTOR_TIMEOUT_MS,
+            stdin_max_bytes: 1,
+            stdout_max_bytes: MAX_REPORT_BYTES,
+            stderr_max_bytes: MAX_STDERR_BYTES,
+            poll_interval_ms: POLL_INTERVAL_MS,
+            teardown_timeout_ms: TEARDOWN_TIMEOUT_MS,
+        },
+        termination_scope: TerminationScope::ProcessGroup,
+        outcome_policy,
+    };
+    let Ok(output) = run_bounded(request) else {
+        return false;
+    };
+    if !matches!(
+        output.disposition,
+        Disposition::Succeeded | Disposition::ExitFailed
+    ) {
+        return false;
+    }
+    core::parse_doctor_ok(&output.stdout.bytes, output.exit_code)
+}
+
+const fn default_canary_limits() -> MantleAdapterLimits {
+    MantleAdapterLimits {
+        max_required_products: 32,
+        max_products: 64,
+        max_logs: 64,
+        max_metrics: 64,
+        max_request_bytes: 1_048_576,
+        max_result_bytes: MAX_REPORT_BYTES,
+        max_stderr_bytes: MAX_STDERR_BYTES,
+        max_log_bytes: MAX_LOG_BYTES,
+        max_executable_bytes: MAX_EXECUTABLE_BYTES,
+        max_plan_bytes: MAX_PLAN_BYTES,
+        max_store_identity_bytes: MAX_STORE_IDENTITY_BYTES,
+        max_in_flight: 4,
+        stdin_max_bytes: 1,
+        timeout_milliseconds: CANARY_TIMEOUT_MS,
+        poll_interval_milliseconds: POLL_INTERVAL_MS,
+        teardown_timeout_milliseconds: TEARDOWN_TIMEOUT_MS,
+    }
+}
+
+fn domain_content_id(domain: &str, payload: &str) -> Result<ContentId, (u16, &'static str)> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(payload.as_bytes());
+    ContentId::from_blake3_hex(hasher.finalize().to_hex().as_str())
+        .map_err(|_| (500, "mantle_identity_invalid"))
+}
+
+fn execute_canary_build(
+    mantle_bin: &Path,
+    bwrap_bin: Option<&Path>,
+    plan_path: &Path,
+    store_path: &Path,
+    state_path: &Path,
+    store_prefix: &Path,
+) -> Result<BuildEvaluationObservation, (u16, &'static str)> {
+    std::fs::create_dir_all(store_path).map_err(|_| (503, "mantle_store_dir_unavailable"))?;
+    std::fs::create_dir_all(state_path).map_err(|_| (503, "mantle_state_dir_unavailable"))?;
+    let store_str = store_path
+        .to_str()
+        .ok_or((400, "mantle_store_path_invalid"))?;
+    let prefix_str = store_prefix
+        .to_str()
+        .ok_or((400, "mantle_prefix_path_invalid"))?;
+    let state_str = state_path
+        .to_str()
+        .ok_or((400, "mantle_state_path_invalid"))?;
+    let identity_bytes = core::canonical_store_identity_bytes(store_str, prefix_str, state_str)
+        .map_err(|code| (500, code))?;
+    let store_identity_path = state_path.join(STORE_IDENTITY_FILENAME);
+    std::fs::write(&store_identity_path, &identity_bytes)
+        .map_err(|_| (503, "mantle_store_identity_write_failed"))?;
+
+    let runtime = BoundedMantleRuntime;
+    let limits = default_canary_limits();
+    let executable_identity = runtime
+        .file_identity(mantle_bin, limits.max_executable_bytes)
+        .map_err(|_| (503, "mantle_executable_hash_failed"))?;
+    let plan_identity = runtime
+        .file_identity(plan_path, limits.max_plan_bytes)
+        .map_err(|_| (503, "mantle_plan_hash_failed"))?;
+    let store_identity = runtime
+        .file_identity(&store_identity_path, limits.max_store_identity_bytes)
+        .map_err(|_| (503, "mantle_store_identity_hash_failed"))?;
+
+    let policy_identity = domain_content_id(
+        POLICY_DOMAIN,
+        &format!("{prefix_str}:{store_str}:{state_str}"),
+    )?;
+    let builder_identity = domain_content_id(BUILDER_DOMAIN, executable_identity.as_str())?;
+    let worker_identity = domain_content_id(WORKER_DOMAIN, PROFILE_ID)?;
+
+    let binding = MantleRuntimeBinding {
+        executable_path: mantle_bin.to_path_buf(),
+        executable_identity: executable_identity.clone(),
+        plan_path: plan_path.to_path_buf(),
+        plan_identity: plan_identity.clone(),
+        policy_identity: policy_identity.clone(),
+        store_prefix: store_prefix.to_path_buf(),
+        store_path: store_path.to_path_buf(),
+        state_path: state_path.to_path_buf(),
+        store_identity_path,
+        builder_identity,
+        worker_identity,
+        store_identity,
+        bwrap_executable: bwrap_bin.map(Path::to_path_buf),
+    };
+    let profile_id =
+        ProviderProfileId::new(PROFILE_ID).map_err(|_| (500, "mantle_profile_id_invalid"))?;
+    let profile =
+        MantleProfile::operator_host(profile_id.clone(), REVISION_LABEL, binding, limits)
+            .map_err(|_| (503, "mantle_profile_invalid"))?;
+
+    let idempotency_key = domain_content_id(
+        IDEMPOTENCY_DOMAIN,
+        &format!("{}:{}", plan_identity.as_str(), executable_identity.as_str()),
+    )?;
+    let effect_plan = BuildEffectPlan {
+        effect_id: EffectId::new("kiln-web-mantle-canary")
+            .map_err(|_| (500, "mantle_effect_id_invalid"))?,
+        attempt_id: AttemptId::new("attempt-canary-1")
+            .map_err(|_| (500, "mantle_attempt_id_invalid"))?,
+        idempotency_key,
+        candidate_id: CandidateId::new("candidate-canary")
+            .map_err(|_| (500, "mantle_candidate_id_invalid"))?,
+        pipeline_revision: PipelineRevisionId::new("mantle-web-canary")
+            .map_err(|_| (500, "mantle_revision_id_invalid"))?,
+        plan_identity,
+        policy_identity,
+        provider_profile: profile_id,
+        platform: Alias::new(PLATFORM_LINUX_X86_64)
+            .map_err(|_| (500, "mantle_platform_invalid"))?,
+        required_products: Vec::new(),
+        constraints: None,
+    };
+
+    let mut adapter = MantleAdapter::new_operator_host(profile, runtime)
+        .map_err(|_| (503, "mantle_adapter_admission_failed"))?;
+    adapter
+        .dispatch(&effect_plan)
+        .map_err(|_| (503, "mantle_canary_dispatch_failed"))
+}

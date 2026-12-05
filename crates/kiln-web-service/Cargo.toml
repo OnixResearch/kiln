@@ -32,6 +32,7 @@ kiln-adapter-jj.workspace = true
 kiln-adapter-animus.workspace = true
 kiln-adapter-basalt.workspace = true
 kiln-adapter-lattice.workspace = true
+kiln-adapter-mantle.workspace = true
 kiln-adapter-swarm = { path = "../kiln-adapter-swarm" }
 kiln-adapter-webhook.workspace = true
 kiln-adapter-nix.workspace = true

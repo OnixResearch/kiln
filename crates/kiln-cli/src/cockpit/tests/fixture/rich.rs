@@ -206,6 +206,27 @@ fn build_extras() -> crate::cockpit::core::model::TelemetryExtras {
         slurm: Some(build_slurm()),
         merge_queue: Some(merge_queue),
         fairness: Some(build_fairness()),
+        mantle: Some(kiln_ui_core::mantle_snapshot::MantleStatusSnapshot {
+            schema: kiln_ui_core::mantle_snapshot::MANTLE_STATUS_SCHEMA_V1.to_owned(),
+            available: true,
+            doctor_ok: true,
+            mantle_bin: "/run/current-system/sw/bin/mantle".to_owned(),
+            bwrap_bin: "/run/current-system/sw/bin/bwrap".to_owned(),
+            store_dir: "/var/lib/kiln-mantle/store".to_owned(),
+            state_dir: "/var/lib/kiln-mantle/state".to_owned(),
+            rust_cache_socket: "/run/mantle-rust-cache/daemon.sock".to_owned(),
+            rust_cache_online: true,
+            builder_pool: vec![kiln_ui_core::mantle_snapshot::MantleBuilderNode {
+                host: "britton-desktop".to_owned(),
+                address: "100.110.43.11".to_owned(),
+                role: "coordinator+builder".to_owned(),
+                online: true,
+            }],
+            enrolled_projects: vec!["kiln".to_owned(), "bounded-exec".to_owned()],
+            cache_hits: 3,
+            cache_misses: 1,
+            last_build: None,
+        }),
     }
 }
 

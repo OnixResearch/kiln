@@ -102,6 +102,7 @@ mod latticedrafts;
 pub mod lattice_drafts {
     pub use crate::latticedrafts::*;
 }
+pub mod mantle;
 pub use kiln_review_service::monorepo;
 pub use kiln_review_service::preview;
 mod cfgmodel;

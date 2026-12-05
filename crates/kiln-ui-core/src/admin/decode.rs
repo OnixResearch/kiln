@@ -88,7 +88,7 @@ impl<'de> serde::de::Deserializer<'de> for super::harness::TestVal {
     }
 }
 
-pub(super) fn serde_roundtrip<T>(value: &T) -> Result<T, super::harness::TestSerdeErr>
+pub(crate) fn serde_roundtrip<T>(value: &T) -> Result<T, super::harness::TestSerdeErr>
 where
     T: serde::Serialize + for<'de> serde::Deserialize<'de>,
 {

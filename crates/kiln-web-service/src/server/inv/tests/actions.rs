@@ -165,6 +165,7 @@ fn wake_reconcile_termination_and_plan_review_validate_identities_and_roles()
     let work = crate::work::Workspace::new(None)?;
     let code_review = crate::code_review::Workspace::new(None)?;
     let stop = std::sync::atomic::AtomicBool::new(false);
+    let mantle = crate::mantle::MantleService::new();
     let ctx = crate::server::Context {
         profile: &profile,
         credentials: &credentials,
@@ -185,6 +186,7 @@ fn wake_reconcile_termination_and_plan_review_validate_identities_and_roles()
         lattice_drafts: None,
         cairn_authoring: None,
         delivery_observations: None,
+        mantle: &mantle,
         events: None,
         stop: &stop,
     };

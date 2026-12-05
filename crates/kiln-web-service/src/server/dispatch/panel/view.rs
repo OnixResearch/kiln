@@ -152,6 +152,9 @@ pub(crate) fn render_cockpit_page_with_modules(
         .lock()
         .ok()
         .map_or(0, |engine| engine.code_review_ci().len());
+    let mantle_snap = serde_json::to_string(&context.mantle.status_snapshot())
+        .ok()
+        .and_then(|json| kiln_ui_core::mantle_snapshot::parse_mantle_status_json(&json));
     let data = crate::cockpit::RenderData {
         service_label: &context.profile.origin,
         can_mutate: input.can_mutate,
@@ -172,6 +175,7 @@ pub(crate) fn render_cockpit_page_with_modules(
         notice: input.notice,
         egglog_payload: input.egglog_payload,
         egglog_result: input.egglog_result,
+        mantle_snapshot: mantle_snap.as_ref(),
     };
     crate::cockpit::render_html_full(&data, input.modules)
 }

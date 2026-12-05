@@ -71,4 +71,5 @@ pub struct RenderData<'a> {
     pub notice: Option<&'a str>,
     pub egglog_payload: Option<&'a str>,
     pub egglog_result: Option<&'a str>,
+    pub mantle_snapshot: Option<&'a kiln_ui_core::mantle_snapshot::MantleStatusSnapshot>,
 }

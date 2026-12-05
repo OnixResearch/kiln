@@ -9,11 +9,11 @@
 //! signing keys, or raw BLAKE3 token digests.
 
 #[cfg(test)]
-mod decode;
+pub(crate) mod decode;
 #[cfg(test)]
 mod encode;
 #[cfg(test)]
-mod harness;
+pub(crate) mod harness;
 mod ingest;
 #[cfg(test)]
 mod tests;

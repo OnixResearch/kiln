@@ -1,7 +1,7 @@
 //! Responsive header, tab strip, filter banner, status notice, and footer builders.
 
 const MS_PER_SECOND: u64 = 1_000;
-const HEADER_MAX_LINES: usize = 5;
+const HEADER_MAX_LINES: usize = 6;
 const FOOTER_MAX_LINES: usize = 4;
 
 fn clean(raw: &str) -> String {
@@ -144,6 +144,27 @@ fn build_filter_row(
     )
 }
 
+fn build_mantle_row(
+    mantle: &kiln_ui_core::mantle_snapshot::MantleStatusSnapshot,
+    width: usize,
+) -> super::frame::Line {
+    let color = if mantle.is_healthy() {
+        crossterm::style::Color::Green
+    } else if mantle.available {
+        crossterm::style::Color::Yellow
+    } else {
+        crossterm::style::Color::Red
+    };
+    let compact = clean(&mantle.format_compact_status());
+    let text = if width >= crate::cockpit::core::text::STANDARD_HEADER_MIN_COLS {
+        let rc = if mantle.rust_cache_online { "ON" } else { "OFF" };
+        format!("{compact} | RUST-CACHE:{rc}")
+    } else {
+        compact
+    };
+    super::frame::Line::colored(color, text, width)
+}
+
 #[must_use]
 pub(crate) fn build_header(
     state: &crate::cockpit::core::store::UiState,
@@ -156,6 +177,9 @@ pub(crate) fn build_header(
     lines.push(build_tab_row(state, width));
     if state.is_editing_filter || !state.filter.is_empty() {
         lines.push(build_filter_row(state, width));
+    }
+    if let Some(mantle) = &state.extras.mantle {
+        lines.push(build_mantle_row(mantle, width));
     }
     lines.push(plain("-".repeat(width), width));
     if let Some(err) = &state.snapshot.error {

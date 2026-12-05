@@ -19,6 +19,7 @@ mod doc;
 mod engine;
 mod geom;
 mod locator;
+pub mod mantle_snapshot;
 mod pick;
 mod policy;
 mod radar;
@@ -74,3 +75,6 @@ pub use crate::engine::{
     UiReplayEntry, reduce_with_effects, verify_replay_determinism, verify_replay_logs_equal,
 };
 pub use crate::geom::{DockLayoutPlan, DockPanelId, DockTile, DockViewportTier, TileRect};
+pub use crate::mantle_snapshot::{
+    MANTLE_STATUS_SCHEMA_V1, MantleBuilderNode, MantleLastBuildSummary, MantleStatusSnapshot,
+};

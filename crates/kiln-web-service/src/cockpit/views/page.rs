@@ -170,6 +170,10 @@ fn render_selected_sections(
             hidden,
         ));
         out.push('\n');
+        out.push_str(&super::mantle::render_mantle_telemetry_card(
+            data.mantle_snapshot,
+        ));
+        out.push('\n');
     }
     if modules.is_enabled(crate::cockpit::core::tabs::CockpitModule::Slurm) {
         out.push_str(&super::batch::render_slurm_section(data.slurm_json));

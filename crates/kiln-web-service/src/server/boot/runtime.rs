@@ -38,6 +38,7 @@ pub(crate) struct Context<'a> {
     pub(crate) lattice_drafts: Option<&'a crate::lattice_drafts::DraftOwner>,
     pub(crate) cairn_authoring: Option<&'a crate::cairn_authoring::Authoring>,
     pub(crate) delivery_observations: Option<&'a std::path::Path>,
+    pub(crate) mantle: &'a crate::mantle::MantleService,
     pub(crate) events: Option<&'a crate::server::bus::fanout::EventHub>,
     pub(crate) stop: &'a std::sync::atomic::AtomicBool,
 }

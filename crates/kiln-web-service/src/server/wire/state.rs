@@ -25,6 +25,7 @@ pub struct ServiceContext {
     pub(crate) lattice_drafts: Option<crate::lattice_drafts::DraftOwner>,
     pub(crate) cairn_authoring: Option<crate::cairn_authoring::Authoring>,
     pub(crate) delivery_observations: Option<std::path::PathBuf>,
+    pub(crate) mantle: crate::mantle::MantleService,
     pub(crate) events: crate::server::bus::fanout::EventHub,
     pub(crate) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -227,6 +228,7 @@ impl ServiceContext {
             lattice_drafts,
             cairn_authoring,
             delivery_observations: options.delivery_observations.clone(),
+            mantle: crate::mantle::MantleService::new(),
             events: crate::server::bus::fanout::EventHub::new(),
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
@@ -269,6 +271,7 @@ impl ServiceContext {
             lattice_drafts: self.lattice_drafts.as_ref(),
             cairn_authoring: self.cairn_authoring.as_ref(),
             delivery_observations: self.delivery_observations.as_deref(),
+            mantle: &self.mantle,
             events: Some(&self.events),
             stop: &self.stop,
         }

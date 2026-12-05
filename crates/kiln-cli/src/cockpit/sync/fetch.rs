@@ -39,6 +39,9 @@ fn extras_bundle(
     let fairness = super::http::fetch_text(client, &format!("{base_url}{prefix}/fairness"))
         .ok()
         .and_then(|raw| crate::cockpit::parse::fairness::summary(&raw));
+    let mantle = super::http::fetch_text(client, &format!("{base_url}/api/mantle/status"))
+        .ok()
+        .and_then(|raw| kiln_ui_core::mantle_snapshot::parse_mantle_status_json(&raw));
     crate::cockpit::core::model::TelemetryExtras {
         machine_slots,
         disruption_budgets,
@@ -47,6 +50,7 @@ fn extras_bundle(
         slurm,
         merge_queue,
         fairness,
+        mantle,
     }
 }
 

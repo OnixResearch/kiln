@@ -41,6 +41,9 @@ OSC_7501_MAX_BYTES = 4096
 OSC_7501_MAX_MSG_DECODED = 2048
 OSC_7501_VALID_STATES = frozenset({"idle", "working", "done", "blocked", "error", "clear"})
 
+SWITCH_PARTIAL_FAILURE_EXIT_CODE = 4
+KILN_UNIT_PREFIX = "kiln-"
+
 
 class DeployError(Exception):
     """Expected operational failure with an explicit exit code."""
@@ -295,6 +298,96 @@ def build_prev_gen_script() -> str:
         "set -eu\n"
         "readlink -f /nix/var/nix/profiles/system\n"
         "systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print \"PRE_FAILED:\" $1}' || true\n"
+    )
+
+
+def build_post_switch_status_script() -> str:
+    return (
+        "set -eu\n"
+        "readlink -f /nix/var/nix/profiles/system\n"
+        "systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print \"POST_FAILED:\" $1}' || true\n"
+    )
+
+
+def parse_gen_and_failed_units(stdout: str, marker_prefix: str) -> tuple[str, tuple[str, ...]]:
+    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+    gen = lines[0] if lines else ""
+    failed = tuple(
+        sorted(
+            {
+                ln[len(marker_prefix) :].strip()
+                for ln in lines[1:]
+                if ln.startswith(marker_prefix) and ln[len(marker_prefix) :].strip()
+            }
+        )
+    )
+    return gen, failed
+
+
+@dataclass(frozen=True)
+class SwitchExit4Evaluation:
+    ok: bool
+    new_failed: tuple[str, ...]
+    kiln_failed: tuple[str, ...]
+    unchanged_pre_failed: tuple[str, ...]
+    generation_switched: bool
+    reason: str | None = None
+
+
+def evaluate_switch_exit_4(
+    *,
+    expected_target: str | None,
+    active_gen: str,
+    pre_failed: tuple[str, ...],
+    post_failed: tuple[str, ...],
+) -> SwitchExit4Evaluation:
+    pre_set = set(pre_failed)
+    post_set = set(post_failed)
+    new_failed = tuple(sorted(post_set - pre_set))
+    kiln_failed = tuple(sorted(u for u in post_set if u.startswith(KILN_UNIT_PREFIX)))
+    unchanged_pre_failed = tuple(sorted(post_set & pre_set))
+    generation_switched = (
+        active_gen == expected_target
+        if expected_target is not None
+        else active_gen.startswith("/nix/store/")
+    )
+    if not generation_switched:
+        return SwitchExit4Evaluation(
+            ok=False,
+            new_failed=new_failed,
+            kiln_failed=kiln_failed,
+            unchanged_pre_failed=unchanged_pre_failed,
+            generation_switched=False,
+            reason=(
+                f"active generation {active_gen!r} did not switch to expected "
+                f"{expected_target!r}"
+            ),
+        )
+    if kiln_failed:
+        return SwitchExit4Evaluation(
+            ok=False,
+            new_failed=new_failed,
+            kiln_failed=kiln_failed,
+            unchanged_pre_failed=unchanged_pre_failed,
+            generation_switched=True,
+            reason=f"kiln unit(s) failed after switch: {', '.join(kiln_failed)}",
+        )
+    if new_failed:
+        return SwitchExit4Evaluation(
+            ok=False,
+            new_failed=new_failed,
+            kiln_failed=kiln_failed,
+            unchanged_pre_failed=unchanged_pre_failed,
+            generation_switched=True,
+            reason=f"new failed systemd unit(s) after switch: {', '.join(new_failed)}",
+        )
+    return SwitchExit4Evaluation(
+        ok=True,
+        new_failed=(),
+        kiln_failed=(),
+        unchanged_pre_failed=unchanged_pre_failed,
+        generation_switched=True,
+        reason=None,
     )
 
 
@@ -1320,17 +1413,7 @@ def main(
                     f"failed to capture PREV_GEN on {ssh_dest} (exit {prev_res.returncode})",
                     exit_code=prev_res.returncode or 1,
                 )
-            prev_lines = [ln.strip() for ln in prev_res.stdout.splitlines() if ln.strip()]
-            gen = prev_lines[0] if prev_lines else ""
-            baseline_failed = tuple(
-                sorted(
-                    {
-                        ln[len("PRE_FAILED:") :].strip()
-                        for ln in prev_lines[1:]
-                        if ln.startswith("PRE_FAILED:") and ln[len("PRE_FAILED:") :].strip()
-                    }
-                )
-            )
+            gen, baseline_failed = parse_gen_and_failed_units(prev_res.stdout, "PRE_FAILED:")
             if not gen.startswith("/nix/store/"):
                 raise DeployError(f"unexpected PREV_GEN path on {ssh_dest}: {prev_res.stdout!r}")
             out.write(f"PREV_GEN {gen}\n")
@@ -1338,6 +1421,34 @@ def main(
                 out.write(f"PRE_FAILED {', '.join(baseline_failed)}\n")
             out.flush()
             return gen, baseline_failed
+
+        def _rollback_and_raise(prev_gen_path: str, reason: str, exit_code: int) -> None:
+            if claim_handle is not None and not args.no_pause:
+                try:
+                    claims_client.report_status(
+                        host,
+                        observed_rev=None,
+                        system_path=prev_gen_path,
+                        smoke_passed=False,
+                        ready=False,
+                        degraded_reason=f"{reason}; rolled back",
+                    )
+                except DeployError:
+                    pass
+            err.write(f"ROLLBACK on {host}: {reason}; rolling back to {prev_gen_path}\n")
+            err.flush()
+            rb_res = _run_ssh_script(
+                runner, ssh_dest, build_rollback_script(prev_gen_path), stream_to=(out, err)
+            )
+            if rb_res.returncode != 0:
+                raise DeployError(
+                    f"{reason} AND rollback to {prev_gen_path} failed on {host} (exit {rb_res.returncode})",
+                    exit_code=rb_res.returncode or 1,
+                )
+            raise DeployError(
+                f"{reason} on {host}; rolled back to {prev_gen_path}",
+                exit_code=exit_code or 1,
+            )
 
         if effective_backend == "clan":
             assert clan_cmd is not None
@@ -1404,10 +1515,51 @@ def main(
             switch_res = _run_ssh_script(
                 runner, ssh_dest, build_switch_script(target_path), stream_to=(out, err)
             )
-            if switch_res.returncode != 0:
-                raise DeployError(
-                    f"switch-to-configuration failed on {host} (exit {switch_res.returncode})",
-                    exit_code=switch_res.returncode or 1,
+            if switch_res.returncode == SWITCH_PARTIAL_FAILURE_EXIT_CODE:
+                post_res = _run_ssh_script(
+                    runner, ssh_dest, build_post_switch_status_script()
+                )
+                if post_res.stderr:
+                    err.write(post_res.stderr)
+                    err.flush()
+                if post_res.returncode != 0:
+                    _rollback_and_raise(
+                        prev_gen,
+                        f"switch-to-configuration exited 4 and post-switch unit check failed (exit {post_res.returncode})",
+                        SWITCH_PARTIAL_FAILURE_EXIT_CODE,
+                    )
+                active_gen, post_failed = parse_gen_and_failed_units(
+                    post_res.stdout, "POST_FAILED:"
+                )
+                eval_res = evaluate_switch_exit_4(
+                    expected_target=target_path,
+                    active_gen=active_gen,
+                    pre_failed=pre_failed,
+                    post_failed=post_failed,
+                )
+                if eval_res.ok:
+                    unchanged_label = (
+                        ", ".join(eval_res.unchanged_pre_failed)
+                        if eval_res.unchanged_pre_failed
+                        else "(none)"
+                    )
+                    err.write(
+                        f"WARNING: switch-to-configuration exited 4 on {host} with unchanged "
+                        f"pre-existing failed unit(s) ({unchanged_label}); active generation "
+                        f"switched to {active_gen}; continuing to smoke checks\n"
+                    )
+                    err.flush()
+                else:
+                    _rollback_and_raise(
+                        prev_gen,
+                        f"switch-to-configuration exited 4 ({eval_res.reason})",
+                        SWITCH_PARTIAL_FAILURE_EXIT_CODE,
+                    )
+            elif switch_res.returncode != 0:
+                _rollback_and_raise(
+                    prev_gen,
+                    f"switch-to-configuration failed (exit {switch_res.returncode})",
+                    switch_res.returncode or 1,
                 )
 
         # 5. Canary smoke gate + auto-rollback

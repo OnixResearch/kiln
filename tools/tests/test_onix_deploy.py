@@ -302,6 +302,10 @@ class FakeRunner:
         build_rc: int = 0,
         build_stdout: str = "/nix/store/new-gen-nixos-system-britton-desktop\n",
         prev_gen: str = "/nix/store/prev-gen-nixos-system-britton-desktop",
+        pre_failed: tuple[str, ...] = (),
+        post_gen: str | None = None,
+        post_failed: tuple[str, ...] = (),
+        post_status_rc: int = 0,
         switch_rc: int = 0,
         smoke_rc: int = 0,
         rollback_rc: int = 0,
@@ -311,6 +315,10 @@ class FakeRunner:
         self.build_rc = build_rc
         self.build_stdout = build_stdout
         self.prev_gen = prev_gen
+        self.pre_failed = pre_failed
+        self.post_gen = post_gen
+        self.post_failed = post_failed
+        self.post_status_rc = post_status_rc
         self.switch_rc = switch_rc
         self.smoke_rc = smoke_rc
         self.rollback_rc = rollback_rc
@@ -356,8 +364,21 @@ class FakeRunner:
             )
         if cmd[0] == "ssh":
             script = input_text or ""
+            if "readlink -f /nix/var/nix/profiles/system" in script and "POST_FAILED:" in script:
+                if self.post_status_rc != 0:
+                    return subprocess.CompletedProcess(
+                        cmd, self.post_status_rc, stdout="", stderr="post status check failed\n"
+                    )
+                active_gen = (
+                    self.post_gen
+                    if self.post_gen is not None
+                    else self.build_stdout.strip().splitlines()[-1]
+                )
+                lines = [active_gen] + [f"POST_FAILED:{u}" for u in self.post_failed]
+                return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines) + "\n", stderr="")
             if "readlink -f /nix/var/nix/profiles/system" in script:
-                return subprocess.CompletedProcess(cmd, 0, stdout=self.prev_gen + "\n", stderr="")
+                lines = [self.prev_gen] + [f"PRE_FAILED:{u}" for u in self.pre_failed]
+                return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(lines) + "\n", stderr="")
             if "PREV_GEN=" in script and "switch-to-configuration" in script:
                 return subprocess.CompletedProcess(cmd, self.rollback_rc, stdout="rolled back\n", stderr="")
             if "TARGET=" in script and "switch-to-configuration" in script:
@@ -1514,6 +1535,202 @@ class OnixDeployTests(unittest.TestCase):
             client.release(latest, "zero-race release")
             self.assertEqual(len(state_race.release_requests), 1)
             self.assertEqual(state_race.release_requests[0][1]["fence"], 43)
+
+    def test_evaluate_switch_exit_4_pure_positive_and_negative(self) -> None:
+        target = "/nix/store/new-gen-nixos-system-britton-desktop"
+        prev = "/nix/store/prev-gen-nixos-system-britton-desktop"
+
+        # Positive: unchanged pre-existing failed units, generation switched
+        res_ok = onix_deploy.evaluate_switch_exit_4(
+            expected_target=target,
+            active_gen=target,
+            pre_failed=("old-backup.service", "stale-timer.service"),
+            post_failed=("old-backup.service",),
+        )
+        self.assertTrue(res_ok.ok)
+        self.assertEqual(res_ok.new_failed, ())
+        self.assertEqual(res_ok.kiln_failed, ())
+        self.assertEqual(res_ok.unchanged_pre_failed, ("old-backup.service",))
+        self.assertTrue(res_ok.generation_switched)
+
+        # Negative: new failed unit appeared
+        res_new = onix_deploy.evaluate_switch_exit_4(
+            expected_target=target,
+            active_gen=target,
+            pre_failed=("old-backup.service",),
+            post_failed=("old-backup.service", "new-broken.service"),
+        )
+        self.assertFalse(res_new.ok)
+        self.assertEqual(res_new.new_failed, ("new-broken.service",))
+
+        # Negative: kiln-* unit failed even if it was already in PRE_FAILED
+        res_kiln = onix_deploy.evaluate_switch_exit_4(
+            expected_target=target,
+            active_gen=target,
+            pre_failed=("kiln-fleet.service",),
+            post_failed=("kiln-fleet.service",),
+        )
+        self.assertFalse(res_kiln.ok)
+        self.assertEqual(res_kiln.kiln_failed, ("kiln-fleet.service",))
+
+        # Negative: generation did not switch
+        res_gen = onix_deploy.evaluate_switch_exit_4(
+            expected_target=target,
+            active_gen=prev,
+            pre_failed=("old-backup.service",),
+            post_failed=("old-backup.service",),
+        )
+        self.assertFalse(res_gen.ok)
+        self.assertFalse(res_gen.generation_switched)
+
+    def test_switch_exit_4_with_unchanged_pre_failed_continues_smoke_and_resumes(self) -> None:
+        state = MockKilnState(enable_control_plane=True)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner(
+                switch_rc=4,
+                pre_failed=("legacy-backup.service", "old-sync.service"),
+                post_failed=("legacy-backup.service", "old-sync.service"),
+            )
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--session",
+                    "test-exit4-ok",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            self.assertIn("WARNING: switch-to-configuration exited 4", err.getvalue())
+            self.assertIn("legacy-backup.service, old-sync.service", err.getvalue())
+            # Must NOT have rolled back
+            ssh_scripts = [inp or "" for cmd, inp in runner.calls if cmd[0] == "ssh"]
+            self.assertFalse(any("PREV_GEN=" in s for s in ssh_scripts))
+            # Must have continued to smoke, reported ready, auto-resumed, and released claim
+            self.assertTrue(any("kiln-factory-smoke" in s for s in ssh_scripts))
+            self.assertEqual(state.unpause_requests, ["britton-desktop"])
+            self.assertEqual(len(state.release_requests), 1)
+
+    def test_switch_exit_4_with_new_failed_unit_rolls_back_and_does_not_resume(self) -> None:
+        state = MockKilnState(enable_control_plane=True)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner(
+                switch_rc=4,
+                pre_failed=("legacy-backup.service",),
+                post_failed=("legacy-backup.service", "freshly-broken.service"),
+            )
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 4)
+            self.assertIn("freshly-broken.service", err.getvalue())
+            ssh_scripts = [inp or "" for cmd, inp in runner.calls if cmd[0] == "ssh"]
+            self.assertTrue(any("PREV_GEN=" in s and "switch-to-configuration" in s for s in ssh_scripts))
+            self.assertEqual(state.unpause_requests, [])
+            self.assertEqual(len(state.release_requests), 1)
+
+    def test_switch_exit_4_with_kiln_unit_failed_rolls_back(self) -> None:
+        state = MockKilnState(enable_control_plane=True)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner(
+                switch_rc=4,
+                pre_failed=("kiln-web-service.service",),
+                post_failed=("kiln-web-service.service",),
+            )
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 4)
+            self.assertIn("kiln-web-service.service", err.getvalue())
+            ssh_scripts = [inp or "" for cmd, inp in runner.calls if cmd[0] == "ssh"]
+            self.assertTrue(any("PREV_GEN=" in s and "switch-to-configuration" in s for s in ssh_scripts))
+            self.assertEqual(state.unpause_requests, [])
+            self.assertEqual(len(state.release_requests), 1)
+
+    def test_switch_exit_4_without_generation_switch_and_non_4_exit_both_roll_back(self) -> None:
+        state = MockKilnState(enable_control_plane=True)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+            # Case A: exit 4 but active generation did NOT switch
+            runner_no_switch = FakeRunner(
+                switch_rc=4,
+                pre_failed=("legacy-backup.service",),
+                post_failed=("legacy-backup.service",),
+                post_gen="/nix/store/prev-gen-nixos-system-britton-desktop",
+            )
+            out1, err1 = io.StringIO(), io.StringIO()
+            rc1 = onix_deploy.main(
+                ["britton-desktop", "--repo", repo, "--backend", "raw", "--claims-url", srv.url],
+                runner=runner_no_switch,
+                stdout=out1,
+                stderr=err1,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc1, 4)
+            self.assertIn("did not switch", err1.getvalue())
+            self.assertTrue(
+                any("PREV_GEN=" in (inp or "") for cmd, inp in runner_no_switch.calls if cmd[0] == "ssh")
+            )
+            self.assertEqual(state.unpause_requests, [])
+
+            # Case B: exit 1 (not 0/4) fails and rolls back
+            runner_rc1 = FakeRunner(switch_rc=1)
+            out2, err2 = io.StringIO(), io.StringIO()
+            rc2 = onix_deploy.main(
+                ["britton-desktop", "--repo", repo, "--backend", "raw", "--claims-url", srv.url],
+                runner=runner_rc1,
+                stdout=out2,
+                stderr=err2,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc2, 1)
+            self.assertTrue(
+                any("PREV_GEN=" in (inp or "") for cmd, inp in runner_rc1.calls if cmd[0] == "ssh")
+            )
+            self.assertEqual(state.unpause_requests, [])
 
 
 if __name__ == "__main__":

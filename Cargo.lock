@@ -4519,6 +4519,7 @@ dependencies = [
  "kiln-adapter-http-observe",
  "kiln-adapter-jj",
  "kiln-adapter-lattice",
+ "kiln-adapter-mantle",
  "kiln-adapter-nix",
  "kiln-adapter-swarm",
  "kiln-adapter-webhook",

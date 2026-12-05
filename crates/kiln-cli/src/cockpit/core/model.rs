@@ -147,6 +147,7 @@ pub(crate) struct TelemetryExtras {
     pub(crate) slurm: Option<SlurmStatusRow>,
     pub(crate) merge_queue: Option<MergeQueueStatusRow>,
     pub(crate) fairness: Option<FairnessSummaryRow>,
+    pub(crate) mantle: Option<kiln_ui_core::mantle_snapshot::MantleStatusSnapshot>,
 }
 
 impl TelemetryExtras {
@@ -160,6 +161,7 @@ impl TelemetryExtras {
             slurm: None,
             merge_queue: None,
             fairness: None,
+            mantle: None,
         }
     }
 }

@@ -14,7 +14,7 @@ pub(super) enum TestVal {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct TestSerdeErr(pub(super) alloc::string::String);
+pub(crate) struct TestSerdeErr(pub(crate) alloc::string::String);
 
 impl core::fmt::Display for TestSerdeErr {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

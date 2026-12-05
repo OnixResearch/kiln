@@ -11,4 +11,6 @@ pub use realize::*;
 pub use runtime::{BoundedMantleRuntime, MantleProcessOutput, MantleRuntime, ProcessInvocation};
 
 #[cfg(test)]
+mod fault_tests;
+#[cfg(test)]
 mod tests;

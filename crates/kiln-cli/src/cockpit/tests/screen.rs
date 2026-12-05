@@ -264,3 +264,33 @@ fn unicode_emoji_and_combining_widths_and_panes_preview_non_starvation() {
         "preview content lines starved at 60x20:\n{joined}"
     );
 }
+
+#[test]
+fn header_renders_mantle_status_indicator_and_omits_when_absent() {
+    let mut state = super::fixture::rich_ui_state();
+    let frame = crate::cockpit::render::frame::build_screen(&state, 100, 24, 11_000, false);
+    let row2 = frame
+        .get(2)
+        .map(crate::cockpit::render::frame::Line::plain_text)
+        .unwrap_or_default();
+    assert!(
+        row2.contains("MANTLE OK | 1/1 BUILDERS | HIT 75% (3/4)"),
+        "expected Mantle telemetry row, got: {row2:?}"
+    );
+    assert!(
+        row2.contains("RUST-CACHE:ON"),
+        "expected rust-cache indicator on wide terminal, got: {row2:?}"
+    );
+
+    state.extras.mantle = None;
+    let frame_none = crate::cockpit::render::frame::build_screen(&state, 100, 24, 11_000, false);
+    let joined_none: String = frame_none
+        .iter()
+        .map(crate::cockpit::render::frame::Line::plain_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !joined_none.contains("MANTLE OK"),
+        "mantle row should be omitted when snapshot is None"
+    );
+}
