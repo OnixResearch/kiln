@@ -481,7 +481,9 @@ fn execute_canary_build(
         provider_profile: profile_id,
         platform: Alias::new(PLATFORM_LINUX_X86_64)
             .map_err(|_| (500, "mantle_platform_invalid"))?,
-        required_products: Vec::new(),
+        required_products: vec![
+            Alias::new("out").map_err(|_| (500, "mantle_product_invalid"))?,
+        ],
         constraints: None,
     };
 
