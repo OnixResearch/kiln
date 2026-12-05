@@ -92,7 +92,7 @@ fn render_svg_nodes(
         let role = node.role.as_str();
         let text_y = y + 3.0;
         doc.push_fmt(format_args!(
-            "<g><circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"18\" fill=\"var(--panel)\" stroke=\"currentColor\" stroke-width=\"1.5\"/>\
+            "<g><circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"18\" fill=\"var(--secondary)\" stroke=\"currentColor\" stroke-width=\"1.5\"/>\
              <title>{label} ({role}, posts={}, in={}, out={})</title>\
              <text x=\"{x:.1}\" y=\"{text_y:.1}\" text-anchor=\"middle\" fill=\"currentColor\" font-size=\"10\">{label}</text></g>",
             node.post_count, node.mentions_in, node.mentions_out,
@@ -106,7 +106,7 @@ pub(super) fn render_edge_table(doc: &mut super::HtmlDoc, graph: &kiln_core::fle
         return;
     }
     doc.push_str(
-        "<table><thead><tr><th>From</th><th>To</th><th>Weight</th><th>Last Seq</th><th>Kinds</th></tr></thead><tbody>",
+        "<div class=\"tbl-wrap\"><table><thead><tr><th>From</th><th>To</th><th>Weight</th><th>Last Seq</th><th>Kinds</th></tr></thead><tbody>",
     );
     for edge in &graph.edges {
         let kinds = edge
@@ -126,5 +126,5 @@ pub(super) fn render_edge_table(doc: &mut super::HtmlDoc, graph: &kiln_core::fle
             super::escape_html(&kinds),
         ));
     }
-    doc.push_str("</tbody></table>");
+    doc.push_str("</tbody></table></div>");
 }

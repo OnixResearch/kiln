@@ -137,5 +137,19 @@ fn html_rendering_escapes_xss_has_zero_cdn_and_supports_replay_cursor() -> Resul
     assert!(!replayed.contains("author-1 -&gt; verifier"));
     assert!(!replayed.contains("evil()"));
     assert!(replayed.contains("up_to_seq=2\" class=\"active\""));
+
+    // NASA-1975 identity congruence & mobile scroll wrappers.
+    assert!(list_html.contains("href=\"/identity.css\""));
+    assert!(list_html.contains("class=\"bar kiln-rule\""));
+    assert!(list_html.contains("class=\"brand-mark\""));
+    assert!(list_html.contains("class=\"tbl-wrap\""));
+    assert!(full_html.contains("href=\"/identity.css\""));
+    assert!(full_html.contains("class=\"bar kiln-rule\""));
+    assert!(full_html.contains("class=\"brand-mark\""));
+    assert!(full_html.contains("class=\"tbl-wrap\""));
+    assert!(!super::SWARM_VIEW_CSS.contains('#'));
+    assert!(!super::SWARM_VIEW_CSS.contains("border-radius:6px"));
+    assert!(!super::SWARM_VIEW_CSS.contains("border-radius:999px"));
+    assert!(!crate::cockpit::COCKPIT_CSS.contains('#'));
     Ok(())
 }

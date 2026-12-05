@@ -58,33 +58,49 @@ pub fn escape_html(value: &str) -> String {
     out
 }
 
-/// Same-origin CSS served at `/swarm-view.css` under `style-src 'self'`.
-pub const SWARM_VIEW_CSS: &str = ":root{color-scheme:light dark;--fg:#1c1c1c;--muted:#5c5c5c;--bg:#faf9f7;--panel:#fff;--line:#d9d5cf;--accent:#1f6f8b;--warn:#9a5b13;--bad:#a33;--ok:#2c6e3f}\
-@media(prefers-color-scheme:dark){:root{--fg:#e8e6e1;--muted:#a4a09a;--bg:#161616;--panel:#1f1f1f;--line:#3a3a3a;--accent:#6fb3c8;--warn:#e2a856;--bad:#e08b8b;--ok:#8fcf9f}}\
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 ui-sans-serif,system-ui,sans-serif}\
-header{display:flex;flex-wrap:wrap;gap:1rem;align-items:baseline;justify-content:space-between;padding:1rem 1.25rem;border-bottom:1px solid var(--line);background:var(--panel)}\
-header h1{margin:0;font-size:1.15rem}header a{color:var(--accent);text-decoration:none}\
-main{padding:1rem 1.25rem 3rem;display:grid;gap:1rem;max-width:1280px;margin:0 auto}\
-section{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:.9rem 1rem;min-width:0}\
-h2{margin:0 0 .5rem;font-size:.9rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}\
-.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.6rem;margin:0}\
-.meta div{border:1px solid var(--line);border-radius:4px;padding:.5rem .65rem;background:var(--bg)}\
-.meta dt{font-size:.72rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}\
-.meta dd{margin:.15rem 0 0;font-weight:600;font-family:ui-monospace,monospace;font-size:.86rem;overflow-wrap:anywhere}\
-table{width:100%;border-collapse:collapse;font-size:.84rem}\
-th,td{text-align:left;padding:.4rem .45rem;border-bottom:1px solid var(--line);vertical-align:top}\
-th{color:var(--muted);font-size:.72rem;text-transform:uppercase;letter-spacing:.05em}\
-code,.mono{font-family:ui-monospace,monospace;font-size:.78rem;overflow-wrap:anywhere}\
-.badge{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:.05rem .45rem;font-size:.72rem;font-family:ui-monospace,monospace}\
-.badge-verifier{border-color:var(--accent);color:var(--accent)}\
-.badge-author{border-color:var(--ok);color:var(--ok)}\
-.badge-coordinator{border-color:var(--warn);color:var(--warn)}\
-.replay{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center;margin-bottom:.75rem}\
-.replay a{display:inline-block;padding:.2rem .55rem;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--fg);text-decoration:none;font-family:ui-monospace,monospace;font-size:.78rem}\
-.replay a.active{border-color:var(--accent);color:var(--accent);font-weight:600}\
-.graph-wrap{display:grid;grid-template-columns:minmax(260px,420px) minmax(0,1fr);gap:1rem;align-items:start}\
+/// Same-origin CSS served at `/swarm-view.css` under `style-src 'self'` after `/identity.css`.
+/// Declares zero colors of its own — all palette, type, and square-geometry tokens come from `/identity.css`.
+pub const SWARM_VIEW_CSS: &str = "\
+*,*::before,*::after{box-sizing:border-box}\
+body{margin:0;padding:18px;background:var(--background);color:var(--foreground);font:14px/1.45 var(--sans)}\
+a{color:var(--link)}\
+.shell{max-width:1040px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:14px;min-width:0}\
+.bar{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;padding-bottom:14px;flex-wrap:wrap;min-width:0}\
+.bar-brand{display:flex;align-items:flex-start;gap:12px;min-width:0;flex:1 1 300px}\
+.bar-title{min-width:0;flex:1 1 220px;display:flex;flex-direction:column;gap:3px}\
+.title{margin:0;font-size:20px;line-height:1.15;letter-spacing:-.01em;overflow-wrap:anywhere}\
+.actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}\
+a.btn{display:inline-flex;align-items:center;justify-content:center;padding:6px 10px;border:1px solid var(--frame);border-radius:0;background:var(--secondary);color:var(--foreground);text-decoration:none;font:600 12px/1 var(--mono);letter-spacing:.04em;text-transform:uppercase;white-space:nowrap}\
+a.btn:hover{background:var(--muted)}\
+a.btn.mod-on{background:var(--foreground);color:var(--background);border-color:var(--foreground)}\
+a.btn.mod-on:hover{opacity:.85}\
+section.card{background:var(--secondary);border:1px solid var(--frame);border-radius:0;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:0}\
+h2{margin:0;font:700 12px/1.3 var(--mono);text-transform:uppercase;letter-spacing:.07em;color:var(--foreground)}\
+.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin:0}\
+.meta div{border:1px solid var(--border);border-radius:0;padding:8px 10px;background:var(--background);min-width:0}\
+.meta dt{font:var(--label-font);letter-spacing:var(--label-tracking);text-transform:uppercase;color:var(--muted-foreground)}\
+.meta dd{margin:3px 0 0;font-weight:600;font-family:var(--mono);font-size:12.5px;overflow-wrap:anywhere}\
+.tbl-wrap{width:100%;max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}\
+table{width:100%;min-width:max-content;border-collapse:collapse;font:12px/1.4 var(--mono)}\
+th,td{text-align:left;padding:6px 10px;border-top:1px solid var(--border);vertical-align:top;white-space:nowrap}\
+td.col-wrap{white-space:normal;min-width:180px;max-width:320px;overflow-wrap:break-word}\
+th{color:var(--muted-foreground);font:700 11px/1.3 var(--mono);text-transform:uppercase;letter-spacing:.05em;border-top:none;border-bottom:1px solid var(--frame);white-space:nowrap;background:var(--table-head)}\
+code,.mono{font-family:var(--mono);font-size:12px;overflow-wrap:anywhere}\
+.muted{color:var(--muted-foreground);font-size:12px;overflow-wrap:anywhere}\
+.badge{display:inline-block;border:1px solid var(--border-emphasis);border-radius:0;background:var(--muted);color:var(--foreground);padding:2px 6px;font:600 11px/1.3 var(--mono);text-transform:uppercase;white-space:nowrap}\
+.badge-verifier{border-color:var(--info);color:var(--info);background:var(--info-background)}\
+.badge-author{border-color:var(--success);color:var(--success);background:var(--success-background)}\
+.badge-coordinator{border-color:var(--warning);color:var(--warning);background:var(--warning-background)}\
+.replay{display:flex;flex-wrap:wrap;gap:6px;align-items:center}\
+.replay span{font:var(--label-font);letter-spacing:var(--label-tracking);text-transform:uppercase;color:var(--muted-foreground)}\
+.replay a{display:inline-flex;align-items:center;justify-content:center;padding:4px 8px;border:1px solid var(--frame);border-radius:0;background:var(--secondary);color:var(--foreground);text-decoration:none;font:600 12px/1 var(--mono)}\
+.replay a:hover{background:var(--muted)}\
+.replay a.active{background:var(--foreground);color:var(--background);border-color:var(--foreground)}\
+.graph-wrap{display:grid;grid-template-columns:minmax(240px,400px) minmax(0,1fr);gap:12px;align-items:start}\
 @media(max-width:52rem){.graph-wrap{grid-template-columns:minmax(0,1fr)}}\
-svg.mention-svg{width:100%;height:auto;border:1px solid var(--line);border-radius:4px;background:var(--bg)}\
-.post-body{white-space:pre-wrap;overflow-wrap:anywhere;margin:0;font-family:ui-monospace,monospace;font-size:.8rem}\
-.empty{color:var(--muted);font-style:italic;margin:0}\
-.note{color:var(--muted);font-size:.8rem;margin:.25rem 0 0}";
+svg.mention-svg{display:block;width:100%;max-width:100%;height:auto;border:1px solid var(--border-emphasis);border-radius:0;background:var(--background)}\
+.post-body{white-space:pre-wrap;overflow-wrap:anywhere;min-width:240px;max-width:420px;margin:0;font-family:var(--mono);font-size:12px}\
+.empty{color:var(--muted-foreground);font-style:italic;margin:0}\
+.note{color:var(--muted-foreground);font-size:12.5px;margin:0}\
+@media(max-width:720px){body{padding:12px max(12px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}a.btn,.replay a{min-height:44px;padding:8px 12px}table{font-size:11.5px}th,td{padding:6px}}\
+";

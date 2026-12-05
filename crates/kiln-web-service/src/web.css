@@ -867,6 +867,8 @@ a.count-chip:hover { border-color: var(--frame); background: var(--accent); box-
   .artifact-card { grid-template-columns: minmax(0, 1fr); }
   .log-output { min-height: 12rem; }
   .app-topbar { padding-inline: .75rem; }
+  .cockpit-pill-long { display: none; }
+  #open-cockpit-pill { white-space: nowrap; }
   .app-main { padding: var(--space-4) var(--space-3) var(--space-5); }
   .page-header { margin-bottom: var(--space-4); }
   .page-title { font-size: var(--text-2xl); }
