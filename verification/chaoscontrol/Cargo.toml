@@ -19,8 +19,11 @@ path = "src/main.rs"
 [dependencies]
 blake3 = "1.8.2"
 chaoscontrol-sdk = { git = "ssh://git@github.com/brittonr/chaoscontrol.git", rev = "cbfe67f441c8202076ee8644005ed1baf8fa3baa" }
+kiln-adapter-mantle = { path = "../../crates/kiln-adapter-mantle" }
 kiln-adapter-rex = { path = "../../crates/kiln-adapter-rex" }
+kiln-core = { path = "../../crates/kiln-core", package = "onix-kiln-core" }
 kiln-fleet-core = { path = "../../crates/kiln-fleet-core" }
+kiln-provider-api = { path = "../../crates/kiln-provider-api" }
 kiln-sim = { path = "../../crates/kiln-sim" }
 kiln-ui-core = { path = "../../crates/kiln-ui-core" }
 serde = { version = "1.0.228", features = ["derive"] }

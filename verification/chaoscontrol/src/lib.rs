@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub mod claim_authority_chaos;
+pub mod mantle_adapter_chaos;
 pub mod ops_and_tokens_chaos;
 pub mod pane_lease_chaos;
 pub mod protocol_chaos;
@@ -186,6 +187,8 @@ pub struct SeedRunReport {
     pub ops_tokens_digest: String,
     pub pass5_steps: usize,
     pub pass5_digest: String,
+    pub mantle_steps: usize,
+    pub mantle_digest: String,
     pub replay_exact: bool,
 }
 
@@ -246,6 +249,8 @@ pub fn execute_with_entropy(
             bounded_steps.min(96),
             oracle,
         );
+    let (mantle_digest, mantle_steps) =
+        mantle_adapter_chaos::run_mantle_adapter_chaos(entropy, bounded_steps.min(64), oracle);
 
     SeedRunReport {
         seed,
@@ -267,6 +272,8 @@ pub fn execute_with_entropy(
         ops_tokens_digest,
         pass5_steps,
         pass5_digest,
+        mantle_steps,
+        mantle_digest,
         replay_exact,
     }
 }
@@ -708,6 +715,7 @@ pub fn run_offline_campaign(
         digest_hasher.update(report.scheduler_migrate_digest.as_bytes());
         digest_hasher.update(report.ops_tokens_digest.as_bytes());
         digest_hasher.update(report.pass5_digest.as_bytes());
+        digest_hasher.update(report.mantle_digest.as_bytes());
     }
 
     let seed_digests_blake3 = format!("b3:{}", digest_hasher.finalize().to_hex());

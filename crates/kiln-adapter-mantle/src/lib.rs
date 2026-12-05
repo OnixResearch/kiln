@@ -3,7 +3,7 @@ mod mapping;
 mod profile;
 mod realize;
 mod runtime;
-mod wire;
+pub mod wire;
 
 pub use adapter::MantleAdapter;
 pub use profile::*;

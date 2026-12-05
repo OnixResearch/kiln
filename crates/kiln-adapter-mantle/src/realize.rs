@@ -1040,10 +1040,14 @@ pub fn admit_realization_receipt(
             "Mantle realization receipt names another cache-closure policy",
         ));
     }
-    let failed = receipt.failure.is_some()
-        || receipt.status != "complete"
-        || receipt.strongest_state != "realized";
     if receipt.failure.is_some() {
+        if receipt.status == "complete" || receipt.strongest_state == "realized" {
+            return Err(domain(
+                "mantle_realize_receipt_status",
+                "mantle.realize.receipt.status",
+                "Mantle realization receipt cannot report both complete/realized and a failure envelope",
+            ));
+        }
         return observation(
             profile,
             plan,
@@ -1052,7 +1056,7 @@ pub fn admit_realization_receipt(
             None,
         );
     }
-    if failed {
+    if receipt.status != "complete" || receipt.strongest_state != "realized" {
         return Err(domain(
             "mantle_realize_receipt_status",
             "mantle.realize.receipt.status",
@@ -1275,12 +1279,12 @@ fn safe_logical_path(path: &Path, prefix: &Path) -> bool {
     let Some(text) = path.to_str() else {
         return false;
     };
-    if !path.is_absolute() || !path.starts_with(prefix) || text.contains('\0') {
+    if !path.is_absolute() || !path.starts_with(prefix) || path == prefix || text.contains('\0') {
         return false;
     }
     text.split('/')
         .skip(1)
-        .all(|segment| segment != "." && segment != "..")
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
 }
 
 fn domain(code: &str, field: &str, message: &str) -> PortFailure {

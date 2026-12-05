@@ -338,7 +338,6 @@ fn exact_native_report_admits_success_repeat_logs_and_reconciliation() {
             "/var/lib/kiln/mantle-state",
             "--json",
             "build",
-            "--plan",
             "/etc/kiln/mantle-plan.ncl",
         ]
         .map(std::ffi::OsString::from)
@@ -1011,4 +1010,85 @@ fn mantle_products_carry_nar_facts_when_the_runtime_observes_them() {
         assert_eq!(store.nar_size, 9);
         assert!(store.references.is_empty());
     }
+}
+
+#[test]
+fn wire_contract_rejects_malformed_deserialization_and_non_success_products() {
+    assert!(serde_json::from_str::<crate::wire::Identity>("\"not-a-blake3\"").is_err());
+    assert!(serde_json::from_str::<crate::wire::Label>("\"UPPERCASE\"").is_err());
+
+    let id = crate::wire::Identity::new(format!("b3:{}", "a".repeat(64)))
+        .unwrap_or_else(|_| unreachable!());
+    let out = crate::wire::Label::new("out".to_string()).unwrap_or_else(|_| unreachable!());
+    let plat =
+        crate::wire::Label::new("x86_64-linux".to_string()).unwrap_or_else(|_| unreachable!());
+    let mut req = WireRequest {
+        schema: crate::wire::REQUEST_SCHEMA.to_string(),
+        identity: id.clone(),
+        idempotency_key: id.clone(),
+        effect_identity: id.clone(),
+        attempt_identity: id.clone(),
+        candidate_identity: id.clone(),
+        pipeline_revision_identity: id.clone(),
+        plan_identity: id.clone(),
+        policy_identity: id.clone(),
+        platform: plat,
+        required_products: vec![out.clone()],
+    };
+    req.identity = crate::wire::request_identity(&req);
+    assert_eq!(validate_request(&req), Ok(()));
+
+    for (outcome, receipt_identity) in [
+        (crate::wire::BuildOutcome::Failed, Some(id.clone())),
+        (crate::wire::BuildOutcome::Cancelled, Some(id.clone())),
+        (crate::wire::BuildOutcome::TimedOut, Some(id.clone())),
+        (crate::wire::BuildOutcome::Unknown, None),
+    ] {
+        let mut obs = WireObservation {
+            schema: crate::wire::OBSERVATION_SCHEMA.to_string(),
+            identity: id.clone(),
+            request_identity: req.identity.clone(),
+            outcome,
+            products: vec![crate::wire::ProductObservation {
+                name: out.clone(),
+                artifact_identity: id.clone(),
+                store_identity: id.clone(),
+            }],
+            builder_identity: id.clone(),
+            worker_identity: id.clone(),
+            store_identity: id.clone(),
+            cache: crate::wire::CacheObservation {
+                kind: crate::wire::CacheKind::None,
+                source_identity: None,
+            },
+            logs: Vec::new(),
+            metrics: Vec::new(),
+            receipt_identity,
+            non_claims: crate::wire::REQUIRED_NON_CLAIMS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        };
+        obs.identity = crate::wire::observation_identity(&obs);
+        assert_eq!(
+            validate_observation(&req, &id, &obs),
+            Err(crate::wire::ContractError::OutcomeContradiction)
+        );
+    }
+
+    let mut bare_store = success_report_value(false, true);
+    if let Some(path) = bare_store
+        .pointer_mut("/outcomes/0/outputs/0/path")
+    {
+        *path = serde_json::json!("/var/lib/kiln/mantle-store");
+    }
+    assert!(report_is_rejected(bare_store));
+
+    let mut curdir_store = success_report_value(false, true);
+    if let Some(path) = curdir_store
+        .pointer_mut("/outcomes/0/outputs/0/path")
+    {
+        *path = serde_json::json!("/var/lib/kiln/mantle-store/./binary");
+    }
+    assert!(report_is_rejected(curdir_store));
 }

@@ -378,7 +378,6 @@ fn invocation(profile: &MantleProfile) -> ProcessInvocation {
             profile.runtime.state_path.clone().into_os_string(),
             OsString::from("--json"),
             OsString::from(&profile.command),
-            OsString::from("--plan"),
             profile.runtime.plan_path.clone().into_os_string(),
         ],
         current_dir,

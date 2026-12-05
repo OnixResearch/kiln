@@ -752,3 +752,32 @@ fn complete_realization_grants_no_release_authority() {
         );
     }
 }
+
+#[test]
+fn contradictory_complete_and_failure_receipt_and_bare_store_root_are_refused() {
+    let bytes = mutate_receipt(|receipt| {
+        receipt.status = "complete".to_string();
+        receipt.strongest_state = "realized".to_string();
+        receipt.failure = Some(ForeignRealizationFailure {
+            class: "foreign-root-build-failed".to_string(),
+            message: "contradictory failure".to_string(),
+            affected_roots: vec!["nix:root.drv".to_string()],
+            completed_unit_count: 0,
+        });
+    });
+    assert_code(
+        admit_realization_receipt(&profile(), &plan(), &binding(), &bytes),
+        "mantle_realize_receipt_status",
+    );
+
+    let mut bare = profile();
+    if let Some(first) = bare.bindings.first_mut() {
+        first
+            .product_roots
+            .insert("out".to_string(), PathBuf::from("/nix/store"));
+    }
+    assert!(matches!(
+        admit_realize_profile(&bare),
+        Err(PortFailure::Domain(d)) if d.code == "mantle_realize_profile_product"
+    ));
+}

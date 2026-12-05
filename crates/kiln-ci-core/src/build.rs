@@ -495,6 +495,13 @@ pub fn admit_build_evaluation(
             "successful build does not contain every required product exactly once",
         ));
     }
+    if observation.outcome != BuildEvaluationOutcome::Success && !observation.products.is_empty() {
+        return Err(Diagnostic::new(
+            "build_outcome_products",
+            "build.observation.products",
+            "non-successful build outcome must not admit build products",
+        ));
+    }
     if observation.outcome == BuildEvaluationOutcome::Unknown {
         if observation.receipt_identity.is_some() {
             return Err(Diagnostic::new(
@@ -716,5 +723,21 @@ mod fact_tests {
             provide_bin_sh: false,
         });
         assert!(validate_build_effect_plan(&bad, 8).is_err());
+
+        for (outcome, receipt_identity) in [
+            (BuildEvaluationOutcome::Failed, Some(super::tests::content('f'))),
+            (BuildEvaluationOutcome::Cancelled, Some(super::tests::content('f'))),
+            (BuildEvaluationOutcome::TimedOut, Some(super::tests::content('f'))),
+            (BuildEvaluationOutcome::ProviderError, Some(super::tests::content('f'))),
+            (BuildEvaluationOutcome::Unknown, None),
+        ] {
+            let mut bad_outcome = observation.clone();
+            bad_outcome.outcome = outcome;
+            bad_outcome.receipt_identity = receipt_identity;
+            assert!(
+                admit_build_evaluation(&plan, &bad_outcome).is_err(),
+                "non-success outcome {outcome:?} must reject admitted products"
+            );
+        }
     }
 }

@@ -796,11 +796,15 @@ fn strictly_unique(values: &[String]) -> bool {
 // r[impl kiln.mantle.native_report.paths]
 fn require_path_under(value: &str, root: &Path, field: &str, message: &str) -> PortResult<()> {
     let path = Path::new(value);
-    if !path.is_absolute()
+    let has_invalid_segment = value
+        .split('/')
+        .skip(1)
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..");
+    if value.contains('\0')
+        || !path.is_absolute()
         || !path.starts_with(root)
-        || path
-            .components()
-            .any(|part| matches!(part, std::path::Component::ParentDir))
+        || path == root
+        || has_invalid_segment
     {
         Err(domain("mantle_native_report_path", field, message))
     } else {
