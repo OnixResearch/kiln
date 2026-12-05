@@ -141,6 +141,38 @@ paths present on the worker rootfs.
 - `aspen3` executes end-to-end Kiln CI and Mantle build slices for 72h with zero
   unrecovered drift or equivocation events.
 
+### Phase 3B Implementation Components
+- **Tailscale HTTP CAS Transport (`mantle rust-cache cas-serve` / `cas-fetch`)**:
+  - `mantle rust-cache cas-serve --bind <tailscale-ip>:7780 --store /var/lib/kiln-mantle/cas`
+    serves BLAKE3-addressed CAS objects strictly over Tailscale CGNAT/loopback
+    addresses with fail-closed digest verification.
+  - `mantle rust-cache cas-fetch` pulls verified CAS artifacts from peer
+    endpoints declared in `/etc/kiln/mantle-cas-peers.json`, rejecting any
+    digest mismatch before mutating the local store.
+- **Live Ship & Atomic Bundle Swap (`kiln ship --execute`, `kiln-onixos-pilot swap-bundle`)**:
+  - `kiln ship --execute` executes the staged Mantle ship plan under an active
+    Kiln claim fence, transferring verified service closures and invoking
+    `kiln-onixos-pilot swap-bundle` to promote `current.next -> current`
+    atomically with rollback on health-check failure.
+- **OnixOS Worker MicroVM Specification & Boot Audit (`OnixosWorkerVmSpec`, `OnixosWorkerBootAudit`)**:
+  - `kiln-microvm` defines typed `OnixosWorkerVmSpec` launch descriptors and
+    `OnixosWorkerBootAudit` verification checks asserting zero `/nix/store`
+    runtime paths and healthy worker supervision inside single-vCPU KVM guests.
+- **OnixOS VM Nickel Contracts (`onixcomputer/onix-modules`)**:
+  - Typed Nickel contracts declare the pure Nix-free OnixOS worker closure,
+    initrd/rootfs layout, and `/mantle/store` runtime invariants consumed by
+    both Mantle builds and `kiln-microvm`.
+- **Declarative Fleet CAS Service (`onixcomputer/onix-core`, `mantle-cas-http.service`)**:
+  - `modules/mantle-fleet/default.nix` exposes opt-in
+    `onix.mantleFleet.casHttp.{enable,bindAddress,port}` (defaulting
+    `enable = false`, `port = 7780`, and host Tailscale IP from `casPeers`),
+    provisions `mantle-cas-http.service` with a Tailscale-only firewall rule on
+    `tailscale0`, asserts `bindAddress` starts with `100.` or equals
+    `127.0.0.1` (never `0.0.0.0`), and declares `KILN_SHIP_BUNDLE_DIR`
+    (`/var/lib/kiln-mantle/bundles`), `KILN_SHIP_ACTIVE_DIR`
+    (`/run/kiln-ship/active`), and `/var/lib/kiln-mantle/{bundles,cas}` via
+    `systemd.tmpfiles.rules`.
+
 ---
 
 ## Phase 3C: Self-Hosting Fixed Point

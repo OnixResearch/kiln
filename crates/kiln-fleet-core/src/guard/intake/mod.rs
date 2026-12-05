@@ -16,6 +16,12 @@ pub use crate::guard::fence_attestation::{
     ActiveFenceSnapshot, FENCE_HEX_DIGEST_LEN, FenceAttestation, FenceDenialReason, FenceVerdict,
     FencedActionKind, MAX_FENCE_TARGET_BYTES, derive_attestation_digest, verify_fence_for_action,
 };
+pub use crate::guard::policy_plugin::{
+    CredentialBrokerGrant, MAX_POLICY_FUEL, MAX_POLICY_MEMORY_BYTES, POLICY_HEX_DIGEST_LEN,
+    PolicyAdmissionVerdict, PolicyCapability, RAW_SECRET_PATTERNS, WasmPolicyPluginSpec,
+    contains_raw_secret, derive_policy_digest, detect_raw_secret_pattern,
+    evaluate_policy_admission, is_valid_lowercase_hex_digest,
+};
 pub use self::ledger::{
     MutationReplayDecision, MutationReplayInput, MutationReplayScopeInput,
     derive_mutation_outcome_digest, derive_mutation_replay_scope, evaluate_mutation_replay,

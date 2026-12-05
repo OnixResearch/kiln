@@ -13,6 +13,7 @@ pub mod forge_projection;
 pub mod gating;
 pub mod interchange;
 pub mod inventory;
+pub mod mneme_recall;
 pub mod monorepo;
 pub mod nix_ci;
 pub mod operations;

@@ -118,3 +118,18 @@ Whenever deploying Kiln control-plane or client updates from `onix-core` `main`,
 always deploy the Kiln client to `aspen3` (`onix-deploy aspen3`) in addition to
 the coordinator (`onix-deploy britton-desktop`) so `kiln-fleet` and
 `kiln-branchfs-fuse` stay in lockstep across the fleet.
+
+## Onix Ecosystem Co-Evolution Mandate
+
+Kiln co-evolves with **Mantle** and **OnixOS** to replace monolithic NixOS rebuilds in the hot path with Mantle unit builds (`/mantle/store`, Tailscale CAS `:7780`), atomic `kiln ship` service bundles (`kiln.onixos-service-bundle.v1`), and Nix-free OnixOS worker images (`nix_required = false`, `OnixosWorkerVmSpec`).
+
+- **Preflight & ship verification**: Run `kiln doctor --json`, `kiln microvm-gate`, and `kiln ship` against the typed Lattice DAGs `workflows/kiln-ship-mantle.ncl` (Nix-free ship loop) and `workflows/kiln-coevolution-gate.ncl` (full 6-arm ecosystem seam gate).
+- **Co-evolving sibling repo groups**:
+  1. **`aspen`**: Replicated Merkle/Prolly CAS & receipt storage under Mantle, Kiln, and OnixOS.
+  2. **`chaoscontrol` + `openvmm`**: Boot-before-ship deterministic KVM fault-injection proofs for OnixOS images and service bundles.
+  3. **`lattice` + `cairn`**: Typed Nickel workflow DAGs (`workflows/*.ncl`) and Cairn spec-to-ship authority gates.
+  4. **`mneme`**: Failure-triage & repair precedent recall (`mneme_recall` in `kiln_work`, winning repairs persisted via `mneme_record`).
+  5. **`cap-root` + `native-sandbox-core` + `credential-broker` + `octet` + `vein`**: OS-enforced capability-fenced sandboxes (`branchfs` + claim fences), zero raw credentials, and compile-time lint/seam ratchets.
+  6. **`onixpkgs`**: Mantle-native minimal base OS & toolchain layers replacing `nixpkgs`.
+  7. **`kiln-cockpit-gui` + `rats` + `docking-layout` + `meshtop`**: Homogeneous 60 FPS SSE-driven Rust desktop/WASM/mobile glass UI retiring frozen legacy JS.
+  8. **`hardened-wasmtime-runtime` + `noble-lang` + `rsi-lab`**: Deterministic WASM policy plugins inside Kiln and unified Mantle/OnixOS/Kiln pipelines for Noble OS & GPU research fleets.

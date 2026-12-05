@@ -118,8 +118,13 @@ fn execute(arguments: &[String]) -> Result<bool, String> {
         println!("{}", serde_json::to_string(&spec).map_err(text)?);
         return Ok(true);
     }
+    if let Some((command, rest)) = arguments.split_first()
+        && command == "boot-audit"
+    {
+        return execute_boot_audit(rest);
+    }
     let [command, path, identity] = arguments else {
-        return Err("usage: kiln-onixos-worker eval-profile SELECTION_JSON | validate-mantle-spec SPEC_JSON NOW_MS | default-mantle-spec CLAIM_ID FENCE_EPOCH EXPIRES_MS | run|release JOB_JSON JOB_BLAKE3".to_string());
+        return Err("usage: kiln-onixos-worker eval-profile SELECTION_JSON | validate-mantle-spec SPEC_JSON NOW_MS | default-mantle-spec CLAIM_ID FENCE_EPOCH EXPIRES_MS | boot-audit --spec-json SPEC_JSON --audit-json AUDIT_JSON [--now-ms NOW_MS] [--json] | run|release JOB_JSON JOB_BLAKE3".to_string());
     };
     if command != "run" && command != "release" {
         return Err("unknown worker command".to_string());
@@ -421,6 +426,35 @@ fn store_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     .map_err(text)
 }
 
+fn execute_boot_audit(arguments: &[String]) -> Result<bool, String> {
+    let parsed = mantle_runtime::parse_boot_audit_args(arguments)?;
+    let spec: mantle_runtime::OnixosMantleWorkerSpec =
+        serde_json::from_slice(&read_bounded(Path::new(&parsed.spec_json))?).map_err(text)?;
+    let audit: mantle_runtime::MantleWorkerBootAudit =
+        serde_json::from_slice(&read_bounded(Path::new(&parsed.audit_json))?).map_err(text)?;
+    let now_ms = match parsed.now_ms {
+        Some(explicit) => explicit,
+        None => current_unix_ms()?,
+    };
+    let report = mantle_runtime::build_boot_audit_report(&spec, &audit, now_ms);
+    if parsed.json {
+        println!("{}", serde_json::to_string(&report).map_err(text)?);
+    } else {
+        println!(
+            "boot-audit: verdict={} claim_id={} fence_epoch={}",
+            report.verdict, report.claim_id, report.fence_epoch
+        );
+    }
+    Ok(report.ready)
+}
+
+fn current_unix_ms() -> Result<u64, String> {
+    let duration = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(text)?;
+    u64::try_from(duration.as_millis()).map_err(text)
+}
+
 fn text(error: impl std::fmt::Debug) -> String {
     format!("{error:?}")
 }
@@ -457,5 +491,78 @@ mod tests {
         ] {
             assert!(admit_source_context(&expected, &actual).is_err());
         }
+    }
+
+    #[test]
+    fn boot_audit_cli_exits_zero_when_ready_and_one_when_unready()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "kiln-onixos-worker-boot-audit-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let spec_path = dir.join("spec.json");
+        let audit_ok_path = dir.join("audit-ok.json");
+        let audit_nix_path = dir.join("audit-nix.json");
+
+        let now_ms = 1_796_499_120_000_u64;
+        let spec = mantle_runtime::OnixosMantleWorkerSpec::nix_free(
+            "claim-4135",
+            4135,
+            now_ms + 60_000,
+        );
+        fs::write(&spec_path, serde_json::to_vec(&spec)?)?;
+
+        let audit_ok = mantle_runtime::MantleWorkerBootAudit {
+            mantle_store_mounted: true,
+            rust_cache_socket_ready: true,
+            herdr_active: true,
+            branchfs_fuse_ready: true,
+            nix_daemon_absent: true,
+            failed_services: Vec::new(),
+        };
+        fs::write(&audit_ok_path, serde_json::to_vec(&audit_ok)?)?;
+
+        let mut audit_nix = audit_ok;
+        audit_nix.nix_daemon_absent = false;
+        fs::write(&audit_nix_path, serde_json::to_vec(&audit_nix)?)?;
+
+        let ok_args = vec![
+            "boot-audit".to_string(),
+            "--spec-json".to_string(),
+            spec_path.to_string_lossy().into_owned(),
+            "--audit-json".to_string(),
+            audit_ok_path.to_string_lossy().into_owned(),
+            "--now-ms".to_string(),
+            now_ms.to_string(),
+            "--json".to_string(),
+        ];
+        assert_eq!(execute(&ok_args), Ok(true));
+
+        let nix_args = vec![
+            "boot-audit".to_string(),
+            "--spec-json".to_string(),
+            spec_path.to_string_lossy().into_owned(),
+            "--audit-json".to_string(),
+            audit_nix_path.to_string_lossy().into_owned(),
+            "--now-ms".to_string(),
+            now_ms.to_string(),
+            "--json".to_string(),
+        ];
+        assert_eq!(execute(&nix_args), Ok(false));
+
+        let expired_args = vec![
+            "boot-audit".to_string(),
+            "--spec-json".to_string(),
+            spec_path.to_string_lossy().into_owned(),
+            "--audit-json".to_string(),
+            audit_ok_path.to_string_lossy().into_owned(),
+            "--now-ms".to_string(),
+            (now_ms + 60_000).to_string(),
+        ];
+        assert_eq!(execute(&expired_args), Ok(false));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

@@ -589,7 +589,7 @@ impl BundleSwapStateMachine {
 }
 
 /// Outcome report returned by [`apply_atomic_bundle_swap`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AtomicSwapReport {
     pub final_state: BundleSwapState,
     pub previous_target: Option<PathBuf>,

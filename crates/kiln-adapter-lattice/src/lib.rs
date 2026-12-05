@@ -1,4 +1,5 @@
 mod adapter;
+pub mod coevolution_receipt;
 pub mod compute_inventory;
 mod implementation;
 pub mod lineage;
@@ -15,6 +16,10 @@ pub mod workflow_intent;
 pub mod workflow_revision_slots;
 
 pub use adapter::LatticeAdapter;
+pub use coevolution_receipt::{
+    CoevolutionArmProof, CoevolutionReceiptVerdict, CoevolutionRepoKind,
+    LatticeCoevolutionReceipt, verify_coevolution_receipt,
+};
 pub use implementation::{
     admit_implementation_request, dispatch_implementation_request, recover_implementation_request,
 };

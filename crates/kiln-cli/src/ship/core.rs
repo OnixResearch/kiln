@@ -4,7 +4,7 @@
 //! [`ShipPlan`]s and [`ShipReceipt`]s with BLAKE3 digests, and renders human or
 //! JSON output without performing any I/O.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Required prefix for every Mantle store path.
 pub(crate) const MANTLE_STORE_PREFIX: &str = "/mantle/store/";
@@ -33,6 +33,12 @@ pub(crate) const MAX_HOST_BYTES: usize = 64;
 /// Maximum accepted byte length for an SLO probe URL.
 pub(crate) const MAX_URL_BYTES: usize = 512;
 
+/// Maximum accepted byte length for an `--active-link` path.
+pub(crate) const MAX_ACTIVE_LINK_BYTES: usize = 512;
+
+/// Maximum accepted byte length for an `--ssh-target` (`user@host`) specification.
+pub(crate) const MAX_SSH_TARGET_BYTES: usize = 128;
+
 /// Prefix length (in hex chars) used for receipt filenames.
 pub(crate) const RECEIPT_FILENAME_DIGEST_PREFIX_LEN: usize = 16;
 
@@ -46,9 +52,9 @@ const PLAN_DIGEST_DOMAIN: &[u8] = b"kiln.ship-plan.v1\0";
 const RECEIPT_DIGEST_DOMAIN: &[u8] = b"kiln.ship-receipt.v1\0";
 
 pub(crate) const USAGE: &str = "\
-usage: kiln ship <service> --store-path </mantle/store/...> --binary-blake3 <64-hex> --host <host> [--fence <N>] [--slo-url <url>] [--cas-peers <path>] [--receipt-dir <path>] [--dry-run] [--json]
+usage: kiln ship <service> --store-path </mantle/store/...> --binary-blake3 <64-hex> --host <host> [--fence <N>] [--slo-url <url>] [--cas-peers <path>] [--receipt-dir <path>] [--active-link <path>] [--ssh-target <user@host>] [--execute] [--dry-run] [--json]
 
-Plan, verify, and atomically stage a Nix-free Mantle service bundle deployment.
+Plan, verify, and atomically stage or execute a Nix-free Mantle service bundle deployment.
 
 required arguments:
   <service>                     target service identifier (e.g. kiln-web-service)
@@ -61,7 +67,10 @@ options:
   --slo-url <url>               optional post-swap HTTP/HTTPS SLO verification endpoint
   --cas-peers <path>            optional path to Mantle CAS peer list for replication
   --receipt-dir <path>          optional directory to atomically write ShipReceipt JSON
-  --dry-run                     validate and emit canonical ShipPlan without staging
+  --active-link <path>          absolute, traversal-free symlink path for atomic bundle swap
+  --ssh-target <user@host>      remote SSH target for fail-closed POSIX atomic swap script
+  --execute                     execute live atomic symlink swap (with automatic rollback on failure)
+  --dry-run                     validate and emit canonical ShipPlan without staging or executing
   --json                        emit structured JSON output
   -h, --help                    print this help text";
 
@@ -69,7 +78,7 @@ options:
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
     Help,
-    Ship(ShipArgs),
+    Ship(Box<ShipArgs>),
 }
 
 /// Validated CLI arguments for `kiln ship`.
@@ -83,6 +92,9 @@ pub(crate) struct ShipArgs {
     pub(crate) slo_url: Option<String>,
     pub(crate) cas_peers: Option<PathBuf>,
     pub(crate) receipt_dir: Option<PathBuf>,
+    pub(crate) active_link: Option<PathBuf>,
+    pub(crate) ssh_target: Option<String>,
+    pub(crate) execute: bool,
     pub(crate) dry_run: bool,
     pub(crate) is_json: bool,
 }
@@ -104,6 +116,9 @@ pub(crate) enum ValidationError {
     InvalidHost { host: String, reason: String },
     InvalidFence { fence: u64, reason: String },
     InvalidSloUrl { url: String, reason: String },
+    InvalidActiveLink { path: String, reason: String },
+    InvalidSshTarget { target: String, reason: String },
+    ConflictingExecutionFlags { reason: String },
 }
 
 impl ValidationError {
@@ -130,6 +145,15 @@ impl ValidationError {
             }
             Self::InvalidSloUrl { url, reason } => {
                 format!("FAIL: invalid --slo-url {url:?}: {reason}")
+            }
+            Self::InvalidActiveLink { path, reason } => {
+                format!("FAIL: invalid --active-link {path:?}: {reason}")
+            }
+            Self::InvalidSshTarget { target, reason } => {
+                format!("FAIL: invalid --ssh-target {target:?}: {reason}")
+            }
+            Self::ConflictingExecutionFlags { reason } => {
+                format!("FAIL: invalid execution flags: {reason}")
             }
         }
     }
@@ -200,6 +224,14 @@ pub(crate) struct ShipPlan {
     pub(crate) slo_url: Option<String>,
     pub(crate) cas_peers: Option<String>,
     pub(crate) receipt_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) active_link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ssh_target: Option<String>,
+    #[serde(default)]
+    pub(crate) execute: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remote_script: Option<String>,
     pub(crate) dry_run: bool,
     pub(crate) steps: Vec<ShipStepRecord>,
     pub(crate) plan_digest: String,
@@ -220,6 +252,8 @@ impl ShipPlan {
 pub(crate) enum ShipMode {
     DryRun,
     LocalStage,
+    LiveExecute,
+    RemoteSsh,
 }
 
 impl ShipMode {
@@ -228,6 +262,8 @@ impl ShipMode {
         match self {
             Self::DryRun => "dry_run",
             Self::LocalStage => "local_stage",
+            Self::LiveExecute => "live_execute",
+            Self::RemoteSsh => "remote_ssh",
         }
     }
 }
@@ -298,6 +334,12 @@ pub(crate) struct ShipReceipt {
     pub(crate) fence: Option<u64>,
     pub(crate) slo_url: Option<String>,
     pub(crate) cas_peers: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) active_link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ssh_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remote_script: Option<String>,
     pub(crate) plan_digest: String,
     pub(crate) steps: Vec<ExecutedStep>,
     pub(crate) receipt_digest: String,
@@ -323,6 +365,9 @@ impl ShipReceipt {
             fence: plan.fence,
             slo_url: plan.slo_url.clone(),
             cas_peers: plan.cas_peers.clone(),
+            active_link: plan.active_link.clone(),
+            ssh_target: plan.ssh_target.clone(),
+            remote_script: plan.remote_script.clone(),
             plan_digest: plan.plan_digest.clone(),
             steps,
             receipt_digest: String::new(),
@@ -368,6 +413,9 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
     let mut slo_url: Option<String> = None;
     let mut cas_peers: Option<PathBuf> = None;
     let mut receipt_dir: Option<PathBuf> = None;
+    let mut active_link: Option<PathBuf> = None;
+    let mut ssh_target: Option<String> = None;
+    let mut execute = false;
     let mut dry_run = false;
     let mut is_json = false;
     let mut saw_any_arg = false;
@@ -451,6 +499,25 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
                 }
                 receipt_dir = Some(PathBuf::from(value));
             }
+            "--active-link" => {
+                let Some(value) = iter.next() else {
+                    return Err(ParseError::Usage(format!(
+                        "--active-link requires an absolute symlink path\n\n{USAGE}"
+                    )));
+                };
+                active_link = Some(PathBuf::from(value));
+            }
+            "--ssh-target" => {
+                let Some(value) = iter.next() else {
+                    return Err(ParseError::Usage(format!(
+                        "--ssh-target requires a user@host target\n\n{USAGE}"
+                    )));
+                };
+                ssh_target = Some(value);
+            }
+            "--execute" => {
+                execute = true;
+            }
             "--dry-run" => {
                 dry_run = true;
             }
@@ -495,7 +562,7 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
         )));
     };
 
-    Ok(Action::Ship(ShipArgs {
+    Ok(Action::Ship(Box::new(ShipArgs {
         service,
         store_path,
         binary_blake3,
@@ -504,9 +571,12 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
         slo_url,
         cas_peers,
         receipt_dir,
+        active_link,
+        ssh_target,
+        execute,
         dry_run,
         is_json,
-    }))
+    })))
 }
 
 /// Validate all domain invariants on [`ShipArgs`], failing closed on any violation.
@@ -525,6 +595,27 @@ pub(crate) fn validate_args(args: &ShipArgs) -> Result<(), ValidationError> {
     }
     if let Some(url) = &args.slo_url {
         validate_slo_url(url)?;
+    }
+    if let Some(active_link) = &args.active_link {
+        validate_active_link(active_link)?;
+    }
+    if let Some(ssh_target) = &args.ssh_target {
+        validate_ssh_target(ssh_target)?;
+    }
+    if args.dry_run && args.execute {
+        return Err(ValidationError::ConflictingExecutionFlags {
+            reason: "--dry-run and --execute cannot be combined".to_owned(),
+        });
+    }
+    if args.execute && args.active_link.is_none() {
+        return Err(ValidationError::ConflictingExecutionFlags {
+            reason: "--execute requires --active-link <path>".to_owned(),
+        });
+    }
+    if args.ssh_target.is_some() && args.active_link.is_none() {
+        return Err(ValidationError::ConflictingExecutionFlags {
+            reason: "--ssh-target requires --active-link <path>".to_owned(),
+        });
     }
     Ok(())
 }
@@ -711,11 +802,277 @@ fn validate_slo_url(url: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Validate an `--active-link` path: must be absolute, ASCII, traversal-free,
+/// free of shell metacharacters, not `/`, and not under `/nix/store/`.
+pub(crate) fn validate_active_link(path: &Path) -> Result<(), ValidationError> {
+    let Some(raw) = path.to_str() else {
+        return Err(ValidationError::InvalidActiveLink {
+            path: path.to_string_lossy().into_owned(),
+            reason: "active link path must be valid UTF-8".to_owned(),
+        });
+    };
+    if raw.is_empty() {
+        return Err(ValidationError::InvalidActiveLink {
+            path: raw.to_owned(),
+            reason: "active link path must not be empty".to_owned(),
+        });
+    }
+    if raw.len() > MAX_ACTIVE_LINK_BYTES {
+        return Err(ValidationError::InvalidActiveLink {
+            path: raw.to_owned(),
+            reason: format!(
+                "active link path exceeds maximum length of {MAX_ACTIVE_LINK_BYTES} bytes"
+            ),
+        });
+    }
+    if !raw.is_ascii() {
+        return Err(ValidationError::InvalidActiveLink {
+            path: raw.to_owned(),
+            reason: "active link path must be ASCII".to_owned(),
+        });
+    }
+    if !raw.starts_with('/') {
+        return Err(ValidationError::InvalidActiveLink {
+            path: raw.to_owned(),
+            reason: "active link path must be absolute".to_owned(),
+        });
+    }
+    if raw == "/" {
+        return Err(ValidationError::InvalidActiveLink {
+            path: raw.to_owned(),
+            reason: "active link path must not be root '/'".to_owned(),
+        });
+    }
+    if raw.starts_with(NIX_STORE_PREFIX) || raw == "/nix/store" {
+        return Err(ValidationError::InvalidActiveLink {
+            path: raw.to_owned(),
+            reason: "active link path must not target /nix/store/".to_owned(),
+        });
+    }
+    for byte in raw.bytes() {
+        if byte.is_ascii_control() || byte.is_ascii_whitespace() {
+            return Err(ValidationError::InvalidActiveLink {
+                path: raw.to_owned(),
+                reason: "active link path must not contain whitespace or control characters"
+                    .to_owned(),
+            });
+        }
+        if FORBIDDEN_METACHARS.contains(&byte) {
+            return Err(ValidationError::InvalidActiveLink {
+                path: raw.to_owned(),
+                reason: format!(
+                    "active link path contains forbidden metacharacter '{}'",
+                    char::from(byte)
+                ),
+            });
+        }
+    }
+    let trimmed = raw.strip_prefix('/').unwrap_or(raw);
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(ValidationError::InvalidActiveLink {
+                path: raw.to_owned(),
+                reason: "active link path must not contain empty or traversal segments".to_owned(),
+            });
+        }
+    }
+    if path.parent().is_none() || path.file_name().is_none() {
+        return Err(ValidationError::InvalidActiveLink {
+            path: raw.to_owned(),
+            reason: "active link path must have a parent directory and filename".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Validate an `--ssh-target` (`user@host`) specification against injection.
+pub(crate) fn validate_ssh_target(target: &str) -> Result<(), ValidationError> {
+    if target.is_empty() {
+        return Err(ValidationError::InvalidSshTarget {
+            target: target.to_owned(),
+            reason: "SSH target must not be empty".to_owned(),
+        });
+    }
+    if target.len() > MAX_SSH_TARGET_BYTES {
+        return Err(ValidationError::InvalidSshTarget {
+            target: target.to_owned(),
+            reason: format!("SSH target exceeds maximum length of {MAX_SSH_TARGET_BYTES} bytes"),
+        });
+    }
+    if !target.is_ascii()
+        || target.starts_with('-')
+        || target.contains('/')
+        || target.contains("..")
+        || target.bytes().any(|byte| {
+            byte.is_ascii_control()
+                || byte.is_ascii_whitespace()
+                || FORBIDDEN_METACHARS.contains(&byte)
+        })
+    {
+        return Err(ValidationError::InvalidSshTarget {
+            target: target.to_owned(),
+            reason: "SSH target must be safe ASCII user@host without leading '-', '/', '..', whitespace, or metacharacters".to_owned(),
+        });
+    }
+    let Some((user, host)) = target.split_once('@') else {
+        return Err(ValidationError::InvalidSshTarget {
+            target: target.to_owned(),
+            reason: "SSH target must be formatted as user@host".to_owned(),
+        });
+    };
+    if user.is_empty()
+        || host.is_empty()
+        || host.contains('@')
+        || user.starts_with('-')
+        || host.starts_with('-')
+        || !user
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':'))
+    {
+        return Err(ValidationError::InvalidSshTarget {
+            target: target.to_owned(),
+            reason: "SSH target must have valid user and host segments in user@host form"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Quote a string safely for POSIX `sh` using single-quote escaping.
+#[must_use]
+pub(crate) fn posix_single_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len().saturating_add(2));
+    quoted.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// Build a fail-closed POSIX `sh` script that verifies the remote binary's
+/// BLAKE3 digest, performs an atomic sibling-symlink rename, runs an optional
+/// `--slo-url` health check, and atomically rolls back to `$PREV_TARGET` on any
+/// failure.
+pub(crate) fn build_remote_atomic_swap_script(
+    store_path: &str,
+    expected_blake3: &str,
+    active_link: &str,
+    slo_url: Option<&str>,
+) -> Result<String, ValidationError> {
+    validate_mantle_store_path(store_path)?;
+    validate_binary_blake3(expected_blake3)?;
+    validate_active_link(Path::new(active_link))?;
+    if let Some(url) = slo_url {
+        validate_slo_url(url)?;
+    }
+
+    let canonical_blake3 = expected_blake3.to_ascii_lowercase();
+    let q_store = posix_single_quote(store_path);
+    let q_blake3 = posix_single_quote(&canonical_blake3);
+    let q_link = posix_single_quote(active_link);
+
+    let mut script = String::new();
+    script.push_str("#!/bin/sh\n");
+    script.push_str("set -eu\n");
+    script.push_str(&format!("STORE_PATH={q_store}\n"));
+    script.push_str(&format!("EXPECTED_BLAKE3={q_blake3}\n"));
+    script.push_str(&format!("ACTIVE_LINK={q_link}\n"));
+    if let Some(url) = slo_url {
+        let q_url = posix_single_quote(url);
+        script.push_str(&format!("SLO_URL={q_url}\n"));
+    }
+    script.push_str(
+        r#"
+if [ ! -f "$STORE_PATH" ]; then
+  echo "FAIL: store binary missing: $STORE_PATH" >&2
+  exit 1
+fi
+if ! command -v b3sum >/dev/null 2>&1; then
+  echo "FAIL: b3sum not found on remote host" >&2
+  exit 1
+fi
+ACTUAL_BLAKE3=$(b3sum "$STORE_PATH" | awk '{print $1}')
+if [ "$ACTUAL_BLAKE3" != "$EXPECTED_BLAKE3" ]; then
+  echo "FAIL: BLAKE3 mismatch: expected $EXPECTED_BLAKE3, got $ACTUAL_BLAKE3" >&2
+  exit 1
+fi
+
+PREV_TARGET=""
+if [ -L "$ACTIVE_LINK" ]; then
+  PREV_TARGET=$(readlink "$ACTIVE_LINK")
+fi
+
+rollback() {
+  if [ -n "$PREV_TARGET" ]; then
+    ROLLBACK_TMP="${ACTIVE_LINK}.kiln-rollback.$$"
+    rm -f "$ROLLBACK_TMP"
+    ln -s "$PREV_TARGET" "$ROLLBACK_TMP"
+    mv -Tf "$ROLLBACK_TMP" "$ACTIVE_LINK"
+  else
+    rm -f "$ACTIVE_LINK"
+  fi
+}
+
+STAGE_TMP="${ACTIVE_LINK}.kiln-stage.$$"
+rm -f "$STAGE_TMP"
+ln -s "$STORE_PATH" "$STAGE_TMP"
+if ! mv -Tf "$STAGE_TMP" "$ACTIVE_LINK"; then
+  rm -f "$STAGE_TMP"
+  rollback
+  echo "FAIL: atomic symlink swap failed for $ACTIVE_LINK" >&2
+  exit 1
+fi
+"#,
+    );
+
+    if slo_url.is_some() {
+        script.push_str(
+            r#"
+if ! command -v curl >/dev/null 2>&1; then
+  echo "FAIL: curl not found for SLO probe; rolling back" >&2
+  rollback
+  exit 1
+fi
+if ! curl -fsS --max-time 10 "$SLO_URL" >/dev/null; then
+  echo "FAIL: SLO probe failed for $SLO_URL; rolling back" >&2
+  rollback
+  exit 1
+fi
+"#,
+        );
+    }
+
+    script.push_str("printf 'OK: swapped %s -> %s\\n' \"$ACTIVE_LINK\" \"$STORE_PATH\"\n");
+    Ok(script)
+}
+
 /// Purely validate [`ShipArgs`] and construct the deterministic [`ShipPlan`].
 pub(crate) fn build_plan(args: &ShipArgs) -> Result<ShipPlan, ValidationError> {
     validate_args(args)?;
 
     let canonical_blake3 = args.binary_blake3.to_ascii_lowercase();
+    let active_link_str = args
+        .active_link
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
+    let remote_script = match (&args.ssh_target, active_link_str.as_deref()) {
+        (Some(_), Some(link)) => Some(build_remote_atomic_swap_script(
+            &args.store_path,
+            &canonical_blake3,
+            link,
+            args.slo_url.as_deref(),
+        )?),
+        _ => None,
+    };
+
     let step_specs: [(ShipStep, bool); 8] = [
         (ShipStep::VerifyDigest, true),
         (ShipStep::VerifyFence, args.fence.is_some()),
@@ -757,6 +1114,10 @@ pub(crate) fn build_plan(args: &ShipArgs) -> Result<ShipPlan, ValidationError> {
             .receipt_dir
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
+        active_link: active_link_str,
+        ssh_target: args.ssh_target.clone(),
+        execute: args.execute,
+        remote_script,
         dry_run: args.dry_run,
         steps,
         plan_digest: String::new(),
@@ -809,6 +1170,10 @@ pub(crate) fn compute_plan_digest(plan: &ShipPlan) -> String {
     update_opt_str(&mut hasher, plan.slo_url.as_deref());
     update_opt_str(&mut hasher, plan.cas_peers.as_deref());
     update_opt_str(&mut hasher, plan.receipt_dir.as_deref());
+    update_opt_str(&mut hasher, plan.active_link.as_deref());
+    update_opt_str(&mut hasher, plan.ssh_target.as_deref());
+    hasher.update(&[u8::from(plan.execute)]);
+    update_opt_str(&mut hasher, plan.remote_script.as_deref());
     hasher.update(&[u8::from(plan.dry_run)]);
     let step_count = u64::try_from(plan.steps.len()).unwrap_or(u64::MAX);
     hasher.update(&step_count.to_le_bytes());
@@ -835,6 +1200,9 @@ pub(crate) fn compute_receipt_digest(receipt: &ShipReceipt) -> String {
     update_opt_u64(&mut hasher, receipt.fence);
     update_opt_str(&mut hasher, receipt.slo_url.as_deref());
     update_opt_str(&mut hasher, receipt.cas_peers.as_deref());
+    update_opt_str(&mut hasher, receipt.active_link.as_deref());
+    update_opt_str(&mut hasher, receipt.ssh_target.as_deref());
+    update_opt_str(&mut hasher, receipt.remote_script.as_deref());
     update_len_prefixed(&mut hasher, receipt.plan_digest.as_bytes());
     let step_count = u64::try_from(receipt.steps.len()).unwrap_or(u64::MAX);
     hasher.update(&step_count.to_le_bytes());
@@ -956,6 +1324,14 @@ fn format_plan_table(plan: &ShipPlan) -> String {
             "  receipt_dir:   {}",
             plan.receipt_dir.as_deref().unwrap_or("none")
         ),
+        format!(
+            "  active_link:   {}",
+            plan.active_link.as_deref().unwrap_or("none")
+        ),
+        format!(
+            "  ssh_target:    {}",
+            plan.ssh_target.as_deref().unwrap_or("none")
+        ),
         format!("  plan_digest:   {}", plan.plan_digest),
         "steps:".to_owned(),
     ];
@@ -1025,6 +1401,9 @@ mod tests {
             slo_url: Some("https://kiln.blr.dev/healthz".to_owned()),
             cas_peers: Some(PathBuf::from("/etc/mantle/cas-peers.json")),
             receipt_dir: Some(PathBuf::from("/var/lib/kiln/ship-receipts")),
+            active_link: None,
+            ssh_target: None,
+            execute: false,
             dry_run: true,
             is_json: true,
         }
@@ -1055,7 +1434,7 @@ mod tests {
             "--dry-run",
             "--json",
         ]));
-        assert_eq!(parsed, Ok(Action::Ship(sample_ship_args())));
+        assert_eq!(parsed, Ok(Action::Ship(Box::new(sample_ship_args()))));
 
         let minimal = parse_args(args(&[
             "--host",
@@ -1068,7 +1447,7 @@ mod tests {
         ]));
         assert_eq!(
             minimal,
-            Ok(Action::Ship(ShipArgs {
+            Ok(Action::Ship(Box::new(ShipArgs {
                 service: "kiln-fleet".to_owned(),
                 store_path: VALID_STORE_PATH.to_owned(),
                 binary_blake3: VALID_BLAKE3.to_owned(),
@@ -1077,9 +1456,12 @@ mod tests {
                 slo_url: None,
                 cas_peers: None,
                 receipt_dir: None,
+                active_link: None,
+                ssh_target: None,
+                execute: false,
                 dry_run: false,
                 is_json: false,
-            }))
+            })))
         );
     }
 
@@ -1271,6 +1653,184 @@ mod tests {
         let mut tampered = decoded_receipt;
         tampered.host = "tampered-host".to_owned();
         assert!(!tampered.verify_digest());
+        Ok(())
+    }
+
+    #[test]
+    fn parse_and_validate_live_execution_and_ssh_target_flags() -> Result<(), String> {
+        let parsed = parse_args(args(&[
+            "kiln-web-service",
+            "--store-path",
+            VALID_STORE_PATH,
+            "--binary-blake3",
+            VALID_BLAKE3,
+            "--host",
+            "aspen3",
+            "--active-link",
+            "/run/kiln/active/kiln-web-service",
+            "--ssh-target",
+            "deploy@aspen3.tailnet",
+            "--execute",
+            "--json",
+        ]));
+        let Ok(Action::Ship(ship_args)) = parsed else {
+            return Err(format!("expected Action::Ship, got {parsed:?}"));
+        };
+        assert!(ship_args.execute);
+        assert_eq!(
+            ship_args.active_link,
+            Some(PathBuf::from("/run/kiln/active/kiln-web-service"))
+        );
+        assert_eq!(
+            ship_args.ssh_target.as_deref(),
+            Some("deploy@aspen3.tailnet")
+        );
+        assert!(validate_args(&ship_args).is_ok());
+
+        // Conflicting --dry-run + --execute.
+        let mut conflict = ship_args.clone();
+        conflict.dry_run = true;
+        assert!(matches!(
+            validate_args(&conflict),
+            Err(ValidationError::ConflictingExecutionFlags { .. })
+        ));
+
+        // --execute without --active-link.
+        let mut no_link = ship_args.clone();
+        no_link.active_link = None;
+        no_link.ssh_target = None;
+        assert!(matches!(
+            validate_args(&no_link),
+            Err(ValidationError::ConflictingExecutionFlags { .. })
+        ));
+
+        // --ssh-target without --active-link.
+        let mut ssh_no_link = ship_args;
+        ssh_no_link.execute = false;
+        ssh_no_link.active_link = None;
+        assert!(matches!(
+            validate_args(&ssh_no_link),
+            Err(ValidationError::ConflictingExecutionFlags { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_active_link_and_ssh_target_reject_unsafe_inputs() {
+        for bad_link in [
+            "",
+            "relative/link",
+            "/",
+            "/nix/store/aaaa-svc",
+            "/run/kiln/../etc/passwd",
+            "/run/kiln//double",
+            "/run/kiln/./current",
+            "/run/kiln/svc;rm -rf /",
+            "/run/kiln/svc$(id)",
+            "/run/kiln/svc with space",
+        ] {
+            assert!(
+                matches!(
+                    validate_active_link(Path::new(bad_link)),
+                    Err(ValidationError::InvalidActiveLink { .. })
+                ),
+                "expected InvalidActiveLink for {bad_link:?}"
+            );
+        }
+
+        for bad_ssh in [
+            "",
+            "aspen3",
+            "@aspen3",
+            "deploy@",
+            "a@b@c",
+            "-oProxyCommand=evil@host",
+            "deploy@-evil",
+            "deploy@aspen3;id",
+            "deploy@aspen3/path",
+            "deploy@aspen3 host",
+        ] {
+            assert!(
+                matches!(
+                    validate_ssh_target(bad_ssh),
+                    Err(ValidationError::InvalidSshTarget { .. })
+                ),
+                "expected InvalidSshTarget for {bad_ssh:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_atomic_swap_script_quotes_safely_and_fails_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(posix_single_quote("plain"), "'plain'");
+        assert_eq!(posix_single_quote("it's"), "'it'\\''s'");
+
+        let script = build_remote_atomic_swap_script(
+            VALID_STORE_PATH,
+            VALID_BLAKE3,
+            "/run/kiln/active/kiln-web-service",
+            Some("https://kiln.blr.dev/healthz"),
+        )
+        .map_err(|err| err.summary())?;
+        assert!(script.starts_with("#!/bin/sh\nset -eu\n"));
+        assert!(script.contains(&format!("STORE_PATH='{VALID_STORE_PATH}'")));
+        assert!(script.contains(&format!("EXPECTED_BLAKE3='{VALID_BLAKE3}'")));
+        assert!(script.contains("ACTIVE_LINK='/run/kiln/active/kiln-web-service'"));
+        assert!(script.contains("SLO_URL='https://kiln.blr.dev/healthz'"));
+        assert!(script.contains("b3sum"));
+        assert!(script.contains("PREV_TARGET=$(readlink \"$ACTIVE_LINK\")"));
+        assert!(script.contains("rollback()"));
+        assert!(script.contains("mv -Tf \"$STAGE_TMP\" \"$ACTIVE_LINK\""));
+        assert!(script.contains("curl -fsS --max-time 10 \"$SLO_URL\""));
+
+        let without_slo = build_remote_atomic_swap_script(
+            VALID_STORE_PATH,
+            VALID_BLAKE3,
+            "/run/kiln/active/kiln-web-service",
+            None,
+        )
+        .map_err(|err| err.summary())?;
+        assert!(!without_slo.contains("SLO_URL="));
+        assert!(!without_slo.contains("curl -fsS"));
+
+        // Negative: fail-closed on invalid store path, digest, active link, or SLO URL.
+        assert!(matches!(
+            build_remote_atomic_swap_script(
+                "/nix/store/abc-bin",
+                VALID_BLAKE3,
+                "/run/kiln/active/svc",
+                None,
+            ),
+            Err(ValidationError::NixStorePathForbidden { .. })
+        ));
+        assert!(matches!(
+            build_remote_atomic_swap_script(
+                VALID_STORE_PATH,
+                "bad-digest",
+                "/run/kiln/active/svc",
+                None,
+            ),
+            Err(ValidationError::InvalidBinaryBlake3 { .. })
+        ));
+        assert!(matches!(
+            build_remote_atomic_swap_script(
+                VALID_STORE_PATH,
+                VALID_BLAKE3,
+                "/run/kiln/../escape",
+                None,
+            ),
+            Err(ValidationError::InvalidActiveLink { .. })
+        ));
+        assert!(matches!(
+            build_remote_atomic_swap_script(
+                VALID_STORE_PATH,
+                VALID_BLAKE3,
+                "/run/kiln/active/svc",
+                Some("ftp://bad/healthz"),
+            ),
+            Err(ValidationError::InvalidSloUrl { .. })
+        ));
         Ok(())
     }
 }

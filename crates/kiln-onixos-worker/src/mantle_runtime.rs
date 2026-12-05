@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 /// Canonical schema identifier for Nix-free OnixOS Mantle worker specs.
 pub const MANTLE_WORKER_SPEC_SCHEMA: &str = "kiln.onixos-worker.mantle-spec.v1";
 
+/// Canonical schema identifier for Nix-free OnixOS Mantle boot-audit reports.
+pub const MANTLE_BOOT_AUDIT_REPORT_SCHEMA: &str = "kiln.onixos-worker.boot-audit-report.v1";
+
 /// Canonical OnixOS Mantle CAS store root.
 pub const DEFAULT_MANTLE_STORE_ROOT: &str = "/mantle/store";
 
@@ -264,6 +267,196 @@ fn validate_cas_peers_file(path: &str) -> Result<(), MantleWorkerSpecError> {
     Ok(())
 }
 
+/// Observed boot-time facts from a booted Nix-free OnixOS Mantle worker.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MantleWorkerBootAudit {
+    pub mantle_store_mounted: bool,
+    pub rust_cache_socket_ready: bool,
+    pub herdr_active: bool,
+    pub branchfs_fuse_ready: bool,
+    pub nix_daemon_absent: bool,
+    #[serde(default)]
+    pub failed_services: Vec<String>,
+}
+
+/// Exhaustive boot-audit gate verdict for a Nix-free OnixOS Mantle worker.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum MantleWorkerBootVerdict {
+    Ready,
+    NixContaminationDetected,
+    MantleStoreUnmounted,
+    ServiceNotReady(Vec<String>),
+    InvalidSpec(String),
+}
+
+impl MantleWorkerBootVerdict {
+    /// Returns `true` only when every Nix-free boot gate passed.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        match self {
+            Self::Ready => true,
+            Self::NixContaminationDetected
+            | Self::MantleStoreUnmounted
+            | Self::ServiceNotReady(_)
+            | Self::InvalidSpec(_) => false,
+        }
+    }
+}
+
+impl fmt::Display for MantleWorkerBootVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ready => write!(f, "ready"),
+            Self::NixContaminationDetected => write!(f, "nix_contamination_detected"),
+            Self::MantleStoreUnmounted => write!(f, "mantle_store_unmounted"),
+            Self::ServiceNotReady(services) => {
+                write!(f, "service_not_ready({})", services.join(", "))
+            }
+            Self::InvalidSpec(reason) => write!(f, "invalid_spec({reason})"),
+        }
+    }
+}
+
+/// Serializable report emitted by `kiln-onixos-worker boot-audit --json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MantleWorkerBootAuditReport {
+    pub schema: String,
+    pub claim_id: String,
+    pub fence_epoch: u64,
+    pub now_ms: u64,
+    pub ready: bool,
+    pub verdict: MantleWorkerBootVerdict,
+}
+
+/// Parsed CLI options for `kiln-onixos-worker boot-audit`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BootAuditArgs {
+    pub spec_json: String,
+    pub audit_json: String,
+    pub now_ms: Option<u64>,
+    pub json: bool,
+}
+
+/// Parse `boot-audit` CLI arguments without side effects.
+pub fn parse_boot_audit_args(args: &[String]) -> Result<BootAuditArgs, String> {
+    let mut spec_json: Option<String> = None;
+    let mut audit_json: Option<String> = None;
+    let mut now_ms: Option<u64> = None;
+    let mut json = false;
+    let mut iter = args.iter();
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--spec-json" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "boot-audit: --spec-json requires a path".to_string())?;
+                if spec_json.replace(value.clone()).is_some() {
+                    return Err("boot-audit: duplicate --spec-json flag".to_string());
+                }
+            }
+            "--audit-json" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "boot-audit: --audit-json requires a path".to_string())?;
+                if audit_json.replace(value.clone()).is_some() {
+                    return Err("boot-audit: duplicate --audit-json flag".to_string());
+                }
+            }
+            "--now-ms" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "boot-audit: --now-ms requires an integer timestamp".to_string())?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("boot-audit: invalid --now-ms value: {raw}"))?;
+                if now_ms.replace(parsed).is_some() {
+                    return Err("boot-audit: duplicate --now-ms flag".to_string());
+                }
+            }
+            "--json" => {
+                json = true;
+            }
+            unknown => {
+                return Err(format!("boot-audit: unknown argument: {unknown}"));
+            }
+        }
+    }
+
+    let spec_json =
+        spec_json.ok_or_else(|| "boot-audit: missing required --spec-json <path>".to_string())?;
+    let audit_json =
+        audit_json.ok_or_else(|| "boot-audit: missing required --audit-json <path>".to_string())?;
+
+    Ok(BootAuditArgs {
+        spec_json,
+        audit_json,
+        now_ms,
+        json,
+    })
+}
+
+/// Evaluate observed boot facts against an [`OnixosMantleWorkerSpec`] at `now_ms`.
+#[must_use]
+pub fn evaluate_mantle_boot_audit(
+    spec: &OnixosMantleWorkerSpec,
+    audit: &MantleWorkerBootAudit,
+    now_ms: u64,
+) -> MantleWorkerBootVerdict {
+    if let Err(error) = validate_worker_spec(spec, now_ms) {
+        return MantleWorkerBootVerdict::InvalidSpec(error.to_string());
+    }
+    if !audit.nix_daemon_absent {
+        return MantleWorkerBootVerdict::NixContaminationDetected;
+    }
+    if !audit.mantle_store_mounted {
+        return MantleWorkerBootVerdict::MantleStoreUnmounted;
+    }
+
+    let mut not_ready = Vec::new();
+    if !audit.rust_cache_socket_ready {
+        not_ready.push("mantle-rust-cache".to_string());
+    }
+    if !audit.herdr_active {
+        not_ready.push("herdr".to_string());
+    }
+    if !audit.branchfs_fuse_ready {
+        not_ready.push("kiln-branchfs-fuse".to_string());
+    }
+    for service in &audit.failed_services {
+        let trimmed = service.trim();
+        if !trimmed.is_empty() && !not_ready.iter().any(|existing| existing == trimmed) {
+            not_ready.push(trimmed.to_string());
+        }
+    }
+    if !not_ready.is_empty() {
+        return MantleWorkerBootVerdict::ServiceNotReady(not_ready);
+    }
+
+    MantleWorkerBootVerdict::Ready
+}
+
+/// Build a full serializable [`MantleWorkerBootAuditReport`].
+#[must_use]
+pub fn build_boot_audit_report(
+    spec: &OnixosMantleWorkerSpec,
+    audit: &MantleWorkerBootAudit,
+    now_ms: u64,
+) -> MantleWorkerBootAuditReport {
+    let verdict = evaluate_mantle_boot_audit(spec, audit, now_ms);
+    let ready = verdict.is_ready();
+    MantleWorkerBootAuditReport {
+        schema: MANTLE_BOOT_AUDIT_REPORT_SCHEMA.to_string(),
+        claim_id: spec.claim_id.clone(),
+        fence_epoch: spec.fence_epoch,
+        now_ms,
+        ready,
+        verdict,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,5 +579,110 @@ mod tests {
                 path: "/etc/kiln/../shadow.json".to_string(),
             })
         );
+    }
+
+    fn healthy_boot_audit() -> MantleWorkerBootAudit {
+        MantleWorkerBootAudit {
+            mantle_store_mounted: true,
+            rust_cache_socket_ready: true,
+            herdr_active: true,
+            branchfs_fuse_ready: true,
+            nix_daemon_absent: true,
+            failed_services: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn boot_audit_evaluator_covers_every_verdict_and_report_roundtrip()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec = OnixosMantleWorkerSpec::nix_free("claim-4135", 4135, SAMPLE_EXPIRES_MS);
+        let report = build_boot_audit_report(&spec, &healthy_boot_audit(), SAMPLE_NOW_MS);
+        assert!(report.ready);
+        assert_eq!(report.verdict, MantleWorkerBootVerdict::Ready);
+        let report_json = serde_json::to_string(&report)?;
+        let report_back: MantleWorkerBootAuditReport = serde_json::from_str(&report_json)?;
+        assert_eq!(report, report_back);
+
+        let mut nix_present = healthy_boot_audit();
+        nix_present.nix_daemon_absent = false;
+        assert_eq!(
+            evaluate_mantle_boot_audit(&spec, &nix_present, SAMPLE_NOW_MS),
+            MantleWorkerBootVerdict::NixContaminationDetected
+        );
+
+        let mut unmounted = healthy_boot_audit();
+        unmounted.mantle_store_mounted = false;
+        assert_eq!(
+            evaluate_mantle_boot_audit(&spec, &unmounted, SAMPLE_NOW_MS),
+            MantleWorkerBootVerdict::MantleStoreUnmounted
+        );
+
+        let mut degraded = healthy_boot_audit();
+        degraded.rust_cache_socket_ready = false;
+        degraded.herdr_active = false;
+        degraded.branchfs_fuse_ready = false;
+        degraded.failed_services = vec!["mantle-cas-sync".to_string(), "herdr".to_string()];
+        assert_eq!(
+            evaluate_mantle_boot_audit(&spec, &degraded, SAMPLE_NOW_MS),
+            MantleWorkerBootVerdict::ServiceNotReady(vec![
+                "mantle-rust-cache".to_string(),
+                "herdr".to_string(),
+                "kiln-branchfs-fuse".to_string(),
+                "mantle-cas-sync".to_string(),
+            ])
+        );
+
+        let expired_verdict =
+            evaluate_mantle_boot_audit(&spec, &healthy_boot_audit(), SAMPLE_EXPIRES_MS);
+        assert!(matches!(
+            expired_verdict,
+            MantleWorkerBootVerdict::InvalidSpec(_)
+        ));
+        assert!(!expired_verdict.is_ready());
+        Ok(())
+    }
+
+    #[test]
+    fn boot_audit_arg_parser_accepts_valid_and_rejects_malformed_flags() {
+        let valid = vec![
+            "--spec-json".to_string(),
+            "/tmp/spec.json".to_string(),
+            "--audit-json".to_string(),
+            "/tmp/audit.json".to_string(),
+            "--now-ms".to_string(),
+            "1796499120000".to_string(),
+            "--json".to_string(),
+        ];
+        assert_eq!(
+            parse_boot_audit_args(&valid),
+            Ok(BootAuditArgs {
+                spec_json: "/tmp/spec.json".to_string(),
+                audit_json: "/tmp/audit.json".to_string(),
+                now_ms: Some(1_796_499_120_000),
+                json: true,
+            })
+        );
+
+        let missing_audit = vec!["--spec-json".to_string(), "/tmp/spec.json".to_string()];
+        assert!(parse_boot_audit_args(&missing_audit).is_err());
+
+        let bad_now = vec![
+            "--spec-json".to_string(),
+            "/tmp/spec.json".to_string(),
+            "--audit-json".to_string(),
+            "/tmp/audit.json".to_string(),
+            "--now-ms".to_string(),
+            "not-a-number".to_string(),
+        ];
+        assert!(parse_boot_audit_args(&bad_now).is_err());
+
+        let unknown = vec![
+            "--spec-json".to_string(),
+            "/tmp/spec.json".to_string(),
+            "--audit-json".to_string(),
+            "/tmp/audit.json".to_string(),
+            "--bogus".to_string(),
+        ];
+        assert!(parse_boot_audit_args(&unknown).is_err());
     }
 }
