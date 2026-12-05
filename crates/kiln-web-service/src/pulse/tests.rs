@@ -5,10 +5,11 @@ use serde_json::json;
 use super::core::{
     DeployReceiptSummary, FleetPulseSnapshot, LatticeRunSummary, LocalHostTelemetry, PulseInputs,
     RawReceiptInput, SwarmNewsSummary, build_pulse_snapshot, bytes_to_mib, compute_config_synced,
-    is_vmm_process_name, parse_active_agents, parse_and_sort_deploy_receipts,
-    parse_lattice_run_json, parse_swarm_news_json, parse_sysfs_u64, path_basename,
-    DEPLOY_RECEIPT_SCHEMA, FLEET_PULSE_SCHEMA, MAX_ACTIVE_AGENTS, MAX_DEPLOY_RECEIPTS,
-    MAX_LATTICE_RUNS, MAX_PULSE_HOSTS, MAX_SWARM_NEWS, MAX_TOUCHED_SAMPLE, SHIP_RECEIPT_SCHEMA,
+    count_active_agents_by_host, is_vmm_process_name, parse_active_agents,
+    parse_and_sort_deploy_receipts, parse_lattice_run_json, parse_lattice_runs_list_output,
+    parse_swarm_news_json, parse_sysfs_u64, path_basename, DEPLOY_RECEIPT_SCHEMA,
+    FLEET_PULSE_SCHEMA, MAX_ACTIVE_AGENTS, MAX_DEPLOY_RECEIPTS, MAX_LATTICE_RUNS, MAX_PULSE_HOSTS,
+    MAX_SWARM_NEWS, MAX_TOUCHED_SAMPLE, SHIP_RECEIPT_SCHEMA,
 };
 
 #[test]
@@ -546,5 +547,263 @@ fn swarm_news_lattice_and_sysfs_parsers_handle_valid_and_invalid_inputs() -> Res
         Some("xyz-nixos-system-aspen3".to_owned())
     );
     assert_eq!(path_basename("   "), None);
+    Ok(())
+}
+
+#[test]
+fn parse_lattice_runs_list_sorts_numerically_caps_and_rejects_malformed() -> Result<(), String> {
+    let mut lines = vec![
+        "".to_owned(),
+        "garbage header without pipes".to_owned(),
+        "run abc | kiln-ship-mantle | succeeded | attrs={}".to_owned(),
+        "job 999 | kiln-ship-mantle | succeeded | attrs={}".to_owned(),
+        "run 50 |  | succeeded | attrs={}".to_owned(),
+        "run 51 | kiln-ship-mantle |   | attrs={}".to_owned(),
+        "run 9 | kiln-test-loop | running | attrs={}".to_owned(),
+        "run 99 | kiln-test-loop | failed | attrs={}".to_owned(),
+        "run 100 | kiln-ship-mantle | succeeded | attrs={}".to_owned(),
+    ];
+    for id in 108..=121_u64 {
+        let status = if id % 2 == 0 { "failed" } else { "succeeded" };
+        let wf = if id >= 120 {
+            "kiln-coevolution-gate"
+        } else {
+            "kiln-ship-mantle"
+        };
+        lines.push(format!("run {id} | {wf} | {status} | attrs={{}}"));
+    }
+    let output = lines.join("\n");
+
+    let runs = parse_lattice_runs_list_output(&output);
+    assert_eq!(runs.len(), MAX_LATTICE_RUNS);
+    let newest = runs.first().ok_or_else(|| "missing runs[0]".to_owned())?;
+    assert_eq!(newest.run_id, "121");
+    assert_eq!(newest.workflow, "kiln-coevolution-gate");
+    assert_eq!(newest.verdict, "PASS");
+
+    let second = runs.get(1).ok_or_else(|| "missing runs[1]".to_owned())?;
+    assert_eq!(second.run_id, "120");
+    assert_eq!(second.workflow, "kiln-coevolution-gate");
+    assert_eq!(second.verdict, "FAIL");
+
+    let oldest = runs.last().ok_or_else(|| "missing runs.last()".to_owned())?;
+    assert_eq!(oldest.run_id, "110");
+
+    // Verify numeric descending order (100 before 99 before 9) is preserved through build_pulse_snapshot.
+    let small = parse_lattice_runs_list_output(
+        "run 9 | wf-a | running | attrs={}\nrun 99 | wf-b | failed | attrs={}\nrun 100 | wf-c | succeeded | attrs={}\n",
+    );
+    let snap = build_pulse_snapshot(PulseInputs {
+        observed_at_ms: 1_796_506_500_000,
+        claims_json: None,
+        machines_json: None,
+        cas_online_by_host: &BTreeMap::new(),
+        local: &LocalHostTelemetry::default(),
+        swarm_news: Vec::new(),
+        deploy_receipts: Vec::new(),
+        lattice_runs: small,
+    });
+    let ids: Vec<&str> = snap.lattice_runs.iter().map(|r| r.run_id.as_str()).collect();
+    assert_eq!(ids, vec!["100", "99", "9"]);
+    let verdicts: Vec<&str> = snap.lattice_runs.iter().map(|r| r.verdict.as_str()).collect();
+    assert_eq!(verdicts, vec!["PASS", "FAIL", "RUNNING"]);
+    Ok(())
+}
+
+#[test]
+fn remote_reporting_hosts_config_synced_truth_and_negative_gates() -> Result<(), String> {
+    let machines = json!({
+        "machines": [
+            {
+                "machine": "aspen1",
+                "health": "available",
+                "state": "reporting",
+                "draining": false,
+                "error": null,
+                "drift": { "state": "drifted", "expected_generation": 276, "observed_generation": 0 }
+            },
+            {
+                "machine": "aspen3",
+                "health": "available",
+                "state": "reporting",
+                "draining": false,
+                "error": null
+            },
+            {
+                "machine": "host-degraded",
+                "health": "available",
+                "state": "reporting",
+                "draining": false,
+                "error": null,
+                "drift": { "state": "degraded" }
+            },
+            {
+                "machine": "host-draining",
+                "health": "available",
+                "state": "reporting",
+                "draining": true,
+                "error": null
+            },
+            {
+                "machine": "host-errored",
+                "health": "available",
+                "state": "reporting",
+                "draining": false,
+                "error": "heartbeat timeout"
+            },
+            {
+                "machine": "host-unready",
+                "health": "available",
+                "state": "reporting",
+                "draining": false,
+                "error": null,
+                "ready": false
+            },
+            {
+                "machine": "host-smoke-failed",
+                "health": "available",
+                "state": "reporting",
+                "draining": false,
+                "error": null,
+                "smoke_passed": false
+            }
+        ]
+    });
+
+    let snap = build_pulse_snapshot(PulseInputs {
+        observed_at_ms: 1_796_506_600_000,
+        claims_json: None,
+        machines_json: Some(&machines),
+        cas_online_by_host: &BTreeMap::new(),
+        local: &LocalHostTelemetry::default(),
+        swarm_news: Vec::new(),
+        deploy_receipts: Vec::new(),
+        lattice_runs: Vec::new(),
+    });
+
+    let by_name = |name: &str| -> Result<&super::core::HostPulseSummary, String> {
+        snap.hosts
+            .iter()
+            .find(|h| h.host == name)
+            .ok_or_else(|| format!("missing host {name}"))
+    };
+
+    let aspen1 = by_name("aspen1")?;
+    assert!(aspen1.ready);
+    assert!(aspen1.smoke_passed);
+    assert!(aspen1.config_synced);
+
+    let aspen3 = by_name("aspen3")?;
+    assert!(aspen3.ready);
+    assert!(aspen3.smoke_passed);
+    assert!(aspen3.config_synced);
+
+    assert!(!by_name("host-degraded")?.config_synced);
+    assert!(!by_name("host-draining")?.config_synced);
+    assert!(!by_name("host-errored")?.config_synced);
+    assert!(!by_name("host-unready")?.config_synced);
+    assert!(!by_name("host-smoke-failed")?.config_synced);
+    Ok(())
+}
+
+#[test]
+fn machine_targeted_claims_attribute_to_target_host_and_deduplicate() -> Result<(), String> {
+    let observed_at_ms = 1_796_506_700_000_u64;
+    let claims = json!({
+        "claims": [
+            {
+                "identity": "claim-remote-machine",
+                "scope": {
+                    "target": { "machine": "aspen3" },
+                    "path": { "path": "/var/tmp/redox-llvm-proof-f4152" }
+                },
+                "holder": { "tool": "omp", "host": "britton-desktop", "session": "s-1" },
+                "fence": 4155,
+                "state": "open"
+            },
+            {
+                "identity": "claim-self-dedup",
+                "scope": {
+                    "target": { "machine": "aspen3" },
+                    "path": "whole"
+                },
+                "extra_scopes": [
+                    { "target": { "machine": "aspen3" }, "path": { "path": "system" } },
+                    { "target": { "machine": "aspen1" }, "path": { "path": "system" } }
+                ],
+                "holder": { "tool": "antigravity", "host": "aspen3", "session": "s-2" },
+                "fence": 4156,
+                "state": "open"
+            },
+            {
+                "identity": "claim-repo-plus-extra-machine",
+                "scope": {
+                    "target": { "repository": "onixresearch/kiln" },
+                    "path": { "path": "crates/kiln-web-service" }
+                },
+                "extra_scopes": [
+                    { "target": { "machine": "aspen1" }, "path": { "path": "service" } }
+                ],
+                "holder": { "tool": "codex", "host": "britton-desktop", "session": "s-3" },
+                "fence": 4157,
+                "state": "open"
+            },
+            {
+                "identity": "claim-released-ignored",
+                "scope": {
+                    "target": { "machine": "aspen3" },
+                    "path": "whole"
+                },
+                "holder": { "tool": "omp", "host": "britton-desktop", "session": "s-old" },
+                "fence": 4100,
+                "state": "released"
+            }
+        ]
+    });
+    let machines = json!({
+        "machines": [
+            { "machine": "aspen1", "health": "available", "state": "reporting", "draining": false, "error": null },
+            { "machine": "aspen3", "health": "available", "state": "reporting", "draining": false, "error": null },
+            { "machine": "britton-desktop", "health": "available", "state": "reporting", "draining": false, "error": null }
+        ]
+    });
+
+    let counts = count_active_agents_by_host(Some(&claims), &[]);
+    assert_eq!(counts.get("britton-desktop"), Some(&2));
+    assert_eq!(counts.get("aspen3"), Some(&2));
+    assert_eq!(counts.get("aspen1"), Some(&2));
+    assert_eq!(counts.get("onixresearch/kiln"), None);
+
+    let snap = build_pulse_snapshot(PulseInputs {
+        observed_at_ms,
+        claims_json: Some(&claims),
+        machines_json: Some(&machines),
+        cas_online_by_host: &BTreeMap::new(),
+        local: &LocalHostTelemetry::default(),
+        swarm_news: Vec::new(),
+        deploy_receipts: Vec::new(),
+        lattice_runs: Vec::new(),
+    });
+
+    let aspen3 = snap
+        .hosts
+        .iter()
+        .find(|h| h.host == "aspen3")
+        .ok_or_else(|| "missing aspen3".to_owned())?;
+    assert_eq!(aspen3.active_agents, 2);
+
+    let aspen1 = snap
+        .hosts
+        .iter()
+        .find(|h| h.host == "aspen1")
+        .ok_or_else(|| "missing aspen1".to_owned())?;
+    assert_eq!(aspen1.active_agents, 2);
+
+    let desktop = snap
+        .hosts
+        .iter()
+        .find(|h| h.host == "britton-desktop")
+        .ok_or_else(|| "missing britton-desktop".to_owned())?;
+    assert_eq!(desktop.active_agents, 2);
     Ok(())
 }

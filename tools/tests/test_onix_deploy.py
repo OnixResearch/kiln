@@ -2545,6 +2545,177 @@ class OnixDeployTests(unittest.TestCase):
             self.assertNotIn("RECEIPT ", out.getvalue())
             self.assertFalse(os.path.exists(rb_receipt_dir))
 
+    def test_prev_gen_script_captures_crashlooping_activating_service_in_pre_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "bin"
+            fake_bin.mkdir()
+            fake_readlink = fake_bin / "readlink"
+            fake_readlink.write_text(
+                "#!/bin/sh\n"
+                'printf "/nix/store/prev-gen-nixos-system-britton-desktop\\n"\n',
+                encoding="utf-8",
+            )
+            fake_readlink.chmod(0o755)
+
+            fake_systemctl = fake_bin / "systemctl"
+            fake_systemctl.write_text(
+                "#!/bin/sh\n"
+                'case "$1" in\n'
+                "  --failed)\n"
+                '    printf "old-failed.service loaded failed failed old\\n"\n'
+                "    ;;\n"
+                "  list-units)\n"
+                '    printf "%s\\n" \\\n'
+                '      "celld.service loaded activating auto-restart celld" \\\n'
+                '      "qwen38-p150x2.service loaded activating start start Qwen3.8" \\\n'
+                '      "restarting-pre.service loaded activating start-pre pre" \\\n'
+                '      "exitcode-post.service loaded activating start-post post" \\\n'
+                '      "healthy-first-start.service loaded activating start healthy"\n'
+                "    ;;\n"
+                "  show)\n"
+                '    unit=""\n'
+                '    for arg in "$@"; do unit="$arg"; done\n'
+                '    case "$unit" in\n'
+                "      qwen38-p150x2.service)\n"
+                '        printf "exit-code\\n3\\n"\n'
+                "        ;;\n"
+                "      restarting-pre.service)\n"
+                '        printf "success\\n2\\n"\n'
+                "        ;;\n"
+                "      exitcode-post.service)\n"
+                '        printf "exit-code\\n0\\n"\n'
+                "        ;;\n"
+                "      healthy-first-start.service)\n"
+                '        printf "success\\n0\\n"\n'
+                "        ;;\n"
+                "      *)\n"
+                "        exit 1\n"
+                "        ;;\n"
+                "    esac\n"
+                "    ;;\n"
+                "  *)\n"
+                "    exit 1\n"
+                "    ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_systemctl.chmod(0o755)
+            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+            script = onix_deploy.build_prev_gen_script()
+            res = subprocess.run(
+                ["sh", "-s"],
+                input=script,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            gen, pre_failed = onix_deploy.parse_gen_and_failed_units(res.stdout, "PRE_FAILED:")
+            self.assertEqual(gen, "/nix/store/prev-gen-nixos-system-britton-desktop")
+            self.assertEqual(
+                pre_failed,
+                (
+                    "celld.service",
+                    "exitcode-post.service",
+                    "old-failed.service",
+                    "qwen38-p150x2.service",
+                    "restarting-pre.service",
+                ),
+            )
+            self.assertNotIn("healthy-first-start.service", pre_failed)
+
+    def test_prev_gen_script_excludes_healthy_first_start_and_preserves_critical_unit_safety(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "bin"
+            fake_bin.mkdir()
+            fake_readlink = fake_bin / "readlink"
+            fake_readlink.write_text(
+                "#!/bin/sh\n"
+                'printf "/nix/store/prev-gen-nixos-system-britton-desktop\\n"\n',
+                encoding="utf-8",
+            )
+            fake_readlink.chmod(0o755)
+
+            fake_systemctl = fake_bin / "systemctl"
+            fake_systemctl.write_text(
+                "#!/bin/sh\n"
+                'case "$1" in\n'
+                "  --failed)\n"
+                "    exit 0\n"
+                "    ;;\n"
+                "  list-units)\n"
+                '    printf "%s\\n" "$FAKE_LIST_UNITS"\n'
+                "    ;;\n"
+                "  show)\n"
+                '    printf "%s\\n" "$FAKE_SHOW_OUT"\n'
+                "    ;;\n"
+                "  *)\n"
+                "    exit 1\n"
+                "    ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_systemctl.chmod(0o755)
+            base_env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            script = onix_deploy.build_prev_gen_script()
+
+            # Negative: genuinely healthy first-start activating (start) service with
+            # NRestarts=0 and Result=success is NOT added to PRE_FAILED (in either property order).
+            for show_out in ("success\n0", "0\nsuccess"):
+                res = subprocess.run(
+                    ["sh", "-s"],
+                    input=script,
+                    env={
+                        **base_env,
+                        "FAKE_LIST_UNITS": "fresh-boot.service loaded activating start starting",
+                        "FAKE_SHOW_OUT": show_out,
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                gen, pre_failed = onix_deploy.parse_gen_and_failed_units(
+                    res.stdout, "PRE_FAILED:"
+                )
+                self.assertEqual(gen, "/nix/store/prev-gen-nixos-system-britton-desktop")
+                self.assertEqual(pre_failed, ())
+
+            # Safety invariant: even if a critical kiln-*/mantle-* unit is crash-looping
+            # in activating (start) and captured in PRE_FAILED, evaluate_switch_exit_4 and
+            # build_canary_slo_script STILL never ignore it.
+            res_crit = subprocess.run(
+                ["sh", "-s"],
+                input=script,
+                env={
+                    **base_env,
+                    "FAKE_LIST_UNITS": "kiln-web.service loaded activating start kiln web",
+                    "FAKE_SHOW_OUT": "exit-code\n4",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_crit.returncode, 0, msg=res_crit.stderr)
+            _, crit_pre_failed = onix_deploy.parse_gen_and_failed_units(
+                res_crit.stdout, "PRE_FAILED:"
+            )
+            self.assertEqual(crit_pre_failed, ("kiln-web.service",))
+            ev = onix_deploy.evaluate_switch_exit_4(
+                expected_target="/nix/store/new-gen",
+                active_gen="/nix/store/new-gen",
+                pre_failed=crit_pre_failed,
+                post_failed=("kiln-web.service",),
+            )
+            self.assertFalse(ev.ok)
+            self.assertEqual(ev.kiln_failed, ("kiln-web.service",))
+            slo_script = onix_deploy.build_canary_slo_script(ignore_failed=crit_pre_failed)
+            self.assertNotIn("kiln-web.service", slo_script)
+
 
 if __name__ == "__main__":
     unittest.main()

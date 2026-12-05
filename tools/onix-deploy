@@ -306,8 +306,24 @@ def build_prev_gen_script() -> str:
         "set -eu\n"
         "readlink -f /nix/var/nix/profiles/system\n"
         "systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print \"PRE_FAILED:\" $1}' || true\n"
-        "systemctl list-units --type=service --state=failed,activating --no-legend --plain 2>/dev/null "
+        'ACTIVE_OR_FAILED="$(systemctl list-units --type=service --state=failed,activating --no-legend --plain 2>/dev/null || true)"\n'
+        'if [ -n "$ACTIVE_OR_FAILED" ]; then\n'
+        '  printf "%s\\n" "$ACTIVE_OR_FAILED" '
         "| awk 'NF >= 4 && ($4 == \"failed\" || $4 == \"auto-restart\") {print \"PRE_FAILED:\" $1}' || true\n"
+        '  ACTIVATING_CANDIDATES="$(printf "%s\\n" "$ACTIVE_OR_FAILED" '
+        "| awk 'NF >= 4 && $3 == \"activating\" && $4 != \"failed\" && $4 != \"auto-restart\" {print $1}' || true)\"\n"
+        '  if [ -n "$ACTIVATING_CANDIDATES" ]; then\n'
+        "    while IFS= read -r unit; do\n"
+        '      [ -n "$unit" ] || continue\n'
+        '      if systemctl show -p NRestarts -p Result --value "$unit" 2>/dev/null '
+        "| awk '$0 == \"exit-code\" || ($0 ~ /^[0-9]+$/ && $0 + 0 > 0) {found=1} END {exit !found}'; then\n"
+        '        printf "PRE_FAILED:%s\\n" "$unit"\n'
+        "      fi\n"
+        "    done <<EOF_ACTIVATING\n"
+        "$ACTIVATING_CANDIDATES\n"
+        "EOF_ACTIVATING\n"
+        "  fi\n"
+        "fi\n"
     )
 
 

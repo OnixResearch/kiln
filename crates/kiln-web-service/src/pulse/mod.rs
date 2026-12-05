@@ -33,6 +33,7 @@ const ETC_HOSTNAME_PATH: &str = "/etc/hostname";
 const PROC_ROOT: &str = "/proc";
 const DRM_SYSFS_ROOT: &str = "/sys/class/drm";
 const DEFAULT_DEPLOY_RECEIPT_FALLBACK: &str = "/home/brittonr/.local/state/kiln-deploy/receipts";
+const DEFAULT_LATTICE_BIN_FALLBACK: &str = "/home/brittonr/.local/bin/lattice";
 const DEFAULT_SWARM_NEWS_GROUP: &str = "bots.announce";
 const DEFAULT_SYSTEM_BIN_DIRS: &[&str] = &["/run/current-system/sw/bin", "/usr/bin", "/bin"];
 
@@ -50,6 +51,12 @@ const SWARM_NEWS_TIMEOUT_MS: u64 = 1_500;
 const SWARM_NEWS_POLL_MS: u64 = 10;
 const SWARM_NEWS_TEARDOWN_MS: u64 = 500;
 const SWARM_NEWS_CACHE_TTL_MS: u64 = 15_000;
+const MAX_LATTICE_OUTPUT_BYTES: usize = 512 * 1024;
+const MAX_LATTICE_STDERR_BYTES: usize = 16 * 1024;
+const LATTICE_TIMEOUT_MS: u64 = 1_500;
+const LATTICE_POLL_MS: u64 = 10;
+const LATTICE_TEARDOWN_MS: u64 = 500;
+const LATTICE_CACHE_TTL_MS: u64 = 15_000;
 
 #[derive(Debug, Default)]
 struct SwarmNewsCache {
@@ -58,6 +65,14 @@ struct SwarmNewsCache {
 }
 
 static SWARM_NEWS_CACHE: OnceLock<Mutex<SwarmNewsCache>> = OnceLock::new();
+
+#[derive(Debug, Default)]
+struct LatticeRunsCache {
+    fetched_mono_ms: Option<u64>,
+    items: Vec<core::LatticeRunSummary>,
+}
+
+static LATTICE_RUNS_CACHE: OnceLock<Mutex<LatticeRunsCache>> = OnceLock::new();
 
 /// HTTP handler for `GET /api/cockpit/pulse`.
 pub(crate) fn pulse_response(
@@ -309,10 +324,107 @@ fn resolve_deploy_receipt_dir() -> PathBuf {
 }
 
 fn collect_lattice_runs() -> Vec<core::LatticeRunSummary> {
-    let Some(dir) = resolve_lattice_runs_dir() else {
+    if let Some(dir) = resolve_lattice_runs_dir() {
+        let scanned = scan_lattice_runs_dir(&dir);
+        if !scanned.is_empty() {
+            return scanned;
+        }
+    }
+    collect_lattice_runs_cli_cached()
+}
+
+fn collect_lattice_runs_cli_cached() -> Vec<core::LatticeRunSummary> {
+    if crate::host::env_var("KILN_LATTICE_DISABLE").as_deref() == Some("1") {
+        return Vec::new();
+    }
+    let now_mono = crate::host::mono_ms();
+    let cache = LATTICE_RUNS_CACHE.get_or_init(|| Mutex::new(LatticeRunsCache::default()));
+    if let Ok(guard) = cache.lock()
+        && let Some(fetched_at) = guard.fetched_mono_ms
+        && now_mono.saturating_sub(fetched_at) < LATTICE_CACHE_TTL_MS
+    {
+        return guard.items.clone();
+    }
+    let fresh = fetch_lattice_runs_cli_bounded();
+    if let Ok(mut guard) = cache.lock() {
+        guard.fetched_mono_ms = Some(now_mono);
+        guard.items.clone_from(&fresh);
+    }
+    fresh
+}
+
+fn fetch_lattice_runs_cli_bounded() -> Vec<core::LatticeRunSummary> {
+    let Some(bin) = find_lattice_executable() else {
         return Vec::new();
     };
-    scan_lattice_runs_dir(&dir)
+    run_lattice_runs_list_cli(&bin)
+}
+
+fn find_lattice_executable() -> Option<PathBuf> {
+    if let Some(configured) = crate::host::env_var("KILN_LATTICE_BIN") {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    if let Some(found) = find_executable("lattice") {
+        return Some(found);
+    }
+    if let Some(home) = crate::host::env_var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed).join(".local/bin/lattice");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let fallback = PathBuf::from(DEFAULT_LATTICE_BIN_FALLBACK);
+    if fallback.is_file() {
+        return Some(fallback);
+    }
+    None
+}
+
+fn run_lattice_runs_list_cli(bin: &Path) -> Vec<core::LatticeRunSummary> {
+    let Ok(outcome_policy) = OutcomePolicy::new(vec![0], true, true) else {
+        return Vec::new();
+    };
+    let request = RunRequest {
+        command: CommandSpec {
+            program: bin.to_path_buf(),
+            args: vec![OsString::from("runs"), OsString::from("list")],
+            current_dir: PathBuf::from("/"),
+            environment_mode: EnvironmentMode::Inherit,
+            environment: Vec::new(),
+            input: Input::Null,
+        },
+        limits: ExecutionLimits {
+            timeout_ms: LATTICE_TIMEOUT_MS,
+            stdin_max_bytes: 1,
+            stdout_max_bytes: MAX_LATTICE_OUTPUT_BYTES,
+            stderr_max_bytes: MAX_LATTICE_STDERR_BYTES,
+            poll_interval_ms: LATTICE_POLL_MS,
+            teardown_timeout_ms: LATTICE_TEARDOWN_MS,
+        },
+        termination_scope: TerminationScope::ProcessGroup,
+        outcome_policy,
+    };
+    let Ok(output) = run_bounded(request) else {
+        return Vec::new();
+    };
+    if !matches!(
+        output.disposition,
+        Disposition::Succeeded | Disposition::OutputLimitExceeded(_)
+    ) || output.exit_code != Some(0)
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout.bytes);
+    core::parse_lattice_runs_list_output(&text)
 }
 
 pub(crate) fn scan_lattice_runs_dir(dir: &Path) -> Vec<core::LatticeRunSummary> {

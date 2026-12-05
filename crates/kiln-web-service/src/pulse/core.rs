@@ -3,7 +3,7 @@
 //! All parsing, claim-to-agent projection, host telemetry merging, receipt sorting,
 //! and truncation bounds live here with zero filesystem, network, env, or clock I/O.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Canonical schema tag for `GET /api/cockpit/pulse` and SSE `event: fleet_pulse`.
 pub const FLEET_PULSE_SCHEMA: &str = "kiln.fleet-pulse.v1";
@@ -167,6 +167,7 @@ pub fn build_pulse_snapshot(inputs: PulseInputs<'_>) -> FleetPulseSnapshot {
 
     let hosts = merge_host_summaries(
         inputs.machines_json,
+        inputs.claims_json,
         &active_agents,
         inputs.cas_online_by_host,
         &deploy_receipts,
@@ -346,21 +347,100 @@ fn parse_one_claim(item: &serde_json::Value, observed_at_ms: u64) -> Option<Acti
     })
 }
 
+/// Tally active open claims per host, attributing each open claim to its `holder.host`
+/// AND every machine targeted in `scope.target.machine` or `extra_scopes[*].target.machine`,
+/// deduplicated per `(claim_id, host)`.
+#[must_use]
+pub fn count_active_agents_by_host(
+    claims_json: Option<&serde_json::Value>,
+    active_agents: &[ActiveAgentSummary],
+) -> BTreeMap<String, usize> {
+    let mut claims_by_host: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let claim_rows = claims_json.and_then(|val| {
+        val.get("claims")
+            .and_then(serde_json::Value::as_array)
+            .or_else(|| val.as_array())
+    });
+
+    if let Some(rows) = claim_rows {
+        for item in rows {
+            if !is_claim_open(item) || !item.is_object() {
+                continue;
+            }
+            let Some(claim_id) = item
+                .get("identity")
+                .or_else(|| item.get("claim_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if let Some(holder_host) = item
+                .pointer("/holder/host")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                claims_by_host
+                    .entry(holder_host.to_owned())
+                    .or_default()
+                    .insert(claim_id.to_owned());
+            }
+            if let Some(target_machine) = item
+                .pointer("/scope/target/machine")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                claims_by_host
+                    .entry(target_machine.to_owned())
+                    .or_default()
+                    .insert(claim_id.to_owned());
+            }
+            if let Some(extras) = item.get("extra_scopes").and_then(serde_json::Value::as_array) {
+                for extra in extras {
+                    if let Some(target_machine) = extra
+                        .pointer("/target/machine")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        claims_by_host
+                            .entry(target_machine.to_owned())
+                            .or_default()
+                            .insert(claim_id.to_owned());
+                    }
+                }
+            }
+        }
+    } else {
+        for agent in active_agents {
+            claims_by_host
+                .entry(agent.host.clone())
+                .or_default()
+                .insert(agent.claim_id.clone());
+        }
+    }
+
+    claims_by_host
+        .into_iter()
+        .map(|(host, claim_ids)| (host, claim_ids.len()))
+        .collect()
+}
+
 /// Merge live `/v1/machines`, open claims per host, CAS peer health, deploy receipts,
 /// and local host telemetry into bounded [`HostPulseSummary`] entries.
 #[must_use]
 pub fn merge_host_summaries(
     machines_json: Option<&serde_json::Value>,
+    claims_json: Option<&serde_json::Value>,
     active_agents: &[ActiveAgentSummary],
     cas_online_by_host: &BTreeMap<String, bool>,
     deploy_receipts: &[DeployReceiptSummary],
     local: &LocalHostTelemetry,
 ) -> Vec<HostPulseSummary> {
-    let mut agent_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for agent in active_agents {
-        let count = agent_counts.entry(agent.host.as_str()).or_insert(0);
-        *count = count.saturating_add(1);
-    }
+    let agent_counts = count_active_agents_by_host(claims_json, active_agents);
 
     let mut latest_receipt_by_host: BTreeMap<&str, &DeployReceiptSummary> = BTreeMap::new();
     for receipt in deploy_receipts {
@@ -431,7 +511,7 @@ pub const fn compute_config_synced(ready: bool, smoke_passed: bool) -> bool {
 
 fn build_one_host_summary(
     entry: &serde_json::Value,
-    agent_counts: &BTreeMap<&str, usize>,
+    agent_counts: &BTreeMap<String, usize>,
     cas_online_by_host: &BTreeMap<String, bool>,
     latest_receipt_by_host: &BTreeMap<&str, &DeployReceiptSummary>,
     local: &LocalHostTelemetry,
@@ -455,10 +535,28 @@ fn build_one_host_summary(
         .filter(|s| !s.is_empty())
         .unwrap_or("unknown")
         .to_owned();
-    let ready = !draining
-        && (health.eq_ignore_ascii_case("available")
-            || health.eq_ignore_ascii_case("healthy")
-            || health.eq_ignore_ascii_case("online"));
+    let machine_state = entry
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim);
+    let explicit_ready = entry.get("ready").and_then(serde_json::Value::as_bool);
+    let explicit_smoke_passed = entry
+        .get("smoke_passed")
+        .and_then(serde_json::Value::as_bool);
+    let has_error = match entry.get("error") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(
+            serde_json::Value::Number(_)
+            | serde_json::Value::Array(_)
+            | serde_json::Value::Object(_),
+        ) => true,
+    };
+    let health_available = health.eq_ignore_ascii_case("available")
+        || health.eq_ignore_ascii_case("healthy")
+        || health.eq_ignore_ascii_case("online");
+    let ready = !draining && !has_error && explicit_ready != Some(false) && health_available;
     let sessions = entry
         .get("sessions")
         .and_then(serde_json::Value::as_u64)
@@ -485,18 +583,34 @@ fn build_one_host_summary(
         .pointer("/drift/state")
         .and_then(serde_json::Value::as_str)
         .map(str::trim);
-    let smoke_passed = match latest_receipt {
-        Some(receipt) => receipt.smoke_passed,
-        None => match drift_state {
+    let is_drift_degraded = drift_state.is_some_and(|s| s.eq_ignore_ascii_case("degraded"));
+    let is_healthy_reporting = health_available
+        && machine_state.is_some_and(|s| s.eq_ignore_ascii_case("reporting"))
+        && !draining
+        && !has_error;
+    let smoke_passed = if is_drift_degraded {
+        false
+    } else if let Some(explicit) = explicit_smoke_passed {
+        explicit
+    } else if let Some(receipt) = latest_receipt {
+        receipt.smoke_passed
+    } else if is_healthy_reporting {
+        true
+    } else {
+        match drift_state {
             Some(state) => {
                 state.eq_ignore_ascii_case("synced")
                     || state.eq_ignore_ascii_case("clean")
                     || state.eq_ignore_ascii_case("ok")
             }
             None => ready,
-        },
+        }
     };
-    let config_synced = compute_config_synced(ready, smoke_passed);
+    let config_synced = !is_drift_degraded
+        && !has_error
+        && explicit_ready != Some(false)
+        && explicit_smoke_passed != Some(false)
+        && compute_config_synced(ready, smoke_passed);
 
     let current_system_gen = if is_local {
         local.current_system_gen.clone().or_else(|| {
@@ -840,11 +954,89 @@ pub fn parse_lattice_run_json(bytes: &[u8], fallback_mtime_ms: u64) -> Option<La
     })
 }
 
+/// Parse `lattice runs list` CLI output (`run <id> | <workflow> | <status> | ...`)
+/// into [`LatticeRunSummary`] records sorted descending by numeric `run_id` and capped
+/// at [`MAX_LATTICE_RUNS`]. Malformed lines are skipped fail-closed.
+#[must_use]
+pub fn parse_lattice_runs_list_output(text: &str) -> Vec<LatticeRunSummary> {
+    let mut parsed: Vec<(u64, LatticeRunSummary)> = text
+        .lines()
+        .filter_map(parse_one_lattice_runs_list_line)
+        .collect();
+    parsed.sort_by(|(a_id, a), (b_id, b)| b_id.cmp(a_id).then_with(|| a.workflow.cmp(&b.workflow)));
+    if parsed.len() > MAX_LATTICE_RUNS {
+        parsed.truncate(MAX_LATTICE_RUNS);
+    }
+    parsed.into_iter().map(|(_, run)| run).collect()
+}
+
+fn parse_one_lattice_runs_list_line(line: &str) -> Option<(u64, LatticeRunSummary)> {
+    let mut parts = line.split('|');
+    let id_part = parts.next()?.trim();
+    let workflow = parts.next()?.trim();
+    let status = parts.next()?.trim();
+
+    let id_str = id_part
+        .strip_prefix("run ")
+        .or_else(|| id_part.strip_prefix("RUN "))?
+        .trim();
+    let numeric_id = id_str.parse::<u64>().ok()?;
+    if workflow.is_empty() || status.is_empty() {
+        return None;
+    }
+    let verdict = normalize_lattice_status(status);
+    Some((
+        numeric_id,
+        LatticeRunSummary {
+            run_id: numeric_id.to_string(),
+            workflow: workflow.to_owned(),
+            verdict,
+            nodes_passed: 0,
+            nodes_total: 0,
+            observed_at_ms: 0,
+            duration_ms: None,
+        },
+    ))
+}
+
+fn normalize_lattice_status(status: &str) -> String {
+    if status.eq_ignore_ascii_case("succeeded")
+        || status.eq_ignore_ascii_case("passed")
+        || status.eq_ignore_ascii_case("pass")
+        || status.eq_ignore_ascii_case("ok")
+    {
+        "PASS".to_owned()
+    } else if status.eq_ignore_ascii_case("failed")
+        || status.eq_ignore_ascii_case("fail")
+        || status.eq_ignore_ascii_case("error")
+        || status.eq_ignore_ascii_case("errored")
+    {
+        "FAIL".to_owned()
+    } else {
+        status.to_ascii_uppercase()
+    }
+}
+
+fn parse_numeric_run_id(run_id: &str) -> Option<u64> {
+    let trimmed = run_id.trim();
+    trimmed
+        .strip_prefix("run-")
+        .unwrap_or(trimmed)
+        .parse::<u64>()
+        .ok()
+}
+
 /// Sort Lattice runs newest-first and cap at [`MAX_LATTICE_RUNS`].
 pub fn sort_and_cap_lattice_runs(runs: &mut Vec<LatticeRunSummary>) {
     runs.sort_by(|a, b| {
         b.observed_at_ms
             .cmp(&a.observed_at_ms)
+            .then_with(|| match (parse_numeric_run_id(&b.run_id), parse_numeric_run_id(&a.run_id)) {
+                (Some(b_num), Some(a_num)) => b_num.cmp(&a_num),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => b.run_id.cmp(&a.run_id),
+            })
             .then_with(|| b.run_id.cmp(&a.run_id))
     });
     if runs.len() > MAX_LATTICE_RUNS {
