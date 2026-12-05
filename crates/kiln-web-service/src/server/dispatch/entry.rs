@@ -149,6 +149,15 @@ fn route_api(
     if path == crate::mantle::CANARY_ROUTE {
         return crate::mantle::canary_response(request, context.mantle, context.fleet, principal);
     }
+    if path == crate::mantle::BUILD_ROUTE {
+        return crate::mantle::build_response(request, context.mantle, context.fleet, principal);
+    }
+    if path == crate::mantle::DIFF_ROUTE {
+        return crate::mantle::diff_response(request, context.mantle, principal);
+    }
+    if path == crate::cockpit::EVENTS_ROUTE {
+        return crate::server::bus::sse::cockpit_events_response(request, context, principal);
+    }
     if path == crate::ci_projection::MATRIX_ROUTE {
         return super::api::matrix_response_for_request(request, context, principal);
     }

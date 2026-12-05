@@ -30,6 +30,8 @@ use kiln_provider_api::BuildPort;
 
 pub const STATUS_ROUTE: &str = "/api/mantle/status";
 pub const CANARY_ROUTE: &str = "/api/mantle/canary";
+pub const BUILD_ROUTE: &str = "/api/mantle/build";
+pub const DIFF_ROUTE: &str = "/api/mantle/diff";
 
 const DOCTOR_TIMEOUT_MS: u64 = 15_000;
 const CANARY_TIMEOUT_MS: u64 = 120_000;
@@ -131,6 +133,63 @@ impl MantleService {
             }
         }
         Ok(self.build_snapshot(&cfg, doctor_ok, fleet))
+    }
+
+    /// Execute a Mantle build for one strictly allowlisted project from `mantle-projects.json`,
+    /// serialized behind `canary_exec`, recording the result in the bounded `recent_builds` ring
+    /// buffer and computing a cache-miss diff against the previous receipt.
+    ///
+    /// # Errors
+    /// Returns `(http_status, error_code)` when the project name is invalid (400), not enrolled
+    /// in the allowlist (404), or Mantle / plan execution fails (503).
+    pub(crate) fn run_project_build(
+        &self,
+        project: &str,
+        fleet: Option<&crate::fleet::Client>,
+    ) -> Result<core::MantleStatus, (u16, &'static str)> {
+        let project = core::validate_project_name(project).map_err(|code| (400, code))?;
+        let _exec_guard = self
+            .canary_exec
+            .lock()
+            .map_err(|_| (503, "mantle_build_lock_poisoned"))?;
+        let cfg = HostMantleConfig::from_host_env();
+        let allowlist = load_project_configs(&cfg);
+        let Some(entry) = core::select_allowlisted_project(&allowlist, project) else {
+            return Err((404, "mantle_project_not_enrolled"));
+        };
+        let Some(mantle_bin) = cfg.mantle_bin.as_deref() else {
+            return Err((503, "mantle_unavailable"));
+        };
+        let plan_path = resolve_project_plan_path(entry, &cfg.canary_plan)
+            .ok_or((503, "mantle_project_plan_missing"))?;
+        let observation = execute_canary_build(
+            mantle_bin,
+            cfg.bwrap_bin.as_deref(),
+            &plan_path,
+            Path::new(&cfg.store_dir),
+            Path::new(&cfg.state_dir),
+            Path::new(&cfg.store_prefix),
+        )?;
+        let now_wall = crate::host::wall_ms();
+        let now_mono = crate::host::mono_ms();
+        let doctor_ok = observation.outcome == kiln_core::build::BuildEvaluationOutcome::Success;
+        let plan_label = format!("project:{project}");
+        if let Ok(mut guard) = self.state.lock() {
+            guard.record_observation(&plan_label, &observation, now_wall);
+            if doctor_ok {
+                guard.update_doctor_cache(true, now_mono);
+            }
+        }
+        Ok(self.build_snapshot(&cfg, doctor_ok, fleet))
+    }
+
+    /// Returns the latest computed cache-miss diff between consecutive Mantle builds.
+    #[must_use]
+    pub(crate) fn latest_diff(&self) -> kiln_ui_core::mantle_snapshot::MantleCacheDiffSummary {
+        self.state
+            .lock()
+            .map(|guard| guard.latest_diff())
+            .unwrap_or_default()
     }
 
     fn cached_doctor_ok(&self, now_mono: u64) -> Option<bool> {
@@ -235,6 +294,99 @@ pub(crate) fn canary_response(
         Ok(snapshot) => encode_status_response(&snapshot),
         Err((status, code)) => crate::server::wire::framing::error_response(status, code),
     }
+}
+
+/// HTTP handler for `POST /api/mantle/build` (operator-only, allowlisted projects only).
+pub(crate) fn build_response(
+    request: &crate::server::wire::framing::Request,
+    service: &MantleService,
+    fleet: Option<&crate::fleet::Client>,
+    principal: &crate::access::Principal,
+) -> crate::engine::ApiResponse {
+    if principal.role != crate::engine::Role::Operator {
+        return crate::server::wire::framing::error_response(403, "mantle_build_operator_required");
+    }
+    if request.method != "POST" {
+        return crate::server::wire::framing::error_response(405, "mantle_build_post_only");
+    }
+    let project = match core::parse_build_request_json(&request.body) {
+        Ok(project) => project,
+        Err(code) => return crate::server::wire::framing::error_response(400, code),
+    };
+    match service.run_project_build(&project, fleet) {
+        Ok(snapshot) => encode_status_response(&snapshot),
+        Err((status, code)) => crate::server::wire::framing::error_response(status, code),
+    }
+}
+
+/// HTTP handler for `GET /api/mantle/diff` (returns cache-miss diff between recent Mantle builds).
+pub(crate) fn diff_response(
+    request: &crate::server::wire::framing::Request,
+    service: &MantleService,
+    principal: &crate::access::Principal,
+) -> crate::engine::ApiResponse {
+    if principal.role == crate::engine::Role::Worker {
+        return crate::server::wire::framing::error_response(403, "mantle_diff_forbidden");
+    }
+    if request.method != "GET" || !request.body.is_empty() {
+        return crate::server::wire::framing::error_response(405, "mantle_diff_read_only");
+    }
+    let diff = service.latest_diff();
+    match serde_json::to_vec(&diff) {
+        Ok(body) => crate::engine::ApiResponse {
+            status: 200,
+            content_type: "application/json",
+            body,
+            download_name: None,
+            headers: vec![("Cache-Control", "no-store".to_owned())],
+        },
+        Err(_) => crate::server::wire::framing::error_response(500, "mantle_diff_encode_failed"),
+    }
+}
+
+fn load_project_configs(cfg: &HostMantleConfig) -> Vec<core::MantleProjectConfig> {
+    cfg.projects_file
+        .as_deref()
+        .and_then(|path| read_bounded_file(Path::new(path), core::MAX_CONFIG_FILE_BYTES))
+        .and_then(|bytes| core::parse_project_configs_json(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn is_safe_absolute_file(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        && path.is_file()
+}
+
+fn resolve_project_plan_path(
+    entry: &core::MantleProjectConfig,
+    fallback_canary_plan: &str,
+) -> Option<PathBuf> {
+    if let Some(plan) = entry.plan.as_deref() {
+        let candidate = PathBuf::from(plan);
+        if is_safe_absolute_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(repo_path) = entry.path.as_deref() {
+        let root = Path::new(repo_path);
+        if root.is_absolute()
+            && !root
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            for rel in ["config/mantle-canary.ncl", "mantle.ncl"] {
+                let candidate = root.join(rel);
+                if is_safe_absolute_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let fallback = PathBuf::from(fallback_canary_plan);
+    is_safe_absolute_file(&fallback).then_some(fallback)
 }
 
 fn encode_status_response(snapshot: &core::MantleStatus) -> crate::engine::ApiResponse {

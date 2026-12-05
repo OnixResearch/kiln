@@ -112,3 +112,64 @@ The inventory describes structure and existing checks. It is not visual parity
 evidence, does not port or qualify a route, and grants no CI, review or execution
 authority. The Meteorite bundle and renderer lifecycle (#67) and capture parity
 (#66) remain prerequisites for every cohort.
+
+## Legacy Vanilla-JS Retirement Plan (27,395 Lines)
+
+The frozen legacy console under `crates/kiln-web-service/src/*.js` totals
+**27,395 lines across 21 files**. Deletion proceeds cohort-by-cohort — never in
+a single big-bang cut — once each file's owning surface passes the parity gates
+below.
+
+### File Inventory & Retirement Cohort Mapping
+
+| Legacy File | Lines | Owning Cohort | Replacement Surface |
+| --- | ---: | --- | --- |
+| `web.js` | 6,235 | 1, 4, 6 (Shell + Runs + Admin) | `/cockpit` SSR + Rats/Meteorite shell (`#67`/`#68`) |
+| `cairn.js` | 3,280 | 2 (Delivery & Cairn) | `/cockpit` Cairn board + Meteorite Cohort 2 |
+| `fleet.js` | 3,225 | 2 (Fleet & Workers) | `/cockpit` SSR + `/api/cockpit/events` SSE + Meteorite Cohort 2 |
+| `runbooks.js` | 2,445 | 4 (Runbooks) | Meteorite Cohort 4 |
+| `code-review.js` | 2,281 | 3 (Code Review & Queue) | `/cockpit` Merge Queue + Meteorite Cohort 3 |
+| `source.js` | 1,796 | 4 (System & Source) | Meteorite Cohort 4 |
+| `receipts.js` | 1,593 | 6 (Patchgate Receipts) | `/cockpit` Mantle Provenance & Diff + Meteorite Cohort 6 |
+| `work.js` | 1,311 | 2 (Work & Planning) | `/cockpit` Work/Fairness + Meteorite Cohort 2 |
+| `work-interaction.js` | 880 | 2 (Work & Planning) | Meteorite Cohort 2 |
+| `inventory.js` | 868 | 5 (Inventories) | Meteorite Cohort 5 |
+| `ui.js` | 713 | 1 (Shared Shell) | `kiln-ui-core` + Meteorite Cohort 1 (delete last) |
+| `fleet-capacity.js` | 658 | 2 (Fleet & Workers) | `/cockpit` Machines & Mantle Builder Pool + Meteorite Cohort 2 |
+| `workers.js` | 586 | 5 (Worker Targets) | Meteorite Cohort 5 |
+| `project.js` | 504 | 4 (CI Project) | Meteorite Cohort 4 |
+| `fleet-runtime.js` | 223 | 2 (Fleet & Workers) | `/api/cockpit/events` SSE + Meteorite Cohort 2 |
+| `preview-review.js` | 211 | 3 (Code Review) | Meteorite Cohort 3 |
+| `work-board.js` | 165 | 2 (Work & Planning) | Meteorite Cohort 2 |
+| `icons.js` | 118 | 1 (Shared Shell) | Shared SVG/CSS asset bundle (delete last) |
+| `work-evidence.js` | 114 | 2 (Work & Planning) | Meteorite Cohort 2 |
+| `preview-runtime.js` | 112 | 3 (Code Review) | Meteorite Cohort 3 |
+| `preview-shell.js` | 77 | 3 (Code Review) | Meteorite Cohort 3 |
+| **Total** | **27,395** | **Cohorts 1–6** | **Zero vanilla-JS runtime** |
+
+### Required Parity Gates Before Deleting Each Cohort
+
+1. **Contract & State Parity (`kiln-ui-core`)**: Every DTO, safety tier, and
+   state transition used by the retiring JS module is owned by `kiln-ui-core`
+   (`#![no_std] + alloc`) with deterministic replay and backward-compatible
+   deserialization tests.
+2. **Live Streaming Parity (`/api/cockpit/events`)**: All live updates for the
+   cohort arrive via typed SSE frames (`mantle_status`, `fleet_summary`,
+   `heartbeat`, or multiplexed `/api/events`) with bounded intervals and clean
+   disconnect teardown — zero polling loops in JS.
+3. **Zero-JS SSR Fallback & Strict CSP**: Critical operator controls (dispatch
+   toggle, machine pause/drain, claims, merge train, Mantle canary & allowlisted
+   project builds) work over pure HTML5 `<form>` submissions under
+   `script-src 'none'` at both desktop and mobile (`390x844`) viewports.
+4. **Visual & Interaction Capture Parity (`#66`)**: Screenshot/DOM captures for
+   every state in `console-port-inventory.json` (`loading`, `empty`, `populated`,
+   `error`, `disconnected`, `stale`) pass pixel/token parity against
+   `identity.css` with zero unintended typography, icon, or color drift.
+5. **Test & Bundle Cleanup**: Remove the retired `*.js` file from
+   `crates/kiln-web-service/src/server/wire/bundle/`, `web.html`,
+   `console-port-inventory.json`, and its corresponding `tests/*.test.mjs` only
+   in the same commit that passes `live-console-ui`, `cargo test -p kiln-ui-core`,
+   and `cargo test -p kiln-web-service`.
+6. **Final Shell Decommission**: Delete `ui.js`, `icons.js`, `web.js`, and
+   `web.html` only after Cohorts 1–6 are green and `/` redirects or serves the
+   Rats/Meteorite + SSR Cockpit surface by default.

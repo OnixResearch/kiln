@@ -60,6 +60,8 @@ class MockKilnState:
         strict_fence: bool = False,
         renew_responses: list[object] | None = None,
         renew_hook: object | None = None,
+        slo_status: int = 200,
+        override_scope: str | None = None,
     ) -> None:
         self.conflict_payload = conflict_payload
         self.enable_control_plane = enable_control_plane
@@ -67,6 +69,9 @@ class MockKilnState:
         self.strict_fence = strict_fence
         self.renew_responses: list[object] = list(renew_responses) if renew_responses else []
         self.renew_hook = renew_hook
+        self.slo_status = slo_status
+        self.override_scope = override_scope
+        self.slo_requests: list[str] = []
         self.lock = threading.Lock()
         self.renew_cond = threading.Condition(self.lock)
         self.acquire_requests: list[dict] = []
@@ -101,6 +106,15 @@ class MockKilnServer:
             def log_message(self, format: str, *args: object) -> None:
                 return
 
+            def do_GET(self) -> None:
+                if self.path == "/healthz":
+                    with state.lock:
+                        state.slo_requests.append(self.path)
+                        code = state.slo_status
+                    self._send(code, {"ok": code == 200})
+                    return
+                self._send(404, {"error": f"not found: {self.path}"})
+
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length).decode("utf-8")
@@ -112,6 +126,11 @@ class MockKilnServer:
                         identity = state.identity
                         fence = state.fence
                         expires_ms = state.expires_ms
+                        resp_scope = (
+                            state.override_scope
+                            if state.override_scope is not None
+                            else body["scope"]
+                        )
                     if conflict_payload is not None:
                         self._send(409, conflict_payload)
                         return
@@ -122,7 +141,7 @@ class MockKilnServer:
                             "claim": {
                                 "identity": identity,
                                 "fence": fence,
-                                "scope": body["scope"],
+                                "scope": resp_scope,
                                 "expires_ms": expires_ms,
                             },
                         },
@@ -311,6 +330,9 @@ class FakeRunner:
         rollback_rc: int = 0,
         confirm_guard_rc: int = 0,
         on_build: object | None = None,
+        slo_rc: int = 0,
+        microvm_gate_rc: int = 0,
+        smoke_rc_by_dest: dict[str, int] | None = None,
     ) -> None:
         self.build_rc = build_rc
         self.build_stdout = build_stdout
@@ -324,6 +346,9 @@ class FakeRunner:
         self.rollback_rc = rollback_rc
         self.confirm_guard_rc = confirm_guard_rc
         self.on_build = on_build
+        self.slo_rc = slo_rc
+        self.microvm_gate_rc = microvm_gate_rc
+        self.smoke_rc_by_dest = dict(smoke_rc_by_dest) if smoke_rc_by_dest else {}
         self.calls: list[tuple[list[str], str | None]] = []
 
     def __call__(
@@ -383,12 +408,25 @@ class FakeRunner:
                 return subprocess.CompletedProcess(cmd, self.rollback_rc, stdout="rolled back\n", stderr="")
             if "TARGET=" in script and "switch-to-configuration" in script:
                 return subprocess.CompletedProcess(cmd, self.switch_rc, stdout="switched\n", stderr="")
-            if "systemctl --failed" in script:
+            if "EOF_SLO" in script:
                 return subprocess.CompletedProcess(
                     cmd,
-                    self.smoke_rc,
-                    stdout="ALL CHECKS PASSED\n" if self.smoke_rc == 0 else "",
-                    stderr="" if self.smoke_rc == 0 else "smoke failed\n",
+                    self.slo_rc,
+                    stdout="OK   canary SLO zero new failed/auto-restart units\n"
+                    if self.slo_rc == 0
+                    else "",
+                    stderr=""
+                    if self.slo_rc == 0
+                    else "ERROR: canary SLO check failed (failed/auto-restart units):\nmantle-rust-cache.service auto-restart\n",
+                )
+            if "systemctl --failed" in script:
+                dest = cmd[3] if len(cmd) > 3 else ""
+                eff_smoke_rc = self.smoke_rc_by_dest.get(dest, self.smoke_rc)
+                return subprocess.CompletedProcess(
+                    cmd,
+                    eff_smoke_rc,
+                    stdout="ALL CHECKS PASSED\n" if eff_smoke_rc == 0 else "",
+                    stderr="" if eff_smoke_rc == 0 else "smoke failed\n",
                 )
             if "GUARD_CONFIRM_BIN=" in script:
                 return subprocess.CompletedProcess(
@@ -397,6 +435,13 @@ class FakeRunner:
                     stdout="CONFIRMED kiln-deploy-guard\n" if self.confirm_guard_rc == 0 else "",
                     stderr="" if self.confirm_guard_rc == 0 else "kiln-deploy-guard-confirm failed\n",
                 )
+        if cmd[0] in {"kiln-microvm-gate", "/usr/bin/kiln-microvm-gate"}:
+            return subprocess.CompletedProcess(
+                cmd,
+                self.microvm_gate_rc,
+                stdout="PASS: closure boot gate succeeded\n" if self.microvm_gate_rc == 0 else "",
+                stderr="" if self.microvm_gate_rc == 0 else "FAIL: auto-restart unit\n",
+            )
         raise AssertionError(f"unexpected command in FakeRunner: {cmd!r} input={input_text!r}")
 
 
@@ -1759,6 +1804,358 @@ class OnixDeployTests(unittest.TestCase):
         )
         self.assertFalse(ev_new.ok)
         self.assertEqual(ev_new.new_failed, ("new-broken.service",))
+
+    def test_require_fence_positive_and_negative_cases(self) -> None:
+        # 1. --require-fence with --no-claim rejected (exit 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_temp_git_repo(tmp)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                ["britton-desktop", "--repo", repo, "--require-fence", "--no-claim"],
+                runner=FakeRunner(),
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("--require-fence", err.getvalue())
+
+        # 2. Positive fence + matching scope succeeds
+        state_ok = MockKilnState()
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state_ok) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner()
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--require-fence",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            self.assertEqual(len(state_ok.release_requests), 1)
+
+        # 3. Zero/negative fence rejected before touching live host
+        state_zero = MockKilnState()
+        state_zero.fence = 0
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state_zero) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner()
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--require-fence",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertIn("positive fence", err.getvalue())
+            self.assertEqual([c for c, _ in runner.calls if c[0] == "ssh"], [])
+            self.assertEqual(len(state_zero.release_requests), 1)
+
+        # 4. Scope mismatch rejected before touching live host
+        state_mismatch = MockKilnState(override_scope="aspen3 system")
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state_mismatch) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner()
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--require-fence",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertIn("does not match expected", err.getvalue())
+            self.assertEqual([c for c, _ in runner.calls if c[0] == "ssh"], [])
+
+    def test_microvm_gate_cmd_runs_after_build_and_blocks_live_switch_on_failure(self) -> None:
+        # Happy path: microvm gate runs after nix build and before nix copy / ssh switch
+        state_ok = MockKilnState()
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state_ok) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner(
+                build_stdout="/nix/store/closure-abc-nixos-system-aspen3\n",
+                microvm_gate_rc=0,
+            )
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "aspen3",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--microvm-gate-cmd",
+                    "kiln-microvm-gate --host {host} --closure {closure}",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            non_git = [c for c, _ in runner.calls if c[0] != "git"]
+            self.assertEqual(non_git[0][:2], ["nix", "build"])
+            self.assertEqual(
+                non_git[1],
+                [
+                    "kiln-microvm-gate",
+                    "--host",
+                    "aspen3",
+                    "--closure",
+                    "/nix/store/closure-abc-nixos-system-aspen3",
+                ],
+            )
+            self.assertEqual(non_git[2][:2], ["nix", "copy"])
+            self.assertIn("MICROVM_GATE_PASSED aspen3", out.getvalue())
+
+        # Failure path: microvm gate fails -> no nix copy, no ssh switch, claim released
+        state_fail = MockKilnState()
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state_fail) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner(microvm_gate_rc=3)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "aspen3",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--microvm-gate-cmd",
+                    "kiln-microvm-gate",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 3)
+            self.assertIn("microvm gate failed", err.getvalue())
+            self.assertEqual([c for c, _ in runner.calls if c[:2] == ["nix", "copy"]], [])
+            self.assertEqual([c for c, _ in runner.calls if c[0] == "ssh"], [])
+            self.assertEqual(len(state_fail.release_requests), 1)
+
+    def test_fleet_canary_happy_path_rolls_out_primary_then_secondary_in_lockstep(self) -> None:
+        state = MockKilnState(slo_status=200)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner()
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--fleet-canary",
+                    "--slo-url",
+                    f"{srv.url}/healthz",
+                    "--require-fence",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            # Primary britton-desktop claimed first, then secondary aspen3
+            self.assertEqual(
+                [req["scope"] for req in state.acquire_requests],
+                ["britton-desktop system", "aspen3 system"],
+            )
+            self.assertEqual(len(state.release_requests), 2)
+            self.assertEqual(state.slo_requests, ["/healthz"])
+            self.assertIn("SLO_PASSED britton-desktop", out.getvalue())
+            self.assertIn(
+                "FLEET_CANARY_COMPLETE primary=britton-desktop secondaries=aspen3",
+                out.getvalue(),
+            )
+
+    def test_fleet_canary_slo_url_failure_rolls_back_primary_and_stops_fanout(self) -> None:
+        state = MockKilnState(slo_status=503)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner()
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--fleet-canary",
+                    "--slo-url",
+                    f"{srv.url}/healthz",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertIn("HTTP 503", err.getvalue())
+            # Secondary host aspen3 must NEVER be claimed or touched
+            self.assertEqual(
+                [req["scope"] for req in state.acquire_requests],
+                ["britton-desktop system"],
+            )
+            self.assertEqual(len(state.release_requests), 1)
+            # Primary was rolled back
+            self.assertTrue(
+                any("PREV_GEN=" in (inp or "") for cmd, inp in runner.calls if cmd[0] == "ssh")
+            )
+            self.assertFalse(
+                any("aspen3" in " ".join(cmd) for cmd, _ in runner.calls)
+            )
+
+    def test_fleet_canary_auto_restart_slo_failure_rolls_back_and_stops_fanout(self) -> None:
+        state = MockKilnState(slo_status=200)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner(slo_rc=1)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--fleet-canary",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertIn("canary SLO check failed", err.getvalue())
+            self.assertEqual(
+                [req["scope"] for req in state.acquire_requests],
+                ["britton-desktop system"],
+            )
+            self.assertTrue(
+                any("PREV_GEN=" in (inp or "") for cmd, inp in runner.calls if cmd[0] == "ssh")
+            )
+
+    def test_fleet_canary_secondary_failure_stops_remaining_fanout(self) -> None:
+        state = MockKilnState(slo_status=200)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner(smoke_rc_by_dest={"root@aspen3": 1})
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--fleet-canary",
+                    "--fleet-hosts",
+                    "aspen3,aspen2",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertNotEqual(rc, 0)
+            self.assertIn("halted on secondary host aspen3", err.getvalue())
+            # britton-desktop and aspen3 were attempted; aspen2 was never touched
+            self.assertEqual(
+                [req["scope"] for req in state.acquire_requests],
+                ["britton-desktop system", "aspen3 system"],
+            )
+
+    def test_dry_run_displays_canary_fence_slo_and_microvm_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_temp_git_repo(tmp)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--dry-run",
+                    "--require-fence",
+                    "--microvm-gate-cmd",
+                    "kiln-microvm-gate",
+                    "--fleet-canary",
+                    "--slo-url",
+                    "http://127.0.0.1:8095/healthz",
+                ],
+                runner=FakeRunner(),
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            plan = out.getvalue()
+            self.assertIn("require-fence:", plan)
+            self.assertIn("microvm-gate: kiln-microvm-gate <TARGET>", plan)
+            self.assertIn("canary SLO gate:", plan)
+            self.assertIn("http://127.0.0.1:8095/healthz", plan)
+            self.assertIn("fleet-canary lockstep rollout (only if primary green): aspen3", plan)
 
 
 if __name__ == "__main__":

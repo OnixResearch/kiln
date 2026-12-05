@@ -15,23 +15,7 @@ pub(crate) fn evaluate(checks: Vec<super::Check>) -> super::Report {
 
 /// Render a diagnostic report as human-readable text.
 pub(crate) fn render_text(report: &super::Report) -> String {
-    let mut lines = Vec::with_capacity(report.checks.len() + 2);
-    for check in &report.checks {
-        let tag = match check.severity {
-            super::CheckSeverity::Ok => "ok",
-            super::CheckSeverity::Warning => "warn",
-            super::CheckSeverity::Error => "error",
-        };
-        lines.push(format!("[{tag}] {}: {}", check.name, check.detail));
-    }
-    if !lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines.push(format!(
-        "status: {}",
-        if report.is_ok { "ok" } else { "failed" }
-    ));
-    lines.join("\n")
+    super::core::render_diagnostic_summary(report)
 }
 
 /// Render a diagnostic report as stable pretty JSON.

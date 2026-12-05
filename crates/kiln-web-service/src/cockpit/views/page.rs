@@ -170,8 +170,10 @@ fn render_selected_sections(
             hidden,
         ));
         out.push('\n');
-        out.push_str(&super::mantle::render_mantle_telemetry_card(
+        out.push_str(&super::mantle::render_mantle_telemetry_card_with_controls(
             data.mantle_snapshot,
+            op_cap,
+            hidden,
         ));
         out.push('\n');
     }

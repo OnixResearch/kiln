@@ -12,6 +12,10 @@ mod resume;
 mod suite;
 mod views;
 
+pub use crate::guard::fence_attestation::{
+    ActiveFenceSnapshot, FENCE_HEX_DIGEST_LEN, FenceAttestation, FenceDenialReason, FenceVerdict,
+    FencedActionKind, MAX_FENCE_TARGET_BYTES, derive_attestation_digest, verify_fence_for_action,
+};
 pub use self::ledger::{
     MutationReplayDecision, MutationReplayInput, MutationReplayScopeInput,
     derive_mutation_outcome_digest, derive_mutation_replay_scope, evaluate_mutation_replay,

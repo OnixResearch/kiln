@@ -884,5 +884,18 @@ pub fn finish(hasher: blake3::Hasher) -> ContentId {
         .unwrap_or_else(|_| unreachable!())
 }
 
+/// Hash a domain-separated sequence of `(label, bytes)` fields into a canonical
+/// BLAKE3 [`ContentId`].
+#[must_use]
+pub fn blake3_framed_identity(domain: &str, fields: &[(&str, &[u8])]) -> ContentId {
+    let mut hasher = blake3::Hasher::new();
+    update_field(&mut hasher, "domain", domain.as_bytes());
+    update_usize(&mut hasher, "field_count", fields.len());
+    for (label, value) in fields {
+        update_field(&mut hasher, label, value);
+    }
+    finish(hasher)
+}
+
 #[cfg(test)]
 mod tests;

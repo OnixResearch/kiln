@@ -1,4 +1,4 @@
-# Typed Lattice 12-node parallel DAG for the Kiln + Cockpit + ChaosControl
+# Typed Lattice 15-node parallel DAG for the Kiln + Cockpit + ChaosControl
 # deterministic testing loop.
 #
 # Run with:
@@ -7,7 +7,7 @@
 #
 # Stages:
 #   Node 0  : Compile & Clippy gate + build kiln-chaos-guest + pack deterministic KVM initrd
-#   Nodes 1..7 (parallel fan-out):
+#   Nodes 1..7, 12..14 (parallel fan-out, 10 arms):
 #     1: kiln-ui-core (OSC 7501/7577/7) + kiln-fleet-core unit tests
 #     2: kiln-adapter-herdr + standalone kiln-adapter-rex conformance tests
 #     3: kiln-fleet lib + service integration suite
@@ -15,7 +15,10 @@
 #     5: ChaosControl offline 64-seed campaign + BLAKE3 Evidence IR receipt
 #     6: ChaosControl real KVM VMM exploration (--vcpus 1) + repeatability-gate
 #     7: kiln-cockpit-gui unit tests (including Bombadil 1100-step & mobile 390x844 invariants)
-#   Node 8  : Merge(collect) all 7 parallel verification arms
+#    12: Mantle adapter tests + live Mantle doctor/build/cache/plan
+#    13: Cockpit mobile/desktop visual gate offline self-test (tools/check-cockpit-mobile.py --self-test)
+#    14: onix-deploy guard & unit test suite (tools/tests/test_onix_deploy.py)
+#   Node 8  : Merge(collect) all 10 parallel verification arms
 #   Node 9  : Emit aggregated verdict & PASS.ok sentinel
 #   Node 10 : Condition (TEST_LOOP_VERDICT=PASS vs FAIL)
 #   Node 11 : File capability gate reading PASS.ok from root `kiln_test_loop`
@@ -128,16 +131,22 @@ in
 let mantle_cmd =
   "set -euo pipefail; %{ossl_prefix}; (cargo test --lib -p kiln-adapter-mantle -p onix-kiln-cli && cargo test --lib -p kiln-web-service mantle && python3 -m unittest discover -s tools/tests -p 'test_onix_deploy.py') 2>&1 | tee \"%{out_root}/arm-mantle.log\"; MANTLE_BIN=$(command -v mantle || ls -1 /nix/store/*-mantle-*/bin/mantle 2>/dev/null | tail -n 1); BWRAP_BIN=$(command -v bwrap || ls -1 /nix/store/*-bubblewrap-*/bin/bwrap 2>/dev/null | tail -n 1); test -x \"$MANTLE_BIN\"; test -x \"$BWRAP_BIN\"; MROOT=\"%{out_root}/mantle-live\"; rm -rf \"$MROOT\"; mkdir -p \"$MROOT/store\" \"$MROOT/state\"; cargo build -p onix-kiln-cli --bin kiln >/dev/null; KILN_BIN=\"%{kiln_dir}/target/debug/kiln\"; test -x \"$KILN_BIN\"; PATH=\"$(dirname \"$MANTLE_BIN\"):$(dirname \"$BWRAP_BIN\"):$PATH\" \"$KILN_BIN\" mantle doctor --json --mantle \"$MANTLE_BIN\" --bwrap \"$BWRAP_BIN\" --store \"$MROOT/store\" --state-dir \"$MROOT/state\" > \"$MROOT/doctor.json\"; grep -q '\"ok\": true' \"$MROOT/doctor.json\"; PATH=\"$(dirname \"$MANTLE_BIN\"):$(dirname \"$BWRAP_BIN\"):$PATH\" \"$KILN_BIN\" mantle build --json --mantle \"$MANTLE_BIN\" --bwrap \"$BWRAP_BIN\" --store \"$MROOT/store\" --state-dir \"$MROOT/state\" --plan \"%{kiln_dir}/config/mantle-canary.ncl\" > \"$MROOT/build1.json\"; grep -q '\"outcome\": \"success\"' \"$MROOT/build1.json\"; grep -q '\"cache\": \"miss\"' \"$MROOT/build1.json\"; PATH=\"$(dirname \"$MANTLE_BIN\"):$(dirname \"$BWRAP_BIN\"):$PATH\" \"$KILN_BIN\" mantle build --json --mantle \"$MANTLE_BIN\" --bwrap \"$BWRAP_BIN\" --store \"$MROOT/store\" --state-dir \"$MROOT/state\" --plan \"%{kiln_dir}/config/mantle-canary.ncl\" > \"$MROOT/build2.json\"; grep -q '\"outcome\": \"success\"' \"$MROOT/build2.json\"; grep -q '\"cache\": \"local_hit\"' \"$MROOT/build2.json\"; SNIX_BUILD_BWRAP=\"$BWRAP_BIN\" \"$MANTLE_BIN\" --json --store \"$MROOT/store\" --state-dir \"$MROOT/state\" build --plan \"%{kiln_dir}/config/mantle-canary.ncl\" > \"$MROOT/plan.json\"; grep -q '\"schema\": \"crunch-build-plan-v1\"' \"$MROOT/plan.json\"; echo MANTLE_LIVE=PASS | tee -a \"%{out_root}/arm-mantle.log\""
 in
+let cockpit_mobile_cmd =
+  "set -euo pipefail; python3 tools/check-cockpit-mobile.py --self-test --json | tee \"%{out_root}/arm-cockpit-mobile.log\" && grep -q '\"verdict\": \"PASS\"' \"%{out_root}/arm-cockpit-mobile.log\" && echo COCKPIT_MOBILE_SELFTEST=PASS"
+in
+let onix_deploy_cmd =
+  "set -euo pipefail; python3 -m unittest tools/tests/test_onix_deploy.py 2>&1 | tee \"%{out_root}/arm-onix-deploy.log\" && echo ONIX_DEPLOY_TESTS=PASS"
+in
 let summary_cmd =
-  "set -euo pipefail; test -s \"%{out_root}/initrd-pack.json\"; test -s \"%{out_root}/chaos-offline-evidence.json\"; test -s \"%{out_root}/kvm-explore-summary.json\"; test -s \"%{out_root}/kvm-repeat-receipt.json\"; test -s \"%{out_root}/mantle-live/build2.json\"; printf 'TEST_LOOP_VERDICT=PASS\\narms=8/8\\nchaos_offline=PASS\\nchaos_kvm=PASS\\nmantle=PASS\\n' | tee \"%{out_root}/PASS.ok\""
+  "set -euo pipefail; test -s \"%{out_root}/initrd-pack.json\"; test -s \"%{out_root}/chaos-offline-evidence.json\"; test -s \"%{out_root}/kvm-explore-summary.json\"; test -s \"%{out_root}/kvm-repeat-receipt.json\"; test -s \"%{out_root}/mantle-live/build2.json\"; test -s \"%{out_root}/arm-cockpit-mobile.log\"; test -s \"%{out_root}/arm-onix-deploy.log\"; printf 'TEST_LOOP_VERDICT=PASS\\narms=10/10\\nchaos_offline=PASS\\nchaos_kvm=PASS\\nmantle=PASS\\ncockpit_mobile=PASS\\nonix_deploy=PASS\\n' | tee \"%{out_root}/PASS.ok\""
 in
 (
   {
     meta = {
       name = "kiln-test-loop",
-      description = "Typed 12-node Lattice testing loop chaining Kiln core/adapters/fleet/sim, ChaosControl 64-seed offline campaign, ChaosControl real KVM VMM exploration + repeatability-gate, and Cockpit GUI tests.",
+      description = "Typed 15-node Lattice testing loop chaining Kiln core/adapters/fleet/sim, ChaosControl 64-seed offline campaign, ChaosControl real KVM VMM exploration + repeatability-gate, Cockpit GUI tests, Mantle live checks, Cockpit mobile visual gate self-test, and onix-deploy unit tests.",
       created = "2026-12-04T23:18:00+00:00",
-      modified = "2026-12-04T23:18:00+00:00",
+      modified = "2026-12-05T17:50:00+00:00",
     },
     nodes = [
       { id = 0, label = "Compile, Clippy, Build ChaosControl Guest & Pack KVM Initrd", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -149,7 +158,9 @@ in
       { id = 6, label = "ChaosControl Real KVM VMM Exploration + Repeatability Gate", x = 340, y = 240, input_ports = [{ id = 24, label = "stdin", type_tag = "string" }], output_ports = [{ id = 25, label = "stdout", type_tag = "string" }, { id = 26, label = "stderr", type_tag = "string" }, { id = 27, label = "exit", type_tag = "exitcode" }] },
       { id = 7, label = "Cockpit GUI Suite (253 Tests + Bombadil + Mobile 390px)", x = 340, y = 360, input_ports = [{ id = 28, label = "stdin", type_tag = "string" }], output_ports = [{ id = 29, label = "stdout", type_tag = "string" }, { id = 30, label = "stderr", type_tag = "string" }, { id = 31, label = "exit", type_tag = "exitcode" }] },
       { id = 12, label = "Mantle Adapter Tests + Live Mantle Doctor/Build/Cache/Plan", x = 340, y = 480, input_ports = [{ id = 51, label = "stdin", type_tag = "string" }], output_ports = [{ id = 52, label = "stdout", type_tag = "string" }, { id = 53, label = "stderr", type_tag = "string" }, { id = 54, label = "exit", type_tag = "exitcode" }] },
-      { id = 8, label = "Collect All 8 Verification Arms", x = 700, y = 0, input_ports = [{ id = 32, label = "protocols", type_tag = "any" }, { id = 33, label = "adapters", type_tag = "any" }, { id = 34, label = "fleet", type_tag = "any" }, { id = 35, label = "sim", type_tag = "any" }, { id = 36, label = "chaos_offline", type_tag = "any" }, { id = 37, label = "chaos_kvm", type_tag = "any" }, { id = 38, label = "cockpit", type_tag = "any" }, { id = 55, label = "mantle", type_tag = "any" }], output_ports = [{ id = 39, label = "merged", type_tag = "any" }] },
+      { id = 13, label = "Cockpit Mobile Visual Gate Offline Self-Test", x = 340, y = 600, input_ports = [{ id = 56, label = "stdin", type_tag = "string" }], output_ports = [{ id = 57, label = "stdout", type_tag = "string" }, { id = 58, label = "stderr", type_tag = "string" }, { id = 59, label = "exit", type_tag = "exitcode" }] },
+      { id = 14, label = "Onix Deploy Guard & Unit Tests", x = 340, y = 720, input_ports = [{ id = 60, label = "stdin", type_tag = "string" }], output_ports = [{ id = 61, label = "stdout", type_tag = "string" }, { id = 62, label = "stderr", type_tag = "string" }, { id = 63, label = "exit", type_tag = "exitcode" }] },
+      { id = 8, label = "Collect All 10 Verification Arms", x = 700, y = 0, input_ports = [{ id = 32, label = "protocols", type_tag = "any" }, { id = 33, label = "adapters", type_tag = "any" }, { id = 34, label = "fleet", type_tag = "any" }, { id = 35, label = "sim", type_tag = "any" }, { id = 36, label = "chaos_offline", type_tag = "any" }, { id = 37, label = "chaos_kvm", type_tag = "any" }, { id = 38, label = "cockpit", type_tag = "any" }, { id = 55, label = "mantle", type_tag = "any" }, { id = 64, label = "cockpit_mobile", type_tag = "any" }, { id = 65, label = "onix_deploy", type_tag = "any" }], output_ports = [{ id = 39, label = "merged", type_tag = "any" }] },
       { id = 9, label = "Write Test Loop Verdict & PASS.ok Sentinel", x = 980, y = 0, input_ports = [{ id = 40, label = "stdin", type_tag = "string" }], output_ports = [{ id = 41, label = "stdout", type_tag = "string" }, { id = 42, label = "stderr", type_tag = "string" }, { id = 43, label = "exit", type_tag = "exitcode" }] },
       { id = 10, label = "Gate Test Loop Verdict (PASS vs FAIL)", x = 1260, y = 0, input_ports = [{ id = 44, label = "value", type_tag = "any" }], output_ports = [{ id = 45, label = "pass", type_tag = "any" }, { id = 46, label = "fail", type_tag = "any" }] },
       { id = 11, label = "Verify PASS.ok via Named Capability Root", x = 1540, y = 0, input_ports = [{ id = 47, label = "trigger", type_tag = "any" }], output_ports = [{ id = 48, label = "content", type_tag = "string" }, { id = 49, label = "metadata", type_tag = "json" }, { id = 50, label = "bytes_written", type_tag = "string" }] },
@@ -163,6 +174,8 @@ in
       { source = 1, target = 24 },
       { source = 1, target = 28 },
       { source = 1, target = 51 },
+      { source = 1, target = 56 },
+      { source = 1, target = 60 },
       { source = 5, target = 32 },
       { source = 9, target = 33 },
       { source = 13, target = 34 },
@@ -171,6 +184,8 @@ in
       { source = 25, target = 37 },
       { source = 29, target = 38 },
       { source = 52, target = 55 },
+      { source = 57, target = 64 },
+      { source = 61, target = 65 },
       { source = 39, target = 40 },
       { source = 41, target = 44 },
       { source = 45, target = 47 },
@@ -185,7 +200,9 @@ in
       make_shell 6 kiln_dir chaos_kvm_cmd 300,
       make_shell 7 cockpit_dir cockpit_cmd 300,
       make_shell 12 kiln_dir mantle_cmd 240,
-      make_merge 8 ["protocols", "adapters", "fleet", "sim", "chaos_offline", "chaos_kvm", "cockpit", "mantle"],
+      make_shell 13 kiln_dir cockpit_mobile_cmd 60,
+      make_shell 14 kiln_dir onix_deploy_cmd 120,
+      make_merge 8 ["protocols", "adapters", "fleet", "sim", "chaos_offline", "chaos_kvm", "cockpit", "mantle", "cockpit_mobile", "onix_deploy"],
       make_shell 9 kiln_dir summary_cmd 60,
       make_condition 10,
       make_pass_gate 11,

@@ -76,5 +76,7 @@ pub use crate::engine::{
 };
 pub use crate::geom::{DockLayoutPlan, DockPanelId, DockTile, DockViewportTier, TileRect};
 pub use crate::mantle_snapshot::{
-    MANTLE_STATUS_SCHEMA_V1, MantleBuilderNode, MantleLastBuildSummary, MantleStatusSnapshot,
+    MANTLE_STATUS_SCHEMA_V1, MAX_DIFF_REASONS, MAX_RECENT_BUILDS, MantleBuilderNode,
+    MantleCacheDiffSummary, MantleLastBuildSummary, MantleProvenanceChain,
+    MantleReproducibilityState, MantleStatusSnapshot,
 };

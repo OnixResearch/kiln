@@ -71,6 +71,8 @@ pub fn parse_action(body: &[u8]) -> Result<crate::cockpit::core::types::Action, 
         "cairn_sync_all" => Ok(crate::cockpit::core::types::Action::CairnSyncAll),
         "slurm_launch_cairn_dag" => parse_slurm_dag_action(&fields),
         "egglog_verify" => parse_egglog_action(&fields),
+        "mantle_canary" => Ok(crate::cockpit::core::types::Action::MantleCanary),
+        "mantle_build" => parse_mantle_build_action(&fields),
         _ => Err("unknown_action"),
     }
 }
@@ -202,4 +204,14 @@ fn parse_egglog_action(
         return Err("egglog_payload_too_large");
     }
     Ok(crate::cockpit::core::types::Action::EgglogVerify { payload })
+}
+
+fn parse_mantle_build_action(
+    fields: &std::collections::BTreeMap<String, String>,
+) -> Result<crate::cockpit::core::types::Action, &'static str> {
+    let raw = fields.get("project").map(String::as_str).unwrap_or("");
+    let project = crate::mantle::core::validate_project_name(raw)?;
+    Ok(crate::cockpit::core::types::Action::MantleBuild {
+        project: project.to_owned(),
+    })
 }

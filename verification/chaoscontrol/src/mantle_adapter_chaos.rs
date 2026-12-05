@@ -786,6 +786,7 @@ fn exercise_operator_host_and_ui_snapshot_invariants(
         cache_hits: hits,
         cache_misses: misses,
         last_build: None,
+        ..kiln_ui_core::mantle_snapshot::MantleStatusSnapshot::default()
     };
     let pct_valid = match snap.cache_hit_rate_pct() {
         None => hits == 0 && misses == 0,

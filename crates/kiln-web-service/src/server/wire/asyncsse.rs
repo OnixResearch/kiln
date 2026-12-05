@@ -6,6 +6,7 @@ pub(crate) enum AsyncSseRoute {
     Events,
     FleetEvents,
     FleetWatch,
+    CockpitEvents,
 }
 
 pub(crate) fn classify_async_sse_route(
@@ -18,6 +19,7 @@ pub(crate) fn classify_async_sse_route(
     match http_req.path.as_str() {
         "/api/events" => Some(AsyncSseRoute::Events),
         "/api/fleet/events" => Some(AsyncSseRoute::FleetEvents),
+        crate::cockpit::EVENTS_ROUTE => Some(AsyncSseRoute::CockpitEvents),
         "/api/fleet/watch" => {
             let is_sse_requested = http_req.query.as_deref().is_some_and(|raw| {
                 raw.split('&')
@@ -57,6 +59,7 @@ pub(crate) async fn handle_async_sse_route(
 ) -> kiln_http_shell::async_server::AsyncHttpResponse {
     let request =
         super::asyncnet::convert::shell_request_to_internal(input.http_req, &input.context);
+    let is_cockpit_stream = matches!(input.sse_route, AsyncSseRoute::CockpitEvents);
     let ctx_for_auth = std::sync::Arc::clone(&input.context);
 
     let admitted = match input
@@ -94,14 +97,88 @@ pub(crate) async fn handle_async_sse_route(
         kiln_http_shell::async_server::SseStreamHandle::channel(ASYNC_SSE_STREAM_CHANNEL_CAPACITY);
     let mut tasks = input.sse_tasks.lock().await;
     while tasks.try_join_next().is_some() {}
-    let _abort_handle = tasks.spawn(pump_async_sse_stream(
-        sender,
-        ready,
-        subscription,
-        input.sse_shutdown,
-    ));
+    if is_cockpit_stream {
+        let _abort_handle = tasks.spawn(pump_cockpit_sse_stream(
+            sender,
+            input.context,
+            subscription,
+            input.sse_shutdown,
+        ));
+    } else {
+        let _abort_handle = tasks.spawn(pump_async_sse_stream(
+            sender,
+            ready,
+            subscription,
+            input.sse_shutdown,
+        ));
+    }
 
     kiln_http_shell::async_server::AsyncHttpResponse::SseStream(stream_handle)
+}
+
+async fn pump_cockpit_sse_stream(
+    sender: kiln_http_shell::async_server::SseStreamSender,
+    context: std::sync::Arc<super::state::ServiceContext>,
+    mut subscription: kiln_http_shell::watch_hub::WatchSubscription<String>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let emit_snapshot = |ctx: &super::state::ServiceContext| {
+        let mantle = ctx.mantle.status_snapshot(ctx.fleet.as_ref());
+        let (ci_ver, fleet_ver) = ctx.events.versions_snapshot();
+        crate::server::bus::sse::build_cockpit_event_frames(
+            &mantle,
+            ctx.fleet.is_some(),
+            ci_ver,
+            fleet_ver.as_deref(),
+            crate::host::wall_ms(),
+        )
+    };
+    let initial = emit_snapshot(&context);
+    if sender
+        .send_event(Some("mantle_status"), &initial.mantle_status)
+        .await
+        .is_err()
+        || sender
+            .send_event(Some("fleet_summary"), &initial.fleet_summary)
+            .await
+            .is_err()
+        || sender
+            .send_event(Some("heartbeat"), &initial.heartbeat)
+            .await
+            .is_err()
+    {
+        return;
+    }
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_millis(
+        crate::server::bus::sse::COCKPIT_SSE_HEARTBEAT_INTERVAL_MS,
+    ));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let _first_tick = heartbeat.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_for_sse_shutdown(&mut shutdown) => break,
+            item = subscription.recv() => {
+                match item {
+                    Some(_) => {
+                        let frames = emit_snapshot(&context);
+                        if sender.send_event(Some("mantle_status"), &frames.mantle_status).await.is_err()
+                            || sender.send_event(Some("fleet_summary"), &frames.fleet_summary).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = heartbeat.tick() => {
+                let frames = emit_snapshot(&context);
+                if sender.send_event(Some("heartbeat"), &frames.heartbeat).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 async fn pump_async_sse_stream(
@@ -191,6 +268,7 @@ fn admit_async_sse(
         let code = match sse_route {
             AsyncSseRoute::Events => "events_forbidden",
             AsyncSseRoute::FleetEvents | AsyncSseRoute::FleetWatch => "fleet_read_only",
+            AsyncSseRoute::CockpitEvents => "cockpit_events_forbidden",
         };
         return Err(crate::server::dispatch::bridge::denied(
             request,
@@ -288,5 +366,9 @@ fn build_sse_ready_payload(
                 event_name: "watch",
             })
         }
+        AsyncSseRoute::CockpitEvents => Ok(AsyncSseReady {
+            ready_payload: String::new(),
+            event_name: "mantle_status",
+        }),
     }
 }

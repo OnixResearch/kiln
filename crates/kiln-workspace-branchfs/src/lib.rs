@@ -26,13 +26,22 @@
 pub mod branch;
 pub mod cache;
 pub mod control;
+pub mod fence;
 pub mod policy;
 pub mod storage;
 pub mod vfs;
 
-pub use branch::{BranchConfig, BranchManager};
+pub use branch::{
+    BranchConfig, BranchManager, FencedSandboxCreateRequest, FencedSandboxSummary,
+};
 pub use cache::{BuildCacheConfig, BuildCacheDriver, BuildCacheHandle};
 pub use control::{ControlClient, ControlRequest, ControlResponse, ControlServer};
+pub use fence::{
+    CLAIM_ID_HEX_LEN, ClaimFenceBinding, FencePolicyError, validate_cache_socket_path,
+    validate_claim_identity,
+};
 pub use policy::{OpenMode, PassthroughDecision, PolicyError, WriteScopePolicy};
 pub use storage::{StagedMerge, StorageQuota};
-pub use vfs::{BranchVfs, DirEntry, FileAttr, OpenHandle, PosixError, VfsEntryKind};
+pub use vfs::{
+    BranchVfs, DirEntry, FencedVfsError, FileAttr, OpenHandle, PosixError, VfsEntryKind,
+};

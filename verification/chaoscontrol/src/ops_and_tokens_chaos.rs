@@ -428,25 +428,38 @@ fn run_finalizers_chaos(
         let was_terminal = state.phase.is_terminal();
         let prev_state = state.clone();
 
-        let key = FinalizerKey::ALL
+        let random_key = FinalizerKey::ALL
             .get(entropy.choose(FinalizerKey::ALL.len()))
             .copied()
             .unwrap_or(FinalizerKey::WorktreePruned);
+        let active_key = match &state.phase {
+            AttemptLifecyclePhase::FinalizerStuck { stuck_key, .. } => *stuck_key,
+            AttemptLifecyclePhase::Terminating { .. } => state
+                .pending
+                .iter()
+                .next()
+                .copied()
+                .unwrap_or(random_key),
+            AttemptLifecyclePhase::Running | AttemptLifecyclePhase::Terminal { .. } => random_key,
+        };
 
         let cmd = match entropy.choose(5) {
-            0 => FinalizerCommand::Attach { key },
+            0 => FinalizerCommand::Attach { key: random_key },
             1 => FinalizerCommand::RequestFinish {
                 target: TargetOutcome::Succeeded,
                 now_ms,
             },
-            2 => FinalizerCommand::Complete { key, now_ms },
+            2 => FinalizerCommand::Complete {
+                key: random_key,
+                now_ms,
+            },
             3 => FinalizerCommand::FailAttempt {
-                key,
+                key: active_key,
                 error: "disk busy".to_owned(),
                 now_ms,
             },
             _ => FinalizerCommand::OperatorForceClear {
-                key,
+                key: active_key,
                 operator: "britton".to_owned(),
                 reason: "manual cleanup verified".to_owned(),
                 now_ms,

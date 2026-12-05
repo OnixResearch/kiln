@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub mod claim_authority_chaos;
+pub mod fleet_cas_and_liveness_chaos;
 pub mod mantle_adapter_chaos;
 pub mod ops_and_tokens_chaos;
 pub mod pane_lease_chaos;
@@ -189,6 +190,8 @@ pub struct SeedRunReport {
     pub pass5_digest: String,
     pub mantle_steps: usize,
     pub mantle_digest: String,
+    pub fleet_cas_steps: usize,
+    pub fleet_cas_digest: String,
     pub replay_exact: bool,
 }
 
@@ -251,6 +254,12 @@ pub fn execute_with_entropy(
         );
     let (mantle_digest, mantle_steps) =
         mantle_adapter_chaos::run_mantle_adapter_chaos(entropy, bounded_steps.min(64), oracle);
+    let (fleet_cas_digest, fleet_cas_steps) =
+        fleet_cas_and_liveness_chaos::run_fleet_cas_and_liveness_chaos(
+            entropy,
+            bounded_steps.min(64),
+            oracle,
+        );
 
     SeedRunReport {
         seed,
@@ -274,6 +283,8 @@ pub fn execute_with_entropy(
         pass5_digest,
         mantle_steps,
         mantle_digest,
+        fleet_cas_steps,
+        fleet_cas_digest,
         replay_exact,
     }
 }
@@ -716,6 +727,7 @@ pub fn run_offline_campaign(
         digest_hasher.update(report.ops_tokens_digest.as_bytes());
         digest_hasher.update(report.pass5_digest.as_bytes());
         digest_hasher.update(report.mantle_digest.as_bytes());
+        digest_hasher.update(report.fleet_cas_digest.as_bytes());
     }
 
     let seed_digests_blake3 = format!("b3:{}", digest_hasher.finalize().to_hex());
@@ -759,12 +771,12 @@ mod tests {
         let second = run_offline_campaign(8, 80, 0x4B49_4C4E_0001);
 
         assert_eq!(first, second, "identical seeds must produce byte-identical receipts");
-        assert_eq!(first.verdict, "PASS");
         assert!(
             first.unsatisfied_properties.is_empty(),
             "unsatisfied: {:?}",
             first.unsatisfied_properties
         );
+        assert_eq!(first.verdict, "PASS");
         assert_eq!(first.vcpus, 1);
         assert!(first.canonical_blake3.starts_with("b3:"));
         assert!(first.properties.len() >= 12);

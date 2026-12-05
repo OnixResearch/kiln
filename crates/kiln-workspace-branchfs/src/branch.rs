@@ -12,9 +12,50 @@ use kiln_provider_api::workspace_branch::{
     WorkspaceMountPort,
 };
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
+use serde::{Deserialize, Serialize};
 
+use crate::fence::{ClaimFenceBinding, FencePolicyError};
 use crate::policy::{WriteScopePolicy, join_confined};
 use crate::storage::{StorageQuota, blake3_entry, blake3_tree, entry_mode};
+
+const fn default_allow_internal_symlinks() -> bool {
+    true
+}
+
+/// Request to create a claim-fenced speculative sandbox with optional
+/// pre-warmed `mantle-rust-cache` Unix socket binding.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FencedSandboxCreateRequest {
+    /// Optional explicit branch identifier.
+    pub branch_id: Option<String>,
+    /// Claim fence binding enforced fail-closed on every mutation.
+    pub fence: ClaimFenceBinding,
+    /// Deterministic caller clock in milliseconds since epoch (`now_ms < fence.expires_ms`).
+    pub now_ms: u64,
+    /// Optional extra denied prefixes merged with `.git`, `.pijul`, `.kiln`.
+    #[serde(default)]
+    pub denied_prefixes: Vec<String>,
+    /// Whether confined internal symlinks are permitted inside the sandbox.
+    #[serde(default = "default_allow_internal_symlinks")]
+    pub allow_internal_symlinks: bool,
+    /// Optional per-branch byte quota override.
+    pub quota_bytes: Option<u64>,
+}
+
+/// Summary returned when a claim-fenced sandbox is provisioned.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FencedSandboxSummary {
+    /// Standard branch summary (100% compatible with existing branch APIs).
+    pub branch: BranchSummary,
+    /// Validated 64-hex Kiln claim identity bound to this sandbox.
+    pub claim_id: String,
+    /// Monotonic claim fence epoch bound to this sandbox.
+    pub fence_epoch: u64,
+    /// Exclusive lease expiry timestamp in milliseconds.
+    pub expires_ms: u64,
+    /// Optional validated absolute `mantle-rust-cache` Unix socket path.
+    pub mantle_rust_cache_socket: Option<PathBuf>,
+}
 
 /// Configuration for initializing a [`BranchManager`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -36,6 +77,7 @@ pub struct BranchConfig {
 pub(crate) struct BranchState {
     pub(crate) branch_id: String,
     pub(crate) claim_fence: u64,
+    pub(crate) fence_binding: Option<ClaimFenceBinding>,
     pub(crate) policy: WriteScopePolicy,
     pub(crate) files_dir: PathBuf,
     pub(crate) delta_files: BTreeSet<PathBuf>,
@@ -119,6 +161,7 @@ pub struct BranchManager {
     storage_root: PathBuf,
     base_snapshot_blake3: String,
     default_quota_bytes: Option<u64>,
+    min_active_fence: u64,
     branches: BTreeMap<String, BranchState>,
     next_branch_seq: u64,
 }
@@ -150,9 +193,98 @@ impl BranchManager {
             storage_root,
             base_snapshot_blake3,
             default_quota_bytes: config.default_quota_bytes,
+            min_active_fence: 0,
             branches: BTreeMap::new(),
             next_branch_seq: 0,
         })
+    }
+
+    /// Return the monotonic minimum active claim fence floor enforced by this manager.
+    #[must_use]
+    pub const fn min_active_fence(&self) -> u64 {
+        self.min_active_fence
+    }
+
+    /// Monotonically advance the minimum active claim fence floor.
+    ///
+    /// Any fenced sandbox whose `fence_epoch < min_active_fence` is immediately
+    /// denied before mutating state.
+    pub fn advance_min_active_fence(&mut self, min_fence: u64) {
+        self.min_active_fence = self.min_active_fence.max(min_fence);
+    }
+
+    /// Return the claim-fence binding attached to `branch_id`, if any.
+    #[must_use]
+    pub fn fence_binding(&self, branch_id: &str) -> Option<&ClaimFenceBinding> {
+        self.branches
+            .get(branch_id)
+            .and_then(|state| state.fence_binding.as_ref())
+    }
+
+    /// Provision a claim-fenced speculative sandbox with fail-closed fence
+    /// validation before any host directory or branch state is created.
+    ///
+    /// # Errors
+    /// Returns [`PortFailure::Domain`] carrying the [`FencePolicyError::code`]
+    /// if the claim identity, cache socket, expiry, monotonic fence epoch, or
+    /// write-scope policy is rejected.
+    pub fn create_fenced_sandbox(
+        &mut self,
+        request: FencedSandboxCreateRequest,
+    ) -> PortResult<FencedSandboxSummary> {
+        let policy = self
+            .validate_fenced_sandbox_request(&request)
+            .map_err(fence_error_to_port_failure)?;
+        let branch_id = self.allocate_branch_id(request.branch_id, request.fence.fence_epoch)?;
+        let branch_dir = self.storage_root.join("branches").join(&branch_id);
+        let files_dir = branch_dir.join("files");
+        fs::create_dir_all(&files_dir).map_err(io_failure)?;
+
+        let quota = StorageQuota::new(request.quota_bytes.or(self.default_quota_bytes));
+        let claim_id = request.fence.claim_id.clone();
+        let fence_epoch = request.fence.fence_epoch;
+        let expires_ms = request.fence.expires_ms;
+        let mantle_rust_cache_socket = request.fence.mantle_rust_cache_socket.clone();
+        let state = BranchState {
+            branch_id: branch_id.clone(),
+            claim_fence: fence_epoch,
+            fence_binding: Some(request.fence),
+            policy,
+            files_dir,
+            delta_files: BTreeSet::new(),
+            delta_dirs: BTreeSet::new(),
+            tombstones: BTreeSet::new(),
+            quota,
+            scope_violations: Vec::new(),
+        };
+        let branch = state.summary();
+        self.branches.insert(branch_id, state);
+        Ok(FencedSandboxSummary {
+            branch,
+            claim_id,
+            fence_epoch,
+            expires_ms,
+            mantle_rust_cache_socket,
+        })
+    }
+
+    /// Pure pre-flight validation for a [`FencedSandboxCreateRequest`], returning
+    /// the typed [`FencePolicyError`] before any filesystem or state mutation.
+    ///
+    /// # Errors
+    /// Returns [`FencePolicyError`] on invalid claim identity, bad cache socket
+    /// path, expired fence, superseded fence epoch, or invalid write scope.
+    pub fn validate_fenced_sandbox_request(
+        &self,
+        request: &FencedSandboxCreateRequest,
+    ) -> Result<WriteScopePolicy, FencePolicyError> {
+        request
+            .fence
+            .check_liveness(request.now_ms, self.min_active_fence)?;
+        request.fence.compile_write_scope_policy(
+            request.denied_prefixes.clone(),
+            request.allow_internal_symlinks,
+        )
     }
 
     /// Return the canonical immutable base snapshot path.
@@ -239,6 +371,7 @@ impl WorkspaceMountPort for BranchManager {
         let state = BranchState {
             branch_id: branch_id.clone(),
             claim_fence: request.claim_fence,
+            fence_binding: None,
             policy,
             files_dir,
             delta_files: BTreeSet::new(),
@@ -361,6 +494,14 @@ fn validate_branch_id(id: &str) -> PortResult<()> {
         )));
     }
     Ok(())
+}
+
+fn fence_error_to_port_failure(error: FencePolicyError) -> PortFailure {
+    PortFailure::Domain(Diagnostic::new(
+        error.code(),
+        "branchfs.fence",
+        &error.to_string(),
+    ))
 }
 
 fn io_failure(error: std::io::Error) -> PortFailure {

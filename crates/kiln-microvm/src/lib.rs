@@ -13,6 +13,7 @@ pub mod backend;
 pub mod bridge;
 pub mod confinement;
 pub mod debug_hold;
+pub mod deploy_gate;
 pub mod handoff;
 pub mod host;
 pub mod lattice_worker;

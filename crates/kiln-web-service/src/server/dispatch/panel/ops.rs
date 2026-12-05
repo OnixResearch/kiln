@@ -180,6 +180,12 @@ fn dispatch_delivery_action(
         crate::cockpit::Action::EgglogVerify { payload } => {
             super::handlers::handle_egglog_verify(context, modules, &payload)
         }
+        crate::cockpit::Action::MantleCanary => {
+            super::handlers::handle_mantle_canary(context, modules)
+        }
+        crate::cockpit::Action::MantleBuild { project } => {
+            super::handlers::handle_mantle_build(context, modules, &project)
+        }
         crate::cockpit::Action::DrainMachine { .. }
         | crate::cockpit::Action::PauseMachine { .. }
         | crate::cockpit::Action::FinalizerForceClear { .. }

@@ -11,10 +11,14 @@ use kiln_core::types::{
 use super::core::{
     DEFAULT_STORE_PREFIX, DOCTOR_CACHE_TTL_MS, MANTLE_STATUS_SCHEMA, MAX_BUILDERS,
     MAX_ENROLLED_PROJECTS, MantleBuilderEntry, MantleHostFacts, MantleMetricsState, MantleStatus,
-    build_status_snapshot, parse_builders_json, parse_doctor_ok, parse_projects_json,
-    reconcile_builder_liveness,
+    build_status_snapshot, parse_build_request_json, parse_builders_json, parse_doctor_ok,
+    parse_project_configs_json, parse_projects_json, reconcile_builder_liveness,
+    select_allowlisted_project, validate_project_name,
 };
-use super::{CANARY_ROUTE, MantleService, STATUS_ROUTE, canary_response, status_response};
+use super::{
+    BUILD_ROUTE, CANARY_ROUTE, DIFF_ROUTE, MantleService, STATUS_ROUTE, build_response,
+    canary_response, diff_response, status_response,
+};
 
 fn sample_content_id(seed: u8) -> ContentId {
     let hex = format!("{seed:02x}").repeat(32);
@@ -334,4 +338,184 @@ fn http_handlers_enforce_role_and_method_boundaries() {
         canary_response(&get_canary, &service, None, &operator).status,
         405
     );
+
+    // POST /api/mantle/build enforces role, method, strict JSON + path-traversal rejection, and allowlist
+    let post_build_bad_traversal = crate::server::wire::framing::Request {
+        method: "POST".to_owned(),
+        target: BUILD_ROUTE.to_owned(),
+        headers: BTreeMap::new(),
+        body: br#"{"project":"../etc/passwd"}"#.to_vec(),
+    };
+    assert_eq!(
+        build_response(&post_build_bad_traversal, &service, None, &viewer).status,
+        403
+    );
+    assert_eq!(
+        build_response(&post_build_bad_traversal, &service, None, &operator).status,
+        400
+    );
+
+    let post_build_unknown = crate::server::wire::framing::Request {
+        method: "POST".to_owned(),
+        target: BUILD_ROUTE.to_owned(),
+        headers: BTreeMap::new(),
+        body: br#"{"project":"not-enrolled-project"}"#.to_vec(),
+    };
+    assert_eq!(
+        build_response(&post_build_unknown, &service, None, &operator).status,
+        404
+    );
+
+    let get_build = crate::server::wire::framing::Request {
+        method: "GET".to_owned(),
+        target: BUILD_ROUTE.to_owned(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+    };
+    assert_eq!(
+        build_response(&get_build, &service, None, &operator).status,
+        405
+    );
+
+    // GET /api/mantle/diff enforces role and method and returns clean empty diff initially
+    let get_diff = crate::server::wire::framing::Request {
+        method: "GET".to_owned(),
+        target: DIFF_ROUTE.to_owned(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+    };
+    assert_eq!(diff_response(&get_diff, &service, &worker).status, 403);
+    let diff_res = diff_response(&get_diff, &service, &viewer);
+    assert_eq!(diff_res.status, 200);
+    let diff_parsed: kiln_ui_core::mantle_snapshot::MantleCacheDiffSummary =
+        serde_json::from_slice(&diff_res.body).unwrap_or_else(|_| unreachable!());
+    assert!(diff_parsed.changed_inputs.is_empty());
+    assert!(diff_parsed.summary.contains("No cache-miss diff"));
+
+    let post_diff = crate::server::wire::framing::Request {
+        method: "POST".to_owned(),
+        target: DIFF_ROUTE.to_owned(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+    };
+    assert_eq!(diff_response(&post_diff, &service, &operator).status, 405);
+}
+
+#[test]
+fn recent_builds_ring_diff_reproducibility_and_project_validation() {
+    assert_eq!(validate_project_name("kiln"), Ok("kiln"));
+    assert_eq!(validate_project_name("bounded-exec"), Ok("bounded-exec"));
+    assert!(validate_project_name("").is_err());
+    assert!(validate_project_name("../kiln").is_err());
+    assert!(validate_project_name("kiln/sub").is_err());
+    assert!(validate_project_name(".hidden").is_err());
+    assert!(parse_build_request_json(br#"{"project":"kiln"}"#).is_ok());
+    assert!(parse_build_request_json(br#"{"project":"../escape"}"#).is_err());
+    assert!(parse_build_request_json(br#"{"project":"kiln","extra":1}"#).is_err());
+
+    let configs = parse_project_configs_json(
+        br#"{"schema":"kiln.mantle-projects.v1","projects":[{"name":"kiln","path":"/repo/kiln","plan":"/repo/kiln/config/mantle-canary.ncl"}]}"#,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    assert!(select_allowlisted_project(&configs, "kiln").is_some());
+    assert!(select_allowlisted_project(&configs, "unknown").is_none());
+
+    let mut state = MantleMetricsState::default();
+    for idx in 0..(kiln_ui_core::mantle_snapshot::MAX_RECENT_BUILDS + 4) {
+        let mut obs = sample_observation(
+            BuildEvaluationOutcome::Success,
+            if idx % 2 == 0 {
+                BuildCacheKind::None
+            } else {
+                BuildCacheKind::Local
+            },
+            true,
+        );
+        obs.receipt_identity = Some(sample_content_id(u8::try_from(idx + 1).unwrap_or(1)));
+        state.record_observation(&format!("project:p{idx}"), &obs, 1_700_000_000_000 + idx as u64);
+    }
+    assert_eq!(
+        state.recent_builds.len(),
+        kiln_ui_core::mantle_snapshot::MAX_RECENT_BUILDS
+    );
+    assert_eq!(
+        state.reproducibility,
+        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::SingleHost
+    );
+    assert!(state.provenance.is_some());
+    let diff = state.latest_diff();
+    assert!(!diff.previous_receipt.is_empty());
+    assert!(!diff.current_receipt.is_empty());
+    assert_ne!(diff.previous_receipt, diff.current_receipt);
+    assert!(diff.changed_inputs.iter().any(|r| r.contains("receipt_identity")));
+
+    // Dual-host matched rebuild promotes reproducibility to VerifiedDualHost
+    let mut matched_obs = sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::Local, true);
+    matched_obs.rebuild.push(kiln_core::build::BuildRebuildObservation {
+        output: Alias::new("out").unwrap_or_else(|_| unreachable!()),
+        path: "/mantle/store/out".to_owned(),
+        check: kiln_core::build::RebuildCheck::Matched,
+        retained_path: None,
+        log_identity: sample_content_id(0x99),
+    });
+    state.record_observation("project:kiln", &matched_obs, 1_700_000_999_000);
+    assert_eq!(
+        state.reproducibility,
+        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::VerifiedDualHost
+    );
+
+    // Differing rebuild check flags Equivocation
+    let mut equiv_obs = sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::None, true);
+    equiv_obs.rebuild.push(kiln_core::build::BuildRebuildObservation {
+        output: Alias::new("out").unwrap_or_else(|_| unreachable!()),
+        path: "/mantle/store/out".to_owned(),
+        check: kiln_core::build::RebuildCheck::Differed,
+        retained_path: Some("/mantle/store/out.check".to_owned()),
+        log_identity: sample_content_id(0xaa),
+    });
+    state.record_observation("project:kiln", &equiv_obs, 1_700_001_000_000);
+    assert_eq!(
+        state.reproducibility,
+        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::Equivocation
+    );
+}
+
+#[test]
+fn cockpit_sse_frame_builder_emits_typed_json_frames() {
+    let status = build_status_snapshot(
+        MantleHostFacts {
+            mantle_bin: Some("/run/current-system/sw/bin/mantle".to_owned()),
+            bwrap_bin: None,
+            doctor_ok: true,
+            store_dir: "/var/lib/kiln-mantle/store".to_owned(),
+            state_dir: "/var/lib/kiln-mantle/state".to_owned(),
+            rust_cache_socket: "/run/mantle-rust-cache/daemon.sock".to_owned(),
+            rust_cache_online: true,
+            builder_pool: vec![MantleBuilderEntry {
+                host: "britton-desktop".to_owned(),
+                address: "100.110.43.11".to_owned(),
+                role: "coordinator+builder".to_owned(),
+                online: true,
+            }],
+            enrolled_projects: vec!["kiln".to_owned()],
+        },
+        &MantleMetricsState::default(),
+    );
+    let frames = crate::server::bus::sse::build_cockpit_event_frames(
+        &status,
+        true,
+        7,
+        Some("v42"),
+        1_700_000_123_000,
+    );
+    let mantle_json: serde_json::Value =
+        serde_json::from_str(&frames.mantle_status).unwrap_or_else(|_| unreachable!());
+    assert_eq!(mantle_json.get("schema"), Some(&serde_json::json!(MANTLE_STATUS_SCHEMA)));
+    let fleet_json: serde_json::Value =
+        serde_json::from_str(&frames.fleet_summary).unwrap_or_else(|_| unreachable!());
+    assert_eq!(fleet_json.get("builders_online"), Some(&serde_json::json!(1)));
+    assert_eq!(fleet_json.get("ci_version"), Some(&serde_json::json!(7)));
+    let hb_json: serde_json::Value =
+        serde_json::from_str(&frames.heartbeat).unwrap_or_else(|_| unreachable!());
+    assert_eq!(hb_json.get("mantle_healthy"), Some(&serde_json::json!(true)));
 }

@@ -226,6 +226,7 @@ fn build_extras() -> crate::cockpit::core::model::TelemetryExtras {
             cache_hits: 3,
             cache_misses: 1,
             last_build: None,
+            ..kiln_ui_core::mantle_snapshot::MantleStatusSnapshot::default()
         }),
     }
 }

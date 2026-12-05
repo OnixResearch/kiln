@@ -50,7 +50,9 @@ pub(crate) fn connection(input: ConnectionInput<'_>) -> std::io::Result<()> {
         .split_once('?')
         .map_or(request.target.as_str(), |(path, _)| path);
     if request.method == "GET"
-        && (request_path == "/api/fleet/events" || request_path == "/api/events")
+        && (request_path == "/api/fleet/events"
+            || request_path == "/api/events"
+            || request_path == crate::cockpit::EVENTS_ROUTE)
     {
         return handle_sync_sse(
             &mut stream,
@@ -108,6 +110,13 @@ fn handle_sync_sse(
         };
     if state.request_path == "/api/events" {
         crate::server::bus::sse::events_stream(
+            stream,
+            state.request,
+            state.context,
+            &mut disconnect_check,
+        )
+    } else if state.request_path == crate::cockpit::EVENTS_ROUTE {
+        crate::server::bus::sse::cockpit_events_stream(
             stream,
             state.request,
             state.context,

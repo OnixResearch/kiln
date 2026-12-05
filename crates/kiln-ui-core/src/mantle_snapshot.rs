@@ -7,8 +7,118 @@
 /// Canonical wire schema identifier for `GET /api/mantle/status`.
 pub const MANTLE_STATUS_SCHEMA_V1: &str = "kiln.mantle-status.v1";
 
+/// Maximum recent builds retained in [`MantleStatusSnapshot::recent_builds`].
+pub const MAX_RECENT_BUILDS: usize = 16;
+
+/// Maximum changed-input reasons retained in [`MantleCacheDiffSummary::changed_inputs`].
+pub const MAX_DIFF_REASONS: usize = 16;
+
 /// Whole-percentage scale factor for cache hit-rate computation.
 const PERCENT_SCALE: u128 = 100;
+
+/// Reproducibility verification state for the latest Mantle build.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MantleReproducibilityState {
+    #[default]
+    None,
+    SingleHost,
+    VerifiedDualHost,
+    Equivocation,
+}
+
+impl serde::Serialize for MantleReproducibilityState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MantleReproducibilityState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ReproVisitor;
+        impl serde::de::Visitor<'_> for ReproVisitor {
+            type Value = MantleReproducibilityState;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("one of \"none\", \"single_host\", \"verified_dual_host\", \"equivocation\"")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "none" => Ok(MantleReproducibilityState::None),
+                    "single_host" => Ok(MantleReproducibilityState::SingleHost),
+                    "verified_dual_host" => Ok(MantleReproducibilityState::VerifiedDualHost),
+                    "equivocation" => Ok(MantleReproducibilityState::Equivocation),
+                    other => Err(E::unknown_variant(
+                        other,
+                        &["none", "single_host", "verified_dual_host", "equivocation"],
+                    )),
+                }
+            }
+        }
+        deserializer.deserialize_str(ReproVisitor)
+    }
+}
+
+impl MantleReproducibilityState {
+    /// Canonical snake_case wire label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SingleHost => "single_host",
+            Self::VerifiedDualHost => "verified_dual_host",
+            Self::Equivocation => "equivocation",
+        }
+    }
+
+    /// Parses a wire snake_case label into [`Self`], defaulting unknown labels to [`Self::None`].
+    #[must_use]
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw {
+            "single_host" => Self::SingleHost,
+            "verified_dual_host" => Self::VerifiedDualHost,
+            "equivocation" => Self::Equivocation,
+            _ => Self::None,
+        }
+    }
+}
+
+const fn default_reproducibility() -> MantleReproducibilityState {
+    MantleReproducibilityState::None
+}
+
+/// Bounded cache-miss diff summary comparing two consecutive Mantle build receipts.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MantleCacheDiffSummary {
+    #[serde(default = "crate::defaults::empty_string")]
+    pub previous_receipt: alloc::string::String,
+    #[serde(default = "crate::defaults::empty_string")]
+    pub current_receipt: alloc::string::String,
+    #[serde(default = "crate::defaults::empty_vec")]
+    pub changed_inputs: alloc::vec::Vec<alloc::string::String>,
+    #[serde(default = "crate::defaults::empty_string")]
+    pub summary: alloc::string::String,
+}
+
+impl MantleCacheDiffSummary {
+    /// Truncates `changed_inputs` in place to [`MAX_DIFF_REASONS`].
+    pub fn enforce_bounds(&mut self) {
+        self.changed_inputs.truncate(MAX_DIFF_REASONS);
+    }
+}
+
+/// Cryptographic provenance chain for the latest Mantle build (`commit -> aterm -> nar -> host`).
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MantleProvenanceChain {
+    #[serde(default = "crate::defaults::empty_string")]
+    pub commit_sha: alloc::string::String,
+    #[serde(default = "crate::defaults::empty_string")]
+    pub aterm_hash: alloc::string::String,
+    #[serde(default = "crate::defaults::empty_string")]
+    pub nar_sha256: alloc::string::String,
+    #[serde(default = "crate::defaults::empty_string")]
+    pub host_system_path: alloc::string::String,
+}
 
 /// One builder node in the Mantle builder pool.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -73,9 +183,25 @@ pub struct MantleStatusSnapshot {
     pub cache_misses: u64,
     #[serde(default = "crate::defaults::none")]
     pub last_build: Option<MantleLastBuildSummary>,
+    #[serde(default = "crate::defaults::empty_vec")]
+    pub recent_builds: alloc::vec::Vec<MantleLastBuildSummary>,
+    #[serde(default = "crate::defaults::none")]
+    pub last_cache_diff: Option<MantleCacheDiffSummary>,
+    #[serde(default = "default_reproducibility")]
+    pub reproducibility: MantleReproducibilityState,
+    #[serde(default = "crate::defaults::none")]
+    pub provenance: Option<MantleProvenanceChain>,
 }
 
 impl MantleStatusSnapshot {
+    /// Enforces [`MAX_RECENT_BUILDS`] and [`MAX_DIFF_REASONS`] bounds in place.
+    pub fn enforce_bounds(&mut self) {
+        self.recent_builds.truncate(MAX_RECENT_BUILDS);
+        if let Some(diff) = &mut self.last_cache_diff {
+            diff.enforce_bounds();
+        }
+    }
+
     /// Returns `true` when Mantle is available and `mantle doctor` passes.
     #[must_use]
     pub const fn is_healthy(&self) -> bool {
@@ -173,6 +299,38 @@ fn parse_last_build(val: &crate::doc::JsonValue) -> Option<MantleLastBuildSummar
     })
 }
 
+fn parse_cache_diff(val: &crate::doc::JsonValue) -> Option<MantleCacheDiffSummary> {
+    val.as_object()?;
+    let changed_inputs = val
+        .get("changed_inputs")
+        .and_then(crate::doc::JsonValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(crate::doc::JsonValue::as_str)
+                .take(MAX_DIFF_REASONS)
+                .map(alloc::string::String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(MantleCacheDiffSummary {
+        previous_receipt: str_field(val, "previous_receipt"),
+        current_receipt: str_field(val, "current_receipt"),
+        changed_inputs,
+        summary: str_field(val, "summary"),
+    })
+}
+
+fn parse_provenance(val: &crate::doc::JsonValue) -> Option<MantleProvenanceChain> {
+    val.as_object()?;
+    Some(MantleProvenanceChain {
+        commit_sha: str_field(val, "commit_sha"),
+        aterm_hash: str_field(val, "aterm_hash"),
+        nar_sha256: str_field(val, "nar_sha256"),
+        host_system_path: str_field(val, "host_system_path"),
+    })
+}
+
 /// Parses a `GET /api/mantle/status` JSON payload using the bounded `no_std` JSON parser.
 ///
 /// Returns `None` if `raw` is malformed or not a JSON object.
@@ -197,6 +355,26 @@ pub fn parse_mantle_status_json(raw: &str) -> Option<MantleStatusSnapshot> {
         })
         .unwrap_or_default();
     let last_build = root.get("last_build").and_then(parse_last_build);
+    let recent_builds = root
+        .get("recent_builds")
+        .and_then(crate::doc::JsonValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(parse_last_build)
+                .take(MAX_RECENT_BUILDS)
+                .collect()
+        })
+        .unwrap_or_default();
+    let last_cache_diff = root.get("last_cache_diff").and_then(parse_cache_diff);
+    let reproducibility = root
+        .get("reproducibility")
+        .and_then(crate::doc::JsonValue::as_str)
+        .map_or(
+            MantleReproducibilityState::None,
+            MantleReproducibilityState::from_wire_str,
+        );
+    let provenance = root.get("provenance").and_then(parse_provenance);
     Some(MantleStatusSnapshot {
         schema: str_field(&root, "schema"),
         available: bool_field(&root, "available"),
@@ -212,6 +390,10 @@ pub fn parse_mantle_status_json(raw: &str) -> Option<MantleStatusSnapshot> {
         cache_hits: u64_field(&root, "cache_hits"),
         cache_misses: u64_field(&root, "cache_misses"),
         last_build,
+        recent_builds,
+        last_cache_diff,
+        reproducibility,
+        provenance,
     })
 }
 
@@ -259,6 +441,30 @@ mod tests {
                 nar_sha256: alloc::string::String::from("dc1e7234567890ab"),
                 nar_size: 136,
                 observed_at_ms: 1_700_000_000_000,
+            }),
+            recent_builds: alloc::vec![MantleLastBuildSummary {
+                plan: alloc::string::String::from("config/mantle-canary.ncl"),
+                outcome: alloc::string::String::from("success"),
+                cache: alloc::string::String::from("local_hit"),
+                receipt_identity: alloc::string::String::from("b3:abcdef0123456789"),
+                nar_sha256: alloc::string::String::from("dc1e7234567890ab"),
+                nar_size: 136,
+                observed_at_ms: 1_700_000_000_000,
+            }],
+            last_cache_diff: Some(MantleCacheDiffSummary {
+                previous_receipt: alloc::string::String::from("b3:0000111122223333"),
+                current_receipt: alloc::string::String::from("b3:abcdef0123456789"),
+                changed_inputs: alloc::vec![alloc::string::String::from("receipt_identity changed")],
+                summary: alloc::string::String::from(
+                    "config/mantle-canary.ncl (local_hit) — 1 change(s) vs prior build",
+                ),
+            }),
+            reproducibility: MantleReproducibilityState::VerifiedDualHost,
+            provenance: Some(MantleProvenanceChain {
+                commit_sha: alloc::string::String::from("abcdef123456"),
+                aterm_hash: alloc::string::String::from("b3:1122334455667788"),
+                nar_sha256: alloc::string::String::from("dc1e7234567890ab"),
+                host_system_path: alloc::string::String::from("x86_64-linux"),
             }),
         }
     }
@@ -386,5 +592,95 @@ mod tests {
         );
         assert_eq!(parse_mantle_status_json("{bad"), None);
         assert_eq!(parse_mantle_status_json("[]"), None);
+        // Legacy v1 JSON without the new fields defaults cleanly.
+        assert!(snap.recent_builds.is_empty());
+        assert_eq!(snap.last_cache_diff, None);
+        assert_eq!(snap.reproducibility, MantleReproducibilityState::None);
+        assert_eq!(snap.provenance, None);
+    }
+
+    #[test]
+    fn parse_v2_fields_and_enforce_truncation_bounds() {
+        let mut builds_json = alloc::vec::Vec::new();
+        for idx in 0..(MAX_RECENT_BUILDS + 5) {
+            builds_json.push(alloc::format!(
+                r#"{{"plan":"p{idx}","outcome":"success","cache":"miss","receipt_identity":"b3:{idx}","nar_sha256":"nar{idx}","nar_size":{idx},"observed_at_ms":{idx}}}"#
+            ));
+        }
+        let mut reasons_json = alloc::vec::Vec::new();
+        for idx in 0..(MAX_DIFF_REASONS + 4) {
+            reasons_json.push(alloc::format!(r#""reason-{idx}""#));
+        }
+        let raw = alloc::format!(
+            r#"{{
+                "schema": "kiln.mantle-status.v1",
+                "available": true,
+                "doctor_ok": true,
+                "recent_builds": [{}],
+                "last_cache_diff": {{
+                    "previous_receipt": "b3:prev",
+                    "current_receipt": "b3:curr",
+                    "changed_inputs": [{}],
+                    "summary": "changed"
+                }},
+                "reproducibility": "equivocation",
+                "provenance": {{
+                    "commit_sha": "deadbeef",
+                    "aterm_hash": "b3:aterm",
+                    "nar_sha256": "nar123",
+                    "host_system_path": "x86_64-linux"
+                }}
+            }}"#,
+            builds_json.join(","),
+            reasons_json.join(",")
+        );
+        let parsed = parse_mantle_status_json(&raw);
+        assert!(parsed.is_some());
+        let snap = parsed.unwrap_or_default();
+        assert_eq!(snap.recent_builds.len(), MAX_RECENT_BUILDS);
+        assert_eq!(
+            snap.last_cache_diff
+                .as_ref()
+                .map(|diff| diff.changed_inputs.len()),
+            Some(MAX_DIFF_REASONS)
+        );
+        assert_eq!(snap.reproducibility, MantleReproducibilityState::Equivocation);
+        assert_eq!(
+            snap.provenance.as_ref().map(|p| p.commit_sha.as_str()),
+            Some("deadbeef")
+        );
+
+        // Also test explicit enforce_bounds on manually over-populated structs.
+        let mut oversized = sample_snapshot();
+        for idx in 0..(MAX_RECENT_BUILDS + 3) {
+            oversized.recent_builds.push(MantleLastBuildSummary {
+                plan: alloc::format!("extra-{idx}"),
+                ..MantleLastBuildSummary::default()
+            });
+        }
+        if let Some(diff) = &mut oversized.last_cache_diff {
+            for idx in 0..(MAX_DIFF_REASONS + 3) {
+                diff.changed_inputs.push(alloc::format!("r-{idx}"));
+            }
+        }
+        oversized.enforce_bounds();
+        assert_eq!(oversized.recent_builds.len(), MAX_RECENT_BUILDS);
+        assert_eq!(
+            oversized
+                .last_cache_diff
+                .as_ref()
+                .map(|diff| diff.changed_inputs.len()),
+            Some(MAX_DIFF_REASONS)
+        );
+        assert_eq!(
+            MantleReproducibilityState::from_wire_str(
+                MantleReproducibilityState::VerifiedDualHost.as_str()
+            ),
+            MantleReproducibilityState::VerifiedDualHost
+        );
+        assert_eq!(
+            MantleReproducibilityState::from_wire_str("unknown_state"),
+            MantleReproducibilityState::None
+        );
     }
 }

@@ -245,3 +245,207 @@ fn pump_events_stream<S: std::io::Read + std::io::Write>(
     }
     Ok(())
 }
+
+/// Bounded heartbeat/poll interval for `GET /api/cockpit/events` SSE streams.
+pub(crate) const COCKPIT_SSE_HEARTBEAT_INTERVAL_MS: u64 = 5_000;
+
+/// Serialized typed SSE payloads for one cockpit telemetry snapshot.
+pub(crate) struct CockpitEventFrames {
+    pub(crate) mantle_status: String,
+    pub(crate) fleet_summary: String,
+    pub(crate) heartbeat: String,
+}
+
+/// Builds the typed JSON payloads (`mantle_status`, `fleet_summary`, `heartbeat`) for
+/// `GET /api/cockpit/events`.
+pub(crate) fn build_cockpit_event_frames(
+    mantle: &crate::mantle::core::MantleStatus,
+    fleet_configured: bool,
+    ci_version: u64,
+    fleet_version: Option<&str>,
+    observed_at_ms: u64,
+) -> CockpitEventFrames {
+    let mantle_status = serde_json::to_string(mantle).unwrap_or_else(|_| "{}".to_owned());
+    let builders_online = mantle.builder_pool.iter().filter(|b| b.online).count();
+    let fleet_summary = serde_json::json!({
+        "schema": "kiln.cockpit-fleet-summary.v1",
+        "fleet_configured": fleet_configured,
+        "ci_version": ci_version,
+        "fleet_version": fleet_version,
+        "builders_online": builders_online,
+        "builders_total": mantle.builder_pool.len(),
+        "enrolled_projects": mantle.enrolled_projects.len(),
+        "observed_at_ms": observed_at_ms,
+    })
+    .to_string();
+    let heartbeat = serde_json::json!({
+        "schema": "kiln.cockpit-heartbeat.v1",
+        "observed_at_ms": observed_at_ms,
+        "mantle_healthy": mantle.available && mantle.doctor_ok,
+    })
+    .to_string();
+    CockpitEventFrames {
+        mantle_status,
+        fleet_summary,
+        heartbeat,
+    }
+}
+
+/// One-shot / direct-dispatch handler for `GET /api/cockpit/events`.
+pub(crate) fn cockpit_events_response(
+    request: &crate::server::wire::framing::Request,
+    context: &crate::server::boot::runtime::Context<'_>,
+    principal: &crate::access::Principal,
+) -> crate::engine::ApiResponse {
+    if principal.role == crate::engine::Role::Worker {
+        return crate::server::dispatch::bridge::denied(
+            request,
+            context,
+            Some(principal),
+            403,
+            "cockpit_events_forbidden",
+        );
+    }
+    if request.method != "GET" || !request.body.is_empty() {
+        return crate::server::wire::framing::error_response(405, "cockpit_events_get_only");
+    }
+    let mantle = context.mantle.status_snapshot(context.fleet);
+    let (ci_version, fleet_version) = context
+        .events
+        .map_or((0, None), super::fanout::EventHub::versions_snapshot);
+    let frames = build_cockpit_event_frames(
+        &mantle,
+        context.fleet.is_some(),
+        ci_version,
+        fleet_version.as_deref(),
+        crate::host::wall_ms(),
+    );
+    let mut body = Vec::new();
+    let _ = write_frame(&mut body, "mantle_status", frames.mantle_status.as_bytes());
+    let _ = write_frame(&mut body, "fleet_summary", frames.fleet_summary.as_bytes());
+    let _ = write_frame(&mut body, "heartbeat", frames.heartbeat.as_bytes());
+    crate::engine::ApiResponse {
+        status: 200,
+        content_type: "text/event-stream; charset=utf-8",
+        body,
+        download_name: None,
+        headers: vec![("Cache-Control", "no-store".to_owned())],
+    }
+}
+
+/// Live synchronous TLS SSE stream handler for `GET /api/cockpit/events`.
+pub(crate) fn cockpit_events_stream<S: std::io::Read + std::io::Write>(
+    stream: &mut S,
+    request: &crate::server::wire::framing::Request,
+    context: &crate::server::boot::runtime::Context<'_>,
+    is_disconnected: &mut dyn FnMut(&mut S) -> bool,
+) -> std::io::Result<()> {
+    let principal = match crate::server::wire::syncio::authenticate_http(request, context) {
+        Ok(Some(principal)) => principal,
+        Ok(None) => {
+            return crate::server::wire::framing::write_response(
+                stream,
+                crate::server::wire::framing::error_response(401, "unauthorized"),
+            );
+        }
+        Err(response) => return crate::server::wire::framing::write_response(stream, response),
+    };
+    if principal.role == crate::engine::Role::Worker {
+        return crate::server::wire::framing::write_response(
+            stream,
+            crate::server::dispatch::bridge::denied(
+                request,
+                context,
+                Some(&principal),
+                403,
+                "cockpit_events_forbidden",
+            ),
+        );
+    }
+    if let Err((status, code)) = crate::server::dispatch::bridge::api_admission(
+        request,
+        &context.profile.origin,
+        Some(&principal),
+    ) {
+        return crate::server::wire::framing::write_response(
+            stream,
+            crate::server::dispatch::bridge::denied(
+                request,
+                context,
+                Some(&principal),
+                status,
+                code,
+            ),
+        );
+    }
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n{}\r\n",
+        crate::server::boot::runtime::SECURITY_HEADERS
+    )?;
+    let initial_mantle = context.mantle.status_snapshot(context.fleet);
+    let (ci_version, fleet_version) = context
+        .events
+        .map_or((0, None), super::fanout::EventHub::versions_snapshot);
+    let initial_frames = build_cockpit_event_frames(
+        &initial_mantle,
+        context.fleet.is_some(),
+        ci_version,
+        fleet_version.as_deref(),
+        crate::host::wall_ms(),
+    );
+    write_frame(
+        stream,
+        "mantle_status",
+        initial_frames.mantle_status.as_bytes(),
+    )?;
+    write_frame(
+        stream,
+        "fleet_summary",
+        initial_frames.fleet_summary.as_bytes(),
+    )?;
+    write_frame(stream, "heartbeat", initial_frames.heartbeat.as_bytes())?;
+    stream.flush()?;
+
+    let mut last_mantle_payload = initial_frames.mantle_status;
+    let deadline_ms = crate::host::mono_ms()
+        .checked_add(super::model::SSE_STREAM_LIFETIME_MS)
+        .ok_or_else(|| std::io::Error::other("stream deadline invalid"))?;
+    let mut last_tick_ms = crate::host::mono_ms();
+    while crate::host::mono_ms() < deadline_ms
+        && !context.stop.load(std::sync::atomic::Ordering::Acquire)
+    {
+        if is_disconnected(stream) {
+            break;
+        }
+        std::thread::sleep(super::model::SSE_DISCONNECT_POLL_INTERVAL);
+        if crate::host::mono_ms().saturating_sub(last_tick_ms) < COCKPIT_SSE_HEARTBEAT_INTERVAL_MS {
+            continue;
+        }
+        last_tick_ms = crate::host::mono_ms();
+        let mantle = context.mantle.status_snapshot(context.fleet);
+        let (ci_ver, fleet_ver) = context
+            .events
+            .map_or((0, None), super::fanout::EventHub::versions_snapshot);
+        let frames = build_cockpit_event_frames(
+            &mantle,
+            context.fleet.is_some(),
+            ci_ver,
+            fleet_ver.as_deref(),
+            crate::host::wall_ms(),
+        );
+        if frames.mantle_status != last_mantle_payload {
+            if write_frame(stream, "mantle_status", frames.mantle_status.as_bytes()).is_err() {
+                break;
+            }
+            last_mantle_payload = frames.mantle_status;
+        }
+        if write_frame(stream, "fleet_summary", frames.fleet_summary.as_bytes()).is_err()
+            || write_frame(stream, "heartbeat", frames.heartbeat.as_bytes()).is_err()
+            || stream.flush().is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
+}

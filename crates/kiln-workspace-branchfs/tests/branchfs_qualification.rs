@@ -14,14 +14,16 @@
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use kiln_provider_api::workspace_branch::{
     BranchCreateRequest, WorkspaceMountPort, WriteScopePolicySpec,
 };
 use kiln_workspace_branchfs::{
-    BranchConfig, BranchManager, BranchVfs, BuildCacheConfig, BuildCacheDriver, ControlClient,
-    ControlRequest, ControlResponse, ControlServer, OpenMode, PosixError, StagedMerge,
+    BranchConfig, BranchManager, BranchVfs, BuildCacheConfig, BuildCacheDriver, ClaimFenceBinding,
+    ControlClient, ControlRequest, ControlResponse, ControlServer, FencePolicyError,
+    FencedSandboxCreateRequest, FencedVfsError, OpenMode, PosixError, StagedMerge,
 };
 use tempfile::tempdir;
 
@@ -579,4 +581,162 @@ fn quota_enospc_fsync_hardlink_unlink_rmdir_and_build_cache_work() {
         Some("CARGO_TARGET_DIR")
     );
     handle.cleanup().unwrap_or_else(|_| unreachable!());
+}
+
+fn sample_claim_id() -> String {
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn fenced_sandbox_uds_and_vfs_fail_closed_on_expiry_supersession_scope_and_socket() {
+    let base = make_base_repo();
+    let storage = tempdir().unwrap_or_else(|_| unreachable!());
+    let ctl_dir = tempdir().unwrap_or_else(|_| unreachable!());
+    let socket_path = ctl_dir.path().join("fenced-ctl.sock");
+    let cache_socket = PathBuf::from("/run/mantle/prewarmed-rust-cache.sock");
+
+    let manager = BranchManager::new(BranchConfig {
+        base_root: base.path().to_path_buf(),
+        storage_root: storage.path().to_path_buf(),
+        base_snapshot_blake3: None,
+        default_quota_bytes: None,
+    })
+    .unwrap_or_else(|_| unreachable!());
+    let vfs = BranchVfs::new(manager);
+    let mut server = ControlServer::bind(socket_path.clone(), vfs.shared_manager())
+        .unwrap_or_else(|_| unreachable!());
+    let mut client = ControlClient::new(socket_path);
+
+    // 1. Bad mantle_rust_cache_socket (relative and `..`) rejected before creating branch.
+    for bad_socket in ["relative/cache.sock", "/run/mantle/../etc/passwd"] {
+        let Err(err) = client.create_fenced_sandbox(FencedSandboxCreateRequest {
+            branch_id: Some("bad-sock".to_string()),
+            fence: ClaimFenceBinding {
+                claim_id: sample_claim_id(),
+                fence_epoch: 10,
+                expires_ms: 5_000,
+                allowed_scopes: vec!["crates/alpha".to_string()],
+                mantle_rust_cache_socket: Some(PathBuf::from(bad_socket)),
+            },
+            now_ms: 1_000,
+            denied_prefixes: Vec::new(),
+            allow_internal_symlinks: true,
+            quota_bytes: None,
+        }) else {
+            unreachable!("bad cache socket must be rejected");
+        };
+        assert!(format!("{err:?}").contains("branchfs_cache_socket_traversal"));
+        assert!(!storage.path().join("branches/bad-sock").exists());
+    }
+
+    // 2. Invalid claim identity rejected before creating branch.
+    let Err(err) = client.create_fenced_sandbox(FencedSandboxCreateRequest {
+        branch_id: Some("bad-claim".to_string()),
+        fence: ClaimFenceBinding {
+            claim_id: "not-64-hex".to_string(),
+            fence_epoch: 10,
+            expires_ms: 5_000,
+            allowed_scopes: vec!["crates/alpha".to_string()],
+            mantle_rust_cache_socket: None,
+        },
+        now_ms: 1_000,
+        denied_prefixes: Vec::new(),
+        allow_internal_symlinks: true,
+        quota_bytes: None,
+    }) else {
+        unreachable!("invalid claim id must be rejected");
+    };
+    assert!(format!("{err:?}").contains("branchfs_invalid_claim_identity"));
+    assert!(!storage.path().join("branches/bad-claim").exists());
+
+    // 3. Valid CreateFencedSandbox wires fence + pre-warmed mantle-rust-cache socket.
+    let sandbox = client
+        .create_fenced_sandbox(FencedSandboxCreateRequest {
+            branch_id: Some("fenced-alpha".to_string()),
+            fence: ClaimFenceBinding::new(
+                sample_claim_id(),
+                10,
+                5_000,
+                vec!["crates/alpha".to_string()],
+                Some(cache_socket.clone()),
+            )
+            .unwrap_or_else(|_| unreachable!()),
+            now_ms: 1_000,
+            denied_prefixes: Vec::new(),
+            allow_internal_symlinks: true,
+            quota_bytes: None,
+        })
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(sandbox.branch.branch_id, "fenced-alpha");
+    assert_eq!(sandbox.claim_id, sample_claim_id());
+    assert_eq!(sandbox.fence_epoch, 10);
+    assert_eq!(sandbox.expires_ms, 5_000);
+    assert_eq!(sandbox.mantle_rust_cache_socket, Some(cache_socket));
+
+    // 4. Valid in-scope fenced write succeeds while unexpired and current.
+    vfs.fenced_write_full(
+        "fenced-alpha",
+        "crates/alpha/src/lib.rs",
+        b"pub fn a() -> u32 { 777 }\n",
+        4_999,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        vfs.read("fenced-alpha", "crates/alpha/src/lib.rs"),
+        Ok(b"pub fn a() -> u32 { 777 }\n".to_vec())
+    );
+
+    // 5. Out-of-scope write and symlink escape are rejected BEFORE mutating state.
+    assert!(matches!(
+        vfs.fenced_write_full("fenced-alpha", "crates/beta/src/lib.rs", b"evil", 2_000),
+        Err(FencedVfsError::Fence(FencePolicyError::ScopeDenied { .. }))
+    ));
+    assert!(matches!(
+        vfs.fenced_symlink("fenced-alpha", "crates/alpha/esc", "../../../etc/passwd", 2_000),
+        Err(FencedVfsError::Fence(FencePolicyError::ScopeDenied { .. }))
+    ));
+    assert_eq!(
+        vfs.read("fenced-alpha", "crates/beta/src/lib.rs"),
+        Ok(b"pub fn b() -> u32 { 2 }\n".to_vec())
+    );
+
+    // 6. Expired fence (now_ms >= expires_ms) is rejected BEFORE mutating state.
+    assert!(matches!(
+        vfs.fenced_write_full("fenced-alpha", "crates/alpha/src/lib.rs", b"expired!", 5_000),
+        Err(FencedVfsError::Fence(FencePolicyError::FenceExpired {
+            now_ms: 5_000,
+            expires_ms: 5_000,
+            ..
+        }))
+    ));
+    assert_eq!(
+        vfs.read("fenced-alpha", "crates/alpha/src/lib.rs"),
+        Ok(b"pub fn a() -> u32 { 777 }\n".to_vec())
+    );
+
+    // 7. Superseded fence (fence_epoch < min_active_fence) is rejected BEFORE mutating state.
+    vfs.shared_manager()
+        .lock()
+        .unwrap_or_else(|_| unreachable!())
+        .advance_min_active_fence(11);
+    assert!(matches!(
+        vfs.fenced_write_full("fenced-alpha", "crates/alpha/src/lib.rs", b"stale!", 2_000),
+        Err(FencedVfsError::Fence(FencePolicyError::FenceSuperseded {
+            fence_epoch: 10,
+            min_active_fence: 11,
+            ..
+        }))
+    ));
+    // Legacy POSIX write on the superseded fenced sandbox also fails closed with EACCES.
+    assert_eq!(
+        vfs.write_full("fenced-alpha", "crates/alpha/src/lib.rs", b"stale2!"),
+        Err(PosixError::PermissionDenied)
+    );
+    assert_eq!(
+        vfs.read("fenced-alpha", "crates/alpha/src/lib.rs"),
+        Ok(b"pub fn a() -> u32 { 777 }\n".to_vec())
+    );
+
+    server.stop();
 }

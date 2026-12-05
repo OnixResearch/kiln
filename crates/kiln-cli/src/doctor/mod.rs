@@ -5,6 +5,7 @@
 //! reads, profile loading, and tool lookups stay in the imperative shell.
 
 mod config;
+pub(crate) mod core;
 mod fleet;
 mod inspect;
 mod report;
@@ -152,6 +153,16 @@ pub(crate) fn run(
     if let Some(url) = fleet_url.as_deref() {
         checks.extend(fleet::check_live(url));
     }
+    let factory_facts = probe_factory_host(context, fleet_url.as_deref());
+    let factory_policy = if fleet_url.is_some() {
+        core::FactoryProbePolicy::Strict
+    } else {
+        core::FactoryProbePolicy::Advisory
+    };
+    checks.extend(core::evaluate_factory_probes(
+        &factory_facts,
+        factory_policy,
+    ));
     checks.extend(report::check_tool_availability(context));
 
     let evaluated = report::evaluate(checks);
@@ -168,9 +179,76 @@ pub(crate) fn run(
     };
     println!("{rendered}");
 
-    if evaluated.is_ok {
-        EXIT_OK
-    } else {
-        EXIT_FAILURE
+    core::exit_code_for(&evaluated)
+}
+
+/// Thin imperative probe collecting local Factory host facts for [`core::evaluate_factory_probes`].
+fn probe_factory_host(
+    context: &crate::runtime::ProcessContext,
+    fleet_url: Option<&str>,
+) -> core::FactoryProbeFacts {
+    let mantle_binary = context.find_executable_on_path("mantle");
+    let mantle_store_prefix = context
+        .mantle_store
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from(core::DEFAULT_MANTLE_STORE_PREFIX));
+    let mantle_store_exists = mantle_store_prefix.is_dir();
+    let mantle_store_writable = mantle_store_exists
+        && std::fs::metadata(&mantle_store_prefix)
+            .is_ok_and(|meta| !meta.permissions().readonly());
+
+    let mantle_rust_cache_socket = core::MANTLE_RUST_CACHE_SOCKET_CANDIDATES
+        .iter()
+        .map(std::path::PathBuf::from)
+        .find(|path| path.exists());
+
+    let kiln_fleet_binary = find_tool(context, "kiln-fleet");
+    let branchfs_binary = core::BRANCHFS_BINARY_CANDIDATES
+        .iter()
+        .find_map(|name| find_tool(context, name));
+    let fuse_device_present = std::path::Path::new(core::FUSE_DEVICE_PATH).exists();
+
+    let kiln_fleet_reachable = fleet_url.map(|url| {
+        let client = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(2))
+            .timeout_read(std::time::Duration::from_secs(2))
+            .build();
+        let health_url = format!("{url}/v1/snapshot");
+        match client.get(&health_url).call() {
+            Ok(resp) => Ok(format!("HTTP {} at {health_url}", resp.status())),
+            Err(err) => Err(err.to_string()),
+        }
+    });
+
+    core::FactoryProbeFacts {
+        mantle_binary,
+        mantle_store_prefix,
+        mantle_store_exists,
+        mantle_store_writable,
+        mantle_rust_cache_socket,
+        mantle_rust_cache_service_active: None,
+        kiln_fleet_binary,
+        kiln_fleet_url: fleet_url.map(str::to_owned),
+        kiln_fleet_reachable,
+        branchfs_binary,
+        fuse_device_present,
     }
+}
+
+fn find_tool(
+    context: &crate::runtime::ProcessContext,
+    binary_name: &str,
+) -> Option<std::path::PathBuf> {
+    for candidate in
+        crate::dispatch::resolve_sibling_candidates(context.current_exe.as_deref(), binary_name)
+    {
+        if candidate.components().count() > 1 {
+            if crate::runtime::is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        } else if let Some(found) = context.find_executable_on_path(binary_name) {
+            return Some(found);
+        }
+    }
+    None
 }

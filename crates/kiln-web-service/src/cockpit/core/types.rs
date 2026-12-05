@@ -47,6 +47,10 @@ pub enum Action {
     EgglogVerify {
         payload: String,
     },
+    MantleCanary,
+    MantleBuild {
+        project: String,
+    },
 }
 
 /// Live fleet & cockpit telemetry bundle passed into [`crate::cockpit::render_html_full`].

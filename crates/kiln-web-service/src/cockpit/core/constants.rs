@@ -6,6 +6,8 @@ pub const CSS_ROUTE: &str = "/cockpit.css";
 pub const ACTION_ROUTE: &str = "/cockpit/action";
 /// Authenticated `kiln-ui-core` safety evaluator endpoint.
 pub const EVALUATE_ROUTE: &str = "/api/cockpit/evaluate";
+/// Authenticated real-time SSE stream pushing `mantle_status`, `fleet_summary`, and `heartbeat` frames.
+pub const EVENTS_ROUTE: &str = "/api/cockpit/events";
 /// Strict Content-Security-Policy for `/cockpit`: zero scripts, same-origin
 /// stylesheets (`/identity.css`, `/cockpit.css`), and same-origin HTML5 form
 /// submission (`POST /cockpit/action`).

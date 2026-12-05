@@ -250,3 +250,38 @@ pub(crate) fn handle_egglog_verify(
         },
     )
 }
+
+pub(crate) fn handle_mantle_canary(
+    context: &crate::server::boot::runtime::Context<'_>,
+    modules: &crate::cockpit::CockpitModules,
+) -> crate::engine::ApiResponse {
+    let notice = match context.mantle.run_canary(context.fleet) {
+        Ok(status) => match status.last_build {
+            Some(build) => format!(
+                "Mantle canary {}: {} ({})",
+                build.outcome, build.plan, build.cache
+            ),
+            None => "Mantle canary completed".to_owned(),
+        },
+        Err((status, code)) => format!("Mantle canary failed ({status}): {code}"),
+    };
+    super::feedback::cockpit_notice_redirect(modules, notice)
+}
+
+pub(crate) fn handle_mantle_build(
+    context: &crate::server::boot::runtime::Context<'_>,
+    modules: &crate::cockpit::CockpitModules,
+    project: &str,
+) -> crate::engine::ApiResponse {
+    let notice = match context.mantle.run_project_build(project, context.fleet) {
+        Ok(status) => match status.last_build {
+            Some(build) => format!(
+                "Mantle build {project}: {} ({})",
+                build.outcome, build.cache
+            ),
+            None => format!("Mantle build {project} completed"),
+        },
+        Err((status, code)) => format!("Mantle build {project} failed ({status}): {code}"),
+    };
+    super::feedback::cockpit_notice_redirect(modules, notice)
+}

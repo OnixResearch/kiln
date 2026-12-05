@@ -44,6 +44,9 @@ OSC_7501_VALID_STATES = frozenset({"idle", "working", "done", "blocked", "error"
 SWITCH_PARTIAL_FAILURE_EXIT_CODE = 4
 KILN_UNIT_PREFIX = "kiln-"
 CRITICAL_UNIT_PREFIXES: tuple[str, ...] = ("kiln-", "mantle-")
+DEFAULT_FLEET_CANARY_SECONDARIES: dict[str, tuple[str, ...]] = {
+    "britton-desktop": ("aspen3",),
+}
 
 
 class DeployError(Exception):
@@ -595,6 +598,138 @@ class ClaimHandle:
     identity: str
     fence: int
     expires_ms: int | None = None
+    scope: str | None = None
+
+
+def validate_slo_url(url: str) -> str:
+    clean = url.strip()
+    if (
+        not clean
+        or not (clean.startswith("http://") or clean.startswith("https://"))
+        or any(ch.isspace() or _is_control_char(ch) for ch in clean)
+    ):
+        raise DeployError(
+            f"invalid --slo-url {url!r}: must be an http:// or https:// URL without whitespace",
+            exit_code=2,
+        )
+    return clean
+
+
+def resolve_fleet_canary_targets(
+    primary_host: str, fleet_hosts_raw: str | None
+) -> tuple[str, ...]:
+    if fleet_hosts_raw is not None:
+        seen: set[str] = {primary_host}
+        targets: list[str] = []
+        for raw_item in fleet_hosts_raw.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            validated = validate_host(item)
+            if validated not in seen:
+                seen.add(validated)
+                targets.append(validated)
+        return tuple(targets)
+    return DEFAULT_FLEET_CANARY_SECONDARIES.get(primary_host, ())
+
+
+def build_microvm_gate_cmd(
+    template: str,
+    *,
+    host: str,
+    closure_path: str | None,
+) -> list[str]:
+    try:
+        tokens = shlex.split(template)
+    except ValueError as exc:
+        raise DeployError(f"invalid --microvm-gate-cmd: {exc}", exit_code=2) from exc
+    if not tokens:
+        raise DeployError("invalid --microvm-gate-cmd: command must not be empty", exit_code=2)
+    has_closure_placeholder = any("{closure}" in tok for tok in tokens)
+    rendered: list[str] = []
+    for tok in tokens:
+        expanded = tok.replace("{host}", host)
+        if closure_path is not None:
+            expanded = expanded.replace("{closure}", closure_path)
+        rendered.append(expanded)
+    if closure_path is not None and not has_closure_placeholder:
+        rendered.append(closure_path)
+    return rendered
+
+
+def validate_fence_for_host(
+    handle: ClaimHandle | None,
+    host: str,
+    renewer: ClaimRenewer | None = None,
+) -> None:
+    expected_scope = f"{host} system"
+    if handle is None:
+        raise DeployError(f"--require-fence: no active Kiln claim held for {expected_scope}")
+    if handle.fence <= 0:
+        raise DeployError(
+            f"--require-fence: expected positive fence for {expected_scope}, got {handle.fence}"
+        )
+    if handle.scope is not None and handle.scope != expected_scope:
+        raise DeployError(
+            f"--require-fence: claim scope {handle.scope!r} does not match expected {expected_scope!r}"
+        )
+    if renewer is not None and renewer.stopped_reason in ("conflict", "expired"):
+        raise DeployError(
+            f"--require-fence: claim renewer stopped ({renewer.stopped_reason}) for {expected_scope}"
+        )
+
+
+def check_slo_url(url: str, timeout: float = HTTP_TIMEOUT_SECONDS) -> int:
+    req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json, */*"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = int(resp.status)
+    except urllib.error.HTTPError as err:
+        try:
+            code = int(err.code)
+        finally:
+            err.close()
+        raise DeployError(f"SLO URL {url} returned HTTP {code} (expected 200)") from err
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
+        raise DeployError(f"SLO URL {url} unreachable: {err}") from err
+    if status != 200:
+        raise DeployError(f"SLO URL {url} returned HTTP {status} (expected 200)")
+    return status
+
+
+def build_canary_slo_script(ignore_failed: tuple[str, ...] = ()) -> str:
+    ignore_list = " ".join(shlex.quote(u) for u in ignore_failed)
+    lines = [
+        "set -eu",
+        'UNHEALTHY="$(systemctl list-units --type=service --state=failed,activating --no-legend --plain 2>/dev/null '
+        "| awk 'NF >= 4 && ($4 == \"failed\" || $4 == \"auto-restart\") {print $1 \" \" $4}' || true)\"",
+        'NEW_UNHEALTHY=""',
+        'if [ -n "$UNHEALTHY" ]; then',
+        '  while IFS= read -r line; do',
+        '    [ -n "$line" ] || continue',
+        '    unit="$(printf "%s\\n" "$line" | awk \'{print $1}\')"',
+        '    substate="$(printf "%s\\n" "$line" | awk \'{print $2}\')"',
+        "    ignored=0",
+        '    if [ "$substate" != "auto-restart" ]; then',
+        f"      for pre in {ignore_list}; do",
+        '        if [ "$unit" = "$pre" ]; then ignored=1; break; fi',
+        "      done",
+        "    fi",
+        '    if [ "$ignored" -eq 0 ]; then',
+        '      NEW_UNHEALTHY="${NEW_UNHEALTHY}${line}\\n"',
+        "    fi",
+        "  done <<EOF_SLO",
+        "$UNHEALTHY",
+        "EOF_SLO",
+        "fi",
+        'if [ -n "$NEW_UNHEALTHY" ]; then',
+        '  echo "ERROR: canary SLO check failed (failed/auto-restart units):" >&2',
+        '  printf "%b" "$NEW_UNHEALTHY" >&2',
+        "  exit 1",
+        "fi",
+        'echo "OK   canary SLO zero new failed/auto-restart units"',
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def compute_renew_interval_seconds(lease_minutes: int) -> float:
@@ -680,7 +815,9 @@ class ClaimsClient:
             if isinstance(raw_expires, int) and not isinstance(raw_expires, bool)
             else None
         )
-        return ClaimHandle(identity=identity, fence=fence, expires_ms=expires_ms)
+        raw_scope = claim.get("scope")
+        scope = raw_scope if isinstance(raw_scope, str) and raw_scope else None
+        return ClaimHandle(identity=identity, fence=fence, expires_ms=expires_ms, scope=scope)
 
     def renew(self, handle: ClaimHandle, lease_minutes: int) -> ClaimHandle:
         status, data = self._post_json(
@@ -720,7 +857,9 @@ class ClaimsClient:
             if isinstance(raw_expires, int) and not isinstance(raw_expires, bool)
             else None
         )
-        return ClaimHandle(identity=identity, fence=fence, expires_ms=expires_ms)
+        raw_scope = claim.get("scope")
+        scope = raw_scope if isinstance(raw_scope, str) and raw_scope else handle.scope
+        return ClaimHandle(identity=identity, fence=fence, expires_ms=expires_ms, scope=scope)
 
     def release(self, handle: ClaimHandle, note: str) -> None:
         clean_note = sanitize_single_line(note, MAX_RELEASE_NOTE_BYTES) or "released"
@@ -1054,6 +1193,10 @@ def format_dry_run_plan(
     clan_cmd: list[str] | None = None,
     confirm_guard: bool = False,
     require_deploy_guard: bool = False,
+    require_fence: bool = False,
+    microvm_gate_cmd: str | None = None,
+    fleet_canary_targets: tuple[str, ...] = (),
+    slo_url: str | None = None,
 ) -> str:
     lines = [
         f"DRY-RUN DEPLOY PLAN for host={host} (backend={backend})",
@@ -1065,6 +1208,8 @@ def format_dry_run_plan(
         lines.append(
             f"2. claim: POST {claims_url.rstrip('/')}/v1/claims payload={json.dumps(claim_payload, sort_keys=True)}"
         )
+        if require_fence:
+            lines.append(f"   require-fence: assert positive fence matching '{host} system' before switch")
         raw_lease = claim_payload.get("lease_minutes")
         lease_mins = (
             raw_lease
@@ -1076,14 +1221,22 @@ def format_dry_run_plan(
             f"   auto-renew: POST {claims_url.rstrip('/')}/v1/claims/<identity>/renew every {renew_every}s"
         )
     if backend == "clan" and clan_cmd is not None:
+        step_num = 3
+        if microvm_gate_cmd:
+            lines.append(f"{step_num}. microvm-gate: {microvm_gate_cmd}")
+            step_num += 1
         lines.append(
-            f"3. capture PREV_GEN & baseline failed units via {shlex.join(build_ssh_command(ssh_dest))}"
+            f"{step_num}. capture PREV_GEN & baseline failed units via {shlex.join(build_ssh_command(ssh_dest))}"
         )
-        lines.append(f"4. clan deploy (vars + build + copy + switch): {shlex.join(clan_cmd)}")
-        step_num = 5
+        step_num += 1
+        lines.append(f"{step_num}. clan deploy (vars + build + copy + switch): {shlex.join(clan_cmd)}")
+        step_num += 1
     else:
         lines.append(f"3. nix build: {shlex.join(build_cmd)}")
         step_num = 4
+        if microvm_gate_cmd:
+            lines.append(f"{step_num}. microvm-gate: {microvm_gate_cmd} <TARGET>")
+            step_num += 1
         if not is_local:
             lines.append(
                 f"{step_num}. nix copy: {shlex.join(build_nix_copy_cmd(ssh_dest, '<TARGET>'))}"
@@ -1106,6 +1259,17 @@ def format_dry_run_plan(
         step_num += 1
         lines.append(
             f"{step_num}. auto-rollback on smoke failure: nix-env -p /nix/var/nix/profiles/system --set \"$PREV_GEN\" && \"$PREV_GEN/bin/switch-to-configuration\" switch"
+        )
+    if slo_url or fleet_canary_targets:
+        step_num += 1
+        slo_note = f" + HTTP 200 {slo_url}" if slo_url else ""
+        lines.append(
+            f"{step_num}. canary SLO gate: zero new failed/auto-restart units{slo_note}"
+        )
+    if fleet_canary_targets:
+        step_num += 1
+        lines.append(
+            f"{step_num}. fleet-canary lockstep rollout (only if primary green): {', '.join(fleet_canary_targets)}"
         )
     if confirm_guard or require_deploy_guard:
         step_num += 1
@@ -1229,6 +1393,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("CLAN_BIN") or "clan",
         help="Path or name of the clan CLI binary for --backend clan/auto (default: clan or $CLAN_BIN)",
     )
+    parser.add_argument(
+        "--require-fence",
+        action="store_true",
+        help="Assert an active Kiln claim with positive fence matching '<host> system' before switching",
+    )
+    parser.add_argument(
+        "--microvm-gate-cmd",
+        default=None,
+        help="Pre-flight kiln-microvm closure verification command run after build and before touching live hosts",
+    )
+    parser.add_argument(
+        "--fleet-canary",
+        action="store_true",
+        help="Lockstep canary rollout: deploy primary host, verify live SLO checks, and only if green fan out to secondary fleet hosts",
+    )
+    parser.add_argument(
+        "--fleet-hosts",
+        default=None,
+        help="Comma-separated secondary fleet hosts for --fleet-canary (default: aspen3 when primary is britton-desktop)",
+    )
+    parser.add_argument(
+        "--slo-url",
+        default=None,
+        help="Optional HTTP(S) URL checked for HTTP 200 during canary SLO verification",
+    )
     return parser.parse_args(argv)
 
 
@@ -1264,6 +1453,14 @@ def main(
         host = validate_host(args.host)
         session = validate_session(args.session)
         lease_minutes = validate_lease_minutes(args.lease_minutes)
+        if args.require_fence and args.no_claim:
+            raise DeployError("--require-fence cannot be combined with --no-claim", exit_code=2)
+        slo_url = validate_slo_url(args.slo_url) if args.slo_url is not None else None
+        if args.microvm_gate_cmd is not None:
+            build_microvm_gate_cmd(args.microvm_gate_cmd, host=host, closure_path=None)
+        fleet_canary_targets = (
+            resolve_fleet_canary_targets(host, args.fleet_hosts) if args.fleet_canary else ()
+        )
     except DeployError as exc:
         err.write(f"ERROR: {exc}\n")
         err.flush()
@@ -1358,6 +1555,10 @@ def main(
                 clan_cmd=clan_cmd,
                 confirm_guard=args.confirm_guard,
                 require_deploy_guard=args.require_deploy_guard,
+                require_fence=args.require_fence,
+                microvm_gate_cmd=args.microvm_gate_cmd,
+                fleet_canary_targets=fleet_canary_targets,
+                slo_url=slo_url,
             )
         )
         out.flush()
@@ -1402,9 +1603,12 @@ def main(
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)
 
+    primary_succeeded = False
     try:
         if claim_payload is not None:
             claim_handle = claims_client.acquire(claim_payload)
+            if args.require_fence:
+                validate_fence_for_host(claim_handle, host)
             out.write(
                 f"CLAIMED {host} system (identity={claim_handle.identity}, fence={claim_handle.fence})\n"
             )
@@ -1477,8 +1681,39 @@ def main(
                 exit_code=exit_code or 1,
             )
 
+        def _run_microvm_gate(closure_path: str | None) -> None:
+            if args.microvm_gate_cmd is None:
+                return
+            gate_cmd = build_microvm_gate_cmd(
+                args.microvm_gate_cmd,
+                host=host,
+                closure_path=closure_path,
+            )
+            gate_res = runner(gate_cmd, capture_output=True)
+            if gate_res.stdout:
+                out.write(gate_res.stdout)
+                out.flush()
+            if gate_res.stderr:
+                err.write(gate_res.stderr)
+                err.flush()
+            if gate_res.returncode != 0:
+                raise DeployError(
+                    f"microvm gate failed for {host} (exit {gate_res.returncode})",
+                    exit_code=gate_res.returncode or 1,
+                )
+            out.write(f"MICROVM_GATE_PASSED {host}\n")
+            out.flush()
+
+        def _assert_fence_before_switch() -> None:
+            if not args.require_fence:
+                return
+            active_handle = renewer.current_handle() if renewer is not None else claim_handle
+            validate_fence_for_host(active_handle, host, renewer=renewer)
+
         if effective_backend == "clan":
             assert clan_cmd is not None
+            _run_microvm_gate(None)
+            _assert_fence_before_switch()
             # 1. Capture PREV_GEN & baseline failed units before `clan machines update`
             prev_gen, pre_failed = _capture_prev_gen()
 
@@ -1518,6 +1753,12 @@ def main(
             deployed_target_path = target_path
             out.write(f"BUILT {target_path}\n")
             out.flush()
+
+            # 1b. Pre-flight kiln-microvm closure boot verification before touching live hosts
+            _run_microvm_gate(target_path)
+
+            # 1c. Verify active Kiln claim fence before touching live host
+            _assert_fence_before_switch()
 
             # 2. Copy closure if deploying remotely
             if not is_local:
@@ -1636,6 +1877,27 @@ def main(
                     exit_code=smoke_res.returncode or 1,
                 )
 
+        if args.fleet_canary or slo_url is not None:
+            slo_res = _run_ssh_script(
+                runner,
+                ssh_dest,
+                build_canary_slo_script(ignore_failed=pre_failed),
+                stream_to=(out, err),
+            )
+            if slo_res.returncode != 0:
+                _rollback_and_raise(
+                    prev_gen,
+                    f"canary SLO check failed (exit {slo_res.returncode})",
+                    slo_res.returncode or 1,
+                )
+            if slo_url is not None:
+                try:
+                    check_slo_url(slo_url)
+                except DeployError as slo_exc:
+                    _rollback_and_raise(prev_gen, str(slo_exc), slo_exc.exit_code)
+            out.write(f"SLO_PASSED {host}\n")
+            out.flush()
+
         if explicit_confirm_guard:
             confirm_res = _run_ssh_script(
                 runner,
@@ -1672,7 +1934,7 @@ def main(
 
         release_note = f"deploy succeeded for {host}"
         _emit_osc(err, osc_enabled, "done", f"deployed {host}")
-        return 0
+        primary_succeeded = True
     except SignalAbortError as exc:
         release_note = f"aborted by signal {exc.signum}"
         err.write(f"ERROR: {release_note}\n")
@@ -1705,6 +1967,70 @@ def main(
                 signal.signal(signal.SIGINT, prev_sigint)  # type: ignore[arg-type]
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)  # type: ignore[arg-type]
+
+    if primary_succeeded and fleet_canary_targets:
+        for sec_host in fleet_canary_targets:
+            sec_session = f"{session}-{sec_host}"[:MAX_AGENT_FIELD_BYTES]
+            sec_argv: list[str] = [
+                sec_host,
+                "--repo",
+                args.repo,
+                "--lease-minutes",
+                str(lease_minutes),
+                "--claims-url",
+                args.claims_url,
+                "--session",
+                sec_session,
+                "--backend",
+                args.backend,
+                "--clan-bin",
+                args.clan_bin,
+            ]
+            if args.remote_builders:
+                sec_argv.append("--remote-builders")
+            if args.allow_dirty:
+                sec_argv.append("--allow-dirty")
+            if args.allow_branch:
+                sec_argv.append("--allow-branch")
+            if args.no_claim:
+                sec_argv.append("--no-claim")
+            if args.no_pause:
+                sec_argv.append("--no-pause")
+            if args.skip_smoke:
+                sec_argv.append("--skip-smoke")
+            if args.confirm_guard:
+                sec_argv.append("--confirm-guard")
+            if args.require_deploy_guard:
+                sec_argv.append("--require-deploy-guard")
+            if args.require_fence:
+                sec_argv.append("--require-fence")
+            if args.osc7501:
+                sec_argv.append("--osc7501")
+            if args.microvm_gate_cmd is not None:
+                sec_argv.extend(["--microvm-gate-cmd", args.microvm_gate_cmd])
+            sec_rc = main(
+                sec_argv,
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname=local_hostname,
+                install_signals=install_signals,
+                which_fn=which_fn,
+                renew_interval_seconds=renew_interval_seconds,
+                renew_retry_seconds=renew_retry_seconds,
+            )
+            if sec_rc != 0:
+                err.write(
+                    f"ERROR: fleet-canary rollout halted on secondary host {sec_host} (exit {sec_rc})\n"
+                )
+                err.flush()
+                return sec_rc
+        out.write(
+            f"FLEET_CANARY_COMPLETE primary={host} secondaries={','.join(fleet_canary_targets)}\n"
+        )
+        out.flush()
+
+    return 0
 
 
 if __name__ == "__main__":

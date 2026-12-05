@@ -22,7 +22,7 @@ use kiln_provider_api::workspace_branch::{
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 
-use crate::branch::BranchManager;
+use crate::branch::{BranchManager, FencedSandboxCreateRequest, FencedSandboxSummary};
 
 /// Maximum serialized request/response line length accepted on the control UDS.
 const MAX_CONTROL_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -31,9 +31,18 @@ const MAX_CONTROL_LINE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlRequest {
-    CreateBranch { request: BranchCreateRequest },
-    ExportDelta { branch_id: String },
-    AbortBranch { branch_id: String },
+    CreateBranch {
+        request: BranchCreateRequest,
+    },
+    CreateFencedSandbox {
+        request: FencedSandboxCreateRequest,
+    },
+    ExportDelta {
+        branch_id: String,
+    },
+    AbortBranch {
+        branch_id: String,
+    },
     ListBranches,
     Status,
 }
@@ -44,6 +53,9 @@ pub enum ControlRequest {
 pub enum ControlResponse {
     Created {
         branch: BranchSummary,
+    },
+    FencedSandboxCreated {
+        sandbox: FencedSandboxSummary,
     },
     Delta {
         manifest: BranchDeltaManifest,
@@ -208,6 +220,12 @@ fn dispatch_request(
             Ok(branch) => ControlResponse::Created { branch },
             Err(error) => response_from_port_failure(error),
         },
+        ControlRequest::CreateFencedSandbox { request } => {
+            match guard.create_fenced_sandbox(request) {
+                Ok(sandbox) => ControlResponse::FencedSandboxCreated { sandbox },
+                Err(error) => response_from_port_failure(error),
+            }
+        }
         ControlRequest::ExportDelta { branch_id } => match guard.export_delta(&branch_id) {
             Ok(manifest) => ControlResponse::Delta { manifest },
             Err(error) => response_from_port_failure(error),
@@ -286,6 +304,25 @@ impl ControlClient {
                 message: error.to_string(),
             })
         })
+    }
+
+    /// Provision a claim-fenced speculative sandbox over the out-of-band UDS.
+    ///
+    /// # Errors
+    /// Returns [`PortFailure::Domain`] if fence validation fails, or
+    /// [`PortFailure::Infrastructure`] on socket/framing errors.
+    #[cfg(unix)]
+    pub fn create_fenced_sandbox(
+        &mut self,
+        request: FencedSandboxCreateRequest,
+    ) -> PortResult<FencedSandboxSummary> {
+        match self.send(&ControlRequest::CreateFencedSandbox { request })? {
+            ControlResponse::FencedSandboxCreated { sandbox } => Ok(sandbox),
+            ControlResponse::Error { code, message } => Err(PortFailure::Domain(
+                kiln_core::types::Diagnostic::new(&code, "branchfs.control", &message),
+            )),
+            other => Err(unexpected_response(&other)),
+        }
     }
 }
 

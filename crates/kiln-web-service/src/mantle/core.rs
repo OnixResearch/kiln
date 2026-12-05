@@ -1,4 +1,12 @@
-use kiln_core::build::{BuildCacheKind, BuildEvaluationObservation, BuildEvaluationOutcome};
+use std::collections::VecDeque;
+
+use kiln_core::build::{
+    BuildCacheKind, BuildEvaluationObservation, BuildEvaluationOutcome, RebuildCheck,
+};
+use kiln_ui_core::mantle_snapshot::{
+    MAX_DIFF_REASONS, MAX_RECENT_BUILDS, MantleCacheDiffSummary, MantleProvenanceChain,
+    MantleReproducibilityState,
+};
 use serde::{Deserialize, Serialize};
 
 pub const MANTLE_STATUS_SCHEMA: &str = "kiln.mantle-status.v1";
@@ -10,6 +18,8 @@ pub const DOCTOR_CACHE_TTL_MS: u64 = 30_000;
 pub const MAX_CONFIG_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_BUILDERS: usize = 64;
 pub const MAX_ENROLLED_PROJECTS: usize = 256;
+pub const MAX_BUILD_REQUEST_BYTES: usize = 4 * 1024;
+pub const MAX_PROJECT_NAME_BYTES: usize = 128;
 
 pub const DEFAULT_STORE_DIR: &str = "/var/lib/kiln-mantle/store";
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/kiln-mantle/state";
@@ -44,6 +54,14 @@ pub struct MantleStatus {
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub last_build: Option<MantleLastBuild>,
+    #[serde(default)]
+    pub recent_builds: Vec<MantleLastBuild>,
+    #[serde(default)]
+    pub last_cache_diff: Option<MantleCacheDiffSummary>,
+    #[serde(default)]
+    pub reproducibility: MantleReproducibilityState,
+    #[serde(default)]
+    pub provenance: Option<MantleProvenanceChain>,
 }
 
 /// One configured Mantle builder host in `builder_pool`.
@@ -73,13 +91,17 @@ pub struct DoctorCacheEntry {
     pub checked_at_mono_ms: u64,
 }
 
-/// In-process Mantle doctor TTL cache + canary telemetry counters.
+/// In-process Mantle doctor TTL cache + canary/build telemetry counters.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MantleMetricsState {
     pub doctor_cache: Option<DoctorCacheEntry>,
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub last_build: Option<MantleLastBuild>,
+    pub recent_builds: VecDeque<MantleLastBuild>,
+    pub last_cache_diff: Option<MantleCacheDiffSummary>,
+    pub reproducibility: MantleReproducibilityState,
+    pub provenance: Option<MantleProvenanceChain>,
 }
 
 impl MantleMetricsState {
@@ -121,7 +143,7 @@ impl MantleMetricsState {
             .find_map(|product| product.store.as_ref());
         let nar_sha256 = store_facts.map(|facts| facts.nar_sha256.clone());
         let nar_size = store_facts.map(|facts| facts.nar_size);
-        self.last_build = Some(MantleLastBuild {
+        let current = MantleLastBuild {
             plan: plan.to_owned(),
             outcome,
             cache,
@@ -129,7 +151,178 @@ impl MantleMetricsState {
             nar_sha256,
             nar_size,
             observed_at_ms,
-        });
+        };
+        let previous = self.last_build.as_ref();
+        self.last_cache_diff = Some(compute_cache_diff(previous, &current, observation));
+        self.reproducibility = compute_reproducibility(previous, &current, observation);
+        self.provenance = Some(build_provenance_chain(&current, observation));
+        self.recent_builds.push_front(current.clone());
+        self.recent_builds.truncate(MAX_RECENT_BUILDS);
+        self.last_build = Some(current);
+    }
+
+    /// Returns the latest computed cache-miss diff, or a clean empty/no-diff state.
+    #[must_use]
+    pub fn latest_diff(&self) -> MantleCacheDiffSummary {
+        if let Some(diff) = &self.last_cache_diff {
+            return diff.clone();
+        }
+        MantleCacheDiffSummary {
+            previous_receipt: String::new(),
+            current_receipt: self
+                .last_build
+                .as_ref()
+                .and_then(|build| build.receipt_identity.clone())
+                .unwrap_or_default(),
+            changed_inputs: Vec::new(),
+            summary: "No cache-miss diff recorded yet.".to_owned(),
+        }
+    }
+}
+
+/// Computes a bounded [`MantleCacheDiffSummary`] comparing the previous and current builds.
+#[must_use]
+pub fn compute_cache_diff(
+    previous: Option<&MantleLastBuild>,
+    current: &MantleLastBuild,
+    observation: &BuildEvaluationObservation,
+) -> MantleCacheDiffSummary {
+    let previous_receipt = previous
+        .and_then(|build| build.receipt_identity.clone())
+        .unwrap_or_default();
+    let current_receipt = current.receipt_identity.clone().unwrap_or_default();
+    let mut changed_inputs = Vec::new();
+    match previous {
+        None => {
+            if observation.cache_kind == BuildCacheKind::None {
+                changed_inputs.push("initial_build: no prior receipt recorded".to_owned());
+            } else {
+                changed_inputs.push(format!(
+                    "cache_{}: warm artifact from prior store state",
+                    current.cache
+                ));
+            }
+        }
+        Some(prev) => {
+            if prev.plan != current.plan {
+                changed_inputs.push(format!("plan changed: {} -> {}", prev.plan, current.plan));
+            }
+            if prev.receipt_identity != current.receipt_identity {
+                changed_inputs.push("receipt_identity changed".to_owned());
+            }
+            if prev.nar_sha256 != current.nar_sha256 {
+                changed_inputs.push("output_nar_sha256 changed".to_owned());
+            }
+            if prev.nar_size != current.nar_size {
+                changed_inputs.push(format!(
+                    "output_nar_size changed: {:?} -> {:?}",
+                    prev.nar_size, current.nar_size
+                ));
+            }
+            if prev.outcome != current.outcome {
+                changed_inputs.push(format!(
+                    "outcome changed: {} -> {}",
+                    prev.outcome, current.outcome
+                ));
+            }
+        }
+    }
+    if observation.cache_kind == BuildCacheKind::None {
+        for input in &observation.inputs {
+            if changed_inputs.len() >= MAX_DIFF_REASONS {
+                break;
+            }
+            let preview_len = input.nar_sha256.len().min(12);
+            let digest_preview = input.nar_sha256.get(..preview_len).unwrap_or("");
+            changed_inputs.push(format!("input:{} ({digest_preview})", input.path));
+        }
+    }
+    if changed_inputs.is_empty() {
+        if observation.cache_kind == BuildCacheKind::None {
+            changed_inputs.push("rebuild_triggered: identical receipt/output metadata".to_owned());
+        } else {
+            changed_inputs.push("cache_hit: inputs and outputs unchanged".to_owned());
+        }
+    }
+    changed_inputs.truncate(MAX_DIFF_REASONS);
+    let summary = match previous {
+        None => format!("{} ({}) — baseline build recorded", current.plan, current.cache),
+        Some(_) if !current_receipt.is_empty() && previous_receipt == current_receipt => {
+            format!("{} ({}) — receipt unchanged", current.plan, current.cache)
+        }
+        Some(_) => format!(
+            "{} ({}) — {} change(s) vs prior build",
+            current.plan,
+            current.cache,
+            changed_inputs.len()
+        ),
+    };
+    MantleCacheDiffSummary {
+        previous_receipt,
+        current_receipt,
+        changed_inputs,
+        summary,
+    }
+}
+
+/// Derives the reproducibility state from rebuild observations and consecutive receipt/NAR checks.
+#[must_use]
+pub fn compute_reproducibility(
+    previous: Option<&MantleLastBuild>,
+    current: &MantleLastBuild,
+    observation: &BuildEvaluationObservation,
+) -> MantleReproducibilityState {
+    if observation
+        .rebuild
+        .iter()
+        .any(|check| check.check == RebuildCheck::Differed)
+    {
+        return MantleReproducibilityState::Equivocation;
+    }
+    if let Some(prev) = previous
+        && prev.plan == current.plan
+        && prev.receipt_identity.is_some()
+        && prev.receipt_identity == current.receipt_identity
+        && prev.nar_sha256.is_some()
+        && current.nar_sha256.is_some()
+        && prev.nar_sha256 != current.nar_sha256
+    {
+        return MantleReproducibilityState::Equivocation;
+    }
+    if observation
+        .rebuild
+        .iter()
+        .any(|check| check.check == RebuildCheck::Matched)
+    {
+        return MantleReproducibilityState::VerifiedDualHost;
+    }
+    if observation.outcome == BuildEvaluationOutcome::Success {
+        MantleReproducibilityState::SingleHost
+    } else {
+        MantleReproducibilityState::None
+    }
+}
+
+/// Builds the cryptographic provenance chain (`commit -> aterm -> nar -> host`) for a build.
+#[must_use]
+pub fn build_provenance_chain(
+    current: &MantleLastBuild,
+    observation: &BuildEvaluationObservation,
+) -> MantleProvenanceChain {
+    let commit_sha = observation.pipeline_revision.as_str().to_owned();
+    let aterm_hash = observation.derivation_identity.as_ref().map_or_else(
+        || format!("b3:{}", observation.plan_identity.as_str()),
+        |id| format!("b3:{}", id.as_str()),
+    );
+    let nar_sha256 = current.nar_sha256.clone().unwrap_or_default();
+    let builder_hex = observation.builder_identity.as_str();
+    let builder_preview = builder_hex.get(..builder_hex.len().min(12)).unwrap_or("");
+    let host_system_path = format!("{}:b3:{builder_preview}", observation.platform.as_str());
+    MantleProvenanceChain {
+        commit_sha,
+        aterm_hash,
+        nar_sha256,
+        host_system_path,
     }
 }
 
@@ -287,10 +480,26 @@ pub fn reconcile_builder_liveness(
     }
 }
 
+/// One enrolled Mantle project entry loaded from `KILN_MANTLE_PROJECTS_FILE`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MantleProjectConfig {
+    pub name: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub plan: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RawProjectEntry {
-    Named { name: String },
+    Named {
+        name: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        plan: Option<String>,
+    },
     Plain(String),
 }
 
@@ -301,12 +510,12 @@ struct ProjectsFileDocument {
     projects: Vec<RawProjectEntry>,
 }
 
-/// Parse `KILN_MANTLE_PROJECTS_FILE` JSON (`kiln.mantle-projects.v1` or string array).
+/// Parse `KILN_MANTLE_PROJECTS_FILE` JSON into full [`MantleProjectConfig`] records.
 ///
 /// # Errors
 /// Returns a static error code when the document is malformed, uses an unknown
 /// schema, or exceeds `MAX_ENROLLED_PROJECTS`.
-pub fn parse_projects_json(bytes: &[u8]) -> Result<Vec<String>, &'static str> {
+pub fn parse_project_configs_json(bytes: &[u8]) -> Result<Vec<MantleProjectConfig>, &'static str> {
     if bytes.len() > MAX_CONFIG_FILE_BYTES {
         return Err("mantle_projects_too_large");
     }
@@ -327,15 +536,78 @@ pub fn parse_projects_json(bytes: &[u8]) -> Result<Vec<String>, &'static str> {
     }
     let mut out = Vec::with_capacity(raw_entries.len());
     for entry in raw_entries {
-        let name = match entry {
-            RawProjectEntry::Named { name } | RawProjectEntry::Plain(name) => name,
+        let cfg = match entry {
+            RawProjectEntry::Named { name, path, plan } => MantleProjectConfig { name, path, plan },
+            RawProjectEntry::Plain(name) => MantleProjectConfig {
+                name,
+                path: None,
+                plan: None,
+            },
         };
-        if name.trim().is_empty() {
+        if cfg.name.trim().is_empty() {
             return Err("mantle_projects_entry_invalid");
         }
-        out.push(name);
+        out.push(cfg);
     }
     Ok(out)
+}
+
+/// Parse `KILN_MANTLE_PROJECTS_FILE` JSON (`kiln.mantle-projects.v1` or string array).
+///
+/// # Errors
+/// Returns a static error code when the document is malformed, uses an unknown
+/// schema, or exceeds `MAX_ENROLLED_PROJECTS`.
+pub fn parse_projects_json(bytes: &[u8]) -> Result<Vec<String>, &'static str> {
+    parse_project_configs_json(bytes)
+        .map(|configs| configs.into_iter().map(|cfg| cfg.name).collect())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MantleBuildRequestDoc {
+    project: String,
+}
+
+/// Validates a project name for `POST /api/mantle/build` and cockpit forms,
+/// rejecting empty names, path traversal, separators, and control characters.
+///
+/// # Errors
+/// Returns `"mantle_project_name_invalid"` when the name fails strict validation.
+pub fn validate_project_name(name: &str) -> Result<&str, &'static str> {
+    if name.is_empty()
+        || name.len() > MAX_PROJECT_NAME_BYTES
+        || name.starts_with('.')
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err("mantle_project_name_invalid");
+    }
+    Ok(name)
+}
+
+/// Parses and strictly validates a `POST /api/mantle/build` JSON body (`{"project":"<name>"}`).
+///
+/// # Errors
+/// Returns a static error code when the body is oversized, malformed, or contains an unsafe project name.
+pub fn parse_build_request_json(bytes: &[u8]) -> Result<String, &'static str> {
+    if bytes.is_empty() || bytes.len() > MAX_BUILD_REQUEST_BYTES {
+        return Err("mantle_build_request_invalid");
+    }
+    let doc = serde_json::from_slice::<MantleBuildRequestDoc>(bytes)
+        .map_err(|_| "mantle_build_request_invalid")?;
+    let _ = validate_project_name(&doc.project)?;
+    Ok(doc.project)
+}
+
+/// Looks up `requested` in the allowlisted `projects` list loaded from `mantle-projects.json`.
+#[must_use]
+pub fn select_allowlisted_project<'a>(
+    projects: &'a [MantleProjectConfig],
+    requested: &str,
+) -> Option<&'a MantleProjectConfig> {
+    projects.iter().find(|entry| entry.name == requested)
 }
 
 #[derive(Serialize)]
@@ -400,5 +672,14 @@ pub fn build_status_snapshot(
         cache_hits: metrics.cache_hits,
         cache_misses: metrics.cache_misses,
         last_build: metrics.last_build.clone(),
+        recent_builds: metrics
+            .recent_builds
+            .iter()
+            .take(MAX_RECENT_BUILDS)
+            .cloned()
+            .collect(),
+        last_cache_diff: metrics.last_cache_diff.clone(),
+        reproducibility: metrics.reproducibility,
+        provenance: metrics.provenance.clone(),
     }
 }

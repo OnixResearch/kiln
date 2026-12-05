@@ -11,6 +11,7 @@
 //! - zero `/.branchfs_ctl` magic control path inside the workspace.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
@@ -21,8 +22,53 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use cap_root_core::RootRelativePath;
 
 use crate::branch::BranchManager;
+use crate::fence::FencePolicyError;
 use crate::policy::{OpenMode, PassthroughDecision, PolicyError};
 use crate::storage::{copy_entry_preserving_mode, entry_mode};
+
+/// Error returned by claim-fenced VFS mutations, distinguishing fail-closed
+/// [`FencePolicyError`] refusals from host POSIX errors.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FencedVfsError {
+    /// Refused by claim-fence policy before any workspace state was mutated.
+    Fence(FencePolicyError),
+    /// Standard POSIX filesystem error.
+    Posix(PosixError),
+}
+
+impl FencedVfsError {
+    /// Collapse into the corresponding POSIX errno (`EACCES` for any fence denial).
+    #[must_use]
+    pub const fn posix_error(&self) -> PosixError {
+        match self {
+            Self::Fence(_) => PosixError::PermissionDenied,
+            Self::Posix(error) => *error,
+        }
+    }
+}
+
+impl fmt::Display for FencedVfsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fence(error) => write!(formatter, "{error}"),
+            Self::Posix(error) => write!(formatter, "POSIX error {error:?} (errno={})", error.errno()),
+        }
+    }
+}
+
+impl std::error::Error for FencedVfsError {}
+
+impl From<FencePolicyError> for FencedVfsError {
+    fn from(error: FencePolicyError) -> Self {
+        Self::Fence(error)
+    }
+}
+
+impl From<PosixError> for FencedVfsError {
+    fn from(error: PosixError) -> Self {
+        Self::Posix(error)
+    }
+}
 
 /// Standard POSIX errno codes surfaced by [`BranchVfs`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -281,7 +327,12 @@ impl BranchVfs {
     ) -> Result<OpenHandle, PosixError> {
         let mut manager = self.lock()?;
         let base_root = manager.base_root().to_path_buf();
+        let min_active_fence = manager.min_active_fence();
         let branch = manager.branch_mut(branch_id).ok_or(PosixError::NotFound)?;
+
+        if mode == OpenMode::Write {
+            check_fence_epoch_or_log(branch, min_active_fence, "open_write", raw_path)?;
+        }
 
         let admitted_for_probe = branch.policy.admit_read(raw_path).ok();
         let (is_clean_base_regular, base_backing) = match &admitted_for_probe {
@@ -417,8 +468,9 @@ impl BranchVfs {
     pub fn create(&self, branch_id: &str, raw_path: &str, mode: u32) -> Result<(), PosixError> {
         let mut manager = self.lock()?;
         let base_root = manager.base_root().to_path_buf();
+        let min_active_fence = manager.min_active_fence();
         let branch = manager.branch_mut(branch_id).ok_or(PosixError::NotFound)?;
-        let relative = admit_write_or_log(branch, "create", raw_path)?;
+        let relative = admit_write_or_log(branch, min_active_fence, "create", raw_path)?;
         let delta_path = branch.delta_path(&relative);
         let already_exists = fs::symlink_metadata(&delta_path).is_ok()
             || (!branch.is_tombstoned(relative.as_path())
@@ -456,8 +508,9 @@ impl BranchVfs {
     ) -> Result<usize, PosixError> {
         let mut manager = self.lock()?;
         let base_root = manager.base_root().to_path_buf();
+        let min_active_fence = manager.min_active_fence();
         let branch = manager.branch_mut(branch_id).ok_or(PosixError::NotFound)?;
-        let relative = admit_write_or_log(branch, "write", raw_path)?;
+        let relative = admit_write_or_log(branch, min_active_fence, "write", raw_path)?;
         let delta_path = branch.delta_path(&relative);
         let already_in_delta = fs::symlink_metadata(&delta_path).is_ok();
 
@@ -540,8 +593,9 @@ impl BranchVfs {
         data: &[u8],
     ) -> Result<(), PosixError> {
         let mut manager = self.lock()?;
+        let min_active_fence = manager.min_active_fence();
         let branch = manager.branch_mut(branch_id).ok_or(PosixError::NotFound)?;
-        let relative = admit_write_or_log(branch, "write", raw_path)?;
+        let relative = admit_write_or_log(branch, min_active_fence, "write", raw_path)?;
         let delta_path = branch.delta_path(&relative);
         let old_len = fs::symlink_metadata(&delta_path).map_or(0, |meta| meta.len());
         let new_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
@@ -564,8 +618,9 @@ impl BranchVfs {
     pub fn mkdir(&self, branch_id: &str, raw_path: &str) -> Result<(), PosixError> {
         let mut manager = self.lock()?;
         let base_root = manager.base_root().to_path_buf();
+        let min_active_fence = manager.min_active_fence();
         let branch = manager.branch_mut(branch_id).ok_or(PosixError::NotFound)?;
-        let relative = admit_write_or_log(branch, "mkdir", raw_path)?;
+        let relative = admit_write_or_log(branch, min_active_fence, "mkdir", raw_path)?;
         let delta_path = branch.delta_path(&relative);
         let exists = fs::symlink_metadata(&delta_path).is_ok()
             || (!branch.is_tombstoned(relative.as_path())
@@ -587,8 +642,9 @@ impl BranchVfs {
     pub fn unlink(&self, branch_id: &str, raw_path: &str) -> Result<(), PosixError> {
         let mut manager = self.lock()?;
         let base_root = manager.base_root().to_path_buf();
+        let min_active_fence = manager.min_active_fence();
         let branch = manager.branch_mut(branch_id).ok_or(PosixError::NotFound)?;
-        let relative = admit_write_or_log(branch, "unlink", raw_path)?;
+        let relative = admit_write_or_log(branch, min_active_fence, "unlink", raw_path)?;
         let delta_path = branch.delta_path(&relative);
         let mut removed_any = false;
         if let Ok(meta) = fs::symlink_metadata(&delta_path) {
@@ -629,8 +685,9 @@ impl BranchVfs {
         }
         let mut manager = self.lock()?;
         let base_root = manager.base_root().to_path_buf();
+        let min_active_fence = manager.min_active_fence();
         let branch = manager.branch_mut(branch_id).ok_or(PosixError::NotFound)?;
-        let relative = admit_write_or_log(branch, "rmdir", raw_path)?;
+        let relative = admit_write_or_log(branch, min_active_fence, "rmdir", raw_path)?;
         let delta_path = branch.delta_path(&relative);
         if let Ok(meta) = fs::symlink_metadata(&delta_path) {
             if !meta.file_type().is_dir() {
@@ -655,9 +712,10 @@ impl BranchVfs {
     pub fn rename(&self, branch_id: &str, raw_src: &str, raw_dst: &str) -> Result<(), PosixError> {
         let mut manager = self.lock()?;
         let base_root = manager.base_root().to_path_buf();
+        let min_active_fence = manager.min_active_fence();
         let branch = manager.branch_mut(branch_id).ok_or(PosixError::NotFound)?;
-        let src = admit_write_or_log(branch, "rename_src", raw_src)?;
-        let dst = admit_write_or_log(branch, "rename_dst", raw_dst)?;
+        let src = admit_write_or_log(branch, min_active_fence, "rename_src", raw_src)?;
+        let dst = admit_write_or_log(branch, min_active_fence, "rename_dst", raw_dst)?;
 
         let src_delta = branch.delta_path(&src);
         let dst_delta = branch.delta_path(&dst);
@@ -719,7 +777,9 @@ impl BranchVfs {
     ) -> Result<(), PosixError> {
         let mut manager = self.lock()?;
         let base_root = manager.base_root().to_path_buf();
+        let min_active_fence = manager.min_active_fence();
         let branch = manager.branch_mut(branch_id).ok_or(PosixError::NotFound)?;
+        check_fence_epoch_or_log(branch, min_active_fence, "symlink", raw_link)?;
         let (admitted_link, resolved) = match branch.policy.admit_symlink(raw_link, raw_target) {
             Ok(pair) => pair,
             Err(error) => {
@@ -760,9 +820,10 @@ impl BranchVfs {
     pub fn link(&self, branch_id: &str, raw_src: &str, raw_dst: &str) -> Result<(), PosixError> {
         let mut manager = self.lock()?;
         let base_root = manager.base_root().to_path_buf();
+        let min_active_fence = manager.min_active_fence();
         let branch = manager.branch_mut(branch_id).ok_or(PosixError::NotFound)?;
-        let src = admit_write_or_log(branch, "link_src", raw_src)?;
-        let dst = admit_write_or_log(branch, "link_dst", raw_dst)?;
+        let src = admit_write_or_log(branch, min_active_fence, "link_src", raw_src)?;
+        let dst = admit_write_or_log(branch, min_active_fence, "link_dst", raw_dst)?;
 
         let src_delta = branch.delta_path(&src);
         let dst_delta = branch.delta_path(&dst);
@@ -870,13 +931,215 @@ impl BranchVfs {
         }
         Ok(())
     }
+
+    /// Claim-fenced `open` with explicit deterministic `now_ms` clock.
+    ///
+    /// For `OpenMode::Write`, enforces `(now_ms < expires_ms)`,
+    /// `(fence_epoch >= min_active_fence)`, and scope containment BEFORE
+    /// granting a handle.
+    ///
+    /// # Errors
+    /// Returns [`FencedVfsError::Fence`] on claim-fence refusal or
+    /// [`FencedVfsError::Posix`] on host filesystem errors.
+    pub fn fenced_open(
+        &self,
+        branch_id: &str,
+        raw_path: &str,
+        mode: OpenMode,
+        now_ms: u64,
+    ) -> Result<OpenHandle, FencedVfsError> {
+        if mode == OpenMode::Write {
+            self.preflight_fenced_write(branch_id, "open_write", raw_path, now_ms)?;
+        }
+        self.open(branch_id, raw_path, mode)
+            .map_err(FencedVfsError::Posix)
+    }
+
+    /// Claim-fenced `create` with explicit deterministic `now_ms` clock.
+    ///
+    /// # Errors
+    /// Returns [`FencedVfsError::Fence`] before mutating state on fence denial.
+    pub fn fenced_create(
+        &self,
+        branch_id: &str,
+        raw_path: &str,
+        mode: u32,
+        now_ms: u64,
+    ) -> Result<(), FencedVfsError> {
+        self.preflight_fenced_write(branch_id, "create", raw_path, now_ms)?;
+        self.create(branch_id, raw_path, mode)
+            .map_err(FencedVfsError::Posix)
+    }
+
+    /// Claim-fenced `write` with explicit deterministic `now_ms` clock.
+    ///
+    /// # Errors
+    /// Returns [`FencedVfsError::Fence`] before mutating state on fence denial.
+    pub fn fenced_write(
+        &self,
+        branch_id: &str,
+        raw_path: &str,
+        offset: u64,
+        data: &[u8],
+        now_ms: u64,
+    ) -> Result<usize, FencedVfsError> {
+        self.preflight_fenced_write(branch_id, "write", raw_path, now_ms)?;
+        self.write(branch_id, raw_path, offset, data)
+            .map_err(FencedVfsError::Posix)
+    }
+
+    /// Claim-fenced `write_full` with explicit deterministic `now_ms` clock.
+    ///
+    /// # Errors
+    /// Returns [`FencedVfsError::Fence`] before mutating state on fence denial.
+    pub fn fenced_write_full(
+        &self,
+        branch_id: &str,
+        raw_path: &str,
+        data: &[u8],
+        now_ms: u64,
+    ) -> Result<(), FencedVfsError> {
+        self.preflight_fenced_write(branch_id, "write", raw_path, now_ms)?;
+        self.write_full(branch_id, raw_path, data)
+            .map_err(FencedVfsError::Posix)
+    }
+
+    /// Claim-fenced `mkdir` with explicit deterministic `now_ms` clock.
+    ///
+    /// # Errors
+    /// Returns [`FencedVfsError::Fence`] before mutating state on fence denial.
+    pub fn fenced_mkdir(
+        &self,
+        branch_id: &str,
+        raw_path: &str,
+        now_ms: u64,
+    ) -> Result<(), FencedVfsError> {
+        self.preflight_fenced_write(branch_id, "mkdir", raw_path, now_ms)?;
+        self.mkdir(branch_id, raw_path)
+            .map_err(FencedVfsError::Posix)
+    }
+
+    /// Claim-fenced `unlink` with explicit deterministic `now_ms` clock.
+    ///
+    /// # Errors
+    /// Returns [`FencedVfsError::Fence`] before mutating state on fence denial.
+    pub fn fenced_unlink(
+        &self,
+        branch_id: &str,
+        raw_path: &str,
+        now_ms: u64,
+    ) -> Result<(), FencedVfsError> {
+        self.preflight_fenced_write(branch_id, "unlink", raw_path, now_ms)?;
+        self.unlink(branch_id, raw_path)
+            .map_err(FencedVfsError::Posix)
+    }
+
+    /// Claim-fenced `rename` with explicit deterministic `now_ms` clock.
+    ///
+    /// Both source and destination paths are checked against the claim fence
+    /// before any mutation occurs.
+    ///
+    /// # Errors
+    /// Returns [`FencedVfsError::Fence`] before mutating state on fence denial.
+    pub fn fenced_rename(
+        &self,
+        branch_id: &str,
+        raw_src: &str,
+        raw_dst: &str,
+        now_ms: u64,
+    ) -> Result<(), FencedVfsError> {
+        self.preflight_fenced_write(branch_id, "rename_src", raw_src, now_ms)?;
+        self.preflight_fenced_write(branch_id, "rename_dst", raw_dst, now_ms)?;
+        self.rename(branch_id, raw_src, raw_dst)
+            .map_err(FencedVfsError::Posix)
+    }
+
+    /// Claim-fenced `symlink` with explicit deterministic `now_ms` clock.
+    ///
+    /// Enforces liveness, monotonic fence epoch, link write scope, and symlink
+    /// target confinement before creating the symlink.
+    ///
+    /// # Errors
+    /// Returns [`FencedVfsError::Fence`] before mutating state on fence denial.
+    pub fn fenced_symlink(
+        &self,
+        branch_id: &str,
+        raw_link: &str,
+        raw_target: &str,
+        now_ms: u64,
+    ) -> Result<(), FencedVfsError> {
+        {
+            let mut manager = self.lock().map_err(FencedVfsError::Posix)?;
+            let min_active_fence = manager.min_active_fence();
+            let branch = manager
+                .branch_mut(branch_id)
+                .ok_or(FencedVfsError::Posix(PosixError::NotFound))?;
+            if let Some(binding) = branch.fence_binding.clone()
+                && let Err(error) = binding.authorize_symlink(
+                    &branch.policy,
+                    raw_link,
+                    raw_target,
+                    now_ms,
+                    min_active_fence,
+                )
+            {
+                branch.record_violation("symlink", raw_link, error.code());
+                return Err(FencedVfsError::Fence(error));
+            }
+        }
+        self.symlink(branch_id, raw_link, raw_target)
+            .map_err(FencedVfsError::Posix)
+    }
+
+    fn preflight_fenced_write(
+        &self,
+        branch_id: &str,
+        operation: &str,
+        raw_path: &str,
+        now_ms: u64,
+    ) -> Result<(), FencedVfsError> {
+        let mut manager = self.lock().map_err(FencedVfsError::Posix)?;
+        let min_active_fence = manager.min_active_fence();
+        let branch = manager
+            .branch_mut(branch_id)
+            .ok_or(FencedVfsError::Posix(PosixError::NotFound))?;
+        if let Some(binding) = branch.fence_binding.clone()
+            && let Err(error) =
+                binding.authorize_write(&branch.policy, raw_path, now_ms, min_active_fence)
+        {
+            branch.record_violation(operation, raw_path, error.code());
+            return Err(FencedVfsError::Fence(error));
+        }
+        Ok(())
+    }
+}
+
+fn check_fence_epoch_or_log(
+    branch: &mut crate::branch::BranchState,
+    min_active_fence: u64,
+    operation: &str,
+    raw_path: &str,
+) -> Result<(), PosixError> {
+    if let Some(binding) = branch.fence_binding.clone() {
+        if let Err(error) = binding.check_epoch(min_active_fence) {
+            branch.record_violation(operation, raw_path, error.code());
+            return Err(PosixError::PermissionDenied);
+        }
+        if binding.allowed_scopes.is_empty() {
+            branch.record_violation(operation, raw_path, "branchfs_fence_scope_denied");
+            return Err(PosixError::PermissionDenied);
+        }
+    }
+    Ok(())
 }
 
 fn admit_write_or_log(
     branch: &mut crate::branch::BranchState,
+    min_active_fence: u64,
     operation: &str,
     raw_path: &str,
 ) -> Result<RootRelativePath, PosixError> {
+    check_fence_epoch_or_log(branch, min_active_fence, operation, raw_path)?;
     match branch.policy.admit_write(raw_path) {
         Ok(admitted) => Ok(admitted),
         Err(error) => {

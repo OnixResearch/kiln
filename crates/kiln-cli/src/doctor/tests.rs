@@ -264,3 +264,100 @@ fn tool_availability_reports_optional_mantle_and_bwrap() {
         );
     }
 }
+
+#[test]
+fn factory_probe_evaluator_passes_when_all_host_components_are_ready() -> Result<(), String> {
+    let facts = super::core::FactoryProbeFacts {
+        mantle_binary: Some(std::path::PathBuf::from("/run/current-system/sw/bin/mantle")),
+        mantle_store_prefix: std::path::PathBuf::from("/mantle/store"),
+        mantle_store_exists: true,
+        mantle_store_writable: true,
+        mantle_rust_cache_socket: Some(std::path::PathBuf::from(
+            "/run/mantle-rust-cache/cache.sock",
+        )),
+        mantle_rust_cache_service_active: Some(true),
+        kiln_fleet_binary: Some(std::path::PathBuf::from(
+            "/run/current-system/sw/bin/kiln-fleet",
+        )),
+        kiln_fleet_url: Some("http://127.0.0.1:8095".to_owned()),
+        kiln_fleet_reachable: Some(Ok("HTTP 200 at http://127.0.0.1:8095/v1/snapshot".to_owned())),
+        branchfs_binary: Some(std::path::PathBuf::from(
+            "/run/current-system/sw/bin/kiln-branchfs-fuse",
+        )),
+        fuse_device_present: true,
+    };
+
+    let checks = super::core::evaluate_factory_probes(&facts, super::core::FactoryProbePolicy::Strict);
+    assert_eq!(checks.len(), 5);
+    assert!(
+        checks
+            .iter()
+            .all(|check| check.severity == super::CheckSeverity::Ok),
+        "expected all Ok checks, got {checks:?}"
+    );
+
+    let report = super::report::evaluate(checks);
+    assert!(report.is_ok);
+    assert_eq!(super::core::exit_code_for(&report), 0);
+
+    let summary = super::core::render_diagnostic_summary(&report);
+    assert!(summary.contains("[ok] factory.mantle.store:"), "{summary}");
+    assert!(summary.contains("status: ok (ok=5 warn=0 error=0)"), "{summary}");
+
+    let json = super::report::render_json(&report)?;
+    let decoded: super::Report =
+        serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    assert_eq!(decoded, report);
+    Ok(())
+}
+
+#[test]
+fn factory_probe_evaluator_flags_degraded_strict_and_unreachable_fleet() -> Result<(), String> {
+    let facts = super::core::FactoryProbeFacts {
+        mantle_binary: Some(std::path::PathBuf::from("/usr/bin/mantle")),
+        mantle_store_prefix: std::path::PathBuf::from("/mantle/store"),
+        mantle_store_exists: false,
+        mantle_store_writable: false,
+        mantle_rust_cache_socket: None,
+        mantle_rust_cache_service_active: Some(false),
+        kiln_fleet_binary: None,
+        kiln_fleet_url: Some("http://127.0.0.1:8095".to_owned()),
+        kiln_fleet_reachable: Some(Err("connection refused".to_owned())),
+        branchfs_binary: Some(std::path::PathBuf::from("/usr/bin/kiln-branchfs-fuse")),
+        fuse_device_present: false,
+    };
+
+    let checks = super::core::evaluate_factory_probes(&facts, super::core::FactoryProbePolicy::Strict);
+    let report = super::report::evaluate(checks);
+    assert!(!report.is_ok);
+    assert_eq!(super::core::exit_code_for(&report), 1);
+
+    for expected_error in [
+        "factory.mantle.store",
+        "factory.mantle_rust_cache",
+        "factory.kiln_fleet",
+        "factory.branchfs",
+    ] {
+        assert!(
+            report.checks.iter().any(|check| {
+                check.name == expected_error && check.severity == super::CheckSeverity::Error
+            }),
+            "expected Error for {expected_error}, got {:?}",
+            report.checks
+        );
+    }
+
+    let summary = super::core::render_diagnostic_summary(&report);
+    assert!(
+        summary.contains("status: failed (ok=1 warn=0 error=4)"),
+        "{summary}"
+    );
+    let json = super::report::render_json(&report)?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    assert_eq!(
+        parsed.get("ok").and_then(serde_json::Value::as_bool),
+        Some(false)
+    );
+    Ok(())
+}

@@ -20,6 +20,7 @@
 //! remaining registry or Git dependencies. In a graph those outside paths are
 //! ignored; in a layout they are counted, so a plan can refuse them.
 
+mod affected;
 mod cargo;
 mod nix;
 
@@ -29,6 +30,11 @@ use kiln_core::monorepo::{
     BuildGraph, GraphFacts, GraphKind, GraphResult, MAX_GRAPH_EDGES, MAX_GRAPH_PACKAGES, Package,
 };
 
+pub use affected::{
+    AffectedSlice, FullRebuildReason, MAX_SLICE_CHANGED_PATH_BYTES, MAX_SLICE_CHANGED_PATHS,
+    PathRejectionReason, SLICE_IDENTITY_DOMAIN, SliceError, WORKSPACE_ROOT_INVALIDATORS,
+    compute_affected_slice,
+};
 pub use cargo::{cargo_graph, cargo_layout};
 pub use nix::{StreamingNixBuildGraph, nix_graph, sealed_discovery_to_build_graph};
 
