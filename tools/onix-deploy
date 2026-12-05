@@ -7,6 +7,7 @@ import argparse
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import http.client
 import json
 import os
@@ -17,6 +18,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -47,6 +49,8 @@ CRITICAL_UNIT_PREFIXES: tuple[str, ...] = ("kiln-", "mantle-")
 DEFAULT_FLEET_CANARY_SECONDARIES: dict[str, tuple[str, ...]] = {
     "britton-desktop": ("aspen3",),
 }
+DEPLOY_RECEIPT_SCHEMA = "kiln.deploy-receipt.v1"
+DEFAULT_RECEIPT_DIR = os.path.join("~", ".local", "state", "kiln-deploy", "receipts")
 
 
 class DeployError(Exception):
@@ -657,6 +661,83 @@ def build_microvm_gate_cmd(
     return rendered
 
 
+def build_kiln_microvm_gate_cmd(
+    kiln_bin: str,
+    *,
+    host: str,
+    closure_path: str,
+) -> list[str]:
+    return [kiln_bin, "microvm-gate", closure_path, "--host", host, "--json"]
+
+
+def build_deploy_receipt(
+    *,
+    host: str,
+    git_commit: str | None,
+    prev_gen: str,
+    target_gen: str | None,
+    claim_identity: str | None,
+    fence: int | None,
+    smoke_passed: bool,
+    slo_url: str | None,
+    now_utc: datetime | None = None,
+) -> dict[str, object]:
+    now = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    timestamp_utc = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload: dict[str, object] = {
+        "schema": DEPLOY_RECEIPT_SCHEMA,
+        "host": host,
+        "git_commit": git_commit,
+        "prev_gen": prev_gen,
+        "target_gen": target_gen,
+        "claim_identity": claim_identity,
+        "fence": fence,
+        "timestamp_utc": timestamp_utc,
+        "smoke_passed": smoke_passed,
+        "slo_url": slo_url,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()
+    return {
+        **payload,
+        "receipt_sha256": digest,
+    }
+
+
+def receipt_filename(receipt: dict[str, object]) -> str:
+    raw_ts = str(receipt.get("timestamp_utc") or "00000000T000000Z")
+    ts_compact = raw_ts.replace("-", "").replace(":", "")
+    host = str(receipt.get("host") or "unknown")
+    digest = str(receipt.get("receipt_sha256") or "000000000000")[:12]
+    return f"{ts_compact}-{host}-{digest}.json"
+
+
+def write_deploy_receipt(receipt_dir: str, receipt: dict[str, object]) -> str:
+    expanded_dir = os.path.expanduser(receipt_dir)
+    try:
+        os.makedirs(expanded_dir, exist_ok=True)
+    except OSError as exc:
+        raise DeployError(f"failed to create receipt directory {expanded_dir}: {exc}") from exc
+    final_path = os.path.join(expanded_dir, receipt_filename(receipt))
+    encoded = json.dumps(receipt, sort_keys=True, indent=2) + "\n"
+    tmp_path: str | None = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".receipt-", suffix=".tmp", dir=expanded_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, final_path)
+    except OSError as exc:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise DeployError(f"failed to write deploy receipt to {final_path}: {exc}") from exc
+    return final_path
+
+
 def validate_fence_for_host(
     handle: ClaimHandle | None,
     host: str,
@@ -1237,7 +1318,12 @@ def format_dry_run_plan(
         lines.append(f"3. nix build: {shlex.join(build_cmd)}")
         step_num = 4
         if microvm_gate_cmd:
-            lines.append(f"{step_num}. microvm-gate: {microvm_gate_cmd} <TARGET>")
+            gate_display = (
+                microvm_gate_cmd
+                if "<TARGET>" in microvm_gate_cmd or "{closure}" in microvm_gate_cmd
+                else f"{microvm_gate_cmd} <TARGET>"
+            )
+            lines.append(f"{step_num}. microvm-gate: {gate_display}")
             step_num += 1
         if not is_local:
             lines.append(
@@ -1401,9 +1487,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Assert an active Kiln claim with positive fence matching '<host> system' before switching",
     )
     parser.add_argument(
+        "--microvm-gate",
+        action="store_true",
+        help="Run pre-flight `kiln microvm-gate <TARGET> --host <host> --json` (resolved via PATH; fails closed if kiln is missing)",
+    )
+    parser.add_argument(
         "--microvm-gate-cmd",
         default=None,
         help="Pre-flight kiln-microvm closure verification command run after build and before touching live hosts",
+    )
+    parser.add_argument(
+        "--receipt-dir",
+        default=os.environ.get("KILN_DEPLOY_RECEIPT_DIR") or DEFAULT_RECEIPT_DIR,
+        help=f"Directory for deterministic deploy provenance JSON receipts (default: {DEFAULT_RECEIPT_DIR} or $KILN_DEPLOY_RECEIPT_DIR)",
     )
     parser.add_argument(
         "--fleet-canary",
@@ -1457,6 +1553,11 @@ def main(
         lease_minutes = validate_lease_minutes(args.lease_minutes)
         if args.require_fence and args.no_claim:
             raise DeployError("--require-fence cannot be combined with --no-claim", exit_code=2)
+        if args.microvm_gate and args.microvm_gate_cmd is not None:
+            raise DeployError(
+                "--microvm-gate cannot be combined with --microvm-gate-cmd",
+                exit_code=2,
+            )
         slo_url = validate_slo_url(args.slo_url) if args.slo_url is not None else None
         if args.microvm_gate_cmd is not None:
             build_microvm_gate_cmd(args.microvm_gate_cmd, host=host, closure_path=None)
@@ -1524,6 +1625,20 @@ def main(
     else:
         effective_backend = "raw"
 
+    kiln_resolved: str | None = None
+    dry_run_microvm_gate_cmd: str | None = args.microvm_gate_cmd
+    if args.microvm_gate:
+        kiln_resolved = which_fn("kiln")
+        if not kiln_resolved:
+            msg = "--microvm-gate requested, but 'kiln' was not found on PATH"
+            err.write(f"ERROR: {msg}\n")
+            err.flush()
+            _emit_osc(err, osc_enabled, "error", msg)
+            return 2
+        dry_run_microvm_gate_cmd = shlex.join(
+            build_kiln_microvm_gate_cmd(kiln_resolved, host=host, closure_path="<TARGET>")
+        )
+
     build_cmd = build_nix_build_cmd(args.repo, host, remote_builders=args.remote_builders)
     clan_target_host = explicit_ssh_target if explicit_ssh_target else ("root@localhost" if is_local else None)
     clan_cmd = (
@@ -1558,7 +1673,7 @@ def main(
                 confirm_guard=args.confirm_guard,
                 require_deploy_guard=args.require_deploy_guard,
                 require_fence=args.require_fence,
-                microvm_gate_cmd=args.microvm_gate_cmd,
+                microvm_gate_cmd=dry_run_microvm_gate_cmd,
                 fleet_canary_targets=fleet_canary_targets,
                 slo_url=slo_url,
             )
@@ -1684,13 +1799,26 @@ def main(
             )
 
         def _run_microvm_gate(closure_path: str | None) -> None:
-            if args.microvm_gate_cmd is None:
+            if args.microvm_gate:
+                assert kiln_resolved is not None
+                if closure_path is None:
+                    raise DeployError(
+                        "--microvm-gate requires a built NixOS closure path (use --backend raw)",
+                        exit_code=2,
+                    )
+                gate_cmd = build_kiln_microvm_gate_cmd(
+                    kiln_resolved,
+                    host=host,
+                    closure_path=closure_path,
+                )
+            elif args.microvm_gate_cmd is not None:
+                gate_cmd = build_microvm_gate_cmd(
+                    args.microvm_gate_cmd,
+                    host=host,
+                    closure_path=closure_path,
+                )
+            else:
                 return
-            gate_cmd = build_microvm_gate_cmd(
-                args.microvm_gate_cmd,
-                host=host,
-                closure_path=closure_path,
-            )
             gate_res = runner(gate_cmd, capture_output=True)
             if gate_res.stdout:
                 out.write(gate_res.stdout)
@@ -1915,10 +2043,13 @@ def main(
                     exit_code=confirm_res.returncode or 1,
                 )
 
+        rev_res = runner(["git", "-C", args.repo, "rev-parse", "HEAD"])
+        observed_rev = (
+            rev_res.stdout.strip() if rev_res.returncode == 0 and rev_res.stdout.strip() else None
+        )
+
         if claim_handle is not None and not args.no_pause:
             try:
-                rev_res = runner(["git", "-C", args.repo, "rev-parse", "HEAD"])
-                observed_rev = rev_res.stdout.strip() if rev_res.returncode == 0 and rev_res.stdout.strip() else None
                 claims_client.report_status(
                     host,
                     observed_rev=observed_rev,
@@ -1933,6 +2064,21 @@ def main(
             except DeployError as status_exc:
                 err.write(f"WARNING: post-deploy fleet status/resume update failed: {status_exc}\n")
                 err.flush()
+
+        latest_handle = renewer.current_handle() if renewer is not None else claim_handle
+        receipt = build_deploy_receipt(
+            host=host,
+            git_commit=observed_rev,
+            prev_gen=prev_gen,
+            target_gen=deployed_target_path,
+            claim_identity=latest_handle.identity if latest_handle is not None else None,
+            fence=latest_handle.fence if latest_handle is not None else None,
+            smoke_passed=not args.skip_smoke,
+            slo_url=slo_url,
+        )
+        receipt_path = write_deploy_receipt(args.receipt_dir, receipt)
+        out.write(f"RECEIPT {receipt_path}\n")
+        out.flush()
 
         release_note = f"deploy succeeded for {host}"
         _emit_osc(err, osc_enabled, "done", f"deployed {host}")
@@ -2008,8 +2154,11 @@ def main(
                 sec_argv.append("--require-fence")
             if args.osc7501:
                 sec_argv.append("--osc7501")
+            if args.microvm_gate:
+                sec_argv.append("--microvm-gate")
             if args.microvm_gate_cmd is not None:
                 sec_argv.extend(["--microvm-gate-cmd", args.microvm_gate_cmd])
+            sec_argv.extend(["--receipt-dir", args.receipt_dir])
             sec_rc = main(
                 sec_argv,
                 runner=runner,

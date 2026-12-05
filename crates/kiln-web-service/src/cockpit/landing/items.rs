@@ -1,6 +1,7 @@
 struct TableCtx<'a> {
     op_cap: Option<&'a kiln_core::fleet::action_witnesses::VerifiedOperatorCapability>,
     barrier_pr: Option<u64>,
+    speculative: Option<&'a super::staging::SpeculativeTrainSummary>,
     hidden_modules_input: &'a str,
 }
 
@@ -9,11 +10,13 @@ pub(super) fn render_merge_queue_table(
     mt: &serde_json::Map<String, serde_json::Value>,
     active_batch: Option<&serde_json::Map<String, serde_json::Value>>,
     barrier_pr: Option<u64>,
+    speculative: Option<&super::staging::SpeculativeTrainSummary>,
     hidden_modules_input: &str,
 ) -> String {
     let ctx = TableCtx {
         op_cap,
         barrier_pr,
+        speculative,
         hidden_modules_input,
     };
     let mut rows_html = String::new();
@@ -80,8 +83,9 @@ fn render_inflight_rows(
                 .map(Vec::as_slice),
         );
         let dequeue_form = render_dequeue_form(&web_auth, ctx, pr);
+        let stack_chip = format_pr_stack_chip(ctx.speculative, pr);
         rows_html.push_str(&format!(
-            "<tr><td class=\"col-nowrap\">{state_badge}</td><td class=\"col-nowrap\">-</td><td class=\"col-nowrap\"><strong>#{pr}</strong></td><td>{}</td><td class=\"col-nowrap\">{skips}</td><td>{paths}</td><td><div class=\"actions\">{dequeue_form}</div></td></tr>",
+            "<tr><td class=\"col-nowrap\">{state_badge}</td><td class=\"col-nowrap\">-</td><td class=\"col-nowrap\"><strong>#{pr}</strong>{stack_chip}</td><td>{}</td><td class=\"col-nowrap\">{skips}</td><td>{paths}</td><td><div class=\"actions\">{dequeue_form}</div></td></tr>",
             crate::cockpit::core::util::escape_html(author),
         ));
     }
@@ -147,9 +151,24 @@ fn render_queued_row(item: &serde_json::Value, queue_len: u64, ctx: &TableCtx<'_
     let current_pos = (pos > 0).then_some(pos);
     let move_top_form = render_move_top_form(&web_auth, ctx, pr, current_pos, queue_len);
     let dequeue_form = render_dequeue_form(&web_auth, ctx, pr);
+    let stack_chip = format_pr_stack_chip(ctx.speculative, pr);
     format!(
-        "<tr><td class=\"col-nowrap\">{state_badge}</td><td class=\"col-nowrap\">{pos}</td><td class=\"col-nowrap\"><strong>#{pr}</strong></td><td>{}</td><td class=\"col-nowrap\">{skips_html}</td><td>{paths}</td><td><div class=\"actions\">{move_top_form}{dequeue_form}</div></td></tr>",
+        "<tr><td class=\"col-nowrap\">{state_badge}</td><td class=\"col-nowrap\">{pos}</td><td class=\"col-nowrap\"><strong>#{pr}</strong>{stack_chip}</td><td>{}</td><td class=\"col-nowrap\">{skips_html}</td><td>{paths}</td><td><div class=\"actions\">{move_top_form}{dequeue_form}</div></td></tr>",
         crate::cockpit::core::util::escape_html(author),
+    )
+}
+
+fn format_pr_stack_chip(
+    speculative: Option<&super::staging::SpeculativeTrainSummary>,
+    pr: u64,
+) -> String {
+    let Some(slot) = speculative.and_then(|summary| summary.slot_for_pr(pr)) else {
+        return String::new();
+    };
+    let short_id = super::staging::truncate_sha(slot.stack_identity.as_str());
+    format!(
+        " <span class=\"muted mono\">stack:{}</span>",
+        crate::cockpit::core::util::escape_html(&short_id),
     )
 }
 

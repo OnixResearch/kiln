@@ -6,6 +6,7 @@ struct StepContext<'a> {
     binding: &'a crate::jobrunner::rpc::http::RunBinding,
     directory: &'a std::path::Path,
     cancellation: &'a std::sync::atomic::AtomicBool,
+    slice_plan: Option<&'a crate::jobrunner::slice_and_triage::JobSlicePlan>,
 }
 
 struct JobState<'a> {
@@ -13,6 +14,7 @@ struct JobState<'a> {
     total_report_bytes: usize,
     log_uploads: crate::jobrunner::rpc::LogUploads,
     telemetry_sequences: std::collections::BTreeMap<&'a str, u64>,
+    last_failure_triage: Option<crate::jobrunner::slice_and_triage::JobTriageAction>,
 }
 
 // r[impl kiln.web.worker]
@@ -20,6 +22,18 @@ pub fn run_job(
     profile: &crate::worker::WorkerProfile,
     context: &crate::worker::SourceContext,
     cancellation: &std::sync::atomic::AtomicBool,
+) -> Result<i32, String> {
+    run_job_with_slice(profile, context, cancellation, None)
+}
+
+/// Execute a job run with an optional pure affected-slice plan that narrows
+/// execution targets when repository-relative changed paths stay within package
+/// boundaries.
+pub fn run_job_with_slice(
+    profile: &crate::worker::WorkerProfile,
+    context: &crate::worker::SourceContext,
+    cancellation: &std::sync::atomic::AtomicBool,
+    slice_plan: Option<&crate::jobrunner::slice_and_triage::JobSlicePlan>,
 ) -> Result<i32, String> {
     if cancellation.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(130);
@@ -44,15 +58,21 @@ pub fn run_job(
         binding: &binding,
         directory: &directory,
         cancellation,
+        slice_plan,
     };
     let mut state = JobState {
         total_artifact_bytes: 0,
         total_report_bytes: 0,
         log_uploads: crate::jobrunner::rpc::LogUploads::new(),
         telemetry_sequences: std::collections::BTreeMap::new(),
+        last_failure_triage: None,
     };
     for (step_index, step) in profile.steps.iter().enumerate() {
-        if !binding.nodes.iter().any(|node| node.id == step.node_id) {
+        if !crate::jobrunner::slice_and_triage::step_selected_for_execution(
+            &step.node_id,
+            binding.nodes.iter().map(|node| node.id.as_str()),
+            slice_plan,
+        ) {
             continue;
         }
         if cancellation.load(std::sync::atomic::Ordering::SeqCst) {
@@ -60,6 +80,15 @@ pub fn run_job(
         }
         let code = run_step(&step_ctx, &mut state, step_index, step)?;
         if code != 0 {
+            if let Some(triage) = state.last_failure_triage.as_ref() {
+                // Fixed worker-owned classification labels only; never format
+                // child output, credentials, or provider error payloads.
+                eprintln!(
+                    "kiln worker: step failure triaged class={} action={}",
+                    triage.spec().failure_class.as_str(),
+                    triage.kind_label(),
+                );
+            }
             return Ok(code);
         }
         if cancellation.load(std::sync::atomic::Ordering::SeqCst) {
@@ -83,11 +112,16 @@ fn run_step<'a>(
         .checked_add(1)
         .ok_or("worker telemetry sequence exhausted")?;
     let (cache_key, cache_observations) = restore_step_cache(ctx, step)?;
-    let step_environment = crate::jobrunner::step_runtime_environment(
+    let mut step_environment = crate::jobrunner::step_runtime_environment(
         step,
         ctx.context,
         ctx.binding.runbook.as_ref(),
     )?;
+    if let Some(plan) = ctx.slice_plan {
+        for (key, value) in plan.metadata_entries() {
+            step_environment.entry(key.to_owned()).or_insert(value);
+        }
+    }
     let clock = crate::jobrunner::exec::io::StepClock::start()?;
     let target = crate::jobrunner::rpc::http::RunTarget {
         profile: ctx.profile,
@@ -104,10 +138,25 @@ fn run_step<'a>(
         cancellation: ctx.cancellation,
         chunk_bytes: ctx.binding.log_bounds.maximum_chunk_bytes,
     };
+    let mut stderr_excerpt = crate::jobrunner::slice_and_triage::BoundedStderrExcerpt::new();
     let output = crate::jobrunner::exec::proc::execute_streamed_with_env(&spec, |chunk| {
+        if chunk.stream == crate::jobrunner::exec::pipe::Stream::Stderr {
+            stderr_excerpt.push_bytes(&chunk.bytes);
+        }
         ctx.service
             .upload_log_chunk(&target, chunk, &mut state.log_uploads)
     })?;
+    if output.code != 0 {
+        state.last_failure_triage =
+            crate::jobrunner::slice_and_triage::record_step_failure_triage(
+                ctx.binding,
+                step,
+                output.code,
+                &stderr_excerpt,
+                ctx.slice_plan,
+                &kiln_core::failure_triage::RetryHistory::default(),
+            );
+    }
     let measurement = clock.finish(crate::jobrunner::exec::io::StepSummary {
         step_index: u32::try_from(step_index).map_err(|_| "worker step index exceeds bound")?,
         exit_code: output.code,

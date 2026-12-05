@@ -80,3 +80,20 @@ flowchart TB
 - **Compile-time safety**: No silent wildcard fallbacks, no bug-class `#[allow(...)]`, and strict `no_std + alloc` determinism in core crates.
 - **Store prefix & equivocation**: All fleet CAS peers pin `/mantle/store`; any dual-host BLAKE3 digest or NAR size mismatch is flagged as `Equivocation` rather than silently cached.
 - **Single-trunk host deployment**: Fleet hosts (`britton-desktop`, `aspen3`) deploy via `onix-deploy` from `onix-core` `main` with automatic host claim fencing and rollback on smoke failure.
+
+## Phase 2: Live Production Wiring & Rising-Tide Closures
+
+Phase 2 connects the pure Phase 1 cores directly into live production shells across all four repositories while closing upstream gaps under the Cross-Repo Rising-Tide Mandate:
+
+- **`OnixResearch/kiln`**:
+  - `kiln-web-service/src/mantle/`: wires `FleetMantleScheduler`, `CacheMissCausalDiff`, and `DualHostReproducibilityProof` directly into live `MantleService` dispatch, `POST /api/mantle/build`, `GET /api/mantle/diff`, and `/etc/kiln/mantle-cas-peers.json` parsing.
+  - `kiln-web-service/src/jobrunner/` & `cockpit/landing/`: wires `kiln-ci-core` failure triage and speculative merge-train batching into live job execution and operator landing views.
+  - `kiln-fleet/`: fixes `kiln_claim` MCP multi-scope (`scope: [...]` and `files` + `repo`) decoding fail-closed, wires `verify_fence_for_action` into fleet action/delivery guards, and binds active claim fences + `/run/mantle-rust-cache/daemon.sock` into `branchfs` sandbox creation requests.
+  - `kiln-cli` & `tools/onix-deploy`: live operator CLI parity and deploy verification gates.
+- **`OnixResearch/mantle`**:
+  - `crunch-rust-cache-core` & `crunch-rust-cache`: adds pure, fail-closed `mantle-cas-peers.json` parsing and deterministic Tailscale peer ranking rejecting public IPs, non-`/mantle/store` prefixes, and malformed peer entries.
+- **`OnixResearch/kiln-cockpit-gui`**:
+  - `src/sse.rs`: adds a pure, zero-panic, bounded SSE parser for `GET /api/cockpit/events` (`mantle_status`, `fleet_summary`, `heartbeat`) with canonical route constants (`/api/cockpit/events`, `/api/mantle/build`, `/api/mantle/diff`).
+  - `src/core/data/beta/mantle.rs` & `src/views/machines/mantle.rs`: extends `MantleStatusSnapshot` with backward-compatible `recent_builds`, `last_cache_diff`, `reproducibility` (`VERIFIED 2-HOST` / `SINGLE HOST` / `EQUIVOCATION` / `NONE`), and `provenance` (`commit -> aterm -> nar -> host`) telemetry rendering.
+- **`onixcomputer/onix-core`**:
+  - `modules/mantle-fleet/default.nix`: aligns live Tailscale CAS peer IPs and pins updated `kiln`, `mantle`, and `kiln-cockpit-gui` revisions for fleet rollout via `onix-deploy`.

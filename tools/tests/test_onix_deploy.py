@@ -435,17 +435,30 @@ class FakeRunner:
                     stdout="CONFIRMED kiln-deploy-guard\n" if self.confirm_guard_rc == 0 else "",
                     stderr="" if self.confirm_guard_rc == 0 else "kiln-deploy-guard-confirm failed\n",
                 )
-        if cmd[0] in {"kiln-microvm-gate", "/usr/bin/kiln-microvm-gate"}:
+        if cmd[0] in {"kiln-microvm-gate", "/usr/bin/kiln-microvm-gate"} or (
+            len(cmd) >= 2 and os.path.basename(cmd[0]) == "kiln" and cmd[1] == "microvm-gate"
+        ):
             return subprocess.CompletedProcess(
                 cmd,
                 self.microvm_gate_rc,
-                stdout="PASS: closure boot gate succeeded\n" if self.microvm_gate_rc == 0 else "",
+                stdout='{"verdict":"pass"}\n' if self.microvm_gate_rc == 0 else "",
                 stderr="" if self.microvm_gate_rc == 0 else "FAIL: auto-restart unit\n",
             )
         raise AssertionError(f"unexpected command in FakeRunner: {cmd!r} input={input_text!r}")
 
 
 class OnixDeployTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._receipt_tmp = tempfile.TemporaryDirectory()
+        self._prev_receipt_env = os.environ.get("KILN_DEPLOY_RECEIPT_DIR")
+        os.environ["KILN_DEPLOY_RECEIPT_DIR"] = self._receipt_tmp.name
+
+    def tearDown(self) -> None:
+        if self._prev_receipt_env is None:
+            os.environ.pop("KILN_DEPLOY_RECEIPT_DIR", None)
+        else:
+            os.environ["KILN_DEPLOY_RECEIPT_DIR"] = self._prev_receipt_env
+        self._receipt_tmp.cleanup()
     def test_dirty_tree_rejected_and_allowed_with_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = make_temp_git_repo(tmp, dirty=True)
@@ -2224,6 +2237,313 @@ class OnixDeployTests(unittest.TestCase):
             )
             self.assertNotEqual(res_crit.returncode, 0)
             self.assertIn("mantle-rust-cache.service", res_crit.stderr)
+
+    def test_microvm_gate_flag_resolves_kiln_and_runs_preflight_gate(self) -> None:
+        # Happy path: --microvm-gate resolves kiln on PATH and invokes
+        # `<kiln> microvm-gate <TARGET> --host <host> --json` before nix copy / switch.
+        state = MockKilnState()
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+            receipt_dir = os.path.join(tmp, "receipts")
+            runner = FakeRunner(
+                build_stdout="/nix/store/closure-xyz-nixos-system-aspen3\n",
+                microvm_gate_rc=0,
+            )
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "aspen3",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--microvm-gate",
+                    "--receipt-dir",
+                    receipt_dir,
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+                which_fn=lambda name: "/usr/local/bin/kiln" if name == "kiln" else None,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            non_git = [c for c, _ in runner.calls if c[0] != "git"]
+            self.assertEqual(non_git[0][:2], ["nix", "build"])
+            self.assertEqual(
+                non_git[1],
+                [
+                    "/usr/local/bin/kiln",
+                    "microvm-gate",
+                    "/nix/store/closure-xyz-nixos-system-aspen3",
+                    "--host",
+                    "aspen3",
+                    "--json",
+                ],
+            )
+            self.assertEqual(non_git[2][:2], ["nix", "copy"])
+            self.assertIn("MICROVM_GATE_PASSED aspen3", out.getvalue())
+
+        # Dry-run shows resolved command without duplicating <TARGET>.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_temp_git_repo(tmp)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "aspen3",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--dry-run",
+                    "--microvm-gate",
+                ],
+                runner=FakeRunner(),
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+                which_fn=lambda name: "/usr/local/bin/kiln" if name == "kiln" else None,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            self.assertIn(
+                "microvm-gate: /usr/local/bin/kiln microvm-gate '<TARGET>' --host aspen3 --json",
+                out.getvalue(),
+            )
+            self.assertEqual(out.getvalue().count("<TARGET>"), 2)  # microvm-gate + nix copy
+
+    def test_microvm_gate_flag_fails_closed_when_kiln_missing_or_conflicting_or_failing(self) -> None:
+        # Negative 1: kiln missing on PATH -> exit 2 before claim or build.
+        state_missing = MockKilnState()
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state_missing) as srv:
+            repo = make_temp_git_repo(tmp)
+            runner = FakeRunner()
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "aspen3",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--microvm-gate",
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+                which_fn=lambda _name: None,
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("not found on PATH", err.getvalue())
+            self.assertEqual(state_missing.acquire_requests, [])
+            self.assertEqual([c for c, _ in runner.calls if c[0] != "git"], [])
+
+        # Negative 2: --microvm-gate combined with --microvm-gate-cmd -> exit 2.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_temp_git_repo(tmp)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "aspen3",
+                    "--repo",
+                    repo,
+                    "--dry-run",
+                    "--microvm-gate",
+                    "--microvm-gate-cmd",
+                    "kiln-microvm-gate",
+                ],
+                runner=FakeRunner(),
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+                which_fn=lambda name: "/usr/local/bin/kiln" if name == "kiln" else None,
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("cannot be combined", err.getvalue())
+
+        # Negative 3: kiln microvm-gate returns non-zero -> blocks copy/switch, releases claim, no receipt.
+        state_fail = MockKilnState()
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state_fail) as srv:
+            repo = make_temp_git_repo(tmp)
+            receipt_dir = os.path.join(tmp, "receipts")
+            runner = FakeRunner(microvm_gate_rc=1)
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "aspen3",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--microvm-gate",
+                    "--receipt-dir",
+                    receipt_dir,
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+                which_fn=lambda name: "/usr/local/bin/kiln" if name == "kiln" else None,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("microvm gate failed", err.getvalue())
+            self.assertEqual([c for c, _ in runner.calls if c[:2] == ["nix", "copy"]], [])
+            self.assertEqual([c for c, _ in runner.calls if c[0] == "ssh"], [])
+            self.assertEqual(len(state_fail.release_requests), 1)
+            self.assertFalse(os.path.exists(receipt_dir))
+
+    def test_deploy_provenance_receipt_emitted_deterministically_and_skipped_on_dry_run_or_failure(
+        self,
+    ) -> None:
+        # Pure determinism check
+        fixed_now = onix_deploy.datetime(2026, 12, 5, 18, 48, 35, tzinfo=onix_deploy.timezone.utc)
+        r1 = onix_deploy.build_deploy_receipt(
+            host="britton-desktop",
+            git_commit="abc123def456",
+            prev_gen="/nix/store/prev-gen",
+            target_gen="/nix/store/new-gen",
+            claim_identity="a" * 64,
+            fence=42,
+            smoke_passed=True,
+            slo_url="http://127.0.0.1:8095/healthz",
+            now_utc=fixed_now,
+        )
+        r2 = onix_deploy.build_deploy_receipt(
+            host="britton-desktop",
+            git_commit="abc123def456",
+            prev_gen="/nix/store/prev-gen",
+            target_gen="/nix/store/new-gen",
+            claim_identity="a" * 64,
+            fence=42,
+            smoke_passed=True,
+            slo_url="http://127.0.0.1:8095/healthz",
+            now_utc=fixed_now,
+        )
+        self.assertEqual(r1, r2)
+        self.assertEqual(r1["schema"], "kiln.deploy-receipt.v1")
+        self.assertEqual(r1["timestamp_utc"], "2026-12-05T18:48:35Z")
+        self.assertEqual(len(str(r1["receipt_sha256"])), 64)
+        self.assertEqual(onix_deploy.receipt_filename(r1), onix_deploy.receipt_filename(r2))
+
+        # Happy path deploy writes receipt and prints RECEIPT <path>
+        state = MockKilnState(slo_status=200)
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state) as srv:
+            repo = make_temp_git_repo(tmp)
+            receipt_dir = os.path.join(tmp, "custom-receipts")
+            head_sha = subprocess.run(
+                ["git", "-C", repo, "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            runner = FakeRunner(
+                prev_gen="/nix/store/prev-gen-nixos-system-britton-desktop",
+                build_stdout="/nix/store/target-gen-nixos-system-britton-desktop\n",
+            )
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--slo-url",
+                    f"{srv.url}/healthz",
+                    "--receipt-dir",
+                    receipt_dir,
+                ],
+                runner=runner,
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            receipt_lines = [
+                ln for ln in out.getvalue().splitlines() if ln.startswith("RECEIPT ")
+            ]
+            self.assertEqual(len(receipt_lines), 1, msg=out.getvalue())
+            receipt_path = receipt_lines[0][len("RECEIPT ") :].strip()
+            self.assertTrue(receipt_path.startswith(receipt_dir))
+            self.assertTrue(os.path.isfile(receipt_path))
+            with open(receipt_path, "r", encoding="utf-8") as handle:
+                doc = json.load(handle)
+            self.assertEqual(doc["schema"], "kiln.deploy-receipt.v1")
+            self.assertEqual(doc["host"], "britton-desktop")
+            self.assertEqual(doc["git_commit"], head_sha)
+            self.assertEqual(doc["prev_gen"], "/nix/store/prev-gen-nixos-system-britton-desktop")
+            self.assertEqual(doc["target_gen"], "/nix/store/target-gen-nixos-system-britton-desktop")
+            self.assertEqual(doc["claim_identity"], state.identity)
+            self.assertEqual(doc["fence"], state.fence)
+            self.assertTrue(doc["smoke_passed"])
+            self.assertEqual(doc["slo_url"], f"{srv.url}/healthz")
+            self.assertTrue(doc["timestamp_utc"].endswith("Z"))
+
+        # Dry-run skips receipt emission cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = make_temp_git_repo(tmp)
+            dry_receipt_dir = os.path.join(tmp, "dry-receipts")
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--dry-run",
+                    "--receipt-dir",
+                    dry_receipt_dir,
+                ],
+                runner=FakeRunner(),
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 0, msg=err.getvalue())
+            self.assertNotIn("RECEIPT ", out.getvalue())
+            self.assertFalse(os.path.exists(dry_receipt_dir))
+
+        # Smoke failure + rollback emits NO receipt
+        state_rb = MockKilnState()
+        with tempfile.TemporaryDirectory() as tmp, MockKilnServer(state_rb) as srv:
+            repo = make_temp_git_repo(tmp)
+            rb_receipt_dir = os.path.join(tmp, "rb-receipts")
+            out, err = io.StringIO(), io.StringIO()
+            rc = onix_deploy.main(
+                [
+                    "britton-desktop",
+                    "--repo",
+                    repo,
+                    "--backend",
+                    "raw",
+                    "--claims-url",
+                    srv.url,
+                    "--receipt-dir",
+                    rb_receipt_dir,
+                ],
+                runner=FakeRunner(smoke_rc=1),
+                stdout=out,
+                stderr=err,
+                local_hostname="britton-desktop",
+                install_signals=False,
+            )
+            self.assertEqual(rc, 1)
+            self.assertNotIn("RECEIPT ", out.getvalue())
+            self.assertFalse(os.path.exists(rb_receipt_dir))
 
 
 if __name__ == "__main__":

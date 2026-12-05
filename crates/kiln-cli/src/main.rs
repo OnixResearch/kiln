@@ -5,6 +5,7 @@ mod doctor;
 mod evidence;
 mod init;
 mod mantle;
+mod microvm_gate;
 mod nativegit;
 mod qualification;
 mod runtime;
@@ -17,6 +18,7 @@ const COMMAND_SERVE: &str = "serve";
 const COMMAND_FLEET: &str = "fleet";
 const COMMAND_CI: &str = "ci";
 const COMMAND_MANTLE: &str = "mantle";
+const COMMAND_MICROVM_GATE: &str = "microvm-gate";
 const COMMAND_EVIDENCE: &str = "evidence";
 const COMMAND_HOST_QUALIFY: &str = "host-qualify";
 const COMMAND_COCKPIT: &str = "cockpit";
@@ -67,6 +69,8 @@ Verification & Core:
   host-qualify COHORT RECEIPT ARTIFACT_ROOT
       check a host qualification receipt and its retained artifacts against
       the expected cohort
+  microvm-gate CLOSURE_PATH [--host HOST] [--coordinator] [--audit-json PATH] [--json]
+      validate a NixOS system closure path and evaluate pre-deploy microVM boot audits
   native-git qualify --request PATH --enrollment PATH --service-profile PATH --review-profile PATH --execute
       perform one explicitly authorized guarded native-Git delivery;
       no PR creation or force-push
@@ -194,6 +198,7 @@ fn run_cli(mut arguments: impl Iterator<Item = String>, context: &runtime::Proce
         COMMAND_FLEET => run_fleet(arguments, context),
         COMMAND_CI => run_ci(arguments),
         COMMAND_MANTLE => std::process::exit(mantle::run(arguments, context)),
+        COMMAND_MICROVM_GATE => std::process::exit(microvm_gate::run(arguments)),
         COMMAND_EVIDENCE => run_evidence(arguments),
         COMMAND_HOST_QUALIFY => run_host_qualify(arguments),
         COMMAND_COCKPIT => std::process::exit(cockpit::run(arguments, context)),

@@ -100,6 +100,9 @@ pub(in crate::gateway::leases) struct NarrowBody {
 pub(in crate::gateway::leases) struct HandoffBody {
     pub(in crate::gateway::leases) fence: u64,
     pub(in crate::gateway::leases) commit: String,
+    #[serde(default = "crate::runtime::default_none")]
+    pub(in crate::gateway::leases) fence_attestation:
+        Option<kiln_fleet_core::admission::FenceAttestation>,
 }
 
 #[derive(serde::Deserialize)]

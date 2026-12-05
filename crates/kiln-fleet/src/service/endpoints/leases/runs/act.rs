@@ -19,6 +19,20 @@ impl crate::gateway::core::Service {
             .fleet_state()
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
         let session = find_handoff_session(&state, &attempt, body.fence, machine)?;
+        let verified_attestation = match body.fence_attestation.as_ref() {
+            Some(attestation) => {
+                let verified = crate::delivery::fence::verify_claim_registry_fence(
+                    &state.claims,
+                    attestation,
+                    now_ms,
+                )
+                .map_err(|error| {
+                    crate::gateway::core::err_reply(409, &error.code, error.message)
+                })?;
+                Some(verified)
+            }
+            None => None,
+        };
         implementer
             .authorize_current(&attempt, body.fence, now_ms)
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
@@ -49,6 +63,9 @@ impl crate::gateway::core::Service {
                 "machine": machine,
                 "released_claims": claim_summary.released_claims,
                 "after_fence": claim_summary.after_fence,
+                "attestation_digest": verified_attestation
+                    .as_ref()
+                    .map(|verified| verified.attestation_digest.as_str()),
             }),
         );
         let mut reply = serde_json::json!({ "session": observed });
@@ -60,6 +77,12 @@ impl crate::gateway::core::Service {
                 obj.insert(
                     "released_claims".to_owned(),
                     serde_json::json!(claim_summary.released_claims),
+                );
+            }
+            if let Some(verified) = verified_attestation {
+                obj.insert(
+                    "attestation_digest".to_owned(),
+                    serde_json::json!(verified.attestation_digest),
                 );
             }
         }

@@ -10,13 +10,17 @@ pub(crate) mod exec;
 pub mod materialize;
 pub(crate) mod rpc;
 mod runner;
+pub mod slice_and_triage;
 pub mod writeback;
 
 pub use exec::cfg::{SourceContext, Step, WorkerProfile};
 pub use kiln_cairn_service::source_auth;
 pub use kiln_review_service::files;
 pub use rpc::{ExecutionBinding, ExecutionLogUpload, LogBounds, ServiceClient, ServiceConnection};
-pub use runner::run_job;
+pub use runner::{run_job, run_job_with_slice};
+pub use slice_and_triage::{
+    JobSlicePlan, JobTriageAction, plan_job_affected_slice, triage_failed_job,
+};
 
 /// Entry point for the worker heartbeat CLI subcommand.
 pub fn heartbeat_cli_main(arguments: impl Iterator<Item = String>) -> i32 {

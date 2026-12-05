@@ -29,12 +29,17 @@ pub(in crate::cockpit) fn render_merge_queue_section_with_hidden(
     {
         body.push_str(&super::staging::render_merge_queue_preview(preview));
     }
+    let speculative = super::staging::project_speculative_train_summary(mt);
+    if let Some(summary) = speculative.as_ref() {
+        body.push_str(&super::staging::render_speculative_train_summary(summary));
+    }
     body.push_str(&super::staging::render_merge_queue_metrics(mt));
     body.push_str(&super::items::render_merge_queue_table(
         op_cap,
         mt,
         active_batch,
         barrier_pr,
+        speculative.as_ref(),
         hidden_modules_input,
     ));
     body.push_str(&super::feed::render_merge_queue_events(mt));

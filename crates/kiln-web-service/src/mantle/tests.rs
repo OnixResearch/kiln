@@ -1,19 +1,23 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use kiln_adapter_mantle::{BuilderHealth, PlacementError, ReproducibilityVerdict};
 use kiln_core::build::{
-    BuildCacheKind, BuildEvaluationObservation, BuildEvaluationOutcome, BuildProductObservation,
-    BuildStoreObjectObservation,
+    BuildCacheKind, BuildEvaluationObservation, BuildEvaluationOutcome, BuildInputObservation,
+    BuildProductObservation, BuildStoreObjectObservation,
 };
 use kiln_core::types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
 
 use super::core::{
-    DEFAULT_STORE_PREFIX, DOCTOR_CACHE_TTL_MS, MANTLE_STATUS_SCHEMA, MAX_BUILDERS,
-    MAX_ENROLLED_PROJECTS, MantleBuilderEntry, MantleHostFacts, MantleMetricsState, MantleStatus,
-    build_status_snapshot, parse_build_request_json, parse_builders_json, parse_doctor_ok,
-    parse_project_configs_json, parse_projects_json, reconcile_builder_liveness,
-    select_allowlisted_project, validate_project_name,
+    CAS_PEERS_FILE_SCHEMA, DEFAULT_STORE_PREFIX, DOCTOR_CACHE_TTL_MS, MANTLE_STATUS_SCHEMA,
+    MAX_BUILDERS, MAX_CAS_PEERS, MAX_ENROLLED_PROJECTS, MantleBuilderEntry, MantleHostFacts,
+    MantleMetricsState, MantleStatus, ObservationRecordContext, attestation_from_observation,
+    build_fleet_candidates, build_status_snapshot, compute_reproducibility,
+    map_reproducibility_verdict, parse_build_request_json, parse_builders_json,
+    parse_cas_peers_json, parse_doctor_ok, parse_project_configs_json, parse_projects_json,
+    plan_build_dispatch, reconcile_builder_liveness, select_allowlisted_project,
+    validate_project_name,
 };
 use super::{
     BUILD_ROUTE, CANARY_ROUTE, DIFF_ROUTE, MantleService, STATUS_ROUTE, build_response,
@@ -97,6 +101,7 @@ fn status_snapshot_matches_shared_json_contract() {
                 "bounded-exec".to_owned(),
                 "cap-root".to_owned(),
             ],
+            host_system_path: Some("/nix/store/00000000000000000000000000000000-nixos-system-britton-desktop".to_owned()),
         },
         &metrics,
     );
@@ -498,6 +503,7 @@ fn cockpit_sse_frame_builder_emits_typed_json_frames() {
                 online: true,
             }],
             enrolled_projects: vec!["kiln".to_owned()],
+            host_system_path: Some("/nix/store/11111111111111111111111111111111-nixos-system-britton-desktop".to_owned()),
         },
         &MantleMetricsState::default(),
     );
@@ -511,6 +517,14 @@ fn cockpit_sse_frame_builder_emits_typed_json_frames() {
     let mantle_json: serde_json::Value =
         serde_json::from_str(&frames.mantle_status).unwrap_or_else(|_| unreachable!());
     assert_eq!(mantle_json.get("schema"), Some(&serde_json::json!(MANTLE_STATUS_SCHEMA)));
+    assert_eq!(
+        mantle_json
+            .get("provenance")
+            .and_then(|p| p.get("host_system_path")),
+        Some(&serde_json::json!(
+            "/nix/store/11111111111111111111111111111111-nixos-system-britton-desktop"
+        ))
+    );
     let fleet_json: serde_json::Value =
         serde_json::from_str(&frames.fleet_summary).unwrap_or_else(|_| unreachable!());
     assert_eq!(fleet_json.get("builders_online"), Some(&serde_json::json!(1)));
@@ -518,4 +532,355 @@ fn cockpit_sse_frame_builder_emits_typed_json_frames() {
     let hb_json: serde_json::Value =
         serde_json::from_str(&frames.heartbeat).unwrap_or_else(|_| unreachable!());
     assert_eq!(hb_json.get("mantle_healthy"), Some(&serde_json::json!(true)));
+}
+
+#[test]
+fn parse_cas_peers_json_validates_v1_schema_and_rejects_invalid_inputs() {
+    let valid = br#"{
+        "schema": "kiln.mantle-cas-peers.v1",
+        "transport": "tailscale-only",
+        "store_prefix": "/mantle/store",
+        "peers": [
+            {
+                "host": "britton-desktop",
+                "address": "100.110.43.11",
+                "transport": "tailscale-only",
+                "cache_endpoint": "http://100.110.43.11:7780",
+                "role": "coordinator+builder",
+                "capabilities": ["x86_64-linux", "mantle-cas", "rust-cache", "kvm"]
+            },
+            {
+                "host": "aspen3",
+                "address": "100.108.13.4",
+                "transport": "tailscale-only",
+                "cache_endpoint": "http://100.108.13.4:7780",
+                "role": "builder",
+                "capabilities": ["x86_64-linux", "mantle-cas", "rust-cache"]
+            },
+            {
+                "host": "aspen1",
+                "address": "100.100.103.95",
+                "transport": "tailscale-only",
+                "cache_endpoint": "http://100.100.103.95:7780",
+                "role": "builder",
+                "capabilities": ["x86_64-linux", "mantle-cas", "rust-cache"]
+            }
+        ]
+    }"#;
+    let parsed = parse_cas_peers_json(valid).unwrap_or_else(|_| unreachable!());
+    assert_eq!(parsed.schema, CAS_PEERS_FILE_SCHEMA);
+    assert_eq!(parsed.store_prefix, DEFAULT_STORE_PREFIX);
+    assert_eq!(parsed.peers.len(), 3);
+    assert_eq!(
+        parsed.peers.first().map(|p| p.host.as_str()),
+        Some("britton-desktop")
+    );
+    assert_eq!(
+        parsed.peers.first().map(|p| p.address.as_str()),
+        Some("100.110.43.11")
+    );
+    assert_eq!(parsed.peers.get(2).map(|p| p.host.as_str()), Some("aspen1"));
+    assert_eq!(
+        parsed.peers.get(2).map(|p| p.address.as_str()),
+        Some("100.100.103.95")
+    );
+
+    // Negative cases: malformed JSON, unknown field, wrong schema, empty capabilities, over-bound
+    assert_eq!(parse_cas_peers_json(b"{bad"), Err("mantle_cas_peers_malformed"));
+    assert_eq!(
+        parse_cas_peers_json(
+            br#"{"schema":"kiln.mantle-cas-peers.v1","transport":"tailscale-only","store_prefix":"/mantle/store","peers":[],"unexpected":true}"#
+        ),
+        Err("mantle_cas_peers_malformed")
+    );
+    assert_eq!(
+        parse_cas_peers_json(
+            br#"{"schema":"wrong.v1","transport":"tailscale-only","store_prefix":"/mantle/store","peers":[]}"#
+        ),
+        Err("mantle_cas_peers_schema_mismatch")
+    );
+    assert_eq!(
+        parse_cas_peers_json(
+            br#"{"schema":"kiln.mantle-cas-peers.v1","transport":"tailscale-only","store_prefix":"/mantle/store","peers":[{"host":"aspen1","address":"100.100.103.95","transport":"tailscale-only","cache_endpoint":"http://100.100.103.95:7780","role":"builder","capabilities":[]}]}"#
+        ),
+        Err("mantle_cas_peers_entry_invalid")
+    );
+    let too_many_peers: Vec<_> = (0..=MAX_CAS_PEERS)
+        .map(|i| {
+            serde_json::json!({
+                "host": format!("peer-{i}"),
+                "address": "100.64.0.1",
+                "transport": "tailscale-only",
+                "cache_endpoint": "http://100.64.0.1:7780",
+                "role": "builder",
+                "capabilities": ["x86_64-linux"]
+            })
+        })
+        .collect();
+    let too_many_bytes = serde_json::to_vec(&serde_json::json!({
+        "schema": CAS_PEERS_FILE_SCHEMA,
+        "transport": "tailscale-only",
+        "store_prefix": "/mantle/store",
+        "peers": too_many_peers
+    }))
+    .unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        parse_cas_peers_json(&too_many_bytes),
+        Err("mantle_cas_peers_limit_exceeded")
+    );
+}
+
+#[test]
+fn fleet_scheduler_places_on_healthy_builder_and_excludes_draining_or_offline() {
+    let cas_peers = parse_cas_peers_json(
+        br#"{
+            "schema": "kiln.mantle-cas-peers.v1",
+            "transport": "tailscale-only",
+            "store_prefix": "/mantle/store",
+            "peers": [
+                {"host": "britton-desktop", "address": "100.110.43.11", "transport": "tailscale-only", "cache_endpoint": "http://100.110.43.11:7780", "role": "coordinator+builder", "capabilities": ["x86_64-linux", "mantle-cas"]},
+                {"host": "aspen3", "address": "100.108.13.4", "transport": "tailscale-only", "cache_endpoint": "http://100.108.13.4:7780", "role": "builder", "capabilities": ["x86_64-linux", "mantle-cas"]},
+                {"host": "aspen1", "address": "100.100.103.95", "transport": "tailscale-only", "cache_endpoint": "http://100.100.103.95:7780", "role": "builder", "capabilities": ["x86_64-linux", "mantle-cas"]}
+            ]
+        }"#,
+    )
+    .unwrap_or_else(|_| unreachable!());
+
+    let fleet_machines = serde_json::json!({
+        "machines": [
+            {"machine": "britton-desktop", "health": "available", "draining": true, "total_cpu_cores": 32, "active_cpu_cores": 0},
+            {"machine": "aspen3", "health": "available", "draining": false, "total_cpu_cores": 32, "active_cpu_cores": 2},
+            {"machine": "aspen1", "health": "offline", "draining": false, "total_cpu_cores": 32, "active_cpu_cores": 0}
+        ]
+    });
+
+    let candidates = build_fleet_candidates(&[], Some(&cas_peers), Some(&fleet_machines), true);
+    assert_eq!(candidates.len(), 3);
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c.host_id == "britton-desktop" && c.health == BuilderHealth::Draining)
+    );
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c.host_id == "aspen3" && c.health == BuilderHealth::Healthy)
+    );
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c.host_id == "aspen1" && c.health == BuilderHealth::Offline)
+    );
+
+    let placement = plan_build_dispatch(
+        sample_content_id(0x42),
+        "x86_64-linux",
+        BTreeSet::new(),
+        &candidates,
+    )
+    .unwrap_or_else(|_| unreachable!());
+    assert_eq!(placement.selected_host, "aspen3");
+    assert!(placement.decision_digest.starts_with("b3:"));
+    assert_eq!(placement.eligible_candidates, 1);
+    assert_eq!(placement.excluded_candidates, 2);
+
+    // Unsupported system returns typed error
+    assert_eq!(
+        plan_build_dispatch(
+            sample_content_id(0x42),
+            "aarch64-darwin",
+            BTreeSet::new(),
+            &candidates,
+        ),
+        Err(PlacementError::UnsupportedSystem {
+            system: "aarch64-darwin".to_owned(),
+        })
+    );
+
+    // All draining/offline returns NoEligibleBuilder
+    let all_unavailable = serde_json::json!({
+        "machines": [
+            {"machine": "britton-desktop", "health": "available", "draining": true},
+            {"machine": "aspen3", "health": "degraded", "draining": false},
+            {"machine": "aspen1", "health": "offline", "draining": false}
+        ]
+    });
+    let no_healthy = build_fleet_candidates(&[], Some(&cas_peers), Some(&all_unavailable), true);
+    assert_eq!(
+        plan_build_dispatch(
+            sample_content_id(0x42),
+            "x86_64-linux",
+            BTreeSet::new(),
+            &no_healthy,
+        ),
+        Err(PlacementError::NoEligibleBuilder)
+    );
+
+    // Empty pool returns EmptyPool
+    assert_eq!(
+        plan_build_dispatch(sample_content_id(0x42), "x86_64-linux", BTreeSet::new(), &[]),
+        Err(PlacementError::EmptyPool)
+    );
+}
+
+#[test]
+fn causal_diff_wire_emits_structured_reasons_for_consecutive_fingerprints() {
+    let mut state = MantleMetricsState::default();
+    let mut first_obs = sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::None, true);
+    first_obs.inputs.push(BuildInputObservation {
+        path: "/mantle/store/aaa-rustc".to_owned(),
+        nar_sha256: "11".repeat(32),
+        nar_size: 1024,
+    });
+    state.record_observation_with_context(
+        "project:kiln",
+        &first_obs,
+        1_700_000_001_000,
+        ObservationRecordContext {
+            store_prefix: "/mantle/store",
+            host_id: "britton-desktop",
+            host_system_path: Some("/nix/store/sys-a"),
+            placement: None,
+        },
+    );
+
+    let mut second_obs = sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::None, true);
+    second_obs.builder_identity = sample_content_id(0x77);
+    second_obs.receipt_identity = Some(sample_content_id(0xbc));
+    second_obs.inputs.push(BuildInputObservation {
+        path: "/mantle/store/aaa-rustc".to_owned(),
+        nar_sha256: "22".repeat(32),
+        nar_size: 2048,
+    });
+    if let Some(product) = second_obs.products.first_mut() {
+        product.artifact_identity = sample_content_id(0xde);
+    }
+    state.record_observation_with_context(
+        "project:kiln",
+        &second_obs,
+        1_700_000_002_000,
+        ObservationRecordContext {
+            store_prefix: "/nix/store",
+            host_id: "aspen3",
+            host_system_path: Some("/nix/store/sys-b"),
+            placement: None,
+        },
+    );
+
+    let diff = state.latest_diff();
+    assert!(diff.summary.contains("[diff:b3:"));
+    assert!(
+        diff.changed_inputs
+            .iter()
+            .any(|reason| reason.starts_with("store_prefix_changed:"))
+    );
+    assert!(
+        diff.changed_inputs
+            .iter()
+            .any(|reason| reason.starts_with("builder_changed:"))
+    );
+    assert!(
+        diff.changed_inputs
+            .iter()
+            .any(|reason| reason.starts_with("input_derivation_changed: /mantle/store/aaa-rustc"))
+    );
+    assert!(
+        diff.changed_inputs
+            .iter()
+            .any(|reason| reason.starts_with("output_hash_diverged:"))
+    );
+}
+
+#[test]
+fn dual_host_reproducibility_proof_verifies_distinct_hosts_and_detects_equivocation() {
+    assert_eq!(
+        map_reproducibility_verdict(ReproducibilityVerdict::VerifiedBitForBit),
+        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::VerifiedDualHost
+    );
+    assert_eq!(
+        map_reproducibility_verdict(ReproducibilityVerdict::EquivocationDetected),
+        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::Equivocation
+    );
+    assert_eq!(
+        map_reproducibility_verdict(ReproducibilityVerdict::SameHostRejected),
+        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::SingleHost
+    );
+    assert_eq!(
+        map_reproducibility_verdict(ReproducibilityVerdict::InvalidDigest),
+        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::None
+    );
+
+    let obs = sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::Local, true);
+    let mut state = MantleMetricsState::default();
+
+    // First host build -> SingleHost
+    state.record_observation_with_context(
+        "project:kiln",
+        &obs,
+        1_700_000_010_000,
+        ObservationRecordContext {
+            store_prefix: DEFAULT_STORE_PREFIX,
+            host_id: "britton-desktop",
+            host_system_path: Some("/nix/store/abc-nixos-system-britton-desktop"),
+            placement: None,
+        },
+    );
+    assert_eq!(
+        state.reproducibility,
+        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::SingleHost
+    );
+    assert_eq!(
+        state
+            .provenance
+            .as_ref()
+            .map(|p| p.host_system_path.as_str()),
+        Some("/nix/store/abc-nixos-system-britton-desktop")
+    );
+
+    // Same host repeating -> still SingleHost (SameHostRejected)
+    state.record_observation_with_context(
+        "project:kiln",
+        &obs,
+        1_700_000_011_000,
+        ObservationRecordContext {
+            store_prefix: DEFAULT_STORE_PREFIX,
+            host_id: "britton-desktop",
+            host_system_path: Some("/nix/store/abc-nixos-system-britton-desktop"),
+            placement: None,
+        },
+    );
+    assert_eq!(
+        state.reproducibility,
+        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::SingleHost
+    );
+
+    // Distinct second host with identical digests -> VerifiedDualHost
+    state.record_observation_with_context(
+        "project:kiln",
+        &obs,
+        1_700_000_012_000,
+        ObservationRecordContext {
+            store_prefix: DEFAULT_STORE_PREFIX,
+            host_id: "aspen3",
+            host_system_path: Some("/nix/store/def-nixos-system-aspen3"),
+            placement: None,
+        },
+    );
+    assert_eq!(
+        state.reproducibility,
+        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::VerifiedDualHost
+    );
+
+    // Distinct host with divergent output_blake3 -> Equivocation
+    let att_a = attestation_from_observation("britton-desktop", DEFAULT_STORE_PREFIX, &obs);
+    let mut diverged_obs = obs.clone();
+    if let Some(product) = diverged_obs.products.first_mut() {
+        product.artifact_identity = sample_content_id(0xff);
+    }
+    let att_b = attestation_from_observation("aspen1", DEFAULT_STORE_PREFIX, &diverged_obs);
+    let current_build = state.last_build.as_ref().unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        compute_reproducibility(None, current_build, &diverged_obs, &[att_a, att_b]),
+        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::Equivocation
+    );
 }

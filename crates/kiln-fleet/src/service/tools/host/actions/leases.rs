@@ -8,12 +8,17 @@ enum ListCardinality {
     NonEmpty,
 }
 
+enum ClaimScopeInput {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
 pub(super) fn build_acquire(
     arguments: &serde_json::Value,
     holder_tool: &str,
 ) -> Result<super::PreparedRequest, String> {
-    let purpose = super::require_str(arguments, "kiln_claim", "purpose")?;
-    let session = super::require_str(arguments, "kiln_claim", "session")?;
+    let purpose = require_non_empty_str(arguments, "kiln_claim", "purpose")?;
+    let session = require_non_empty_str(arguments, "kiln_claim", "session")?;
     let lease_minutes = opt_positive_u64(arguments, "kiln_claim", "lease_minutes")?;
     let mut body = serde_json::json!({
         "purpose": purpose,
@@ -23,12 +28,26 @@ pub(super) fn build_acquire(
     let Some(object) = body.as_object_mut() else {
         return Err("kiln_claim internal body construction error".to_owned());
     };
-    let has_scope = insert_claim_scope(arguments, object)?;
+    let scope_input = parse_claim_scope(arguments)?;
+    let has_scope = match scope_input {
+        Some(ClaimScopeInput::Single(single)) => {
+            object.insert("scope".into(), serde_json::json!(single));
+            true
+        }
+        Some(ClaimScopeInput::Multiple(scopes)) => {
+            object.insert("scopes".into(), serde_json::json!(scopes));
+            true
+        }
+        None => false,
+    };
     let has_files = insert_non_empty_string_array(arguments, "kiln_claim", "files", object)?;
-    if !has_scope && !has_files {
-        return Err("kiln_claim requires `scope` or `files`".to_owned());
+    let has_repo = insert_optional_claim_fields(arguments, lease_minutes, object)?;
+    if has_files && !has_repo {
+        return Err("kiln_claim files requires a non-empty string repo".to_owned());
     }
-    insert_optional_claim_fields(arguments, lease_minutes, object)?;
+    if !has_scope && !has_files {
+        return Err("kiln_claim requires `scope` or `files` with `repo`".to_owned());
+    }
     Ok(super::json_tracked(
         "POST",
         "/v1/claims".to_owned(),
@@ -37,37 +56,61 @@ pub(super) fn build_acquire(
     ))
 }
 
-fn insert_claim_scope(
-    arguments: &serde_json::Value,
-    object: &mut serde_json::Map<String, serde_json::Value>,
-) -> Result<bool, String> {
+fn parse_claim_scope(arguments: &serde_json::Value) -> Result<Option<ClaimScopeInput>, String> {
     let Some(raw) = arguments.get("scope").filter(|val| !val.is_null()) else {
-        return Ok(false);
+        return Ok(None);
     };
-    if let Some(single) = raw.as_str() {
-        object.insert("scope".into(), serde_json::json!(single));
-        return Ok(true);
+    match raw {
+        serde_json::Value::String(single) => {
+            if single.trim().is_empty() {
+                return Err("kiln_claim scope must not be empty".to_owned());
+            }
+            Ok(Some(ClaimScopeInput::Single(single.clone())))
+        }
+        serde_json::Value::Array(_) => {
+            let scopes =
+                parse_string_list(raw, "kiln_claim", "scope", ListCardinality::NonEmpty)?;
+            Ok(Some(ClaimScopeInput::Multiple(scopes)))
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::Object(_) => Err(
+            "kiln_claim scope must be a non-empty string or non-empty array of strings".to_owned(),
+        ),
     }
-    let scopes = parse_string_list(raw, "kiln_claim", "scope", ListCardinality::NonEmpty)?;
-    object.insert("scopes".into(), serde_json::json!(scopes));
-    Ok(true)
+}
+
+fn require_non_empty_str(
+    arguments: &serde_json::Value,
+    operation: &str,
+    key: &str,
+) -> Result<String, String> {
+    let value = super::require_str(arguments, operation, key)?;
+    if value.trim().is_empty() {
+        return Err(format!("{operation} {key} must not be empty"));
+    }
+    Ok(value)
 }
 
 fn insert_optional_claim_fields(
     arguments: &serde_json::Value,
     lease_minutes: Option<u64>,
     object: &mut serde_json::Map<String, serde_json::Value>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if let Some(minutes) = lease_minutes {
         object.insert("lease_minutes".into(), serde_json::json!(minutes));
     }
-    if let Some(raw_repo) = arguments.get("repo").filter(|val| !val.is_null()) {
+    let has_repo = if let Some(raw_repo) = arguments.get("repo").filter(|val| !val.is_null()) {
         let repo = raw_repo
             .as_str()
             .filter(|val| !val.trim().is_empty())
             .ok_or("kiln_claim repo must be a non-empty string")?;
         object.insert("repo".into(), serde_json::json!(repo));
-    }
+        true
+    } else {
+        false
+    };
     if let Some(raw_pinned) = arguments.get("pinned").filter(|val| !val.is_null()) {
         let pinned = parse_string_list(
             raw_pinned,
@@ -96,7 +139,7 @@ fn insert_optional_claim_fields(
             .ok_or("kiln_claim wait_secs must be an integer between 1 and 300")?;
         object.insert("wait_secs".into(), serde_json::json!(wait));
     }
-    Ok(())
+    Ok(has_repo)
 }
 
 fn insert_non_empty_string_array(

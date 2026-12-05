@@ -9,6 +9,7 @@ pub mod core;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ use bounded_exec::{
 };
 use kiln_adapter_mantle::{
     BoundedMantleRuntime, MantleAdapter, MantleAdapterLimits, MantleProfile, MantleRuntime,
-    MantleRuntimeBinding,
+    MantleRuntimeBinding, PlacementError,
 };
 use kiln_core::build::{BuildEffectPlan, BuildEvaluationObservation};
 use kiln_core::types::{
@@ -52,6 +53,8 @@ const POLICY_DOMAIN: &str = "kiln.mantle.web.policy.v1";
 const BUILDER_DOMAIN: &str = "kiln.mantle.web.builder.v1";
 const WORKER_DOMAIN: &str = "kiln.mantle.web.worker.v1";
 const IDEMPOTENCY_DOMAIN: &str = "kiln.mantle.web.idempotency.v1";
+const DISPATCH_DERIVATION_DOMAIN: &str = "kiln.mantle.web.dispatch-derivation.v1";
+const CURRENT_SYSTEM_SYMLINK: &str = "/run/current-system";
 
 const DEFAULT_SYSTEM_BIN_DIRS: &[&str] = &["/run/current-system/sw/bin", "/usr/bin", "/bin"];
 
@@ -115,6 +118,7 @@ impl MantleService {
         if !plan_path.is_absolute() || !plan_path.is_file() {
             return Err((503, "mantle_canary_plan_missing"));
         }
+        let placement = plan_live_fleet_dispatch(&cfg, &cfg.canary_plan, &plan_path, fleet, true)?;
         let observation = execute_canary_build(
             mantle_bin,
             cfg.bwrap_bin.as_deref(),
@@ -126,8 +130,23 @@ impl MantleService {
         let now_wall = crate::host::wall_ms();
         let now_mono = crate::host::mono_ms();
         let doctor_ok = observation.outcome == kiln_core::build::BuildEvaluationOutcome::Success;
+        let host_system_path = read_current_system_path();
+        let host_id = placement
+            .as_ref()
+            .map_or("local", |decision| decision.selected_host.as_str())
+            .to_owned();
         if let Ok(mut guard) = self.state.lock() {
-            guard.record_observation(&cfg.canary_plan, &observation, now_wall);
+            guard.record_observation_with_context(
+                &cfg.canary_plan,
+                &observation,
+                now_wall,
+                core::ObservationRecordContext {
+                    store_prefix: &cfg.store_prefix,
+                    host_id: &host_id,
+                    host_system_path: host_system_path.as_deref(),
+                    placement,
+                },
+            );
             if doctor_ok {
                 guard.update_doctor_cache(true, now_mono);
             }
@@ -136,12 +155,13 @@ impl MantleService {
     }
 
     /// Execute a Mantle build for one strictly allowlisted project from `mantle-projects.json`,
-    /// serialized behind `canary_exec`, recording the result in the bounded `recent_builds` ring
-    /// buffer and computing a cache-miss diff against the previous receipt.
+    /// serialized behind `canary_exec`, planning live builder placement via `FleetMantleScheduler`,
+    /// recording the result in the bounded `recent_builds` ring buffer and computing a causal
+    /// cache-miss diff against the previous receipt.
     ///
     /// # Errors
     /// Returns `(http_status, error_code)` when the project name is invalid (400), not enrolled
-    /// in the allowlist (404), or Mantle / plan execution fails (503).
+    /// in the allowlist (404), or Mantle / placement / plan execution fails (503).
     pub(crate) fn run_project_build(
         &self,
         project: &str,
@@ -162,6 +182,8 @@ impl MantleService {
         };
         let plan_path = resolve_project_plan_path(entry, &cfg.canary_plan)
             .ok_or((503, "mantle_project_plan_missing"))?;
+        let plan_label = format!("project:{project}");
+        let placement = plan_live_fleet_dispatch(&cfg, &plan_label, &plan_path, fleet, true)?;
         let observation = execute_canary_build(
             mantle_bin,
             cfg.bwrap_bin.as_deref(),
@@ -173,9 +195,23 @@ impl MantleService {
         let now_wall = crate::host::wall_ms();
         let now_mono = crate::host::mono_ms();
         let doctor_ok = observation.outcome == kiln_core::build::BuildEvaluationOutcome::Success;
-        let plan_label = format!("project:{project}");
+        let host_system_path = read_current_system_path();
+        let host_id = placement
+            .as_ref()
+            .map_or("local", |decision| decision.selected_host.as_str())
+            .to_owned();
         if let Ok(mut guard) = self.state.lock() {
-            guard.record_observation(&plan_label, &observation, now_wall);
+            guard.record_observation_with_context(
+                &plan_label,
+                &observation,
+                now_wall,
+                core::ObservationRecordContext {
+                    store_prefix: &cfg.store_prefix,
+                    host_id: &host_id,
+                    host_system_path: host_system_path.as_deref(),
+                    placement,
+                },
+            );
             if doctor_ok {
                 guard.update_doctor_cache(true, now_mono);
             }
@@ -209,12 +245,21 @@ impl MantleService {
             .map(|guard| guard.clone())
             .unwrap_or_default();
         let rust_cache_online = is_unix_socket(Path::new(&cfg.rust_cache_socket));
-        let mut builder_pool = cfg
-            .builders_file
-            .as_deref()
-            .and_then(|path| read_bounded_file(Path::new(path), core::MAX_CONFIG_FILE_BYTES))
-            .and_then(|bytes| core::parse_builders_json(&bytes).ok())
-            .unwrap_or_default();
+        let (mut builder_pool, cas_peers) = load_builders_and_cas_peers(cfg);
+        if builder_pool.is_empty()
+            && let Some(peers_cfg) = &cas_peers
+        {
+            builder_pool = peers_cfg
+                .peers
+                .iter()
+                .map(|peer| core::MantleBuilderEntry {
+                    host: peer.host.clone(),
+                    address: peer.address.clone(),
+                    role: peer.role.clone(),
+                    online: false,
+                })
+                .collect();
+        }
         let fleet_machines = fetch_fleet_machines_json(fleet);
         core::reconcile_builder_liveness(
             &mut builder_pool,
@@ -227,6 +272,7 @@ impl MantleService {
             .and_then(|path| read_bounded_file(Path::new(path), core::MAX_CONFIG_FILE_BYTES))
             .and_then(|bytes| core::parse_projects_json(&bytes).ok())
             .unwrap_or_default();
+        let host_system_path = read_current_system_path();
         core::build_status_snapshot(
             core::MantleHostFacts {
                 mantle_bin: cfg
@@ -244,6 +290,7 @@ impl MantleService {
                 rust_cache_online,
                 builder_pool,
                 enrolled_projects,
+                host_system_path,
             },
             &metrics,
         )
@@ -410,6 +457,7 @@ struct HostMantleConfig {
     store_prefix: String,
     rust_cache_socket: String,
     builders_file: Option<String>,
+    cas_peers_file: String,
     projects_file: Option<String>,
     canary_plan: String,
 }
@@ -436,6 +484,8 @@ impl HostMantleConfig {
         let rust_cache_socket = non_empty_env(core::ENV_RUST_CACHE_SOCKET)
             .unwrap_or_else(|| core::DEFAULT_RUST_CACHE_SOCKET.to_owned());
         let builders_file = non_empty_env(core::ENV_BUILDERS_FILE);
+        let cas_peers_file = non_empty_env(core::ENV_CAS_PEERS_FILE)
+            .unwrap_or_else(|| core::DEFAULT_CAS_PEERS_FILE.to_owned());
         let projects_file = non_empty_env(core::ENV_PROJECTS_FILE);
         let canary_plan = non_empty_env(core::ENV_CANARY_PLAN)
             .unwrap_or_else(|| core::DEFAULT_CANARY_PLAN.to_owned());
@@ -447,9 +497,81 @@ impl HostMantleConfig {
             store_prefix,
             rust_cache_socket,
             builders_file,
+            cas_peers_file,
             projects_file,
             canary_plan,
         }
+    }
+}
+
+fn read_current_system_path() -> Option<String> {
+    std::fs::read_link(Path::new(CURRENT_SYSTEM_SYMLINK))
+        .ok()
+        .map(|target| target.display().to_string())
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn load_builders_and_cas_peers(
+    cfg: &HostMantleConfig,
+) -> (
+    Vec<core::MantleBuilderEntry>,
+    Option<core::MantleCasPeersConfig>,
+) {
+    let builders = cfg
+        .builders_file
+        .as_deref()
+        .and_then(|path| read_bounded_file(Path::new(path), core::MAX_CONFIG_FILE_BYTES))
+        .and_then(|bytes| core::parse_builders_json(&bytes).ok())
+        .unwrap_or_default();
+    let cas_peers = read_bounded_file(Path::new(&cfg.cas_peers_file), core::MAX_CONFIG_FILE_BYTES)
+        .and_then(|bytes| core::parse_cas_peers_json(&bytes).ok());
+    (builders, cas_peers)
+}
+
+fn plan_live_fleet_dispatch(
+    cfg: &HostMantleConfig,
+    plan_label: &str,
+    plan_path: &Path,
+    fleet: Option<&crate::fleet::Client>,
+    local_doctor_ok: bool,
+) -> Result<Option<core::MantleDispatchPlacement>, (u16, &'static str)> {
+    let (builders, cas_peers) = load_builders_and_cas_peers(cfg);
+    let fleet_machines = fetch_fleet_machines_json(fleet);
+    let candidates = core::build_fleet_candidates(
+        &builders,
+        cas_peers.as_ref(),
+        fleet_machines.as_ref(),
+        local_doctor_ok,
+    );
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let derivation_id = domain_content_id(
+        DISPATCH_DERIVATION_DOMAIN,
+        &format!("{plan_label}:{}", plan_path.display()),
+    )?;
+    match core::plan_build_dispatch(
+        derivation_id,
+        PLATFORM_LINUX_X86_64,
+        BTreeSet::new(),
+        &candidates,
+    ) {
+        Ok(placement) => Ok(Some(placement)),
+        Err(PlacementError::NoEligibleBuilder | PlacementError::UnsupportedSystem { .. }) => {
+            if fleet_machines.is_some() {
+                Err((503, "mantle_no_eligible_builder"))
+            } else {
+                Ok(None)
+            }
+        }
+        Err(PlacementError::EmptyPool) => Ok(None),
+        Err(
+            PlacementError::TooManyCandidates { .. }
+            | PlacementError::TooManyRequiredInputs { .. }
+            | PlacementError::TooManyWarmInputs { .. }
+            | PlacementError::TooManySupportedSystems { .. }
+            | PlacementError::InvalidRequest { .. },
+        ) => Err((503, "mantle_dispatch_planning_failed")),
     }
 }
 
