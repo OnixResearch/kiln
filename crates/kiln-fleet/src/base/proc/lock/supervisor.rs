@@ -139,6 +139,21 @@ fn maybe_renew(
     child: &mut std::process::Child,
 ) -> RenewOutcome {
     let now = ctx.clock.now_ms();
+    if schedule.is_expired(now) {
+        let _action = schedule.record_fatal_conflict();
+        let detail = serde_json::json!({
+            "error": "claim lease expired before renewal completed",
+            "expires_ms": schedule.expires_ms,
+            "now_ms": now,
+        });
+        crate::log::warn(
+            "hold.renew_expired",
+            serde_json::json!({ "claim": ctx.claim_id, "detail": detail }),
+        );
+        super::acquire::write_stderr(&detail);
+        super::posix::terminate_child(child);
+        return RenewOutcome::Abort(super::EXIT_REFUSED);
+    }
     if !schedule.should_renew(now) {
         return RenewOutcome::Continue;
     }

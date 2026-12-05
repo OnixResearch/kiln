@@ -28,7 +28,11 @@ fn build_unavailable_set(
     let mut unavailable = extra_planned.clone();
     for (host, drift) in classified {
         if is_paused(host.pause.as_ref())
-            || matches!(drift, crate::drift::MachineDriftState::Degraded { .. })
+            || matches!(
+                drift,
+                crate::drift::MachineDriftState::Degraded { .. }
+                    | crate::drift::MachineDriftState::Unknown { .. }
+            )
             || (host.system_claim_held && host.machine != candidate_host)
         {
             unavailable.insert(host.machine.clone());

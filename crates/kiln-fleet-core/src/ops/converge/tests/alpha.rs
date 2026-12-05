@@ -254,3 +254,66 @@ fn fdb_quorum_manual_pause_and_zero_concurrency_cap_are_enforced() {
         }]
     );
 }
+
+#[test]
+fn chaos_regressions_fdb_counts_unknown_hosts_and_backoff_survives_u64_max() {
+    let mut offline_a = super::drifted_host("aspen1", "rev-2", 2);
+    offline_a.status = None;
+    let drifted_b = super::drifted_host("aspen2", "rev-2", 2);
+    let budget = crate::scheduling::FleetDisruptionBudget {
+        name: alloc::string::String::from("aspen-quorum"),
+        hosts: alloc::vec![
+            alloc::string::String::from("aspen1"),
+            alloc::string::String::from("aspen2"),
+        ],
+        max_unavailable: 1,
+    };
+    let policy = super::super::RolloutPolicy {
+        max_concurrent_rollouts: 2,
+        ..super::super::RolloutPolicy::default()
+    };
+    let plan = super::super::plan_drift_reconcile(
+        &[offline_a, drifted_b],
+        &[budget],
+        &policy,
+        super::NOW_MS,
+    );
+    assert!(matches!(
+        plan.actions.as_slice(),
+        [super::super::DriftReconcileAction::HaltRollout {
+            reason: super::super::RolloutHaltReason::FdbBlocked { host, .. }
+        }] if host == "aspen2"
+    ));
+
+    // Finalizer backoff must not be bypassed at u64::MAX when last_attempt_ms == now_ms.
+    let mut finalizers = alloc::collections::BTreeMap::new();
+    let mut state = crate::finalizers::FinalizerState {
+        phase: crate::finalizers::AttemptLifecyclePhase::Terminating {
+            target: crate::finalizers::TargetOutcome::Failed,
+            started_ms: 100,
+        },
+        ..crate::finalizers::FinalizerState::default()
+    };
+    state
+        .pending
+        .insert(crate::finalizers::FinalizerKey::WorktreePruned);
+    finalizers.insert(alloc::string::String::from("att-1"), state);
+    let mut counts = alloc::collections::BTreeMap::new();
+    counts.insert(
+        (
+            alloc::string::String::from("att-1"),
+            crate::finalizers::FinalizerKey::WorktreePruned,
+        ),
+        (1u32, u64::MAX),
+    );
+    let fin_plan = super::super::plan_finalizer_reconcile(
+        &finalizers,
+        &counts,
+        &super::super::FinalizerBackoffPolicy::default(),
+        u64::MAX,
+    );
+    assert!(matches!(
+        fin_plan.actions.as_slice(),
+        [super::super::FinalizerReconcileAction::WaitBackoff { .. }]
+    ));
+}

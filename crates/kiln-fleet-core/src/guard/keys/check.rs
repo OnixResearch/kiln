@@ -140,11 +140,15 @@ pub fn verify_api_token(
     let candidate_digest = super::issue::hash_api_token(input.plaintext)?;
 
     let mut matched: Option<&super::ApiTokenRecord> = None;
+    let mut any_matching_revoked = false;
     for record in input.records {
-        if constant_time_eq(record.digest_blake3.as_bytes(), candidate_digest.as_bytes())
-            && matched.is_none()
-        {
-            matched = Some(record);
+        if constant_time_eq(record.digest_blake3.as_bytes(), candidate_digest.as_bytes()) {
+            if record.revoked_at_ms.is_some() {
+                any_matching_revoked = true;
+            }
+            if matched.is_none() {
+                matched = Some(record);
+            }
         }
     }
 
@@ -156,7 +160,7 @@ pub fn verify_api_token(
         )
     })?;
 
-    if record.revoked_at_ms.is_some() {
+    if any_matching_revoked || record.revoked_at_ms.is_some() {
         return Err(crate::support::refusal(
             "fleet_token_revoked",
             "revoked_at_ms",

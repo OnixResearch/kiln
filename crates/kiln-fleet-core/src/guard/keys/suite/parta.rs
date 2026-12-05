@@ -141,3 +141,28 @@ fn mint_rejects_invalid_specs_and_bounds() {
         Err(ref err) if err.code == "fleet_token_label"
     ));
 }
+
+#[test]
+fn chaos_regression_revoked_duplicate_record_dominates_unrevoked_copy()
+-> crate::types::CoreResult<()> {
+    let spec = super::super::ApiTokenMintSpec {
+        label: alloc::string::String::from("dup-revoked"),
+        owner: alloc::string::String::from("britton-desktop"),
+        role: super::super::TokenRole::ReadOnly,
+        allowed_repos: alloc::vec![alloc::string::String::from("onixresearch/kiln")],
+        ttl_secs: Some(3_600),
+    };
+    let active = super::super::mint_api_token_record(&spec, super::VALID_TOKEN_A, super::NOW_MS)?;
+    let revoked = super::super::revoke_api_token(&active, super::NOW_MS + 1_000)?;
+    let records = alloc::vec![active, revoked];
+    let res = super::super::verify_api_token(&super::super::VerifyApiTokenInput {
+        plaintext: super::VALID_TOKEN_A,
+        records: &records,
+        action: super::super::ApiTokenAction::ReadFleet,
+        repository: Some("onixresearch/kiln"),
+        now_ms: super::NOW_MS + 2_000,
+        revocation_snapshot: None,
+    });
+    assert!(matches!(res, Err(ref err) if err.code == "fleet_token_revoked"));
+    Ok(())
+}

@@ -121,7 +121,7 @@ impl RenewalSchedule {
 
     #[must_use]
     pub const fn should_renew(&self, now_ms: u64) -> bool {
-        !self.stopped && now_ms >= self.next_renew_ms
+        !self.stopped && !self.is_expired(now_ms) && now_ms >= self.next_renew_ms
     }
 
     #[must_use]
@@ -162,6 +162,9 @@ impl RenewalSchedule {
         new_fence: u64,
         new_expires_ms: u64,
     ) {
+        if self.stopped {
+            return;
+        }
         self.fence = new_fence;
         self.expires_ms = new_expires_ms;
         self.consecutive_errors = 0;

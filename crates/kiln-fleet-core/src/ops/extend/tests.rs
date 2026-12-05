@@ -292,3 +292,17 @@ fn session_claims_to_renew_filters_live_matches_and_sorts_deterministically()
     assert!(super::session_claims_to_renew(&claims, "aspen3", "missing", None, now).is_empty());
     Ok(())
 }
+
+#[test]
+fn chaos_regressions_expired_never_should_renew_and_stopped_is_absorbing() {
+    let mut sched = super::RenewalSchedule::new(1_000, 1_050, 60_000, 61_000, 7);
+    assert!(sched.should_renew(25_000));
+    assert!(!sched.should_renew(61_000));
+    assert!(!sched.should_renew(99_000));
+
+    assert_eq!(sched.record_fatal_conflict(), super::RenewalAction::Stopped);
+    sched.record_renewed(25_000, 25_050, 8, 85_000);
+    assert!(sched.stopped);
+    assert_eq!(sched.fence, 7);
+    assert_eq!(sched.expires_ms, 61_000);
+}

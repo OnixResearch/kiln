@@ -94,8 +94,9 @@ fn classify_pending_finalizer(
     }
 
     let delay_ms = finalizer_backoff_ms(policy, attempts);
-    let retry_at_ms = last_attempt_ms.saturating_add(delay_ms);
-    if now_ms < retry_at_ms {
+    let retry_at_wide = u128::from(last_attempt_ms).saturating_add(u128::from(delay_ms));
+    let retry_at_ms = u64::try_from(retry_at_wide).unwrap_or(u64::MAX);
+    if u128::from(now_ms) < retry_at_wide {
         super::FinalizerReconcileAction::WaitBackoff {
             attempt_id: attempt_id.to_string(),
             key,
