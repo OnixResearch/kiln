@@ -44,24 +44,47 @@ pub(crate) const COORDINATOR_REQUIRED_SERVICES: [&str; 2] = [
 const FORBIDDEN_PATH_METACHARS: &[u8] = b";|&$`()<>\\'\"*?[]{}!~#=\0";
 
 pub(crate) const USAGE: &str = "\
-usage: kiln microvm-gate <closure-path> [--host <hostname>] [--coordinator] [--audit-json <path>] [--json]
+usage:
+  kiln microvm-gate <closure-path> [--host <hostname>] [--coordinator] [--audit-json <path>] [--json]
+  kiln microvm-gate --onixos-worker-spec <path> [--serial-log <path> | --boot-audit <path>] [--json]
 
-Validate a NixOS system closure path against pre-deploy microVM gate invariants,
-emit the canonical MicroVmDeployGatePlan JSON, or evaluate a collected
-SystemdUnitAudit JSON report into a typed BootGateVerdict.
+Validate a NixOS system closure path or a Nix-free OnixOS worker microVM spec
+against pre-deploy microVM gate invariants, emit the canonical plan JSON, or
+evaluate observed boot audits (including KVM serial console logs) into a typed
+verdict report.
 
 options:
-  --host <hostname>     target host identity (default: localhost)
-  --coordinator         include coordinator services (kiln-fleet.service, kiln-web-service.service)
-  --audit-json <path>   evaluate observed SystemdUnitAudit JSON against the gate plan
-  --json                emit structured JSON output
-  -h, --help            print this help text";
+  --host <hostname>            target host identity (NixOS closure mode; default: localhost)
+  --coordinator                include coordinator services (NixOS closure mode)
+  --audit-json <path>          evaluate observed SystemdUnitAudit JSON (NixOS closure mode)
+  --onixos-worker-spec <path>  validate a Nix-free OnixOS worker VM spec JSON
+  --serial-log <path>          extract KILN_ONIXOS_BOOT_AUDIT={...} from KVM serial log
+  --boot-audit <path>          evaluate an OnixosWorkerBootAudit JSON directly
+  --json                       emit structured JSON output
+  -h, --help                   print this help text";
 
 /// Parsed CLI action for `kiln microvm-gate`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
     Help,
     Gate(GateOptions),
+    OnixosGate(OnixosGateOptions),
+}
+
+/// Optional boot-audit input mode for `--onixos-worker-spec`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum OnixosAuditInput {
+    PlanOnly,
+    SerialLog(PathBuf),
+    BootAudit(PathBuf),
+}
+
+/// Validated CLI options for OnixOS worker microVM gate mode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OnixosGateOptions {
+    pub(crate) spec_path: PathBuf,
+    pub(crate) audit_input: OnixosAuditInput,
+    pub(crate) is_json: bool,
 }
 
 /// Validated CLI options for `kiln microvm-gate`.
@@ -447,6 +470,9 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
     let mut host: Option<String> = None;
     let mut is_coordinator = false;
     let mut audit_json: Option<PathBuf> = None;
+    let mut onixos_worker_spec: Option<PathBuf> = None;
+    let mut serial_log: Option<PathBuf> = None;
+    let mut boot_audit: Option<PathBuf> = None;
     let mut is_json = false;
 
     while let Some(arg) = iter.next() {
@@ -456,6 +482,9 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
                     && host.is_none()
                     && !is_coordinator
                     && audit_json.is_none()
+                    && onixos_worker_spec.is_none()
+                    && serial_log.is_none()
+                    && boot_audit.is_none()
                     && !is_json
                 {
                     return Ok(Action::Help);
@@ -487,6 +516,45 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
                 }
                 audit_json = Some(PathBuf::from(value));
             }
+            "--onixos-worker-spec" => {
+                let Some(value) = iter.next() else {
+                    return Err(ParseError::Usage(format!(
+                        "--onixos-worker-spec requires a file path\n\n{USAGE}"
+                    )));
+                };
+                if value.is_empty() {
+                    return Err(ParseError::Usage(format!(
+                        "--onixos-worker-spec path must not be empty\n\n{USAGE}"
+                    )));
+                }
+                onixos_worker_spec = Some(PathBuf::from(value));
+            }
+            "--serial-log" => {
+                let Some(value) = iter.next() else {
+                    return Err(ParseError::Usage(format!(
+                        "--serial-log requires a file path\n\n{USAGE}"
+                    )));
+                };
+                if value.is_empty() {
+                    return Err(ParseError::Usage(format!(
+                        "--serial-log path must not be empty\n\n{USAGE}"
+                    )));
+                }
+                serial_log = Some(PathBuf::from(value));
+            }
+            "--boot-audit" => {
+                let Some(value) = iter.next() else {
+                    return Err(ParseError::Usage(format!(
+                        "--boot-audit requires a file path\n\n{USAGE}"
+                    )));
+                };
+                if value.is_empty() {
+                    return Err(ParseError::Usage(format!(
+                        "--boot-audit path must not be empty\n\n{USAGE}"
+                    )));
+                }
+                boot_audit = Some(PathBuf::from(value));
+            }
             "--json" => {
                 is_json = true;
             }
@@ -506,9 +574,38 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
         }
     }
 
+    if let Some(spec_path) = onixos_worker_spec {
+        if closure_path.is_some() || host.is_some() || is_coordinator || audit_json.is_some() {
+            return Err(ParseError::Usage(format!(
+                "--onixos-worker-spec cannot be combined with NixOS closure flags (<closure-path>, --host, --coordinator, --audit-json)\n\n{USAGE}"
+            )));
+        }
+        let audit_input = match (serial_log, boot_audit) {
+            (Some(_), Some(_)) => {
+                return Err(ParseError::Usage(format!(
+                    "--serial-log and --boot-audit are mutually exclusive\n\n{USAGE}"
+                )));
+            }
+            (Some(path), None) => OnixosAuditInput::SerialLog(path),
+            (None, Some(path)) => OnixosAuditInput::BootAudit(path),
+            (None, None) => OnixosAuditInput::PlanOnly,
+        };
+        return Ok(Action::OnixosGate(OnixosGateOptions {
+            spec_path,
+            audit_input,
+            is_json,
+        }));
+    }
+
+    if serial_log.is_some() || boot_audit.is_some() {
+        return Err(ParseError::Usage(format!(
+            "--serial-log and --boot-audit require --onixos-worker-spec <path>\n\n{USAGE}"
+        )));
+    }
+
     let Some(closure_path) = closure_path else {
         return Err(ParseError::Usage(format!(
-            "missing required <closure-path> argument\n\n{USAGE}"
+            "missing required <closure-path> or --onixos-worker-spec <path> argument\n\n{USAGE}"
         )));
     };
 
@@ -875,5 +972,90 @@ mod tests {
             BootGateVerdict::InvalidClosurePath { .. }
         ));
         Ok(())
+    }
+
+    #[test]
+    fn parse_args_accepts_onixos_worker_modes() {
+        assert_eq!(
+            parse_args(args(&["--onixos-worker-spec", "/tmp/spec.json", "--json"])),
+            Ok(Action::OnixosGate(OnixosGateOptions {
+                spec_path: PathBuf::from("/tmp/spec.json"),
+                audit_input: OnixosAuditInput::PlanOnly,
+                is_json: true,
+            }))
+        );
+
+        assert_eq!(
+            parse_args(args(&[
+                "--onixos-worker-spec",
+                "/tmp/spec.json",
+                "--serial-log",
+                "/tmp/console.log",
+                "--json",
+            ])),
+            Ok(Action::OnixosGate(OnixosGateOptions {
+                spec_path: PathBuf::from("/tmp/spec.json"),
+                audit_input: OnixosAuditInput::SerialLog(PathBuf::from("/tmp/console.log")),
+                is_json: true,
+            }))
+        );
+
+        assert_eq!(
+            parse_args(args(&[
+                "--boot-audit",
+                "/tmp/audit.json",
+                "--onixos-worker-spec",
+                "/tmp/spec.json",
+            ])),
+            Ok(Action::OnixosGate(OnixosGateOptions {
+                spec_path: PathBuf::from("/tmp/spec.json"),
+                audit_input: OnixosAuditInput::BootAudit(PathBuf::from("/tmp/audit.json")),
+                is_json: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn parse_args_rejects_invalid_onixos_flag_combinations() {
+        assert!(parse_args(args(&["--onixos-worker-spec"])).is_err());
+        assert!(parse_args(args(&["--onixos-worker-spec", ""])).is_err());
+        assert!(parse_args(args(&["--serial-log", "/tmp/console.log"])).is_err());
+        assert!(parse_args(args(&["--boot-audit", "/tmp/audit.json"])).is_err());
+        assert!(
+            parse_args(args(&[
+                "--onixos-worker-spec",
+                "/tmp/spec.json",
+                "--serial-log",
+                "/tmp/console.log",
+                "--boot-audit",
+                "/tmp/audit.json",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args(args(&[
+                "--onixos-worker-spec",
+                "/tmp/spec.json",
+                VALID_CLOSURE,
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args(args(&[
+                "--onixos-worker-spec",
+                "/tmp/spec.json",
+                "--host",
+                "aspen3",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args(args(&[
+                "--onixos-worker-spec",
+                "/tmp/spec.json",
+                "--coordinator",
+            ]))
+            .is_err()
+        );
     }
 }

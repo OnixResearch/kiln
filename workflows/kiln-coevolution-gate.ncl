@@ -41,7 +41,7 @@ let Meta = { name | String, description | String, created | String, modified | S
 let Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | Array NodeConfig, triggers | Array Trigger } in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let out_root = "/tmp/kiln-coevolution-gate" in
-let env_prefix = "export PATH=\"$HOME/.local/bin:$PATH\" CARGO_TARGET_DIR=\"%{kiln_dir}/target\" CARGO_INCREMENTAL=0" in
+let env_prefix = "OSSL_DEV=$(ls -d /nix/store/*-openssl-3.5.9-dev 2>/dev/null | grep -v musl | head -n 1); OSSL_LIB=$(for d in /nix/store/*-openssl-3.5.9; do [ -e \"$d/lib/libssl.so\" ] && file -L \"$d/lib/libssl.so\" | grep -q x86-64 && echo \"$d\" && break; done); OSSL_BIN=$(ls -d /nix/store/*-openssl-3.5.9-bin 2>/dev/null | grep -v musl | head -n 1)/bin; PKGCFG_BIN=$(ls -d /nix/store/*-pkg-config-wrapper-0.29.2 2>/dev/null | tail -n 1)/bin; export PATH=\"$HOME/.local/bin:$OSSL_BIN:$PKGCFG_BIN:$PATH\" OPENSSL_INCLUDE_DIR=\"$OSSL_DEV/include\" OPENSSL_LIB_DIR=\"$OSSL_LIB/lib\" PKG_CONFIG_PATH=\"$OSSL_DEV/lib/pkgconfig\" CARGO_TARGET_DIR=\"%{kiln_dir}/target\" CARGO_INCREMENTAL=0" in
 let make_shell = fun id dir cmd timeout => {
   node_id = id, kind = "shell", runtime_kind = "shell", runtime_key = "default",
   effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",
@@ -104,7 +104,7 @@ let arm5_onixos_worker_ship_cmd =
   "set -euo pipefail; %{env_prefix}; cargo test -p kiln-onixos-pilot -p kiln-onixos-worker -p kiln-microvm -p onix-kiln-cli 2>&1 | tee \"%{out_root}/arm-5-onixos-worker-ship.log\" && echo ARM_ONIXOS_WORKER_SHIP=PASS"
 in
 let arm6_chaos_cockpit_cmd =
-  "set -euo pipefail; %{env_prefix}; cargo test --manifest-path verification/chaoscontrol/Cargo.toml 2>&1 | tee \"%{out_root}/arm-6-chaos-cockpit.log\" && python3 tools/check-cockpit-mobile.py --self-test --json | tee -a \"%{out_root}/arm-6-chaos-cockpit.log\" && grep -q '\"verdict\": \"PASS\"' \"%{out_root}/arm-6-chaos-cockpit.log\" && echo ARM_CHAOS_COCKPIT=PASS"
+  "set -euo pipefail; %{env_prefix}; CARGO_TARGET_DIR=\"%{kiln_dir}/verification/chaoscontrol/target\" cargo test --manifest-path verification/chaoscontrol/Cargo.toml 2>&1 | tee \"%{out_root}/arm-6-chaos-cockpit.log\" && python3 tools/check-cockpit-mobile.py --self-test --json | tee -a \"%{out_root}/arm-6-chaos-cockpit.log\" && grep -q '\"verdict\": \"PASS\"' \"%{out_root}/arm-6-chaos-cockpit.log\" && echo ARM_CHAOS_COCKPIT=PASS"
 in
 let verdict_cmd =
   "set -euo pipefail; test -s \"%{out_root}/doctor.json\"; test -s \"%{out_root}/arm-1-mantle-aspen.log\"; test -s \"%{out_root}/arm-2-mneme-merge-graph.log\"; test -s \"%{out_root}/arm-3-branchfs-policy.log\"; test -s \"%{out_root}/arm-4-cairn-lattice.log\"; test -s \"%{out_root}/arm-5-onixos-worker-ship.log\"; test -s \"%{out_root}/arm-6-chaos-cockpit.log\"; printf 'COEVOLUTION_VERDICT=PASS\\narms=6/6\\nmantle_aspen=PASS\\nmneme_merge_graph=PASS\\nbranchfs_policy=PASS\\ncairn_lattice=PASS\\nonixos_worker_ship=PASS\\nchaos_cockpit=PASS\\n' | tee \"%{out_root}/COEVOLUTION_VERDICT.txt\""

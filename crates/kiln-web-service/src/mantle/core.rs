@@ -23,6 +23,10 @@ pub const PROJECTS_FILE_SCHEMA: &str = "kiln.mantle-projects.v1";
 pub const STORE_IDENTITY_SCHEMA: &str = "kiln.mantle-store-identity.v1";
 
 pub const DOCTOR_CACHE_TTL_MS: u64 = 30_000;
+pub const CAS_HEALTH_CACHE_TTL_MS: u64 = 15_000;
+pub const CAS_HEALTH_PROBE_TIMEOUT_MS: u64 = 250;
+pub const CAS_HEALTH_PATH: &str = "/v1/cas/health";
+pub const MAX_CAS_HEALTH_RESPONSE_BYTES: usize = 8 * 1024;
 pub const MAX_CONFIG_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_BUILDERS: usize = 64;
 pub const MAX_CAS_PEERS: usize = MAX_BUILDERS;
@@ -90,6 +94,26 @@ pub struct MantleStatus {
     pub provenance: Option<MantleProvenanceChain>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_placement: Option<MantleDispatchPlacement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cas_peer_health: Vec<CasPeerHealth>,
+}
+
+/// Live reachability and health telemetry for one Tailscale Mantle CAS `:7780` peer.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CasPeerHealth {
+    pub host: String,
+    pub address: String,
+    pub cache_endpoint: String,
+    pub reachable: bool,
+    pub healthy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One configured Mantle builder host in `builder_pool`.
@@ -156,10 +180,17 @@ pub struct DoctorCacheEntry {
     pub checked_at_mono_ms: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CasHealthCacheEntry {
+    pub peers: Vec<CasPeerHealth>,
+    pub checked_at_mono_ms: u64,
+}
+
 /// In-process Mantle doctor TTL cache + canary/build telemetry counters.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MantleMetricsState {
     pub doctor_cache: Option<DoctorCacheEntry>,
+    pub cas_health_cache: Option<CasHealthCacheEntry>,
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub last_build: Option<MantleLastBuild>,
@@ -201,6 +232,31 @@ impl MantleMetricsState {
     pub const fn update_doctor_cache(&mut self, ok: bool, checked_at_mono_ms: u64) {
         self.doctor_cache = Some(DoctorCacheEntry {
             ok,
+            checked_at_mono_ms,
+        });
+    }
+
+    #[must_use]
+    pub fn cached_cas_peer_health(
+        &self,
+        now_mono_ms: u64,
+        ttl_ms: u64,
+    ) -> Option<Vec<CasPeerHealth>> {
+        let entry = self.cas_health_cache.as_ref()?;
+        if now_mono_ms.saturating_sub(entry.checked_at_mono_ms) < ttl_ms {
+            Some(entry.peers.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn update_cas_health_cache(
+        &mut self,
+        peers: Vec<CasPeerHealth>,
+        checked_at_mono_ms: u64,
+    ) {
+        self.cas_health_cache = Some(CasHealthCacheEntry {
+            peers,
             checked_at_mono_ms,
         });
     }
@@ -1004,6 +1060,206 @@ pub fn parse_cas_peers_json(bytes: &[u8]) -> Result<MantleCasPeersConfig, &'stat
     })
 }
 
+/// Pure parser for a peer's `http://<host>:<port>[/base]` `cache_endpoint`,
+/// returning `(host, port, health_request_path)` for `GET /v1/cas/health`.
+///
+/// Fails closed (returns `None`) on non-HTTP schemes, userinfo, control
+/// characters, missing/invalid ports, or path traversal.
+#[must_use]
+pub fn parse_cas_http_endpoint(cache_endpoint: &str) -> Option<(String, u16, String)> {
+    let trimmed = cache_endpoint.trim();
+    let rest = trimmed.strip_prefix("http://")?;
+    if rest.is_empty()
+        || rest.contains('@')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let (authority, base_path) = match rest.find('/') {
+        Some(idx) => (rest.get(..idx)?, rest.get(idx..)?),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || base_path.contains("..") {
+        return None;
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let (host_part, tail) = stripped.split_once(']')?;
+        let port_part = tail.strip_prefix(':')?;
+        let port = port_part.parse::<u16>().ok()?;
+        (host_part, port)
+    } else {
+        let (host_part, port_part) = authority.rsplit_once(':')?;
+        let port = port_part.parse::<u16>().ok()?;
+        (host_part, port)
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    let trimmed_base = base_path.trim_end_matches('/');
+    let health_path = if trimmed_base.is_empty() {
+        CAS_HEALTH_PATH.to_owned()
+    } else {
+        format!("{trimmed_base}{CAS_HEALTH_PATH}")
+    };
+    Some((host.to_owned(), port, health_path))
+}
+
+/// Pure HTTP/1.x status line and body splitter for bounded CAS health responses.
+#[must_use]
+pub fn parse_http_status_and_body(raw: &[u8]) -> Option<(u16, &[u8])> {
+    let (head, body) = if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        (raw.get(..pos)?, raw.get(pos.checked_add(4)?..)?)
+    } else {
+        let pos = raw.windows(2).position(|w| w == b"\n\n")?;
+        (raw.get(..pos)?, raw.get(pos.checked_add(2)?..)?)
+    };
+    let head_str = std::str::from_utf8(head).ok()?;
+    let status_line = head_str.lines().next()?;
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next()?;
+    if !proto.starts_with("HTTP/1.") {
+        return None;
+    }
+    let code = parts.next()?.parse::<u16>().ok()?;
+    Some((code, body))
+}
+
+/// Pure parser for a peer's `GET /v1/cas/health` HTTP response status and body.
+///
+/// Marks a peer `healthy: true` only when `transport_error` is `None`, the HTTP
+/// status is 2xx, the body fits within [`MAX_CAS_HEALTH_RESPONSE_BYTES`], and
+/// the JSON payload explicitly reports `"ok": true` or `"status": "ok"|"healthy"`.
+/// Fails closed on timeouts, connection errors, non-2xx codes, oversized bodies,
+/// malformed JSON, or explicit unhealthy status.
+#[must_use]
+pub fn parse_cas_health_response(
+    peer: &MantleCasPeer,
+    status_code: Option<u16>,
+    body: &[u8],
+    transport_error: Option<&str>,
+) -> CasPeerHealth {
+    let base = |reachable: bool,
+                healthy: bool,
+                code: Option<u16>,
+                store_prefix: Option<String>,
+                objects_count: Option<u64>,
+                error: Option<String>| CasPeerHealth {
+        host: peer.host.clone(),
+        address: peer.address.clone(),
+        cache_endpoint: peer.cache_endpoint.clone(),
+        reachable,
+        healthy,
+        status_code: code,
+        store_prefix,
+        objects_count,
+        error,
+    };
+
+    if let Some(err) = transport_error {
+        return base(false, false, None, None, None, Some(err.to_owned()));
+    }
+    let Some(code) = status_code else {
+        return base(
+            false,
+            false,
+            None,
+            None,
+            None,
+            Some("cas_health_no_response".to_owned()),
+        );
+    };
+    if !(200..300).contains(&code) {
+        return base(
+            true,
+            false,
+            Some(code),
+            None,
+            None,
+            Some(format!("cas_health_http_{code}")),
+        );
+    }
+    if body.len() > MAX_CAS_HEALTH_RESPONSE_BYTES {
+        return base(
+            true,
+            false,
+            Some(code),
+            None,
+            None,
+            Some("cas_health_body_too_large".to_owned()),
+        );
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return base(
+            true,
+            false,
+            Some(code),
+            None,
+            None,
+            Some("cas_health_malformed_json".to_owned()),
+        );
+    };
+    let ok_flag = value.get("ok").and_then(serde_json::Value::as_bool);
+    let status_str = value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim);
+    let status_explicitly_bad = status_str.is_some_and(|s| {
+        s.eq_ignore_ascii_case("degraded")
+            || s.eq_ignore_ascii_case("unhealthy")
+            || s.eq_ignore_ascii_case("error")
+            || s.eq_ignore_ascii_case("down")
+            || s.eq_ignore_ascii_case("offline")
+    });
+    let status_ok = status_str
+        .is_some_and(|s| s.eq_ignore_ascii_case("ok") || s.eq_ignore_ascii_case("healthy"));
+    let healthy = match ok_flag {
+        Some(true) => !status_explicitly_bad,
+        Some(false) => false,
+        None => status_ok,
+    };
+    let store_prefix = value
+        .get("store_prefix")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let objects_count = value
+        .get("objects_count")
+        .or_else(|| value.get("nar_count"))
+        .and_then(serde_json::Value::as_u64);
+    let error = if healthy {
+        None
+    } else {
+        Some("cas_health_unhealthy".to_owned())
+    };
+    base(true, healthy, Some(code), store_prefix, objects_count, error)
+}
+
+/// Reconcile builder liveness with live CAS `:7780` peer health observations.
+///
+/// When `kiln-fleet` `/v1/machines` telemetry is absent, any builder whose
+/// matching CAS peer responded healthy on `/v1/cas/health` is marked `online`.
+/// When fleet telemetry is present, fleet machine health remains authoritative
+/// for `builder_pool` while `cas_peer_health` surfaces CAS reachability alongside it.
+pub fn reconcile_cas_peer_health(
+    builders: &mut [MantleBuilderEntry],
+    peer_health: &[CasPeerHealth],
+    has_fleet_telemetry: bool,
+) {
+    if has_fleet_telemetry {
+        return;
+    }
+    for builder in builders {
+        if let Some(peer) = peer_health.iter().find(|entry| entry.host == builder.host)
+            && peer.healthy
+        {
+            builder.online = true;
+        }
+    }
+}
+
 /// Reconcile builder pool liveness against live `kiln-fleet` `/v1/machines` telemetry.
 ///
 /// When fleet telemetry is available, a builder is marked `online` iff the matching
@@ -1431,6 +1687,7 @@ pub struct MantleHostFacts {
     pub rust_cache_socket: String,
     pub rust_cache_online: bool,
     pub builder_pool: Vec<MantleBuilderEntry>,
+    pub cas_peer_health: Vec<CasPeerHealth>,
     pub enrolled_projects: Vec<String>,
     pub host_system_path: Option<String>,
 }
@@ -1477,5 +1734,6 @@ pub fn build_status_snapshot(
         reproducibility: metrics.reproducibility,
         provenance,
         last_placement: metrics.last_placement.clone(),
+        cas_peer_health: facts.cas_peer_health,
     }
 }

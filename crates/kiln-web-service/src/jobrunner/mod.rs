@@ -19,7 +19,8 @@ pub use kiln_review_service::files;
 pub use rpc::{ExecutionBinding, ExecutionLogUpload, LogBounds, ServiceClient, ServiceConnection};
 pub use runner::{run_job, run_job_with_slice};
 pub use slice_and_triage::{
-    JobSlicePlan, JobTriageAction, plan_job_affected_slice, triage_failed_job,
+    EnrichedJobTriageAction, EnrichedTriageError, JobSlicePlan, JobTriageAction,
+    plan_job_affected_slice, triage_failed_job, triage_failed_job_with_mneme,
 };
 
 /// Entry point for the worker heartbeat CLI subcommand.

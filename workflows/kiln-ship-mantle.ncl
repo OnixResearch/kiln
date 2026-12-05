@@ -40,7 +40,7 @@ let Meta = { name | String, description | String, created | String, modified | S
 let Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | Array NodeConfig, triggers | Array Trigger } in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let out_root = "/tmp/kiln-ship-mantle" in
-let env_prefix = "export PATH=\"$HOME/.local/bin:$PATH\" CARGO_TARGET_DIR=\"%{kiln_dir}/target\" CARGO_INCREMENTAL=0" in
+let env_prefix = "OSSL_DEV=$(ls -d /nix/store/*-openssl-3.5.9-dev 2>/dev/null | grep -v musl | head -n 1); OSSL_LIB=$(for d in /nix/store/*-openssl-3.5.9; do [ -e \"$d/lib/libssl.so\" ] && file -L \"$d/lib/libssl.so\" | grep -q x86-64 && echo \"$d\" && break; done); PKGCFG_BIN=$(ls -d /nix/store/*-pkg-config-wrapper-0.29.2 2>/dev/null | tail -n 1)/bin; export PATH=\"$HOME/.local/bin:$PKGCFG_BIN:$PATH\" OPENSSL_INCLUDE_DIR=\"$OSSL_DEV/include\" OPENSSL_LIB_DIR=\"$OSSL_LIB/lib\" PKG_CONFIG_PATH=\"$OSSL_DEV/lib/pkgconfig\" CARGO_TARGET_DIR=\"%{kiln_dir}/target\" CARGO_INCREMENTAL=0" in
 let make_shell = fun id dir cmd timeout => {
   node_id = id, kind = "shell", runtime_kind = "shell", runtime_key = "default",
   effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",

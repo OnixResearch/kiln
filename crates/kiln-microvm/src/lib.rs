@@ -18,6 +18,7 @@ pub mod handoff;
 pub mod host;
 pub mod lattice_worker;
 pub mod lifecycle;
+pub mod onixos_boot_exec;
 pub mod onixos_worker;
 pub mod plan;
 pub mod protocol;

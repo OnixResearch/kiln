@@ -173,3 +173,73 @@ below.
 6. **Final Shell Decommission**: Delete `ui.js`, `icons.js`, `web.js`, and
    `web.html` only after Cohorts 1–6 are green and `/` redirects or serves the
    Rats/Meteorite + SSR Cockpit surface by default.
+
+### Phase 5 Per-File Deletion Readiness Ledger
+
+Audit of all 21 frozen files under `crates/kiln-web-service/src/*.js` (**27,395
+lines total**) against `crates/kiln-web-service/src/assets.rs`,
+`crates/kiln-web-service/src/server/wire/bundle/specs.rs`,
+`crates/kiln-web-service/src/web.html`,
+`crates/kiln-review-service/src/preview/service.rs`, and
+`docs/console-port-inventory.json`.
+
+- **Dead / unreferenced files today:** **0 of 21** (every file is actively
+  embedded by either `kiln-web-service` or `kiln-review-service` and covered by
+  Node tests).
+- **Separate generated asset (not counted in the 21 frozen files):**
+  `crates/kiln-web-service/src/generated/herdr-viewer.js` (`HERDR_VIEWER_JS` in
+  `assets.rs`, served at `/herdr-viewer.js`, lazy-loaded by `fleet.js`).
+
+#### Wave A — Standalone Preview & Lazy-Loaded Auxiliaries (3 files, 400 lines)
+
+Decouple out of `crates/kiln-web-service/src/` first (none are `<script>` tags
+in `web.html`):
+
+| File | Lines | Embedded By | Route / Caller Binding | Current Status & Safe Deletion Trigger |
+| --- | ---: | --- | --- | --- |
+| `preview-shell.js` | 77 | `kiln-review-service/src/preview/service.rs` (NOT in `kiln-web-service/src/assets.rs`) | `preview.html` (`<script type="module" src="preview-shell.js">`) | Move into `kiln-review-service` or retire with Cohort 3 preview port (`tests/artifact-preview.test.mjs`) |
+| `preview-runtime.js` | 112 | `kiln-review-service/src/preview/service.rs` (NOT in `kiln-web-service/src/assets.rs`) | `preview-frame.html` (`<script type="module" src="../preview-runtime.js">`) | Move into `kiln-review-service` or retire with Cohort 3 preview port (`tests/artifact-preview.test.mjs`, `tests/ui-work-review-fixes.test.mjs`) |
+| `preview-review.js` | 211 | `assets.rs` (`PREVIEW_REVIEW_JS`) → `specs.rs` (`/preview-review.js`) | Lazy-loaded by `code-review.js` on route `code-review` (2.3) | Delete alongside `code-review.js` once Cohort 3 passes (`tests/preview-compare.test.mjs`, `tests/artifact-preview.test.mjs`) |
+
+#### Wave B — Superseded / Partially Superseded by `/cockpit` SSR + `/api/cockpit/events` SSE + `kiln-cockpit-gui` WASM (10 files, 13,730 lines)
+
+All 10 files are currently embedded in `assets.rs`, served by `specs.rs`, and
+loaded by `web.html` for legacy `/` (`WEB_HTML`):
+
+| File | Lines | Static Route (`specs.rs`) | Legacy Console Route(s) | Replacement Surface & Deletion Gate |
+| --- | ---: | --- | --- | --- |
+| `fleet-runtime.js` | 223 | `/fleet-runtime.js` | `fleet` (3.1) | Superseded by `/api/cockpit/events` SSE + `kiln-cockpit-gui`; delete with Cohort 2 cutover |
+| `fleet-capacity.js` | 658 | `/fleet-capacity.js` | `fleet` (3.1) | Superseded by `/cockpit` (`machines` + Mantle pool) + `kiln-cockpit-gui`; delete with Cohort 2 cutover |
+| `fleet.js` | 3,225 | `/fleet.js` | `fleet` (3.1) | Superseded by `/cockpit` SSR + `/api/cockpit/events` SSE + `kiln-cockpit-gui` (after native Herdr pane parity) |
+| `cairn.js` | 3,280 | `/cairn.js` | `cairn` (2.1), `fleet` (3.1) | Superseded by `/cockpit?modules=cairn` + `kiln-cockpit-gui`; delete with Cohort 2 cutover |
+| `work-evidence.js` | 114 | `/work-evidence.js` | `work`, `inbox`, `planning`, `triage`, `workviews` (1.2/2.1) | Superseded by `/cockpit?modules=work` + `kiln-cockpit-gui`; delete with Cohort 2 cutover |
+| `work-board.js` | 165 | `/work-board.js` | `work`, `inbox`, `planning`, `triage`, `workviews` (1.2/2.1) | Superseded by `/cockpit?modules=work` + `kiln-cockpit-gui`; delete with Cohort 2 cutover |
+| `work-interaction.js` | 880 | `/work-interaction.js` | Shell `command-palette` + `work`/`inbox`/`planning`/`triage`/`workviews` | Superseded by `kiln-cockpit-gui` command palette & controls; delete with Cohort 2 cutover |
+| `work.js` | 1,311 | `/work.js` | `work`, `inbox`, `planning`, `triage`, `workviews` (1.2/2.1) | Superseded by `/cockpit?modules=work` + `kiln-cockpit-gui`; delete with Cohort 2 cutover |
+| `code-review.js` | 2,281 | `/code-review.js` | `code-review` (2.3) | Partially superseded by `/cockpit?modules=merge_queue`; delete once Cohort 3 diff review passes |
+| `receipts.js` | 1,593 | `/receipts.js` | `runs` (2.2), `reviews` (2.2) | Partially superseded by `/cockpit` Mantle Provenance & Diff; delete once Cohort 6 receipt browser passes |
+
+#### Wave C — Legacy-Only Routes & Final Shell Cutover (8 files, 13,265 lines)
+
+Must remain until Cohorts 4, 5, and 6 are ported and `/` cuts over from
+`WEB_HTML` to `/cockpit` + Rats/Meteorite:
+
+| File | Lines | Static Route (`specs.rs`) | Legacy Console Route(s) | Deletion Order & Blocker |
+| --- | ---: | --- | --- | --- |
+| `project.js` | 504 | `/project.js` | `project` (2.2) | Wave C.1 — requires Cohort 4 CI project history port |
+| `source.js` | 1,796 | `/source.js` | `source` (3.2), `repositories` (3.2) | Wave C.1 — requires Cohort 4 source & repository browser port |
+| `runbooks.js` | 2,445 | `/runbooks.js` | `runbooks` (2.2) | Wave C.1 — requires Cohort 4 runbooks port |
+| `workers.js` | 586 | `/workers.js` | `workers` (3.1) | Wave C.2 — requires Cohort 5 worker targets inventory port |
+| `inventory.js` | 868 | `/inventory.js` | `workers` (3.1), `cairn` (2.1), `fleet` (3.1) | Wave C.2 — shared inventory helper; delete once `workers.js`, `cairn.js`, and `fleet.js` are gone |
+| `web.js` | 6,235 | `/web.js` | Shell + `guide`, `overview`, `runs`, `projects`, `activity`, `feeds`, `evidence`, `automation`, `operations`, `cobs`, `settings` | Wave C.3 (final cutover) — delete when `/` no longer serves `WEB_HTML` |
+| `ui.js` | 713 | `/ui.js` | `window.KilnUi` register + icon hydrator (all legacy routes) | Wave C.3 (final cutover) — delete last with `web.html` |
+| `icons.js` | 118 | `/icons.js` | Pinned Lucide SVG map (required by `ui.js`) | Wave C.3 (final cutover) — delete last with `web.html` |
+
+#### Wave Summary
+
+| Wave | Files | Lines | Share | Readiness |
+| --- | ---: | ---: | ---: | --- |
+| Wave A (Standalone preview / lazy auxiliary) | 3 | 400 | 1.5% | Ready to decouple (`preview-shell.js`, `preview-runtime.js` already owned by `kiln-review-service`) |
+| Wave B (Superseded / partial `/cockpit` + SSE + WASM) | 10 | 13,730 | 50.1% | Core ops live on `/cockpit` + `/api/cockpit/events`; gated on `#66` visual parity & Cohort 2/3/6 sign-off |
+| Wave C (Unported Cohort 4–5 + final shell cutover) | 8 | 13,265 | 48.4% | Still exclusively served via `/` (`WEB_HTML`); delete last after Cohorts 4–6 |
+| **Total** | **21** | **27,395** | **100.0%** | **0 dead files; 100% mapped to routes, asset specs, and waves** |

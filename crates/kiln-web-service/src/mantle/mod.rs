@@ -11,9 +11,12 @@ mod tests;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use bounded_exec::{
     CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, OutcomePolicy, RunRequest,
@@ -266,6 +269,12 @@ impl MantleService {
             fleet_machines.as_ref(),
             doctor_ok,
         );
+        let cas_peer_health = self.resolve_cas_peer_health(cas_peers.as_ref());
+        core::reconcile_cas_peer_health(
+            &mut builder_pool,
+            &cas_peer_health,
+            fleet_machines.is_some(),
+        );
         let enrolled_projects = cfg
             .projects_file
             .as_deref()
@@ -289,12 +298,134 @@ impl MantleService {
                 rust_cache_socket: cfg.rust_cache_socket.clone(),
                 rust_cache_online,
                 builder_pool,
+                cas_peer_health,
                 enrolled_projects,
                 host_system_path,
             },
             &metrics,
         )
     }
+
+    fn resolve_cas_peer_health(
+        &self,
+        cas_peers: Option<&core::MantleCasPeersConfig>,
+    ) -> Vec<core::CasPeerHealth> {
+        let Some(peers_cfg) = cas_peers else {
+            return Vec::new();
+        };
+        if peers_cfg.peers.is_empty() {
+            return Vec::new();
+        }
+        let now_mono = crate::host::mono_ms();
+        if let Ok(guard) = self.state.lock()
+            && let Some(cached) =
+                guard.cached_cas_peer_health(now_mono, core::CAS_HEALTH_CACHE_TTL_MS)
+        {
+            return cached;
+        }
+        let timeout = Duration::from_millis(core::CAS_HEALTH_PROBE_TIMEOUT_MS);
+        let probed = probe_cas_peers_bounded(&peers_cfg.peers, timeout);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.update_cas_health_cache(probed.clone(), now_mono);
+        }
+        probed
+    }
+}
+
+/// Probe one configured Tailscale Mantle CAS peer's `GET /v1/cas/health`
+/// endpoint with strict connect/read/write timeouts and response byte bounds.
+#[must_use]
+pub(crate) fn probe_cas_peer_health(
+    peer: &core::MantleCasPeer,
+    timeout: Duration,
+) -> core::CasPeerHealth {
+    let Some((host, port, path)) = core::parse_cas_http_endpoint(&peer.cache_endpoint) else {
+        return core::parse_cas_health_response(
+            peer,
+            None,
+            &[],
+            Some("cas_health_invalid_endpoint"),
+        );
+    };
+    let Ok(mut addrs) = (host.as_str(), port).to_socket_addrs() else {
+        return core::parse_cas_health_response(
+            peer,
+            None,
+            &[],
+            Some("cas_health_resolve_failed"),
+        );
+    };
+    let Some(addr) = addrs.next() else {
+        return core::parse_cas_health_response(
+            peer,
+            None,
+            &[],
+            Some("cas_health_resolve_empty"),
+        );
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return core::parse_cas_health_response(
+            peer,
+            None,
+            &[],
+            Some("cas_health_connect_failed"),
+        );
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: kiln-web-service\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return core::parse_cas_health_response(peer, None, &[], Some("cas_health_write_failed"));
+    }
+    let max_raw = core::MAX_CAS_HEALTH_RESPONSE_BYTES.saturating_add(1024);
+    let mut raw = Vec::new();
+    let read_result = stream
+        .take(u64::try_from(max_raw).unwrap_or(u64::MAX))
+        .read_to_end(&mut raw);
+    if read_result.is_err() && raw.is_empty() {
+        return core::parse_cas_health_response(peer, None, &[], Some("cas_health_read_failed"));
+    }
+    let Some((status_code, body)) = core::parse_http_status_and_body(&raw) else {
+        return core::parse_cas_health_response(
+            peer,
+            None,
+            &[],
+            Some("cas_health_invalid_http_response"),
+        );
+    };
+    core::parse_cas_health_response(peer, Some(status_code), body, None)
+}
+
+/// Probe all configured CAS peers concurrently in bounded time (`<= timeout`)
+/// so offline peers cannot stall `/api/mantle/status`.
+#[must_use]
+pub(crate) fn probe_cas_peers_bounded(
+    peers: &[core::MantleCasPeer],
+    timeout: Duration,
+) -> Vec<core::CasPeerHealth> {
+    let bounded = peers.get(..peers.len().min(core::MAX_CAS_PEERS)).unwrap_or(&[]);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = bounded
+            .iter()
+            .map(|peer| scope.spawn(move || probe_cas_peer_health(peer, timeout)))
+            .collect();
+        handles
+            .into_iter()
+            .zip(bounded.iter())
+            .map(|(handle, peer)| {
+                handle.join().unwrap_or_else(|_| {
+                    core::parse_cas_health_response(
+                        peer,
+                        None,
+                        &[],
+                        Some("cas_health_probe_panicked"),
+                    )
+                })
+            })
+            .collect()
+    })
 }
 
 fn fetch_fleet_machines_json(fleet: Option<&crate::fleet::Client>) -> Option<serde_json::Value> {

@@ -9,8 +9,10 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use kiln_fleet_core::admission::{
-    ActiveFenceSnapshot, FENCE_HEX_DIGEST_LEN, FenceAttestation, FenceDenialReason, FenceVerdict,
-    FencedActionKind, MAX_FENCE_TARGET_BYTES, verify_fence_for_action,
+    ActiveFenceSnapshot, CredentialBrokerGrant, FENCE_HEX_DIGEST_LEN, FenceAttestation,
+    FenceDenialReason, FenceVerdict, FencedActionKind, MAX_FENCE_TARGET_BYTES,
+    PolicyAdmissionVerdict, WasmPolicyPluginSpec, evaluate_policy_admission,
+    verify_fence_for_action,
 };
 use serde::{Deserialize, Serialize};
 
@@ -145,6 +147,104 @@ pub fn verify_claim_registry_fence(
     };
     let snapshot = snapshot_from_claim(claim);
     verify_action_fence(attestation, &snapshot, now_ms)
+}
+
+/// Verified deterministic WASM policy plugin and zero-secret credential-broker
+/// admission returned by [`verify_sandbox_policy_admission`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedSandboxPolicyAdmission {
+    pub plugin_name: String,
+    pub broker_grant_id: String,
+    pub claim_fence_epoch: u64,
+    pub policy_digest: String,
+}
+
+/// Fail-closed denial returned when [`verify_sandbox_policy_admission`] rejects
+/// a WASM policy plugin or credential-broker grant before launching a sandbox.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SandboxPolicyAdmissionError {
+    pub verdict: PolicyAdmissionVerdict,
+    pub code: String,
+    pub message: String,
+}
+
+impl fmt::Display for SandboxPolicyAdmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for SandboxPolicyAdmissionError {}
+
+/// Pure fail-closed WASM policy plugin and zero-secret credential-broker
+/// admission check executed before creating a fenced agent sandbox.
+///
+/// Rejects raw secret markers (`ghp_`, `github_pat_`, `sk-`, `AKIA`,
+/// `-----BEGIN`), malformed plugin/grant digests, out-of-bounds fuel/memory
+/// ceilings, empty capability sets, expired grants (`now_ms >= grant.expires_ms`),
+/// and zero or superseded fence epochs (`grant.claim_fence_epoch < min_active_fence`).
+///
+/// # Errors
+/// Returns [`SandboxPolicyAdmissionError`] for any non-admitted [`PolicyAdmissionVerdict`].
+pub fn verify_sandbox_policy_admission(
+    plugin: &WasmPolicyPluginSpec,
+    grant: &CredentialBrokerGrant,
+    min_active_fence: u64,
+    now_ms: u64,
+) -> Result<VerifiedSandboxPolicyAdmission, SandboxPolicyAdmissionError> {
+    let verdict = evaluate_policy_admission(plugin, grant, min_active_fence, now_ms);
+    match verdict {
+        PolicyAdmissionVerdict::Admitted { policy_digest } => Ok(VerifiedSandboxPolicyAdmission {
+            plugin_name: plugin.plugin_name.clone(),
+            broker_grant_id: grant.broker_grant_id.clone(),
+            claim_fence_epoch: grant.claim_fence_epoch,
+            policy_digest,
+        }),
+        PolicyAdmissionVerdict::RawSecretRejected => Err(SandboxPolicyAdmissionError {
+            verdict,
+            code: "sandbox_policy_raw_secret_rejected".to_owned(),
+            message: "raw secret marker detected in WASM policy plugin or credential-broker grant"
+                .to_owned(),
+        }),
+        PolicyAdmissionVerdict::InvalidPluginDigest => Err(SandboxPolicyAdmissionError {
+            verdict,
+            code: "sandbox_policy_invalid_digest".to_owned(),
+            message: "WASM policy module_blake3 or broker_grant_id is not valid 64-char lowercase hex"
+                .to_owned(),
+        }),
+        PolicyAdmissionVerdict::FuelLimitInvalid => Err(SandboxPolicyAdmissionError {
+            verdict,
+            code: "sandbox_policy_fuel_limit_invalid".to_owned(),
+            message: "WASM policy plugin fuel budget is zero or exceeds MAX_POLICY_FUEL".to_owned(),
+        }),
+        PolicyAdmissionVerdict::MemoryLimitExceeded => Err(SandboxPolicyAdmissionError {
+            verdict,
+            code: "sandbox_policy_memory_limit_exceeded".to_owned(),
+            message: "WASM policy plugin memory limit is zero or exceeds MAX_POLICY_MEMORY_BYTES"
+                .to_owned(),
+        }),
+        PolicyAdmissionVerdict::EmptyCapabilities => Err(SandboxPolicyAdmissionError {
+            verdict,
+            code: "sandbox_policy_empty_capabilities".to_owned(),
+            message: "WASM policy plugin must declare at least one permitted capability".to_owned(),
+        }),
+        PolicyAdmissionVerdict::GrantExpired => Err(SandboxPolicyAdmissionError {
+            verdict,
+            code: "sandbox_policy_grant_expired".to_owned(),
+            message: format!(
+                "credential-broker grant expired (now_ms={now_ms} >= expires_ms={})",
+                grant.expires_ms
+            ),
+        }),
+        PolicyAdmissionVerdict::FenceEpochInvalid => Err(SandboxPolicyAdmissionError {
+            verdict,
+            code: "sandbox_policy_fence_superseded".to_owned(),
+            message: format!(
+                "credential-broker grant fence epoch {} is zero or superseded by min_active_fence {min_active_fence}",
+                grant.claim_fence_epoch
+            ),
+        }),
+    }
 }
 
 /// Wire-compatible claim-fence binding matching `kiln_workspace_branchfs::ClaimFenceBinding`.
@@ -786,6 +886,74 @@ mod tests {
                 .map(|e| e.code()),
             Some("branchfs_claim_revoked")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_sandbox_policy_admission_admits_valid_grant_and_rejects_secrets_expiry_superseded()
+    -> TestResult {
+        use kiln_fleet_core::admission::{
+            MAX_POLICY_FUEL, MAX_POLICY_MEMORY_BYTES, PolicyCapability,
+        };
+
+        let plugin = WasmPolicyPluginSpec {
+            plugin_name: "kiln-sandbox-policy".to_owned(),
+            module_blake3: CLAIM_A.to_owned(),
+            max_fuel: MAX_POLICY_FUEL,
+            max_memory_bytes: MAX_POLICY_MEMORY_BYTES,
+            allowed_capabilities: vec![
+                PolicyCapability::ReadClaimScope,
+                PolicyCapability::EmitAdmissionDecision,
+            ],
+        };
+        let grant = CredentialBrokerGrant {
+            broker_grant_id: CLAIM_B.to_owned(),
+            scoped_target: "onixresearch/kiln crates/kiln-fleet".to_owned(),
+            claim_fence_epoch: 42,
+            expires_ms: 90_000,
+            opaque_handle: "broker-handle-v1-opaque-99".to_owned(),
+        };
+
+        // Admitted valid plugin + grant
+        let admitted = verify_sandbox_policy_admission(&plugin, &grant, 42, 89_999)?;
+        assert_eq!(admitted.plugin_name, "kiln-sandbox-policy");
+        assert_eq!(admitted.broker_grant_id, CLAIM_B);
+        assert_eq!(admitted.claim_fence_epoch, 42);
+        assert_eq!(admitted.policy_digest.len(), CLAIM_ID_HEX_LEN);
+
+        // Raw secret rejection across all secret patterns
+        for raw_secret in [
+            "ghp_1234567890abcdef",
+            "sk-live-secret-token",
+            "AKIAIOSFODNN7EXAMPLE",
+            "-----BEGIN PRIVATE KEY-----",
+        ] {
+            let mut secret_grant = grant.clone();
+            secret_grant.opaque_handle = raw_secret.to_owned();
+            let err = verify_sandbox_policy_admission(&plugin, &secret_grant, 42, 10_000)
+                .err()
+                .ok_or("expected raw secret rejection")?;
+            assert_eq!(err.verdict, PolicyAdmissionVerdict::RawSecretRejected);
+            assert_eq!(err.code, "sandbox_policy_raw_secret_rejected");
+        }
+
+        // Expired grant at exact boundary and beyond
+        let expired_err = verify_sandbox_policy_admission(&plugin, &grant, 42, 90_000)
+            .err()
+            .ok_or("expected expired grant rejection")?;
+        assert_eq!(expired_err.verdict, PolicyAdmissionVerdict::GrantExpired);
+        assert_eq!(expired_err.code, "sandbox_policy_grant_expired");
+
+        // Superseded fence epoch
+        let superseded_err = verify_sandbox_policy_admission(&plugin, &grant, 43, 10_000)
+            .err()
+            .ok_or("expected superseded fence rejection")?;
+        assert_eq!(
+            superseded_err.verdict,
+            PolicyAdmissionVerdict::FenceEpochInvalid
+        );
+        assert_eq!(superseded_err.code, "sandbox_policy_fence_superseded");
+
         Ok(())
     }
 }

@@ -11,11 +11,16 @@
 //!   [`JobTriageAction`].
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use kiln_build_graph::{FullRebuildReason, SliceError, compute_affected_slice};
 use kiln_core::failure_triage::{
     FailureClass, GateFailureReceipt, MAX_STDERR_EXCERPT_BYTES, RepairAction, RepairWorkSpec,
     RetryHistory, TriageError, classify_gate_failure,
+};
+use kiln_core::mneme_recall::{
+    EnrichedRepairDispatch, MAX_RECALL_RESULTS, MnemeRecallError, MnemeRepairMemoryEntry,
+    build_recall_query, enrich_repair_dispatch, rank_repair_memories,
 };
 use kiln_core::monorepo::{BuildGraph, blake3_framed_identity};
 use kiln_core::types::{CandidateId, ContentId};
@@ -191,6 +196,110 @@ pub fn triage_failed_job(
         }
     };
     Ok(action)
+}
+
+/// Fail-closed error returned by [`triage_failed_job_with_mneme`] when either
+/// gate failure triage or Mneme institutional-memory recall rejects the input.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EnrichedTriageError {
+    Triage(TriageError),
+    MnemeRecall(MnemeRecallError),
+}
+
+impl fmt::Display for EnrichedTriageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Triage(err) => write!(f, "failure triage rejected: {err}"),
+            Self::MnemeRecall(err) => write!(f, "mneme recall rejected: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for EnrichedTriageError {}
+
+/// Exhaustive autonomous action selected when a job step fails, with
+/// `DispatchRepairWork` automatically enriched by bounded Mneme recall
+/// precedents and a deterministic BLAKE3 `dispatch_digest`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EnrichedJobTriageAction {
+    /// Transient failure within retry budget: automatically retry the job.
+    AutoRetry {
+        attempt_number: u8,
+        spec: RepairWorkSpec,
+    },
+    /// Base moved or merge conflict detected: rebase and re-speculate.
+    AutoRebase { spec: RepairWorkSpec },
+    /// Deterministic regression, tooling issue, or exhausted OOM: dispatch a
+    /// scoped repair agent enriched with ranked Mneme precedents and digest.
+    DispatchEnrichedRepair(EnrichedRepairDispatch),
+    /// Retry budget exhausted on an infrastructure flake: escalate to operator.
+    Escalate {
+        reason: String,
+        spec: RepairWorkSpec,
+    },
+}
+
+impl EnrichedJobTriageAction {
+    /// Fixed worker-owned classification tag suitable for safe diagnostics.
+    #[must_use]
+    pub const fn kind_label(&self) -> &'static str {
+        match self {
+            Self::AutoRetry { .. } => "auto_retry",
+            Self::AutoRebase { .. } => "auto_rebase",
+            Self::DispatchEnrichedRepair(_) => "dispatch_enriched_repair",
+            Self::Escalate { .. } => "escalate",
+        }
+    }
+
+    /// Underlying deterministic [`RepairWorkSpec`] produced by failure triage.
+    #[must_use]
+    pub const fn spec(&self) -> &RepairWorkSpec {
+        match self {
+            Self::AutoRetry { spec, .. }
+            | Self::AutoRebase { spec }
+            | Self::Escalate { spec, .. } => spec,
+            Self::DispatchEnrichedRepair(dispatch) => &dispatch.work_spec,
+        }
+    }
+}
+
+/// Classify a failed CI job step and, when repair work is dispatched,
+/// automatically build the Mneme recall query, rank historical repair
+/// memories, and bind the resulting [`EnrichedRepairDispatch`] with its
+/// deterministic BLAKE3 `dispatch_digest`.
+///
+/// Fails closed if triage rejects the receipt/stderr or if any supplied
+/// [`MnemeRepairMemoryEntry`] fails digest/bounds validation.
+pub fn triage_failed_job_with_mneme(
+    receipt: &GateFailureReceipt,
+    stderr: &str,
+    retry_history: &RetryHistory,
+    memories: &[MnemeRepairMemoryEntry],
+) -> Result<EnrichedJobTriageAction, EnrichedTriageError> {
+    let action = triage_failed_job(receipt, stderr, retry_history)
+        .map_err(EnrichedTriageError::Triage)?;
+    match action {
+        JobTriageAction::AutoRetry {
+            attempt_number,
+            spec,
+        } => Ok(EnrichedJobTriageAction::AutoRetry {
+            attempt_number,
+            spec,
+        }),
+        JobTriageAction::AutoRebase { spec } => Ok(EnrichedJobTriageAction::AutoRebase { spec }),
+        JobTriageAction::Escalate { reason, spec } => {
+            Ok(EnrichedJobTriageAction::Escalate { reason, spec })
+        }
+        JobTriageAction::DispatchRepairWork(spec) => {
+            let query =
+                build_recall_query(&spec, stderr).map_err(EnrichedTriageError::MnemeRecall)?;
+            let _ranked = rank_repair_memories(&query, memories, MAX_RECALL_RESULTS)
+                .map_err(EnrichedTriageError::MnemeRecall)?;
+            let enriched = enrich_repair_dispatch(&spec, stderr, memories, MAX_RECALL_RESULTS)
+                .map_err(EnrichedTriageError::MnemeRecall)?;
+            Ok(EnrichedJobTriageAction::DispatchEnrichedRepair(enriched))
+        }
+    }
 }
 
 /// Bounded UTF-8 stderr collector capped at [`MAX_STDERR_EXCERPT_BYTES`] for
@@ -570,5 +679,145 @@ mod tests {
             excerpt.to_lossy_bounded_string().len(),
             MAX_STDERR_EXCERPT_BYTES
         );
+    }
+
+    #[test]
+    fn triage_with_mneme_attaches_exact_signature_precedent_and_dispatch_digest()
+    -> Result<(), String> {
+        let receipt = sample_receipt("cargo test -p kiln-web-service jobrunner")?;
+        let stderr = "assertion `left == right` failed: left: 1, right: 2";
+
+        // Derive the exact failure signature for this regression so we can seed a matching memory.
+        let base_action = triage_failed_job(&receipt, stderr, &RetryHistory::default())
+            .map_err(|err| format!("base triage: {err}"))?;
+        let base_spec = base_action.spec();
+        let query = build_recall_query(base_spec, stderr)
+            .map_err(|err| format!("build recall query: {err}"))?;
+
+        let exact_memory = MnemeRepairMemoryEntry {
+            memory_id: "11".repeat(32),
+            failure_class: FailureClass::DeterministicRegression,
+            failure_signature_blake3: query.failure_signature_blake3.clone(),
+            claim_unit: "crates/kiln-web-service".to_owned(),
+            winning_commit_sha: "abcdef0123456789abcdef0123456789abcdef01".to_owned(),
+            fix_summary: "Fixed off-by-one assertion in jobrunner slice planner".to_owned(),
+            confidence_bps: 9_200,
+            verified_by_chaos: true,
+        };
+        let same_unit_memory = MnemeRepairMemoryEntry {
+            memory_id: "22".repeat(32),
+            failure_class: FailureClass::DeterministicRegression,
+            failure_signature_blake3: "aa".repeat(32),
+            claim_unit: "crates/kiln-web-service".to_owned(),
+            winning_commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            fix_summary: "General jobrunner regression fix".to_owned(),
+            confidence_bps: 7_000,
+            verified_by_chaos: false,
+        };
+
+        let enriched = triage_failed_job_with_mneme(
+            &receipt,
+            stderr,
+            &RetryHistory::default(),
+            &[same_unit_memory, exact_memory],
+        )
+        .map_err(|err| format!("enriched triage: {err}"))?;
+
+        assert_eq!(enriched.kind_label(), "dispatch_enriched_repair");
+        match enriched {
+            EnrichedJobTriageAction::DispatchEnrichedRepair(dispatch) => {
+                assert_eq!(
+                    dispatch.recall_query.failure_signature_blake3,
+                    query.failure_signature_blake3
+                );
+                assert_eq!(dispatch.dispatch_digest.as_str().len(), 64);
+                assert_eq!(dispatch.recalled_precedents.len(), 2);
+                let top = dispatch
+                    .recalled_precedents
+                    .first()
+                    .ok_or_else(|| "expected top recalled precedent".to_owned())?;
+                assert_eq!(top.entry.memory_id, "11".repeat(32));
+                assert_eq!(
+                    top.match_kind,
+                    kiln_core::mneme_recall::RecallMatchKind::ExactSignature
+                );
+            }
+            other => {
+                return Err(format!(
+                    "expected DispatchEnrichedRepair, got {other:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn triage_with_mneme_handles_empty_memories_and_rejects_invalid_memories_fail_closed()
+    -> Result<(), String> {
+        let receipt = sample_receipt("cargo test -p kiln-web-service jobrunner")?;
+        let stderr = "assertion `left == right` failed: left: 1, right: 2";
+
+        // Empty memories still emit a valid enriched dispatch with zero precedents and a BLAKE3 digest.
+        let empty = triage_failed_job_with_mneme(&receipt, stderr, &RetryHistory::default(), &[])
+            .map_err(|err| format!("empty memories should succeed: {err}"))?;
+        match empty {
+            EnrichedJobTriageAction::DispatchEnrichedRepair(dispatch) => {
+                assert!(dispatch.recalled_precedents.is_empty());
+                assert_eq!(dispatch.dispatch_digest.as_str().len(), 64);
+            }
+            other => {
+                return Err(format!(
+                    "expected DispatchEnrichedRepair, got {other:?}"
+                ));
+            }
+        }
+
+        // Invalid memory digest fails closed with EnrichedTriageError::MnemeRecall.
+        let malformed_memory = MnemeRepairMemoryEntry {
+            memory_id: "not-a-valid-blake3-hex".to_owned(),
+            failure_class: FailureClass::DeterministicRegression,
+            failure_signature_blake3: "aa".repeat(32),
+            claim_unit: "crates/kiln-web-service".to_owned(),
+            winning_commit_sha: "abcdef0123456789".to_owned(),
+            fix_summary: "Bad memory".to_owned(),
+            confidence_bps: 5_000,
+            verified_by_chaos: false,
+        };
+        let err = triage_failed_job_with_mneme(
+            &receipt,
+            stderr,
+            &RetryHistory::default(),
+            &[malformed_memory],
+        );
+        assert_eq!(
+            err,
+            Err(EnrichedTriageError::MnemeRecall(
+                MnemeRecallError::InvalidMemoryId {
+                    index: 0,
+                    memory_id: "not-a-valid-blake3-hex".to_owned(),
+                }
+            ))
+        );
+
+        // Non-dispatch actions (AutoRetry) pass through without requiring Mneme recall.
+        let retry_action = triage_failed_job_with_mneme(
+            &receipt,
+            "error: 503 Service Unavailable",
+            &RetryHistory {
+                prior_attempts: 0,
+                max_auto_retries: 2,
+                previously_passed_on_same_snapshot: false,
+            },
+            &[],
+        )
+        .map_err(|e| format!("auto retry pass-through: {e}"))?;
+        assert!(matches!(
+            retry_action,
+            EnrichedJobTriageAction::AutoRetry {
+                attempt_number: 1,
+                ..
+            }
+        ));
+        Ok(())
     }
 }

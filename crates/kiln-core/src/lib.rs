@@ -4,7 +4,7 @@ extern crate alloc;
 
 pub use kiln_ci_core::{
     build, ci_scheduler, convergence, discovery, domain, failure_triage, forge_projection, gating,
-    interchange, inventory, monorepo, nix_ci, operations, parity_cutover, paths, preview, provider,
+    interchange, inventory, mneme_recall, monorepo, nix_ci, operations, parity_cutover, paths, preview, provider,
     remote, repository_catalog, source, source_graph, speculative_train, task_ops, trigger,
     trigger_filter, untrusted, workflow,
 };

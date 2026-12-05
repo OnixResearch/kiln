@@ -11,17 +11,19 @@ use kiln_core::types::{
 
 use super::core::{
     CAS_PEERS_FILE_SCHEMA, DEFAULT_STORE_PREFIX, DOCTOR_CACHE_TTL_MS, MANTLE_STATUS_SCHEMA,
-    MAX_BUILDERS, MAX_CAS_PEERS, MAX_ENROLLED_PROJECTS, MantleBuilderEntry, MantleHostFacts,
-    MantleMetricsState, MantleStatus, ObservationRecordContext, attestation_from_observation,
-    build_fleet_candidates, build_status_snapshot, compute_reproducibility,
-    map_reproducibility_verdict, parse_build_request_json, parse_builders_json,
-    parse_cas_peers_json, parse_doctor_ok, parse_project_configs_json, parse_projects_json,
-    plan_build_dispatch, reconcile_builder_liveness, select_allowlisted_project,
+    MAX_BUILDERS, MAX_CAS_HEALTH_RESPONSE_BYTES, MAX_CAS_PEERS, MAX_ENROLLED_PROJECTS,
+    MantleBuilderEntry, MantleCasPeer, MantleHostFacts, MantleMetricsState, MantleStatus,
+    ObservationRecordContext, attestation_from_observation, build_fleet_candidates,
+    build_status_snapshot, compute_reproducibility, map_reproducibility_verdict,
+    parse_build_request_json, parse_builders_json, parse_cas_health_response,
+    parse_cas_http_endpoint, parse_cas_peers_json, parse_doctor_ok, parse_http_status_and_body,
+    parse_project_configs_json, parse_projects_json, plan_build_dispatch,
+    reconcile_builder_liveness, reconcile_cas_peer_health, select_allowlisted_project,
     validate_project_name,
 };
 use super::{
     BUILD_ROUTE, CANARY_ROUTE, DIFF_ROUTE, MantleService, STATUS_ROUTE, build_response,
-    canary_response, diff_response, status_response,
+    canary_response, diff_response, probe_cas_peers_bounded, status_response,
 };
 
 fn sample_content_id(seed: u8) -> ContentId {
@@ -96,6 +98,7 @@ fn status_snapshot_matches_shared_json_contract() {
                 role: "coordinator+builder".to_owned(),
                 online: true,
             }],
+            cas_peer_health: Vec::new(),
             enrolled_projects: vec![
                 "kiln".to_owned(),
                 "bounded-exec".to_owned(),
@@ -502,6 +505,7 @@ fn cockpit_sse_frame_builder_emits_typed_json_frames() {
                 role: "coordinator+builder".to_owned(),
                 online: true,
             }],
+            cas_peer_health: Vec::new(),
             enrolled_projects: vec!["kiln".to_owned()],
             host_system_path: Some("/nix/store/11111111111111111111111111111111-nixos-system-britton-desktop".to_owned()),
         },
@@ -883,4 +887,198 @@ fn dual_host_reproducibility_proof_verifies_distinct_hosts_and_detects_equivocat
         compute_reproducibility(None, current_build, &diverged_obs, &[att_a, att_b]),
         kiln_ui_core::mantle_snapshot::MantleReproducibilityState::Equivocation
     );
+}
+
+#[test]
+fn parse_cas_health_response_and_reconcile_peer_health() {
+    let peer = MantleCasPeer {
+        host: "aspen3".to_owned(),
+        address: "100.108.13.4".to_owned(),
+        transport: "tailscale-only".to_owned(),
+        cache_endpoint: "http://100.108.13.4:7780".to_owned(),
+        role: "builder".to_owned(),
+        capabilities: vec!["x86_64-linux".to_owned(), "mantle-cas".to_owned()],
+    };
+
+    // Endpoint parser positive + negative
+    assert_eq!(
+        parse_cas_http_endpoint("http://100.108.13.4:7780"),
+        Some(("100.108.13.4".to_owned(), 7780, "/v1/cas/health".to_owned()))
+    );
+    assert_eq!(
+        parse_cas_http_endpoint("http://100.108.13.4:7780/cas/"),
+        Some((
+            "100.108.13.4".to_owned(),
+            7780,
+            "/cas/v1/cas/health".to_owned()
+        ))
+    );
+    assert_eq!(parse_cas_http_endpoint("https://100.108.13.4:7780"), None);
+    assert_eq!(parse_cas_http_endpoint("http://user@100.108.13.4:7780"), None);
+    assert_eq!(parse_cas_http_endpoint("http://100.108.13.4:0"), None);
+    assert_eq!(parse_cas_http_endpoint("http://100.108.13.4:7780/../x"), None);
+
+    // HTTP framing splitter
+    let (status, body) = parse_http_status_and_body(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}",
+    )
+    .unwrap_or_else(|| unreachable!());
+    assert_eq!(status, 200);
+    assert_eq!(body, br#"{"ok":true}"#);
+    assert_eq!(parse_http_status_and_body(b"NOT_HTTP"), None);
+
+    // Positive: HTTP 200 with ok:true + store metadata
+    let ok = parse_cas_health_response(
+        &peer,
+        Some(200),
+        br#"{"ok":true,"store_prefix":"/mantle/store","objects_count":42}"#,
+        None,
+    );
+    assert!(ok.reachable);
+    assert!(ok.healthy);
+    assert_eq!(ok.status_code, Some(200));
+    assert_eq!(ok.store_prefix.as_deref(), Some("/mantle/store"));
+    assert_eq!(ok.objects_count, Some(42));
+    assert_eq!(ok.error, None);
+
+    // Positive: HTTP 200 with status:"healthy"
+    let status_healthy = parse_cas_health_response(
+        &peer,
+        Some(200),
+        br#"{"status":"healthy","nar_count":7}"#,
+        None,
+    );
+    assert!(status_healthy.reachable);
+    assert!(status_healthy.healthy);
+    assert_eq!(status_healthy.objects_count, Some(7));
+
+    // Negative: explicit ok:false, degraded status, non-2xx, malformed JSON, oversized body, transport error
+    let ok_false = parse_cas_health_response(&peer, Some(200), br#"{"ok":false}"#, None);
+    assert!(ok_false.reachable);
+    assert!(!ok_false.healthy);
+    assert_eq!(ok_false.error.as_deref(), Some("cas_health_unhealthy"));
+
+    let degraded = parse_cas_health_response(
+        &peer,
+        Some(200),
+        br#"{"ok":true,"status":"degraded"}"#,
+        None,
+    );
+    assert!(!degraded.healthy);
+
+    let http_503 = parse_cas_health_response(&peer, Some(503), br#"{"ok":false}"#, None);
+    assert!(http_503.reachable);
+    assert!(!http_503.healthy);
+    assert_eq!(http_503.error.as_deref(), Some("cas_health_http_503"));
+
+    let malformed = parse_cas_health_response(&peer, Some(200), b"{bad json", None);
+    assert!(malformed.reachable);
+    assert!(!malformed.healthy);
+    assert_eq!(malformed.error.as_deref(), Some("cas_health_malformed_json"));
+
+    let oversized = vec![b' '; MAX_CAS_HEALTH_RESPONSE_BYTES + 1];
+    let too_large = parse_cas_health_response(&peer, Some(200), &oversized, None);
+    assert!(!too_large.healthy);
+    assert_eq!(
+        too_large.error.as_deref(),
+        Some("cas_health_body_too_large")
+    );
+
+    let offline = parse_cas_health_response(&peer, None, &[], Some("cas_health_connect_failed"));
+    assert!(!offline.reachable);
+    assert!(!offline.healthy);
+    assert_eq!(offline.error.as_deref(), Some("cas_health_connect_failed"));
+
+    // Reconciliation: without fleet telemetry, healthy CAS peer marks builder online; unhealthy stays offline
+    let mut builders = vec![
+        MantleBuilderEntry {
+            host: "aspen3".to_owned(),
+            address: "100.108.13.4".to_owned(),
+            role: "builder".to_owned(),
+            online: false,
+        },
+        MantleBuilderEntry {
+            host: "aspen1".to_owned(),
+            address: "100.100.103.95".to_owned(),
+            role: "builder".to_owned(),
+            online: false,
+        },
+    ];
+    let mut offline_aspen1 = offline;
+    offline_aspen1.host = "aspen1".to_owned();
+    let health_list = vec![ok.clone(), offline_aspen1.clone()];
+
+    // When fleet telemetry is present, builder_pool is left untouched.
+    reconcile_cas_peer_health(&mut builders, &health_list, true);
+    assert!(builders.iter().all(|b| !b.online));
+
+    // When fleet telemetry is absent, healthy CAS peer promotes builder to online.
+    reconcile_cas_peer_health(&mut builders, &health_list, false);
+    assert!(builders.first().is_some_and(|b| b.online));
+    assert!(builders.get(1).is_some_and(|b| !b.online));
+}
+
+#[test]
+fn live_bounded_cas_health_probe_handles_healthy_and_offline_peers() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| unreachable!());
+    let live_addr = listener.local_addr().unwrap_or_else(|_| unreachable!());
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            let body = r#"{"ok":true,"store_prefix":"/mantle/store","objects_count":12}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // Reserve an immediately closed port for deterministic connection-refused test.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| unreachable!());
+    let dead_addr = closed_listener
+        .local_addr()
+        .unwrap_or_else(|_| unreachable!());
+    drop(closed_listener);
+
+    let peers = vec![
+        MantleCasPeer {
+            host: "live-peer".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            transport: "tailscale-only".to_owned(),
+            cache_endpoint: format!("http://{live_addr}"),
+            role: "builder".to_owned(),
+            capabilities: vec!["x86_64-linux".to_owned(), "mantle-cas".to_owned()],
+        },
+        MantleCasPeer {
+            host: "offline-peer".to_owned(),
+            address: "127.0.0.1".to_owned(),
+            transport: "tailscale-only".to_owned(),
+            cache_endpoint: format!("http://{dead_addr}"),
+            role: "builder".to_owned(),
+            capabilities: vec!["x86_64-linux".to_owned(), "mantle-cas".to_owned()],
+        },
+    ];
+
+    let results = probe_cas_peers_bounded(&peers, Duration::from_millis(500));
+    let _ = server.join();
+
+    assert_eq!(results.len(), 2);
+    let live = results.first().unwrap_or_else(|| unreachable!());
+    assert_eq!(live.host, "live-peer");
+    assert!(live.reachable);
+    assert!(live.healthy);
+    assert_eq!(live.status_code, Some(200));
+    assert_eq!(live.objects_count, Some(12));
+
+    let dead = results.get(1).unwrap_or_else(|| unreachable!());
+    assert_eq!(dead.host, "offline-peer");
+    assert!(!dead.reachable);
+    assert!(!dead.healthy);
+    assert_eq!(dead.error.as_deref(), Some("cas_health_connect_failed"));
 }
