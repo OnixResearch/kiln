@@ -303,7 +303,9 @@ def probe_viewport_with_chromium(
     timeout_secs: float,
 ) -> ViewportMetrics:
     port = pick_free_port()
-    with tempfile.TemporaryDirectory(prefix="kiln-cockpit-gate-") as user_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="kiln-cockpit-gate-", ignore_cleanup_errors=True
+    ) as user_dir:
         cmd = [
             chromium_bin,
             "--headless=new",
@@ -376,11 +378,16 @@ def probe_viewport_with_chromium(
         finally:
             if client is not None:
                 client.close()
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
 
 
 def run_self_test() -> GateEvaluation:

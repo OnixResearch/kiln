@@ -1,3 +1,4 @@
+mod mantle_runtime;
 mod project;
 mod runtime;
 
@@ -94,8 +95,31 @@ fn execute(arguments: &[String]) -> Result<bool, String> {
         println!("{}", serde_json::to_string(&profile).map_err(text)?);
         return Ok(true);
     }
+    if let [command, path, now_ms] = arguments
+        && command == "validate-mantle-spec"
+    {
+        let spec: mantle_runtime::OnixosMantleWorkerSpec =
+            serde_json::from_slice(&read_bounded(Path::new(path))?).map_err(text)?;
+        let now_ms: u64 = now_ms.parse().map_err(text)?;
+        spec.validate(now_ms).map_err(|error| error.to_string())?;
+        println!("{}", serde_json::to_string(&spec).map_err(text)?);
+        return Ok(true);
+    }
+    if let [command, claim_id, fence_epoch, expires_ms] = arguments
+        && command == "default-mantle-spec"
+    {
+        let fence_epoch: u64 = fence_epoch.parse().map_err(text)?;
+        let expires_ms: u64 = expires_ms.parse().map_err(text)?;
+        let spec = mantle_runtime::OnixosMantleWorkerSpec::nix_free(
+            claim_id.clone(),
+            fence_epoch,
+            expires_ms,
+        );
+        println!("{}", serde_json::to_string(&spec).map_err(text)?);
+        return Ok(true);
+    }
     let [command, path, identity] = arguments else {
-        return Err("usage: kiln-onixos-worker eval-profile SELECTION_JSON | run|release JOB_JSON JOB_BLAKE3".to_string());
+        return Err("usage: kiln-onixos-worker eval-profile SELECTION_JSON | validate-mantle-spec SPEC_JSON NOW_MS | default-mantle-spec CLAIM_ID FENCE_EPOCH EXPIRES_MS | run|release JOB_JSON JOB_BLAKE3".to_string());
     };
     if command != "run" && command != "release" {
         return Err("unknown worker command".to_string());

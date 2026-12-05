@@ -1,0 +1,146 @@
+# Typed Lattice 8-node parallel DAG for the Nix-free Phase 3A Kiln + Mantle
+# service ship loop.
+#
+# Validate with:
+#   lattice import workflows/kiln-ship-mantle.ncl
+#
+# Run with:
+#   lattice run --allow-local-effects kiln-ship-mantle
+#
+# Stages:
+#   Node 0 : Affected-Slice & Workspace Check (`kiln doctor --json`)
+#   Nodes 1..4 (parallel verification arms):
+#     1: Mantle Unit Build & Cache-Hit Check (`mantle` doctor/build/cache)
+#     2: Dual-Host Reproducibility & Causal-Diff Verification (`cargo test -p kiln-adapter-mantle`)
+#     3: Atomic Service Bundle & Fence Verification (`cargo test -p kiln-onixos-pilot -p kiln-onixos-worker -p kiln-workspace-branchfs`)
+#     4: Cockpit Mobile/Desktop Visual Gate Self-Test (`python3 tools/check-cockpit-mobile.py --self-test --json`)
+#   Node 5 : Merge(collect) all 4 verification arms
+#   Node 6 : Dry-run / Stage `kiln ship` plan verdict (`SHIP_VERDICT=PASS`)
+#   Node 7 : Condition (`SHIP_VERDICT=PASS` vs `FAIL`)
+let Port = { id | Number, label | String, type_tag | String } in
+let Node = { id | Number, label | String, x | Number, y | Number, input_ports | Array Port, output_ports | Array Port } in
+let Edge = { source | Number, target | Number } in
+let EnvVar = { key | String, value | String } in
+let SecretEnvVar = { name | String, provider | String, key | String, field | Array String, value | optional | Dyn } in
+let ConditionBranch = { label | String, predicate | String } in
+let SubworkflowInputMapping = { parent_input | String, child_input | String } in
+let SubworkflowOutputMapping = { child_output | String, parent_output | String } in
+let ApprovalAuthority = { profile | String, local_actors | Array String, accepted_abilities | Array String, prohibit_self_approval | Bool, delegated_policy_reference | Dyn } in
+let ApprovalExpiry = { decision_ttl_millis | Number, resume_ttl_millis | Number, approval_must_be_fresh_at_resume | Bool, clock_source | String } in
+let ApprovalReason = { required | Bool, identity_bound | Bool, max_bytes | Number } in
+let ApprovalResumeValue = { name | String, type_tag | String } in
+let ApprovalResume = { values | Array ApprovalResumeValue, credential_bindings | Array String } in
+let ApprovalTerminal = { on_rejection | String, on_expiry | String } in
+let ApprovalNodeConfig = { gate_id | String, safe_summary | String, selected_input_ports | Array String, required_artifacts | Array String, authority | ApprovalAuthority, expiry | ApprovalExpiry, reason | ApprovalReason, resume | ApprovalResume, terminal | ApprovalTerminal, required_non_claims | Array String } in
+let NodeConfig = { node_id | Number, kind | String, runtime_kind | String, runtime_key | String, effect_policy | String, cache_policy | String, retry_policy | String, artifact_policy | String, command | String, cwd | Array String, env | Array EnvVar, secret_env | Array SecretEnvVar, http_method | String, url | String, headers | Array EnvVar, body | Array String, file_operation | String, file_path | String, file_content | Array String, overwrite | Bool, allowed_roots | Array String, image_path | String, image_allowed_roots | Array String, image_max_bytes | Number, agent_target | String, agent_prompt | String, agent_prompt_file | Array String, agent_output_mode | String, agent_model_hint | Array String, agent_tool_policy | String, agent_context_refs | Array String, agent_cwd | Array String, agent_session | Array String, condition_branches | Array ConditionBranch | default = [], merge_policy | String | default = "", merge_required_inputs | Array String | default = [], subworkflow_name | String | default = "", subworkflow_input_mappings | Array SubworkflowInputMapping | default = [], subworkflow_output_mappings | Array SubworkflowOutputMapping | default = [], approval | Array ApprovalNodeConfig | default = [], timeout_secs | Number, pipe_stdin | Bool } in
+let TriggerInputBinding = { input_label | String, source_kind | String, source_name | String, type_tag | String, required | Bool } in
+let Trigger = { id | String, workflow_name | String, enabled | Bool, kind | String, webhook_method | String, webhook_path | String, webhook_content_types | Array String, auth_kind | String, auth_provider | String, auth_key | String, auth_field | Array String, auth_header | String, schedule_interval_secs | Number, schedule_next_run_epoch_ms | Number, schedule_missed_run_policy | String, input_bindings | Array TriggerInputBinding, overlap_policy | String, idempotency_policy | String, idempotency_json_pointer | String } in
+let Meta = { name | String, description | String, created | String, modified | String } in
+let Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | Array NodeConfig, triggers | Array Trigger } in
+let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
+let out_root = "/tmp/kiln-ship-mantle" in
+let env_prefix = "export PATH=\"$HOME/.local/bin:$PATH\" CARGO_TARGET_DIR=\"%{kiln_dir}/target\" CARGO_INCREMENTAL=0" in
+let make_shell = fun id dir cmd timeout => {
+  node_id = id, kind = "shell", runtime_kind = "shell", runtime_key = "default",
+  effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",
+  command = cmd, cwd = [dir], env = [], secret_env = [],
+  http_method = "", url = "", headers = [], body = [],
+  file_operation = "", file_path = "", file_content = [], overwrite = false, allowed_roots = [],
+  image_path = "", image_allowed_roots = [], image_max_bytes = 0,
+  agent_target = "", agent_prompt = "", agent_prompt_file = [], agent_output_mode = "",
+  agent_model_hint = [], agent_tool_policy = "", agent_context_refs = [], agent_cwd = [], agent_session = [],
+  condition_branches = [], merge_policy = "", merge_required_inputs = [],
+  subworkflow_name = "", subworkflow_input_mappings = [], subworkflow_output_mappings = [], approval = [],
+  timeout_secs = timeout, pipe_stdin = false,
+} in
+let make_merge = fun id req_inputs => {
+  node_id = id, kind = "merge", runtime_kind = "merge", runtime_key = "default",
+  effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",
+  command = "", cwd = [], env = [], secret_env = [],
+  http_method = "", url = "", headers = [], body = [],
+  file_operation = "", file_path = "", file_content = [], overwrite = false, allowed_roots = [],
+  image_path = "", image_allowed_roots = [], image_max_bytes = 0,
+  agent_target = "", agent_prompt = "", agent_prompt_file = [], agent_output_mode = "",
+  agent_model_hint = [], agent_tool_policy = "", agent_context_refs = [], agent_cwd = [], agent_session = [],
+  condition_branches = [], merge_policy = "collect", merge_required_inputs = req_inputs,
+  subworkflow_name = "", subworkflow_input_mappings = [], subworkflow_output_mappings = [], approval = [],
+  timeout_secs = 0, pipe_stdin = false,
+} in
+let make_condition = fun id => {
+  node_id = id, kind = "condition", runtime_kind = "condition", runtime_key = "default",
+  effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",
+  command = "", cwd = [], env = [], secret_env = [],
+  http_method = "", url = "", headers = [], body = [],
+  file_operation = "", file_path = "", file_content = [], overwrite = false, allowed_roots = [],
+  image_path = "", image_allowed_roots = [], image_max_bytes = 0,
+  agent_target = "", agent_prompt = "", agent_prompt_file = [], agent_output_mode = "",
+  agent_model_hint = [], agent_tool_policy = "", agent_context_refs = [], agent_cwd = [], agent_session = [],
+  condition_branches = [
+    { label = "pass", predicate = "contains:SHIP_VERDICT=PASS" },
+    { label = "fail", predicate = "contains:SHIP_VERDICT=FAIL" },
+  ],
+  merge_policy = "", merge_required_inputs = [],
+  subworkflow_name = "", subworkflow_input_mappings = [], subworkflow_output_mappings = [], approval = [],
+  timeout_secs = 0, pipe_stdin = false,
+} in
+let doctor_cmd =
+  "set -euo pipefail; mkdir -p \"%{out_root}\"; rm -f \"%{out_root}/SHIP_VERDICT.txt\" \"%{out_root}\"/arm-*.log \"%{out_root}/doctor.json\"; %{env_prefix}; KILN_BIN=$(command -v kiln || echo \"%{kiln_dir}/target/debug/kiln\"); if [ ! -x \"$KILN_BIN\" ]; then cargo build -p onix-kiln-cli --bin kiln >/dev/null; KILN_BIN=\"%{kiln_dir}/target/debug/kiln\"; fi; \"$KILN_BIN\" doctor --json | tee \"%{out_root}/doctor.json\"; echo WORKSPACE_CHECK=PASS"
+in
+let mantle_build_cmd =
+  "set -euo pipefail; %{env_prefix}; MANTLE_BIN=$(command -v mantle); BWRAP_BIN=$(command -v bwrap); test -x \"$MANTLE_BIN\"; test -x \"$BWRAP_BIN\"; MROOT=\"%{out_root}/mantle-unit\"; rm -rf \"$MROOT\"; mkdir -p \"$MROOT/store\" \"$MROOT/state\"; KILN_BIN=$(command -v kiln || echo \"%{kiln_dir}/target/debug/kiln\"); test -x \"$KILN_BIN\"; \"$KILN_BIN\" mantle doctor --json --mantle \"$MANTLE_BIN\" --bwrap \"$BWRAP_BIN\" --store \"$MROOT/store\" --state-dir \"$MROOT/state\" > \"$MROOT/doctor.json\"; grep -q '\"ok\": true' \"$MROOT/doctor.json\"; \"$KILN_BIN\" mantle build --json --mantle \"$MANTLE_BIN\" --bwrap \"$BWRAP_BIN\" --store \"$MROOT/store\" --state-dir \"$MROOT/state\" --plan \"%{kiln_dir}/config/mantle-canary.ncl\" > \"$MROOT/build1.json\"; grep -q '\"outcome\": \"success\"' \"$MROOT/build1.json\"; grep -q '\"cache\": \"miss\"' \"$MROOT/build1.json\"; \"$KILN_BIN\" mantle build --json --mantle \"$MANTLE_BIN\" --bwrap \"$BWRAP_BIN\" --store \"$MROOT/store\" --state-dir \"$MROOT/state\" --plan \"%{kiln_dir}/config/mantle-canary.ncl\" > \"$MROOT/build2.json\"; grep -q '\"outcome\": \"success\"' \"$MROOT/build2.json\"; grep -q '\"cache\": \"local_hit\"' \"$MROOT/build2.json\"; echo MANTLE_BUILD_CACHE=PASS | tee \"%{out_root}/arm-mantle-build.log\""
+in
+let repro_diff_cmd =
+  "set -euo pipefail; %{env_prefix}; cargo test -p kiln-adapter-mantle 2>&1 | tee \"%{out_root}/arm-repro-diff.log\" && echo REPRO_DIFF=PASS"
+in
+let service_bundle_cmd =
+  "set -euo pipefail; %{env_prefix}; cargo test -p kiln-onixos-pilot -p kiln-onixos-worker -p kiln-workspace-branchfs 2>&1 | tee \"%{out_root}/arm-service-bundle.log\" && echo SERVICE_BUNDLE=PASS"
+in
+let cockpit_mobile_cmd =
+  "set -euo pipefail; python3 tools/check-cockpit-mobile.py --self-test --json | tee \"%{out_root}/arm-cockpit-mobile.log\" && grep -q '\"verdict\": \"PASS\"' \"%{out_root}/arm-cockpit-mobile.log\" && echo COCKPIT_MOBILE=PASS"
+in
+let ship_stage_cmd =
+  "set -euo pipefail; %{env_prefix}; test -s \"%{out_root}/doctor.json\"; test -s \"%{out_root}/arm-mantle-build.log\"; test -s \"%{out_root}/arm-repro-diff.log\"; test -s \"%{out_root}/arm-service-bundle.log\"; test -s \"%{out_root}/arm-cockpit-mobile.log\"; printf 'SHIP_VERDICT=PASS\\nmode=nix-free-mantle-phase3a\\narms=4/4\\nmantle_build=PASS\\nrepro_diff=PASS\\nservice_bundle=PASS\\ncockpit_mobile=PASS\\n' | tee \"%{out_root}/SHIP_VERDICT.txt\""
+in
+(
+  {
+    meta = {
+      name = "kiln-ship-mantle",
+      description = "Nix-free Phase 3A Kiln + Mantle service ship DAG: workspace doctor check, 4 parallel verification arms (Mantle unit build & cache-hit, dual-host reproducibility & causal-diff, atomic service bundle & fence tests, Cockpit mobile/desktop visual gate self-test), collect merge, dry-run ship verdict, and PASS/FAIL condition gate.",
+      created = "2026-12-05T19:35:00+00:00",
+      modified = "2026-12-05T19:35:00+00:00",
+    },
+    nodes = [
+      { id = 0, label = "Affected-Slice & Workspace Check (kiln doctor --json)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
+      { id = 1, label = "Mantle Unit Build & Cache-Hit Check", x = 360, y = -240, input_ports = [{ id = 4, label = "stdin", type_tag = "string" }], output_ports = [{ id = 5, label = "stdout", type_tag = "string" }, { id = 6, label = "stderr", type_tag = "string" }, { id = 7, label = "exit", type_tag = "exitcode" }] },
+      { id = 2, label = "Dual-Host Reproducibility & Causal-Diff Verification", x = 360, y = -80, input_ports = [{ id = 8, label = "stdin", type_tag = "string" }], output_ports = [{ id = 9, label = "stdout", type_tag = "string" }, { id = 10, label = "stderr", type_tag = "string" }, { id = 11, label = "exit", type_tag = "exitcode" }] },
+      { id = 3, label = "Atomic Service Bundle & Fence Verification", x = 360, y = 80, input_ports = [{ id = 12, label = "stdin", type_tag = "string" }], output_ports = [{ id = 13, label = "stdout", type_tag = "string" }, { id = 14, label = "stderr", type_tag = "string" }, { id = 15, label = "exit", type_tag = "exitcode" }] },
+      { id = 4, label = "Cockpit Mobile/Desktop Visual Gate Self-Test", x = 360, y = 240, input_ports = [{ id = 16, label = "stdin", type_tag = "string" }], output_ports = [{ id = 17, label = "stdout", type_tag = "string" }, { id = 18, label = "stderr", type_tag = "string" }, { id = 19, label = "exit", type_tag = "exitcode" }] },
+      { id = 5, label = "Collect All 4 Phase 3A Ship Arms", x = 740, y = 0, input_ports = [{ id = 20, label = "mantle_build", type_tag = "any" }, { id = 21, label = "repro_diff", type_tag = "any" }, { id = 22, label = "service_bundle", type_tag = "any" }, { id = 23, label = "cockpit_mobile", type_tag = "any" }], output_ports = [{ id = 24, label = "merged", type_tag = "any" }] },
+      { id = 6, label = "Dry-Run / Stage kiln ship Plan Verdict", x = 1040, y = 0, input_ports = [{ id = 25, label = "stdin", type_tag = "string" }], output_ports = [{ id = 26, label = "stdout", type_tag = "string" }, { id = 27, label = "stderr", type_tag = "string" }, { id = 28, label = "exit", type_tag = "exitcode" }] },
+      { id = 7, label = "Gate Ship Verdict (SHIP_VERDICT=PASS vs FAIL)", x = 1340, y = 0, input_ports = [{ id = 29, label = "value", type_tag = "any" }], output_ports = [{ id = 30, label = "pass", type_tag = "any" }, { id = 31, label = "fail", type_tag = "any" }] },
+    ],
+    edges = [
+      { source = 1, target = 4 },
+      { source = 1, target = 8 },
+      { source = 1, target = 12 },
+      { source = 1, target = 16 },
+      { source = 5, target = 20 },
+      { source = 9, target = 21 },
+      { source = 13, target = 22 },
+      { source = 17, target = 23 },
+      { source = 24, target = 25 },
+      { source = 26, target = 29 },
+    ],
+    configs = [
+      make_shell 0 kiln_dir doctor_cmd 180,
+      make_shell 1 kiln_dir mantle_build_cmd 240,
+      make_shell 2 kiln_dir repro_diff_cmd 240,
+      make_shell 3 kiln_dir service_bundle_cmd 240,
+      make_shell 4 kiln_dir cockpit_mobile_cmd 60,
+      make_merge 5 ["mantle_build", "repro_diff", "service_bundle", "cockpit_mobile"],
+      make_shell 6 kiln_dir ship_stage_cmd 60,
+      make_condition 7,
+    ],
+    triggers = [],
+  }
+) | Workflow

@@ -9,6 +9,7 @@ mod microvm_gate;
 mod nativegit;
 mod qualification;
 mod runtime;
+mod ship;
 
 const COMMAND_DEMO: &str = "demo";
 const COMMAND_INIT: &str = "init";
@@ -18,6 +19,7 @@ const COMMAND_SERVE: &str = "serve";
 const COMMAND_FLEET: &str = "fleet";
 const COMMAND_CI: &str = "ci";
 const COMMAND_MANTLE: &str = "mantle";
+const COMMAND_SHIP: &str = "ship";
 const COMMAND_MICROVM_GATE: &str = "microvm-gate";
 const COMMAND_EVIDENCE: &str = "evidence";
 const COMMAND_HOST_QUALIFY: &str = "host-qualify";
@@ -54,6 +56,8 @@ Fleet & CI:
       explicit, profile-pinned HTTPS developer CI client
   mantle <doctor|build> [options]
       run live Mantle host preflight or sandboxed builds via kiln-adapter-mantle
+  ship <service> --store-path </mantle/store/...> --binary-blake3 <64-hex> --host <host> [options]
+      plan, verify, and atomically stage a Nix-free Mantle service bundle deployment
   cockpit [--url URL] [--view machines|claims|work|panes|egglog] [--filter TEXT] [--once]
       launch the native terminal Steering Cockpit (OSC 7501 + OSC 7577)
   dashboard --journal PATH --profile PATH
@@ -198,6 +202,7 @@ fn run_cli(mut arguments: impl Iterator<Item = String>, context: &runtime::Proce
         COMMAND_FLEET => run_fleet(arguments, context),
         COMMAND_CI => run_ci(arguments),
         COMMAND_MANTLE => std::process::exit(mantle::run(arguments, context)),
+        COMMAND_SHIP => std::process::exit(ship::run(arguments)),
         COMMAND_MICROVM_GATE => std::process::exit(microvm_gate::run(arguments)),
         COMMAND_EVIDENCE => run_evidence(arguments),
         COMMAND_HOST_QUALIFY => run_host_qualify(arguments),

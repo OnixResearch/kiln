@@ -29,6 +29,7 @@ pub mod ops_and_tokens_chaos;
 pub mod pane_lease_chaos;
 pub mod protocol_chaos;
 pub mod scheduler_and_migrate_chaos;
+pub mod service_bundle_chaos;
 pub mod swarm_remediation_units_dag_chaos;
 
 /// Deterministic entropy source: backed by ChaosControl VMM guided randomness
@@ -192,6 +193,8 @@ pub struct SeedRunReport {
     pub mantle_digest: String,
     pub fleet_cas_steps: usize,
     pub fleet_cas_digest: String,
+    pub service_bundle_steps: usize,
+    pub service_bundle_digest: String,
     pub replay_exact: bool,
 }
 
@@ -260,6 +263,8 @@ pub fn execute_with_entropy(
             bounded_steps.min(64),
             oracle,
         );
+    let (service_bundle_digest, service_bundle_steps) =
+        service_bundle_chaos::run_service_bundle_chaos(entropy, bounded_steps.min(64), oracle);
 
     SeedRunReport {
         seed,
@@ -285,6 +290,8 @@ pub fn execute_with_entropy(
         mantle_digest,
         fleet_cas_steps,
         fleet_cas_digest,
+        service_bundle_steps,
+        service_bundle_digest,
         replay_exact,
     }
 }
@@ -728,6 +735,7 @@ pub fn run_offline_campaign(
         digest_hasher.update(report.pass5_digest.as_bytes());
         digest_hasher.update(report.mantle_digest.as_bytes());
         digest_hasher.update(report.fleet_cas_digest.as_bytes());
+        digest_hasher.update(report.service_bundle_digest.as_bytes());
     }
 
     let seed_digests_blake3 = format!("b3:{}", digest_hasher.finalize().to_hex());
