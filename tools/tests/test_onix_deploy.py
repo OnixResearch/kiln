@@ -2157,6 +2157,74 @@ class OnixDeployTests(unittest.TestCase):
             self.assertIn("http://127.0.0.1:8095/healthz", plan)
             self.assertIn("fleet-canary lockstep rollout (only if primary green): aspen3", plan)
 
+    def test_canary_slo_script_ignores_preexisting_noncritical_auto_restart_but_blocks_critical_and_new(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "bin"
+            fake_bin.mkdir()
+            fake_systemctl = fake_bin / "systemctl"
+            fake_systemctl.write_text(
+                "#!/bin/sh\n"
+                'printf "%s\\n" "$FAKE_UNITS"\n',
+                encoding="utf-8",
+            )
+            fake_systemctl.chmod(0o755)
+            env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+
+            # Positive: pre-existing non-critical auto-restart units are tolerated
+            script_ok = onix_deploy.build_canary_slo_script(
+                ignore_failed=("celld.service", "qwen38-p150x2.service")
+            )
+            res_ok = subprocess.run(
+                ["sh", "-c", script_ok],
+                env={
+                    **env,
+                    "FAKE_UNITS": (
+                        "celld.service loaded activating auto-restart celld\n"
+                        "qwen38-p150x2.service loaded activating auto-restart qwen"
+                    ),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+
+            # Negative 1: new auto-restart unit fails SLO gate
+            res_new = subprocess.run(
+                ["sh", "-c", script_ok],
+                env={
+                    **env,
+                    "FAKE_UNITS": (
+                        "celld.service loaded activating auto-restart celld\n"
+                        "freshly-broken.service loaded activating auto-restart broken"
+                    ),
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_new.returncode, 0)
+            self.assertIn("freshly-broken.service", res_new.stderr)
+
+            # Negative 2: critical kiln-/mantle- units are NEVER ignored even if in ignore_failed
+            script_crit = onix_deploy.build_canary_slo_script(
+                ignore_failed=("mantle-rust-cache.service", "celld.service")
+            )
+            res_crit = subprocess.run(
+                ["sh", "-c", script_crit],
+                env={
+                    **env,
+                    "FAKE_UNITS": "mantle-rust-cache.service loaded activating auto-restart cache",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_crit.returncode, 0)
+            self.assertIn("mantle-rust-cache.service", res_crit.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

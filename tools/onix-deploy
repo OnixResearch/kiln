@@ -698,7 +698,12 @@ def check_slo_url(url: str, timeout: float = HTTP_TIMEOUT_SECONDS) -> int:
 
 
 def build_canary_slo_script(ignore_failed: tuple[str, ...] = ()) -> str:
-    ignore_list = " ".join(shlex.quote(u) for u in ignore_failed)
+    # Pre-existing non-critical failed/auto-restart units may be ignored,
+    # whereas critical Kiln/Mantle units are NEVER ignored.
+    safe_ignore = tuple(
+        u for u in ignore_failed if not any(u.startswith(p) for p in CRITICAL_UNIT_PREFIXES)
+    )
+    ignore_list = " ".join(shlex.quote(u) for u in safe_ignore)
     lines = [
         "set -eu",
         'UNHEALTHY="$(systemctl list-units --type=service --state=failed,activating --no-legend --plain 2>/dev/null '
@@ -708,13 +713,10 @@ def build_canary_slo_script(ignore_failed: tuple[str, ...] = ()) -> str:
         '  while IFS= read -r line; do',
         '    [ -n "$line" ] || continue',
         '    unit="$(printf "%s\\n" "$line" | awk \'{print $1}\')"',
-        '    substate="$(printf "%s\\n" "$line" | awk \'{print $2}\')"',
         "    ignored=0",
-        '    if [ "$substate" != "auto-restart" ]; then',
-        f"      for pre in {ignore_list}; do",
-        '        if [ "$unit" = "$pre" ]; then ignored=1; break; fi',
-        "      done",
-        "    fi",
+        f"    for pre in {ignore_list}; do",
+        '      if [ "$unit" = "$pre" ]; then ignored=1; break; fi',
+        "    done",
         '    if [ "$ignored" -eq 0 ]; then',
         '      NEW_UNHEALTHY="${NEW_UNHEALTHY}${line}\\n"',
         "    fi",
