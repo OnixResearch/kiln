@@ -9,9 +9,10 @@ use kiln_core::types::{
 };
 
 use super::core::{
-    DOCTOR_CACHE_TTL_MS, MANTLE_STATUS_SCHEMA, MAX_BUILDERS, MAX_ENROLLED_PROJECTS,
-    MantleBuilderEntry, MantleHostFacts, MantleMetricsState, MantleStatus, build_status_snapshot,
-    parse_builders_json, parse_doctor_ok, parse_projects_json,
+    DEFAULT_STORE_PREFIX, DOCTOR_CACHE_TTL_MS, MANTLE_STATUS_SCHEMA, MAX_BUILDERS,
+    MAX_ENROLLED_PROJECTS, MantleBuilderEntry, MantleHostFacts, MantleMetricsState, MantleStatus,
+    build_status_snapshot, parse_builders_json, parse_doctor_ok, parse_projects_json,
+    reconcile_builder_liveness,
 };
 use super::{CANARY_ROUTE, MantleService, STATUS_ROUTE, canary_response, status_response};
 
@@ -155,11 +156,26 @@ fn status_snapshot_matches_shared_json_contract() {
 
 #[test]
 fn builders_and_projects_parsers_handle_v1_schema_and_reject_malformed() {
-    let builders_json = br#"{"schema":"kiln.mantle-builders.v1","builders":[{"host":"britton-desktop","address":"100.110.43.11","role":"coordinator+builder"},{"host":"aspen3","address":"100.108.13.4","role":"builder","online":false}]}"#;
-    let builders = parse_builders_json(builders_json).unwrap_or_else(|_| unreachable!());
-    assert_eq!(builders.len(), 2);
+    assert_eq!(DEFAULT_STORE_PREFIX, "/mantle/store");
+    let builders_json = br#"{"schema":"kiln.mantle-builders.v1","builders":[{"host":"britton-desktop","address":"100.110.43.11","role":"coordinator+builder"},{"host":"aspen3","address":"100.108.13.4","role":"builder","online":true},{"host":"aspen1","address":"100.100.103.95","role":"builder"}]}"#;
+    let mut builders = parse_builders_json(builders_json).unwrap_or_else(|_| unreachable!());
+    assert_eq!(builders.len(), 3);
+    // Omitted `online` defaults honestly to `false` until verified against live fleet telemetry.
+    assert!(builders.first().is_some_and(|entry| !entry.online));
+    assert!(builders.get(1).is_some_and(|entry| entry.online));
+    assert!(builders.get(2).is_some_and(|entry| !entry.online));
+
+    let fleet_machines = serde_json::json!({
+        "machines": [
+            {"name": "britton-desktop", "health": "available", "draining": false},
+            {"name": "aspen3", "health": "available", "draining": true},
+            {"name": "aspen1", "health": "degraded", "draining": false}
+        ]
+    });
+    reconcile_builder_liveness(&mut builders, Some(&fleet_machines), true);
     assert!(builders.first().is_some_and(|entry| entry.online));
     assert!(builders.get(1).is_some_and(|entry| !entry.online));
+    assert!(builders.get(2).is_some_and(|entry| !entry.online));
 
     let projects_json = br#"{"schema":"kiln.mantle-projects.v1","projects":[{"name":"kiln","path":"/home/brittonr/git/OnixResearch/kiln"},{"name":"bounded-exec","path":"/home/brittonr/git/OnixResearch/bounded-exec"}]}"#;
     let projects = parse_projects_json(projects_json).unwrap_or_else(|_| unreachable!());
@@ -281,8 +297,8 @@ fn http_handlers_enforce_role_and_method_boundaries() {
         headers: BTreeMap::new(),
         body: Vec::new(),
     };
-    assert_eq!(status_response(&get_status, &service, &worker).status, 403);
-    let viewer_res = status_response(&get_status, &service, &viewer);
+    assert_eq!(status_response(&get_status, &service, None, &worker).status, 403);
+    let viewer_res = status_response(&get_status, &service, None, &viewer);
     assert_eq!(viewer_res.status, 200);
     let parsed: MantleStatus =
         serde_json::from_slice(&viewer_res.body).unwrap_or_else(|_| unreachable!());
@@ -295,7 +311,7 @@ fn http_handlers_enforce_role_and_method_boundaries() {
         body: Vec::new(),
     };
     assert_eq!(
-        status_response(&post_status, &service, &operator).status,
+        status_response(&post_status, &service, None, &operator).status,
         405
     );
 
@@ -305,8 +321,8 @@ fn http_handlers_enforce_role_and_method_boundaries() {
         headers: BTreeMap::new(),
         body: Vec::new(),
     };
-    assert_eq!(canary_response(&post_canary, &service, &viewer).status, 403);
-    assert_eq!(canary_response(&post_canary, &service, &worker).status, 403);
+    assert_eq!(canary_response(&post_canary, &service, None, &viewer).status, 403);
+    assert_eq!(canary_response(&post_canary, &service, None, &worker).status, 403);
 
     let get_canary = crate::server::wire::framing::Request {
         method: "GET".to_owned(),
@@ -315,7 +331,7 @@ fn http_handlers_enforce_role_and_method_boundaries() {
         body: Vec::new(),
     };
     assert_eq!(
-        canary_response(&get_canary, &service, &operator).status,
+        canary_response(&get_canary, &service, None, &operator).status,
         405
     );
 }

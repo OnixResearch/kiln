@@ -152,7 +152,7 @@ pub(crate) fn render_cockpit_page_with_modules(
         .lock()
         .ok()
         .map_or(0, |engine| engine.code_review_ci().len());
-    let mantle_snap = serde_json::to_string(&context.mantle.status_snapshot())
+    let mantle_snap = serde_json::to_string(&context.mantle.status_snapshot(context.fleet))
         .ok()
         .and_then(|json| kiln_ui_core::mantle_snapshot::parse_mantle_status_json(&json));
     let data = crate::cockpit::RenderData {

@@ -43,6 +43,7 @@ OSC_7501_VALID_STATES = frozenset({"idle", "working", "done", "blocked", "error"
 
 SWITCH_PARTIAL_FAILURE_EXIT_CODE = 4
 KILN_UNIT_PREFIX = "kiln-"
+CRITICAL_UNIT_PREFIXES: tuple[str, ...] = ("kiln-", "mantle-")
 
 
 class DeployError(Exception):
@@ -298,6 +299,8 @@ def build_prev_gen_script() -> str:
         "set -eu\n"
         "readlink -f /nix/var/nix/profiles/system\n"
         "systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print \"PRE_FAILED:\" $1}' || true\n"
+        "systemctl list-units --type=service --state=failed,activating --no-legend --plain 2>/dev/null "
+        "| awk 'NF >= 4 && ($4 == \"failed\" || $4 == \"auto-restart\") {print \"PRE_FAILED:\" $1}' || true\n"
     )
 
 
@@ -306,7 +309,25 @@ def build_post_switch_status_script() -> str:
         "set -eu\n"
         "readlink -f /nix/var/nix/profiles/system\n"
         "systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print \"POST_FAILED:\" $1}' || true\n"
+        "systemctl list-units --type=service --state=failed,activating --no-legend --plain 2>/dev/null "
+        "| awk 'NF >= 4 && ($4 == \"failed\" || $4 == \"auto-restart\") {print \"POST_FAILED:\" $1}' || true\n"
     )
+
+
+SWITCH_FAILED_WARNING_PREFIX = "warning: the following units failed:"
+
+
+def parse_switch_warning_failed_units(output: str) -> tuple[str, ...]:
+    units: set[str] = set()
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if line.lower().startswith(SWITCH_FAILED_WARNING_PREFIX):
+            remainder = line[len(SWITCH_FAILED_WARNING_PREFIX) :]
+            for item in remainder.split(","):
+                unit = item.strip()
+                if unit:
+                    units.add(unit)
+    return tuple(sorted(units))
 
 
 def parse_gen_and_failed_units(stdout: str, marker_prefix: str) -> tuple[str, tuple[str, ...]]:
@@ -344,7 +365,13 @@ def evaluate_switch_exit_4(
     pre_set = set(pre_failed)
     post_set = set(post_failed)
     new_failed = tuple(sorted(post_set - pre_set))
-    kiln_failed = tuple(sorted(u for u in post_set if u.startswith(KILN_UNIT_PREFIX)))
+    kiln_failed = tuple(
+        sorted(
+            u
+            for u in post_set
+            if any(u.startswith(prefix) for prefix in CRITICAL_UNIT_PREFIXES)
+        )
+    )
     unchanged_pre_failed = tuple(sorted(post_set & pre_set))
     generation_switched = (
         active_gen == expected_target
@@ -1528,9 +1555,13 @@ def main(
                         f"switch-to-configuration exited 4 and post-switch unit check failed (exit {post_res.returncode})",
                         SWITCH_PARTIAL_FAILURE_EXIT_CODE,
                     )
-                active_gen, post_failed = parse_gen_and_failed_units(
+                active_gen, post_failed_systemd = parse_gen_and_failed_units(
                     post_res.stdout, "POST_FAILED:"
                 )
+                switch_warn_failed = parse_switch_warning_failed_units(
+                    f"{switch_res.stdout}\n{switch_res.stderr}"
+                )
+                post_failed = tuple(sorted(set(post_failed_systemd) | set(switch_warn_failed)))
                 eval_res = evaluate_switch_exit_4(
                     expected_target=target_path,
                     active_gen=active_gen,

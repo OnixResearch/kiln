@@ -142,6 +142,7 @@ fn sample_build_profile() -> Option<(MantleProfile, BuildEffectPlan, ContentId, 
             builder_identity: builder_id,
             worker_identity: worker_id,
             store_identity: store_id.clone(),
+            bwrap_executable: None,
         },
         MantleAdapterLimits {
             max_required_products: 8,
@@ -706,8 +707,112 @@ fn exercise_realize_receipt_invariants(
     true
 }
 
-/// Run the Pass 6 adversarial ChaosControl harness for Mantle build/realize adapters
-/// and build-evaluation contracts.
+fn exercise_operator_host_and_ui_snapshot_invariants(
+    entropy: &mut dyn ChaosEntropy,
+    step: usize,
+    oracle: &mut AssertionOracle,
+    hasher: &mut blake3::Hasher,
+) -> bool {
+    let Some((base_profile, _plan, _exe_id, _plan_id, _store_id)) = sample_build_profile() else {
+        return false;
+    };
+    let mut binding = base_profile.runtime.clone();
+    binding.executable_path = PathBuf::from("/run/current-system/sw/bin/mantle");
+    binding.bwrap_executable = Some(PathBuf::from("/run/current-system/sw/bin/bwrap"));
+    let Ok(host_profile) = MantleProfile::operator_host(
+        base_profile.provider.profile_id.clone(),
+        "operator-chaos-rev",
+        binding,
+        base_profile.limits,
+    ) else {
+        return false;
+    };
+
+    let pinned_rejects_host = kiln_adapter_mantle::admit_profile(&host_profile).is_err();
+    let host_admits_valid = kiln_adapter_mantle::admit_profile_with_mode(
+        &host_profile,
+        kiln_adapter_mantle::MantleAdmissionMode::OperatorHost,
+    )
+    .is_ok();
+    let mut bad_bwrap = host_profile.clone();
+    bad_bwrap.runtime.bwrap_executable = Some(PathBuf::from("relative/bwrap"));
+    let host_rejects_rel_bwrap = kiln_adapter_mantle::admit_profile_with_mode(
+        &bad_bwrap,
+        kiln_adapter_mantle::MantleAdmissionMode::OperatorHost,
+    )
+    .is_err();
+    let mode_isolation_ok = pinned_rejects_host && host_admits_valid && host_rejects_rel_bwrap;
+    cc_assert_always!(
+        mode_isolation_ok,
+        "kiln.mantle.operator_host_isolation_and_bwrap_path_safety",
+        &json!({
+            "step": step,
+            "pinned_rejects_host": pinned_rejects_host,
+            "host_admits_valid": host_admits_valid,
+            "host_rejects_rel_bwrap": host_rejects_rel_bwrap
+        })
+    );
+    oracle.record(
+        "kiln.mantle.operator_host_isolation_and_bwrap_path_safety",
+        PropertyKind::Always,
+        mode_isolation_ok,
+    );
+
+    // Exercise kiln-ui-core MantleStatusSnapshot overflow-safe cache hit rate & JSON roundtrip.
+    let hits = match entropy.choose(4) {
+        0 => 0_u64,
+        1 => u64::MAX,
+        2 => entropy.next_u64() % 1_000,
+        _ => 1,
+    };
+    let misses = match entropy.choose(4) {
+        0 => 0_u64,
+        1 => u64::MAX,
+        2 => entropy.next_u64() % 1_000,
+        _ => 1,
+    };
+    let snap = kiln_ui_core::mantle_snapshot::MantleStatusSnapshot {
+        schema: kiln_ui_core::mantle_snapshot::MANTLE_STATUS_SCHEMA_V1.to_owned(),
+        available: true,
+        doctor_ok: entropy.choose(2) == 0,
+        mantle_bin: "/run/current-system/sw/bin/mantle".to_owned(),
+        bwrap_bin: "/run/current-system/sw/bin/bwrap".to_owned(),
+        store_dir: "/var/lib/kiln-mantle/store".to_owned(),
+        state_dir: "/var/lib/kiln-mantle/state".to_owned(),
+        rust_cache_socket: "/run/mantle-rust-cache/daemon.sock".to_owned(),
+        rust_cache_online: entropy.choose(2) == 0,
+        builder_pool: Vec::new(),
+        enrolled_projects: Vec::new(),
+        cache_hits: hits,
+        cache_misses: misses,
+        last_build: None,
+    };
+    let pct_valid = match snap.cache_hit_rate_pct() {
+        None => hits == 0 && misses == 0,
+        Some(pct) => pct <= 100 && (hits > 0 || misses > 0),
+    };
+    let roundtrip_ok = serde_json::to_string(&snap)
+        .ok()
+        .and_then(|raw| kiln_ui_core::mantle_snapshot::parse_mantle_status_json(&raw))
+        .is_some_and(|decoded| decoded == snap);
+    let ui_ok = pct_valid && roundtrip_ok;
+    cc_assert_always!(
+        ui_ok,
+        "kiln.mantle.ui_snapshot_bounds_and_roundtrip",
+        &json!({ "step": step, "hits": hits, "misses": misses, "pct_valid": pct_valid, "roundtrip_ok": roundtrip_ok })
+    );
+    oracle.record(
+        "kiln.mantle.ui_snapshot_bounds_and_roundtrip",
+        PropertyKind::Always,
+        ui_ok,
+    );
+
+    hasher.update(&[u8::from(mode_isolation_ok), u8::from(ui_ok)]);
+    true
+}
+
+/// Run the Pass 6/7 adversarial ChaosControl harness for Mantle build/realize adapters,
+/// OperatorHost mode isolation, and UI telemetry snapshot contracts.
 pub fn run_mantle_adapter_chaos(
     entropy: &mut dyn ChaosEntropy,
     steps: usize,
@@ -717,20 +822,30 @@ pub fn run_mantle_adapter_chaos(
     let mut saw_wire = false;
     let mut saw_adapter = false;
     let mut saw_realize = false;
+    let mut saw_operator_host = false;
 
     for step in 0..steps {
-        match entropy.choose(3) {
+        match entropy.choose(4) {
             0 => saw_wire |= exercise_wire_and_core_contracts(entropy, step, oracle, &mut hasher),
             1 => saw_adapter |= exercise_adapter_invocation_and_paths(entropy, step, oracle, &mut hasher),
-            _ => saw_realize |= exercise_realize_receipt_invariants(entropy, step, oracle, &mut hasher),
+            2 => saw_realize |= exercise_realize_receipt_invariants(entropy, step, oracle, &mut hasher),
+            _ => {
+                saw_operator_host |=
+                    exercise_operator_host_and_ui_snapshot_invariants(entropy, step, oracle, &mut hasher);
+            }
         }
     }
 
-    let all_exercised = saw_wire && saw_adapter && saw_realize;
+    let all_exercised = saw_wire && saw_adapter && saw_realize && saw_operator_host;
     cc_assert_sometimes!(
         all_exercised,
         "kiln.mantle.all_three_surfaces_exercised",
-        &json!({ "wire": saw_wire, "adapter": saw_adapter, "realize": saw_realize })
+        &json!({
+            "wire": saw_wire,
+            "adapter": saw_adapter,
+            "realize": saw_realize,
+            "operator_host": saw_operator_host
+        })
     );
     oracle.record(
         "kiln.mantle.all_three_surfaces_exercised",

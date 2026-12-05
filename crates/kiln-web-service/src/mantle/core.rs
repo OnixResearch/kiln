@@ -13,7 +13,7 @@ pub const MAX_ENROLLED_PROJECTS: usize = 256;
 
 pub const DEFAULT_STORE_DIR: &str = "/var/lib/kiln-mantle/store";
 pub const DEFAULT_STATE_DIR: &str = "/var/lib/kiln-mantle/state";
-pub const DEFAULT_STORE_PREFIX: &str = "/nix/store";
+pub const DEFAULT_STORE_PREFIX: &str = "/mantle/store";
 pub const DEFAULT_RUST_CACHE_SOCKET: &str = "/run/mantle-rust-cache/daemon.sock";
 pub const DEFAULT_CANARY_PLAN: &str = "/etc/kiln/mantle-canary.ncl";
 
@@ -234,10 +234,56 @@ pub fn parse_builders_json(bytes: &[u8]) -> Result<Vec<MantleBuilderEntry>, &'st
             host: entry.host,
             address: entry.address,
             role: entry.role,
-            online: entry.online.unwrap_or(true),
+            online: entry.online.unwrap_or(false),
         });
     }
     Ok(out)
+}
+
+/// Reconcile builder pool liveness against live `kiln-fleet` `/v1/machines` telemetry.
+///
+/// When fleet telemetry is available, a builder is marked `online` iff the matching
+/// fleet machine reports `health == "available"` and `draining == false`. When fleet
+/// telemetry is unavailable, only the local coordinator builder falls back to
+/// `local_doctor_ok`; unverified peers stay `false`.
+pub fn reconcile_builder_liveness(
+    builders: &mut [MantleBuilderEntry],
+    fleet_machines: Option<&serde_json::Value>,
+    local_doctor_ok: bool,
+) {
+    let machine_list = fleet_machines.and_then(|value| {
+        value
+            .get("machines")
+            .and_then(serde_json::Value::as_array)
+            .or_else(|| value.as_array())
+    });
+    for builder in builders {
+        if let Some(machines) = machine_list {
+            let live = machines.iter().find(|entry| {
+                entry
+                    .get("name")
+                    .or_else(|| entry.get("host"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(builder.host.as_str())
+            });
+            builder.online = match live {
+                Some(entry) => {
+                    let available = entry
+                        .get("health")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|health| health.eq_ignore_ascii_case("available"));
+                    let draining = entry
+                        .get("draining")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    available && !draining
+                }
+                None => false,
+            };
+        } else if builder.role.contains("coordinator") {
+            builder.online = local_doctor_ok;
+        }
+    }
 }
 
 #[derive(Deserialize)]

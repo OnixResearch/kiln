@@ -57,6 +57,7 @@ const DEFAULT_SYSTEM_BIN_DIRS: &[&str] = &["/run/current-system/sw/bin", "/usr/b
 #[derive(Debug, Default)]
 pub struct MantleService {
     state: Mutex<core::MantleMetricsState>,
+    canary_exec: Mutex<()>,
 }
 
 impl MantleService {
@@ -68,7 +69,7 @@ impl MantleService {
     /// Observe current Mantle availability, TTL-cached doctor status, builders, projects,
     /// and in-process canary counters.
     #[must_use]
-    pub fn status_snapshot(&self) -> core::MantleStatus {
+    pub(crate) fn status_snapshot(&self, fleet: Option<&crate::fleet::Client>) -> core::MantleStatus {
         let cfg = HostMantleConfig::from_host_env();
         let now_mono = crate::host::mono_ms();
         let doctor_ok = match (&cfg.mantle_bin, self.cached_doctor_ok(now_mono)) {
@@ -87,7 +88,7 @@ impl MantleService {
                 fresh
             }
         };
-        self.build_snapshot(&cfg, doctor_ok)
+        self.build_snapshot(&cfg, doctor_ok, fleet)
     }
 
     /// Execute the configured Mantle canary derivation through `MantleAdapter::new_operator_host`,
@@ -96,7 +97,14 @@ impl MantleService {
     /// # Errors
     /// Returns `(http_status, error_code)` when Mantle is unavailable, the canary plan is missing,
     /// or adapter admission/dispatch fails.
-    pub fn run_canary(&self) -> Result<core::MantleStatus, (u16, &'static str)> {
+    pub(crate) fn run_canary(
+        &self,
+        fleet: Option<&crate::fleet::Client>,
+    ) -> Result<core::MantleStatus, (u16, &'static str)> {
+        let _exec_guard = self
+            .canary_exec
+            .lock()
+            .map_err(|_| (503, "mantle_canary_lock_poisoned"))?;
         let cfg = HostMantleConfig::from_host_env();
         let Some(mantle_bin) = cfg.mantle_bin.as_deref() else {
             return Err((503, "mantle_unavailable"));
@@ -122,7 +130,7 @@ impl MantleService {
                 guard.update_doctor_cache(true, now_mono);
             }
         }
-        Ok(self.build_snapshot(&cfg, doctor_ok))
+        Ok(self.build_snapshot(&cfg, doctor_ok, fleet))
     }
 
     fn cached_doctor_ok(&self, now_mono: u64) -> Option<bool> {
@@ -130,19 +138,30 @@ impl MantleService {
         guard.cached_doctor_ok(now_mono, core::DOCTOR_CACHE_TTL_MS)
     }
 
-    fn build_snapshot(&self, cfg: &HostMantleConfig, doctor_ok: bool) -> core::MantleStatus {
+    fn build_snapshot(
+        &self,
+        cfg: &HostMantleConfig,
+        doctor_ok: bool,
+        fleet: Option<&crate::fleet::Client>,
+    ) -> core::MantleStatus {
         let metrics = self
             .state
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default();
         let rust_cache_online = is_unix_socket(Path::new(&cfg.rust_cache_socket));
-        let builder_pool = cfg
+        let mut builder_pool = cfg
             .builders_file
             .as_deref()
             .and_then(|path| read_bounded_file(Path::new(path), core::MAX_CONFIG_FILE_BYTES))
             .and_then(|bytes| core::parse_builders_json(&bytes).ok())
             .unwrap_or_default();
+        let fleet_machines = fetch_fleet_machines_json(fleet);
+        core::reconcile_builder_liveness(
+            &mut builder_pool,
+            fleet_machines.as_ref(),
+            doctor_ok,
+        );
         let enrolled_projects = cfg
             .projects_file
             .as_deref()
@@ -172,10 +191,21 @@ impl MantleService {
     }
 }
 
+fn fetch_fleet_machines_json(fleet: Option<&crate::fleet::Client>) -> Option<serde_json::Value> {
+    fleet.and_then(|client| {
+        client
+            .call("GET", "/v1/machines", None)
+            .ok()
+            .filter(|reply| (200..300).contains(&reply.status))
+            .and_then(|reply| serde_json::from_slice(&reply.body).ok())
+    })
+}
+
 /// HTTP handler for `GET /api/mantle/status`.
 pub(crate) fn status_response(
     request: &crate::server::wire::framing::Request,
     service: &MantleService,
+    fleet: Option<&crate::fleet::Client>,
     principal: &crate::access::Principal,
 ) -> crate::engine::ApiResponse {
     if principal.role == crate::engine::Role::Worker {
@@ -184,7 +214,7 @@ pub(crate) fn status_response(
     if request.method != "GET" || !request.body.is_empty() {
         return crate::server::wire::framing::error_response(405, "mantle_status_read_only");
     }
-    let snapshot = service.status_snapshot();
+    let snapshot = service.status_snapshot(fleet);
     encode_status_response(&snapshot)
 }
 
@@ -192,6 +222,7 @@ pub(crate) fn status_response(
 pub(crate) fn canary_response(
     request: &crate::server::wire::framing::Request,
     service: &MantleService,
+    fleet: Option<&crate::fleet::Client>,
     principal: &crate::access::Principal,
 ) -> crate::engine::ApiResponse {
     if principal.role != crate::engine::Role::Operator {
@@ -200,7 +231,7 @@ pub(crate) fn canary_response(
     if request.method != "POST" {
         return crate::server::wire::framing::error_response(405, "mantle_canary_post_only");
     }
-    match service.run_canary() {
+    match service.run_canary(fleet) {
         Ok(snapshot) => encode_status_response(&snapshot),
         Err((status, code)) => crate::server::wire::framing::error_response(status, code),
     }

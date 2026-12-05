@@ -144,10 +144,10 @@ fn route_api(
         return resp;
     }
     if path == crate::mantle::STATUS_ROUTE {
-        return crate::mantle::status_response(request, context.mantle, principal);
+        return crate::mantle::status_response(request, context.mantle, context.fleet, principal);
     }
     if path == crate::mantle::CANARY_ROUTE {
-        return crate::mantle::canary_response(request, context.mantle, principal);
+        return crate::mantle::canary_response(request, context.mantle, context.fleet, principal);
     }
     if path == crate::ci_projection::MATRIX_ROUTE {
         return super::api::matrix_response_for_request(request, context, principal);

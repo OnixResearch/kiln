@@ -1732,6 +1732,34 @@ class OnixDeployTests(unittest.TestCase):
             )
             self.assertEqual(state.unpause_requests, [])
 
+    def test_switch_warning_and_auto_restart_catch_mantle_crash_loop(self) -> None:
+        self.assertIn("auto-restart", onix_deploy.build_prev_gen_script())
+        self.assertIn("auto-restart", onix_deploy.build_post_switch_status_script())
+        parsed = onix_deploy.parse_switch_warning_failed_units(
+            "starting units...\nwarning: the following units failed: celld.service, mantle-rust-cache.service\n"
+        )
+        self.assertEqual(parsed, ("celld.service", "mantle-rust-cache.service"))
+
+        # Even if pre-existing, a mantle-* critical unit failure must fail and roll back.
+        ev_mantle = onix_deploy.evaluate_switch_exit_4(
+            expected_target="/nix/store/new-gen",
+            active_gen="/nix/store/new-gen",
+            pre_failed=("celld.service", "mantle-rust-cache.service"),
+            post_failed=("celld.service", "mantle-rust-cache.service"),
+        )
+        self.assertFalse(ev_mantle.ok)
+        self.assertEqual(ev_mantle.kiln_failed, ("mantle-rust-cache.service",))
+
+        # A brand-new crash-looping unit surfaced via switch-to-configuration warning must fail.
+        ev_new = onix_deploy.evaluate_switch_exit_4(
+            expected_target="/nix/store/new-gen",
+            active_gen="/nix/store/new-gen",
+            pre_failed=("celld.service",),
+            post_failed=("celld.service", "new-broken.service"),
+        )
+        self.assertFalse(ev_new.ok)
+        self.assertEqual(ev_new.new_failed, ("new-broken.service",))
+
 
 if __name__ == "__main__":
     unittest.main()

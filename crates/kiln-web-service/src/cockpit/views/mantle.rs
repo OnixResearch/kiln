@@ -92,7 +92,7 @@ pub(crate) fn render_mantle_telemetry_card(
             let total = snap.cache_hits.saturating_add(snap.cache_misses);
             format!("{pct}% ({}/{total})", snap.cache_hits)
         }
-        None => "0% (0/0)".to_owned(),
+        None => "N/A (0/0)".to_owned(),
     };
     let builders_html = render_builders_strip(&snap.builder_pool);
     let last_build_html = render_last_build_row(snap.last_build.as_ref());
