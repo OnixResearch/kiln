@@ -261,7 +261,8 @@ pub fn reconcile_builder_liveness(
         if let Some(machines) = machine_list {
             let live = machines.iter().find(|entry| {
                 entry
-                    .get("name")
+                    .get("machine")
+                    .or_else(|| entry.get("name"))
                     .or_else(|| entry.get("host"))
                     .and_then(serde_json::Value::as_str)
                     == Some(builder.host.as_str())

@@ -167,9 +167,9 @@ fn builders_and_projects_parsers_handle_v1_schema_and_reject_malformed() {
 
     let fleet_machines = serde_json::json!({
         "machines": [
-            {"name": "britton-desktop", "health": "available", "draining": false},
-            {"name": "aspen3", "health": "available", "draining": true},
-            {"name": "aspen1", "health": "degraded", "draining": false}
+            {"machine": "britton-desktop", "health": "available", "draining": false},
+            {"machine": "aspen3", "health": "available", "draining": true},
+            {"machine": "aspen1", "health": "degraded", "draining": false}
         ]
     });
     reconcile_builder_liveness(&mut builders, Some(&fleet_machines), true);
