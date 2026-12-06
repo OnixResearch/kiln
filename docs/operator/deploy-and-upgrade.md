@@ -98,7 +98,7 @@ Lattice supplies the exact `LATTICE_SOURCE_PROVIDER`,
 `LATTICE_SOURCE_REPOSITORY` and `LATTICE_SOURCE_REVISION`. The helper verifies that
 source context, admits the exact Git snapshot, and executes in an owned temporary
 checkout rather than the mutable worktree. Follow the existing
-[workflow application contract](../lattice-workflow.md) for native handler setup;
+workflow application contract for native handler setup;
 profile generation does not install or start it.
 
 ### Explore the website without providers
@@ -280,7 +280,7 @@ Native `browser test --reproduce` is best-effort and requires the same surviving
 origin/context. An owned origin is stopped at campaign end; a fresh example has
 new identities, so identical replay across resets is not promised. Random
 exploration is bounded, not exhaustive feature coverage or CI/provider,
-production or release qualification. The [browser campaign receipt](../../.cairn/changes/add-bombadil-web-exploration/evidence/verification.json)
+production or release qualification. The browser campaign receipt
 retains observed results and non-claims. Kiln web-service/dashboard maintainers
 own `checks/bombadil/kiln-web-exploration.spec.ts`,
 `scripts/web-exploration-bombadil.py` and the flake tool/runner entries.
@@ -293,10 +293,10 @@ The long-location header regression is exercised through **Raw collaboration:
 Example exact-source patch**, not a copied volatile object ID. The rebuilt
 header keeps flexible outer tracks, intrinsic search width and elided labels;
 it does not hide document overflow or collapse the location to zero. The
-[cross-width UI receipt](../../.cairn/changes/fix-console-topbar-overflow/evidence/ui-verification.json)
+cross-width UI receipt
 records 390/768/1024/1440px geometry, desktop pinned navigation, usable account
 menus, command-palette interactions, focus restoration and mobile target sizes.
-The [campaign receipt](../../.cairn/changes/fix-console-topbar-overflow/evidence/verification.json)
+The campaign receipt
 keeps the unchanged Bombadil property outcomes. Observing the deployed example
 does not deploy this local fix. Kiln web-service/dashboard maintainers own the
 header and this regression check.
@@ -311,7 +311,7 @@ invocation, including `nix-store` root registrations. Use one build job and
 secure root-owned runtime scratch when appropriate; retain temporary package
 roots until the campaigns finish. Do not change host policy, perform shared
 cleanup or restart managed services without separate authorization. The
-[read-only host diagnosis](../../.cairn/changes/fix-console-topbar-overflow/evidence/host-safety.json)
+read-only host diagnosis
 records the exercised host's source-backed settings and capacity; that policy
 remains operator-owned and unchanged.
 
@@ -348,7 +348,7 @@ profile element before changing the
 unit. Executable rollback restores the previous package/unit, not discarded
 example edits. Never remove the independent `kiln-web-service` profile element.
 
-The [managed example deployment receipt](../../.cairn/changes/add-website-exploration-examples/evidence/deployment.json)
+The managed example deployment receipt
 binds implementation source `4418586c` to the installed package, loopback socket,
 all 80 desktop scenarios and 29 narrow/dark view/tab checks, local cancellation
 and artifact download, managed restart/reset, private-store cleanup and the
@@ -391,7 +391,7 @@ the example backend. The private proxy key goes only to the resolver. The
 original HTTPS backend, application profiles, credentials, Tailscale Serve
 routes and Funnel state are unchanged.
 
-The [tailnet deployment receipt](../../.cairn/changes/add-website-exploration-examples/evidence/tailnet.json)
+The tailnet deployment receipt
 records CA/hostname-verified reads from the owned `aspen3-1` peer, all 21 browser
 destinations and eight run tabs, narrow/dark review, a temporary subscription
 write/removal, a byte/hash-verified artifact download, and negative Host/Origin
@@ -2181,7 +2181,7 @@ checks over the local origin, and the rollback package. The tailnet origin was
 unavailable before and after that activation, so it was not exercised.
 Publication readbacks are in the neighbouring `publication.json`.
 
-The [technical graphics standard deployment receipt](../../.cairn/changes/adopt-technical-graphics-standard/evidence/deployment.json)
+The technical graphics standard deployment receipt
 binds local source commit `a79c6337`, which is not published, to the running
 package and all twenty served asset identities. It records CA-verified local
 and tailnet health, anonymous refusal, authorized reads, preserved runs,
@@ -2189,7 +2189,7 @@ retained files and work refs, desktop and 390px browser checks over the local
 origin, and the rollback package. Lattice was failed before that activation and
 was stopped again after one identical failed restart.
 
-The [Patchgate receipt deployment receipt](../../.cairn/changes/clarify-patchgate-receipts/evidence/deployment.json)
+The Patchgate receipt deployment receipt
 binds local source commit `5ffe67b0` to the running web-service package and all
 six changed asset identities on both origins. It records the packaged Rust
 tests, the real retained receipt and its verbatim native report, desktop and
@@ -2200,7 +2200,7 @@ restart kept the already-inactive Lattice service stopped and the active
 proxies running; this choice requires those dependency-state preconditions.
 The source was not published, and lifecycle acceptance remains unchanged.
 
-The [Workers deployment receipt](../../.cairn/changes/clarify-workers-page/evidence/deployment.json)
+The Workers deployment receipt
 binds local source commit `79384053` to the running web-service package and all
 six changed asset identities on both CA-verified origins. It records the
 packaged release-profile tests and desktop/320px compact-dark browser checks
@@ -2464,7 +2464,7 @@ To build the input from producer observations instead, write a
 allocation and Animus serving documents, and run
 `kiln-web-service inventory-collect MANIFEST PROFILE`. It reads only the named
 files, and its output is the input file above. See
-[inventory producer collection](../inventory-producers.md) for the mapping, the
+inventory producer collection for the mapping, the
 facts each producer leaves unknown and the producer consumer contract.
 
 #### Exact artifact browser previews
@@ -2727,7 +2727,7 @@ release or lifecycle acceptance authority.
 
 The presentation helpers also run in the Node rail:
 `node --test tests/live-console-ui.test.mjs tests/kiln-identity.test.mjs tests/work-views.test.mjs`.
-The [Workers UX verification](../../.cairn/changes/clarify-workers-page/evidence/verification.json)
+The Workers UX verification
 records real assets over read-only live data plus explicitly synthetic edge
 snapshots. It is not a deployment, a worker execution or lifecycle acceptance.
 

@@ -91,9 +91,13 @@ const FROZEN_VANILLA_JS_FILES: &[&str] = &[
 const FROZEN_VANILLA_JS_MAX_LINES: usize = 27_450;
 const FROZEN_VANILLA_JS_MAX_BYTES: usize = 1_725_000;
 
-// Empirical ablation ratchet: Condition C (minimal root, 345 B) beat bloated prose
-// under pre-registered prune rules (same probes, 54% fewer tokens, 0 timeouts).
+// Empirical ablation ratchet: Condition C (minimal root, 340 B) beat bloated prose in Pass 1,
+// and Pass 2 proved 340 B AGENTS.md + pruned docs (B2, median 19.0) beats both retained bloat (A2, 17.75)
+// and 0 B AGENTS.md (C2, 17.0) by +2.0 points.
 const AGENTS_MD_MAX_BYTES: usize = 1_024;
+const README_MD_MAX_BYTES: usize = 4_096;
+const CONTRIBUTING_MD_MAX_BYTES: usize = 2_560;
+const DOCS_MD_TOTAL_MAX_BYTES: usize = 530_000;
 const FORBIDDEN_AGENTS_MD_PATTERNS: &[&str] = &[
     "Read `README.md`",
     "52 crates",
@@ -745,10 +749,150 @@ fn kiln_types_keeps_compile_time_wildcard_and_arithmetic_denies() -> Result<(), 
     let root = workspace_root()?;
     let src = fs::read_to_string(root.join("crates/kiln-types/src/lib.rs"))
         .map_err(|err| format!("failed to read crates/kiln-types/src/lib.rs: {err}"))?;
-    let required = "#![deny(clippy::wildcard_enum_match_arm, clippy::arithmetic_side_effects)]";
-    if !src.lines().any(|l| l.trim() == required) {
+    for required in [
+        "clippy::wildcard_enum_match_arm",
+        "clippy::arithmetic_side_effects",
+        "clippy::cast_possible_truncation",
+    ] {
+        if !src.contains(required) {
+            return Err(format!(
+                "crates/kiln-types/src/lib.rs must keep `#![deny({required})]`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| format!("failed to read directory {}: {err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("dir entry error in {}: {err}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_md_files(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn extract_relative_md_links(markdown: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut rest = markdown;
+    while let Some(open) = rest.find("](") {
+        let after = rest.get(open.saturating_add(2)..).unwrap_or("");
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        let raw_target = after.get(..close).unwrap_or("").trim();
+        let target = raw_target
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .split('#')
+            .next()
+            .unwrap_or("");
+        if !target.is_empty()
+            && !target.starts_with("http://")
+            && !target.starts_with("https://")
+            && !target.starts_with("mailto:")
+        {
+            links.push(target.to_owned());
+        }
+        rest = after.get(close.saturating_add(1)..).unwrap_or("");
+    }
+    links
+}
+
+fn check_broken_links_in_markdown(base_dir: &Path, rel_file: &str, markdown: &str) -> Vec<String> {
+    let mut broken = Vec::new();
+    for target in extract_relative_md_links(markdown) {
+        if !base_dir.join(&target).exists() {
+            broken.push(format!("{rel_file} -> {target}"));
+        }
+    }
+    broken
+}
+
+#[test]
+fn maintained_markdown_has_zero_broken_relative_links() -> Result<(), String> {
+    let root = workspace_root()?;
+    let mut files = vec![
+        root.join("AGENTS.md"),
+        root.join("README.md"),
+        root.join("CONTRIBUTING.md"),
+        root.join("LICENSES.md"),
+        root.join("SECURITY.md"),
+        root.join("CODE_OF_CONDUCT.md"),
+    ];
+    collect_md_files(&root.join("docs"), &mut files)?;
+
+    let mut broken = Vec::new();
+    for file in files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let body = fs::read_to_string(&file)
+            .map_err(|err| format!("failed to read {rel}: {err}"))?;
+        let base_dir = file.parent().unwrap_or(&root);
+        broken.extend(check_broken_links_in_markdown(base_dir, &rel, &body));
+    }
+    if !broken.is_empty() {
         return Err(format!(
-            "crates/kiln-types/src/lib.rs must keep `{required}`"
+            "broken relative markdown links found:\n{}",
+            broken.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_broken_link_scanner_rejects_missing_target() -> Result<(), String> {
+    let root = workspace_root()?;
+    let broken = check_broken_links_in_markdown(
+        &root,
+        "README.md",
+        "See [missing](docs/definitely-does-not-exist.md) and [ok](AGENTS.md) and [ext](https://example.com).",
+    );
+    assert_eq!(broken, vec![String::from("README.md -> docs/definitely-does-not-exist.md")]);
+    Ok(())
+}
+
+#[test]
+fn docs_and_readme_byte_budget_ratchet() -> Result<(), String> {
+    let root = workspace_root()?;
+    let readme_len = fs::metadata(root.join("README.md"))
+        .map_err(|err| format!("stat README.md: {err}"))?
+        .len() as usize;
+    if readme_len > README_MD_MAX_BYTES {
+        return Err(format!(
+            "README.md exceeds byte budget: {readme_len} > {README_MD_MAX_BYTES}"
+        ));
+    }
+    let contributing_len = fs::metadata(root.join("CONTRIBUTING.md"))
+        .map_err(|err| format!("stat CONTRIBUTING.md: {err}"))?
+        .len() as usize;
+    if contributing_len > CONTRIBUTING_MD_MAX_BYTES {
+        return Err(format!(
+            "CONTRIBUTING.md exceeds byte budget: {contributing_len} > {CONTRIBUTING_MD_MAX_BYTES}"
+        ));
+    }
+    let mut doc_mds = Vec::new();
+    collect_md_files(&root.join("docs"), &mut doc_mds)?;
+    let mut total_bytes: usize = 0;
+    for path in doc_mds {
+        let len = fs::metadata(&path)
+            .map_err(|err| format!("stat {}: {err}", path.display()))?
+            .len() as usize;
+        total_bytes = total_bytes.saturating_add(len);
+    }
+    if total_bytes > DOCS_MD_TOTAL_MAX_BYTES {
+        return Err(format!(
+            "docs/**/*.md exceeds downward byte ratchet: {total_bytes} > {DOCS_MD_TOTAL_MAX_BYTES}"
         ));
     }
     Ok(())

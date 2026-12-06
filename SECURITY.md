@@ -110,7 +110,7 @@ receiving a secret, is in scope.
 ## Deployment guidance
 
 Read [the operator guide](docs/operator.md) for local procedures and
-[the hosted-ci procedure](docs/hosted-ci.md) before exposing any service. Local
+the hosted-ci procedure before exposing any service. Local
 qualification is not production qualification. A retained receipt covers one
 recorded cohort; it does not qualify a changed revision, executable or
 deployment.

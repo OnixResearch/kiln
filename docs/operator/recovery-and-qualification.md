@@ -190,7 +190,7 @@ was refused without reserving its negative attempt. This was operator-authorized
 approval or a verified Web-to-hosted approval handoff. The subsequent direct
 bridge's [retained receipts](../../.cairn/archive/1970-01-01-add-web-hosted-approval-bridge/evidence/runtime-final.json)
 are now **superseded topology history**, not evidence of native Lattice routing.
-The supported [Web → Lattice → hosted route](../hosted-ci.md#web-approval-through-lattice-to-hosted-execution)
+The supported Web → Lattice → hosted route
 uses ordinary `kiln-web-service`, genuine saved native workflows and a
 fixed-profile `kiln-hosted lattice-job`. Hosted independently checks the pinned
 Web HTTPS authority and exact Git bytes; the task peer is not approval authority.
@@ -622,7 +622,7 @@ words on the page:
 **Workflow revisions** come first and stay separate from worker revisions.
 They come from the inventory's `workflow_revisions` sources, which Kiln
 collects from Lattice's `lattice.workflow-agent-revision-slots.v1` documents
-(see [inventory producers](../inventory-producers.md#workflow-revision-slots)).
+(see inventory producers).
 They have their own `source`: `admitted`; `not_configured` when the inventory
 profile names no workflow revision source; or `unavailable` with the source's
 refusal code, such as `lattice_workflow_slots_unsupported_schema` or

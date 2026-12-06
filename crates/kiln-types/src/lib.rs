@@ -1,5 +1,9 @@
 #![no_std]
-#![deny(clippy::wildcard_enum_match_arm, clippy::arithmetic_side_effects)]
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 //! Pure `no_std + alloc` foundational identifiers, diagnostics, and bounds for Kiln.
 //!
 //! Extracted from `kiln-core::types` so downstream codecs, providers, and UI cores

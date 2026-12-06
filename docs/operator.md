@@ -9,7 +9,7 @@ Implementation work claims, renewals, dispatch, submission, verification
 admission, cancellation, publication, integration and lifecycle completion
 require a selected authority profile. See [select implementation
 authority](implementation-runbook.md#select-implementation-authority-first) and
-[implementation authority](implementation-work.md#implementation-authority).
+implementation authority.
 An unconfigured protected operation denies before any effect.
 
 ## Focused operator runbooks
@@ -19,7 +19,7 @@ The operator guide is split into four focused runbooks under [`docs/operator/`](
 | Runbook | Covers | Start here |
 | --- | --- | --- |
 | [Deploy & upgrade](operator/deploy-and-upgrade.md) | `kiln.json` workspace manifest, `kiln-web-service` TLS/auth/tailnet, console navigation & GPUI theme tokens, supervised deployment, internal developer loop, interactive change review & `jj` intake | [Workspace manifest](operator/deploy-and-upgrade.md#workspace-manifest-kilnjson), [Live web service](operator/deploy-and-upgrade.md#single-tenant-live-web-service) |
-| [Fleet & Factory](operator/fleet-and-factory.md) | Factory status, read-only observation projection (`kiln-observe-core`, `kiln-dashboard`), logs/wait/capacity/controls, SQLite event store, links to `kiln fleet` and implementation runbooks | [Status](operator/fleet-and-factory.md#status), [Observation projection](operator/fleet-and-factory.md#observation-projection) |
+| Fleet & Factory | Factory status, read-only observation projection (`kiln-observe-core`, `kiln-dashboard`), logs/wait/capacity/controls, SQLite event store, links to `kiln fleet` and implementation runbooks | Status, Observation projection |
 | [CI & providers](operator/ci-and-providers.md) | Local reference verification rail, Patchgate review, Nix job discovery, Aspen native runtime, GitHub/Gitea/Iroh/Radicle providers, experimental adapter tier | [Local reference run](operator/ci-and-providers.md#local-reference-run), [GitHub CI](operator/ci-and-providers.md#github-ci-adapter) |
 | [Recovery & qualification](operator/recovery-and-qualification.md) | Journal/outbox recovery, OnixOS pilot, readiness reconciliation, selected campaign progress/blockers, campaign decision inbox, fan-out runbooks, Cairn changes | [Recovery](operator/recovery-and-qualification.md#recovery), [Campaign progress](operator/recovery-and-qualification.md#selected-campaign-progress-and-blockers) |
 
@@ -88,7 +88,7 @@ checks live in
 
 **Vanilla-JS frontend freeze:** `crates/kiln-web-service/src/*.js` is frozen to
 bug-fixes-only while `#67`/`#68` (Rats/Meteorite) remains the target UI
-architecture (see [Console port inventory](console-port-inventory.md)). RSS/Atom
+architecture (see Console port inventory). RSS/Atom
 repository feeds remain opt-in and hidden from default console navigation
 unless explicitly configured.
 
@@ -107,9 +107,9 @@ unless explicitly configured.
 - [Optional interactive change review](operator/deploy-and-upgrade.md#optional-interactive-change-review) and [Jujutsu change-ID intake](operator/deploy-and-upgrade.md#jujutsu-change-id-intake) <!-- r[verify kiln.review.keyboard.navigation.scenario.targets] r[verify kiln.review.keyboard.actions.scenario.cancel] -->
 
 ### Fleet, Factory, and observation
-- [Status](operator/fleet-and-factory.md#status) and [Observation projection](operator/fleet-and-factory.md#observation-projection)
-- [Logs and follow](operator/fleet-and-factory.md#logs-and-follow), [Wait](operator/fleet-and-factory.md#wait), [Capacity and readiness](operator/fleet-and-factory.md#capacity-and-readiness), and [Controls](operator/fleet-and-factory.md#controls)
-- [SQLite event store](operator/fleet-and-factory.md#sqlite-event-store)
+- Status and Observation projection
+- Logs and follow, Wait, Capacity and readiness, and Controls
+- SQLite event store
 
 ### CI and providers
 - [Local reference run](operator/ci-and-providers.md#local-reference-run) <!-- r[verify kiln.toolchain.pin.scenario.shell] r[verify kiln.toolchain.pin.scenario.older] -->

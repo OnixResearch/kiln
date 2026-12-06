@@ -414,7 +414,7 @@ nickel export --field profile config/nix-eval-jobs-onix-profile.ncl
 The importer verifies the exact committed `fixtures/kiln-wasm-discovery/flake.nix`
 and preserves it verbatim at `runtime/onix-eval-cohort/jobset/flake.nix`; it refuses
 different existing bytes. See the [immutable source receipt](../../runtime/onix-eval-cohort/jobset.source.json)
-and [exact runtime paths, hashes and manifest contract](../nix-eval-jobs-adapter.md#frozen-source-and-measured-runtime).
+and exact runtime paths, hashes and manifest contract.
 Provision all selected closures on the actual discovery host and retain their
 GC roots; a path on a development host is not worker provisioning. Source
 acquisition is not discovery, and the artifact check is not the live Kiln rail.
@@ -637,7 +637,7 @@ updating Kiln's contract import alone cannot repair an older running producer.
    Lattice injects only the admitted fixed `LATTICE_SOURCE_PROVIDER=github`,
    `LATTICE_SOURCE_REPOSITORY=owner/repository`, and exact 40-hex
    `LATTICE_SOURCE_REVISION` values into mapped shell nodes. See also
-   [the workflow contract](../lattice-workflow.md), request schema
+   the workflow contract, request schema
    `lattice.workflow-request.v2`.
 4. The helper acquires only that exact commit via GitHub HTTPS, with no SSH
    transport or ambient credential fallback. It validates the bounded snapshot,
@@ -792,7 +792,7 @@ aliases, and admits only 40-hex SHA-1 revisions and JSON deliveries. Fork pull
 requests are denied. Status writes and reads use the Gitea commit-status API;
 ambiguous writes remain unknown and are reconciled read-only.
 
-See [the Gitea/Forgejo procedure](../gitea-ci.md) for the exact profile fields,
+See the Gitea/Forgejo procedure for the exact profile fields,
 commands, failure behavior, and non-claims.
 
 ## Iroh remote workflow execution
@@ -1091,11 +1091,11 @@ Canonical terminal state determines the separate revision-bound status plan.
 The controller persists that exact intent before signing/publication. An
 interrupted or unknown publication uses read reconciliation, not a blind
 second write. Current status profiles/actions require the exact source revision;
-incompatible historical actions fail closed. See [status authority and
-compatibility](../radicle-status.md). Tangled/Radicle job objects use
-the separate [job publication](../radicle-jobs.md) port. Repository Atom
+incompatible historical actions fail closed. See status authority and
+compatibility. Tangled/Radicle job objects use
+the separate job publication port. Repository Atom
 feeds and external feed subscriptions are configured through the
-[repository feeds](../repository-feeds.md) policy. No command implicitly
+repository feeds policy. No command implicitly
 synchronizes peers.
 
 The worker imports unchanged acquired bytes through the measured Nix executable,
