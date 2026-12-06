@@ -34,3 +34,4 @@ pub use self::specs::board::render_cairn_section;
 pub use self::views::backlog::quota::render_work_section;
 pub use self::views::batch::render_slurm_section;
 pub use self::views::page::render_html_full;
+pub(crate) use self::views::page::{LiveSsrTelemetry, render_html_full_with_pulse};

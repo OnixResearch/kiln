@@ -128,6 +128,8 @@ pub struct LatticeRunSummary {
     pub nodes_total: u32,
     pub observed_at_ms: u64,
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
 }
 
 /// One DRM card telemetry reading collected from `/sys/class/drm/card*/device`.
@@ -974,6 +976,12 @@ pub fn parse_lattice_run_json(bytes: &[u8], fallback_mtime_ms: u64) -> Option<La
     let duration_ms = val
         .get("duration_ms")
         .and_then(serde_json::Value::as_u64);
+    let finished_at = val
+        .get("finished_at")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     Some(LatticeRunSummary {
         run_id,
@@ -983,7 +991,67 @@ pub fn parse_lattice_run_json(bytes: &[u8], fallback_mtime_ms: u64) -> Option<La
         nodes_total,
         observed_at_ms,
         duration_ms,
+        finished_at,
     })
+}
+
+/// Parse `lattice runs show <id>` CLI output for the `lifecycle` summary line:
+/// `lifecycle terminal=true started_epoch_ms=... finished_epoch_ms=... nodes=10 failures=0 ...`.
+///
+/// Returns `Some((nodes_passed, nodes_total, finished_epoch_ms))` where
+/// `nodes_passed = nodes.saturating_sub(failures)`. Returns `None` if no valid
+/// `lifecycle` line with numeric `nodes` and `failures` fields is present.
+#[must_use]
+pub fn parse_lattice_run_show_summary(output: &str) -> Option<(u64, u64, Option<u64>)> {
+    let lifecycle_line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("lifecycle "))?;
+    let mut nodes: Option<u64> = None;
+    let mut failures: Option<u64> = None;
+    let mut finished_epoch_ms: Option<u64> = None;
+    for token in lifecycle_line.split_whitespace().skip(1) {
+        let Some((key, value)) = token.split_once('=') else {
+            continue;
+        };
+        match key {
+            "nodes" => nodes = value.parse::<u64>().ok(),
+            "failures" => failures = value.parse::<u64>().ok(),
+            "finished_epoch_ms" => finished_epoch_ms = value.parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    let nodes_total = nodes?;
+    let failure_count = failures?;
+    let nodes_passed = nodes_total.saturating_sub(failure_count);
+    Some((nodes_passed, nodes_total, finished_epoch_ms))
+}
+
+/// Format an epoch millisecond timestamp as an RFC 3339 UTC string.
+#[must_use]
+pub fn format_epoch_ms_rfc3339_utc(epoch_ms: u64) -> Option<String> {
+    let millis = i64::try_from(epoch_ms).ok()?;
+    let ts = jiff::Timestamp::from_millisecond(millis).ok()?;
+    Some(ts.to_string())
+}
+
+/// Enrich a [`LatticeRunSummary`] in-place using `lattice runs show <id>` output.
+///
+/// Degrades cleanly (no-op) when `output` cannot be parsed.
+pub fn apply_lattice_run_show_summary(run: &mut LatticeRunSummary, output: &str) {
+    let Some((nodes_passed, nodes_total, finished_epoch_ms)) =
+        parse_lattice_run_show_summary(output)
+    else {
+        return;
+    };
+    run.nodes_passed = u32::try_from(nodes_passed).unwrap_or(u32::MAX);
+    run.nodes_total = u32::try_from(nodes_total).unwrap_or(u32::MAX);
+    if let Some(finished_ms) = finished_epoch_ms {
+        if run.observed_at_ms == 0 {
+            run.observed_at_ms = finished_ms;
+        }
+        run.finished_at = format_epoch_ms_rfc3339_utc(finished_ms);
+    }
 }
 
 /// Parse `lattice runs list` CLI output (`run <id> | <workflow> | <status> | ...`)
@@ -1027,6 +1095,7 @@ fn parse_one_lattice_runs_list_line(line: &str) -> Option<(u64, LatticeRunSummar
             nodes_total: 0,
             observed_at_ms: 0,
             duration_ms: None,
+            finished_at: None,
         },
     ))
 }

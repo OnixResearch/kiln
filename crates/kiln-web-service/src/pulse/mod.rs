@@ -56,7 +56,7 @@ const MAX_LATTICE_STDERR_BYTES: usize = 16 * 1024;
 const LATTICE_TIMEOUT_MS: u64 = 1_500;
 const LATTICE_POLL_MS: u64 = 10;
 const LATTICE_TEARDOWN_MS: u64 = 500;
-const LATTICE_CACHE_TTL_MS: u64 = 15_000;
+const LATTICE_CACHE_TTL_MS: u64 = 30_000;
 
 #[derive(Debug, Default)]
 struct SwarmNewsCache {
@@ -440,7 +440,50 @@ fn run_lattice_runs_list_cli(bin: &Path) -> Vec<core::LatticeRunSummary> {
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&output.stdout.bytes);
-    core::parse_lattice_runs_list_output(&text)
+    let mut runs = core::parse_lattice_runs_list_output(&text);
+    for run in &mut runs {
+        if let Some(show_text) = run_lattice_run_show_cli(bin, &run.run_id) {
+            core::apply_lattice_run_show_summary(run, &show_text);
+        }
+    }
+    runs
+}
+
+fn run_lattice_run_show_cli(bin: &Path, run_id: &str) -> Option<String> {
+    let outcome_policy = OutcomePolicy::new(vec![0], true, true).ok()?;
+    let request = RunRequest {
+        command: CommandSpec {
+            program: bin.to_path_buf(),
+            args: vec![
+                OsString::from("runs"),
+                OsString::from("show"),
+                OsString::from(run_id),
+            ],
+            current_dir: PathBuf::from("/"),
+            environment_mode: EnvironmentMode::Inherit,
+            environment: Vec::new(),
+            input: Input::Null,
+        },
+        limits: ExecutionLimits {
+            timeout_ms: LATTICE_TIMEOUT_MS,
+            stdin_max_bytes: 1,
+            stdout_max_bytes: MAX_LATTICE_OUTPUT_BYTES,
+            stderr_max_bytes: MAX_LATTICE_STDERR_BYTES,
+            poll_interval_ms: LATTICE_POLL_MS,
+            teardown_timeout_ms: LATTICE_TEARDOWN_MS,
+        },
+        termination_scope: TerminationScope::ProcessGroup,
+        outcome_policy,
+    };
+    let output = run_bounded(request).ok()?;
+    if !matches!(
+        output.disposition,
+        Disposition::Succeeded | Disposition::OutputLimitExceeded(_)
+    ) || output.exit_code != Some(0)
+    {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout.bytes).into_owned())
 }
 
 pub(crate) fn scan_lattice_runs_dir(dir: &Path) -> Vec<core::LatticeRunSummary> {

@@ -1,3 +1,10 @@
+/// Live Fleet Pulse & Mantle CAS `:7780` mesh telemetry injected into `/cockpit/ssr`.
+#[derive(Debug, Default)]
+pub struct LiveSsrTelemetry<'a> {
+    pub cas_peer_health: &'a [crate::mantle::core::CasPeerHealth],
+    pub pulse: Option<&'a crate::pulse::core::FleetPulseSnapshot>,
+}
+
 /// Full Steering Cockpit SSR rendering all live fleet telemetry panels
 /// (machines + scheduling pauses/taints + slots, Slurm partitions/jobs, Cairn
 /// projects + collapsible per-change launch tables, Work Queue + Fair-Share,
@@ -6,6 +13,17 @@
 pub fn render_html_full(
     data: &crate::cockpit::core::types::RenderData<'_>,
     modules: &crate::cockpit::core::layout::CockpitModules,
+) -> crate::engine::ApiResponse {
+    render_html_full_with_pulse(data, modules, &LiveSsrTelemetry::default())
+}
+
+/// Full Steering Cockpit SSR enriched with live Fleet Pulse (`bots.announce`,
+/// recent deploys & Lattice verdicts) and Mantle CAS `:7780` peer health.
+#[must_use]
+pub(crate) fn render_html_full_with_pulse(
+    data: &crate::cockpit::core::types::RenderData<'_>,
+    modules: &crate::cockpit::core::layout::CockpitModules,
+    live: &LiveSsrTelemetry<'_>,
 ) -> crate::engine::ApiResponse {
     let effective_modules = if data.egglog_result.is_some() {
         modules.with_egglog(true)
@@ -33,6 +51,7 @@ pub fn render_html_full(
         &effective_modules,
         op_cap.as_ref(),
         &hidden_modules_input,
+        live,
     );
     let css_route = crate::cockpit::core::constants::CSS_ROUTE;
     let html = format!(
@@ -154,6 +173,7 @@ fn render_selected_sections(
     modules: &crate::cockpit::core::layout::CockpitModules,
     op_cap: Option<&kiln_core::fleet::action_witnesses::VerifiedOperatorCapability>,
     hidden: &str,
+    live: &LiveSsrTelemetry<'_>,
 ) -> String {
     let machines = data
         .machines_json
@@ -183,12 +203,22 @@ fn render_selected_sections(
             hidden,
         ));
         out.push('\n');
-        out.push_str(&super::mantle::render_mantle_telemetry_card_with_controls(
+        out.push_str(&super::mantle::render_mantle_telemetry_card_with_cas(
             data.mantle_snapshot,
+            live.cas_peer_health,
             op_cap,
             hidden,
         ));
         out.push('\n');
+        if let Some(pulse) = live.pulse {
+            out.push_str(&super::pulse::render_swarm_feed_card(&pulse.swarm_news));
+            out.push('\n');
+            out.push_str(&super::pulse::render_deploys_and_lattice_card(
+                &pulse.deploy_receipts,
+                &pulse.lattice_runs,
+            ));
+            out.push('\n');
+        }
     }
     if modules.is_enabled(crate::cockpit::core::tabs::CockpitModule::Slurm) {
         out.push_str(&super::batch::render_slurm_section(data.slurm_json));
@@ -272,4 +302,92 @@ fn render_tail_sections(
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LiveSsrTelemetry, render_html_full_with_pulse};
+
+    #[test]
+    fn render_html_full_with_pulse_includes_cas_mesh_swarm_feed_and_deploys() {
+        let mantle = kiln_ui_core::mantle_snapshot::MantleStatusSnapshot {
+            schema: "kiln.mantle-status.v1".to_owned(),
+            available: true,
+            doctor_ok: true,
+            ..kiln_ui_core::mantle_snapshot::MantleStatusSnapshot::default()
+        };
+        let cas_peers = vec![crate::mantle::core::CasPeerHealth {
+            host: "britton-desktop".to_owned(),
+            address: "100.110.43.11".to_owned(),
+            cache_endpoint: "http://100.110.43.11:7780".to_owned(),
+            reachable: true,
+            healthy: true,
+            status_code: Some(200),
+            store_prefix: Some("/mantle/store".to_owned()),
+            objects_count: Some(12),
+            error: None,
+        }];
+        let pulse = crate::pulse::core::FleetPulseSnapshot {
+            schema: crate::pulse::core::FLEET_PULSE_SCHEMA.to_owned(),
+            observed_at_ms: 1_796_519_400_000,
+            total_sessions: 3,
+            cas_peers_online: 1,
+            cas_peers_total: 1,
+            active_agents: Vec::new(),
+            hosts: Vec::new(),
+            swarm_news: vec![crate::pulse::core::SwarmNewsSummary {
+                article_num: 2130,
+                group: "bots.announce".to_owned(),
+                author: "antigravity on britton-desktop, session xyz".to_owned(),
+                subject: "Pass 9 live".to_owned(),
+                posted_at: "2026-12-06T01:26:52Z".to_owned(),
+                snippet: String::new(),
+            }],
+            deploy_receipts: vec![crate::pulse::core::DeployReceiptSummary {
+                schema: crate::pulse::core::DEPLOY_RECEIPT_SCHEMA.to_owned(),
+                host: "britton-desktop".to_owned(),
+                service: None,
+                timestamp_utc: "2026-12-06T01:00:00Z".to_owned(),
+                timestamp_ms: 1_796_518_800_000,
+                git_commit: Some("deadbeef12345678".to_owned()),
+                fence: None,
+                smoke_passed: true,
+                target_gen: None,
+                receipt_digest: "b3:aaaa".to_owned(),
+            }],
+            lattice_runs: vec![crate::pulse::core::LatticeRunSummary {
+                run_id: "121".to_owned(),
+                workflow: "kiln-ship-mantle".to_owned(),
+                verdict: "succeeded".to_owned(),
+                nodes_passed: 9,
+                nodes_total: 9,
+                observed_at_ms: 1_796_518_800_000,
+                duration_ms: Some(12_300),
+                finished_at: Some("2026-12-06T01:00:12Z".to_owned()),
+            }],
+        };
+        let data = crate::cockpit::core::types::RenderData {
+            service_label: "https://kiln.blr.dev",
+            mantle_snapshot: Some(&mantle),
+            ..crate::cockpit::core::types::RenderData::default()
+        };
+        let resp = render_html_full_with_pulse(
+            &data,
+            &crate::cockpit::core::layout::CockpitModules::default_enabled(),
+            &LiveSsrTelemetry {
+                cas_peer_health: &cas_peers,
+                pulse: Some(&pulse),
+            },
+        );
+        assert_eq!(resp.status, 200);
+        let html = String::from_utf8_lossy(&resp.body);
+        assert!(html.contains("CAS MESH: 1/1 ONLINE"));
+        assert!(html.contains("britton-desktop :7780 OK"));
+        assert!(!html.contains("CACHE HIT: N/A (0/0)"));
+        assert!(html.contains("LIVE SWARM FEED (bots.announce)"));
+        assert!(html.contains("Pass 9 live"));
+        assert!(html.contains("RECENT DEPLOYS &amp; LATTICE VERDICTS"));
+        assert!(html.contains("kiln-ship-mantle"));
+        assert!(html.contains("9/9 nodes"));
+    }
 }

@@ -38,7 +38,7 @@ pub use self::intake::{
 };
 pub use self::shell::{
     build_cairn_agent_command, cairn_stage_str, git_base_ref, is_cairn_change_eligible,
-    parse_git_head_commit, resolve_checkout_git_head,
+    parse_git_head_commit, resolve_checkout_git_head, select_canonical_checkout_rev,
 };
 pub use self::topo::{
     deterministic_cairn_auto_import_id, deterministic_cairn_wave_id, plan_cairn_dag_order,

@@ -1,6 +1,24 @@
 //! Pure NASA-1975 monochrome SSR telemetry card for the Mantle Executor (`GET /api/mantle/status`).
 
 const DIGEST_PREVIEW_CHARS: usize = 16;
+const MAX_CAS_MESH_PEERS: usize = 16;
+
+fn render_cas_mesh_strip(peers: &[crate::mantle::core::CasPeerHealth]) -> String {
+    if peers.is_empty() {
+        return String::new();
+    }
+    let mut chips = String::new();
+    for peer in peers.iter().take(MAX_CAS_MESH_PEERS) {
+        let is_ok = peer.reachable && peer.healthy;
+        let cls = if is_ok { "pill ok" } else { "pill warn" };
+        let state = if is_ok { ":7780 OK" } else { ":7780 DOWN" };
+        let host = crate::cockpit::core::util::escape_html(&peer.host);
+        chips.push_str(&format!("<span class=\"{cls}\">{host} {state}</span>"));
+    }
+    format!(
+        "<div class=\"row\"><div class=\"row-main\"><div class=\"sub-title\">CAS MESH (:7780)</div><div class=\"tenant-strip\">{chips}</div></div></div>"
+    )
+}
 
 fn truncate_digest(raw: &str) -> String {
     let mut out = String::new();
@@ -221,9 +239,22 @@ pub(crate) fn render_mantle_telemetry_card(
 /// Renders the NASA-1975 monochrome Mantle Executor telemetry card with optional
 /// operator `<form>` controls (canary + project build trigger), recent builds ring
 /// table, cache-miss diff readout, reproducibility badge, and provenance chain.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn render_mantle_telemetry_card_with_controls(
     snapshot: Option<&kiln_ui_core::mantle_snapshot::MantleStatusSnapshot>,
+    op_cap: Option<&kiln_core::fleet::action_witnesses::VerifiedOperatorCapability>,
+    hidden_modules_input: &str,
+) -> String {
+    render_mantle_telemetry_card_with_cas(snapshot, &[], op_cap, hidden_modules_input)
+}
+
+/// Renders the Mantle Executor telemetry card enriched with live Tailscale CAS
+/// `:7780` mesh health chips (`cas_peer_health`).
+#[must_use]
+pub(crate) fn render_mantle_telemetry_card_with_cas(
+    snapshot: Option<&kiln_ui_core::mantle_snapshot::MantleStatusSnapshot>,
+    cas_peer_health: &[crate::mantle::core::CasPeerHealth],
     op_cap: Option<&kiln_core::fleet::action_witnesses::VerifiedOperatorCapability>,
     hidden_modules_input: &str,
 ) -> String {
@@ -251,13 +282,35 @@ pub(crate) fn render_mantle_telemetry_card_with_controls(
     let online_builders = snap.online_builder_count();
     let total_builders = snap.builder_pool.len();
     let enrolled_count = snap.enrolled_projects.len();
-    let cache_summary = match snap.cache_hit_rate_pct() {
+    let cas_total = cas_peer_health.len();
+    let cas_online = cas_peer_health
+        .iter()
+        .filter(|peer| peer.reachable && peer.healthy)
+        .count();
+    let cas_pill_html = if cas_total > 0 {
+        let cas_cls = if cas_online == cas_total {
+            "pill ok"
+        } else if cas_online > 0 {
+            "pill warn"
+        } else {
+            "pill danger"
+        };
+        format!("<span class=\"{cas_cls}\">CAS MESH: {cas_online}/{cas_total} ONLINE</span>")
+    } else {
+        String::new()
+    };
+    let cache_pill_html = match snap.cache_hit_rate_pct() {
         Some(pct) => {
             let total = snap.cache_hits.saturating_add(snap.cache_misses);
-            format!("{pct}% ({}/{total})", snap.cache_hits)
+            format!(
+                "<span class=\"pill\">CACHE HIT: {pct}% ({}/{total})</span>",
+                snap.cache_hits
+            )
         }
-        None => "N/A (0/0)".to_owned(),
+        None if cas_total > 0 => String::new(),
+        None => "<span class=\"pill\">CACHE HIT: N/A (0/0)</span>".to_owned(),
     };
+    let cas_mesh_html = render_cas_mesh_strip(cas_peer_health);
     let controls_html = render_operator_controls(snap, op_cap, hidden_modules_input);
     let builders_html = render_builders_strip(&snap.builder_pool);
     let last_build_html = render_last_build_row(snap.last_build.as_ref());
@@ -267,7 +320,7 @@ pub(crate) fn render_mantle_telemetry_card_with_controls(
     let store_dir = crate::cockpit::core::util::escape_html(&snap.store_dir);
     let schema = crate::cockpit::core::util::escape_html(&snap.schema);
     format!(
-        "<section class=\"card\"><div class=\"card-title\">MANTLE EXECUTOR TELEMETRY</div><div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><span class=\"{status_cls}\">{status_label}</span><span class=\"{rc_cls}\">{rc_label}</span>{repro_badge}<span class=\"pill\">BUILDERS: {online_builders}/{total_builders}</span><span class=\"pill\">PROJECTS: {enrolled_count}</span><span class=\"pill\">CACHE HIT: {cache_summary}</span></div><div class=\"muted mono\">SCHEMA: {schema} · STORE: {store_dir}</div></div></div>{controls_html}<div class=\"row\"><div class=\"row-main\"><div class=\"sub-title\">BUILDER POOL</div>{builders_html}</div></div>{last_build_html}{diff_html}{provenance_html}{recent_html}</section>"
+        "<section class=\"card\"><div class=\"card-title\">MANTLE EXECUTOR TELEMETRY</div><div class=\"row\"><div class=\"row-main\"><div class=\"row-head\"><span class=\"{status_cls}\">{status_label}</span><span class=\"{rc_cls}\">{rc_label}</span>{repro_badge}{cas_pill_html}<span class=\"pill\">BUILDERS: {online_builders}/{total_builders}</span><span class=\"pill\">PROJECTS: {enrolled_count}</span>{cache_pill_html}</div><div class=\"muted mono\">SCHEMA: {schema} · STORE: {store_dir}</div></div></div>{cas_mesh_html}{controls_html}<div class=\"row\"><div class=\"row-main\"><div class=\"sub-title\">BUILDER POOL</div>{builders_html}</div></div>{last_build_html}{diff_html}{provenance_html}{recent_html}</section>"
     )
 }
 
@@ -390,5 +443,47 @@ mod tests {
         assert!(html.contains("MANTLE DEGRADED"));
         assert!(html.contains("RUST-CACHE: STANDBY"));
         assert!(html.contains("LAST BUILD: none recorded"));
+    }
+
+    #[test]
+    fn renders_cas_mesh_chips_and_omits_na_cache_hit_when_cas_peers_present() {
+        let snap = kiln_ui_core::mantle_snapshot::MantleStatusSnapshot {
+            schema: "kiln.mantle-status.v1".to_owned(),
+            available: true,
+            doctor_ok: true,
+            cache_hits: 0,
+            cache_misses: 0,
+            ..kiln_ui_core::mantle_snapshot::MantleStatusSnapshot::default()
+        };
+        let peers = vec![
+            crate::mantle::core::CasPeerHealth {
+                host: "britton-desktop".to_owned(),
+                address: "100.110.43.11".to_owned(),
+                cache_endpoint: "http://100.110.43.11:7780".to_owned(),
+                reachable: true,
+                healthy: true,
+                status_code: Some(200),
+                store_prefix: Some("/mantle/store".to_owned()),
+                objects_count: Some(42),
+                error: None,
+            },
+            crate::mantle::core::CasPeerHealth {
+                host: "aspen3<bad>".to_owned(),
+                address: "100.110.43.12".to_owned(),
+                cache_endpoint: "http://100.110.43.12:7780".to_owned(),
+                reachable: false,
+                healthy: false,
+                status_code: None,
+                store_prefix: None,
+                objects_count: None,
+                error: Some("timeout".to_owned()),
+            },
+        ];
+        let html = super::render_mantle_telemetry_card_with_cas(Some(&snap), &peers, None, "");
+        assert!(html.contains("CAS MESH: 1/2 ONLINE"));
+        assert!(html.contains("CAS MESH (:7780)"));
+        assert!(html.contains("britton-desktop :7780 OK"));
+        assert!(html.contains("aspen3&lt;bad&gt; :7780 DOWN"));
+        assert!(!html.contains("CACHE HIT: N/A (0/0)"));
     }
 }

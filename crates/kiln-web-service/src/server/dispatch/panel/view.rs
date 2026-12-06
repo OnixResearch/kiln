@@ -152,9 +152,11 @@ pub(crate) fn render_cockpit_page_with_modules(
         .lock()
         .ok()
         .map_or(0, |engine| engine.code_review_ci().len());
-    let mantle_snap = serde_json::to_string(&context.mantle.status_snapshot(context.fleet))
+    let mantle_raw = context.mantle.status_snapshot(context.fleet);
+    let mantle_snap = serde_json::to_string(&mantle_raw)
         .ok()
         .and_then(|json| kiln_ui_core::mantle_snapshot::parse_mantle_status_json(&json));
+    let pulse_snap = crate::pulse::collect_pulse_snapshot(context.fleet, &mantle_raw, now_ms);
     let data = crate::cockpit::RenderData {
         service_label: &context.profile.origin,
         can_mutate: input.can_mutate,
@@ -177,5 +179,12 @@ pub(crate) fn render_cockpit_page_with_modules(
         egglog_result: input.egglog_result,
         mantle_snapshot: mantle_snap.as_ref(),
     };
-    crate::cockpit::render_html_full(&data, input.modules)
+    crate::cockpit::render_html_full_with_pulse(
+        &data,
+        input.modules,
+        &crate::cockpit::LiveSsrTelemetry {
+            cas_peer_health: &mantle_raw.cas_peer_health,
+            pulse: Some(&pulse_snap),
+        },
+    )
 }

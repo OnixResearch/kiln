@@ -235,8 +235,62 @@ fn find_git_binary() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Thin shell resolving the exact git `HEAD` commit SHA (`git rev-parse --verify HEAD`)
-/// of a local non-symlink checkout directory using read-only git flags.
+/// Pure selector for the canonical revision of a local checkout.
+///
+/// When `refs/remotes/origin/main` is present (`Some(rev)`) and local `HEAD` is an
+/// ancestor of `origin/main` (`head_is_ancestor_of_origin_main == true`), returns `rev`
+/// so a stale local checkout does not lag behind deployed `origin/main`. Otherwise
+/// (no `origin/main` ref, or local `HEAD` is ahead/diverged), returns `head`.
+#[must_use]
+pub fn select_canonical_checkout_rev(
+    head: String,
+    origin_main: Option<String>,
+    head_is_ancestor_of_origin_main: bool,
+) -> String {
+    if head_is_ancestor_of_origin_main
+        && let Some(rev) = origin_main
+    {
+        rev
+    } else {
+        head
+    }
+}
+
+fn run_git_readonly(
+    git_bin: &std::path::Path,
+    checkout: &std::path::Path,
+    safe_dir_arg: &str,
+    args: &[&str],
+) -> Option<String> {
+    let mut child = crate::exec::Child::new(
+        git_bin,
+        checkout,
+        super::consts::GIT_HEAD_RESOLVE_TIMEOUT_MS,
+        super::consts::GIT_HEAD_MAX_OUTPUT_BYTES,
+    )
+    .env("GIT_OPTIONAL_LOCKS", "0")
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+    .arg("-c")
+    .arg(safe_dir_arg)
+    .arg("-C")
+    .arg(checkout);
+    for arg in args {
+        child = child.arg(arg);
+    }
+    if let Some(path_env) = crate::runtime::env_var_os("PATH") {
+        child = child.env("PATH", path_env);
+    }
+    let finished = child.run().ok()?.require_success().ok()?;
+    finished.stdout_text().ok()
+}
+
+/// Thin shell resolving the canonical git commit SHA of a local non-symlink checkout
+/// directory using bounded read-only git commands.
+///
+/// Resolves `HEAD`, then checks `refs/remotes/origin/main`; if `origin/main` exists and
+/// `HEAD` is an ancestor of `origin/main`, returns `origin/main` via
+/// [`select_canonical_checkout_rev`]. Otherwise returns `HEAD`.
 ///
 /// Returns `None` cleanly when `checkout` is not a git repository, has an unborn
 /// `HEAD` (no commits yet), is unreadable, or `git` is unavailable.
@@ -248,26 +302,39 @@ pub fn resolve_checkout_git_head(checkout: &std::path::Path) -> Option<String> {
     }
     let git_bin = find_git_binary()?;
     let safe_dir_arg = format!("safe.directory={}", checkout.to_string_lossy());
-    let mut child = crate::exec::Child::new(
+    let head_stdout = run_git_readonly(
         &git_bin,
         checkout,
-        super::consts::GIT_HEAD_RESOLVE_TIMEOUT_MS,
-        super::consts::GIT_HEAD_MAX_OUTPUT_BYTES,
+        &safe_dir_arg,
+        &["rev-parse", "--verify", "HEAD"],
+    )?;
+    let head = parse_git_head_commit(&head_stdout)?;
+    let origin_main = run_git_readonly(
+        &git_bin,
+        checkout,
+        &safe_dir_arg,
+        &["rev-parse", "--verify", "refs/remotes/origin/main"],
     )
-    .env("GIT_OPTIONAL_LOCKS", "0")
-    .env("GIT_TERMINAL_PROMPT", "0")
-    .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
-    .arg("-c")
-    .arg(safe_dir_arg)
-    .arg("-C")
-    .arg(checkout)
-    .arg("rev-parse")
-    .arg("--verify")
-    .arg("HEAD");
-    if let Some(path_env) = crate::runtime::env_var_os("PATH") {
-        child = child.env("PATH", path_env);
-    }
-    let finished = child.run().ok()?.require_success().ok()?;
-    let stdout = finished.stdout_text().ok()?;
-    parse_git_head_commit(&stdout)
+    .and_then(|stdout| parse_git_head_commit(&stdout));
+    let head_is_ancestor = match origin_main.as_deref() {
+        Some(origin_rev) if origin_rev == head => true,
+        Some(_) => run_git_readonly(
+            &git_bin,
+            checkout,
+            &safe_dir_arg,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                "HEAD",
+                "refs/remotes/origin/main",
+            ],
+        )
+        .is_some(),
+        None => false,
+    };
+    Some(select_canonical_checkout_rev(
+        head,
+        origin_main,
+        head_is_ancestor,
+    ))
 }

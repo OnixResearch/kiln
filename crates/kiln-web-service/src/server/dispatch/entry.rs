@@ -7,6 +7,9 @@ pub(crate) fn route(
         Ok(principal) => principal,
         Err(response) => return response,
     };
+    if let Some(oidc_path) = super::oidc::match_oidc_well_known_path(&request.target) {
+        return super::oidc::proxy_oidc_well_known(&request, context.fleet, oidc_path);
+    }
     let is_read_method = request.method == "GET" || request.method == "HEAD";
     if is_read_method && (request.target == "/badges" || request.target.starts_with("/badges/")) {
         return super::api::badge_response_for_target(&request, context, principal.as_ref());

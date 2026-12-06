@@ -4,13 +4,14 @@ use serde_json::json;
 
 use super::core::{
     DeployReceiptSummary, DrmGpuReading, FleetPulseSnapshot, LatticeRunSummary, LocalHostTelemetry,
-    PulseInputs, RawReceiptInput, SwarmNewsSummary, build_pulse_snapshot, bytes_to_mib,
-    compute_config_synced, count_active_agents_by_host, is_vmm_process_name, parse_active_agents,
-    parse_and_sort_deploy_receipts, parse_lattice_run_json, parse_lattice_runs_list_output,
-    parse_swarm_news_json, parse_sysfs_u64, path_basename, sanitize_swarm_author,
-    select_primary_drm_gpu, DEPLOY_RECEIPT_SCHEMA, FLEET_PULSE_SCHEMA, MAX_ACTIVE_AGENTS,
-    MAX_DEPLOY_RECEIPTS, MAX_LATTICE_RUNS, MAX_PULSE_HOSTS, MAX_SWARM_NEWS, MAX_TOUCHED_SAMPLE,
-    SHIP_RECEIPT_SCHEMA,
+    PulseInputs, RawReceiptInput, SwarmNewsSummary, apply_lattice_run_show_summary,
+    build_pulse_snapshot, bytes_to_mib, compute_config_synced, count_active_agents_by_host,
+    format_epoch_ms_rfc3339_utc, is_vmm_process_name, parse_active_agents,
+    parse_and_sort_deploy_receipts, parse_lattice_run_json, parse_lattice_run_show_summary,
+    parse_lattice_runs_list_output, parse_swarm_news_json, parse_sysfs_u64, path_basename,
+    sanitize_swarm_author, select_primary_drm_gpu, DEPLOY_RECEIPT_SCHEMA, FLEET_PULSE_SCHEMA,
+    MAX_ACTIVE_AGENTS, MAX_DEPLOY_RECEIPTS, MAX_LATTICE_RUNS, MAX_PULSE_HOSTS, MAX_SWARM_NEWS,
+    MAX_TOUCHED_SAMPLE, SHIP_RECEIPT_SCHEMA,
 };
 
 #[test]
@@ -444,6 +445,7 @@ fn truncation_caps_enforce_all_bounds() {
             nodes_total: 9,
             observed_at_ms: 1_796_500_000_000 + i as u64,
             duration_ms: Some(1200),
+            finished_at: None,
         })
         .collect();
 
@@ -1034,5 +1036,85 @@ fn pulse_snapshot_summary_counters_and_backward_compat_deserialization() -> Resu
     assert_eq!(decoded.total_sessions, 0);
     assert_eq!(decoded.cas_peers_online, 0);
     assert_eq!(decoded.cas_peers_total, 0);
+    Ok(())
+}
+
+#[test]
+fn parse_lattice_run_show_summary_handles_passed_failed_saturating_and_malformed()
+-> Result<(), String> {
+    // 1. All nodes passed (real `lattice runs show 121` output).
+    let show_all_passed = "\
+run 121 valid=true
+workflow_identity b3:30eed61533e18fe9aee374623fa73bc73fca4decec38012aed6e46adf9d468e4
+lifecycle terminal=true started_epoch_ms=1796503430423 finished_epoch_ms=1796503449178 nodes=10 failures=0 cache_hits=0
+owner unscoped
+";
+    assert_eq!(
+        parse_lattice_run_show_summary(show_all_passed),
+        Some((10, 10, Some(1_796_503_449_178)))
+    );
+
+    // 2. Partial failures.
+    let show_partial_fail = "lifecycle terminal=true started_epoch_ms=100 finished_epoch_ms=250 nodes=10 failures=3 cache_hits=2\n";
+    assert_eq!(
+        parse_lattice_run_show_summary(show_partial_fail),
+        Some((7, 10, Some(250)))
+    );
+
+    // 3. Running workflow without numeric finished_epoch_ms.
+    let show_running = "lifecycle terminal=false started_epoch_ms=100 finished_epoch_ms=none nodes=4 failures=0 cache_hits=0\n";
+    assert_eq!(parse_lattice_run_show_summary(show_running), Some((4, 4, None)));
+
+    // 4. Failures > nodes saturates nodes_passed to 0.
+    let show_saturating = "lifecycle terminal=true finished_epoch_ms=999 nodes=3 failures=9 cache_hits=0\n";
+    assert_eq!(
+        parse_lattice_run_show_summary(show_saturating),
+        Some((0, 3, Some(999)))
+    );
+
+    // 5. Negative / malformed cases return None.
+    assert_eq!(parse_lattice_run_show_summary(""), None);
+    assert_eq!(parse_lattice_run_show_summary("run 121 valid=true\nowner unscoped\n"), None);
+    assert_eq!(parse_lattice_run_show_summary("lifecycle terminal=true nodes=10\n"), None);
+    assert_eq!(parse_lattice_run_show_summary("lifecycle terminal=true failures=0\n"), None);
+    assert_eq!(
+        parse_lattice_run_show_summary("lifecycle terminal=true nodes=abc failures=0\n"),
+        None
+    );
+    assert_eq!(
+        parse_lattice_run_show_summary("lifecycle terminal=true nodes=10 failures=bad\n"),
+        None
+    );
+
+    // 6. End-to-end enrichment via apply_lattice_run_show_summary populates nodes + RFC 3339 finished_at.
+    let mut runs = parse_lattice_runs_list_output(
+        "run 121 | kiln-coevolution-gate | succeeded | attrs={}\n",
+    );
+    let run = runs
+        .first_mut()
+        .ok_or_else(|| "expected parsed run 121".to_owned())?;
+    assert_eq!((run.nodes_passed, run.nodes_total), (0, 0));
+    assert_eq!(run.finished_at, None);
+
+    // Malformed show output degrades cleanly (no-op).
+    apply_lattice_run_show_summary(run, "not a lifecycle line");
+    assert_eq!((run.nodes_passed, run.nodes_total), (0, 0));
+    assert_eq!(run.finished_at, None);
+
+    // Valid show output enriches counts, observed_at_ms, and RFC 3339 UTC finished_at.
+    apply_lattice_run_show_summary(run, show_all_passed);
+    assert_eq!(run.nodes_passed, 10);
+    assert_eq!(run.nodes_total, 10);
+    assert_eq!(run.observed_at_ms, 1_796_503_449_178);
+    assert_eq!(
+        run.finished_at,
+        format_epoch_ms_rfc3339_utc(1_796_503_449_178)
+    );
+    let finished_str = run
+        .finished_at
+        .as_deref()
+        .ok_or_else(|| "expected RFC 3339 finished_at".to_owned())?;
+    assert!(finished_str.ends_with('Z'));
+    assert!(finished_str.contains('T'));
     Ok(())
 }

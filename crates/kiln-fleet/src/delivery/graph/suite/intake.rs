@@ -262,3 +262,119 @@ fn sync_and_promote_bind_exact_git_head_base_commit_and_heal_ungrounded_work() -
     assert_eq!(super::super::resolve_checkout_git_head(&plain_dir), None);
     Ok(())
 }
+
+fn run_git_test_cmd(checkout: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(checkout)
+        .output()
+        .map_err(|err| format!("git {args:?} failed: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {args:?} exited {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn commit_test_file(
+    checkout: &std::path::Path,
+    filename: &str,
+    content: &str,
+    message: &str,
+) -> Result<String, String> {
+    std::fs::write(checkout.join(filename), content).map_err(|err| err.to_string())?;
+    run_git_test_cmd(checkout, &["add", filename])?;
+    run_git_test_cmd(
+        checkout,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+    )?;
+    run_git_test_cmd(checkout, &["rev-parse", "--verify", "HEAD"])
+}
+
+#[test]
+fn select_canonical_checkout_rev_prefers_origin_main_only_when_head_is_ancestor() {
+    let head = "1111111111111111111111111111111111111111";
+    let origin = "2222222222222222222222222222222222222222";
+
+    assert_eq!(
+        super::super::select_canonical_checkout_rev(head.to_owned(), None, false),
+        head
+    );
+    assert_eq!(
+        super::super::select_canonical_checkout_rev(head.to_owned(), None, true),
+        head
+    );
+    assert_eq!(
+        super::super::select_canonical_checkout_rev(
+            head.to_owned(),
+            Some(origin.to_owned()),
+            true
+        ),
+        origin
+    );
+    assert_eq!(
+        super::super::select_canonical_checkout_rev(
+            head.to_owned(),
+            Some(origin.to_owned()),
+            false
+        ),
+        head
+    );
+}
+
+#[test]
+fn resolve_checkout_git_head_tracks_origin_main_when_behind_and_keeps_head_when_ahead_or_diverged()
+-> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let checkout = dir.path().join("repo");
+    std::fs::create_dir_all(&checkout).map_err(|err| err.to_string())?;
+    run_git_test_cmd(&checkout, &["init", "-q"])?;
+
+    let commit_a = commit_test_file(&checkout, "a.txt", "a\n", "commit A")?;
+    // 1. No remote ref -> returns local HEAD.
+    assert_eq!(
+        super::super::resolve_checkout_git_head(&checkout).as_deref(),
+        Some(commit_a.as_str())
+    );
+
+    // 2. origin/main ahead of local HEAD (HEAD is ancestor of origin/main) -> returns origin/main.
+    let commit_b = commit_test_file(&checkout, "b.txt", "b\n", "commit B")?;
+    run_git_test_cmd(
+        &checkout,
+        &["update-ref", "refs/remotes/origin/main", &commit_b],
+    )?;
+    run_git_test_cmd(&checkout, &["reset", "--hard", "-q", &commit_a])?;
+    assert_eq!(
+        super::super::resolve_checkout_git_head(&checkout).as_deref(),
+        Some(commit_b.as_str())
+    );
+
+    // 3. Local HEAD ahead of origin/main -> returns local HEAD.
+    run_git_test_cmd(&checkout, &["reset", "--hard", "-q", &commit_b])?;
+    let commit_c = commit_test_file(&checkout, "c.txt", "c\n", "commit C")?;
+    assert_eq!(
+        super::super::resolve_checkout_git_head(&checkout).as_deref(),
+        Some(commit_c.as_str())
+    );
+
+    // 4. Local HEAD diverged from origin/main -> returns local HEAD.
+    run_git_test_cmd(&checkout, &["reset", "--hard", "-q", &commit_a])?;
+    let commit_d = commit_test_file(&checkout, "d.txt", "d\n", "commit D diverged")?;
+    assert_eq!(
+        super::super::resolve_checkout_git_head(&checkout).as_deref(),
+        Some(commit_d.as_str())
+    );
+    Ok(())
+}
