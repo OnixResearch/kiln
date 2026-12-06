@@ -46,7 +46,7 @@ let Backend = {
   # boot_timeout_ms/source_image_mib are required, warm_pool is optional.
   # Unknown or cross-backend fields are rejected, not ignored.
   unshare | Immutable | optional,
-  python | Immutable | optional,
+  jq | Immutable | optional,
   mount | Immutable | optional,
   shell | Immutable | optional,
   runtime_roots | Array Absolute | optional,

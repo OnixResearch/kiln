@@ -4,7 +4,7 @@ fn check_tamper_and_missing(
 ) -> super::super::TestResult {
     let audit = reg.find("security-audit").ok_or("missing security-audit")?;
     let audit_script = copy_root.join(
-        "packs/kiln-seed-runbooks/workflow-templates/security-audit/assets/run-security-audit.py",
+        "packs/kiln-seed-runbooks/workflow-templates/security-audit/assets/run-security-audit.nu",
     );
     let mut content = std::fs::read(&audit_script)?;
     content.extend_from_slice(b"\n# tamper\n");

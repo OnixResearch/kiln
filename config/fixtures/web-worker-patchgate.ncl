@@ -21,8 +21,8 @@
   steps = [
     (import "../patchgate-review-job.ncl") {
       node_id = "review",
-      python = "/nix/store/00000000000000000000000000000000-python3/bin/python3",
-      script = "scripts/patchgate-review-job.py",
+      python = "/nix/store/00000000000000000000000000000000-nushell/bin/nu",
+      script = "scripts/patchgate-review-job.nu",
       target = "/srv/kiln/patchgate-review-target",
       adapter = "/nix/store/00000000000000000000000000000000-kiln/bin/kiln-patchgate-review",
       patchgate = "/nix/store/00000000000000000000000000000000-patchgate/bin/patchgate",

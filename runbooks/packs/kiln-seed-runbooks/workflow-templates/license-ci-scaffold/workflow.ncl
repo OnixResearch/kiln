@@ -125,7 +125,7 @@ let Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | 
       cache_policy = "",
       retry_policy = "",
       artifact_policy = "",
-      command = "python3 assets/run-license-ci-scaffold.py \"${LATTICE_PARAM_LICENSE_SPDX}\" \"${LATTICE_PARAM_CI_TEMPLATE}\" \"${LATTICE_PARAM_OVERWRITE_EXISTING}\"",
+      command = "nu assets/run-license-ci-scaffold.nu \"${LATTICE_PARAM_LICENSE_SPDX}\" \"${LATTICE_PARAM_CI_TEMPLATE}\" \"${LATTICE_PARAM_OVERWRITE_EXISTING}\"",
       cwd = ["."],
       env = [
         { key = "LATTICE_PARAM_LICENSE_SPDX", value = "mit-or-apache-2.0" },

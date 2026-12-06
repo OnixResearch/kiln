@@ -1,5 +1,5 @@
 fn run_scaffold_expect_exit_2(
-    python3: &std::path::Path,
+    shell: &std::path::Path,
     script: &std::path::Path,
     repo: &std::path::Path,
     cargo_target_dir: &std::path::Path,
@@ -7,7 +7,7 @@ fn run_scaffold_expect_exit_2(
     label: &str,
 ) -> super::super::TestResult {
     let out = super::super::hermetic_asset_script_command(
-        python3.as_os_str(),
+        shell.as_os_str(),
         script,
         repo,
         cargo_target_dir,
@@ -25,9 +25,9 @@ fn run_scaffold_expect_exit_2(
 }
 
 pub fn run_scaffold_link_refusals() -> super::super::TestResult {
-    let python3 = super::super::find_exe("python3")?;
+    let nu = super::super::find_exe("nu")?;
     let scaffold_script = super::super::catalog_dir()?.join(
-        "packs/kiln-seed-runbooks/workflow-templates/license-ci-scaffold/assets/run-license-ci-scaffold.py",
+        "packs/kiln-seed-runbooks/workflow-templates/license-ci-scaffold/assets/run-license-ci-scaffold.nu",
     );
     let tmp = tempfile::tempdir()?;
     let cargo_target_dir = tmp.path().join("cargo-target");
@@ -40,7 +40,7 @@ pub fn run_scaffold_link_refusals() -> super::super::TestResult {
         let pwned = outside.join(format!("pwned-license-{idx}"));
         std::os::unix::fs::symlink(&pwned, repo.join("LICENSE"))?;
         run_scaffold_expect_exit_2(
-            &python3,
+            &nu,
             &scaffold_script,
             &repo,
             &cargo_target_dir,
@@ -55,7 +55,7 @@ pub fn run_scaffold_link_refusals() -> super::super::TestResult {
     std::fs::create_dir_all(repo2.join(".github"))?;
     std::os::unix::fs::symlink(&outside, repo2.join(".github/workflows"))?;
     run_scaffold_expect_exit_2(
-        &python3,
+        &nu,
         &scaffold_script,
         &repo2,
         &cargo_target_dir,
@@ -69,7 +69,7 @@ pub fn run_scaffold_link_refusals() -> super::super::TestResult {
     std::fs::create_dir_all(&repo3)?;
     std::os::unix::fs::symlink(&outside, repo3.join(".github"))?;
     run_scaffold_expect_exit_2(
-        &python3,
+        &nu,
         &scaffold_script,
         &repo3,
         &cargo_target_dir,
@@ -84,7 +84,7 @@ pub fn run_scaffold_link_refusals() -> super::super::TestResult {
     let pwned_ci = outside.join("pwned-ci.yml");
     std::os::unix::fs::symlink(&pwned_ci, repo4.join(".github/workflows/ci.yml"))?;
     run_scaffold_expect_exit_2(
-        &python3,
+        &nu,
         &scaffold_script,
         &repo4,
         &cargo_target_dir,

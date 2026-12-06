@@ -33,7 +33,7 @@ fn read_receipt_checks(
 }
 
 fn run_release_case(
-    python3: &std::path::Path,
+    shell: &std::path::Path,
     release_script: &std::path::Path,
     repo: &std::path::Path,
     cargo_target_dir: &std::path::Path,
@@ -53,7 +53,7 @@ fn run_release_case(
     ];
     let _rev = super::super::setup::init_git_repo(repo, &cargo_files)?;
     let out = super::super::hermetic_asset_script_command(
-        python3.as_os_str(),
+        shell.as_os_str(),
         release_script,
         repo,
         cargo_target_dir,
@@ -71,14 +71,14 @@ fn run_release_case(
 }
 
 fn check_release_absent_tools(
-    python3: &std::path::Path,
+    shell: &std::path::Path,
     release_script: &std::path::Path,
     tmp_path: &std::path::Path,
     bin_only_cargo: &std::path::Path,
     bin_only_git: &std::path::Path,
 ) -> super::super::TestResult {
     let (rcpt_a, checks_a) = run_release_case(
-        python3,
+        shell,
         release_script,
         &tmp_path.join("repo-missing-git"),
         &tmp_path.join("cargo-target/missing-git"),
@@ -89,7 +89,7 @@ fn check_release_absent_tools(
     assert!(has_unavailable_check_containing(&checks_a, "git"));
 
     let (_rcpt_b, checks_b) = run_release_case(
-        python3,
+        shell,
         release_script,
         &tmp_path.join("repo-missing-cargo"),
         &tmp_path.join("cargo-target/missing-cargo"),
@@ -102,7 +102,7 @@ fn check_release_absent_tools(
     ));
 
     let (_rcpt_both, checks_both) = run_release_case(
-        python3,
+        shell,
         release_script,
         &tmp_path.join("repo-missing-both"),
         &tmp_path.join("cargo-target/missing-both"),
@@ -114,12 +114,12 @@ fn check_release_absent_tools(
 }
 
 pub fn run_absent_tools_unavailable() -> super::super::TestResult {
-    let python3 = super::super::find_exe("python3")?;
+    let nu = super::super::find_exe("nu")?;
     let cargo_bin = super::super::find_exe("cargo")?;
     let git_bin = super::super::find_exe("git")?;
     let wt_dir = super::super::catalog_dir()?.join("packs/kiln-seed-runbooks/workflow-templates");
-    let release_script = wt_dir.join("release-cut/assets/run-release-cut.py");
-    let scaffold_script = wt_dir.join("license-ci-scaffold/assets/run-license-ci-scaffold.py");
+    let release_script = wt_dir.join("release-cut/assets/run-release-cut.nu");
+    let scaffold_script = wt_dir.join("license-ci-scaffold/assets/run-license-ci-scaffold.nu");
 
     let tmp = tempfile::tempdir()?;
     let bin_only_cargo = tmp.path().join("bin-only-cargo");
@@ -130,7 +130,7 @@ pub fn run_absent_tools_unavailable() -> super::super::TestResult {
     std::os::unix::fs::symlink(&git_bin, bin_only_git.join("git"))?;
 
     check_release_absent_tools(
-        &python3,
+        &nu,
         &release_script,
         tmp.path(),
         &bin_only_cargo,
@@ -144,7 +144,7 @@ pub fn run_absent_tools_unavailable() -> super::super::TestResult {
         b"[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     )?;
     let out_c = super::super::hermetic_asset_script_command(
-        python3.as_os_str(),
+        nu.as_os_str(),
         &scaffold_script,
         &repo_c,
         &tmp.path().join("cargo-target/scaffold-missing-cargo"),

@@ -84,32 +84,27 @@ pub fn get_with_work(
 }
 
 pub fn find_exe(name: &str) -> TestResult<std::path::PathBuf> {
-    let output = std::process::Command::new("sh")
-        .args(["-c", "command -v \"$1\"", "sh", name])
-        .output()?;
-    if !output.status.success() {
-        return Err(format!("required executable missing from PATH: {name}").into());
-    }
-    let resolved = String::from_utf8(output.stdout)?;
-    let trimmed = resolved.trim();
-    if trimmed.is_empty() {
-        return Err(format!("empty path resolved for {name}").into());
-    }
-    Ok(std::path::PathBuf::from(trimmed))
+    let path_var =
+        std::env::var_os("PATH").ok_or_else(|| format!("PATH unset while looking for {name}"))?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| format!("required executable missing from PATH: {name}").into())
 }
 
-/// Build a hermetic `python3` command for running a seed-runbook asset script
-/// inside `work_dir` with an isolated per-test `CARGO_TARGET_DIR` and
+/// Build a hermetic Nushell (`nu`) command for running a seed-runbook asset
+/// script inside `work_dir` with an isolated per-test `CARGO_TARGET_DIR` and
 /// `CARGO_INCREMENTAL=0`, so child Cargo commands never inherit or contend on
 /// the host's global `CARGO_TARGET_DIR` while preserving `RUSTC_WRAPPER`.
 pub fn hermetic_asset_script_command(
-    python3: &std::ffi::OsStr,
+    nu: &std::ffi::OsStr,
     script: &std::path::Path,
     work_dir: &std::path::Path,
     cargo_target_dir: &std::path::Path,
 ) -> std::process::Command {
-    let mut cmd = std::process::Command::new(python3);
-    cmd.arg(script)
+    let mut cmd = std::process::Command::new(nu);
+    cmd.arg("--no-config-file")
+        .arg(script)
         .env("KILN_WORK_DIR", work_dir)
         .env("CARGO_TARGET_DIR", cargo_target_dir)
         .env("CARGO_INCREMENTAL", "0");

@@ -5,7 +5,7 @@
 //! latency is printed as `KILN_MICROVM_EVIDENCE` lines.
 //!
 //! Prerequisites: `/dev/kvm`, a systemd user manager with cgroup delegation,
-//! Nix-store `systemd-run`/`systemctl`/`env`/`unshare`/`python3`/`bash` on
+//! Nix-store `systemd-run`/`systemctl`/`env`/`unshare`/`jq`/`bash` on
 //! `PATH`, and `KILN_MICROVM_GUEST` pointing at `nix build .#microvm-guest`.
 //! Without them the test prints an explicit `SKIP` reason and runs no VM; set
 //! `KILN_MICROVM_REQUIRED=1` to turn a missing prerequisite into a failure.
@@ -135,7 +135,7 @@ fn prerequisites() -> Result<Host, String> {
         "env": tool("env")?,
         "unshare": unshare,
         "mount": store_executable(&mount_path)?,
-        "python": tool("python3")?,
+        "jq": tool("jq")?,
         "bash": tool("bash")?,
     });
     Ok(Host {
@@ -581,7 +581,7 @@ fn same_pipeline_matches_on_namespaces_and_firecracker_and_the_guest_denies_esca
     let pipeline = equivalence_pipeline();
     let namespaces = Deployment::new(
         &host,
-        json!({"kind": "namespaces", "unshare": at(&host.tools, "/unshare"), "python": at(&host.tools, "/python"),
+        json!({"kind": "namespaces", "unshare": at(&host.tools, "/unshare"), "jq": at(&host.tools, "/jq"),
                "mount": at(&host.tools, "/mount"), "shell": at(&host.tools, "/bash"), "runtime_roots": ["/nix/store"]}),
         &pipeline,
     );
@@ -1217,7 +1217,7 @@ fn namespace_corrupt_and_saturated_cache_preserve_successful_cold_jobs() {
         }
     };
     let backend = json!({"kind": "namespaces", "unshare": at(&host.tools, "/unshare"),
-        "python": at(&host.tools, "/python"), "mount": at(&host.tools, "/mount"),
+        "jq": at(&host.tools, "/jq"), "mount": at(&host.tools, "/mount"),
         "shell": at(&host.tools, "/bash"), "runtime_roots": ["/nix/store"]});
     let mut pipeline = cache_pipeline();
     let tool_bin = Path::new(

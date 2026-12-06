@@ -1,0 +1,1136 @@
+//! Canonical NixOS host deployment CLI (`onix-deploy`) with Kiln claims,
+//! background renewal, smoke gate, auto-rollback, provenance receipts, and fleet canary lockstep.
+
+use std::collections::BTreeSet;
+use std::env;
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use signal_hook::SigId;
+use signal_hook::consts::signal::{SIGINT, SIGTERM};
+
+use super::common::{is_control_char, local_hostname, shell_join, which_on_path};
+use super::deploy_claims::{
+    ClaimHandle, ClaimRenewer, ClaimsClient, build_claim_payload, check_slo_url,
+    validate_fence_for_host,
+};
+pub use super::deploy_cli::{
+    CmdResult, CommandRunner, DefaultRunner, DeployArgs, ParseOutcome, parse_args, run_preflight,
+};
+use super::deploy_scripts::{
+    DeployError, DeployReceiptInput, DryRunPlanInput, HTTP_TIMEOUT_SECS, MAX_AGENT_FIELD_BYTES,
+    OSC_7501_APP, SWITCH_PARTIAL_FAILURE_EXIT_CODE, build_canary_slo_script,
+    build_clan_update_cmd, build_deploy_guard_confirm_script, build_deploy_receipt,
+    build_kiln_microvm_gate_cmd, build_microvm_gate_cmd, build_nix_build_cmd, build_nix_copy_cmd,
+    build_post_switch_status_script, build_prev_gen_script, build_rollback_script,
+    build_smoke_script, build_ssh_command, build_switch_script, encode_osc7501,
+    evaluate_switch_exit_4, format_dry_run_plan, parse_gen_and_failed_units,
+    parse_switch_warning_failed_units, resolve_fleet_canary_targets, ssh_destination,
+    validate_host, validate_lease_minutes, validate_session, validate_slo_url,
+    write_deploy_receipt,
+};
+
+fn emit_osc(err: &mut dyn Write, enabled: bool, state: &str, msg: &str) {
+    if enabled && let Ok(seq) = encode_osc7501(state, Some(msg), OSC_7501_APP) {
+        let _ = err.write_all(seq.as_bytes());
+        let _ = err.flush();
+    }
+}
+
+fn run_ssh_script(
+    runner: &mut dyn CommandRunner,
+    ssh_dest: &str,
+    script: &str,
+    stream: Option<(&mut dyn Write, &mut dyn Write)>,
+) -> CmdResult {
+    let cmd = build_ssh_command(ssh_dest);
+    let res = runner.run(&cmd, Some(script));
+    if let Some((out_io, err_io)) = stream {
+        if !res.stdout.is_empty() {
+            let _ = out_io.write_all(res.stdout.as_bytes());
+            let _ = out_io.flush();
+        }
+        if !res.stderr.is_empty() {
+            let _ = err_io.write_all(res.stderr.as_bytes());
+            let _ = err_io.flush();
+        }
+    }
+    res
+}
+
+struct SignalTrap {
+    flag: Arc<AtomicUsize>,
+    ids: Vec<SigId>,
+}
+
+impl SignalTrap {
+    fn install(enabled: bool) -> Self {
+        let flag = Arc::new(AtomicUsize::new(0));
+        let mut ids = Vec::new();
+        if enabled {
+            if let Ok(id) = signal_hook::flag::register_usize(
+                SIGINT,
+                Arc::clone(&flag),
+                usize::try_from(SIGINT).unwrap_or(2),
+            ) {
+                ids.push(id);
+            }
+            if let Ok(id) = signal_hook::flag::register_usize(
+                SIGTERM,
+                Arc::clone(&flag),
+                usize::try_from(SIGTERM).unwrap_or(15),
+            ) {
+                ids.push(id);
+            }
+        }
+        Self { flag, ids }
+    }
+
+    fn check(&self) -> Result<(), i32> {
+        let sig = self.flag.load(Ordering::SeqCst);
+        if sig != 0 {
+            Err(i32::try_from(sig).unwrap_or(15))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for SignalTrap {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+/// Runtime hooks allowing deterministic tests without global process state.
+pub struct DeployEnv<'a> {
+    pub local_hostname: String,
+    pub install_signals: bool,
+    pub stderr_is_tty: bool,
+    pub which_fn: &'a dyn Fn(&str) -> Option<PathBuf>,
+    pub renew_interval_seconds: Option<f64>,
+    pub renew_retry_seconds: Option<f64>,
+}
+
+impl std::fmt::Debug for DeployEnv<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeployEnv")
+            .field("local_hostname", &self.local_hostname)
+            .field("install_signals", &self.install_signals)
+            .field("stderr_is_tty", &self.stderr_is_tty)
+            .field("renew_interval_seconds", &self.renew_interval_seconds)
+            .field("renew_retry_seconds", &self.renew_retry_seconds)
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+enum ExecOutcome {
+    Ok,
+    DeployErr(DeployError),
+    SignalAbort(i32),
+}
+
+fn check_sig(trap: &SignalTrap) -> Result<(), ExecOutcome> {
+    trap.check().map_err(ExecOutcome::SignalAbort)
+}
+
+/// Full testable entrypoint for `onix-deploy`.
+pub fn run_with_env(
+    argv: &[String],
+    runner: &mut dyn CommandRunner,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    denv: &DeployEnv<'_>,
+) -> i32 {
+    let args = match parse_args(argv) {
+        Ok(ParseOutcome::Help(text)) => {
+            let _ = write!(out, "{text}");
+            return 0;
+        }
+        Ok(ParseOutcome::Args(a)) => *a,
+        Err(e) => {
+            let _ = writeln!(err, "ERROR: {e}");
+            let _ = err.flush();
+            return e.exit_code;
+        }
+    };
+
+    let osc_enabled = args.osc7501 || denv.stderr_is_tty;
+
+    let (host, session, lease_minutes, slo_url, fleet_canary_targets) = match (|| {
+        let h = validate_host(&args.host)?;
+        let s = validate_session(&args.session)?;
+        let l = validate_lease_minutes(args.lease_minutes)?;
+        if args.require_fence && args.no_claim {
+            return Err(DeployError::new(
+                "--require-fence cannot be combined with --no-claim",
+                2,
+            ));
+        }
+        if args.microvm_gate && args.microvm_gate_cmd.is_some() {
+            return Err(DeployError::new(
+                "--microvm-gate cannot be combined with --microvm-gate-cmd",
+                2,
+            ));
+        }
+        let slo = match args.slo_url.as_deref() {
+            Some(u) => Some(validate_slo_url(u)?),
+            None => None,
+        };
+        if let Some(ref tmpl) = args.microvm_gate_cmd {
+            build_microvm_gate_cmd(tmpl, &h, None)?;
+        }
+        let targets = if args.fleet_canary {
+            resolve_fleet_canary_targets(&h, args.fleet_hosts.as_deref())?
+        } else {
+            Vec::new()
+        };
+        Ok((h, s, l, slo, targets))
+    })() {
+        Ok(v) => v,
+        Err(exc) => {
+            let _ = writeln!(err, "ERROR: {exc}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &exc.message);
+            return exc.exit_code;
+        }
+    };
+
+    let (mut ssh_dest, mut is_local) =
+        ssh_destination(&host, &denv.local_hostname, Some(&args.repo));
+    let mut explicit_ssh_target: Option<String> = None;
+    if let Some(ref raw_target) = args.ssh_target {
+        let trimmed = raw_target.trim();
+        if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .any(|c| c.is_whitespace() || is_control_char(c))
+        {
+            let msg = format!("invalid --ssh-target: {raw_target:?}");
+            let _ = writeln!(err, "ERROR: {msg}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &msg);
+            return 2;
+        }
+        ssh_dest = trimmed.to_owned();
+        explicit_ssh_target = Some(trimmed.to_owned());
+        is_local = trimmed == "localhost" || trimmed == "root@localhost";
+    }
+
+    if args.smoke_only {
+        emit_osc(err, osc_enabled, "working", &format!("smoke-check {host}"));
+        let smoke_res = run_ssh_script(
+            runner,
+            &ssh_dest,
+            &build_smoke_script(&host, &[], false),
+            Some((out, err)),
+        );
+        if smoke_res.code != 0 {
+            let msg = format!("smoke check failed on {host} (exit {})", smoke_res.code);
+            let _ = writeln!(err, "ERROR: {msg}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &msg);
+            return if smoke_res.code == 0 { 1 } else { smoke_res.code };
+        }
+        emit_osc(err, osc_enabled, "done", &format!("smoke passed for {host}"));
+        return 0;
+    }
+
+    let preflight = match run_preflight(&args.repo, args.allow_dirty, args.allow_branch, runner) {
+        Ok(p) => p,
+        Err(exc) => {
+            let _ = writeln!(err, "ERROR: {exc}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &exc.message);
+            return exc.exit_code;
+        }
+    };
+
+    let clan_resolved = (denv.which_fn)(&args.clan_bin).map(|p| p.to_string_lossy().into_owned());
+    let effective_backend = if args.backend == "clan" {
+        if clan_resolved.is_none() {
+            let msg = format!(
+                "--backend clan requested, but {:?} was not found on PATH",
+                args.clan_bin
+            );
+            let _ = writeln!(err, "ERROR: {msg}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &msg);
+            return 2;
+        }
+        "clan"
+    } else if args.backend == "auto" && clan_resolved.is_some() {
+        "clan"
+    } else {
+        "raw"
+    };
+
+    let mut kiln_resolved: Option<String> = None;
+    let mut dry_run_microvm_gate_cmd = args.microvm_gate_cmd.clone();
+    if args.microvm_gate {
+        let Some(kpath) = (denv.which_fn)("kiln").map(|p| p.to_string_lossy().into_owned()) else {
+            let msg = "--microvm-gate requested, but 'kiln' was not found on PATH";
+            let _ = writeln!(err, "ERROR: {msg}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", msg);
+            return 2;
+        };
+        dry_run_microvm_gate_cmd = Some(shell_join(&build_kiln_microvm_gate_cmd(
+            &kpath,
+            &host,
+            "<TARGET>",
+        )));
+        kiln_resolved = Some(kpath);
+    }
+
+    let build_cmd = build_nix_build_cmd(&args.repo, &host, args.remote_builders);
+    let clan_target_host = explicit_ssh_target
+        .as_deref()
+        .or(if is_local { Some("root@localhost") } else { None });
+    let clan_cmd = if effective_backend == "clan" {
+        Some(build_clan_update_cmd(
+            &args.repo,
+            &host,
+            clan_resolved.as_deref().unwrap_or(&args.clan_bin),
+            args.remote_builders,
+            clan_target_host,
+            is_local,
+        ))
+    } else {
+        None
+    };
+
+    let claim_payload = if args.no_claim {
+        None
+    } else {
+        Some(build_claim_payload(&host, &session, lease_minutes, None))
+    };
+
+    if args.dry_run {
+        let plan = format_dry_run_plan(&DryRunPlanInput {
+            host: &host,
+            preflight: &preflight,
+            ssh_dest: &ssh_dest,
+            is_local,
+            claims_url: &args.claims_url,
+            claim_payload: claim_payload.as_ref(),
+            build_cmd: &build_cmd,
+            skip_smoke: args.skip_smoke,
+            backend: effective_backend,
+            clan_cmd: clan_cmd.as_deref(),
+            confirm_guard: args.confirm_guard,
+            require_deploy_guard: args.require_deploy_guard,
+            require_fence: args.require_fence,
+            microvm_gate_cmd: dry_run_microvm_gate_cmd.as_deref(),
+            fleet_canary_targets: &fleet_canary_targets,
+            slo_url: slo_url.as_deref(),
+        });
+        let _ = out.write_all(plan.as_bytes());
+        let _ = out.flush();
+        return 0;
+    }
+
+    if args.check {
+        emit_osc(
+            err,
+            osc_enabled,
+            "working",
+            &format!("nix build check {host}"),
+        );
+        let build_res = runner.run(&build_cmd, None);
+        if !build_res.stdout.is_empty() {
+            let _ = out.write_all(build_res.stdout.as_bytes());
+            let _ = out.flush();
+        }
+        if !build_res.stderr.is_empty() {
+            let _ = err.write_all(build_res.stderr.as_bytes());
+            let _ = err.flush();
+        }
+        if build_res.code != 0 {
+            let msg = format!(
+                "nix build check failed for {host} (exit {})",
+                build_res.code
+            );
+            let _ = writeln!(err, "ERROR: {msg}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &msg);
+            return build_res.code;
+        }
+        emit_osc(err, osc_enabled, "done", &format!("check passed for {host}"));
+        return 0;
+    }
+
+    emit_osc(err, osc_enabled, "working", &format!("deploying {host}"));
+
+    let claims_client = ClaimsClient::with_default_timeout(&args.claims_url);
+    let mut claim_handle: Option<ClaimHandle> = None;
+    let mut renewer: Option<ClaimRenewer> = None;
+    let mut paused_by_deploy = false;
+    let mut deployed_target_path: Option<String> = None;
+
+    let trap = SignalTrap::install(denv.install_signals);
+
+    let mut ctx = PrimaryDeployCtx {
+        args: &args,
+        host: &host,
+        ssh_dest: &ssh_dest,
+        is_local,
+        effective_backend,
+        build_cmd: &build_cmd,
+        clan_cmd: clan_cmd.as_deref(),
+        kiln_resolved: kiln_resolved.as_deref(),
+        slo_url: slo_url.as_deref(),
+        claim_payload: claim_payload.as_ref(),
+        claims_client: &claims_client,
+        claim_handle: &mut claim_handle,
+        renewer: &mut renewer,
+        paused_by_deploy: &mut paused_by_deploy,
+        deployed_target_path: &mut deployed_target_path,
+        trap: &trap,
+        runner,
+        out,
+        err,
+        denv,
+        lease_minutes,
+    };
+    let outcome = execute_primary_deploy(&mut ctx);
+
+    let (release_note, exit_code, primary_succeeded) = match outcome {
+        ExecOutcome::Ok => {
+            emit_osc(err, osc_enabled, "done", &format!("deployed {host}"));
+            (format!("deploy succeeded for {host}"), 0, true)
+        }
+        ExecOutcome::SignalAbort(sig) => {
+            let note = format!("aborted by signal {sig}");
+            let _ = writeln!(err, "ERROR: {note}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &note);
+            (note, 128i32.saturating_add(sig), false)
+        }
+        ExecOutcome::DeployErr(exc) => {
+            let note = format!("deploy failed: {exc}");
+            let _ = writeln!(err, "ERROR: {exc}");
+            let _ = err.flush();
+            emit_osc(err, osc_enabled, "error", &exc.message);
+            (note, exc.exit_code, false)
+        }
+    };
+
+    // Unconditional cleanup: stop renewer (capturing latest bumped fence) and release claim.
+    if let Some(mut ren) = renewer.take() {
+        claim_handle = Some(ren.stop_and_drain(out, err));
+    }
+    if let Some(ref handle) = claim_handle {
+        match claims_client.release(handle, &release_note) {
+            Ok(()) => {
+                let _ = writeln!(
+                    out,
+                    "RELEASED {host} system (identity={}, fence={})",
+                    handle.identity, handle.fence
+                );
+                let _ = out.flush();
+            }
+            Err(rel_exc) => {
+                let _ = writeln!(err, "WARNING: failed to release claim: {rel_exc}");
+                let _ = err.flush();
+            }
+        }
+    }
+    drop(trap);
+
+    if !primary_succeeded {
+        return exit_code;
+    }
+
+    if !fleet_canary_targets.is_empty() {
+        for sec_host in &fleet_canary_targets {
+            let raw_sec_session = format!("{session}-{sec_host}");
+            let sec_session = raw_sec_session
+                .get(..MAX_AGENT_FIELD_BYTES)
+                .unwrap_or(&raw_sec_session)
+                .to_owned();
+            let mut sec_argv = vec![
+                sec_host.clone(),
+                String::from("--repo"),
+                args.repo.clone(),
+                String::from("--lease-minutes"),
+                lease_minutes.to_string(),
+                String::from("--claims-url"),
+                args.claims_url.clone(),
+                String::from("--session"),
+                sec_session,
+                String::from("--backend"),
+                args.backend.clone(),
+                String::from("--clan-bin"),
+                args.clan_bin.clone(),
+            ];
+            if args.remote_builders {
+                sec_argv.push(String::from("--remote-builders"));
+            }
+            if args.allow_dirty {
+                sec_argv.push(String::from("--allow-dirty"));
+            }
+            if args.allow_branch {
+                sec_argv.push(String::from("--allow-branch"));
+            }
+            if args.no_claim {
+                sec_argv.push(String::from("--no-claim"));
+            }
+            if args.no_pause {
+                sec_argv.push(String::from("--no-pause"));
+            }
+            if args.skip_smoke {
+                sec_argv.push(String::from("--skip-smoke"));
+            }
+            if args.confirm_guard {
+                sec_argv.push(String::from("--confirm-guard"));
+            }
+            if args.require_deploy_guard {
+                sec_argv.push(String::from("--require-deploy-guard"));
+            }
+            if args.require_fence {
+                sec_argv.push(String::from("--require-fence"));
+            }
+            if args.osc7501 {
+                sec_argv.push(String::from("--osc7501"));
+            }
+            if args.microvm_gate {
+                sec_argv.push(String::from("--microvm-gate"));
+            }
+            if let Some(ref gate_cmd) = args.microvm_gate_cmd {
+                sec_argv.push(String::from("--microvm-gate-cmd"));
+                sec_argv.push(gate_cmd.clone());
+            }
+            sec_argv.push(String::from("--receipt-dir"));
+            sec_argv.push(args.receipt_dir.clone());
+
+            let sec_rc = run_with_env(&sec_argv, runner, out, err, denv);
+            if sec_rc != 0 {
+                let _ = writeln!(
+                    err,
+                    "ERROR: fleet-canary rollout halted on secondary host {sec_host} (exit {sec_rc})"
+                );
+                let _ = err.flush();
+                return sec_rc;
+            }
+        }
+        let _ = writeln!(
+            out,
+            "FLEET_CANARY_COMPLETE primary={host} secondaries={}",
+            fleet_canary_targets.join(",")
+        );
+        let _ = out.flush();
+    }
+
+    0
+}
+
+struct PrimaryDeployCtx<'a, 'b> {
+    args: &'a DeployArgs,
+    host: &'a str,
+    ssh_dest: &'a str,
+    is_local: bool,
+    effective_backend: &'a str,
+    build_cmd: &'a [String],
+    clan_cmd: Option<&'a [String]>,
+    kiln_resolved: Option<&'a str>,
+    slo_url: Option<&'a str>,
+    claim_payload: Option<&'a serde_json::Value>,
+    claims_client: &'a ClaimsClient,
+    claim_handle: &'a mut Option<ClaimHandle>,
+    renewer: &'a mut Option<ClaimRenewer>,
+    paused_by_deploy: &'a mut bool,
+    deployed_target_path: &'a mut Option<String>,
+    trap: &'a SignalTrap,
+    runner: &'a mut dyn CommandRunner,
+    out: &'a mut dyn Write,
+    err: &'a mut dyn Write,
+    denv: &'a DeployEnv<'b>,
+    lease_minutes: i64,
+}
+
+fn execute_primary_deploy(ctx: &mut PrimaryDeployCtx<'_, '_>) -> ExecOutcome {
+    let args = ctx.args;
+    let host = ctx.host;
+    let ssh_dest = ctx.ssh_dest;
+    let is_local = ctx.is_local;
+    let effective_backend = ctx.effective_backend;
+    let build_cmd = ctx.build_cmd;
+    let clan_cmd = ctx.clan_cmd;
+    let kiln_resolved = ctx.kiln_resolved;
+    let slo_url = ctx.slo_url;
+    let claim_payload = ctx.claim_payload;
+    let claims_client = ctx.claims_client;
+    let claim_handle = &mut *ctx.claim_handle;
+    let renewer = &mut *ctx.renewer;
+    let paused_by_deploy = &mut *ctx.paused_by_deploy;
+    let deployed_target_path = &mut *ctx.deployed_target_path;
+    let trap = ctx.trap;
+    let runner = &mut *ctx.runner;
+    let out = &mut *ctx.out;
+    let err = &mut *ctx.err;
+    let denv = ctx.denv;
+    let lease_minutes = ctx.lease_minutes;
+    let run_result = (|| -> Result<(), ExecOutcome> {
+        check_sig(trap)?;
+
+        if let Some(payload) = claim_payload {
+            let acquired = claims_client
+                .acquire(payload)
+                .map_err(ExecOutcome::DeployErr)?;
+            if args.require_fence {
+                validate_fence_for_host(Some(&acquired), host, None)
+                    .map_err(ExecOutcome::DeployErr)?;
+            }
+            let _ = writeln!(
+                out,
+                "CLAIMED {host} system (identity={}, fence={})",
+                acquired.identity, acquired.fence
+            );
+            let _ = out.flush();
+            let ren = ClaimRenewer::start(
+                claims_client.clone(),
+                host.to_owned(),
+                acquired.clone(),
+                lease_minutes,
+                denv.renew_interval_seconds,
+                denv.renew_retry_seconds,
+                None,
+            )
+            .map_err(|e| ExecOutcome::DeployErr(DeployError::new(e, 1)))?;
+            *claim_handle = Some(acquired);
+            *renewer = Some(ren);
+
+            if !args.no_pause {
+                let paused = claims_client
+                    .pause(host, &format!("onix-deploy {host}"))
+                    .map_err(ExecOutcome::DeployErr)?;
+                if paused {
+                    *paused_by_deploy = true;
+                    let _ = writeln!(out, "PAUSED {host}");
+                    let _ = out.flush();
+                }
+            }
+        }
+
+        let capture_prev_gen =
+            |runner: &mut dyn CommandRunner,
+             out: &mut dyn Write,
+             err: &mut dyn Write|
+             -> Result<(String, Vec<String>), ExecOutcome> {
+                check_sig(trap)?;
+                let prev_res = run_ssh_script(runner, ssh_dest, &build_prev_gen_script(), None);
+                if !prev_res.stderr.is_empty() {
+                    let _ = err.write_all(prev_res.stderr.as_bytes());
+                    let _ = err.flush();
+                }
+                check_sig(trap)?;
+                if prev_res.code != 0 {
+                    return Err(ExecOutcome::DeployErr(DeployError::new(
+                        format!(
+                            "failed to capture PREV_GEN on {ssh_dest} (exit {})",
+                            prev_res.code
+                        ),
+                        prev_res.code,
+                    )));
+                }
+                let (generation, baseline_failed) =
+                    parse_gen_and_failed_units(&prev_res.stdout, "PRE_FAILED:");
+                if !generation.starts_with("/nix/store/") {
+                    return Err(ExecOutcome::DeployErr(DeployError::new(
+                        format!("unexpected PREV_GEN path on {ssh_dest}: {:?}", prev_res.stdout),
+                        1,
+                    )));
+                }
+                let _ = writeln!(out, "PREV_GEN {generation}");
+                if !baseline_failed.is_empty() {
+                    let _ = writeln!(out, "PRE_FAILED {}", baseline_failed.join(", "));
+                }
+                let _ = out.flush();
+                Ok((generation, baseline_failed))
+            };
+
+        let rollback_and_err =
+            |prev_gen_path: &str,
+             reason: &str,
+             code: i32,
+             has_claim: bool,
+             runner: &mut dyn CommandRunner,
+             out: &mut dyn Write,
+             err: &mut dyn Write|
+             -> ExecOutcome {
+                if has_claim && !args.no_pause {
+                    let _ = claims_client.report_status(
+                        host,
+                        None,
+                        Some(prev_gen_path),
+                        false,
+                        false,
+                        Some(&format!("{reason}; rolled back")),
+                    );
+                }
+                let _ = writeln!(
+                    err,
+                    "ROLLBACK on {host}: {reason}; rolling back to {prev_gen_path}"
+                );
+                let _ = err.flush();
+                let rb_res = run_ssh_script(
+                    runner,
+                    ssh_dest,
+                    &build_rollback_script(prev_gen_path),
+                    Some((out, err)),
+                );
+                if rb_res.code != 0 {
+                    return ExecOutcome::DeployErr(DeployError::new(
+                        format!(
+                            "{reason} AND rollback to {prev_gen_path} failed on {host} (exit {})",
+                            rb_res.code
+                        ),
+                        rb_res.code,
+                    ));
+                }
+                ExecOutcome::DeployErr(DeployError::new(
+                    format!("{reason} on {host}; rolled back to {prev_gen_path}"),
+                    if code == 0 { 1 } else { code },
+                ))
+            };
+
+        let run_microvm_gate =
+            |closure_path: Option<&str>,
+             runner: &mut dyn CommandRunner,
+             out: &mut dyn Write,
+             err: &mut dyn Write|
+             -> Result<(), ExecOutcome> {
+                check_sig(trap)?;
+                let gate_cmd = if args.microvm_gate {
+                    let Some(kbin) = kiln_resolved else {
+                        return Err(ExecOutcome::DeployErr(DeployError::new(
+                            "--microvm-gate requested, but 'kiln' was not resolved",
+                            2,
+                        )));
+                    };
+                    let Some(cp) = closure_path else {
+                        return Err(ExecOutcome::DeployErr(DeployError::new(
+                            "--microvm-gate requires a built NixOS closure path (use --backend raw)",
+                            2,
+                        )));
+                    };
+                    build_kiln_microvm_gate_cmd(kbin, host, cp)
+                } else if let Some(ref tmpl) = args.microvm_gate_cmd {
+                    build_microvm_gate_cmd(tmpl, host, closure_path)
+                        .map_err(ExecOutcome::DeployErr)?
+                } else {
+                    return Ok(());
+                };
+                let gate_res = runner.run(&gate_cmd, None);
+                if !gate_res.stdout.is_empty() {
+                    let _ = out.write_all(gate_res.stdout.as_bytes());
+                    let _ = out.flush();
+                }
+                if !gate_res.stderr.is_empty() {
+                    let _ = err.write_all(gate_res.stderr.as_bytes());
+                    let _ = err.flush();
+                }
+                check_sig(trap)?;
+                if gate_res.code != 0 {
+                    return Err(ExecOutcome::DeployErr(DeployError::new(
+                        format!("microvm gate failed for {host} (exit {})", gate_res.code),
+                        gate_res.code,
+                    )));
+                }
+                let _ = writeln!(out, "MICROVM_GATE_PASSED {host}");
+                let _ = out.flush();
+                Ok(())
+            };
+
+        let assert_fence_before_switch =
+            |claim_handle: &Option<ClaimHandle>,
+             renewer: &Option<ClaimRenewer>|
+             -> Result<(), ExecOutcome> {
+                if !args.require_fence {
+                    return Ok(());
+                }
+                let active = renewer
+                    .as_ref()
+                    .map(ClaimRenewer::current_handle)
+                    .or_else(|| claim_handle.clone());
+                let stopped = renewer.as_ref().and_then(ClaimRenewer::stopped_reason);
+                validate_fence_for_host(active.as_ref(), host, stopped.as_deref())
+                    .map_err(ExecOutcome::DeployErr)
+            };
+
+        let (prev_gen, pre_failed) = if effective_backend == "clan" {
+            let Some(ccmd) = clan_cmd else {
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    "internal error: missing clan command",
+                    1,
+                )));
+            };
+            run_microvm_gate(None, runner, out, err)?;
+            assert_fence_before_switch(claim_handle, renewer)?;
+            let (pg, pf) = capture_prev_gen(runner, out, err)?;
+            let clan_res = runner.run(ccmd, None);
+            if !clan_res.stdout.is_empty() {
+                let _ = out.write_all(clan_res.stdout.as_bytes());
+                let _ = out.flush();
+            }
+            if !clan_res.stderr.is_empty() {
+                let _ = err.write_all(clan_res.stderr.as_bytes());
+                let _ = err.flush();
+            }
+            check_sig(trap)?;
+            if clan_res.code != 0 {
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    format!(
+                        "clan machines update failed for {host} (exit {})",
+                        clan_res.code
+                    ),
+                    clan_res.code,
+                )));
+            }
+            (pg, pf)
+        } else {
+            check_sig(trap)?;
+            let build_res = runner.run(build_cmd, None);
+            if !build_res.stderr.is_empty() {
+                let _ = err.write_all(build_res.stderr.as_bytes());
+                let _ = err.flush();
+            }
+            check_sig(trap)?;
+            if build_res.code != 0 {
+                if !build_res.stdout.is_empty() {
+                    let _ = out.write_all(build_res.stdout.as_bytes());
+                    let _ = out.flush();
+                }
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    format!("nix build failed for {host} (exit {})", build_res.code),
+                    build_res.code,
+                )));
+            }
+            let target_path = build_res
+                .stdout
+                .lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty())
+                .filter(|l| l.starts_with("/nix/store/"))
+                .ok_or_else(|| {
+                    ExecOutcome::DeployErr(DeployError::new(
+                        format!(
+                            "nix build did not return a /nix/store path: {:?}",
+                            build_res.stdout
+                        ),
+                        1,
+                    ))
+                })?
+                .to_owned();
+            *deployed_target_path = Some(target_path.clone());
+            let _ = writeln!(out, "BUILT {target_path}");
+            let _ = out.flush();
+
+            run_microvm_gate(Some(&target_path), runner, out, err)?;
+            assert_fence_before_switch(claim_handle, renewer)?;
+
+            if !is_local {
+                let copy_cmd = build_nix_copy_cmd(ssh_dest, &target_path);
+                let copy_res = runner.run(&copy_cmd, None);
+                if !copy_res.stdout.is_empty() {
+                    let _ = out.write_all(copy_res.stdout.as_bytes());
+                    let _ = out.flush();
+                }
+                if !copy_res.stderr.is_empty() {
+                    let _ = err.write_all(copy_res.stderr.as_bytes());
+                    let _ = err.flush();
+                }
+                check_sig(trap)?;
+                if copy_res.code != 0 {
+                    return Err(ExecOutcome::DeployErr(DeployError::new(
+                        format!(
+                            "nix copy to {ssh_dest} failed (exit {})",
+                            copy_res.code
+                        ),
+                        copy_res.code,
+                    )));
+                }
+            }
+
+            let (pg, pf) = capture_prev_gen(runner, out, err)?;
+            let switch_res = run_ssh_script(
+                runner,
+                ssh_dest,
+                &build_switch_script(&target_path),
+                Some((out, err)),
+            );
+            check_sig(trap)?;
+
+            if switch_res.code == SWITCH_PARTIAL_FAILURE_EXIT_CODE {
+                let post_res =
+                    run_ssh_script(runner, ssh_dest, &build_post_switch_status_script(), None);
+                if !post_res.stderr.is_empty() {
+                    let _ = err.write_all(post_res.stderr.as_bytes());
+                    let _ = err.flush();
+                }
+                if post_res.code != 0 {
+                    return Err(rollback_and_err(
+                        &pg,
+                        &format!(
+                            "switch-to-configuration exited 4 and post-switch unit check failed (exit {})",
+                            post_res.code
+                        ),
+                        SWITCH_PARTIAL_FAILURE_EXIT_CODE,
+                        claim_handle.is_some(),
+                        runner,
+                        out,
+                        err,
+                    ));
+                }
+                let (active_gen, post_failed_systemd) =
+                    parse_gen_and_failed_units(&post_res.stdout, "POST_FAILED:");
+                let combined_switch = format!("{}\n{}", switch_res.stdout, switch_res.stderr);
+                let switch_warn_failed = parse_switch_warning_failed_units(&combined_switch);
+                let post_union: BTreeSet<String> = post_failed_systemd
+                    .into_iter()
+                    .chain(switch_warn_failed)
+                    .collect();
+                let post_failed: Vec<String> = post_union.into_iter().collect();
+                let eval_res =
+                    evaluate_switch_exit_4(Some(&target_path), &active_gen, &pf, &post_failed);
+                if eval_res.ok {
+                    let unchanged_label = if eval_res.unchanged_pre_failed.is_empty() {
+                        String::from("(none)")
+                    } else {
+                        eval_res.unchanged_pre_failed.join(", ")
+                    };
+                    let _ = writeln!(
+                        err,
+                        "WARNING: switch-to-configuration exited 4 on {host} with unchanged pre-existing failed unit(s) ({unchanged_label}); active generation switched to {active_gen}; continuing to smoke checks"
+                    );
+                    let _ = err.flush();
+                } else {
+                    let reason = eval_res.reason.as_deref().unwrap_or("unknown");
+                    return Err(rollback_and_err(
+                        &pg,
+                        &format!("switch-to-configuration exited 4 ({reason})"),
+                        SWITCH_PARTIAL_FAILURE_EXIT_CODE,
+                        claim_handle.is_some(),
+                        runner,
+                        out,
+                        err,
+                    ));
+                }
+            } else if switch_res.code != 0 {
+                return Err(rollback_and_err(
+                    &pg,
+                    &format!("switch-to-configuration failed (exit {})", switch_res.code),
+                    switch_res.code,
+                    claim_handle.is_some(),
+                    runner,
+                    out,
+                    err,
+                ));
+            }
+            (pg, pf)
+        };
+
+        let explicit_confirm_guard = args.confirm_guard || args.require_deploy_guard;
+        if !args.skip_smoke {
+            check_sig(trap)?;
+            let smoke_res = run_ssh_script(
+                runner,
+                ssh_dest,
+                &build_smoke_script(host, &pre_failed, !explicit_confirm_guard),
+                Some((out, err)),
+            );
+            check_sig(trap)?;
+            if smoke_res.code != 0 {
+                if claim_handle.is_some() && !args.no_pause {
+                    let _ = claims_client.report_status(
+                        host,
+                        None,
+                        Some(&prev_gen),
+                        false,
+                        false,
+                        Some(&format!("smoke failed (exit {}); rolled back", smoke_res.code)),
+                    );
+                }
+                let _ = writeln!(
+                    err,
+                    "SMOKE FAILED on {host} (exit {}); rolling back to {prev_gen}",
+                    smoke_res.code
+                );
+                let _ = err.flush();
+                let rb_res = run_ssh_script(
+                    runner,
+                    ssh_dest,
+                    &build_rollback_script(&prev_gen),
+                    Some((out, err)),
+                );
+                if rb_res.code != 0 {
+                    return Err(ExecOutcome::DeployErr(DeployError::new(
+                        format!(
+                            "smoke failed AND rollback to {prev_gen} failed on {host} (exit {})",
+                            rb_res.code
+                        ),
+                        rb_res.code,
+                    )));
+                }
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    format!("smoke failed on {host}; rolled back to {prev_gen}"),
+                    smoke_res.code,
+                )));
+            }
+        }
+
+        if args.fleet_canary || slo_url.is_some() {
+            check_sig(trap)?;
+            let slo_res = run_ssh_script(
+                runner,
+                ssh_dest,
+                &build_canary_slo_script(&pre_failed),
+                Some((out, err)),
+            );
+            if slo_res.code != 0 {
+                return Err(rollback_and_err(
+                    &prev_gen,
+                    &format!("canary SLO check failed (exit {})", slo_res.code),
+                    slo_res.code,
+                    claim_handle.is_some(),
+                    runner,
+                    out,
+                    err,
+                ));
+            }
+            if let Some(url) = slo_url
+                && let Err(slo_exc) = check_slo_url(url, Duration::from_secs(HTTP_TIMEOUT_SECS))
+            {
+                return Err(rollback_and_err(
+                    &prev_gen,
+                    &slo_exc.message,
+                    slo_exc.exit_code,
+                    claim_handle.is_some(),
+                    runner,
+                    out,
+                    err,
+                ));
+            }
+            let _ = writeln!(out, "SLO_PASSED {host}");
+            let _ = out.flush();
+        }
+
+        if explicit_confirm_guard {
+            check_sig(trap)?;
+            let confirm_res = run_ssh_script(
+                runner,
+                ssh_dest,
+                &build_deploy_guard_confirm_script(args.require_deploy_guard, true),
+                Some((out, err)),
+            );
+            if confirm_res.code != 0 {
+                return Err(ExecOutcome::DeployErr(DeployError::new(
+                    format!(
+                        "deploy-guard confirmation failed on {host} (exit {})",
+                        confirm_res.code
+                    ),
+                    confirm_res.code,
+                )));
+            }
+        }
+
+        let rev_res = runner.run(
+            &[
+                String::from("git"),
+                String::from("-C"),
+                args.repo.clone(),
+                String::from("rev-parse"),
+                String::from("HEAD"),
+            ],
+            None,
+        );
+        let observed_rev = (rev_res.code == 0 && !rev_res.stdout.trim().is_empty())
+            .then(|| rev_res.stdout.trim().to_owned());
+
+        if claim_handle.is_some() && !args.no_pause {
+            let status_update = (|| -> Result<(), DeployError> {
+                claims_client.report_status(
+                    host,
+                    observed_rev.as_deref(),
+                    deployed_target_path.as_deref(),
+                    !args.skip_smoke,
+                    true,
+                    None,
+                )?;
+                if *paused_by_deploy && claims_client.resume(host)? {
+                    *paused_by_deploy = false;
+                    let _ = writeln!(out, "RESUMED {host}");
+                    let _ = out.flush();
+                }
+                Ok(())
+            })();
+            if let Err(status_exc) = status_update {
+                let _ = writeln!(
+                    err,
+                    "WARNING: post-deploy fleet status/resume update failed: {status_exc}"
+                );
+                let _ = err.flush();
+            }
+        }
+
+        let latest_handle = renewer
+            .as_ref()
+            .map(ClaimRenewer::current_handle)
+            .or_else(|| claim_handle.clone());
+        let receipt = build_deploy_receipt(&DeployReceiptInput {
+            host,
+            git_commit: observed_rev.as_deref(),
+            prev_gen: &prev_gen,
+            target_gen: deployed_target_path.as_deref(),
+            claim_identity: latest_handle.as_ref().map(|h| h.identity.as_str()),
+            fence: latest_handle.as_ref().map(|h| h.fence),
+            smoke_passed: !args.skip_smoke,
+            slo_url,
+            now_utc_secs: None,
+        });
+        let receipt_path =
+            write_deploy_receipt(&args.receipt_dir, &receipt).map_err(ExecOutcome::DeployErr)?;
+        let _ = writeln!(out, "RECEIPT {receipt_path}");
+        let _ = out.flush();
+
+        Ok(())
+    })();
+
+    match run_result {
+        Ok(()) => ExecOutcome::Ok,
+        Err(outcome) => outcome,
+    }
+}
+
+/// Process entrypoint for the `onix-deploy` binary.
+#[must_use]
+pub fn main_entry() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut runner = DefaultRunner;
+    let stderr_tty = std::io::stderr().is_terminal();
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    let denv = DeployEnv {
+        local_hostname: local_hostname(),
+        install_signals: true,
+        stderr_is_tty: stderr_tty,
+        which_fn: &which_on_path,
+        renew_interval_seconds: None,
+        renew_retry_seconds: None,
+    };
+    let code = run_with_env(&args, &mut runner, &mut stdout, &mut stderr, &denv);
+    ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
+}
+
+
+#[cfg(test)]
+#[path = "deploy_tests.rs"]
+mod tests;

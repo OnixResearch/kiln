@@ -5543,6 +5543,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bounded-exec",
+ "fs2",
  "git2",
  "kiln-adapter-cairn",
  "kiln-adapter-egglog",
@@ -5557,7 +5558,9 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "toml 0.8.23",
  "ureq",
+ "url",
 ]
 
 [[package]]

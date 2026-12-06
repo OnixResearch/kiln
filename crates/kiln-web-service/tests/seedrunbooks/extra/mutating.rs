@@ -3,10 +3,10 @@ fn run_worker_asset_scripts(dir: &std::path::Path) -> super::super::TestResult {
     let scaffold_repo = dir.join("repos/kiln-license-ci-scaffold");
     let scaffold_target = dir.join("cargo-target/scaffold");
     let scaffold_script = rb_dir.join(
-        "packs/kiln-seed-runbooks/workflow-templates/license-ci-scaffold/assets/run-license-ci-scaffold.py",
+        "packs/kiln-seed-runbooks/workflow-templates/license-ci-scaffold/assets/run-license-ci-scaffold.nu",
     );
     let scaffold_out = super::super::hermetic_asset_script_command(
-        std::ffi::OsStr::new("python3"),
+        std::ffi::OsStr::new("nu"),
         &scaffold_script,
         &scaffold_repo,
         &scaffold_target,
@@ -29,9 +29,9 @@ fn run_worker_asset_scripts(dir: &std::path::Path) -> super::super::TestResult {
     let release_repo = dir.join("repos/kiln-release-cut");
     let release_target = dir.join("cargo-target/release");
     let release_script = rb_dir
-        .join("packs/kiln-seed-runbooks/workflow-templates/release-cut/assets/run-release-cut.py");
+        .join("packs/kiln-seed-runbooks/workflow-templates/release-cut/assets/run-release-cut.nu");
     let release_out = super::super::hermetic_asset_script_command(
-        std::ffi::OsStr::new("python3"),
+        std::ffi::OsStr::new("nu"),
         &release_script,
         &release_repo,
         &release_target,

@@ -55,7 +55,7 @@ pub enum Backend {
     },
     Namespaces {
         unshare: Executable,
-        python: Executable,
+        jq: Executable,
         mount: Executable,
         shell: Executable,
         runtime_roots: Vec<PathBuf>,
@@ -493,14 +493,14 @@ impl Config {
                 }
                 Backend::Namespaces {
                     unshare,
-                    python,
+                    jq,
                     mount,
                     shell,
                     runtime_roots,
                     network: _,
                 } => {
                     unshare.verify()?;
-                    python.verify()?;
+                    jq.verify()?;
                     mount.verify()?;
                     shell.verify()?;
                     if runtime_roots.is_empty()
@@ -2318,14 +2318,65 @@ fn run_step(
     let input = match backend {
         Backend::Namespaces {
             unshare,
-            python,
+            jq,
             mount,
             shell,
             runtime_roots,
             network: _,
         } => {
-            let shell = shell.verify()?;
-            let data = json!({"root":root.path(),"workspace":workspace,"mount":mount.verify()?,"runtime_roots":runtime_roots,"shell":shell,"run":step.run,"env":environment,"cwd":step.working_directory,"bash":matches!(step.shell,crate::pipelines::Shell::Bash)});
+            let unshare_path = unshare.verify()?;
+            let jq_path = jq.verify()?;
+            let mount_path = mount.verify()?;
+            let shell_path = shell.verify()?;
+            let env_path = config.env.verify()?;
+            let unshare_dir = unshare_path
+                .parent()
+                .ok_or("unshare executable has no parent directory")?;
+            let setpriv_path = {
+                let candidate = unshare_dir.join("setpriv");
+                if candidate.is_file() {
+                    candidate
+                } else {
+                    let mount_dir = mount_path
+                        .parent()
+                        .ok_or("mount executable has no parent directory")?;
+                    let fallback = mount_dir.join("setpriv");
+                    if !fallback.is_file() {
+                        return Err("setpriv executable unavailable in util-linux store dir".into());
+                    }
+                    fallback
+                }
+            };
+            let coreutils_dir = env_path
+                .parent()
+                .ok_or("env executable has no parent directory")?;
+            let chroot_path = coreutils_dir.join("chroot");
+            let mkdir_path = coreutils_dir.join("mkdir");
+            let ln_path = coreutils_dir.join("ln");
+            let env_exec_path = coreutils_dir.join("env");
+            if !chroot_path.is_file()
+                || !mkdir_path.is_file()
+                || !ln_path.is_file()
+                || !env_exec_path.is_file()
+            {
+                return Err("required coreutils executables unavailable in env store dir".into());
+            }
+            let data = json!({
+                "root": root.path(),
+                "workspace": workspace,
+                "mount": mount_path,
+                "setpriv": setpriv_path,
+                "chroot": chroot_path,
+                "mkdir": mkdir_path,
+                "ln": ln_path,
+                "env_bin": env_exec_path,
+                "runtime_roots": runtime_roots,
+                "shell": shell_path,
+                "run": step.run,
+                "env": environment,
+                "cwd": step.working_directory,
+                "bash": matches!(step.shell, crate::pipelines::Shell::Bash),
+            });
             let payload = serde_json::to_vec(&data).map_err(|e| e.to_string())?;
             if payload.len() > 1_048_576 {
                 return Err("namespace request exceeds protocol bound".into());
@@ -2333,7 +2384,7 @@ fn run_step(
             let payload_path = root.path().join("namespace-request.json");
             std::fs::write(&payload_path, payload).map_err(|e| e.to_string())?;
             service.extend([
-                unshare.verify()?.into_os_string(),
+                unshare_path.into_os_string(),
                 "--user".into(),
                 "--map-root-user".into(),
                 "--mount".into(),
@@ -2343,11 +2394,12 @@ fn run_step(
                 "--net".into(),
                 "--ipc".into(),
                 "--uts".into(),
-                python.verify()?.into_os_string(),
-                "-I".into(),
-                "-S".into(),
+                shell_path.into_os_string(),
+                "-e".into(),
                 "-c".into(),
                 NAMESPACE_INIT.into(),
+                "kiln-namespace-init".into(),
+                jq_path.into_os_string(),
                 payload_path.into_os_string(),
             ]);
             Input::Null
@@ -2493,71 +2545,187 @@ fn run_step(
     }
 }
 
-/// Embedded trusted namespace bootstrap. It executes before chroot, mounts only
-/// reviewed runtime roots and customer source, clears all env, then drops every
-/// capability before exec. The isolated PID-namespace init dies with its parent.
+/// Embedded trusted namespace bootstrap (pure POSIX sh). It executes before
+/// chroot, mounts only reviewed read-only runtime roots and customer source,
+/// validates cwd containment, clears all env, then sets no_new_privs and drops
+/// every capability via setpriv before exec. The isolated PID-namespace init
+/// dies with its parent.
 const NAMESPACE_INIT: &str = r#"
-import os,sys,json,subprocess,ctypes
-p=json.load(open(sys.argv[1])); root=p['root']; mount=p['mount']
-def m(*args): subprocess.run([mount,*args],check=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL)
-m('--make-rprivate','/')
-m('-t','tmpfs','-o','mode=0700,size=32m','tmpfs',root)
-for source in p['runtime_roots']:
- target=root+source; os.makedirs(target,exist_ok=True);m('--rbind',source,target);m('-o','remount,bind,ro',target)
-for target in ['/work','/proc','/dev','/tmp','/bin']:os.makedirs(root+target,exist_ok=True)
-m('--bind',p['workspace'],root+'/work')
-m('-t','proc','-o','nosuid,nodev,noexec','proc',root+'/proc')
-for name in ['null','zero','random','urandom']:
- open(root+'/dev/'+name,'w').close();m('--bind','/dev/'+name,root+'/dev/'+name)
-if not os.path.lexists(root+'/bin/sh'):os.symlink(p['shell'],root+'/bin/sh')
-libc=ctypes.CDLL(None,use_errno=True)
-if libc.prctl(38,1,0,0,0)!=0:raise OSError('no_new_privs failed')
-for cap in range(41):libc.prctl(24,cap,0,0,0)
-class Header(ctypes.Structure):_fields_=[('version',ctypes.c_uint32),('pid',ctypes.c_int)]
-class Caps(ctypes.Structure):_fields_=[('effective',ctypes.c_uint32),('permitted',ctypes.c_uint32),('inheritable',ctypes.c_uint32)]
-os.chroot(root)
-cwd=os.path.normpath('/work/'+p['cwd']);
-if cwd!='/work' and not cwd.startswith('/work/'):raise ValueError('working directory escapes source')
-os.chdir(cwd)
-header=Header(0x20080522,0);caps=(Caps*2)()
-if libc.capset(ctypes.byref(header),ctypes.byref(caps))!=0:raise OSError('capability drop failed')
-args=[p['shell']]+(['--noprofile','--norc','-e','-o','pipefail'] if p['bash'] else ['-e'])+['-c',p['run']]
-env={'PATH':os.path.dirname(p['shell'])+':/bin','HOME':'/tmp','TMPDIR':'/tmp','LANG':'C.UTF-8'}
-env.update(p['env']);os.execve(p['shell'],args,env)
+set -eu
+jq="$1"
+payload="$2"
+root=$("$jq" -r '.root' "$payload")
+workspace=$("$jq" -r '.workspace' "$payload")
+mount=$("$jq" -r '.mount' "$payload")
+setpriv=$("$jq" -r '.setpriv' "$payload")
+chroot=$("$jq" -r '.chroot' "$payload")
+mkdir=$("$jq" -r '.mkdir' "$payload")
+ln=$("$jq" -r '.ln' "$payload")
+env_bin=$("$jq" -r '.env_bin' "$payload")
+shell=$("$jq" -r '.shell' "$payload")
+cwd=$("$jq" -r '.cwd' "$payload")
+bash_mode=$("$jq" -r 'if .bash then "1" else "0" end' "$payload")
+run_raw=$("$jq" -j '.run + "x"' "$payload")
+run=${run_raw%x}
+roots_raw=$("$jq" -r '.runtime_roots[]' "$payload")
+env_args=$("$jq" -r '[.env | to_entries[] | if (.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) then @sh "\(.key)=\(.value)" else error("invalid env key") end] | join(" ")' "$payload")
+case "$cwd" in
+  /*|..|../*|*/..|*/../*)
+    printf 'working directory escapes source\n' >&2
+    exit 1
+    ;;
+esac
+"$mount" --make-rprivate / </dev/null >/dev/null
+"$mount" -t tmpfs -o mode=0700,size=32m tmpfs "$root" </dev/null >/dev/null
+IFS='
+'
+for source in $roots_raw; do
+  [ -n "$source" ] || continue
+  target="$root$source"
+  "$mkdir" -p "$target"
+  "$mount" --rbind "$source" "$target" </dev/null >/dev/null
+  "$mount" -o remount,bind,ro "$target" </dev/null >/dev/null
+done
+unset IFS
+"$mkdir" -p "$root/work" "$root/proc" "$root/dev" "$root/tmp" "$root/bin"
+"$mount" --bind "$workspace" "$root/work" </dev/null >/dev/null
+"$mount" -t proc -o nosuid,nodev,noexec proc "$root/proc" </dev/null >/dev/null
+for name in null zero random urandom; do
+  : > "$root/dev/$name"
+  "$mount" --bind "/dev/$name" "$root/dev/$name" </dev/null >/dev/null
+done
+if [ ! -e "$root/bin/sh" ] && [ ! -L "$root/bin/sh" ]; then
+  "$ln" -s "$shell" "$root/bin/sh"
+fi
+inner='set -eu
+cwd="$1"; setpriv="$2"; env_bin="$3"; shell="$4"; bash_mode="$5"; run="$6"; env_args="$7"
+if [ -n "$cwd" ] && [ "$cwd" != "." ]; then
+  cd -- "/work/$cwd"
+else
+  cd -- /work
+fi
+real_pwd=$(pwd -P)
+case "$real_pwd" in
+  /work|/work/*) ;;
+  *) printf "working directory escapes source\n" >&2; exit 1 ;;
+esac
+shell_dir=${shell%/*}
+set -- "$env_bin" -i "PATH=${shell_dir}:/bin" "HOME=/tmp" "TMPDIR=/tmp" "LANG=C.UTF-8"
+if [ -n "$env_args" ]; then
+  eval "set -- \"\$@\" $env_args"
+fi
+if [ "$bash_mode" = "1" ]; then
+  set -- "$@" "$shell" --noprofile --norc -e -o pipefail -c "$run"
+else
+  set -- "$@" "$shell" -e -c "$run"
+fi
+exec "$setpriv" --no-new-privs --bounding-set -all --inh-caps -all --ambient-caps -all -- "$@"'
+exec "$chroot" "$root" "$shell" -e -c "$inner" kiln-namespace-inner "$cwd" "$setpriv" "$env_bin" "$shell" "$bash_mode" "$run" "$env_args"
 "#;
 
-/// Reference guest /init payload for an operator-built initramfs. Requires
-/// Python 3 as /bin/python3, mount, stty and poweroff in that image, plus kernel
+/// Reference guest /init payload for an operator-built initramfs (pure POSIX sh).
+/// Requires POSIX /bin/sh, /bin/jq, /bin/mount, /bin/mkdir, /bin/stty, /bin/head,
+/// /bin/wc, /bin/rm, /bin/env, and /bin/poweroff in that image, plus kernel
 /// virtio-9p/virtio-pci/serial/fw_cfg-sysfs support. Customer workspace uses 9p
 /// mapped-xattr so successful writes persist across steps; no other host path
 /// enters the guest. Optional raw filesystem root image is mounted read-only
 /// at /runtime. The image is separately hash admitted.
 /// Guest logs/results are observations, never trusted billing/cleanup evidence.
-pub const QEMU_GUEST_INIT: &str = r#"#!/bin/python3
-import os,sys,json,subprocess,shutil
-os.makedirs('/proc',exist_ok=True);os.makedirs('/sys',exist_ok=True);os.makedirs('/dev',exist_ok=True);os.makedirs('/work',exist_ok=True);os.makedirs('/runtime',exist_ok=True);os.makedirs('/tmp',exist_ok=True)
-subprocess.run(['/bin/mount','-t','proc','proc','/proc'],check=True)
-subprocess.run(['/bin/mount','-t','devtmpfs','devtmpfs','/dev'],check=True)
-serial=os.open('/dev/ttyS0',os.O_RDWR)
-for fd in [0,1,2]:os.dup2(serial,fd)
-subprocess.run(['/bin/stty','-F','/dev/ttyS0','raw','-echo'],check=True)
-subprocess.run(['/bin/mount','-t','sysfs','sysfs','/sys'],check=True)
-subprocess.run(['/bin/mount','-t','9p','-o','trans=virtio,version=9p2000.L','kilnsource','/work'],check=True)
-if os.path.exists('/dev/vda'):subprocess.run(['/bin/mount','-o','ro','/dev/vda','/runtime'],check=True)
-with open('/sys/firmware/qemu_fw_cfg/by_name/opt/kiln/request/raw','rb') as request:line=request.read(1048577)
-try:
- if len(line)>1048576:raise ValueError('oversized request')
- p=json.loads(line)
- if p['schema']!='kiln.hosted.guest.v1':raise ValueError('protocol mismatch')
- cwd=os.path.normpath('/work/'+p['cwd'])
- if cwd!='/work' and not cwd.startswith('/work/'):raise ValueError('cwd escapes source')
- args=[p['shell']]+(['--noprofile','--norc','-e','-o','pipefail'] if p['bash'] else ['-e'])+['-c',p['run']]
- result=subprocess.run(args,cwd=cwd,env=dict({'PATH':'/bin:/usr/bin','HOME':'/tmp','TMPDIR':'/tmp'},**p['env']))
- code=result.returncode
-except Exception as error:
- print('guest admission failed: '+str(error),flush=True);code=125
-print('\nKILN_RESULT:'+json.dumps({'schema':'kiln.hosted.guest.v1','exit_code':code}),flush=True)
-subprocess.run(['/bin/poweroff','-f'])
+pub const QEMU_GUEST_INIT: &str = r#"#!/bin/sh
+set -eu
+/bin/mkdir -p /proc /sys /dev /work /runtime /tmp
+/bin/mount -t proc proc /proc
+/bin/mount -t devtmpfs devtmpfs /dev
+exec </dev/ttyS0 >/dev/ttyS0 2>&1
+/bin/stty -F /dev/ttyS0 raw -echo
+/bin/mount -t sysfs sysfs /sys
+/bin/mount -t 9p -o trans=virtio,version=9p2000.L kilnsource /work
+if [ -e /dev/vda ]; then
+  /bin/mount -o ro /dev/vda /runtime
+fi
+code=125
+req_tmp=/tmp/.kiln-guest-request.json
+run_guest_step() {
+  /bin/head -c 1048577 /sys/firmware/qemu_fw_cfg/by_name/opt/kiln/request/raw > "$req_tmp"
+  req_bytes=$(/bin/wc -c < "$req_tmp")
+  if [ "$req_bytes" -gt 1048576 ]; then
+    /bin/rm -f "$req_tmp"
+    printf 'guest admission failed: oversized request\n'
+    return 125
+  fi
+  schema=$(/bin/jq -r '.schema // empty' "$req_tmp") || {
+    /bin/rm -f "$req_tmp"
+    printf 'guest admission failed: invalid request json\n'
+    return 125
+  }
+  if [ "$schema" != "kiln.hosted.guest.v1" ]; then
+    /bin/rm -f "$req_tmp"
+    printf 'guest admission failed: protocol mismatch\n'
+    return 125
+  fi
+  cwd=$(/bin/jq -r '.cwd // ""' "$req_tmp") || {
+    /bin/rm -f "$req_tmp"
+    printf 'guest admission failed: missing cwd\n'
+    return 125
+  }
+  case "$cwd" in
+    /*|..|../*|*/..|*/../*)
+      /bin/rm -f "$req_tmp"
+      printf 'guest admission failed: cwd escapes source\n'
+      return 125
+      ;;
+  esac
+  shell=$(/bin/jq -r '.shell' "$req_tmp") || {
+    /bin/rm -f "$req_tmp"
+    printf 'guest admission failed: missing shell\n'
+    return 125
+  }
+  bash_mode=$(/bin/jq -r 'if .bash then "1" else "0" end' "$req_tmp") || {
+    /bin/rm -f "$req_tmp"
+    printf 'guest admission failed: invalid bash flag\n'
+    return 125
+  }
+  run_raw=$(/bin/jq -j '.run + "x"' "$req_tmp") || {
+    /bin/rm -f "$req_tmp"
+    printf 'guest admission failed: missing run\n'
+    return 125
+  }
+  run=${run_raw%x}
+  env_args=$(/bin/jq -r '[(.env // {}) | to_entries[] | if (.key | test("^[A-Za-z_][A-Za-z0-9_]*$")) then @sh "\(.key)=\(.value)" else error("invalid env key") end] | join(" ")' "$req_tmp") || {
+    /bin/rm -f "$req_tmp"
+    printf 'guest admission failed: invalid env\n'
+    return 125
+  }
+  /bin/rm -f "$req_tmp"
+  (
+    if [ -n "$cwd" ] && [ "$cwd" != "." ]; then
+      cd -- "/work/$cwd" || { printf 'guest admission failed: invalid cwd\n'; exit 125; }
+    else
+      cd -- /work || { printf 'guest admission failed: missing /work\n'; exit 125; }
+    fi
+    real_pwd=$(pwd -P)
+    case "$real_pwd" in
+      /work|/work/*) ;;
+      *) printf 'guest admission failed: cwd escapes source\n'; exit 125 ;;
+    esac
+    set -- /bin/env -i PATH=/bin:/usr/bin HOME=/tmp TMPDIR=/tmp
+    if [ -n "$env_args" ]; then
+      eval "set -- \"\$@\" $env_args"
+    fi
+    if [ "$bash_mode" = "1" ]; then
+      set -- "$@" "$shell" --noprofile --norc -e -o pipefail -c "$run"
+    else
+      set -- "$@" "$shell" -e -c "$run"
+    fi
+    exec "$@"
+  )
+}
+set +e
+run_guest_step
+code=$?
+set -e
+printf '\nKILN_RESULT:{"schema":"kiln.hosted.guest.v1","exit_code":%s}\n' "$code"
+/bin/poweroff -f
 "#;
 
 pub fn handle(
@@ -2690,7 +2858,7 @@ mod tests {
         };
         let backend = Backend::Namespaces {
             unshare: e.clone(),
-            python: e.clone(),
+            jq: e.clone(),
             mount: e.clone(),
             shell: e,
             runtime_roots: vec!["/nix/store".into()],
@@ -3028,7 +3196,7 @@ mod tests {
         };
         let namespaces = Backend::Namespaces {
             unshare: e.clone(),
-            python: e.clone(),
+            jq: e.clone(),
             mount: e.clone(),
             shell: e,
             runtime_roots: vec!["/nix/store".into()],

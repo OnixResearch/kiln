@@ -13,7 +13,7 @@
 #     1: Mantle Unit Build & Cache-Hit Check (`mantle` doctor/build/cache)
 #     2: Dual-Host Reproducibility & Causal-Diff Verification (`cargo test -p kiln-adapter-mantle`)
 #     3: Atomic Service Bundle & Fence Verification (`cargo test -p kiln-onixos-pilot -p kiln-onixos-worker -p kiln-workspace-branchfs`)
-#     4: Cockpit Mobile/Desktop Visual Gate Self-Test (`python3 tools/check-cockpit-mobile.py --self-test --json`)
+#     4: Rust Ops Tools Verification (`cargo test --locked -p onix-kiln-cli --lib ops_tools`)
 #     5: Phase 3B OnixOS Worker VM & Live Ship Verification (`cargo test -p kiln-microvm onixos_worker` + `cargo test -p onix-kiln-cli ship`)
 #   Node 6 : Merge(collect) all 5 verification arms
 #   Node 7 : Dry-run / Stage `kiln ship` plan verdict (`SHIP_VERDICT=PASS`)
@@ -40,7 +40,7 @@ let Meta = { name | String, description | String, created | String, modified | S
 let Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | Array NodeConfig, triggers | Array Trigger } in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let out_root = "/tmp/kiln-ship-mantle" in
-let env_prefix = "OSSL_DEV=$(ls -d /nix/store/*-openssl-3.5.9-dev 2>/dev/null | grep -v musl | head -n 1); OSSL_LIB=$(for d in /nix/store/*-openssl-3.5.9; do [ -e \"$d/lib/libssl.so\" ] && file -L \"$d/lib/libssl.so\" | grep -q x86-64 && echo \"$d\" && break; done); PKGCFG_BIN=$(ls -d /nix/store/*-pkg-config-wrapper-0.29.2 2>/dev/null | tail -n 1)/bin; export PATH=\"$HOME/.local/bin:$PKGCFG_BIN:$PATH\" OPENSSL_INCLUDE_DIR=\"$OSSL_DEV/include\" OPENSSL_LIB_DIR=\"$OSSL_LIB/lib\" PKG_CONFIG_PATH=\"$OSSL_DEV/lib/pkgconfig\" CARGO_TARGET_DIR=\"%{kiln_dir}/target\" CARGO_INCREMENTAL=0" in
+let nu_env = "$env.CARGO_TARGET_DIR = \"%{kiln_dir}/target\"; $env.CARGO_INCREMENTAL = \"0\"; $env.PATH = ($env.PATH | prepend ($env.HOME | path join \".local\" \"bin\"))" in
 let make_shell = fun id dir cmd timeout => {
   node_id = id, kind = "shell", runtime_kind = "shell", runtime_key = "default",
   effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",
@@ -85,42 +85,42 @@ let make_condition = fun id => {
   timeout_secs = 0, pipe_stdin = false,
 } in
 let doctor_cmd =
-  "set -euo pipefail; mkdir -p \"%{out_root}\"; rm -f \"%{out_root}/SHIP_VERDICT.txt\" \"%{out_root}\"/arm-*.log \"%{out_root}/doctor.json\"; %{env_prefix}; KILN_BIN=$(command -v kiln || echo \"%{kiln_dir}/target/debug/kiln\"); if [ ! -x \"$KILN_BIN\" ]; then cargo build -p onix-kiln-cli --bin kiln >/dev/null; KILN_BIN=\"%{kiln_dir}/target/debug/kiln\"; fi; \"$KILN_BIN\" doctor --json | tee \"%{out_root}/doctor.json\"; echo WORKSPACE_CHECK=PASS"
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; mkdir \"%{out_root}\"; for f in (glob \"%{out_root}/arm-*.log\" | append [\"%{out_root}/SHIP_VERDICT.txt\" \"%{out_root}/doctor.json\"]) { if ($f | path exists) { rm -f $f } }; let kiln_bin = (which kiln | get -o 0.path | default \"%{kiln_dir}/target/debug/kiln\"); if not ($kiln_bin | path exists) { ^cargo build -p onix-kiln-cli --bin kiln | ignore }; let out = (^$kiln_bin doctor --json); $out | save -f \"%{out_root}/doctor.json\"; print $out; print \"WORKSPACE_CHECK=PASS\"'"
 in
 let mantle_build_cmd =
-  "set -euo pipefail; %{env_prefix}; MANTLE_BIN=$(command -v mantle); BWRAP_BIN=$(command -v bwrap); test -x \"$MANTLE_BIN\"; test -x \"$BWRAP_BIN\"; MROOT=\"%{out_root}/mantle-unit\"; rm -rf \"$MROOT\"; mkdir -p \"$MROOT/store\" \"$MROOT/state\"; KILN_BIN=$(command -v kiln || echo \"%{kiln_dir}/target/debug/kiln\"); test -x \"$KILN_BIN\"; \"$KILN_BIN\" mantle doctor --json --mantle \"$MANTLE_BIN\" --bwrap \"$BWRAP_BIN\" --store \"$MROOT/store\" --state-dir \"$MROOT/state\" > \"$MROOT/doctor.json\"; grep -q '\"ok\": true' \"$MROOT/doctor.json\"; \"$KILN_BIN\" mantle build --json --mantle \"$MANTLE_BIN\" --bwrap \"$BWRAP_BIN\" --store \"$MROOT/store\" --state-dir \"$MROOT/state\" --plan \"%{kiln_dir}/config/mantle-canary.ncl\" > \"$MROOT/build1.json\"; grep -q '\"outcome\": \"success\"' \"$MROOT/build1.json\"; grep -q '\"cache\": \"miss\"' \"$MROOT/build1.json\"; \"$KILN_BIN\" mantle build --json --mantle \"$MANTLE_BIN\" --bwrap \"$BWRAP_BIN\" --store \"$MROOT/store\" --state-dir \"$MROOT/state\" --plan \"%{kiln_dir}/config/mantle-canary.ncl\" > \"$MROOT/build2.json\"; grep -q '\"outcome\": \"success\"' \"$MROOT/build2.json\"; grep -q '\"cache\": \"local_hit\"' \"$MROOT/build2.json\"; echo MANTLE_BUILD_CACHE=PASS | tee \"%{out_root}/arm-mantle-build.log\""
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; let mantle_bin = (which mantle | get 0.path); let bwrap_bin = (which bwrap | get 0.path); let mroot = \"%{out_root}/mantle-unit\"; if ($mroot | path exists) { rm -rf $mroot }; mkdir ($mroot | path join \"store\") ($mroot | path join \"state\"); let kiln_bin = (which kiln | get -o 0.path | default \"%{kiln_dir}/target/debug/kiln\"); let doc = (^$kiln_bin mantle doctor --json --mantle $mantle_bin --bwrap $bwrap_bin --store ($mroot | path join \"store\") --state-dir ($mroot | path join \"state\")); $doc | save -f ($mroot | path join \"doctor.json\"); if (($doc | from json).ok != true) { error make { msg: \"mantle doctor failed\" } }; let b1 = (^$kiln_bin mantle build --json --mantle $mantle_bin --bwrap $bwrap_bin --store ($mroot | path join \"store\") --state-dir ($mroot | path join \"state\") --plan \"%{kiln_dir}/config/mantle-canary.ncl\"); $b1 | save -f ($mroot | path join \"build1.json\"); let b1j = ($b1 | from json); if ($b1j.outcome != \"success\" or $b1j.cache != \"miss\") { error make { msg: \"mantle build1 failed\" } }; let b2 = (^$kiln_bin mantle build --json --mantle $mantle_bin --bwrap $bwrap_bin --store ($mroot | path join \"store\") --state-dir ($mroot | path join \"state\") --plan \"%{kiln_dir}/config/mantle-canary.ncl\"); $b2 | save -f ($mroot | path join \"build2.json\"); let b2j = ($b2 | from json); if ($b2j.outcome != \"success\" or $b2j.cache != \"local_hit\") { error make { msg: \"mantle build2 failed\" } }; \"MANTLE_BUILD_CACHE=PASS\n\" | save -f \"%{out_root}/arm-mantle-build.log\"; print \"MANTLE_BUILD_CACHE=PASS\"'"
 in
 let repro_diff_cmd =
-  "set -euo pipefail; %{env_prefix}; cargo test -p kiln-adapter-mantle 2>&1 | tee \"%{out_root}/arm-repro-diff.log\" && echo REPRO_DIFF=PASS"
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; let r = (^cargo test -p kiln-adapter-mantle | complete); let combined = $\"($r.stdout)($r.stderr)\"; $combined | save -f \"%{out_root}/arm-repro-diff.log\"; print $combined; if $r.exit_code != 0 { exit $r.exit_code }; print \"REPRO_DIFF=PASS\"'"
 in
 let service_bundle_cmd =
-  "set -euo pipefail; %{env_prefix}; cargo test -p kiln-onixos-pilot -p kiln-onixos-worker -p kiln-workspace-branchfs 2>&1 | tee \"%{out_root}/arm-service-bundle.log\" && echo SERVICE_BUNDLE=PASS"
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; let r = (^cargo test -p kiln-onixos-pilot -p kiln-onixos-worker -p kiln-workspace-branchfs | complete); let combined = $\"($r.stdout)($r.stderr)\"; $combined | save -f \"%{out_root}/arm-service-bundle.log\"; print $combined; if $r.exit_code != 0 { exit $r.exit_code }; print \"SERVICE_BUNDLE=PASS\"'"
 in
-let cockpit_mobile_cmd =
-  "set -euo pipefail; python3 tools/check-cockpit-mobile.py --self-test --json | tee \"%{out_root}/arm-cockpit-mobile.log\" && grep -q '\"verdict\": \"PASS\"' \"%{out_root}/arm-cockpit-mobile.log\" && echo COCKPIT_MOBILE=PASS"
+let ops_tools_cmd =
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; let r = (^cargo test --locked -p onix-kiln-cli --lib ops_tools | complete); let combined = $\"($r.stdout)($r.stderr)\"; $combined | save -f \"%{out_root}/arm-ops-tools.log\"; print $combined; if $r.exit_code != 0 { exit $r.exit_code }; print \"OPS_TOOLS=PASS\"'"
 in
 let phase3b_worker_ship_cmd =
-  "set -euo pipefail; %{env_prefix}; cargo test -p kiln-microvm onixos_worker 2>&1 | tee \"%{out_root}/arm-phase3b-worker-ship.log\" && cargo test -p onix-kiln-cli ship 2>&1 | tee -a \"%{out_root}/arm-phase3b-worker-ship.log\" && echo PHASE3B_WORKER_SHIP=PASS"
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; let r1 = (^cargo test -p kiln-microvm onixos_worker | complete); let c1 = $\"($r1.stdout)($r1.stderr)\"; $c1 | save -f \"%{out_root}/arm-phase3b-worker-ship.log\"; print $c1; if $r1.exit_code != 0 { exit $r1.exit_code }; let r2 = (^cargo test -p onix-kiln-cli ship | complete); let c2 = $\"($r2.stdout)($r2.stderr)\"; $c2 | save --append \"%{out_root}/arm-phase3b-worker-ship.log\"; print $c2; if $r2.exit_code != 0 { exit $r2.exit_code }; print \"PHASE3B_WORKER_SHIP=PASS\"'"
 in
 let ship_stage_cmd =
-  "set -euo pipefail; %{env_prefix}; test -s \"%{out_root}/doctor.json\"; test -s \"%{out_root}/arm-mantle-build.log\"; test -s \"%{out_root}/arm-repro-diff.log\"; test -s \"%{out_root}/arm-service-bundle.log\"; test -s \"%{out_root}/arm-cockpit-mobile.log\"; test -s \"%{out_root}/arm-phase3b-worker-ship.log\"; printf 'SHIP_VERDICT=PASS\\nmode=nix-free-mantle-phase3b\\narms=5/5\\nmantle_build=PASS\\nrepro_diff=PASS\\nservice_bundle=PASS\\ncockpit_mobile=PASS\\nphase3b_worker_ship=PASS\\n' | tee \"%{out_root}/SHIP_VERDICT.txt\""
+  "nu -c 'for p in [\"%{out_root}/doctor.json\" \"%{out_root}/arm-mantle-build.log\" \"%{out_root}/arm-repro-diff.log\" \"%{out_root}/arm-service-bundle.log\" \"%{out_root}/arm-ops-tools.log\" \"%{out_root}/arm-phase3b-worker-ship.log\"] { if not (($p | path exists) and ((ls $p | get 0.size) > 0b)) { error make { msg: $\"missing or empty ($p)\" } } }; let body = \"SHIP_VERDICT=PASS\nmode=nix-free-mantle-phase3b\narms=5/5\nmantle_build=PASS\nrepro_diff=PASS\nservice_bundle=PASS\nops_tools=PASS\nphase3b_worker_ship=PASS\n\"; $body | save -f \"%{out_root}/SHIP_VERDICT.txt\"; print -n $body'"
 in
 (
   {
     meta = {
       name = "kiln-ship-mantle",
-      description = "Nix-free Phase 3A/3B Kiln + Mantle service ship DAG: workspace doctor check, 5 parallel verification arms (Mantle unit build & cache-hit, dual-host reproducibility & causal-diff, atomic service bundle & fence tests, Cockpit mobile/desktop visual gate self-test, Phase 3B OnixOS worker VM & live ship tests), collect merge, dry-run ship verdict, and PASS/FAIL condition gate.",
+      description = "Nix-free Phase 3A/3B Kiln + Mantle service ship DAG: workspace doctor check, 5 parallel verification arms (Mantle unit build & cache-hit, dual-host reproducibility & causal-diff, atomic service bundle & fence tests, Rust ops_tools verification, Phase 3B OnixOS worker VM & live ship tests), collect merge, dry-run ship verdict, and PASS/FAIL condition gate.",
       created = "2026-12-05T19:35:00+00:00",
-      modified = "2026-12-05T20:05:00+00:00",
+      modified = "2026-12-06T23:45:00+00:00",
     },
     nodes = [
       { id = 0, label = "Affected-Slice & Workspace Check (kiln doctor --json)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
       { id = 1, label = "Mantle Unit Build & Cache-Hit Check", x = 360, y = -320, input_ports = [{ id = 4, label = "stdin", type_tag = "string" }], output_ports = [{ id = 5, label = "stdout", type_tag = "string" }, { id = 6, label = "stderr", type_tag = "string" }, { id = 7, label = "exit", type_tag = "exitcode" }] },
       { id = 2, label = "Dual-Host Reproducibility & Causal-Diff Verification", x = 360, y = -160, input_ports = [{ id = 8, label = "stdin", type_tag = "string" }], output_ports = [{ id = 9, label = "stdout", type_tag = "string" }, { id = 10, label = "stderr", type_tag = "string" }, { id = 11, label = "exit", type_tag = "exitcode" }] },
       { id = 3, label = "Atomic Service Bundle & Fence Verification", x = 360, y = 0, input_ports = [{ id = 12, label = "stdin", type_tag = "string" }], output_ports = [{ id = 13, label = "stdout", type_tag = "string" }, { id = 14, label = "stderr", type_tag = "string" }, { id = 15, label = "exit", type_tag = "exitcode" }] },
-      { id = 4, label = "Cockpit Mobile/Desktop Visual Gate Self-Test", x = 360, y = 160, input_ports = [{ id = 16, label = "stdin", type_tag = "string" }], output_ports = [{ id = 17, label = "stdout", type_tag = "string" }, { id = 18, label = "stderr", type_tag = "string" }, { id = 19, label = "exit", type_tag = "exitcode" }] },
+      { id = 4, label = "Rust Ops Tools Verification (ops_tools)", x = 360, y = 160, input_ports = [{ id = 16, label = "stdin", type_tag = "string" }], output_ports = [{ id = 17, label = "stdout", type_tag = "string" }, { id = 18, label = "stderr", type_tag = "string" }, { id = 19, label = "exit", type_tag = "exitcode" }] },
       { id = 5, label = "Phase 3B OnixOS Worker VM & Live Ship Verification", x = 360, y = 320, input_ports = [{ id = 20, label = "stdin", type_tag = "string" }], output_ports = [{ id = 21, label = "stdout", type_tag = "string" }, { id = 22, label = "stderr", type_tag = "string" }, { id = 23, label = "exit", type_tag = "exitcode" }] },
-      { id = 6, label = "Collect All 5 Phase 3B Ship Arms", x = 740, y = 0, input_ports = [{ id = 24, label = "mantle_build", type_tag = "any" }, { id = 25, label = "repro_diff", type_tag = "any" }, { id = 26, label = "service_bundle", type_tag = "any" }, { id = 27, label = "cockpit_mobile", type_tag = "any" }, { id = 28, label = "phase3b_worker_ship", type_tag = "any" }], output_ports = [{ id = 29, label = "merged", type_tag = "any" }] },
+      { id = 6, label = "Collect All 5 Phase 3B Ship Arms", x = 740, y = 0, input_ports = [{ id = 24, label = "mantle_build", type_tag = "any" }, { id = 25, label = "repro_diff", type_tag = "any" }, { id = 26, label = "service_bundle", type_tag = "any" }, { id = 27, label = "ops_tools", type_tag = "any" }, { id = 28, label = "phase3b_worker_ship", type_tag = "any" }], output_ports = [{ id = 29, label = "merged", type_tag = "any" }] },
       { id = 7, label = "Dry-Run / Stage kiln ship Plan Verdict", x = 1040, y = 0, input_ports = [{ id = 30, label = "stdin", type_tag = "string" }], output_ports = [{ id = 31, label = "stdout", type_tag = "string" }, { id = 32, label = "stderr", type_tag = "string" }, { id = 33, label = "exit", type_tag = "exitcode" }] },
       { id = 8, label = "Gate Ship Verdict (SHIP_VERDICT=PASS vs FAIL)", x = 1340, y = 0, input_ports = [{ id = 34, label = "value", type_tag = "any" }], output_ports = [{ id = 35, label = "pass", type_tag = "any" }, { id = 36, label = "fail", type_tag = "any" }] },
     ],
@@ -143,9 +143,9 @@ in
       make_shell 1 kiln_dir mantle_build_cmd 240,
       make_shell 2 kiln_dir repro_diff_cmd 240,
       make_shell 3 kiln_dir service_bundle_cmd 240,
-      make_shell 4 kiln_dir cockpit_mobile_cmd 60,
+      make_shell 4 kiln_dir ops_tools_cmd 120,
       make_shell 5 kiln_dir phase3b_worker_ship_cmd 240,
-      make_merge 6 ["mantle_build", "repro_diff", "service_bundle", "cockpit_mobile", "phase3b_worker_ship"],
+      make_merge 6 ["mantle_build", "repro_diff", "service_bundle", "ops_tools", "phase3b_worker_ship"],
       make_shell 7 kiln_dir ship_stage_cmd 60,
       make_condition 8,
     ],

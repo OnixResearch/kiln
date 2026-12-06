@@ -12,9 +12,38 @@ publish = false
 name = "kiln"
 path = "src/main.rs"
 
+[[bin]]
+name = "kiln-gc-score"
+path = "src/bin/kiln-gc-score.rs"
+
+[[bin]]
+name = "kiln-decision-log"
+path = "src/bin/kiln-decision-log.rs"
+
+[[bin]]
+name = "kiln-underclass-review"
+path = "src/bin/kiln-underclass-review.rs"
+
+[[bin]]
+name = "kiln-wf"
+path = "src/bin/kiln-wf.rs"
+
+[[bin]]
+name = "onix-worktree-gc"
+path = "src/bin/onix-worktree-gc.rs"
+
+[[bin]]
+name = "onix-deploy"
+path = "src/bin/onix-deploy.rs"
+
+[[bin]]
+name = "kiln-hot-ship"
+path = "src/bin/kiln-hot-ship.rs"
+
 [dependencies]
 blake3.workspace = true
 bounded-exec.workspace = true
+fs2.workspace = true
 kiln-adapter-mantle.workspace = true
 kiln-codec.workspace = true
 kiln-core.workspace = true
@@ -29,7 +58,9 @@ git2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 signal-hook = "0.3.18"
+toml.workspace = true
 ureq = { version = "=2.12.1", default-features = false, features = ["tls", "json"] }
+url.workspace = true
 
 [lints]
 workspace = true

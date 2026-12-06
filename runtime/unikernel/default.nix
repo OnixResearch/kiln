@@ -32,6 +32,7 @@ let
       flex
       bison
       m4
+      # Upstream Unikraft plat/kvm/Linker.uk runs support/scripts/mkbootinfo.py during link.
       python3
       binutils
       b3sum
@@ -159,13 +160,13 @@ let
     pkgs.runCommand name
       {
         nativeBuildInputs = [
-          pkgs.python3
           pkgs.b3sum
+          pkgs.nushell
         ];
         passthru = { inherit guest binary; };
       }
       ''
-        python3 ${./image.py} --binary ${pkgs.lib.escapeShellArg (toString binary)} \
+        nu ${./image.nu} --binary ${pkgs.lib.escapeShellArg (toString binary)} \
           --fixtures ${fixtureSpec} --guest ${guest} --out "$out"
       '';
 in

@@ -30,7 +30,7 @@
   ],
   workflow = {
     path = "workflow.ncl",
-    blake3 = "1ff2372e88ad772f890b6e9f583bc5d052e9e76da2f3b95236aec0a8ec262554",
+    blake3 = "81712257fee425f5eb09099608e762b48db79a6fe91388ccaff625b18f24b695",
   },
   orchestration = {
     path = "orchestration.ncl",
@@ -68,9 +68,9 @@
       required = true,
     },
     {
-      path = "assets/run-license-ci-scaffold.py",
-      media_kind = "text/x-python",
-      blake3 = "7d3a118489ad63d1ab82b10e472994e05994f44da8a603cb6657d7823c133604",
+      path = "assets/run-license-ci-scaffold.nu",
+      media_kind = "text/x-nushell",
+      blake3 = "f69087afec2e8d3565bebd3b922ec8555bf0cacf185f358ff0d6d37feb2bb1ff",
       required = true,
     },
   ],

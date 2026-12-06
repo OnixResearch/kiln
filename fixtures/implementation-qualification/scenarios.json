@@ -1,7 +1,7 @@
 {
   "schema": "kiln.implementation-qualification-scenarios.v1",
-  "bug": {"fixture": "bug", "protected_paths": ["acceptance.py", "requirements.txt"], "permitted_paths": ["src/ranges.py"], "reproducer": "acceptance", "expected": "baseline_failed_candidate_passed"},
-  "feature": {"fixture": "feature", "protected_paths": ["acceptance.py", "requirements.txt"], "permitted_paths": ["src/labels.py"], "reproducer": null, "expected": "candidate_passed"},
+  "bug": {"fixture": "bug", "protected_paths": ["acceptance.nu", "requirements.txt"], "permitted_paths": ["src/ranges.nu"], "reproducer": "acceptance", "expected": "baseline_failed_candidate_passed"},
+  "feature": {"fixture": "feature", "protected_paths": ["acceptance.nu", "requirements.txt"], "permitted_paths": ["src/labels.nu"], "reproducer": null, "expected": "candidate_passed"},
   "linked-sources": {"expected": "one_current_canonical_task_claim", "requires": ["exact GitHub/Cairn source mapping", "independent duplicate delivery and source sequences"]},
   "expired-stale-worker": {"expected": "replacement_fence_excludes_old_worker", "requires": ["real provider termination or unknown-outcome barrier", "old native handoff rejected"]},
   "zero-exit-noop": {"expected": "rejected", "requires": ["actual zero-exit worker", "unchanged buggy source", "independent failing checks"]},

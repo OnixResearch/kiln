@@ -37,7 +37,7 @@
   ],
   workflow = {
     path = "workflow.ncl",
-    blake3 = "ca024fde4b9ca7bde6ded1079b30d10ab15d48cf740a6debb19c9bdf3f3b5ef4",
+    blake3 = "29058d58ec28c3af59ad58eeae7f713a0245f492dbd56aa36c67528fd5f65237",
   },
   orchestration = {
     path = "orchestration.ncl",
@@ -45,9 +45,9 @@
   },
   assets = [
     {
-      path = "assets/run-release-cut.py",
-      media_kind = "text/x-python",
-      blake3 = "6e48823d8aa6dcaff583655da87f6c91d758f891279065665c1ed9dd588be9fa",
+      path = "assets/run-release-cut.nu",
+      media_kind = "text/x-nushell",
+      blake3 = "328f8cd3d86e0b795bf502071a4dbf065ad82c3ff3b80226c38335a04d48096f",
       required = true,
     },
   ],

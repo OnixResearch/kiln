@@ -1,0 +1,1059 @@
+//! Pure script builders, validation, OSC 7501 encoding, and deploy receipt helpers for `onix-deploy`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+
+use serde_json::{Map, Value};
+
+use super::common::{
+    base64_encode, expand_tilde, format_utc_iso8601, is_control_char, now_utc_secs,
+    sanitize_single_line, sha256_hex, shell_join, shell_quote, shell_split,
+};
+
+pub const DEFAULT_REPO: &str = "/home/brittonr/git/onix-core";
+pub const DEFAULT_CLAIMS_URL: &str = "http://127.0.0.1:8095";
+pub const DEFAULT_LEASE_MINUTES: i64 = 30;
+pub const MIN_LEASE_MINUTES: i64 = 1;
+pub const MAX_LEASE_MINUTES: i64 = 30;
+pub const MAX_AGENT_FIELD_BYTES: usize = 64;
+pub const MAX_PURPOSE_BYTES: usize = 256;
+pub const MAX_RELEASE_NOTE_BYTES: usize = 256;
+pub const HTTP_TIMEOUT_SECS: u64 = 15;
+pub const RENEW_INTERVAL_DIVISOR: f64 = 3.0;
+pub const UNREACHABLE_RETRY_SECS: f64 = 10.0;
+
+pub const OSC_7501_APP: &str = "onix-deploy";
+pub const OSC_7501_MAX_BYTES: usize = 4096;
+pub const OSC_7501_MAX_MSG_DECODED: usize = 2048;
+
+pub const SWITCH_PARTIAL_FAILURE_EXIT_CODE: i32 = 4;
+pub const CRITICAL_UNIT_PREFIXES: &[&str] = &["kiln-", "mantle-"];
+pub const DEPLOY_RECEIPT_SCHEMA: &str = "kiln.deploy-receipt.v1";
+pub const DEFAULT_RECEIPT_DIR: &str = "~/.local/state/kiln-deploy/receipts";
+const SWITCH_FAILED_WARNING_PREFIX: &str = "warning: the following units failed:";
+
+/// Classification for operational deploy errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeployErrorKind {
+    Operational,
+    ClaimConflict,
+    ClaimTransient,
+}
+
+/// Expected operational failure with an explicit CLI exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeployError {
+    pub message: String,
+    pub exit_code: i32,
+    pub kind: DeployErrorKind,
+}
+
+impl DeployError {
+    #[must_use]
+    pub fn new(message: impl Into<String>, exit_code: i32) -> Self {
+        Self {
+            message: message.into(),
+            exit_code,
+            kind: DeployErrorKind::Operational,
+        }
+    }
+
+    #[must_use]
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: 1,
+            kind: DeployErrorKind::ClaimConflict,
+        }
+    }
+
+    #[must_use]
+    pub fn transient(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: 1,
+            kind: DeployErrorKind::ClaimTransient,
+        }
+    }
+}
+
+impl std::fmt::Display for DeployError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Encode an OSC 7501 Program Status sequence matching `kiln-ui-core`.
+pub fn encode_osc7501(state: &str, msg: Option<&str>, app: &str) -> Result<String, String> {
+    if !matches!(
+        state,
+        "idle" | "working" | "done" | "blocked" | "error" | "clear"
+    ) {
+        return Err(format!("invalid OSC 7501 state: {state:?}"));
+    }
+    let mut pairs = vec![format!("state={state}"), format!("app={app}")];
+    if let Some(raw_msg) = msg {
+        let clean = sanitize_single_line(raw_msg, OSC_7501_MAX_MSG_DECODED);
+        if !clean.is_empty() {
+            let encoded = base64_encode(clean.as_bytes());
+            pairs.push(format!("msg={encoded}"));
+        }
+    }
+    let mut seq = format!("\x1b]7501;{}\x1b\\", pairs.join(":"));
+    if seq.len() > OSC_7501_MAX_BYTES {
+        seq = format!("\x1b]7501;state={state}:app={app}\x1b\\");
+    }
+    Ok(seq)
+}
+
+pub fn validate_host(host: &str) -> Result<String, DeployError> {
+    if host.is_empty()
+        || host.len() > MAX_AGENT_FIELD_BYTES
+        || !host.is_ascii()
+        || host.chars().any(|c| c.is_whitespace() || is_control_char(c))
+        || host.contains('/')
+        || host.contains("..")
+    {
+        return Err(DeployError::new(format!("invalid target host: {host:?}"), 2));
+    }
+    Ok(host.to_owned())
+}
+
+pub fn validate_session(session: &str) -> Result<String, DeployError> {
+    if session.is_empty()
+        || session.len() > MAX_AGENT_FIELD_BYTES
+        || !session.is_ascii()
+        || session
+            .chars()
+            .any(|c| c.is_whitespace() || is_control_char(c))
+    {
+        return Err(DeployError::new(
+            format!(
+                "invalid --session {session:?}: must be 1..={MAX_AGENT_FIELD_BYTES} ASCII non-whitespace chars"
+            ),
+            2,
+        ));
+    }
+    Ok(session.to_owned())
+}
+
+pub fn validate_lease_minutes(lease_minutes: i64) -> Result<i64, DeployError> {
+    if !(MIN_LEASE_MINUTES..=MAX_LEASE_MINUTES).contains(&lease_minutes) {
+        return Err(DeployError::new(
+            format!(
+                "invalid --lease-minutes {lease_minutes}: whole-machine claims must be {MIN_LEASE_MINUTES}..={MAX_LEASE_MINUTES}"
+            ),
+            2,
+        ));
+    }
+    Ok(lease_minutes)
+}
+
+pub fn validate_slo_url(url: &str) -> Result<String, DeployError> {
+    let clean = url.trim();
+    if clean.is_empty()
+        || !(clean.starts_with("http://") || clean.starts_with("https://"))
+        || clean
+            .chars()
+            .any(|c| c.is_whitespace() || is_control_char(c))
+    {
+        return Err(DeployError::new(
+            format!(
+                "invalid --slo-url {url:?}: must be an http:// or https:// URL without whitespace"
+            ),
+            2,
+        ));
+    }
+    Ok(clean.to_owned())
+}
+
+#[must_use]
+pub fn is_local_host(host: &str, local_hostname: &str) -> bool {
+    let current = local_hostname.trim();
+    let short = current.split('.').next().unwrap_or("");
+    (!current.is_empty() && host == current)
+        || (!short.is_empty() && host == short)
+        || host == "localhost"
+        || host == "127.0.0.1"
+}
+
+/// Read `deploy.targetHost` for `host` from `inventory/core/machines.ncl` if present.
+#[must_use]
+pub fn lookup_inventory_target_host(repo: &str, host: &str) -> Option<String> {
+    let machines_ncl = Path::new(repo)
+        .join("inventory")
+        .join("core")
+        .join("machines.ncl");
+    if !machines_ncl.is_file() {
+        return None;
+    }
+    let content = fs::read_to_string(&machines_ncl).ok()?;
+    let prefix = format!("    {host}");
+
+    let mut block_start_byte: Option<usize> = None;
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            let trimmed = rest.trim_start();
+            if let Some(after_eq) = trimmed.strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                if after_eq.starts_with('{') {
+                    let brace_rel = line.find('{')?;
+                    block_start_byte = Some(offset.saturating_add(brace_rel));
+                    break;
+                }
+            }
+        }
+        offset = offset.saturating_add(line.len());
+    }
+
+    let start_brace = block_start_byte?;
+    let tail = content.get(start_brace..)?;
+    let mut depth = 0usize;
+    let mut end_rel = tail.len();
+    for (idx, ch) in tail.char_indices() {
+        if ch == '{' {
+            depth = depth.saturating_add(1);
+        } else if ch == '}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                end_rel = idx.saturating_add(1);
+                break;
+            }
+        }
+    }
+
+    let block = tail.get(..end_rel)?;
+    for line in block.lines() {
+        let trimmed = line.trim();
+        let after_key = trimmed
+            .strip_prefix("deploy.targetHost")
+            .or_else(|| trimmed.strip_prefix("targetHost"));
+        if let Some(rest) = after_key {
+            let rest = rest.trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                if let Some(after_q) = after_eq.strip_prefix('"')
+                    && let Some(end_q) = after_q.find('"')
+                    && let Some(val) = after_q.get(..end_q)
+                    && !val.is_empty()
+                    && !val.chars().any(char::is_whitespace)
+                {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[must_use]
+pub fn ssh_destination(host: &str, local_hostname: &str, repo: Option<&str>) -> (String, bool) {
+    if is_local_host(host, local_hostname) {
+        return (String::from("root@localhost"), true);
+    }
+    if let Some(repo_path) = repo
+        && let Some(inv_target) = lookup_inventory_target_host(repo_path, host)
+    {
+        return (inv_target, false);
+    }
+    (format!("root@{host}"), false)
+}
+
+#[must_use]
+pub fn build_clan_update_cmd(
+    repo: &str,
+    host: &str,
+    clan_bin: &str,
+    remote_builders: bool,
+    target_host: Option<&str>,
+    local_build_host: bool,
+) -> Vec<String> {
+    let mut cmd = vec![
+        clan_bin.to_owned(),
+        String::from("machines"),
+        String::from("update"),
+        host.to_owned(),
+        String::from("--flake"),
+        repo.to_owned(),
+        String::from("--host-key-check"),
+        String::from("accept-new"),
+    ];
+    if !remote_builders {
+        cmd.push(String::from("--option"));
+        cmd.push(String::from("builders"));
+        cmd.push(String::new());
+    }
+    if let Some(target) = target_host {
+        cmd.push(String::from("--target-host"));
+        cmd.push(target.to_owned());
+    }
+    if local_build_host {
+        cmd.push(String::from("--build-host"));
+        cmd.push(String::from("localhost"));
+    }
+    cmd
+}
+
+#[must_use]
+pub fn build_ssh_command(ssh_dest: &str) -> Vec<String> {
+    vec![
+        String::from("ssh"),
+        String::from("-o"),
+        String::from("BatchMode=yes"),
+        ssh_dest.to_owned(),
+        String::from("sh"),
+        String::from("-s"),
+    ]
+}
+
+#[must_use]
+pub fn build_nix_build_cmd(repo: &str, host: &str, remote_builders: bool) -> Vec<String> {
+    let mut cmd = vec![
+        String::from("nix"),
+        String::from("build"),
+        String::from("--no-link"),
+        String::from("--print-out-paths"),
+    ];
+    if !remote_builders {
+        cmd.push(String::from("--option"));
+        cmd.push(String::from("builders"));
+        cmd.push(String::new());
+    }
+    cmd.push(format!(
+        "{repo}#nixosConfigurations.{host}.config.system.build.toplevel"
+    ));
+    cmd
+}
+
+#[must_use]
+pub fn build_nix_copy_cmd(ssh_dest: &str, target_path: &str) -> Vec<String> {
+    vec![
+        String::from("nix"),
+        String::from("copy"),
+        String::from("--to"),
+        format!("ssh://{ssh_dest}"),
+        target_path.to_owned(),
+    ]
+}
+
+#[must_use]
+pub fn build_prev_gen_script() -> String {
+    String::from(
+        "set -eu\n\
+readlink -f /nix/var/nix/profiles/system\n\
+systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print \"PRE_FAILED:\" $1}' || true\n\
+ACTIVE_OR_FAILED=\"$(systemctl list-units --type=service --state=failed,activating --no-legend --plain 2>/dev/null || true)\"\n\
+if [ -n \"$ACTIVE_OR_FAILED\" ]; then\n\
+  printf \"%s\\n\" \"$ACTIVE_OR_FAILED\" | awk 'NF >= 4 && ($4 == \"failed\" || $4 == \"auto-restart\") {print \"PRE_FAILED:\" $1}' || true\n\
+  ACTIVATING_CANDIDATES=\"$(printf \"%s\\n\" \"$ACTIVE_OR_FAILED\" | awk 'NF >= 4 && $3 == \"activating\" && $4 != \"failed\" && $4 != \"auto-restart\" {print $1}' || true)\"\n\
+  if [ -n \"$ACTIVATING_CANDIDATES\" ]; then\n\
+    while IFS= read -r unit; do\n\
+      [ -n \"$unit\" ] || continue\n\
+      if systemctl show -p NRestarts -p Result --value \"$unit\" 2>/dev/null | awk '$0 == \"exit-code\" || ($0 ~ /^[0-9]+$/ && $0 + 0 > 0) {found=1} END {exit !found}'; then\n\
+        printf \"PRE_FAILED:%s\\n\" \"$unit\"\n\
+      fi\n\
+    done <<EOF_ACTIVATING\n\
+$ACTIVATING_CANDIDATES\n\
+EOF_ACTIVATING\n\
+  fi\n\
+fi\n",
+    )
+}
+
+#[must_use]
+pub fn build_post_switch_status_script() -> String {
+    String::from(
+        "set -eu\n\
+readlink -f /nix/var/nix/profiles/system\n\
+systemctl --failed --no-legend --plain 2>/dev/null | awk 'NF {print \"POST_FAILED:\" $1}' || true\n\
+systemctl list-units --type=service --state=failed,activating --no-legend --plain 2>/dev/null | awk 'NF >= 4 && ($4 == \"failed\" || $4 == \"auto-restart\") {print \"POST_FAILED:\" $1}' || true\n",
+    )
+}
+
+#[must_use]
+pub fn parse_switch_warning_failed_units(output: &str) -> Vec<String> {
+    let mut units = BTreeSet::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with(SWITCH_FAILED_WARNING_PREFIX)
+            && let Some(remainder) = line.get(SWITCH_FAILED_WARNING_PREFIX.len()..)
+        {
+            for item in remainder.split(',') {
+                let unit = item.trim();
+                if !unit.is_empty() {
+                    units.insert(unit.to_owned());
+                }
+            }
+        }
+    }
+    units.into_iter().collect()
+}
+
+#[must_use]
+pub fn parse_gen_and_failed_units(stdout: &str, marker_prefix: &str) -> (String, Vec<String>) {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let generation = lines.first().copied().unwrap_or("").to_owned();
+    let mut failed = BTreeSet::new();
+    for line in lines.iter().skip(1) {
+        if let Some(rest) = line.strip_prefix(marker_prefix) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                failed.insert(trimmed.to_owned());
+            }
+        }
+    }
+    (generation, failed.into_iter().collect())
+}
+
+/// Evaluation verdict when `switch-to-configuration` exits with code 4.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchExit4Evaluation {
+    pub ok: bool,
+    pub new_failed: Vec<String>,
+    pub kiln_failed: Vec<String>,
+    pub unchanged_pre_failed: Vec<String>,
+    pub generation_switched: bool,
+    pub reason: Option<String>,
+}
+
+#[must_use]
+pub fn evaluate_switch_exit_4(
+    expected_target: Option<&str>,
+    active_gen: &str,
+    pre_failed: &[String],
+    post_failed: &[String],
+) -> SwitchExit4Evaluation {
+    let pre_set: BTreeSet<&str> = pre_failed.iter().map(String::as_str).collect();
+    let post_set: BTreeSet<&str> = post_failed.iter().map(String::as_str).collect();
+
+    let new_failed: Vec<String> = post_set
+        .difference(&pre_set)
+        .map(|s| (*s).to_owned())
+        .collect();
+    let kiln_failed: Vec<String> = post_set
+        .iter()
+        .filter(|u| CRITICAL_UNIT_PREFIXES.iter().any(|p| u.starts_with(p)))
+        .map(|s| (*s).to_owned())
+        .collect();
+    let unchanged_pre_failed: Vec<String> = post_set
+        .intersection(&pre_set)
+        .map(|s| (*s).to_owned())
+        .collect();
+
+    let generation_switched = match expected_target {
+        Some(expected) => active_gen == expected,
+        None => active_gen.starts_with("/nix/store/"),
+    };
+
+    if !generation_switched {
+        return SwitchExit4Evaluation {
+            ok: false,
+            new_failed,
+            kiln_failed,
+            unchanged_pre_failed,
+            generation_switched: false,
+            reason: Some(format!(
+                "active generation {active_gen:?} did not switch to expected {expected_target:?}"
+            )),
+        };
+    }
+    if !kiln_failed.is_empty() {
+        let joined = kiln_failed.join(", ");
+        return SwitchExit4Evaluation {
+            ok: false,
+            new_failed,
+            kiln_failed,
+            unchanged_pre_failed,
+            generation_switched: true,
+            reason: Some(format!("kiln unit(s) failed after switch: {joined}")),
+        };
+    }
+    if !new_failed.is_empty() {
+        let joined = new_failed.join(", ");
+        return SwitchExit4Evaluation {
+            ok: false,
+            new_failed,
+            kiln_failed,
+            unchanged_pre_failed,
+            generation_switched: true,
+            reason: Some(format!("new failed systemd unit(s) after switch: {joined}")),
+        };
+    }
+
+    SwitchExit4Evaluation {
+        ok: true,
+        new_failed: Vec::new(),
+        kiln_failed: Vec::new(),
+        unchanged_pre_failed,
+        generation_switched: true,
+        reason: None,
+    }
+}
+
+#[must_use]
+pub fn build_switch_script(target_path: &str) -> String {
+    let q = shell_quote(target_path);
+    format!(
+        "set -eu\nTARGET={q}\nnix-env -p /nix/var/nix/profiles/system --set \"$TARGET\"\n\"$TARGET/bin/switch-to-configuration\" switch\n"
+    )
+}
+
+#[must_use]
+pub fn build_rollback_script(prev_gen: &str) -> String {
+    let q = shell_quote(prev_gen);
+    format!(
+        "set -eu\nPREV_GEN={q}\nnix-env -p /nix/var/nix/profiles/system --set \"$PREV_GEN\"\n\"$PREV_GEN/bin/switch-to-configuration\" switch\n"
+    )
+}
+
+#[must_use]
+pub fn build_deploy_guard_confirm_script(require_guard: bool, include_header: bool) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    if include_header {
+        lines.push("set -eu");
+    }
+    lines.extend([
+        "GUARD_CONFIRM_BIN=\"\"",
+        "if [ -x /run/current-system/sw/bin/kiln-deploy-guard-confirm ]; then",
+        "  GUARD_CONFIRM_BIN=\"/run/current-system/sw/bin/kiln-deploy-guard-confirm\"",
+        "elif command -v kiln-deploy-guard-confirm >/dev/null 2>&1; then",
+        "  GUARD_CONFIRM_BIN=\"$(command -v kiln-deploy-guard-confirm)\"",
+        "fi",
+        "if [ -n \"$GUARD_CONFIRM_BIN\" ]; then",
+        "  \"$GUARD_CONFIRM_BIN\"",
+    ]);
+    if require_guard {
+        lines.extend([
+            "else",
+            "  echo \"ERROR: kiln-deploy-guard-confirm not found in /run/current-system/sw/bin or PATH\" >&2",
+            "  exit 1",
+        ]);
+    } else {
+        lines.extend([
+            "else",
+            "  echo \"SKIP kiln-deploy-guard-confirm not installed on host\"",
+        ]);
+    }
+    lines.push("fi");
+    format!("{}\n", lines.join("\n"))
+}
+
+#[must_use]
+pub fn build_smoke_script(
+    host: &str,
+    ignore_failed: &[String],
+    auto_confirm_guard: bool,
+) -> String {
+    let mut lines = vec![String::from("set -eu")];
+    if host == "britton-desktop" {
+        lines.extend(
+            [
+                "SMOKE_BIN=\"\"",
+                "if [ -x /run/current-system/sw/bin/kiln-factory-smoke ]; then",
+                "  SMOKE_BIN=\"/run/current-system/sw/bin/kiln-factory-smoke\"",
+                "elif command -v kiln-factory-smoke >/dev/null 2>&1; then",
+                "  SMOKE_BIN=\"$(command -v kiln-factory-smoke)\"",
+                "else",
+                "  echo \"ERROR: kiln-factory-smoke not found in /run/current-system/sw/bin or PATH\" >&2",
+                "  exit 1",
+                "fi",
+                "\"$SMOKE_BIN\"",
+            ]
+            .into_iter()
+            .map(ToOwned::to_owned),
+        );
+    }
+    let ignore_list = ignore_failed
+        .iter()
+        .map(|u| shell_quote(u))
+        .collect::<Vec<_>>()
+        .join(" ");
+    lines.extend([
+        String::from("FAILED=\"$(systemctl --failed --no-legend --plain || true)\""),
+        String::from("NEW_FAILED=\"\""),
+        String::from("if [ -n \"$FAILED\" ]; then"),
+        String::from("  while IFS= read -r line; do"),
+        String::from("    [ -n \"$line\" ] || continue"),
+        String::from("    unit=\"$(printf \"%s\\n\" \"$line\" | awk '{print $1}')\""),
+        String::from("    ignored=0"),
+        format!("    for pre in {ignore_list}; do"),
+        String::from("      if [ \"$unit\" = \"$pre\" ]; then ignored=1; break; fi"),
+        String::from("    done"),
+        String::from("    if [ \"$ignored\" -eq 1 ]; then"),
+        String::from("      printf \"WARN pre-existing failed unit: %s\\n\" \"$line\""),
+        String::from("    else"),
+        String::from("      NEW_FAILED=\"${NEW_FAILED}${line}\\n\""),
+        String::from("    fi"),
+        String::from("  done <<EOF_FAILED"),
+        String::from("$FAILED"),
+        String::from("EOF_FAILED"),
+        String::from("fi"),
+        String::from("if [ -n \"$NEW_FAILED\" ]; then"),
+        String::from("  echo \"ERROR: failed systemd units detected:\" >&2"),
+        String::from("  printf \"%b\" \"$NEW_FAILED\" >&2"),
+        String::from("  exit 1"),
+        String::from("fi"),
+        String::from("echo \"OK   no new failed systemd units\""),
+    ]);
+    if host != "britton-desktop" {
+        lines.extend(
+            [
+                "if systemctl cat herdr-kiln.service >/dev/null 2>&1; then",
+                "  ENABLED=\"$(systemctl is-enabled herdr-kiln.service 2>/dev/null || true)\"",
+                "  ACTIVE=\"$(systemctl is-active herdr-kiln.service 2>/dev/null || true)\"",
+                "  if [ \"$ENABLED\" = \"enabled\" ] || [ \"$ACTIVE\" = \"active\" ]; then",
+                "    if [ \"$ACTIVE\" != \"active\" ]; then",
+                "      echo \"ERROR: herdr-kiln.service is $ACTIVE (enabled=$ENABLED)\" >&2",
+                "      exit 1",
+                "    fi",
+                "    echo \"OK   herdr-kiln.service is active\"",
+                "  fi",
+                "fi",
+            ]
+            .into_iter()
+            .map(ToOwned::to_owned),
+        );
+    }
+    if auto_confirm_guard {
+        for gl in build_deploy_guard_confirm_script(false, false).lines() {
+            lines.push(gl.to_owned());
+        }
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+#[must_use]
+pub fn build_canary_slo_script(ignore_failed: &[String]) -> String {
+    let ignore_list = ignore_failed
+        .iter()
+        .filter(|u| !CRITICAL_UNIT_PREFIXES.iter().any(|p| u.starts_with(p)))
+        .map(|u| shell_quote(u))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lines = [
+        String::from("set -eu"),
+        String::from(
+            "UNHEALTHY=\"$(systemctl list-units --type=service --state=failed,activating --no-legend --plain 2>/dev/null | awk 'NF >= 4 && ($4 == \"failed\" || $4 == \"auto-restart\") {print $1 \" \" $4}' || true)\"",
+        ),
+        String::from("NEW_UNHEALTHY=\"\""),
+        String::from("if [ -n \"$UNHEALTHY\" ]; then"),
+        String::from("  while IFS= read -r line; do"),
+        String::from("    [ -n \"$line\" ] || continue"),
+        String::from("    unit=\"$(printf \"%s\\n\" \"$line\" | awk '{print $1}')\""),
+        String::from("    ignored=0"),
+        format!("    for pre in {ignore_list}; do"),
+        String::from("      if [ \"$unit\" = \"$pre\" ]; then ignored=1; break; fi"),
+        String::from("    done"),
+        String::from("    if [ \"$ignored\" -eq 0 ]; then"),
+        String::from("      NEW_UNHEALTHY=\"${NEW_UNHEALTHY}${line}\\n\""),
+        String::from("    fi"),
+        String::from("  done <<EOF_SLO"),
+        String::from("$UNHEALTHY"),
+        String::from("EOF_SLO"),
+        String::from("fi"),
+        String::from("if [ -n \"$NEW_UNHEALTHY\" ]; then"),
+        String::from("  echo \"ERROR: canary SLO check failed (failed/auto-restart units):\" >&2"),
+        String::from("  printf \"%b\" \"$NEW_UNHEALTHY\" >&2"),
+        String::from("  exit 1"),
+        String::from("fi"),
+        String::from("echo \"OK   canary SLO zero new failed/auto-restart units\""),
+    ];
+    format!("{}\n", lines.join("\n"))
+}
+
+pub fn resolve_fleet_canary_targets(
+    primary_host: &str,
+    fleet_hosts_raw: Option<&str>,
+) -> Result<Vec<String>, DeployError> {
+    if let Some(raw) = fleet_hosts_raw {
+        let mut seen = BTreeSet::new();
+        seen.insert(primary_host.to_owned());
+        let mut targets = Vec::new();
+        for part in raw.split(',') {
+            let item = part.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let validated = validate_host(item)?;
+            if seen.insert(validated.clone()) {
+                targets.push(validated);
+            }
+        }
+        return Ok(targets);
+    }
+    if primary_host == "britton-desktop" {
+        Ok(vec![String::from("aspen3")])
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+pub fn build_microvm_gate_cmd(
+    template: &str,
+    host: &str,
+    closure_path: Option<&str>,
+) -> Result<Vec<String>, DeployError> {
+    let tokens = shell_split(template)
+        .map_err(|e| DeployError::new(format!("invalid --microvm-gate-cmd: {e}"), 2))?;
+    if tokens.is_empty() {
+        return Err(DeployError::new(
+            "invalid --microvm-gate-cmd: command must not be empty",
+            2,
+        ));
+    }
+    let has_closure_placeholder = tokens.iter().any(|t| t.contains("{closure}"));
+    let mut rendered = Vec::with_capacity(tokens.len().saturating_add(1));
+    for tok in tokens {
+        let mut expanded = tok.replace("{host}", host);
+        if let Some(cp) = closure_path {
+            expanded = expanded.replace("{closure}", cp);
+        }
+        rendered.push(expanded);
+    }
+    if let Some(cp) = closure_path
+        && !has_closure_placeholder
+    {
+        rendered.push(cp.to_owned());
+    }
+    Ok(rendered)
+}
+
+#[must_use]
+pub fn build_kiln_microvm_gate_cmd(
+    kiln_bin: &str,
+    host: &str,
+    closure_path: &str,
+) -> Vec<String> {
+    vec![
+        kiln_bin.to_owned(),
+        String::from("microvm-gate"),
+        closure_path.to_owned(),
+        String::from("--host"),
+        host.to_owned(),
+        String::from("--json"),
+    ]
+}
+
+/// Input parameters for constructing a deterministic deploy receipt.
+#[derive(Debug, Clone)]
+pub struct DeployReceiptInput<'a> {
+    pub host: &'a str,
+    pub git_commit: Option<&'a str>,
+    pub prev_gen: &'a str,
+    pub target_gen: Option<&'a str>,
+    pub claim_identity: Option<&'a str>,
+    pub fence: Option<i64>,
+    pub smoke_passed: bool,
+    pub slo_url: Option<&'a str>,
+    pub now_utc_secs: Option<i64>,
+}
+
+/// Build a deterministic `kiln.deploy-receipt.v1` JSON object with canonical SHA-256 digest.
+#[must_use]
+pub fn build_deploy_receipt(input: &DeployReceiptInput<'_>) -> Value {
+    let secs = input.now_utc_secs.unwrap_or_else(now_utc_secs);
+    let timestamp_utc = format_utc_iso8601(secs);
+
+    let mut payload = Map::new();
+    payload.insert(
+        String::from("claim_identity"),
+        input
+            .claim_identity
+            .map_or(Value::Null, |s| Value::String(s.to_owned())),
+    );
+    payload.insert(
+        String::from("fence"),
+        input.fence.map_or(Value::Null, Value::from),
+    );
+    payload.insert(
+        String::from("git_commit"),
+        input
+            .git_commit
+            .map_or(Value::Null, |s| Value::String(s.to_owned())),
+    );
+    payload.insert(String::from("host"), Value::String(input.host.to_owned()));
+    payload.insert(
+        String::from("prev_gen"),
+        Value::String(input.prev_gen.to_owned()),
+    );
+    payload.insert(
+        String::from("schema"),
+        Value::String(String::from(DEPLOY_RECEIPT_SCHEMA)),
+    );
+    payload.insert(
+        String::from("slo_url"),
+        input
+            .slo_url
+            .map_or(Value::Null, |s| Value::String(s.to_owned())),
+    );
+    payload.insert(String::from("smoke_passed"), Value::Bool(input.smoke_passed));
+    payload.insert(
+        String::from("target_gen"),
+        input
+            .target_gen
+            .map_or(Value::Null, |s| Value::String(s.to_owned())),
+    );
+    payload.insert(
+        String::from("timestamp_utc"),
+        Value::String(timestamp_utc),
+    );
+
+    let canonical = serde_json::to_string(&Value::Object(payload.clone())).unwrap_or_default();
+    let digest = sha256_hex(canonical.as_bytes());
+    payload.insert(String::from("receipt_sha256"), Value::String(digest));
+    Value::Object(payload)
+}
+
+#[must_use]
+pub fn receipt_filename(receipt: &Value) -> String {
+    let raw_ts = receipt
+        .get("timestamp_utc")
+        .and_then(Value::as_str)
+        .unwrap_or("00000000T000000Z");
+    let ts_compact = raw_ts.replace(['-', ':'], "");
+    let host = receipt
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let digest_full = receipt
+        .get("receipt_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or("000000000000");
+    let digest_prefix = digest_full.get(..12).unwrap_or(digest_full);
+    format!("{ts_compact}-{host}-{digest_prefix}.json")
+}
+
+pub fn write_deploy_receipt(receipt_dir: &str, receipt: &Value) -> Result<String, DeployError> {
+    let expanded_dir = expand_tilde(receipt_dir);
+    fs::create_dir_all(&expanded_dir).map_err(|e| {
+        DeployError::new(
+            format!(
+                "failed to create receipt directory {}: {e}",
+                expanded_dir.display()
+            ),
+            1,
+        )
+    })?;
+    let final_path = expanded_dir.join(receipt_filename(receipt));
+    let encoded = format!(
+        "{}\n",
+        serde_json::to_string_pretty(receipt)
+            .map_err(|e| DeployError::new(format!("failed to serialize receipt: {e}"), 1))?
+    );
+    let tmp_name = format!(
+        ".receipt-{}-{}.tmp",
+        std::process::id(),
+        super::common::now_utc_ms()
+    );
+    let tmp_path = expanded_dir.join(tmp_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        file.write_all(encoded.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(DeployError::new(
+            format!(
+                "failed to write deploy receipt to {}: {err}",
+                final_path.display()
+            ),
+            1,
+        ));
+    }
+    Ok(final_path.to_string_lossy().into_owned())
+}
+
+/// Inputs for formatting a dry-run deploy plan.
+#[derive(Debug, Clone)]
+pub struct DryRunPlanInput<'a> {
+    pub host: &'a str,
+    pub preflight: &'a BTreeMap<String, String>,
+    pub ssh_dest: &'a str,
+    pub is_local: bool,
+    pub claims_url: &'a str,
+    pub claim_payload: Option<&'a Value>,
+    pub build_cmd: &'a [String],
+    pub skip_smoke: bool,
+    pub backend: &'a str,
+    pub clan_cmd: Option<&'a [String]>,
+    pub confirm_guard: bool,
+    pub require_deploy_guard: bool,
+    pub require_fence: bool,
+    pub microvm_gate_cmd: Option<&'a str>,
+    pub fleet_canary_targets: &'a [String],
+    pub slo_url: Option<&'a str>,
+}
+
+#[must_use]
+pub fn compute_renew_interval_seconds(lease_minutes: i64) -> f64 {
+    ((lease_minutes as f64) * 60.0 / RENEW_INTERVAL_DIVISOR).max(1.0)
+}
+
+#[must_use]
+pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
+    let repo = input.preflight.get("repo").map(String::as_str).unwrap_or("");
+    let branch = input
+        .preflight
+        .get("branch")
+        .map(String::as_str)
+        .unwrap_or("");
+    let dirty = input
+        .preflight
+        .get("dirty")
+        .map(String::as_str)
+        .unwrap_or("");
+    let mut lines = vec![
+        format!(
+            "DRY-RUN DEPLOY PLAN for host={} (backend={})",
+            input.host, input.backend
+        ),
+        format!("1. preflight: repo={repo} branch={branch} dirty={dirty}"),
+    ];
+
+    let claims_base = input.claims_url.trim_end_matches('/');
+    if let Some(payload) = input.claim_payload {
+        let json_str = serde_json::to_string(payload).unwrap_or_default();
+        lines.push(format!(
+            "2. claim: POST {claims_base}/v1/claims payload={json_str}"
+        ));
+        if input.require_fence {
+            lines.push(format!(
+                "   require-fence: assert positive fence matching '{} system' before switch",
+                input.host
+            ));
+        }
+        let lease_mins = payload
+            .get("lease_minutes")
+            .and_then(Value::as_i64)
+            .unwrap_or(DEFAULT_LEASE_MINUTES);
+        let renew_every = compute_renew_interval_seconds(lease_mins) as i64;
+        lines.push(format!(
+            "   auto-renew: POST {claims_base}/v1/claims/<identity>/renew every {renew_every}s"
+        ));
+    } else {
+        lines.push(String::from("2. claim: skipped (--no-claim)"));
+    }
+
+    let ssh_cmd_str = shell_join(&build_ssh_command(input.ssh_dest));
+    let mut step_num: usize = 3;
+    if input.backend == "clan"
+        && let Some(clan_cmd) = input.clan_cmd
+    {
+        if let Some(gate) = input.microvm_gate_cmd {
+            lines.push(format!("{step_num}. microvm-gate: {gate}"));
+            step_num = step_num.saturating_add(1);
+        }
+        lines.push(format!(
+            "{step_num}. capture PREV_GEN & baseline failed units via {ssh_cmd_str}"
+        ));
+        step_num = step_num.saturating_add(1);
+        lines.push(format!(
+            "{step_num}. clan deploy (vars + build + copy + switch): {}",
+            shell_join(clan_cmd)
+        ));
+        step_num = step_num.saturating_add(1);
+    } else {
+        lines.push(format!(
+            "{step_num}. nix build: {}",
+            shell_join(input.build_cmd)
+        ));
+        step_num = step_num.saturating_add(1);
+        if let Some(gate) = input.microvm_gate_cmd {
+            let gate_display = if gate.contains("<TARGET>") || gate.contains("{closure}") {
+                gate.to_owned()
+            } else {
+                format!("{gate} <TARGET>")
+            };
+            lines.push(format!("{step_num}. microvm-gate: {gate_display}"));
+            step_num = step_num.saturating_add(1);
+        }
+        if !input.is_local {
+            lines.push(format!(
+                "{step_num}. nix copy: {}",
+                shell_join(&build_nix_copy_cmd(input.ssh_dest, "<TARGET>"))
+            ));
+            step_num = step_num.saturating_add(1);
+        }
+        lines.push(format!(
+            "{step_num}. capture PREV_GEN & switch via {ssh_cmd_str}:"
+        ));
+        lines.push(String::from(
+            "   PREV_GEN=$(readlink -f /nix/var/nix/profiles/system)",
+        ));
+        lines.push(String::from(
+            "   nix-env -p /nix/var/nix/profiles/system --set \"$TARGET\" && \"$TARGET/bin/switch-to-configuration\" switch",
+        ));
+        step_num = step_num.saturating_add(1);
+    }
+
+    if input.skip_smoke {
+        lines.push(format!("{step_num}. smoke: skipped (--skip-smoke)"));
+    } else {
+        lines.push(format!("{step_num}. smoke via {ssh_cmd_str}:"));
+        for sline in build_smoke_script(input.host, &[], false).trim().lines() {
+            lines.push(format!("   {sline}"));
+        }
+        step_num = step_num.saturating_add(1);
+        lines.push(format!(
+            "{step_num}. auto-rollback on smoke failure: nix-env -p /nix/var/nix/profiles/system --set \"$PREV_GEN\" && \"$PREV_GEN/bin/switch-to-configuration\" switch"
+        ));
+    }
+
+    if input.slo_url.is_some() || !input.fleet_canary_targets.is_empty() {
+        step_num = step_num.saturating_add(1);
+        let slo_note = input
+            .slo_url
+            .map_or_else(String::new, |u| format!(" + HTTP 200 {u}"));
+        lines.push(format!(
+            "{step_num}. canary SLO gate: zero new failed/auto-restart units{slo_note}"
+        ));
+    }
+
+    if !input.fleet_canary_targets.is_empty() {
+        step_num = step_num.saturating_add(1);
+        lines.push(format!(
+            "{step_num}. fleet-canary lockstep rollout (only if primary green): {}",
+            input.fleet_canary_targets.join(", ")
+        ));
+    }
+
+    if input.confirm_guard || input.require_deploy_guard {
+        step_num = step_num.saturating_add(1);
+        lines.push(format!(
+            "{step_num}. confirm deploy-guard via {ssh_cmd_str}:"
+        ));
+        for gline in build_deploy_guard_confirm_script(input.require_deploy_guard, true)
+            .trim()
+            .lines()
+        {
+            lines.push(format!("   {gline}"));
+        }
+    }
+
+    step_num = step_num.saturating_add(1);
+    if input.claim_payload.is_some() {
+        lines.push(format!(
+            "{step_num}. release: POST {claims_base}/v1/claims/<identity>/release (in try...finally + SIGINT/SIGTERM)"
+        ));
+    }
+
+    format!("{}\n", lines.join("\n"))
+}

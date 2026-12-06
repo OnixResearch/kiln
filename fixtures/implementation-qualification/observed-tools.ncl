@@ -10,9 +10,9 @@
     path = "/nix/store/xgw813vgzl2q0696sq45adpj0xd690jq-git-2.56.0/bin/git",
     blake3 = "49e13267501dd1cc7e8e72bdb9acb9a3ce2808c446a89f820aa815c2e35275d5",
   },
-  python = {
-    path = "/nix/store/xahxrjs30p3mw0a42bqg9ikgkikskw8m-python3-3.14.8/bin/python3.14",
-    blake3 = "42bd94105d205eb80f3599889947003f3ba415bbf09860b4ecd6ee72f2a34bbc",
+  nu = {
+    path = "/nix/store/6b4d726srsg3qf769lvs5dls80ll4fa7-nushell-0.116.1/bin/nu",
+    blake3 = "4ebfd3c9b5fd2bd617b49a2c72f3e6e841ec59a7cb3dd53f81ae02f71a371450",
   },
   cairn = {
     path = "/nix/store/x37qabfj71nzk5661f3x735nni4m96qk-cairn-0.1.0/bin/cairn",

@@ -65,13 +65,13 @@ let make_condition = fun id => {
   timeout_secs = 0, pipe_stdin = false,
 } in
 let hot_ship_cmd =
-  "set -euo pipefail; mkdir -p \"%{out_root}\"; \"%{kiln_dir}/tools/kiln-hot-ship\" all --no-audit --json | tee \"%{out_root}/hot-ship.json\"; grep -q '\"verdict\": \"PASS\"' \"%{out_root}/hot-ship.json\"; echo HOT_SHIP_SERVICES=PASS"
+  "nu -c 'mkdir \"%{out_root}\"; let out = (^nu \"%{kiln_dir}/tools/kiln-hot-ship\" all --no-audit --json); $out | save -f \"%{out_root}/hot-ship.json\"; print $out; if (($out | from json).verdict != \"PASS\") { error make { msg: \"kiln-hot-ship failed\" } }; print \"HOT_SHIP_SERVICES=PASS\"'"
 in
 let visual_audit_cmd =
-  "set -euo pipefail; mkdir -p \"%{out_root}/screenshots\"; \"%{kiln_dir}/tools/cockpit-visual-audit\" --out-dir \"%{out_root}/screenshots\" --json | tee \"%{out_root}/visual-audit.json\"; grep -q '\"verdict\": \"PASS\"' \"%{out_root}/visual-audit.json\"; echo VISUAL_AUDIT_10_PAGES=PASS"
+  "nu -c 'mkdir \"%{out_root}/screenshots\"; let out = (^\"%{kiln_dir}/tools/cockpit-visual-audit\" --out-dir \"%{out_root}/screenshots\" --json); $out | save -f \"%{out_root}/visual-audit.json\"; print $out; if (($out | from json).verdict != \"PASS\") { error make { msg: \"visual-audit failed\" } }; print \"VISUAL_AUDIT_10_PAGES=PASS\"'"
 in
 let doctor_check_cmd =
-  "set -euo pipefail; KILN_BIN=$(command -v kiln || echo \"%{kiln_dir}/target/release/kiln\"); \"$KILN_BIN\" doctor --json | tee \"%{out_root}/doctor.json\"; echo HOT_SHIP_VERDICT=PASS"
+  "nu -c 'let kiln_bin = (which kiln | get -o 0.path | default \"%{kiln_dir}/target/release/kiln\"); let out = (^$kiln_bin doctor --json); $out | save -f \"%{out_root}/doctor.json\"; print $out; print \"HOT_SHIP_VERDICT=PASS\"'"
 in
 (
   {

@@ -111,7 +111,7 @@ let executable = { path = "/nix/store/fixture-not-a-runtime/bin/tool", blake3 = 
       local = {
         kind = "namespaces",
         unshare = executable,
-        python = executable,
+        jq = executable,
         mount = executable,
         shell = executable,
         runtime_roots = ["/nix/store"],

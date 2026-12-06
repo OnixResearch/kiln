@@ -58,7 +58,7 @@ pub fn license_scaffold_def() -> kiln_web_service::runbooks::RunbookDefinition {
         approval_gate: kiln_web_service::runbooks::ApprovalGate::KilnPublication,
         lattice: kiln_web_service::runbooks::RunbookLattice {
             bundle_id: Some("license-ci-scaffold".into()),
-            bundle_identity: "2b77bd7e6b76a848d181befb75664496ef349014e75647bbbd16f300d5e44c5e".into(),
+            bundle_identity: "1e064007726f0fe8ccb072bcb53930d623cec9d686978fc3e52c603b5ae794ba".into(),
             workflow_name: "license-ci-scaffold".into(),
             workflow_revision: "d61e05e5ad8d240a1a3ee267480ea2a176030903cb663ad653e442c4f39a583a".into(),
             nodes: vec![
@@ -67,14 +67,14 @@ pub fn license_scaffold_def() -> kiln_web_service::runbooks::RunbookDefinition {
                     kind: "build".into(),
                     effect_class: kiln_adapter_github::profile::ConfigEffectClass::Build,
                     adapter_kind: "local".into(),
-                    operation_identity: "7d3a118489ad63d1ab82b10e472994e05994f44da8a603cb6657d7823c133604".into(),
+                    operation_identity: "f69087afec2e8d3565bebd3b922ec8555bf0cacf185f358ff0d6d37feb2bb1ff".into(),
                 },
                 kiln_adapter_github::profile::ConfigNode {
                     id: "verify-scaffold".into(),
                     kind: "test".into(),
                     effect_class: kiln_adapter_github::profile::ConfigEffectClass::Test,
                     adapter_kind: "local".into(),
-                    operation_identity: "1ff2372e88ad772f890b6e9f583bc5d052e9e76da2f3b95236aec0a8ec262554".into(),
+                    operation_identity: "81712257fee425f5eb09099608e762b48db79a6fe91388ccaff625b18f24b695".into(),
                 },
             ],
             edges: vec![kiln_adapter_github::profile::ConfigEdge {
@@ -161,7 +161,7 @@ pub fn release_cut_def() -> kiln_web_service::runbooks::RunbookDefinition {
         approval_gate: kiln_web_service::runbooks::ApprovalGate::KilnPublication,
         lattice: kiln_web_service::runbooks::RunbookLattice {
             bundle_id: Some("release-cut".into()),
-            bundle_identity: "7b0cb77a7ef9ab08366a95b6e63bfdeb669f56e4416497ba88b03e8f121878ac".into(),
+            bundle_identity: "2ee62def028189d7cfd1ab1acdc1cd1c71a8c78d1f43f96e71297319e936c1f0".into(),
             workflow_name: "release-cut".into(),
             workflow_revision: "d8709011726f79344aa198bdd5cf01e3530797b4a975a28bb8cba434eb7b3dd5".into(),
             nodes: vec![
@@ -170,14 +170,14 @@ pub fn release_cut_def() -> kiln_web_service::runbooks::RunbookDefinition {
                     kind: "build".into(),
                     effect_class: kiln_adapter_github::profile::ConfigEffectClass::Build,
                     adapter_kind: "local".into(),
-                    operation_identity: "6e48823d8aa6dcaff583655da87f6c91d758f891279065665c1ed9dd588be9fa".into(),
+                    operation_identity: "328f8cd3d86e0b795bf502071a4dbf065ad82c3ff3b80226c38335a04d48096f".into(),
                 },
                 kiln_adapter_github::profile::ConfigNode {
                     id: "verify-release".into(),
                     kind: "test".into(),
                     effect_class: kiln_adapter_github::profile::ConfigEffectClass::Test,
                     adapter_kind: "local".into(),
-                    operation_identity: "ca024fde4b9ca7bde6ded1079b30d10ab15d48cf740a6debb19c9bdf3f3b5ef4".into(),
+                    operation_identity: "29058d58ec28c3af59ad58eeae7f713a0245f492dbd56aa36c67528fd5f65237".into(),
                 },
             ],
             edges: vec![kiln_adapter_github::profile::ConfigEdge {

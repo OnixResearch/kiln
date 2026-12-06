@@ -125,7 +125,7 @@ let Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | 
       cache_policy = "",
       retry_policy = "",
       artifact_policy = "",
-      command = "python3 assets/run-flake-update.py \"${LATTICE_PARAM_FLAKE_DIR}\" \"${LATTICE_PARAM_UPDATE_SCOPE}\" \"${LATTICE_PARAM_RUN_CHECK}\"",
+      command = "nu assets/run-flake-update.nu \"${LATTICE_PARAM_FLAKE_DIR}\" \"${LATTICE_PARAM_UPDATE_SCOPE}\" \"${LATTICE_PARAM_RUN_CHECK}\"",
       cwd = ["."],
       env = [
         { key = "LATTICE_PARAM_FLAKE_DIR", value = "." },

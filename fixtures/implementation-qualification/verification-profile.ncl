@@ -10,7 +10,7 @@ fun raw =>
   let input = raw | {
     repository | String,
     kind | Kind,
-    python | { path | String, blake3 | Digest },
+    nu | { path | String, blake3 | Digest },
     seed_identity | Digest,
   } in
   {
@@ -21,19 +21,19 @@ fun raw =>
     # derives and freezes the correct identities from program/environment maps.
     toolchain = input.seed_identity,
     environment_identity = input.seed_identity,
-    environment = { LANG = "C.UTF-8", LC_ALL = "C.UTF-8", PYTHONDONTWRITEBYTECODE = "1" },
+    environment = { LANG = "C.UTF-8", LC_ALL = "C.UTF-8" },
     checks = [{
       id = "acceptance",
       kind = "test",
-      program = input.python,
-      arguments = ["-I", "-B", "acceptance.py"],
+      program = input.nu,
+      arguments = ["acceptance.nu"],
       prerequisites = [],
       acceptance = ["accepted"],
       artifacts = ["artifacts/acceptance.json"],
       timeout_ms = 10000,
     }],
     reproducer = if input.kind == "bug" || input.kind == "already-satisfied" then "acceptance" else null,
-    protected_paths = ["acceptance.py", "requirements.txt"],
+    protected_paths = ["acceptance.nu", "requirements.txt"],
     allow_already_satisfied = input.kind == "already-satisfied",
     cairn = null,
   }

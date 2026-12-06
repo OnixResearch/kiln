@@ -1063,3 +1063,334 @@ mod tests {
     let hits = find_panicking_split_at_calls(bad_src);
     assert_eq!(hits.len(), 1, "expected 1 prod split_at hit, got {hits:?}");
 }
+
+const ZERO_PYTHON_POSIX_SKIP_DIRS: &[&str] = &["target", "vendor", ".git", ".jj", "node_modules"];
+
+const ZERO_PYTHON_INVOCATION_PREFIXES: &[&str] = &[
+    "workflows/",
+    "tools/",
+    "scripts/",
+    "runtime/",
+    "runbooks/",
+    "tests/",
+    "fixtures/",
+    "checks/",
+];
+
+const ZERO_POSIX_INVOCATION_PREFIXES: &[&str] = &[
+    "workflows/",
+    "tools/",
+    "scripts/",
+    "runbooks/",
+    "fixtures/",
+    "tests/",
+];
+
+const ZERO_POSIX_INVOCATION_PATTERNS: &[&str] = &[
+    "set -euo pipefail",
+    "set -uo pipefail",
+    "#!/bin/sh",
+    "#!/usr/bin/env sh",
+    "#!/bin/bash",
+    "#!/usr/bin/env bash",
+    "bash ",
+];
+
+const PORTABLE_CLI_TOOL_DIRS: &[&str] = &[
+    "crates/kiln-cli/src/gc_tools",
+    "crates/kiln-cli/src/ops_tools",
+    "crates/kiln-cli/src/repo_tools",
+    "crates/kiln-cli/src/seed_runbook",
+];
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_word(line: &str, needle: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = line.get(start..).and_then(|s| s.find(needle)) {
+        let idx = start.saturating_add(rel);
+        let before_ok = idx == 0
+            || bytes
+                .get(idx.saturating_sub(1))
+                .is_none_or(|&b| !is_ident_byte(b));
+        let end = idx.saturating_add(needle.len());
+        let after_ok = bytes.get(end).is_none_or(|&b| !is_ident_byte(b));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx.saturating_add(1);
+    }
+    false
+}
+
+fn contains_python_word(line: &str) -> bool {
+    contains_word(line, "python") || contains_word(line, "python3")
+}
+
+fn has_forbidden_shebang_bytes(prefix: &[u8]) -> bool {
+    if !prefix.starts_with(b"#!") {
+        return false;
+    }
+    let line_end = prefix
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(prefix.len());
+    let first_line = String::from_utf8_lossy(prefix.get(..line_end).unwrap_or(prefix))
+        .to_ascii_lowercase();
+    contains_python_word(&first_line)
+        || contains_word(&first_line, "sh")
+        || contains_word(&first_line, "bash")
+        || contains_word(&first_line, "dash")
+        || contains_word(&first_line, "ash")
+}
+
+fn is_python_invocation_checked_path(rel: &str) -> bool {
+    if rel == "flake.nix" {
+        return true;
+    }
+    if rel.starts_with("checks/structural-corpus/") || rel.ends_with(".md") {
+        return false;
+    }
+    ZERO_PYTHON_INVOCATION_PREFIXES
+        .iter()
+        .any(|prefix| rel.starts_with(prefix))
+}
+
+fn is_posix_invocation_checked_path(rel: &str) -> bool {
+    if rel.ends_with(".md") || rel == "fixtures/workspace-corpus/corpus.json" {
+        return false;
+    }
+    ZERO_POSIX_INVOCATION_PREFIXES
+        .iter()
+        .any(|prefix| rel.starts_with(prefix))
+}
+
+fn find_forbidden_python_or_posix_invocations(
+    rel: &str,
+    content: &str,
+) -> Vec<(usize, String)> {
+    let check_python = is_python_invocation_checked_path(rel);
+    let check_posix = is_posix_invocation_checked_path(rel);
+    if !check_python && !check_posix {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line_no = idx.saturating_add(1);
+        if check_posix {
+            for &pat in ZERO_POSIX_INVOCATION_PATTERNS {
+                if line.contains(pat) {
+                    hits.push((line_no, format!("POSIX pattern `{pat}` in `{trimmed}`")));
+                }
+            }
+        }
+        if trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        // Upstream Unikraft's plat/kvm/Linker.uk runs its own vendored build helper at link time.
+        if rel == "runtime/unikernel/default.nix" && trimmed == "python3" {
+            continue;
+        }
+        if check_python && (line.contains("pkgs.python") || contains_python_word(line)) {
+            hits.push((line_no, format!("Python reference `{trimmed}`")));
+        }
+    }
+    hits
+}
+
+fn find_unix_only_imports(source: &str) -> Vec<usize> {
+    let mut hits = Vec::new();
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if line.contains("std::os::unix") || line.contains("os::unix::") {
+            hits.push(idx.saturating_add(1));
+        }
+    }
+    hits
+}
+
+fn scan_dir_for_python_and_posix(
+    root: &Path,
+    dir: &Path,
+    violations: &mut Vec<String>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| format!("failed to read directory {}: {err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("dir entry error in {}: {err}", dir.display()))?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("file_type error for {}: {err}", path.display()))?;
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        if file_type.is_dir() {
+            if ZERO_PYTHON_POSIX_SKIP_DIRS.contains(&name.as_ref()) {
+                continue;
+            }
+            if name == "__pycache__" {
+                violations.push(format!("{rel}: forbidden __pycache__ directory"));
+                continue;
+            }
+            scan_dir_for_python_and_posix(root, &path, violations)?;
+            continue;
+        }
+
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if ext == "py" || ext == "pyc" {
+                violations.push(format!("{rel}: forbidden Python file"));
+            } else if ext == "sh" {
+                violations.push(format!("{rel}: forbidden POSIX shell .sh file"));
+            }
+        }
+
+        if file_type.is_symlink() || !file_type.is_file() {
+            continue;
+        }
+
+        let mut file = fs::File::open(&path)
+            .map_err(|err| format!("failed to open {rel}: {err}"))?;
+        let mut head = [0u8; 256];
+        let n = std::io::Read::read(&mut file, &mut head)
+            .map_err(|err| format!("failed to read header of {rel}: {err}"))?;
+        if has_forbidden_shebang_bytes(head.get(..n).unwrap_or(&[])) {
+            violations.push(format!("{rel}:1: forbidden Python/POSIX shebang"));
+        }
+
+        if is_python_invocation_checked_path(&rel) || is_posix_invocation_checked_path(&rel) {
+            let bytes = fs::read(&path)
+                .map_err(|err| format!("failed to read {rel}: {err}"))?;
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                for (line_no, detail) in find_forbidden_python_or_posix_invocations(&rel, text) {
+                    violations.push(format!("{rel}:{line_no}: forbidden {detail}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_python_and_zero_posix_ratchet() -> Result<(), String> {
+    let root = workspace_root()?;
+    let mut violations = Vec::new();
+    scan_dir_for_python_and_posix(&root, &root, &mut violations)?;
+
+    for &tool_dir in PORTABLE_CLI_TOOL_DIRS {
+        let dir = root.join(tool_dir);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut rs_files = Vec::new();
+        collect_rs_files(&dir, &mut rs_files)?;
+        for file in rs_files {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let src =
+                fs::read_to_string(&file).map_err(|err| format!("failed to read {rel}: {err}"))?;
+            for line_no in find_unix_only_imports(&src) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden std::os::unix import in portable CLI tool"
+                ));
+            }
+        }
+    }
+
+    if !violations.is_empty() {
+        violations.sort();
+        return Err(format!(
+            "zero-Python / zero-POSIX repository invariant violated ({} findings):\n{}",
+            violations.len(),
+            violations.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_zero_python_and_zero_posix_ratchet_rejects_violations() {
+    assert!(has_forbidden_shebang_bytes(
+        b"#!/usr/bin/env python3\nprint(1)\n"
+    ));
+    assert!(has_forbidden_shebang_bytes(b"#!/usr/bin/python\nprint(1)\n"));
+    assert!(has_forbidden_shebang_bytes(b"#!/bin/sh\necho ok\n"));
+    assert!(has_forbidden_shebang_bytes(b"#!/usr/bin/env bash\necho ok\n"));
+    assert!(!has_forbidden_shebang_bytes(
+        b"#!/usr/bin/env nu\nprint ok\n"
+    ));
+    assert!(!has_forbidden_shebang_bytes(
+        b"#!/usr/bin/env nushell\nprint ok\n"
+    ));
+    assert!(!has_forbidden_shebang_bytes(
+        b"#!/usr/bin/env -S cargo +nightly -Zscript\nfn main() {}\n"
+    ));
+
+    let wf_py_hits = find_forbidden_python_or_posix_invocations(
+        "workflows/kiln-gc.ncl",
+        "python3 -c 'print(1)'\n",
+    );
+    assert_eq!(
+        wf_py_hits.len(),
+        1,
+        "expected 1 python hit, got {wf_py_hits:?}"
+    );
+
+    let wf_posix_hits = find_forbidden_python_or_posix_invocations(
+        "workflows/kiln-gc.ncl",
+        "set -euo pipefail\nbash scripts/foo.sh\n",
+    );
+    assert_eq!(
+        wf_posix_hits.len(),
+        2,
+        "expected 2 POSIX hits, got {wf_posix_hits:?}"
+    );
+
+    let flake_hits = find_forbidden_python_or_posix_invocations(
+        "flake.nix",
+        "nativeBuildInputs = [ pkgs.python3 pkgs.nushell ];\n",
+    );
+    assert_eq!(
+        flake_hits.len(),
+        1,
+        "expected 1 flake.nix hit, got {flake_hits:?}"
+    );
+
+    let unix_hits = find_unix_only_imports(
+        "use std::os::unix::fs::PermissionsExt;\n// std::os::unix in comment is ignored\n",
+    );
+    assert_eq!(unix_hits, vec![1]);
+
+    assert!(is_python_invocation_checked_path("workflows/kiln-gc.ncl"));
+    assert!(is_python_invocation_checked_path("flake.nix"));
+    assert!(!is_python_invocation_checked_path(
+        "checks/structural-corpus/baseline.csv"
+    ));
+    assert!(!is_python_invocation_checked_path(
+        "fixtures/mantle/foreign-realize/SOURCE.md"
+    ));
+    assert!(is_posix_invocation_checked_path(
+        "fixtures/implementation-qualification/scenarios.json"
+    ));
+    assert!(!is_posix_invocation_checked_path(
+        "fixtures/workspace-corpus/corpus.json"
+    ));
+}

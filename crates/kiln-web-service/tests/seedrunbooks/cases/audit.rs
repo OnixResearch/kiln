@@ -5,13 +5,13 @@ fn run_scan_script(
     expected_sec_rev: &str,
 ) -> super::super::TestResult<Vec<u8>> {
     let script_path = super::super::catalog_dir()?.join(
-        "packs/kiln-seed-runbooks/workflow-templates/security-audit/assets/run-security-audit.py",
+        "packs/kiln-seed-runbooks/workflow-templates/security-audit/assets/run-security-audit.nu",
     );
     let target_checkout = dir.join("repos/kiln-security-audit");
     let receipt_out = dir.join("security-audit-receipt.json");
     let cargo_target = dir.join("cargo-target/security-audit");
     let script_output = super::super::hermetic_asset_script_command(
-        std::ffi::OsStr::new("python3"),
+        std::ffi::OsStr::new("nu"),
         &script_path,
         &target_checkout,
         &cargo_target,

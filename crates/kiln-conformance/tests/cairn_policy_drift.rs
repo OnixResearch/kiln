@@ -1439,7 +1439,7 @@ fn cairn_pin_revisions_are_aligned_across_repo() -> Result<(), String> {
     let cairn_source = parse_json(&read_repo_file("vendor/cairn.source.json")?)?;
     let verifier_source = parse_json(&read_repo_file("vendor/cairn-verifier.source.json")?)?;
     let provenance = read_repo_file("cairn-policy/PROVENANCE.md")?;
-    let import_script = read_repo_file("scripts/import-cairn-policy.sh")?;
+    let import_script = read_repo_file("scripts/import-cairn-policy.nu")?;
     let flake_nix = read_repo_file("flake.nix")?;
 
     let cairn_commit = cairn_source
@@ -1463,10 +1463,10 @@ fn cairn_pin_revisions_are_aligned_across_repo() -> Result<(), String> {
             "cairn-policy/PROVENANCE.md does not record pinned revision {cairn_commit}"
         ));
     }
-    let expected_script_pin = format!("revision={cairn_commit}");
+    let expected_script_pin = format!("const REVISION = \"{cairn_commit}\"");
     if !import_script.contains(&expected_script_pin) {
         return Err(format!(
-            "scripts/import-cairn-policy.sh missing `{expected_script_pin}`"
+            "scripts/import-cairn-policy.nu missing `{expected_script_pin}`"
         ));
     }
     let expected_flake_url = format!("github:OnixResearch/cairn/{cairn_commit}");

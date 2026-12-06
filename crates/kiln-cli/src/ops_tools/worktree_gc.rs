@@ -1,0 +1,1460 @@
+//! Canonical OnixResearch repository & git worktree hygiene CLI (`onix-worktree-gc`).
+//!
+//! Pure core classification and claim-matching logic paired with a thin imperative shell
+//! over `git`, filesystem discovery, and the Kiln HTTP claims API.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::common::{expand_tilde, resolve_path_lossy};
+
+pub const DEFAULT_ROOTS: &[&str] = &[
+    "/home/brittonr/git/onix-core",
+    "/home/brittonr/git/OnixResearch",
+];
+pub const DEFAULT_CLAIMS_URL: &str = "http://127.0.0.1:8095/v1/claims";
+pub const DEFAULT_WORKTREE_ROOT: &str = "~/.local/state/worktrees";
+const CLAIMS_HTTP_TIMEOUT_SECS: u64 = 3;
+
+pub const BUCKET_CLAIMED_SKIP: &str = "CLAIMED_SKIP";
+pub const BUCKET_BROKEN_ADMIN: &str = "BROKEN_ADMIN";
+pub const BUCKET_STALE_DIRTY: &str = "STALE_DIRTY";
+pub const BUCKET_UNPUSHED: &str = "UNPUSHED";
+pub const BUCKET_SAFE_PRUNE: &str = "SAFE_PRUNE";
+
+pub const ALL_BUCKETS: &[&str] = &[
+    BUCKET_CLAIMED_SKIP,
+    BUCKET_BROKEN_ADMIN,
+    BUCKET_STALE_DIRTY,
+    BUCKET_UNPUSHED,
+    BUCKET_SAFE_PRUNE,
+];
+
+/// Single entry parsed from `git worktree list --porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeEntry {
+    pub path: String,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub bare: bool,
+    pub locked: bool,
+    pub prunable: bool,
+    pub prunable_reason: Option<String>,
+    pub is_main: bool,
+}
+
+/// Normalized open Kiln claim targeting a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimInfo {
+    pub repository: String,
+    pub fence: Option<i64>,
+    pub holder_tool: Option<String>,
+    pub holder_host: Option<String>,
+    pub holder_session: Option<String>,
+    pub scope_path: Option<String>,
+}
+
+/// Classified secondary worktree record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeAuditItem {
+    pub bucket: String,
+    pub reason: String,
+    pub worktree_path: String,
+    pub canonical_repo: String,
+    pub repo_slug: Option<String>,
+    pub branch: Option<String>,
+    pub head: Option<String>,
+    pub detached: bool,
+    pub locked: bool,
+    pub prunable: bool,
+    pub stray_in_root: bool,
+    pub claims: Vec<ClaimInfo>,
+    pub applied_action: Option<String>,
+    pub apply_error: Option<String>,
+}
+
+/// Structured report emitted by `scan` (JSON or formatted human report).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanReport {
+    pub apply: bool,
+    pub roots: Vec<String>,
+    pub claims_url: String,
+    pub claims_status: String,
+    pub claims_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub claimed_repos: Vec<String>,
+    pub canonical_repo_count: usize,
+    pub total_worktrees: usize,
+    pub counts: BTreeMap<String, usize>,
+    pub worktrees: Vec<WorktreeAuditItem>,
+    pub stray_non_git_dirs: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Pure core functions
+// ---------------------------------------------------------------------------
+
+/// Extract normalized lowercase `owner/repo` from a Git remote URL.
+///
+/// Returns `None` for non-repository-slug transports (`aspen://`, `rad://`, `rad::`,
+/// or bare local filesystem paths).
+#[must_use]
+pub fn parse_remote_repo_slug(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("aspen://")
+        || trimmed.starts_with("rad://")
+        || trimmed.starts_with("rad::")
+    {
+        return None;
+    }
+
+    // URL transport: (http|https|ssh|git)://[user@]host/owner/repo[.git][/]
+    let url_rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("ssh://"))
+        .or_else(|| trimmed.strip_prefix("git://"));
+    if let Some(after_scheme) = url_rest {
+        let (host_part, path_part) = after_scheme.split_once('/')?;
+        if host_part.is_empty() || host_part.chars().any(char::is_whitespace) {
+            return None;
+        }
+        return parse_owner_repo_path(path_part);
+    }
+
+    // SCP-like syntax: [user@]host:owner/repo[.git][/]
+    if let Some((left, right)) = trimmed.split_once(':') {
+        if left.is_empty()
+            || left.contains('/')
+            || left.chars().any(char::is_whitespace)
+            || right.is_empty()
+        {
+            return None;
+        }
+        return parse_owner_repo_path(right);
+    }
+
+    None
+}
+
+fn parse_owner_repo_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end_matches('/');
+    let (owner, repo_raw) = trimmed.split_once('/')?;
+    if owner.is_empty()
+        || repo_raw.is_empty()
+        || owner.chars().any(char::is_whitespace)
+        || repo_raw.contains('/')
+        || repo_raw.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let repo = repo_raw.strip_suffix(".git").unwrap_or(repo_raw);
+    if repo.is_empty() {
+        return None;
+    }
+    Some(format!("{}/{}", owner.to_lowercase(), repo.to_lowercase()))
+}
+
+/// Parse `/v1/claims` JSON into `{lowercase_owner_repo: [ClaimInfo, ...]}`.
+pub fn parse_open_claim_repos(payload: &Value) -> Result<BTreeMap<String, Vec<ClaimInfo>>, String> {
+    let raw_claims = match payload {
+        Value::Object(map) => match map.get("claims") {
+            Some(Value::Array(arr)) => arr.as_slice(),
+            None => &[],
+            Some(_) => return Err(String::from("Claims payload 'claims' field must be a list")),
+        },
+        Value::Array(arr) => arr.as_slice(),
+        _ => return Err(String::from("Claims payload must be a JSON object or list")),
+    };
+
+    let mut by_repo: BTreeMap<String, Vec<ClaimInfo>> = BTreeMap::new();
+    for entry in raw_claims {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let state = obj
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("open")
+            .to_lowercase();
+        if state != "open" {
+            continue;
+        }
+        let Some(scope) = obj.get("scope").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(target) = scope.get("target").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(repo) = target.get("repository").and_then(Value::as_str) else {
+            continue;
+        };
+        if !repo.contains('/') {
+            continue;
+        }
+        let norm_repo = repo.trim().to_lowercase();
+        let holder = obj.get("holder").and_then(Value::as_object);
+        let scope_path = match scope.get("path") {
+            Some(Value::Object(pmap)) => pmap
+                .get("path")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            Some(Value::String(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let fence = obj.get("fence").and_then(Value::as_i64);
+        let info = ClaimInfo {
+            repository: norm_repo.clone(),
+            fence,
+            holder_tool: holder
+                .and_then(|h| h.get("tool"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            holder_host: holder
+                .and_then(|h| h.get("host"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            holder_session: holder
+                .and_then(|h| h.get("session"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            scope_path,
+        };
+        by_repo.entry(norm_repo).or_default().push(info);
+    }
+    Ok(by_repo)
+}
+
+/// Parse `git worktree list --porcelain` output into `WorktreeEntry` records.
+#[must_use]
+pub fn parse_worktree_porcelain(output: &str) -> Vec<WorktreeEntry> {
+    let mut entries = Vec::new();
+    let mut path: Option<String> = None;
+    let mut head: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let mut detached = false;
+    let mut bare = false;
+    let mut locked = false;
+    let mut prunable = false;
+    let mut prunable_reason: Option<String> = None;
+
+    let flush = |entries: &mut Vec<WorktreeEntry>,
+                 path: &mut Option<String>,
+                 head: &mut Option<String>,
+                 branch: &mut Option<String>,
+                 detached: &mut bool,
+                 bare: &mut bool,
+                 locked: &mut bool,
+                 prunable: &mut bool,
+                 prunable_reason: &mut Option<String>| {
+        if let Some(p) = path.take() {
+            let is_main = entries.is_empty();
+            entries.push(WorktreeEntry {
+                path: p,
+                head: head.take(),
+                branch: branch.take(),
+                detached: *detached,
+                bare: *bare,
+                locked: *locked,
+                prunable: *prunable,
+                prunable_reason: prunable_reason.take(),
+                is_main,
+            });
+        }
+        *head = None;
+        *branch = None;
+        *detached = false;
+        *bare = false;
+        *locked = false;
+        *prunable = false;
+        *prunable_reason = None;
+    };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            flush(
+                &mut entries,
+                &mut path,
+                &mut head,
+                &mut branch,
+                &mut detached,
+                &mut bare,
+                &mut locked,
+                &mut prunable,
+                &mut prunable_reason,
+            );
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            flush(
+                &mut entries,
+                &mut path,
+                &mut head,
+                &mut branch,
+                &mut detached,
+                &mut bare,
+                &mut locked,
+                &mut prunable,
+                &mut prunable_reason,
+            );
+            path = Some(rest.to_owned());
+        } else if let Some(rest) = line.strip_prefix("HEAD ") {
+            head = Some(rest.to_owned());
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            branch = Some(rest.to_owned());
+        } else if line == "detached" {
+            detached = true;
+        } else if line == "bare" {
+            bare = true;
+        } else if line == "locked" || line.starts_with("locked ") {
+            locked = true;
+        } else if line == "prunable" {
+            prunable = true;
+            prunable_reason = None;
+        } else if let Some(rest) = line.strip_prefix("prunable ") {
+            prunable = true;
+            prunable_reason = Some(rest.to_owned());
+        }
+    }
+
+    flush(
+        &mut entries,
+        &mut path,
+        &mut head,
+        &mut branch,
+        &mut detached,
+        &mut bare,
+        &mut locked,
+        &mut prunable,
+        &mut prunable_reason,
+    );
+    entries
+}
+
+/// Classify a secondary worktree into one of the five canonical buckets.
+#[must_use]
+pub fn classify_worktree(
+    is_claimed: bool,
+    is_prunable_or_missing: bool,
+    is_clean: Option<bool>,
+    is_pushed_to_remote: Option<bool>,
+    dirty_error: Option<&str>,
+) -> (&'static str, String) {
+    if is_claimed {
+        return (
+            BUCKET_CLAIMED_SKIP,
+            String::from("repo has an active Kiln claim"),
+        );
+    }
+    if is_prunable_or_missing {
+        return (
+            BUCKET_BROKEN_ADMIN,
+            String::from("worktree directory missing or prunable in git admin"),
+        );
+    }
+    if let Some(err) = dirty_error {
+        return (
+            BUCKET_STALE_DIRTY,
+            format!("failed to inspect working tree ({err})"),
+        );
+    }
+    if is_clean != Some(true) {
+        return (
+            BUCKET_STALE_DIRTY,
+            String::from("working tree has staged, unstaged, or untracked changes"),
+        );
+    }
+    if is_pushed_to_remote != Some(true) {
+        return (
+            BUCKET_UNPUSHED,
+            String::from("HEAD is not an ancestor of any refs/remotes/* ref"),
+        );
+    }
+    (
+        BUCKET_SAFE_PRUNE,
+        String::from("unclaimed, clean tree, HEAD is an ancestor of a remote-tracking ref"),
+    )
+}
+
+/// Return `true` if a top-level root entry name matches known stray patterns.
+#[must_use]
+pub fn is_stray_worktree_name(name: &str) -> bool {
+    if name.starts_with("chaoscontrol-") || name.starts_with("octet-") || name.contains("-wt-") {
+        return true;
+    }
+    if let Some(rest) = name.strip_prefix("aspen-w")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    if ends_with_dash_eight_digits(name) {
+        return true;
+    }
+    false
+}
+
+fn ends_with_dash_eight_digits(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 9 {
+        return false;
+    }
+    let split_idx = bytes.len().saturating_sub(9);
+    let Some(tail) = bytes.get(split_idx..) else {
+        return false;
+    };
+    tail.first() == Some(&b'-')
+        && tail
+            .get(1..)
+            .is_some_and(|digits| digits.len() == 8 && digits.iter().all(u8::is_ascii_digit))
+}
+
+/// Validate `<org/repo>` and `<slug>` for `onix-worktree-gc new`.
+pub fn validate_new_args(repo_arg: &str, slug: &str) -> Result<(String, String, String), String> {
+    let parts: Vec<&str> = repo_arg.trim().split('/').collect();
+    let (Some(&org), Some(&repo)) = (parts.first(), parts.get(1)) else {
+        return Err(format!("Expected <org/repo>, got {repo_arg:?}"));
+    };
+    if parts.len() != 2 || org.is_empty() || repo.is_empty() {
+        return Err(format!("Expected <org/repo>, got {repo_arg:?}"));
+    }
+    let clean_slug = slug.trim();
+    if clean_slug.is_empty() {
+        return Err(String::from("Slug must not be empty"));
+    }
+    for part in [org, repo, clean_slug] {
+        if part == "."
+            || part == ".."
+            || part.contains('/')
+            || part.contains('\\')
+            || part.starts_with('-')
+        {
+            return Err(format!("Unsafe path component: {part:?}"));
+        }
+    }
+    Ok((org.to_owned(), repo.to_owned(), clean_slug.to_owned()))
+}
+
+/// Format scan/apply results for human operators.
+#[must_use]
+pub fn format_human_report(report: &ScanReport) -> String {
+    let mut lines = Vec::new();
+    let mode = if report.apply { "APPLY" } else { "DRY-RUN" };
+    lines.push(format!("onix-worktree-gc ({mode})"));
+    lines.push(format!("Roots: {}", report.roots.join(", ")));
+    lines.push(format!(
+        "Canonical repos: {} | Secondary worktrees: {}",
+        report.canonical_repo_count, report.total_worktrees
+    ));
+
+    match report.claims_status.as_str() {
+        "loaded" => lines.push(format!(
+            "Kiln claims: loaded {} claimed repo(s) from {}",
+            report.claimed_repos.len(),
+            report.claims_url
+        )),
+        "ignored" => lines.push(String::from("Kiln claims: IGNORED (--ignore-claims)")),
+        _ => lines.push(format!(
+            "Kiln claims: WARNING unreachable ({})",
+            report.claims_error.as_deref().unwrap_or("unknown error")
+        )),
+    }
+
+    let summary_parts: Vec<String> = ALL_BUCKETS
+        .iter()
+        .map(|b| format!("{b}={}", report.counts.get(*b).copied().unwrap_or(0)))
+        .collect();
+    lines.push(format!("Buckets: {}", summary_parts.join(" | ")));
+
+    let stray_count = report.worktrees.iter().filter(|w| w.stray_in_root).count();
+    if stray_count > 0 {
+        lines.push(format!(
+            "Stray top-level worktrees under root(s): {stray_count}"
+        ));
+    }
+
+    for &bucket in ALL_BUCKETS {
+        let items: Vec<&WorktreeAuditItem> = report
+            .worktrees
+            .iter()
+            .filter(|w| w.bucket == bucket)
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        lines.push(String::new());
+        lines.push(format!("[{bucket}] ({})", items.len()));
+        for item in items {
+            let repo_label = item
+                .repo_slug
+                .as_deref()
+                .or_else(|| {
+                    Path::new(&item.canonical_repo)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                })
+                .unwrap_or(&item.canonical_repo);
+            let mut flags = Vec::new();
+            if item.stray_in_root {
+                flags.push(String::from("stray-root"));
+            }
+            if item.locked {
+                flags.push(String::from("locked"));
+            }
+            if let Some(ref br) = item.branch {
+                flags.push(br.strip_prefix("refs/heads/").unwrap_or(br).to_owned());
+            } else if item.detached {
+                flags.push(String::from("detached"));
+            }
+            if let Some(ref action) = item.applied_action {
+                flags.push(format!("action={action}"));
+            }
+            if let Some(ref err) = item.apply_error {
+                flags.push(format!("error={err}"));
+            }
+            let flag_str = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", flags.join(", "))
+            };
+            lines.push(format!(
+                "  - {} [{repo_label}]{flag_str}",
+                item.worktree_path
+            ));
+        }
+    }
+
+    if !report.stray_non_git_dirs.is_empty() {
+        lines.push(String::new());
+        lines.push(format!(
+            "[STRAY_NON_GIT_DIRS] ({}) (informational only; never auto-deleted)",
+            report.stray_non_git_dirs.len()
+        ));
+        for p in &report.stray_non_git_dirs {
+            lines.push(format!("  - {p}"));
+        }
+    }
+
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Thin imperative shell
+// ---------------------------------------------------------------------------
+
+struct GitOutput {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_git(repo_or_wt: &Path, args: &[&str]) -> GitOutput {
+    match Command::new("git")
+        .arg("-C")
+        .arg(repo_or_wt)
+        .args(args)
+        .output()
+    {
+        Ok(out) => GitOutput {
+            code: out.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        },
+        Err(err) => GitOutput {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!("failed to spawn git: {err}"),
+        },
+    }
+}
+
+/// Fetch and parse open claims from the Kiln HTTP API.
+pub fn fetch_open_claims(claims_url: &str) -> Result<BTreeMap<String, Vec<ClaimInfo>>, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(CLAIMS_HTTP_TIMEOUT_SECS))
+        .build();
+    let resp = agent
+        .get(claims_url)
+        .set("Accept", "application/json")
+        .call()
+        .map_err(|err| err.to_string())?;
+    let status = resp.status();
+    if status != 200 {
+        return Err(format!("HTTP {status} from {claims_url}"));
+    }
+    let body = resp
+        .into_string()
+        .map_err(|err| format!("failed reading response from {claims_url}: {err}"))?;
+    let payload: Value =
+        serde_json::from_str(&body).map_err(|err| format!("invalid JSON from {claims_url}: {err}"))?;
+    parse_open_claim_repos(&payload)
+}
+
+fn resolve_canonical_repo_from_git_file(git_file: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(git_file).ok()?;
+    for line in text.lines() {
+        if let Some(raw_gitdir) = line.strip_prefix("gitdir:") {
+            let trimmed = raw_gitdir.trim();
+            let candidate = Path::new(trimmed);
+            let full = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                git_file.parent()?.join(candidate)
+            };
+            let resolved = resolve_path_lossy(&full);
+            let parent = resolved.parent()?;
+            let grandparent = parent.parent()?;
+            if parent.file_name().and_then(|s| s.to_str()) == Some("worktrees")
+                && grandparent.file_name().and_then(|s| s.to_str()) == Some(".git")
+            {
+                return grandparent.parent().map(resolve_path_lossy);
+            }
+        }
+    }
+    None
+}
+
+/// Discover canonical repos, top-level stray linked worktrees, and stray non-git dirs.
+#[must_use]
+pub fn discover_roots(roots: &[PathBuf]) -> (Vec<PathBuf>, BTreeSet<PathBuf>, Vec<String>) {
+    let mut canonical_repos = Vec::new();
+    let mut seen_repos = BTreeSet::new();
+    let mut stray_top_level_worktrees = BTreeSet::new();
+    let mut stray_non_git_dirs = Vec::new();
+
+    let mut add_repo = |repo_path: &Path| {
+        let resolved = resolve_path_lossy(repo_path);
+        if !seen_repos.contains(&resolved) && resolved.join(".git").is_dir() {
+            seen_repos.insert(resolved.clone());
+            canonical_repos.push(resolved);
+        }
+    };
+
+    for raw_root in roots {
+        let root = expand_tilde(&raw_root.to_string_lossy());
+        if !root.exists() {
+            continue;
+        }
+        let resolved_root = resolve_path_lossy(&root);
+        if resolved_root.join(".git").is_dir() {
+            add_repo(&resolved_root);
+        }
+        if !resolved_root.is_dir() {
+            continue;
+        }
+        let Ok(read_dir) = fs::read_dir(&resolved_root) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = read_dir.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+        for child in children {
+            let Some(name) = child.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !child.is_dir() || name.starts_with('.') {
+                continue;
+            }
+            let child_git = child.join(".git");
+            if child_git.is_dir() {
+                add_repo(&child);
+            } else if child_git.is_file() {
+                stray_top_level_worktrees.insert(resolve_path_lossy(&child));
+                if let Some(parent_repo) = resolve_canonical_repo_from_git_file(&child_git) {
+                    add_repo(&parent_repo);
+                }
+            } else if is_stray_worktree_name(name) {
+                stray_non_git_dirs.push(resolve_path_lossy(&child).to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    (
+        canonical_repos,
+        stray_top_level_worktrees,
+        stray_non_git_dirs,
+    )
+}
+
+/// Return normalized `owner/repo` slugs from `origin` and `github` remotes.
+#[must_use]
+pub fn get_repo_remote_slugs(repo_path: &Path) -> Vec<String> {
+    let res = run_git(repo_path, &["remote", "-v"]);
+    if res.code != 0 {
+        return Vec::new();
+    }
+    let mut slugs = Vec::new();
+    let mut seen = BTreeSet::new();
+    for line in res.stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(remote_name), Some(remote_url)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if remote_name != "origin" && remote_name != "github" {
+            continue;
+        }
+        if let Some(slug) = parse_remote_repo_slug(remote_url)
+            && seen.insert(slug.clone())
+        {
+            slugs.push(slug);
+        }
+    }
+    slugs
+}
+
+fn is_head_ancestor_of_remote(
+    repo_path: &Path,
+    head_sha: Option<&str>,
+    cache: &mut BTreeMap<(PathBuf, String), bool>,
+) -> bool {
+    let Some(sha) = head_sha.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let key = (repo_path.to_path_buf(), sha.to_owned());
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
+    }
+    let res = run_git(repo_path, &["for-each-ref", "--contains", sha, "refs/remotes/"]);
+    let pushed = res.code == 0 && !res.stdout.trim().is_empty();
+    cache.insert(key, pushed);
+    pushed
+}
+
+fn check_worktree_clean(wt_path: &Path) -> (Option<bool>, Option<String>) {
+    let res = run_git(wt_path, &["status", "--porcelain=v1", "-uall"]);
+    if res.code != 0 {
+        let err = if res.stderr.trim().is_empty() {
+            format!("git status exited {}", res.code)
+        } else {
+            res.stderr.trim().to_owned()
+        };
+        return (None, Some(err));
+    }
+    (Some(res.stdout.trim().is_empty()), None)
+}
+
+fn is_under_root_top_level(wt_path: &Path, roots: &[PathBuf]) -> bool {
+    let resolved = resolve_path_lossy(wt_path);
+    let Some(resolved_parent) = resolved.parent() else {
+        return false;
+    };
+    for root in roots {
+        let expanded = expand_tilde(&root.to_string_lossy());
+        if expanded.exists() && resolve_path_lossy(&expanded) == resolved_parent {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan worktrees across `roots`, classify them, and optionally prune safe entries.
+#[must_use]
+pub fn scan_and_maybe_apply(
+    roots: &[PathBuf],
+    claims_url: &str,
+    ignore_claims: bool,
+    apply: bool,
+) -> (i32, ScanReport) {
+    let expanded_root_strings: Vec<String> = roots
+        .iter()
+        .map(|r| expand_tilde(&r.to_string_lossy()).to_string_lossy().into_owned())
+        .collect();
+
+    let mut claims_by_repo: BTreeMap<String, Vec<ClaimInfo>> = BTreeMap::new();
+    let claims_status: String;
+    let mut claims_error: Option<String> = None;
+
+    if ignore_claims {
+        claims_status = String::from("ignored");
+    } else {
+        match fetch_open_claims(claims_url) {
+            Ok(map) => {
+                claims_by_repo = map;
+                claims_status = String::from("loaded");
+            }
+            Err(err) => {
+                claims_status = String::from("unreachable");
+                claims_error = Some(err);
+            }
+        }
+    }
+
+    if apply && claims_status == "unreachable" && !ignore_claims {
+        let counts: BTreeMap<String, usize> =
+            ALL_BUCKETS.iter().map(|&b| (b.to_owned(), 0)).collect();
+        let err_detail = claims_error.as_deref().unwrap_or("unreachable");
+        let report = ScanReport {
+            apply,
+            roots: expanded_root_strings,
+            claims_url: claims_url.to_owned(),
+            claims_status,
+            claims_error: claims_error.clone(),
+            error: Some(format!(
+                "Refusing --apply because Kiln claims endpoint {claims_url:?} is unreachable ({err_detail}). Pass --ignore-claims to override."
+            )),
+            claimed_repos: Vec::new(),
+            canonical_repo_count: 0,
+            total_worktrees: 0,
+            counts,
+            worktrees: Vec::new(),
+            stray_non_git_dirs: Vec::new(),
+        };
+        return (2, report);
+    }
+
+    let (canonical_repos, stray_top_level_set, stray_non_git_dirs) = discover_roots(roots);
+    let mut ancestor_cache = BTreeMap::new();
+    let mut seen_worktrees = BTreeSet::new();
+    let mut items = Vec::new();
+    let mut repos_with_broken_admin_unclaimed = BTreeSet::new();
+
+    for repo in &canonical_repos {
+        let remote_slugs = get_repo_remote_slugs(repo);
+        let mut matched_claims = Vec::new();
+        let mut matched_slug = remote_slugs.first().cloned();
+        for slug in &remote_slugs {
+            if let Some(repo_claims) = claims_by_repo.get(slug) {
+                matched_claims.extend(repo_claims.iter().cloned());
+                matched_slug = Some(slug.clone());
+            }
+        }
+        let is_claimed = !matched_claims.is_empty();
+
+        let wt_res = run_git(repo, &["worktree", "list", "--porcelain"]);
+        if wt_res.code != 0 {
+            continue;
+        }
+        let entries = parse_worktree_porcelain(&wt_res.stdout);
+
+        for entry in entries {
+            if entry.is_main {
+                continue;
+            }
+            let wt_path = PathBuf::from(&entry.path);
+            let resolved_wt = if wt_path.exists() {
+                resolve_path_lossy(&wt_path)
+            } else {
+                wt_path.clone()
+            };
+            if !seen_worktrees.insert(resolved_wt.clone()) {
+                continue;
+            }
+
+            let missing_or_prunable = entry.prunable || !wt_path.exists();
+            let mut is_clean: Option<bool> = None;
+            let mut dirty_err: Option<String> = None;
+            let mut is_pushed: Option<bool> = None;
+
+            if !is_claimed && !missing_or_prunable {
+                let (clean, err) = check_worktree_clean(&wt_path);
+                is_clean = clean;
+                dirty_err = err;
+                if is_clean == Some(true) {
+                    let head_sha = if let Some(ref h) = entry.head {
+                        Some(h.clone())
+                    } else {
+                        let rev_res = run_git(&wt_path, &["rev-parse", "--verify", "HEAD"]);
+                        (rev_res.code == 0).then(|| rev_res.stdout.trim().to_owned())
+                    };
+                    is_pushed = Some(is_head_ancestor_of_remote(
+                        repo,
+                        head_sha.as_deref(),
+                        &mut ancestor_cache,
+                    ));
+                }
+            }
+
+            let (bucket, reason) = classify_worktree(
+                is_claimed,
+                missing_or_prunable,
+                is_clean,
+                is_pushed,
+                dirty_err.as_deref(),
+            );
+
+            let stray_in_root =
+                stray_top_level_set.contains(&resolved_wt) || is_under_root_top_level(&wt_path, roots);
+
+            let mut applied_action = None;
+            let mut apply_error = None;
+
+            if apply && bucket == BUCKET_SAFE_PRUNE {
+                if entry.locked {
+                    apply_error = Some(String::from("skipped locked worktree"));
+                } else {
+                    let wt_str = wt_path.to_string_lossy().into_owned();
+                    let rm_res = run_git(repo, &["worktree", "remove", &wt_str]);
+                    if rm_res.code == 0 {
+                        applied_action = Some(String::from("removed"));
+                    } else {
+                        let msg = if rm_res.stderr.trim().is_empty() {
+                            format!("exit {}", rm_res.code)
+                        } else {
+                            rm_res.stderr.trim().to_owned()
+                        };
+                        apply_error = Some(msg);
+                    }
+                }
+            } else if apply && bucket == BUCKET_BROKEN_ADMIN && !is_claimed {
+                repos_with_broken_admin_unclaimed.insert(repo.clone());
+                applied_action = Some(String::from("pruned_admin"));
+            }
+
+            items.push(WorktreeAuditItem {
+                bucket: bucket.to_owned(),
+                reason,
+                worktree_path: entry.path,
+                canonical_repo: repo.to_string_lossy().into_owned(),
+                repo_slug: matched_slug.clone(),
+                branch: entry.branch,
+                head: entry.head,
+                detached: entry.detached,
+                locked: entry.locked,
+                prunable: missing_or_prunable,
+                stray_in_root,
+                claims: matched_claims.clone(),
+                applied_action,
+                apply_error,
+            });
+        }
+    }
+
+    if apply {
+        let mut prune_errors: BTreeMap<String, String> = BTreeMap::new();
+        for repo in &repos_with_broken_admin_unclaimed {
+            let prune_res = run_git(repo, &["worktree", "prune"]);
+            if prune_res.code != 0 {
+                let msg = if prune_res.stderr.trim().is_empty() {
+                    format!("exit {}", prune_res.code)
+                } else {
+                    prune_res.stderr.trim().to_owned()
+                };
+                prune_errors.insert(repo.to_string_lossy().into_owned(), msg);
+            }
+        }
+        if !prune_errors.is_empty() {
+            for item in &mut items {
+                if item.bucket == BUCKET_BROKEN_ADMIN
+                    && let Some(err) = prune_errors.get(&item.canonical_repo)
+                {
+                    item.applied_action = None;
+                    item.apply_error = Some(err.clone());
+                }
+            }
+        }
+    }
+
+    let mut counts: BTreeMap<String, usize> =
+        ALL_BUCKETS.iter().map(|&b| (b.to_owned(), 0)).collect();
+    for item in &items {
+        let entry = counts.entry(item.bucket.clone()).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    let had_apply_error = items.iter().any(|i| i.apply_error.is_some());
+    let report = ScanReport {
+        apply,
+        roots: expanded_root_strings,
+        claims_url: claims_url.to_owned(),
+        claims_status,
+        claims_error,
+        error: None,
+        claimed_repos: claims_by_repo.keys().cloned().collect(),
+        canonical_repo_count: canonical_repos.len(),
+        total_worktrees: items.len(),
+        counts,
+        worktrees: items,
+        stray_non_git_dirs,
+    };
+    (if had_apply_error { 1 } else { 0 }, report)
+}
+
+fn find_canonical_repo(org: &str, repo: &str, roots: &[PathBuf]) -> Option<PathBuf> {
+    let target_slug = format!("{}/{}", org.to_lowercase(), repo.to_lowercase());
+    let (canonical_repos, _, _) = discover_roots(roots);
+    for candidate in &canonical_repos {
+        if get_repo_remote_slugs(candidate)
+            .iter()
+            .any(|s| s == &target_slug)
+        {
+            return Some(candidate.clone());
+        }
+    }
+    for candidate in &canonical_repos {
+        if candidate
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(repo))
+        {
+            return Some(candidate.clone());
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let home_path = PathBuf::from(home);
+        for fb in [
+            home_path.join("git").join(org).join(repo),
+            home_path.join("git").join(repo),
+        ] {
+            if fb.join(".git").is_dir() {
+                return Some(resolve_path_lossy(&fb));
+            }
+        }
+    }
+    None
+}
+
+fn infer_repo_from_cwd() -> Option<String> {
+    let cwd = env::current_dir().ok()?;
+    let slugs = get_repo_remote_slugs(&cwd);
+    if let Some(first) = slugs.into_iter().next() {
+        return Some(first);
+    }
+    None
+}
+
+/// Arguments for creating a new ephemeral worktree via `onix-worktree-gc new`.
+#[derive(Debug, Clone)]
+pub struct NewWorktreeArgs<'a> {
+    pub repo_arg: &'a str,
+    pub slug: &'a str,
+    pub base_ref: Option<&'a str>,
+    pub worktree_root: Option<&'a str>,
+    pub roots: &'a [PathBuf],
+    pub json_output: bool,
+}
+
+/// Create a clean ephemeral worktree at `<worktree_root>/<org>/<repo>/<slug>`.
+pub fn cmd_new(opts: &NewWorktreeArgs<'_>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let (org, repo, clean_slug) = match validate_new_args(opts.repo_arg, opts.slug) {
+        Ok(parts) => parts,
+        Err(msg) => {
+            let _ = writeln!(err, "error: {msg}");
+            return 2;
+        }
+    };
+
+    let Some(canonical) = find_canonical_repo(&org, &repo, opts.roots) else {
+        let root_strs: Vec<String> = opts
+            .roots
+            .iter()
+            .map(|r| r.to_string_lossy().into_owned())
+            .collect();
+        let _ = writeln!(
+            err,
+            "error: canonical checkout for {org}/{repo} not found under {root_strs:?}"
+        );
+        return 1;
+    };
+
+    let raw_wt_root = opts
+        .worktree_root
+        .map(ToOwned::to_owned)
+        .or_else(|| env::var("ONIX_WORKTREE_ROOT").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| String::from(DEFAULT_WORKTREE_ROOT));
+    let wt_root_expanded = expand_tilde(&raw_wt_root);
+    let wt_root = if wt_root_expanded.exists() {
+        resolve_path_lossy(&wt_root_expanded)
+    } else {
+        wt_root_expanded
+    };
+    let dest = wt_root.join(&org).join(&repo).join(&clean_slug);
+    if dest.exists() {
+        let _ = writeln!(err, "error: destination already exists: {}", dest.display());
+        return 1;
+    }
+
+    if let Some(parent) = dest.parent()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        let _ = writeln!(
+            err,
+            "error: failed to create parent directory {}: {e}",
+            parent.display()
+        );
+        return 1;
+    }
+
+    let git_ref = opts.base_ref.unwrap_or("HEAD");
+    let dest_str = dest.to_string_lossy().into_owned();
+    let res = run_git(&canonical, &["worktree", "add", "--detach", &dest_str, git_ref]);
+    if res.code != 0 {
+        let msg = if !res.stderr.trim().is_empty() {
+            res.stderr.trim().to_owned()
+        } else if !res.stdout.trim().is_empty() {
+            res.stdout.trim().to_owned()
+        } else {
+            format!("git worktree add exited {}", res.code)
+        };
+        let _ = writeln!(err, "error: {msg}");
+        return 1;
+    }
+
+    if opts.json_output {
+        let payload = serde_json::json!({
+            "status": "created",
+            "canonical_repo": canonical.to_string_lossy(),
+            "worktree_path": dest.to_string_lossy(),
+            "base_ref": git_ref,
+        });
+        if let Ok(text) = serde_json::to_string_pretty(&payload) {
+            let _ = writeln!(out, "{text}");
+        }
+    } else {
+        let _ = writeln!(out, "{}", dest.display());
+    }
+    0
+}
+
+#[derive(Debug)]
+enum ParsedCli {
+    Help(String),
+    Scan {
+        apply: bool,
+        json: bool,
+        roots: Vec<PathBuf>,
+        claims_url: String,
+        ignore_claims: bool,
+    },
+    New {
+        repo: String,
+        slug: String,
+        base_ref: Option<String>,
+        worktree_root: Option<String>,
+        roots: Vec<PathBuf>,
+        json: bool,
+    },
+}
+
+const HELP_TEXT: &str = "\
+usage: onix-worktree-gc [scan|new] [OPTIONS]
+
+Subcommands:
+  scan [--apply] [--json] [--roots DIR... | --root DIR] [--claims-url URL] [--ignore-claims]
+      Audit (dry-run by default) and optionally prune safe worktrees.
+  new <org/repo> <slug> [base_ref] [--worktree-root DIR] [--roots DIR...] [--json]
+  new <slug> [--repo <org/repo>] [--base REF] [--root DIR] [--roots DIR...] [--json]
+      Create an ephemeral worktree under $ONIX_WORKTREE_ROOT/<org>/<repo>/<slug>.
+";
+
+fn default_roots_vec() -> Vec<PathBuf> {
+    DEFAULT_ROOTS.iter().map(PathBuf::from).collect()
+}
+
+fn parse_cli(raw_argv: &[String]) -> Result<ParsedCli, String> {
+    let mut argv: Vec<&str> = raw_argv.iter().map(String::as_str).collect();
+    if let Some(&first) = argv.first()
+        && (first == "-h" || first == "--help")
+    {
+        return Ok(ParsedCli::Help(String::from(HELP_TEXT)));
+    }
+    if argv.is_empty()
+        || (argv.first() != Some(&"scan")
+            && argv.first() != Some(&"new")
+            && argv.first().is_some_and(|s| s.starts_with('-')))
+    {
+        argv.insert(0, "scan");
+    }
+
+    let Some(&subcmd) = argv.first() else {
+        return Err(String::from("missing subcommand"));
+    };
+    let rest = argv.get(1..).unwrap_or(&[]);
+
+    match subcmd {
+        "scan" => parse_scan_args(rest),
+        "new" => parse_new_args(rest),
+        other => Err(format!(
+            "unknown subcommand {other:?} (expected 'scan' or 'new')"
+        )),
+    }
+}
+
+fn parse_scan_args(args: &[&str]) -> Result<ParsedCli, String> {
+    let mut apply = false;
+    let mut json = false;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut claims_url = String::from(DEFAULT_CLAIMS_URL);
+    let mut ignore_claims = false;
+    let mut idx = 0usize;
+
+    while let Some(&arg) = args.get(idx) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCli::Help(String::from(HELP_TEXT))),
+            "--apply" => {
+                apply = true;
+                idx = idx.saturating_add(1);
+            }
+            "--json" => {
+                json = true;
+                idx = idx.saturating_add(1);
+            }
+            "--ignore-claims" => {
+                ignore_claims = true;
+                idx = idx.saturating_add(1);
+            }
+            "--claims-url" => {
+                let Some(&val) = args.get(idx.saturating_add(1)) else {
+                    return Err(String::from("--claims-url requires a value"));
+                };
+                claims_url = val.to_owned();
+                idx = idx.saturating_add(2);
+            }
+            "--root" => {
+                let Some(&val) = args.get(idx.saturating_add(1)) else {
+                    return Err(String::from("--root requires a path"));
+                };
+                roots.push(PathBuf::from(val));
+                idx = idx.saturating_add(2);
+            }
+            "--roots" => {
+                idx = idx.saturating_add(1);
+                let mut added = 0usize;
+                while let Some(&val) = args.get(idx) {
+                    if val.starts_with('-') {
+                        break;
+                    }
+                    roots.push(PathBuf::from(val));
+                    added = added.saturating_add(1);
+                    idx = idx.saturating_add(1);
+                }
+                if added == 0 {
+                    return Err(String::from("--roots requires at least one path"));
+                }
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--claims-url=") {
+                    claims_url = val.to_owned();
+                    idx = idx.saturating_add(1);
+                } else if let Some(val) = other.strip_prefix("--root=") {
+                    roots.push(PathBuf::from(val));
+                    idx = idx.saturating_add(1);
+                } else {
+                    return Err(format!("unrecognized argument for scan: {other}"));
+                }
+            }
+        }
+    }
+
+    if roots.is_empty() {
+        roots = default_roots_vec();
+    }
+    Ok(ParsedCli::Scan {
+        apply,
+        json,
+        roots,
+        claims_url,
+        ignore_claims,
+    })
+}
+
+fn parse_new_args(args: &[&str]) -> Result<ParsedCli, String> {
+    let mut repo_flag: Option<String> = None;
+    let mut base_flag: Option<String> = None;
+    let mut worktree_root: Option<String> = None;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut json = false;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+
+    while let Some(&arg) = args.get(idx) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCli::Help(String::from(HELP_TEXT))),
+            "--json" => {
+                json = true;
+                idx = idx.saturating_add(1);
+            }
+            "--repo" => {
+                let Some(&val) = args.get(idx.saturating_add(1)) else {
+                    return Err(String::from("--repo requires <org/repo>"));
+                };
+                repo_flag = Some(val.to_owned());
+                idx = idx.saturating_add(2);
+            }
+            "--base" => {
+                let Some(&val) = args.get(idx.saturating_add(1)) else {
+                    return Err(String::from("--base requires a git ref"));
+                };
+                base_flag = Some(val.to_owned());
+                idx = idx.saturating_add(2);
+            }
+            "--worktree-root" | "--root" => {
+                let Some(&val) = args.get(idx.saturating_add(1)) else {
+                    return Err(format!("{arg} requires a directory path"));
+                };
+                worktree_root = Some(val.to_owned());
+                idx = idx.saturating_add(2);
+            }
+            "--roots" => {
+                idx = idx.saturating_add(1);
+                let mut added = 0usize;
+                while let Some(&val) = args.get(idx) {
+                    if val.starts_with('-') {
+                        break;
+                    }
+                    roots.push(PathBuf::from(val));
+                    added = added.saturating_add(1);
+                    idx = idx.saturating_add(1);
+                }
+                if added == 0 {
+                    return Err(String::from("--roots requires at least one path"));
+                }
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--repo=") {
+                    repo_flag = Some(val.to_owned());
+                    idx = idx.saturating_add(1);
+                } else if let Some(val) = other.strip_prefix("--base=") {
+                    base_flag = Some(val.to_owned());
+                    idx = idx.saturating_add(1);
+                } else if let Some(val) = other
+                    .strip_prefix("--worktree-root=")
+                    .or_else(|| other.strip_prefix("--root="))
+                {
+                    worktree_root = Some(val.to_owned());
+                    idx = idx.saturating_add(1);
+                } else if other.starts_with("--") {
+                    return Err(format!("unrecognized argument for new: {other}"));
+                } else {
+                    positionals.push(other.to_owned());
+                    idx = idx.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    if roots.is_empty() {
+        roots = default_roots_vec();
+    }
+
+    // Support both:
+    //   new <org/repo> <slug> [base_ref]
+    //   new <slug> [--repo <org/repo>] [--base <ref>]
+    let (repo, slug, base_ref) = if let Some(r) = repo_flag {
+        let Some(s) = positionals.first().cloned() else {
+            return Err(String::from("new requires <slug>"));
+        };
+        let b = base_flag.or_else(|| positionals.get(1).cloned());
+        (r, s, b)
+    } else if positionals.len() >= 2 {
+        let r = positionals.first().cloned().unwrap_or_default();
+        let s = positionals.get(1).cloned().unwrap_or_default();
+        let b = base_flag.or_else(|| positionals.get(2).cloned());
+        (r, s, b)
+    } else if let Some(s) = positionals.first().cloned() {
+        let Some(r) = infer_repo_from_cwd() else {
+            return Err(String::from(
+                "new requires <org/repo> <slug> (or --repo <org/repo>)",
+            ));
+        };
+        (r, s, base_flag)
+    } else {
+        return Err(String::from("new requires <org/repo> <slug>"));
+    };
+
+    Ok(ParsedCli::New {
+        repo,
+        slug,
+        base_ref,
+        worktree_root,
+        roots,
+        json,
+    })
+}
+
+/// Entrypoint testable with explicit args and output streams.
+pub fn run_with_io(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let parsed = match parse_cli(argv) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = writeln!(err, "error: {msg}");
+            return 2;
+        }
+    };
+
+    match parsed {
+        ParsedCli::Help(text) => {
+            let _ = write!(out, "{text}");
+            0
+        }
+        ParsedCli::New {
+            repo,
+            slug,
+            base_ref,
+            worktree_root,
+            roots,
+            json,
+        } => cmd_new(
+            &NewWorktreeArgs {
+                repo_arg: &repo,
+                slug: &slug,
+                base_ref: base_ref.as_deref(),
+                worktree_root: worktree_root.as_deref(),
+                roots: &roots,
+                json_output: json,
+            },
+            out,
+            err,
+        ),
+        ParsedCli::Scan {
+            apply,
+            json,
+            roots,
+            claims_url,
+            ignore_claims,
+        } => {
+            let (code, report) = scan_and_maybe_apply(&roots, &claims_url, ignore_claims, apply);
+            if code == 2 {
+                if json {
+                    if let Ok(text) = serde_json::to_string_pretty(&report) {
+                        let _ = writeln!(out, "{text}");
+                    }
+                } else if let Some(ref e) = report.error {
+                    let _ = writeln!(err, "error: {e}");
+                }
+                return 2;
+            }
+            if report.claims_status == "unreachable" && !json {
+                let _ = writeln!(
+                    err,
+                    "warning: Kiln claims endpoint {:?} unreachable ({}); dry-run proceeding without live claims.",
+                    claims_url,
+                    report.claims_error.as_deref().unwrap_or("unknown")
+                );
+            }
+            if json {
+                if let Ok(text) = serde_json::to_string_pretty(&report) {
+                    let _ = writeln!(out, "{text}");
+                }
+            } else {
+                let _ = writeln!(out, "{}", format_human_report(&report));
+            }
+            code
+        }
+    }
+}
+
+/// Process entrypoint for the `onix-worktree-gc` binary.
+#[must_use]
+pub fn main_entry() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut stdout = std::io::stdout().lock();
+    let mut stderr = std::io::stderr().lock();
+    let code = run_with_io(&args, &mut stdout, &mut stderr);
+    ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
+}
+
+#[cfg(test)]
+#[path = "worktree_gc_tests.rs"]
+mod tests;

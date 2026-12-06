@@ -330,7 +330,7 @@ let Backend =
   std.contract.custom (fun label value =>
     let allowed =
       if value.kind == "namespaces" then
-        ["kind", "unshare", "python", "mount", "shell", "runtime_roots", "network"]
+        ["kind", "unshare", "jq", "mount", "shell", "runtime_roots", "network"]
       else if value.kind == "qemu" then
         ["kind", "qemu", "kernel", "initramfs", "root_image", "guest_shell", "acceleration", "qualification_identity", "network"]
       else if value.kind == "unikernel-test" then
@@ -353,7 +353,7 @@ let Backend =
         {
           kind | std.contract.from_predicate (fun v => v == "namespaces"),
           unshare | Executable,
-          python | Executable,
+          jq | Executable,
           mount | Executable,
           shell | Executable,
           runtime_roots | Array RuntimeRoot | NonEmptyAtMost 6,

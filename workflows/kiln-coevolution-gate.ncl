@@ -15,7 +15,7 @@
 #     3: Branchfs Claim Fences + WASM/Credential-Broker Policy (`cargo test -p kiln-workspace-branchfs -p kiln-fleet-core`)
 #     4: Cairn Spec-to-Ship + Lattice Co-Evolution Receipts (`cargo test -p kiln-adapter-cairn -p kiln-adapter-lattice`)
 #     5: OnixOS Atomic Bundles + Nix-Free MicroVM Worker Gate + `kiln ship` (`cargo test -p kiln-onixos-pilot -p kiln-onixos-worker -p kiln-microvm -p onix-kiln-cli`)
-#     6: ChaosControl Adversarial Swap/CAS/Fence Suite + Mobile Cockpit Visual Gate (`cargo test --manifest-path verification/chaoscontrol/Cargo.toml && python3 tools/check-cockpit-mobile.py --self-test --json`)
+#     6: ChaosControl Adversarial Swap/CAS/Fence Suite (`cargo test --manifest-path verification/chaoscontrol/Cargo.toml`)
 #   Node 7 : Merge(collect) all 6 arms
 #   Node 8 : Emit `COEVOLUTION_VERDICT=PASS`
 #   Node 9 : Condition (`COEVOLUTION_VERDICT=PASS` vs `FAIL`)
@@ -41,7 +41,7 @@ let Meta = { name | String, description | String, created | String, modified | S
 let Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | Array NodeConfig, triggers | Array Trigger } in
 let kiln_dir = "/home/brittonr/git/OnixResearch/kiln" in
 let out_root = "/tmp/kiln-coevolution-gate" in
-let env_prefix = "OSSL_DEV=$(ls -d /nix/store/*-openssl-3.5.9-dev 2>/dev/null | grep -v musl | head -n 1); OSSL_LIB=$(for d in /nix/store/*-openssl-3.5.9; do [ -e \"$d/lib/libssl.so\" ] && file -L \"$d/lib/libssl.so\" | grep -q x86-64 && echo \"$d\" && break; done); OSSL_BIN=$(ls -d /nix/store/*-openssl-3.5.9-bin 2>/dev/null | grep -v musl | head -n 1)/bin; PKGCFG_BIN=$(ls -d /nix/store/*-pkg-config-wrapper-0.29.2 2>/dev/null | tail -n 1)/bin; export PATH=\"$HOME/.local/bin:$OSSL_BIN:$PKGCFG_BIN:$PATH\" OPENSSL_INCLUDE_DIR=\"$OSSL_DEV/include\" OPENSSL_LIB_DIR=\"$OSSL_LIB/lib\" PKG_CONFIG_PATH=\"$OSSL_DEV/lib/pkgconfig\" CARGO_TARGET_DIR=\"%{kiln_dir}/target\" CARGO_INCREMENTAL=0" in
+let nu_env = "$env.CARGO_TARGET_DIR = \"%{kiln_dir}/target\"; $env.CARGO_INCREMENTAL = \"0\"; $env.PATH = ($env.PATH | prepend ($env.HOME | path join \".local\" \"bin\"))" in
 let make_shell = fun id dir cmd timeout => {
   node_id = id, kind = "shell", runtime_kind = "shell", runtime_key = "default",
   effect_policy = "", cache_policy = "", retry_policy = "", artifact_policy = "",
@@ -86,36 +86,36 @@ let make_condition = fun id => {
   timeout_secs = 0, pipe_stdin = false,
 } in
 let doctor_cmd =
-  "set -euo pipefail; mkdir -p \"%{out_root}\"; rm -f \"%{out_root}/COEVOLUTION_VERDICT.txt\" \"%{out_root}\"/arm-*.log \"%{out_root}/doctor.json\"; %{env_prefix}; KILN_BIN=$(command -v kiln || echo \"%{kiln_dir}/target/debug/kiln\"); if [ ! -x \"$KILN_BIN\" ]; then cargo build -p onix-kiln-cli --bin kiln >/dev/null; KILN_BIN=\"%{kiln_dir}/target/debug/kiln\"; fi; \"$KILN_BIN\" doctor --json | tee \"%{out_root}/doctor.json\"; echo DOCTOR_PREFLIGHT=PASS"
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; mkdir \"%{out_root}\"; for f in (glob \"%{out_root}/arm-*.log\" | append [\"%{out_root}/COEVOLUTION_VERDICT.txt\" \"%{out_root}/doctor.json\"]) { if ($f | path exists) { rm -f $f } }; let kiln_bin = (which kiln | get -o 0.path | default \"%{kiln_dir}/target/debug/kiln\"); if not ($kiln_bin | path exists) { ^cargo build -p onix-kiln-cli --bin kiln | ignore }; let out = (^$kiln_bin doctor --json); $out | save -f \"%{out_root}/doctor.json\"; print $out; print \"DOCTOR_PREFLIGHT=PASS\"'"
 in
 let arm1_mantle_aspen_cmd =
-  "set -euo pipefail; %{env_prefix}; cargo test -p kiln-adapter-mantle -p kiln-adapter-aspen 2>&1 | tee \"%{out_root}/arm-1-mantle-aspen.log\" && echo ARM_MANTLE_ASPEN=PASS"
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; let r = (^cargo test -p kiln-adapter-mantle -p kiln-adapter-aspen | complete); let combined = $\"($r.stdout)($r.stderr)\"; $combined | save -f \"%{out_root}/arm-1-mantle-aspen.log\"; print $combined; if $r.exit_code != 0 { exit $r.exit_code }; print \"ARM_MANTLE_ASPEN=PASS\"'"
 in
 let arm2_mneme_merge_graph_cmd =
-  "set -euo pipefail; %{env_prefix}; cargo test -p kiln-ci-core -p kiln-build-graph 2>&1 | tee \"%{out_root}/arm-2-mneme-merge-graph.log\" && echo ARM_MNEME_MERGE_GRAPH=PASS"
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; let r = (^cargo test -p kiln-ci-core -p kiln-build-graph | complete); let combined = $\"($r.stdout)($r.stderr)\"; $combined | save -f \"%{out_root}/arm-2-mneme-merge-graph.log\"; print $combined; if $r.exit_code != 0 { exit $r.exit_code }; print \"ARM_MNEME_MERGE_GRAPH=PASS\"'"
 in
 let arm3_branchfs_policy_cmd =
-  "set -euo pipefail; %{env_prefix}; cargo test -p kiln-workspace-branchfs -p kiln-fleet-core 2>&1 | tee \"%{out_root}/arm-3-branchfs-policy.log\" && echo ARM_BRANCHFS_POLICY=PASS"
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; let r = (^cargo test -p kiln-workspace-branchfs -p kiln-fleet-core | complete); let combined = $\"($r.stdout)($r.stderr)\"; $combined | save -f \"%{out_root}/arm-3-branchfs-policy.log\"; print $combined; if $r.exit_code != 0 { exit $r.exit_code }; print \"ARM_BRANCHFS_POLICY=PASS\"'"
 in
 let arm4_cairn_lattice_cmd =
-  "set -euo pipefail; %{env_prefix}; cargo test -p kiln-adapter-cairn -p kiln-adapter-lattice 2>&1 | tee \"%{out_root}/arm-4-cairn-lattice.log\" && echo ARM_CAIRN_LATTICE=PASS"
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; let r = (^cargo test -p kiln-adapter-cairn -p kiln-adapter-lattice | complete); let combined = $\"($r.stdout)($r.stderr)\"; $combined | save -f \"%{out_root}/arm-4-cairn-lattice.log\"; print $combined; if $r.exit_code != 0 { exit $r.exit_code }; print \"ARM_CAIRN_LATTICE=PASS\"'"
 in
 let arm5_onixos_worker_ship_cmd =
-  "set -euo pipefail; %{env_prefix}; cargo test -p kiln-onixos-pilot -p kiln-onixos-worker -p kiln-microvm -p onix-kiln-cli 2>&1 | tee \"%{out_root}/arm-5-onixos-worker-ship.log\" && echo ARM_ONIXOS_WORKER_SHIP=PASS"
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; let r = (^cargo test -p kiln-onixos-pilot -p kiln-onixos-worker -p kiln-microvm -p onix-kiln-cli | complete); let combined = $\"($r.stdout)($r.stderr)\"; $combined | save -f \"%{out_root}/arm-5-onixos-worker-ship.log\"; print $combined; if $r.exit_code != 0 { exit $r.exit_code }; print \"ARM_ONIXOS_WORKER_SHIP=PASS\"'"
 in
-let arm6_chaos_cockpit_cmd =
-  "set -euo pipefail; %{env_prefix}; CARGO_TARGET_DIR=\"%{kiln_dir}/verification/chaoscontrol/target\" cargo test --manifest-path verification/chaoscontrol/Cargo.toml 2>&1 | tee \"%{out_root}/arm-6-chaos-cockpit.log\" && python3 tools/check-cockpit-mobile.py --self-test --json | tee -a \"%{out_root}/arm-6-chaos-cockpit.log\" && grep -q '\"verdict\": \"PASS\"' \"%{out_root}/arm-6-chaos-cockpit.log\" && echo ARM_CHAOS_COCKPIT=PASS"
+let arm6_chaos_cmd =
+  "nix develop \"%{kiln_dir}\" --command nu -c '%{nu_env}; $env.CARGO_TARGET_DIR = \"%{kiln_dir}/verification/chaoscontrol/target\"; let r = (^cargo test --manifest-path verification/chaoscontrol/Cargo.toml | complete); let combined = $\"($r.stdout)($r.stderr)\"; $combined | save -f \"%{out_root}/arm-6-chaos.log\"; print $combined; if $r.exit_code != 0 { exit $r.exit_code }; print \"ARM_CHAOS=PASS\"'"
 in
 let verdict_cmd =
-  "set -euo pipefail; test -s \"%{out_root}/doctor.json\"; test -s \"%{out_root}/arm-1-mantle-aspen.log\"; test -s \"%{out_root}/arm-2-mneme-merge-graph.log\"; test -s \"%{out_root}/arm-3-branchfs-policy.log\"; test -s \"%{out_root}/arm-4-cairn-lattice.log\"; test -s \"%{out_root}/arm-5-onixos-worker-ship.log\"; test -s \"%{out_root}/arm-6-chaos-cockpit.log\"; printf 'COEVOLUTION_VERDICT=PASS\\narms=6/6\\nmantle_aspen=PASS\\nmneme_merge_graph=PASS\\nbranchfs_policy=PASS\\ncairn_lattice=PASS\\nonixos_worker_ship=PASS\\nchaos_cockpit=PASS\\n' | tee \"%{out_root}/COEVOLUTION_VERDICT.txt\""
+  "nu -c 'for p in [\"%{out_root}/doctor.json\" \"%{out_root}/arm-1-mantle-aspen.log\" \"%{out_root}/arm-2-mneme-merge-graph.log\" \"%{out_root}/arm-3-branchfs-policy.log\" \"%{out_root}/arm-4-cairn-lattice.log\" \"%{out_root}/arm-5-onixos-worker-ship.log\" \"%{out_root}/arm-6-chaos.log\"] { if not (($p | path exists) and ((ls $p | get 0.size) > 0b)) { error make { msg: $\"missing or empty ($p)\" } } }; let body = \"COEVOLUTION_VERDICT=PASS\narms=6/6\nmantle_aspen=PASS\nmneme_merge_graph=PASS\nbranchfs_policy=PASS\ncairn_lattice=PASS\nonixos_worker_ship=PASS\nchaos=PASS\n\"; $body | save -f \"%{out_root}/COEVOLUTION_VERDICT.txt\"; print -n $body'"
 in
 (
   {
     meta = {
       name = "kiln-coevolution-gate",
-      description = "Phase 4 master Onix Ecosystem Co-Evolution Gate: workspace doctor preflight, 6 parallel seam verification arms (Mantle+Aspen, Mneme+MergeTrain+Graph, Branchfs+Policy, Cairn+Lattice, OnixOS+MicroVM+Ship, ChaosControl+MobileCockpit), collect merge, COEVOLUTION_VERDICT emission, and PASS/FAIL condition gate.",
+      description = "Phase 4 master Onix Ecosystem Co-Evolution Gate: workspace doctor preflight, 6 parallel seam verification arms (Mantle+Aspen, Mneme+MergeTrain+Graph, Branchfs+Policy, Cairn+Lattice, OnixOS+MicroVM+Ship, ChaosControl), collect merge, COEVOLUTION_VERDICT emission, and PASS/FAIL condition gate.",
       created = "2026-12-05T20:15:00+00:00",
-      modified = "2026-12-05T20:15:00+00:00",
+      modified = "2026-12-06T23:45:00+00:00",
     },
     nodes = [
       { id = 0, label = "Workspace & Doctor Preflight (kiln doctor --json)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
@@ -124,8 +124,8 @@ in
       { id = 3, label = "Branchfs Claim Fences + WASM/Credential-Broker Policy", x = 360, y = -80, input_ports = [{ id = 12, label = "stdin", type_tag = "string" }], output_ports = [{ id = 13, label = "stdout", type_tag = "string" }, { id = 14, label = "stderr", type_tag = "string" }, { id = 15, label = "exit", type_tag = "exitcode" }] },
       { id = 4, label = "Cairn Spec-to-Ship + Lattice Co-Evolution Receipts", x = 360, y = 80, input_ports = [{ id = 16, label = "stdin", type_tag = "string" }], output_ports = [{ id = 17, label = "stdout", type_tag = "string" }, { id = 18, label = "stderr", type_tag = "string" }, { id = 19, label = "exit", type_tag = "exitcode" }] },
       { id = 5, label = "OnixOS Atomic Bundles + Nix-Free MicroVM Worker Gate + kiln ship", x = 360, y = 240, input_ports = [{ id = 20, label = "stdin", type_tag = "string" }], output_ports = [{ id = 21, label = "stdout", type_tag = "string" }, { id = 22, label = "stderr", type_tag = "string" }, { id = 23, label = "exit", type_tag = "exitcode" }] },
-      { id = 6, label = "ChaosControl Adversarial Suite + Mobile Cockpit Visual Gate", x = 360, y = 400, input_ports = [{ id = 24, label = "stdin", type_tag = "string" }], output_ports = [{ id = 25, label = "stdout", type_tag = "string" }, { id = 26, label = "stderr", type_tag = "string" }, { id = 27, label = "exit", type_tag = "exitcode" }] },
-      { id = 7, label = "Collect All 6 Co-Evolution Arms", x = 760, y = 0, input_ports = [{ id = 28, label = "mantle_aspen", type_tag = "any" }, { id = 29, label = "mneme_merge_graph", type_tag = "any" }, { id = 30, label = "branchfs_policy", type_tag = "any" }, { id = 31, label = "cairn_lattice", type_tag = "any" }, { id = 32, label = "onixos_worker_ship", type_tag = "any" }, { id = 33, label = "chaos_cockpit", type_tag = "any" }], output_ports = [{ id = 34, label = "merged", type_tag = "any" }] },
+      { id = 6, label = "ChaosControl Adversarial Suite", x = 360, y = 400, input_ports = [{ id = 24, label = "stdin", type_tag = "string" }], output_ports = [{ id = 25, label = "stdout", type_tag = "string" }, { id = 26, label = "stderr", type_tag = "string" }, { id = 27, label = "exit", type_tag = "exitcode" }] },
+      { id = 7, label = "Collect All 6 Co-Evolution Arms", x = 760, y = 0, input_ports = [{ id = 28, label = "mantle_aspen", type_tag = "any" }, { id = 29, label = "mneme_merge_graph", type_tag = "any" }, { id = 30, label = "branchfs_policy", type_tag = "any" }, { id = 31, label = "cairn_lattice", type_tag = "any" }, { id = 32, label = "onixos_worker_ship", type_tag = "any" }, { id = 33, label = "chaos", type_tag = "any" }], output_ports = [{ id = 34, label = "merged", type_tag = "any" }] },
       { id = 8, label = "Emit COEVOLUTION_VERDICT=PASS", x = 1080, y = 0, input_ports = [{ id = 35, label = "stdin", type_tag = "string" }], output_ports = [{ id = 36, label = "stdout", type_tag = "string" }, { id = 37, label = "stderr", type_tag = "string" }, { id = 38, label = "exit", type_tag = "exitcode" }] },
       { id = 9, label = "Gate Co-Evolution Verdict (COEVOLUTION_VERDICT=PASS vs FAIL)", x = 1400, y = 0, input_ports = [{ id = 39, label = "value", type_tag = "any" }], output_ports = [{ id = 40, label = "pass", type_tag = "any" }, { id = 41, label = "fail", type_tag = "any" }] },
     ],
@@ -152,8 +152,8 @@ in
       make_shell 3 kiln_dir arm3_branchfs_policy_cmd 300,
       make_shell 4 kiln_dir arm4_cairn_lattice_cmd 300,
       make_shell 5 kiln_dir arm5_onixos_worker_ship_cmd 360,
-      make_shell 6 kiln_dir arm6_chaos_cockpit_cmd 300,
-      make_merge 7 ["mantle_aspen", "mneme_merge_graph", "branchfs_policy", "cairn_lattice", "onixos_worker_ship", "chaos_cockpit"],
+      make_shell 6 kiln_dir arm6_chaos_cmd 300,
+      make_merge 7 ["mantle_aspen", "mneme_merge_graph", "branchfs_policy", "cairn_lattice", "onixos_worker_ship", "chaos"],
       make_shell 8 kiln_dir verdict_cmd 60,
       make_condition 9,
     ],

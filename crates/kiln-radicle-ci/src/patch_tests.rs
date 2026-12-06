@@ -13,17 +13,43 @@ struct Fixture {
     first: RevisionBinding,
     second: RevisionBinding,
 }
+fn resolve_path_tool(name: &str) -> std::path::PathBuf {
+    let found = std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_else(|| unreachable!("fixture environment is missing")),
+    )
+    .map(|p| p.join(name))
+    .find(|p| p.is_file())
+    .unwrap_or_else(|| unreachable!("fixture executable `{name}` is missing"));
+    fs::canonicalize(
+        found
+            .parent()
+            .unwrap_or_else(|| unreachable!("fixture path has no parent")),
+    )
+    .unwrap_or_else(|error| unreachable!("fixture operation failed: {error:?}"))
+    .join(
+        found
+            .file_name()
+            .unwrap_or_else(|| unreachable!("fixture path has no filename")),
+    )
+}
+
+fn nu_quote(path: &Path) -> String {
+    let raw = path
+        .to_str()
+        .unwrap_or_else(|| unreachable!("fixture path is not UTF-8"));
+    serde_json::to_string(raw)
+        .unwrap_or_else(|error| unreachable!("fixture path serialization failed: {error:?}"))
+}
+
 fn executable(path: &Path, body: &str) -> Executable {
     // Write fixture executables in a short-lived child process so the multi-threaded
     // test binary never holds a writable file descriptor to a script that another
     // thread's fork/exec could inherit and trigger ETXTBSY (#117).
-    let mut child = std::process::Command::new("sh")
-        .args([
-            "-c",
-            "umask 077; cat > \"$1.tmp\" && chmod 0700 \"$1.tmp\" && mv -f \"$1.tmp\" \"$1\"",
-            "--",
-        ])
-        .arg(path)
+    let nu = resolve_path_tool("nu");
+    let tmp = path.with_extension("tmp");
+    let mut child = std::process::Command::new(&nu)
+        .args(["--no-config-file", "--stdin", "-c", "save -r -f $env.FIXTURE_OUT"])
+        .env("FIXTURE_OUT", &tmp)
         .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap_or_else(|error| unreachable!("fixture operation failed: {error:?}"));
@@ -41,6 +67,10 @@ fn executable(path: &Path, body: &str) -> Executable {
         .wait()
         .unwrap_or_else(|error| unreachable!("fixture operation failed: {error:?}"));
     assert!(status.success(), "fixture script writer failed: {status}");
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|error| unreachable!("fixture operation failed: {error:?}"));
+    fs::rename(&tmp, path)
+        .unwrap_or_else(|error| unreachable!("fixture operation failed: {error:?}"));
     Executable {
         path: path.to_path_buf(),
         blake3: ContentId::from_blake3_hex(blake3::hash(body.as_bytes()).to_hex().to_string())
@@ -119,38 +149,18 @@ fn fixture() -> Fixture {
         ..first.clone()
     };
     let projection = root.path().join("projection.json");
-    let cat = std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_else(|| unreachable!("fixture environment is missing")),
-    )
-    .map(|p| p.join("cat"))
-    .find(|p| p.is_file())
-    .unwrap_or_else(|| unreachable!("fixture executable is missing"));
-    let cat = fs::canonicalize(
-        cat.parent()
-            .unwrap_or_else(|| unreachable!("fixture path has no parent")),
-    )
-    .unwrap_or_else(|error| unreachable!("fixture operation failed: {error:?}"))
-    .join(
-        cat.file_name()
-            .unwrap_or_else(|| unreachable!("fixture path has no filename")),
-    );
+    let nu = resolve_path_tool("nu");
     let helper = executable(
         &root.path().join("helper"),
         &format!(
-            "#!/bin/sh\nexec '{}' '{}'\n",
-            cat.display(),
-            projection.display()
+            "#!{}\nopen --raw {} | print -n\n",
+            nu.display(),
+            nu_quote(&projection)
         ),
     );
     // A fake authenticated transport tests the controller's state transitions;
     // native signatures and authorization are independently exercised by the
     // real upstream fixture in tools/radicle-patch.
-    let python = std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_else(|| unreachable!("fixture environment is missing")),
-    )
-    .map(|p| p.join("python3"))
-    .find(|p| p.is_file())
-    .unwrap_or_else(|| unreachable!("fixture executable is missing"));
     let log = root.path().join("rpc.log");
     let rpc_state = root.path().join("rpc-state.json");
     fs::write(&rpc_state, b"\"running\"")
@@ -158,13 +168,10 @@ fn fixture() -> Fixture {
     let hosted = executable(
         &root.path().join("hosted"),
         &format!(
-            "#!{}\nimport json,sys\nr=json.load(open(sys.argv[sys.argv.index('--request')+1]))\nwith open({:?}, 'a') as f: f.write(r['action']+'\\n')\nprint(json.dumps({{'schema':'kiln.hosted.v1','request_id':r['request_id'],'error':None,'result':{{'attempt_id':r['input']['attempt_id'],'state':json.load(open({:?}))}}}}))\n",
-            python.display(),
-            log.to_str()
-                .unwrap_or_else(|| unreachable!("fixture log path is not UTF-8")),
-            rpc_state
-                .to_str()
-                .unwrap_or_else(|| unreachable!("fixture RPC path is not UTF-8"))
+            "#!{nu}\ndef --wrapped main [...args] {{\n  let idx = ($args | enumerate | where item == \"--request\" | get 0.index)\n  let req = (open --raw ($args | get ($idx + 1)) | from json)\n  $\"($req.action)\\n\" | save --append {log}\n  let state = (open --raw {rpc_state} | from json)\n  {{schema: \"kiln.hosted.v1\", request_id: $req.request_id, error: null, result: {{attempt_id: $req.input.attempt_id, state: $state}}}} | to json -r | print\n}}\n",
+            nu = nu.display(),
+            log = nu_quote(&log),
+            rpc_state = nu_quote(&rpc_state),
         ),
     );
     let client = root.path().join("client.json");
@@ -471,9 +478,10 @@ fn native_fixture_authority_cannot_be_forged_in_profile_json() {
 #[test]
 fn terminal_patch_results_publish_real_disposable_jobs_for_each_exact_oid() {
     let mut f = fixture();
+    let nu = resolve_path_tool("nu");
     let signer = executable(
         &f.root.path().join("fixture-signer"),
-        &format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", "01".repeat(32)),
+        &format!("#!{}\nprint \"{}\"\n", nu.display(), "01".repeat(32)),
     );
     f.profile.job_profile = RadicleJobProfile::pinned(
         f.profile.job_profile.allowed_rids.clone(),
@@ -588,25 +596,13 @@ fn complete_job_log_url_is_admitted_before_execution_effects() {
 #[test]
 fn author_reachability_withdrawn_during_snapshot_never_reserves_or_dispatches() {
     let mut fixture = fixture();
-    let python = std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_else(|| unreachable!("fixture environment is missing")),
-    )
-    .map(|path| path.join("python3"))
-    .find(|path| path.is_file())
-    .unwrap_or_else(|| unreachable!("fixture executable is missing"));
+    let nu = resolve_path_tool("nu");
     let projection = fixture.root.path().join("projection.json");
     let body = format!(
-        "#!{}\nimport json,pathlib\np=pathlib.Path({:?})\nw=pathlib.Path({:?})\nr=json.loads(p.read_text())\nif any((entry/'input').is_file() for entry in w.iterdir()): r['revisions'][0]['signed_source']=None\nprint(json.dumps(r))\n",
-        python.display(),
-        projection
-            .to_str()
-            .unwrap_or_else(|| unreachable!("fixture projection path is not UTF-8")),
-        fixture
-            .profile
-            .hosted
-            .workspace_root
-            .to_str()
-            .unwrap_or_else(|| unreachable!("fixture workspace path is not UTF-8")),
+        "#!{nu}\nlet proj = (open --raw {projection} | from json)\nlet entries = (try {{ ls -a {workspace} | get name }} catch {{ [] }})\nlet found = ($entries | any {{ |e| (($e | path join \"input\") | path type) == \"file\" }})\nlet out = if $found {{ $proj | update revisions.0.signed_source null }} else {{ $proj }}\n$out | to json -r | print\n",
+        nu = nu.display(),
+        workspace = nu_quote(&fixture.profile.hosted.workspace_root),
+        projection = nu_quote(&projection),
     );
     fixture.profile.helper = executable(&fixture.root.path().join("helper"), &body);
     let journal = fixture

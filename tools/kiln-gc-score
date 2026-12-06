@@ -1,0 +1,20 @@
+#!/usr/bin/env nu
+
+def --wrapped main [...args: string] {
+  let repo_root = ($env.KILN_REPO_ROOT? | default ($env.FILE_PWD | path dirname))
+  let candidates = [
+    ($repo_root | path join "target" "release" "kiln-gc-score")
+    ($repo_root | path join "target" "debug" "kiln-gc-score")
+  ]
+  for cand in $candidates {
+    if ($cand | path exists) and (($cand | path type) == "file") {
+      exec $cand ...$args
+    }
+  }
+  let found = (which "kiln-gc-score" | where type == "external")
+  if not ($found | is-empty) {
+    exec ($found | first | get path) ...$args
+  }
+  print --stderr "kiln-gc-score: binary not found; build with cargo build -p onix-kiln-cli --bin kiln-gc-score"
+  exit 127
+}

@@ -30,7 +30,7 @@
   ],
   workflow = {
     path = "workflow.ncl",
-    blake3 = "c3fc0eaea96fd679f457c6c89950b0d9c24441b43213be75d4da9ed8357735ce",
+    blake3 = "d3a3a32664be5f72010e756d50d74b8eacbb2c44eba86075652c67bf57d9d13f",
   },
   orchestration = {
     path = "orchestration.ncl",
@@ -38,9 +38,9 @@
   },
   assets = [
     {
-      path = "assets/run-flake-update.py",
-      media_kind = "text/x-python",
-      blake3 = "c282c8d89783c97744bb2ef24a163a6b19aca015042a23b33be83d2e1b2e73f8",
+      path = "assets/run-flake-update.nu",
+      media_kind = "text/x-nushell",
+      blake3 = "d2fa2e5dc60b1951dfb5985958ce574bb67940007aaa762720ff590c92980fbe",
       required = true,
     },
   ],

@@ -11,7 +11,7 @@
       approval_gate = "kiln_publication",
       lattice = {
         bundle_id = "flake-update",
-        bundle_identity = "28cf2c469fe40f1eb231baef3ff86aad5ba4b890cea6415fee54aaeb8b8e75eb",
+        bundle_identity = "7e06415d7291d41be8fcec7fd8e5acceaeef53011e0c6d0a67723e42832cda90",
         workflow_name = "flake-update",
         workflow_revision = "5bcd6a32798819bd3186f408d76932ef4f79ed6fbb29e0d485f1c1ea93791401",
         nodes = [
@@ -20,14 +20,14 @@
             kind = "build",
             effect_class = "build",
             adapter_kind = "local",
-            operation_identity = "c282c8d89783c97744bb2ef24a163a6b19aca015042a23b33be83d2e1b2e73f8",
+            operation_identity = "d2fa2e5dc60b1951dfb5985958ce574bb67940007aaa762720ff590c92980fbe",
           },
           {
             id = "verify-flake",
             kind = "test",
             effect_class = "test",
             adapter_kind = "local",
-            operation_identity = "c3fc0eaea96fd679f457c6c89950b0d9c24441b43213be75d4da9ed8357735ce",
+            operation_identity = "d3a3a32664be5f72010e756d50d74b8eacbb2c44eba86075652c67bf57d9d13f",
           },
         ],
         edges = [
@@ -89,7 +89,7 @@
       approval_gate = "none",
       lattice = {
         bundle_id = "security-audit",
-        bundle_identity = "86790db3549cf9ed5646e21546fd031929e687be690af967927df3fe65ceb1ba",
+        bundle_identity = "61798d273240fddfd947e603fa4a084a30026c09c5a4267ef393ba0934c710e4",
         workflow_name = "security-audit",
         workflow_revision = "2cc6f8223cf41a03ea0affa8b2b141d9f03814371d73e2242e2c8ba8f1ef1842",
         nodes = [
@@ -98,7 +98,7 @@
             kind = "test",
             effect_class = "test",
             adapter_kind = "local",
-            operation_identity = "0c7a51d71e36c886a3afa6d01877536646af25051d7ba2d4dcc2a8c1e8df040a",
+            operation_identity = "23a973fb607ca0083fc3e29aaa55d6401dcfcdf0c0f1f8f99efea000fa14a179",
           },
         ],
         edges = [],
@@ -158,7 +158,7 @@
       approval_gate = "kiln_publication",
       lattice = {
         bundle_id = "license-ci-scaffold",
-        bundle_identity = "2b77bd7e6b76a848d181befb75664496ef349014e75647bbbd16f300d5e44c5e",
+        bundle_identity = "1e064007726f0fe8ccb072bcb53930d623cec9d686978fc3e52c603b5ae794ba",
         workflow_name = "license-ci-scaffold",
         workflow_revision = "d61e05e5ad8d240a1a3ee267480ea2a176030903cb663ad653e442c4f39a583a",
         nodes = [
@@ -167,14 +167,14 @@
             kind = "build",
             effect_class = "build",
             adapter_kind = "local",
-            operation_identity = "7d3a118489ad63d1ab82b10e472994e05994f44da8a603cb6657d7823c133604",
+            operation_identity = "f69087afec2e8d3565bebd3b922ec8555bf0cacf185f358ff0d6d37feb2bb1ff",
           },
           {
             id = "verify-scaffold",
             kind = "test",
             effect_class = "test",
             adapter_kind = "local",
-            operation_identity = "1ff2372e88ad772f890b6e9f583bc5d052e9e76da2f3b95236aec0a8ec262554",
+            operation_identity = "81712257fee425f5eb09099608e762b48db79a6fe91388ccaff625b18f24b695",
           },
         ],
         edges = [
@@ -236,7 +236,7 @@
       approval_gate = "kiln_publication",
       lattice = {
         bundle_id = "release-cut",
-        bundle_identity = "7b0cb77a7ef9ab08366a95b6e63bfdeb669f56e4416497ba88b03e8f121878ac",
+        bundle_identity = "2ee62def028189d7cfd1ab1acdc1cd1c71a8c78d1f43f96e71297319e936c1f0",
         workflow_name = "release-cut",
         workflow_revision = "d8709011726f79344aa198bdd5cf01e3530797b4a975a28bb8cba434eb7b3dd5",
         nodes = [
@@ -245,14 +245,14 @@
             kind = "build",
             effect_class = "build",
             adapter_kind = "local",
-            operation_identity = "6e48823d8aa6dcaff583655da87f6c91d758f891279065665c1ed9dd588be9fa",
+            operation_identity = "328f8cd3d86e0b795bf502071a4dbf065ad82c3ff3b80226c38335a04d48096f",
           },
           {
             id = "verify-release",
             kind = "test",
             effect_class = "test",
             adapter_kind = "local",
-            operation_identity = "ca024fde4b9ca7bde6ded1079b30d10ab15d48cf740a6debb19c9bdf3f3b5ef4",
+            operation_identity = "29058d58ec28c3af59ad58eeae7f713a0245f492dbd56aa36c67528fd5f65237",
           },
         ],
         edges = [

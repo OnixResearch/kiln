@@ -1,5 +1,5 @@
 struct SymlinkEnv<'a> {
-    python3: &'a std::path::Path,
+    shell: &'a std::path::Path,
     wt_dir: &'a std::path::Path,
     tmp_path: &'a std::path::Path,
     outside: &'a std::path::Path,
@@ -30,7 +30,7 @@ fn verify_case_symlinks(env: &SymlinkEnv<'_>, case: &ScriptCase<'_>) -> super::s
     let escaped_a = env.outside.join(format!("{}-default.json", case.name));
     std::os::unix::fs::symlink(&escaped_a, repo_a.join(case.default_receipt))?;
     let out_a = super::super::hermetic_asset_script_command(
-        env.python3.as_os_str(),
+        env.shell.as_os_str(),
         &script,
         &repo_a,
         &env.tmp_path
@@ -56,7 +56,7 @@ fn verify_case_symlinks(env: &SymlinkEnv<'_>, case: &ScriptCase<'_>) -> super::s
         .join(format!("{}-explicit-link.json", case.name));
     std::os::unix::fs::symlink(&escaped_b, &explicit_link)?;
     let out_b = super::super::hermetic_asset_script_command(
-        env.python3.as_os_str(),
+        env.shell.as_os_str(),
         &script,
         &repo_b,
         &env.tmp_path
@@ -78,13 +78,13 @@ fn verify_case_symlinks(env: &SymlinkEnv<'_>, case: &ScriptCase<'_>) -> super::s
 }
 
 pub fn run_output_symlink_refusals() -> super::super::TestResult {
-    let python3 = super::super::find_exe("python3")?;
+    let nu = super::super::find_exe("nu")?;
     let wt_dir = super::super::catalog_dir()?.join("packs/kiln-seed-runbooks/workflow-templates");
     let tmp = tempfile::tempdir()?;
     let outside = tmp.path().join("outside");
     std::fs::create_dir_all(&outside)?;
     let env = SymlinkEnv {
-        python3: &python3,
+        shell: &nu,
         wt_dir: &wt_dir,
         tmp_path: tmp.path(),
         outside: &outside,
@@ -93,25 +93,25 @@ pub fn run_output_symlink_refusals() -> super::super::TestResult {
     let cases = [
         ScriptCase {
             name: "flake-update",
-            rel_script: "assets/run-flake-update.py",
+            rel_script: "assets/run-flake-update.nu",
             default_receipt: "flake-update-receipt.json",
             args: &[".", "all", "true"],
         },
         ScriptCase {
             name: "security-audit",
-            rel_script: "assets/run-security-audit.py",
+            rel_script: "assets/run-security-audit.nu",
             default_receipt: "security-audit-receipt.json",
             args: &[".", "all", "false"],
         },
         ScriptCase {
             name: "license-ci-scaffold",
-            rel_script: "assets/run-license-ci-scaffold.py",
+            rel_script: "assets/run-license-ci-scaffold.nu",
             default_receipt: "license-ci-scaffold-receipt.json",
             args: &["mit", "rust-cargo", "false"],
         },
         ScriptCase {
             name: "release-cut",
-            rel_script: "assets/run-release-cut.py",
+            rel_script: "assets/run-release-cut.nu",
             default_receipt: "release-cut-receipt.json",
             args: &["Cargo.toml", "rc", "patch", "false"],
         },

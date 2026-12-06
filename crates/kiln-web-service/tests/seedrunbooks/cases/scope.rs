@@ -131,7 +131,7 @@ fn check_rerun_drift_transitions(
     op: &kiln_web_service::access::Principal,
 ) -> super::super::TestResult {
     let bundle_dir = rb_copy.join("packs/kiln-seed-runbooks/workflow-templates/security-audit");
-    let script = bundle_dir.join("assets/run-security-audit.py");
+    let script = bundle_dir.join("assets/run-security-audit.nu");
     let mut bytes = std::fs::read(&script)?;
     bytes.extend_from_slice(b"\n# tampered\n");
     std::fs::write(&script, &bytes)?;

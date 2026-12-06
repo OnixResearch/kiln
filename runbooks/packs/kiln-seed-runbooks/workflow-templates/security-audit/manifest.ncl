@@ -31,7 +31,7 @@
   ],
   workflow = {
     path = "workflow.ncl",
-    blake3 = "c8c3213107b3ea1593563e4a77906e4206b48d0744c64133eac93108527e9640",
+    blake3 = "a815047552e03854e34ee2f5967bf085841786a9026bae175a0f932ef93c3097",
   },
   orchestration = {
     path = "orchestration.ncl",
@@ -39,9 +39,9 @@
   },
   assets = [
     {
-      path = "assets/run-security-audit.py",
-      media_kind = "text/x-python",
-      blake3 = "0c7a51d71e36c886a3afa6d01877536646af25051d7ba2d4dcc2a8c1e8df040a",
+      path = "assets/run-security-audit.nu",
+      media_kind = "text/x-nushell",
+      blake3 = "23a973fb607ca0083fc3e29aaa55d6401dcfcdf0c0f1f8f99efea000fa14a179",
       required = true,
     },
   ],

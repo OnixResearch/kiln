@@ -39,8 +39,8 @@ pkgs.testers.runNixOSTest {
     systemd.packages = [ package ];
     environment.systemPackages = [
       pkgs.curl
+      pkgs.jq
       pkgs.openssl
-      pkgs.python3
       pkgs.util-linux
     ];
     environment.etc."kiln-web-service/profile.json".source = profile;
@@ -52,7 +52,6 @@ pkgs.testers.runNixOSTest {
         pkgs.coreutils
         pkgs.git
         pkgs.openssl
-        pkgs.python3
       ];
       script = ''
         install -d -m0700 /var/lib/kiln-web-service-credentials /var/lib/kiln-web-test
@@ -73,7 +72,8 @@ pkgs.testers.runNixOSTest {
           -CA /var/lib/kiln-web-test/ca.pem -CAkey /var/lib/kiln-web-test/ca-key.pem \
           -CAcreateserial -days 1 -extfile /var/lib/kiln-web-test/server.ext \
           -out /var/lib/kiln-web-service-credentials/tls-certificate.pem
-        python3 -c 'from pathlib import Path; p=Path("/var/lib/kiln-web-service-credentials"); (p/"operator-token").write_text("a"*64); (p/"worker-token").write_text("b"*64)'
+        printf '%064d' 0 | tr '0' 'a' > /var/lib/kiln-web-service-credentials/operator-token
+        printf '%064d' 0 | tr '0' 'b' > /var/lib/kiln-web-service-credentials/worker-token
         chmod 0600 /var/lib/kiln-web-service-credentials/* /var/lib/kiln-web-test/ca-key.pem
       '';
     };
@@ -120,7 +120,7 @@ pkgs.testers.runNixOSTest {
         assert api("/api/projects", operator) == projects_before
 
     with subtest("controlled credential rotation rejects the original authority"):
-        machine.succeed("python3 -c 'from pathlib import Path; Path(\"/var/lib/kiln-web-service-credentials/operator-token\").write_text(\"c\"*64)'")
+        machine.succeed("printf '%064d' 0 | tr '0' 'c' > /var/lib/kiln-web-service-credentials/operator-token")
         machine.succeed("systemctl restart kiln-web-service.service")
         machine.wait_for_unit("kiln-web-service.service")
         machine.fail(curl + "-H " + shlex.quote("Authorization: Bearer " + operator) + " " + origin + "/api/projects")
@@ -135,7 +135,16 @@ pkgs.testers.runNixOSTest {
         machine.succeed("systemctl stop kiln-web-service.service")
 
     with subtest("preflight admits readonly secrets without modifying canonical state"):
-        machine.succeed("python3 - <<'PY'\nimport json,os,shutil\nfrom pathlib import Path\np=Path('/var/lib/kiln-web-preflight'); p.mkdir(mode=0o700)\n(p/'state').mkdir(mode=0o700)\nsource=Path('/var/lib/kiln-web-service-credentials')\nfor dst,src in [('operator-token','operator-token'),('tls-key','tls-private-key.pem'),('tls-certificate','tls-certificate.pem')]:\n shutil.copyfile(source/src,p/dst); (p/dst).chmod(0o400)\n(p/'worker-token').write_text('b'*64); (p/'worker-token').chmod(0o400)\ncfg=json.loads(Path('/etc/kiln-web-service/profile.json').read_text()); cfg['state_directory']=str(p/'state'); cfg['operator_token_file']=str(p/'operator-token'); cfg['worker_token_file']=str(p/'worker-token'); cfg['tls']['private_key_path']=str(p/'tls-key'); cfg['tls']['certificate_path']=str(p/'tls-certificate')\n(p/'profile.json').write_text(json.dumps(cfg));\nfor root,dirs,files in os.walk(p):\n os.chown(root,${toString serviceUid},${toString serviceGid})\n for f in files: os.chown(Path(root)/f,${toString serviceUid},${toString serviceGid})\nPY")
+        machine.succeed(
+            "install -d -m0700 /var/lib/kiln-web-preflight /var/lib/kiln-web-preflight/state && "
+            "install -m0400 /var/lib/kiln-web-service-credentials/operator-token /var/lib/kiln-web-preflight/operator-token && "
+            "install -m0400 /var/lib/kiln-web-service-credentials/tls-private-key.pem /var/lib/kiln-web-preflight/tls-key && "
+            "install -m0400 /var/lib/kiln-web-service-credentials/tls-certificate.pem /var/lib/kiln-web-preflight/tls-certificate && "
+            "printf '%064d' 0 | tr '0' 'b' > /var/lib/kiln-web-preflight/worker-token && "
+            "chmod 0400 /var/lib/kiln-web-preflight/worker-token && "
+            "jq '.state_directory = \"/var/lib/kiln-web-preflight/state\" | .operator_token_file = \"/var/lib/kiln-web-preflight/operator-token\" | .worker_token_file = \"/var/lib/kiln-web-preflight/worker-token\" | .tls.private_key_path = \"/var/lib/kiln-web-preflight/tls-key\" | .tls.certificate_path = \"/var/lib/kiln-web-preflight/tls-certificate\"' /etc/kiln-web-service/profile.json > /var/lib/kiln-web-preflight/profile.json && "
+            "chown -R ${toString serviceUid}:${toString serviceGid} /var/lib/kiln-web-preflight"
+        )
         preflight = "runuser -u kiln-web-service -- ${package}/bin/kiln-web-service check --profile /var/lib/kiln-web-preflight/profile.json"
         machine.succeed(preflight)
         assert machine.succeed("find /var/lib/kiln-web-preflight/state -mindepth 1 -print").strip() == ""

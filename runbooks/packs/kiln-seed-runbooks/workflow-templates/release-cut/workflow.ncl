@@ -125,7 +125,7 @@ let Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | 
       cache_policy = "",
       retry_policy = "",
       artifact_policy = "",
-      command = "python3 assets/run-release-cut.py \"${LATTICE_PARAM_CRATE_MANIFEST}\" \"${LATTICE_PARAM_RELEASE_CHANNEL}\" \"${LATTICE_PARAM_BUMP_LEVEL}\" \"${LATTICE_PARAM_ALLOW_DIRTY}\"",
+      command = "nu assets/run-release-cut.nu \"${LATTICE_PARAM_CRATE_MANIFEST}\" \"${LATTICE_PARAM_RELEASE_CHANNEL}\" \"${LATTICE_PARAM_BUMP_LEVEL}\" \"${LATTICE_PARAM_ALLOW_DIRTY}\"",
       cwd = ["."],
       env = [
         { key = "LATTICE_PARAM_CRATE_MANIFEST", value = "Cargo.toml" },

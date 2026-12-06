@@ -63,7 +63,7 @@ let Workflow = { meta | Meta, nodes | Array Node, edges | Array Edge, configs | 
       cache_policy = "",
       retry_policy = "",
       artifact_policy = "",
-      command = "python3 assets/run-security-audit.py \"${LATTICE_PARAM_CRATE_ROOT}\" \"${LATTICE_PARAM_AUDIT_SCOPE}\" \"${LATTICE_PARAM_STRICT}\"",
+      command = "nu assets/run-security-audit.nu \"${LATTICE_PARAM_CRATE_ROOT}\" \"${LATTICE_PARAM_AUDIT_SCOPE}\" \"${LATTICE_PARAM_STRICT}\"",
       cwd = ["."],
       env = [
         { key = "LATTICE_PARAM_CRATE_ROOT", value = "." },
