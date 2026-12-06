@@ -32,8 +32,56 @@ pub const MAX_DEPLOY_RECEIPTS: usize = 12;
 /// Maximum Lattice run summaries included in one pulse snapshot.
 pub const MAX_LATTICE_RUNS: usize = 12;
 
+/// Maximum Lattice node stages retained per run summary.
+pub const MAX_LATTICE_RUN_NODES: usize = 64;
+
+/// Maximum AI subscription summaries included in one pulse snapshot.
+pub const MAX_AI_SUBSCRIPTIONS: usize = 32;
+
+/// Maximum local model process names retained per host.
+pub const MAX_LOCAL_MODELS: usize = 16;
+
 /// Maximum character length for swarm-news body snippets.
 pub const MAX_SWARM_SNIPPET_CHARS: usize = 200;
+
+/// Minimum host RAM (MiB) used to infer AMD Strix Halo unified GPU memory on aspen1/aspen3.
+pub const STRIX_HALO_UNIFIED_MIN_MEM_MIB: u64 = 90_000;
+
+/// Minimum GPU memory (MiB) required to mark a node ready for local LLM inference (16 GiB).
+pub const INFERENCE_MIN_GPU_MEM_MIB: u64 = 16_384;
+
+/// Minimum GPU memory (MiB) required to mark a node ready for local training/fine-tuning (48 GiB).
+pub const TRAINING_MIN_GPU_MEM_MIB: u64 = 49_152;
+
+/// Maximum host memory utilization (%) allowed for inference/training readiness.
+pub const READY_MAX_MEM_USED_PCT: u8 = 80;
+
+/// Maximum host CPU utilization (%) allowed for training readiness.
+pub const READY_MAX_CPU_USED_PCT: u8 = 85;
+
+/// Maximum GPU utilization (%) allowed for inference/training readiness.
+pub const READY_MAX_GPU_UTIL_PCT: u8 = 85;
+
+/// Host CPU utilization (%) threshold that triggers an offload advisory.
+pub const OFFLOAD_SOURCE_CPU_PCT: u8 = 80;
+
+/// Host memory utilization (%) threshold that triggers an offload advisory.
+pub const OFFLOAD_SOURCE_MEM_PCT: u8 = 80;
+
+/// Active agent count threshold on one host that triggers an offload advisory.
+pub const OFFLOAD_SOURCE_AGENTS: usize = 4;
+
+/// CPU/memory utilization (%) threshold that upgrades an offload recommendation to urgent.
+pub const OFFLOAD_URGENT_PCT: u8 = 85;
+
+/// Maximum CPU utilization (%) for a host to qualify as an offload target.
+pub const OFFLOAD_TARGET_MAX_CPU_PCT: u8 = 40;
+
+/// Maximum memory utilization (%) for a host to qualify as an offload target.
+pub const OFFLOAD_TARGET_MAX_MEM_PCT: u8 = 70;
+
+const SECONDS_TO_MS_THRESHOLD: u64 = 100_000_000_000;
+const ONE_DAY_SECONDS: u64 = 86_400;
 
 /// Canonical live fleet pulse snapshot (`schema: "kiln.fleet-pulse.v1"`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -51,6 +99,12 @@ pub struct FleetPulseSnapshot {
     pub swarm_news: Vec<SwarmNewsSummary>,
     pub deploy_receipts: Vec<DeployReceiptSummary>,
     pub lattice_runs: Vec<LatticeRunSummary>,
+    #[serde(default)]
+    pub ai_subscriptions: Vec<AiSubscriptionSummary>,
+    #[serde(default)]
+    pub compute_capacity: Vec<ComputeNodeCapacity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offload_recommendation: Option<OffloadRecommendation>,
 }
 
 /// One active coding agent derived from a live `kiln-fleet` `/v1/claims` lease.
@@ -85,6 +139,10 @@ pub struct HostPulseSummary {
     pub gpu_util_pct: Option<u8>,
     pub vram_used_mib: Option<u64>,
     pub vram_total_mib: Option<u64>,
+    #[serde(default)]
+    pub gtt_used_mib: Option<u64>,
+    #[serde(default)]
+    pub gtt_total_mib: Option<u64>,
     pub active_vms: u32,
     pub cas_http_online: bool,
     pub current_system_gen: Option<String>,
@@ -130,6 +188,115 @@ pub struct LatticeRunSummary {
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    #[serde(default)]
+    pub active_stage: String,
+    #[serde(default)]
+    pub nodes: Vec<LatticeNodeStage>,
+}
+
+/// One node execution stage parsed from `lattice runs show <id>` and workflow metadata.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LatticeNodeStage {
+    pub index: u32,
+    pub id: String,
+    pub phase: String,
+    pub status: String,
+    #[serde(default)]
+    pub cached: bool,
+}
+
+/// Bounded summary of one AI provider subscription account from Underclass `/monitor`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AiSubscriptionSummary {
+    pub label: String,
+    pub backend: String,
+    #[serde(default)]
+    pub plan: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub inflight: u32,
+    #[serde(default)]
+    pub sticky_sessions: u32,
+    #[serde(default)]
+    pub five_hour_remaining_pct: Option<u8>,
+    #[serde(default)]
+    pub seven_day_remaining_pct: Option<u8>,
+    #[serde(default)]
+    pub monthly_remaining_pct: Option<u8>,
+    #[serde(default)]
+    pub next_reset_ms: Option<u64>,
+    #[serde(default)]
+    pub month_attempts: u64,
+    #[serde(default)]
+    pub month_input_tokens: u64,
+    #[serde(default)]
+    pub month_output_tokens: u64,
+}
+
+/// Parsed Slurm node capacity merged per host from `sinfo`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlurmNodeRecord {
+    pub host: String,
+    pub cpus_total: u32,
+    pub cpus_idle: Option<u32>,
+    pub mem_total_mib: u64,
+    pub gres: Option<String>,
+    pub state: String,
+    pub partitions: Vec<String>,
+}
+
+/// Unified compute, GPU/GTT, Slurm, and AI inference/training readiness per fleet host.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComputeNodeCapacity {
+    pub host: String,
+    #[serde(default)]
+    pub cpus_total: u32,
+    #[serde(default)]
+    pub cpus_idle: u32,
+    #[serde(default)]
+    pub mem_total_mib: u64,
+    #[serde(default)]
+    pub mem_used_pct: Option<u8>,
+    #[serde(default)]
+    pub cpu_used_pct: Option<u8>,
+    #[serde(default)]
+    pub gpu_label: Option<String>,
+    #[serde(default)]
+    pub gpu_util_pct: Option<u8>,
+    #[serde(default)]
+    pub gpu_mem_used_mib: Option<u64>,
+    #[serde(default)]
+    pub gpu_mem_total_mib: Option<u64>,
+    #[serde(default)]
+    pub slurm_state: String,
+    #[serde(default)]
+    pub slurm_partitions: Vec<String>,
+    #[serde(default)]
+    pub active_agents: u32,
+    #[serde(default)]
+    pub active_vms: u32,
+    #[serde(default)]
+    pub local_models_running: Vec<String>,
+    #[serde(default)]
+    pub inference_ready: bool,
+    #[serde(default)]
+    pub inference_verdict: String,
+    #[serde(default)]
+    pub training_ready: bool,
+    #[serde(default)]
+    pub training_verdict: String,
+}
+
+/// Fleet workload offload recommendation derived purely from live host pressure.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OffloadRecommendation {
+    pub should_offload: bool,
+    #[serde(default)]
+    pub source_host: Option<String>,
+    #[serde(default)]
+    pub target_host: Option<String>,
+    pub severity: String,
+    pub summary: String,
 }
 
 /// One DRM card telemetry reading collected from `/sys/class/drm/card*/device`.
@@ -139,6 +306,8 @@ pub struct DrmGpuReading {
     pub gpu_util_pct: Option<u8>,
     pub vram_used_mib: Option<u64>,
     pub vram_total_mib: Option<u64>,
+    pub gtt_used_mib: Option<u64>,
+    pub gtt_total_mib: Option<u64>,
 }
 
 /// Local host observations gathered by the imperative shell before pure merging.
@@ -149,6 +318,9 @@ pub struct LocalHostTelemetry {
     pub gpu_util_pct: Option<u8>,
     pub vram_used_mib: Option<u64>,
     pub vram_total_mib: Option<u64>,
+    pub gtt_used_mib: Option<u64>,
+    pub gtt_total_mib: Option<u64>,
+    pub local_models_running: Vec<String>,
     pub current_system_gen: Option<String>,
 }
 
@@ -171,6 +343,8 @@ pub struct PulseInputs<'a> {
     pub swarm_news: Vec<SwarmNewsSummary>,
     pub deploy_receipts: Vec<DeployReceiptSummary>,
     pub lattice_runs: Vec<LatticeRunSummary>,
+    pub ai_subscriptions: Vec<AiSubscriptionSummary>,
+    pub slurm_nodes: Vec<SlurmNodeRecord>,
 }
 
 /// Assemble a canonical, bounded [`FleetPulseSnapshot`] from live fleet JSON and local telemetry.
@@ -202,6 +376,21 @@ pub fn build_pulse_snapshot(inputs: PulseInputs<'_>) -> FleetPulseSnapshot {
     let mut lattice_runs = inputs.lattice_runs;
     sort_and_cap_lattice_runs(&mut lattice_runs);
 
+    let mut ai_subscriptions = inputs.ai_subscriptions;
+    for sub in &mut ai_subscriptions {
+        sub.label = sanitize_subscription_label(&sub.label, &sub.backend);
+    }
+    if ai_subscriptions.len() > MAX_AI_SUBSCRIPTIONS {
+        ai_subscriptions.truncate(MAX_AI_SUBSCRIPTIONS);
+    }
+
+    let compute_capacity = build_compute_capacity(&hosts, &inputs.slurm_nodes, inputs.local);
+    let offload_recommendation = if hosts.is_empty() {
+        None
+    } else {
+        Some(compute_offload_recommendation(&hosts))
+    };
+
     let total_sessions = hosts.iter().fold(0_u32, |acc, host| {
         acc.saturating_add(u32::try_from(host.sessions).unwrap_or(u32::MAX))
     });
@@ -226,6 +415,9 @@ pub fn build_pulse_snapshot(inputs: PulseInputs<'_>) -> FleetPulseSnapshot {
         swarm_news,
         deploy_receipts,
         lattice_runs,
+        ai_subscriptions,
+        compute_capacity,
+        offload_recommendation,
     }
 }
 
@@ -520,6 +712,8 @@ pub fn merge_host_summaries(
             gpu_util_pct: local.gpu_util_pct,
             vram_used_mib: local.vram_used_mib,
             vram_total_mib: local.vram_total_mib,
+            gtt_used_mib: local.gtt_used_mib,
+            gtt_total_mib: local.gtt_total_mib,
             active_vms: local.active_vms,
             cas_http_online: cas_online_by_host.get(local_host).copied().unwrap_or(false),
             current_system_gen: local
@@ -612,6 +806,8 @@ fn build_one_host_summary(
     };
     let vram_used_mib = if is_local { local.vram_used_mib } else { None };
     let vram_total_mib = if is_local { local.vram_total_mib } else { None };
+    let gtt_used_mib = if is_local { local.gtt_used_mib } else { None };
+    let gtt_total_mib = if is_local { local.gtt_total_mib } else { None };
     let active_vms = if is_local { local.active_vms } else { 0 };
 
     let latest_receipt = latest_receipt_by_host.get(host.as_str()).copied();
@@ -675,6 +871,8 @@ fn build_one_host_summary(
         gpu_util_pct,
         vram_used_mib,
         vram_total_mib,
+        gtt_used_mib,
+        gtt_total_mib,
         active_vms,
         cas_http_online,
         current_system_gen,
@@ -983,6 +1181,26 @@ pub fn parse_lattice_run_json(bytes: &[u8], fallback_mtime_ms: u64) -> Option<La
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let active_stage = val
+        .get("active_stage")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || fallback_active_stage_from_verdict(&verdict),
+            str::to_owned,
+        );
+    let nodes: Vec<LatticeNodeStage> = val
+        .get("nodes")
+        .and_then(|n| serde_json::from_value::<Vec<LatticeNodeStage>>(n.clone()).ok())
+        .map(|mut list| {
+            if list.len() > MAX_LATTICE_RUN_NODES {
+                list.truncate(MAX_LATTICE_RUN_NODES);
+            }
+            list
+        })
+        .unwrap_or_default();
+
     Some(LatticeRunSummary {
         run_id,
         workflow,
@@ -992,6 +1210,8 @@ pub fn parse_lattice_run_json(bytes: &[u8], fallback_mtime_ms: u64) -> Option<La
         observed_at_ms,
         duration_ms,
         finished_at,
+        active_stage,
+        nodes,
     })
 }
 
@@ -1039,19 +1259,327 @@ pub fn format_epoch_ms_rfc3339_utc(epoch_ms: u64) -> Option<String> {
 ///
 /// Degrades cleanly (no-op) when `output` cannot be parsed.
 pub fn apply_lattice_run_show_summary(run: &mut LatticeRunSummary, output: &str) {
-    let Some((nodes_passed, nodes_total, finished_epoch_ms)) =
+    apply_lattice_run_show_details(run, output, &BTreeMap::new());
+}
+
+/// Enrich a [`LatticeRunSummary`] in-place using `lattice runs show <id>` output and
+/// optional workflow node titles parsed from `workflows/<workflow>.ncl`.
+pub fn apply_lattice_run_show_details(
+    run: &mut LatticeRunSummary,
+    output: &str,
+    node_titles: &BTreeMap<u32, String>,
+) {
+    if let Some((nodes_passed, nodes_total, finished_epoch_ms)) =
         parse_lattice_run_show_summary(output)
-    else {
-        return;
-    };
-    run.nodes_passed = u32::try_from(nodes_passed).unwrap_or(u32::MAX);
-    run.nodes_total = u32::try_from(nodes_total).unwrap_or(u32::MAX);
-    if let Some(finished_ms) = finished_epoch_ms {
-        if run.observed_at_ms == 0 {
-            run.observed_at_ms = finished_ms;
+    {
+        run.nodes_passed = u32::try_from(nodes_passed).unwrap_or(u32::MAX);
+        run.nodes_total = u32::try_from(nodes_total).unwrap_or(u32::MAX);
+        if let Some(finished_ms) = finished_epoch_ms {
+            if run.observed_at_ms == 0 {
+                run.observed_at_ms = finished_ms;
+            }
+            run.finished_at = format_epoch_ms_rfc3339_utc(finished_ms);
         }
-        run.finished_at = format_epoch_ms_rfc3339_utc(finished_ms);
     }
+
+    let nodes = parse_lattice_run_show_nodes(output, node_titles);
+    if !nodes.is_empty() {
+        run.active_stage = compute_active_stage(&nodes);
+        if run.nodes_total == 0 {
+            run.nodes_total = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+            let passed = nodes
+                .iter()
+                .filter(|n| is_node_status_completed(&n.status))
+                .count();
+            run.nodes_passed = u32::try_from(passed).unwrap_or(u32::MAX);
+        }
+        run.nodes = nodes;
+    } else if run.active_stage.is_empty() {
+        run.active_stage = fallback_active_stage_from_verdict(&run.verdict);
+    }
+}
+
+/// Validate a workflow name before reading `workflows/<workflow>.ncl` (rejects path traversal).
+#[must_use]
+pub fn is_safe_workflow_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Parse top-level node `{ id = <idx>, label = "<title>", ... }` definitions from a Lattice
+/// Nickel workflow file (`workflows/<workflow>.ncl`), ignoring nested port labels.
+#[must_use]
+pub fn parse_workflow_ncl_node_titles(ncl_text: &str) -> BTreeMap<u32, String> {
+    let mut titles = BTreeMap::new();
+    let mut in_nodes_array = false;
+    for raw_line in ncl_text.lines() {
+        let line = raw_line.trim();
+        if !in_nodes_array {
+            if line.starts_with("nodes")
+                && let Some((_, rest)) = line.split_once('=')
+                && rest.trim_start().starts_with('[')
+            {
+                in_nodes_array = true;
+            }
+            continue;
+        }
+        if line.starts_with("],") || line == "]" || line.starts_with("edges") {
+            break;
+        }
+        // Only inspect the node header before `input_ports` / `output_ports` so port labels
+        // (`{ id = 0, label = "stdin" }`) never shadow the node's own title.
+        let header = line
+            .split_once("input_ports")
+            .map_or(line, |(before, _)| before);
+        let header = header
+            .split_once("output_ports")
+            .map_or(header, |(before, _)| before);
+        if let Some((idx, label)) = parse_ncl_node_header(header) {
+            titles.insert(idx, label);
+            if titles.len() >= MAX_LATTICE_RUN_NODES {
+                break;
+            }
+        }
+    }
+    titles
+}
+
+fn parse_ncl_node_header(header: &str) -> Option<(u32, String)> {
+    let (_, after_id) = header.split_once("id")?;
+    let after_id = after_id.trim_start().strip_prefix('=')?.trim_start();
+    let id_digits: String = after_id
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let node_id = id_digits.parse::<u32>().ok()?;
+
+    let (_, after_label) = after_id.split_once("label")?;
+    let after_label = after_label.trim_start().strip_prefix('=')?.trim_start();
+    let after_quote = after_label.strip_prefix('"')?;
+    let mut label = String::new();
+    let mut escaped = false;
+    for ch in after_quote.chars() {
+        if escaped {
+            match ch {
+                '"' => label.push('"'),
+                '\\' => label.push('\\'),
+                'n' => label.push(' '),
+                't' => label.push(' '),
+                other => label.push(other),
+            }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            let trimmed = label.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            return Some((node_id, trimmed.to_owned()));
+        } else {
+            label.push(ch);
+        }
+    }
+    None
+}
+
+/// Classify a Lattice node title into a canonical pipeline phase:
+/// `"plan"`, `"build"`, `"test"`, `"review"`, `"patch_gate"`, `"deploy"`, or `"other"`.
+#[must_use]
+pub fn classify_lattice_node_phase(title: &str) -> &'static str {
+    let lower = title.to_ascii_lowercase();
+    if lower.contains("patch_gate")
+        || lower.contains("patch-gate")
+        || lower.contains("patchgate")
+        || lower.contains("verdict")
+        || lower.starts_with("gate ")
+        || lower.contains(" gate ")
+        || lower.contains("approval")
+        || lower.contains("condition")
+    {
+        return "patch_gate";
+    }
+    if lower.contains("deploy")
+        || lower.contains("hot-ship")
+        || lower.contains("ship")
+        || lower.contains("publish")
+        || lower.contains("release")
+        || lower.contains("rollout")
+    {
+        return "deploy";
+    }
+    if lower.contains("review") || lower.contains("audit") {
+        return "review";
+    }
+    if lower.contains("build")
+        || lower.contains("compile")
+        || lower.contains("pack ")
+        || lower.contains("bundle")
+    {
+        return "build";
+    }
+    if lower.contains("test")
+        || lower.contains("verif")
+        || lower.contains("suite")
+        || lower.contains("chaos")
+        || lower.contains("smoke")
+        || lower.contains("bench")
+        || lower.contains("reproduc")
+    {
+        return "test";
+    }
+    if lower.contains("plan")
+        || lower.contains("affected")
+        || lower.contains("preflight")
+        || lower.contains("doctor")
+        || lower.contains("workspace check")
+        || lower.contains("spec")
+        || lower.contains("design")
+    {
+        return "plan";
+    }
+    "other"
+}
+
+/// Parse `node <idx> status=<st> cached=<bool> ...` lines from `lattice runs show <id>`.
+#[must_use]
+pub fn parse_lattice_run_show_nodes(
+    output: &str,
+    node_titles: &BTreeMap<u32, String>,
+) -> Vec<LatticeNodeStage> {
+    let mut stages = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("node ") else {
+            continue;
+        };
+        let mut tokens = rest.split_whitespace();
+        let Some(idx_tok) = tokens.next() else {
+            continue;
+        };
+        let Ok(index) = idx_tok.parse::<u32>() else {
+            continue;
+        };
+        let mut status: Option<String> = None;
+        let mut cached = false;
+        for tok in tokens {
+            let Some((key, value)) = tok.split_once('=') else {
+                continue;
+            };
+            match key {
+                "status" => {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        status = Some(trimmed.to_ascii_lowercase());
+                    }
+                }
+                "cached" => {
+                    cached = value.trim().eq_ignore_ascii_case("true");
+                }
+                _ => {}
+            }
+        }
+        let Some(status) = status else {
+            continue;
+        };
+        let id = node_titles
+            .get(&index)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format!("node-{index}"), str::to_owned);
+        let phase = classify_lattice_node_phase(&id).to_owned();
+        stages.push(LatticeNodeStage {
+            index,
+            id,
+            phase,
+            status,
+            cached,
+        });
+    }
+    stages.sort_by_key(|s| s.index);
+    if stages.len() > MAX_LATTICE_RUN_NODES {
+        stages.truncate(MAX_LATTICE_RUN_NODES);
+    }
+    stages
+}
+
+fn is_node_status_running(status: &str) -> bool {
+    status.eq_ignore_ascii_case("running")
+        || status.eq_ignore_ascii_case("in_progress")
+        || status.eq_ignore_ascii_case("active")
+}
+
+fn is_node_status_failed(status: &str) -> bool {
+    status.eq_ignore_ascii_case("failed")
+        || status.eq_ignore_ascii_case("fail")
+        || status.eq_ignore_ascii_case("error")
+        || status.eq_ignore_ascii_case("errored")
+}
+
+fn is_node_status_completed(status: &str) -> bool {
+    status.eq_ignore_ascii_case("completed")
+        || status.eq_ignore_ascii_case("succeeded")
+        || status.eq_ignore_ascii_case("passed")
+        || status.eq_ignore_ascii_case("pass")
+        || status.eq_ignore_ascii_case("ok")
+        || status.eq_ignore_ascii_case("skipped")
+        || status.eq_ignore_ascii_case("cached")
+}
+
+fn active_stage_for_running_phase(phase: &str) -> String {
+    match phase {
+        "plan" => "planning".to_owned(),
+        "build" => "building".to_owned(),
+        "test" => "testing".to_owned(),
+        "review" => "reviewing".to_owned(),
+        "patch_gate" => "patch_gate".to_owned(),
+        "deploy" => "deploying".to_owned(),
+        _ => "running".to_owned(),
+    }
+}
+
+fn fallback_active_stage_from_verdict(verdict: &str) -> String {
+    if verdict.eq_ignore_ascii_case("pass")
+        || verdict.eq_ignore_ascii_case("passed")
+        || verdict.eq_ignore_ascii_case("succeeded")
+        || verdict.eq_ignore_ascii_case("ok")
+    {
+        "complete".to_owned()
+    } else if verdict.eq_ignore_ascii_case("fail")
+        || verdict.eq_ignore_ascii_case("failed")
+        || verdict.eq_ignore_ascii_case("error")
+    {
+        "failed".to_owned()
+    } else if verdict.eq_ignore_ascii_case("running") {
+        "running".to_owned()
+    } else {
+        "pending".to_owned()
+    }
+}
+
+/// Compute the active stage summary purely from parsed [`LatticeNodeStage`] entries.
+///
+/// - If any node is `"running"`, returns its active phase (e.g. `"building"`, `"reviewing"`, `"patch_gate"`).
+/// - Else if any node failed, returns `"failed: <node>"`.
+/// - Else if non-empty and all nodes completed, returns `"complete"`.
+/// - Otherwise returns `"pending"`.
+#[must_use]
+pub fn compute_active_stage(nodes: &[LatticeNodeStage]) -> String {
+    if let Some(running) = nodes.iter().find(|n| is_node_status_running(&n.status)) {
+        return active_stage_for_running_phase(&running.phase);
+    }
+    if let Some(failed) = nodes.iter().find(|n| is_node_status_failed(&n.status)) {
+        return format!("failed: {}", failed.id);
+    }
+    if !nodes.is_empty() && nodes.iter().all(|n| is_node_status_completed(&n.status)) {
+        return "complete".to_owned();
+    }
+    "pending".to_owned()
 }
 
 /// Parse `lattice runs list` CLI output (`run <id> | <workflow> | <status> | ...`)
@@ -1085,6 +1613,7 @@ fn parse_one_lattice_runs_list_line(line: &str) -> Option<(u64, LatticeRunSummar
         return None;
     }
     let verdict = normalize_lattice_status(status);
+    let active_stage = fallback_active_stage_from_verdict(&verdict);
     Some((
         numeric_id,
         LatticeRunSummary {
@@ -1096,6 +1625,8 @@ fn parse_one_lattice_runs_list_line(line: &str) -> Option<(u64, LatticeRunSummar
             observed_at_ms: 0,
             duration_ms: None,
             finished_at: None,
+            active_stage,
+            nodes: Vec::new(),
         },
     ))
 }
@@ -1156,9 +1687,48 @@ pub fn is_vmm_process_name(comm: &str) -> bool {
         || name.starts_with("qemu-system")
 }
 
+/// Classify a `/proc/<pid>/comm` process name as a known local LLM serving process.
+#[must_use]
+pub fn classify_local_model_process(comm: &str) -> Option<&'static str> {
+    let lower = comm.trim().to_ascii_lowercase();
+    if lower == "llama-server" || lower.starts_with("llama-server") {
+        Some("llama-server")
+    } else if lower == "llamacpp" || lower == "llama-cli" || lower == "llama.cpp" {
+        Some("llamacpp")
+    } else if lower == "ollama" || lower.starts_with("ollama") {
+        Some("ollama")
+    } else if lower == "vllm" || lower.starts_with("vllm") {
+        Some("vllm")
+    } else {
+        None
+    }
+}
+
+/// Inspect a `/proc/<pid>/cmdline` NUL-delimited byte slice for known local LLM servers
+/// (for example `python3 -m vllm.entrypoints.openai.api_server`).
+#[must_use]
+pub fn classify_local_model_cmdline(cmdline: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(cmdline).to_ascii_lowercase();
+    for arg in text.split('\0').filter(|s| !s.is_empty()) {
+        if arg.contains("llama-server") {
+            return Some("llama-server");
+        }
+        if arg.contains("llamacpp") || arg.contains("llama.cpp") {
+            return Some("llamacpp");
+        }
+        if arg == "ollama" || arg.ends_with("/ollama") {
+            return Some("ollama");
+        }
+        if arg == "vllm" || arg.ends_with("/vllm") || arg.starts_with("vllm.") {
+            return Some("vllm");
+        }
+    }
+    None
+}
+
 /// Select the primary DRM GPU from card readings, preferring the GPU with the largest
-/// `vram_total_mib` so discrete GPUs win over integrated GPUs, with deterministic tie-breaking
-/// by highest `gpu_util_pct` and then `card_name` ascending.
+/// `vram_total_mib` (falling back to `gtt_total_mib`) so discrete GPUs win over integrated GPUs,
+/// with deterministic tie-breaking by highest `gpu_util_pct` and then `card_name` ascending.
 ///
 /// Candidates with no telemetry metrics at all are ignored.
 #[must_use]
@@ -1166,13 +1736,22 @@ pub fn select_primary_drm_gpu(candidates: &[DrmGpuReading]) -> Option<DrmGpuRead
     candidates
         .iter()
         .filter(|c| {
-            c.gpu_util_pct.is_some() || c.vram_used_mib.is_some() || c.vram_total_mib.is_some()
+            c.gpu_util_pct.is_some()
+                || c.vram_used_mib.is_some()
+                || c.vram_total_mib.is_some()
+                || c.gtt_used_mib.is_some()
+                || c.gtt_total_mib.is_some()
         })
         .max_by(|a, b| {
             a.vram_total_mib
                 .unwrap_or(0)
                 .cmp(&b.vram_total_mib.unwrap_or(0))
                 .then_with(|| a.vram_total_mib.is_some().cmp(&b.vram_total_mib.is_some()))
+                .then_with(|| {
+                    a.gtt_total_mib
+                        .unwrap_or(0)
+                        .cmp(&b.gtt_total_mib.unwrap_or(0))
+                })
                 .then_with(|| {
                     a.gpu_util_pct
                         .unwrap_or(0)
@@ -1182,6 +1761,870 @@ pub fn select_primary_drm_gpu(candidates: &[DrmGpuReading]) -> Option<DrmGpuRead
                 .then_with(|| b.card_name.cmp(&a.card_name))
         })
         .cloned()
+}
+
+/// Extract the body of a raw HTTP/1.x 2xx response (used for Unix-socket `/monitor` responses).
+#[must_use]
+pub fn extract_http_response_body(raw: &[u8]) -> Option<&[u8]> {
+    let (header_bytes, body_bytes) = if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+    {
+        (raw.get(..pos)?, raw.get(pos.saturating_add(4)..)?)
+    } else {
+        let pos = raw.windows(2).position(|w| w == b"\n\n")?;
+        (raw.get(..pos)?, raw.get(pos.saturating_add(2)..)?)
+    };
+    let header_text = std::str::from_utf8(header_bytes).ok()?;
+    let status_line = header_text.lines().next()?.trim();
+    if !status_line.starts_with("HTTP/") {
+        return None;
+    }
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())?;
+    if !(200..300).contains(&status_code) {
+        return None;
+    }
+    Some(body_bytes)
+}
+
+/// Sanitize an AI subscription account label so raw `oc_sk_<hex>` API key prefixes are never
+/// exposed, replacing them with `(key ...<last4>)` (and defaulting bare keys to
+/// `opencode-go (key ...<last4>)`).
+#[must_use]
+pub fn sanitize_subscription_label(raw: &str, backend: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return backend.trim().to_owned();
+    }
+    let mut current = trimmed.to_owned();
+    let mut masked_any = false;
+    while let Some(pos) = find_ascii_case_insensitive(&current, "oc_sk_") {
+        masked_any = true;
+        let prefix = current.get(..pos).unwrap_or("");
+        let after = current.get(pos..).unwrap_or("");
+        let token_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            .count();
+        let token = after.get(..token_len).unwrap_or("");
+        let rest = after.get(token_len..).unwrap_or("");
+        let secret_part = token.get(6..).unwrap_or("");
+        let last4 = if secret_part.len() > 4 {
+            secret_part
+                .get(secret_part.len().saturating_sub(4)..)
+                .unwrap_or("****")
+        } else {
+            "****"
+        };
+        let replacement = format!("(key ...{last4})");
+        let mut next = String::with_capacity(prefix.len() + replacement.len() + rest.len() + 2);
+        next.push_str(prefix);
+        if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace) {
+            next.push(' ');
+        }
+        next.push_str(&replacement);
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            next.push(' ');
+        }
+        next.push_str(rest);
+        current = next;
+    }
+    let collapsed = collapse_whitespace(&current);
+    if masked_any && collapsed.starts_with("(key ") {
+        let provider = backend.trim();
+        let provider = if provider.is_empty() {
+            "opencode-go"
+        } else {
+            provider
+        };
+        format!("{provider} {collapsed}")
+    } else {
+        collapsed
+    }
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let hay_bytes = haystack.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    hay_bytes
+        .windows(needle_bytes.len())
+        .position(|window| window.eq_ignore_ascii_case(needle_bytes))
+}
+
+fn rounded_pct_f64_to_u8(val: f64) -> Option<u8> {
+    if !val.is_finite() {
+        return None;
+    }
+    let clamped = val.round().clamp(0.0, 100.0);
+    for candidate in 0_u8..=100_u8 {
+        if (f64::from(candidate) - clamped).abs() < 0.5 {
+            return Some(candidate);
+        }
+    }
+    Some(100)
+}
+
+fn utilization_to_remaining_pct(utilization: f64) -> Option<u8> {
+    if !utilization.is_finite() {
+        return None;
+    }
+    let used_pct = rounded_pct_f64_to_u8(utilization * 100.0)?;
+    Some(100_u8.saturating_sub(used_pct))
+}
+
+fn used_percent_to_remaining_pct(used_percent: f64) -> Option<u8> {
+    let used_pct = rounded_pct_f64_to_u8(used_percent)?;
+    Some(100_u8.saturating_sub(used_pct))
+}
+
+const fn normalize_epoch_to_ms(raw: u64) -> Option<u64> {
+    if raw == 0 {
+        None
+    } else if raw < SECONDS_TO_MS_THRESHOLD {
+        Some(raw.saturating_mul(1_000))
+    } else {
+        Some(raw)
+    }
+}
+
+/// Parse Underclass `/monitor` JSON payload into bounded, key-redacted
+/// [`AiSubscriptionSummary`] records. Malformed payloads return an empty vec (fail-closed).
+#[must_use]
+pub fn parse_underclass_monitor_json(
+    bytes: &[u8],
+    observed_at_ms: u64,
+) -> Vec<AiSubscriptionSummary> {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Vec::new();
+    };
+    let Some(accounts) = val
+        .get("accounts")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let reference_now_ms = if observed_at_ms > 0 {
+        observed_at_ms
+    } else {
+        val.get("now_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+
+    let mut out = Vec::new();
+    for acc in accounts {
+        if let Some(summary) = parse_one_underclass_account(acc, reference_now_ms) {
+            out.push(summary);
+            if out.len() >= MAX_AI_SUBSCRIPTIONS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn parse_one_underclass_account(
+    acc: &serde_json::Value,
+    reference_now_ms: u64,
+) -> Option<AiSubscriptionSummary> {
+    if !acc.is_object() {
+        return None;
+    }
+    let backend = acc
+        .get("backend")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_owned();
+    let raw_label = acc
+        .get("label")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| acc.get("id").and_then(serde_json::Value::as_str))
+        .unwrap_or(&backend);
+    let label = sanitize_subscription_label(raw_label, &backend);
+    let plan = acc
+        .get("plan")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| acc.pointer("/observation/plan").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let inflight = acc
+        .get("inflight")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX));
+    let sticky_sessions = acc
+        .get("sticky_sessions")
+        .and_then(serde_json::Value::as_u64)
+        .map_or(0, |v| u32::try_from(v).unwrap_or(u32::MAX));
+
+    let month_attempts = acc
+        .pointer("/month/attempts")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let month_input_tokens = acc
+        .pointer("/month/input_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let month_output_tokens = acc
+        .pointer("/month/output_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+
+    let mut five_hour_remaining_pct = acc
+        .pointer("/observation/five_hour/utilization")
+        .and_then(serde_json::Value::as_f64)
+        .and_then(utilization_to_remaining_pct);
+    let mut seven_day_remaining_pct = acc
+        .pointer("/observation/seven_day/utilization")
+        .and_then(serde_json::Value::as_f64)
+        .and_then(utilization_to_remaining_pct);
+    let monthly_remaining_pct = acc
+        .pointer("/observation/monthly/utilization")
+        .and_then(serde_json::Value::as_f64)
+        .and_then(utilization_to_remaining_pct);
+
+    for window_ptr in ["/quota/rate_limit/primary_window", "/quota/rate_limit/secondary_window"] {
+        if let Some(win) = acc.pointer(window_ptr) {
+            let window_secs = win
+                .get("limit_window_seconds")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let rem = win
+                .get("used_percent")
+                .and_then(serde_json::Value::as_f64)
+                .and_then(used_percent_to_remaining_pct);
+            if window_secs >= ONE_DAY_SECONDS {
+                if seven_day_remaining_pct.is_none() {
+                    seven_day_remaining_pct = rem;
+                }
+            } else if window_secs > 0 && five_hour_remaining_pct.is_none() {
+                five_hour_remaining_pct = rem;
+            }
+        }
+    }
+
+    let mut is_limited = acc
+        .pointer("/quota/rate_limit/limit_reached")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || acc
+            .pointer("/quota/rate_limit/primary_window/limit_reached")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        || acc
+            .pointer("/quota/rate_limit/secondary_window/limit_reached")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+    let mut reset_candidates: Vec<u64> = Vec::new();
+    if let Some(obs_map) = acc.get("observation").and_then(serde_json::Value::as_object) {
+        for value in obs_map.values() {
+            if let Some(win) = value.as_object() {
+                if win.get("limited").and_then(serde_json::Value::as_bool) == Some(true)
+                    || win.get("limit_reached").and_then(serde_json::Value::as_bool) == Some(true)
+                {
+                    is_limited = true;
+                }
+                if let Some(ms) = win
+                    .get("resets_at_ms")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(normalize_epoch_to_ms)
+                {
+                    reset_candidates.push(ms);
+                }
+            }
+        }
+    }
+    for reset_ptr in [
+        "/quota/rate_limit/primary_window/reset_at",
+        "/quota/rate_limit/secondary_window/reset_at",
+        "/reset_at",
+    ] {
+        if let Some(ms) = acc
+            .pointer(reset_ptr)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(normalize_epoch_to_ms)
+        {
+            reset_candidates.push(ms);
+        }
+    }
+
+    let next_reset_ms = reset_candidates
+        .into_iter()
+        .filter(|&ts| ts > reference_now_ms)
+        .min();
+
+    let status = if is_limited {
+        "limited".to_owned()
+    } else {
+        acc.get("status")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_owned()
+    };
+
+    Some(AiSubscriptionSummary {
+        label,
+        backend,
+        plan,
+        status,
+        inflight,
+        sticky_sessions,
+        five_hour_remaining_pct,
+        seven_day_remaining_pct,
+        monthly_remaining_pct,
+        next_reset_ms,
+        month_attempts,
+        month_input_tokens,
+        month_output_tokens,
+    })
+}
+
+/// Parse bounded `sinfo -h -o "%N|%P|%c|%m|%G|%T"` or `sinfo -N -h -o "%N|%P|%C|%m|%G|%T"`
+/// output into deduplicated, per-host [`SlurmNodeRecord`] entries sorted by host name.
+#[must_use]
+pub fn parse_sinfo_output(text: &str) -> Vec<SlurmNodeRecord> {
+    let mut by_host: BTreeMap<String, SlurmNodeRecord> = BTreeMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split('|');
+        let Some(nodes_expr) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(partition_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(cpus_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(mem_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(gres_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(state_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if nodes_expr.is_empty() || state_raw.is_empty() {
+            continue;
+        }
+        let Some((cpus_total, cpus_idle)) = parse_sinfo_cpus(cpus_raw) else {
+            continue;
+        };
+        let Ok(mem_total_mib) = mem_raw.trim_end_matches('+').parse::<u64>() else {
+            continue;
+        };
+        let partition = partition_raw.trim_end_matches('*').trim();
+        let gres = if gres_raw.is_empty() || gres_raw == "(null)" || gres_raw == "N/A" {
+            None
+        } else {
+            Some(gres_raw.to_owned())
+        };
+        let state = state_raw.trim_end_matches('*').to_ascii_lowercase();
+
+        for host in expand_slurm_hostlist(nodes_expr) {
+            if by_host.len() >= MAX_PULSE_HOSTS && !by_host.contains_key(&host) {
+                continue;
+            }
+            let entry = by_host.entry(host.clone()).or_insert_with(|| SlurmNodeRecord {
+                host,
+                cpus_total,
+                cpus_idle,
+                mem_total_mib,
+                gres: gres.clone(),
+                state: state.clone(),
+                partitions: Vec::new(),
+            });
+            entry.cpus_total = entry.cpus_total.max(cpus_total);
+            if let Some(idle) = cpus_idle {
+                entry.cpus_idle = Some(entry.cpus_idle.map_or(idle, |prev| prev.min(idle)));
+            }
+            entry.mem_total_mib = entry.mem_total_mib.max(mem_total_mib);
+            if entry.gres.is_none() && gres.is_some() {
+                entry.gres.clone_from(&gres);
+            }
+            if slurm_state_severity(&state) > slurm_state_severity(&entry.state) {
+                entry.state.clone_from(&state);
+            }
+            if !partition.is_empty() && !entry.partitions.iter().any(|p| p == partition) {
+                entry.partitions.push(partition.to_owned());
+                entry.partitions.sort();
+            }
+        }
+    }
+    by_host.into_values().collect()
+}
+
+fn parse_sinfo_cpus(raw: &str) -> Option<(u32, Option<u32>)> {
+    if raw.contains('/') {
+        let mut parts = raw.split('/');
+        let _alloc = parts.next()?.parse::<u32>().ok()?;
+        let idle = parts.next()?.parse::<u32>().ok()?;
+        let _other = parts.next()?.parse::<u32>().ok()?;
+        let total = parts.next()?.parse::<u32>().ok()?;
+        Some((total, Some(idle)))
+    } else {
+        let total = raw.trim_end_matches('+').parse::<u32>().ok()?;
+        Some((total, None))
+    }
+}
+
+fn slurm_state_severity(state: &str) -> u8 {
+    if state.contains("down") || state.contains("fail") || state.contains("offline") {
+        4
+    } else if state.contains("drain") {
+        3
+    } else if state.contains("alloc") || state.contains("comp") {
+        2
+    } else if state.contains("mix") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Expand a Slurm hostlist expression (e.g. `aspen[1,3],britton-desktop` or `node[01-03]`)
+/// bounded to [`MAX_PULSE_HOSTS`] entries.
+#[must_use]
+pub fn expand_slurm_hostlist(spec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut token = String::new();
+    let mut bracket_depth: usize = 0;
+
+    for ch in spec.chars() {
+        match ch {
+            '[' => {
+                bracket_depth = bracket_depth.saturating_add(1);
+                token.push(ch);
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                token.push(ch);
+            }
+            ',' if bracket_depth == 0 => {
+                push_expanded_host_token(&token, &mut out);
+                token.clear();
+                if out.len() >= MAX_PULSE_HOSTS {
+                    return out;
+                }
+            }
+            _ => token.push(ch),
+        }
+    }
+    if !token.is_empty() && out.len() < MAX_PULSE_HOSTS {
+        push_expanded_host_token(&token, &mut out);
+    }
+    out
+}
+
+fn push_expanded_host_token(raw_token: &str, out: &mut Vec<String>) {
+    let trimmed = raw_token.trim();
+    if trimmed.is_empty() || out.len() >= MAX_PULSE_HOSTS {
+        return;
+    }
+    let Some((prefix, rest)) = trimmed.split_once('[') else {
+        out.push(trimmed.to_owned());
+        return;
+    };
+    let Some((inside, suffix)) = rest.split_once(']') else {
+        out.push(trimmed.to_owned());
+        return;
+    };
+    for part in inside.split(',') {
+        let piece = part.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = piece.split_once('-')
+            && let (Ok(start), Ok(end)) = (start_s.trim().parse::<u32>(), end_s.trim().parse::<u32>())
+            && start <= end
+        {
+            let width = if start_s.trim().starts_with('0') {
+                start_s.trim().len()
+            } else {
+                0
+            };
+            for num in start..=end {
+                if out.len() >= MAX_PULSE_HOSTS {
+                    return;
+                }
+                if width > 0 {
+                    out.push(format!("{prefix}{num:0width$}{suffix}"));
+                } else {
+                    out.push(format!("{prefix}{num}{suffix}"));
+                }
+            }
+        } else {
+            if out.len() >= MAX_PULSE_HOSTS {
+                return;
+            }
+            out.push(format!("{prefix}{piece}{suffix}"));
+        }
+    }
+}
+
+/// Merge [`HostPulseSummary`], Slurm [`SlurmNodeRecord`], and local host telemetry into
+/// [`ComputeNodeCapacity`] records with inference and training readiness verdicts.
+#[must_use]
+pub fn build_compute_capacity(
+    hosts: &[HostPulseSummary],
+    slurm_nodes: &[SlurmNodeRecord],
+    local: &LocalHostTelemetry,
+) -> Vec<ComputeNodeCapacity> {
+    let host_map: BTreeMap<&str, &HostPulseSummary> =
+        hosts.iter().map(|h| (h.host.as_str(), h)).collect();
+    let slurm_map: BTreeMap<&str, &SlurmNodeRecord> =
+        slurm_nodes.iter().map(|s| (s.host.as_str(), s)).collect();
+
+    let mut all_names: BTreeSet<&str> = BTreeSet::new();
+    for h in hosts {
+        all_names.insert(h.host.as_str());
+    }
+    for s in slurm_nodes {
+        all_names.insert(s.host.as_str());
+    }
+
+    let mut out = Vec::new();
+    for host_name in all_names.into_iter().take(MAX_PULSE_HOSTS) {
+        let host_pulse = host_map.get(host_name).copied();
+        let slurm = slurm_map.get(host_name).copied();
+        let is_local = local
+            .hostname
+            .as_deref()
+            .is_some_and(|local_name| local_name.eq_ignore_ascii_case(host_name));
+
+        let cpus_total = slurm.map_or(0, |s| s.cpus_total);
+        let mem_total_mib = slurm.map_or(0, |s| s.mem_total_mib);
+        let mem_used_pct = host_pulse.and_then(|h| h.mem_pct);
+        let cpu_used_pct = host_pulse.and_then(|h| h.cpu_pct);
+        let gpu_util_pct = host_pulse.and_then(|h| h.gpu_util_pct);
+        let slurm_state = slurm.map_or_else(|| "unregistered".to_owned(), |s| s.state.clone());
+        let slurm_partitions = slurm.map_or_else(Vec::new, |s| s.partitions.clone());
+        let slurm_available = is_slurm_state_available(&slurm_state);
+
+        let cpus_idle = match slurm.and_then(|s| s.cpus_idle) {
+            Some(idle) => idle.min(cpus_total),
+            None if cpus_total == 0 || !slurm_available => 0,
+            None => match cpu_used_pct {
+                Some(pct) => {
+                    let free_pct = u64::from(100_u8.saturating_sub(pct.min(100)));
+                    let est = u64::from(cpus_total).saturating_mul(free_pct) / 100;
+                    u32::try_from(est).unwrap_or(cpus_total)
+                }
+                None => cpus_total,
+            },
+        };
+
+        let (gpu_label, gpu_mem_used_mib, gpu_mem_total_mib) =
+            resolve_gpu_memory_tier(host_name, host_pulse, slurm, mem_total_mib, mem_used_pct);
+
+        let active_agents = host_pulse
+            .map_or(0, |h| u32::try_from(h.active_agents).unwrap_or(u32::MAX));
+        let active_vms = host_pulse.map_or(0, |h| h.active_vms);
+        let local_models_running = if is_local {
+            local
+                .local_models_running
+                .iter()
+                .take(MAX_LOCAL_MODELS)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let host_healthy = host_pulse.is_none_or(|h| h.ready && !h.draining);
+        let gpu_mem_free_mib = match (gpu_mem_total_mib, gpu_mem_used_mib) {
+            (Some(total), Some(used)) => Some(total.saturating_sub(used)),
+            (Some(total), None) => Some(total),
+            _ => None,
+        };
+
+        let (inference_ready, inference_verdict) = evaluate_inference_readiness(
+            host_healthy,
+            slurm_available,
+            gpu_mem_total_mib,
+            gpu_mem_free_mib,
+            mem_used_pct,
+            gpu_util_pct,
+            &local_models_running,
+        );
+        let (training_ready, training_verdict) = evaluate_training_readiness(
+            host_healthy,
+            slurm_available,
+            gpu_mem_total_mib,
+            gpu_mem_free_mib,
+            mem_used_pct,
+            cpu_used_pct,
+            gpu_util_pct,
+        );
+
+        out.push(ComputeNodeCapacity {
+            host: host_name.to_owned(),
+            cpus_total,
+            cpus_idle,
+            mem_total_mib,
+            mem_used_pct,
+            cpu_used_pct,
+            gpu_label,
+            gpu_util_pct,
+            gpu_mem_used_mib,
+            gpu_mem_total_mib,
+            slurm_state,
+            slurm_partitions,
+            active_agents,
+            active_vms,
+            local_models_running,
+            inference_ready,
+            inference_verdict,
+            training_ready,
+            training_verdict,
+        });
+    }
+    out
+}
+
+fn is_slurm_state_available(state: &str) -> bool {
+    let lower = state.to_ascii_lowercase();
+    !lower.contains("down")
+        && !lower.contains("drain")
+        && !lower.contains("offline")
+        && !lower.contains("fail")
+}
+
+fn is_strix_halo_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("aspen1") || host.eq_ignore_ascii_case("aspen3")
+}
+
+fn resolve_gpu_memory_tier(
+    host_name: &str,
+    host_pulse: Option<&HostPulseSummary>,
+    slurm: Option<&SlurmNodeRecord>,
+    mem_total_mib: u64,
+    mem_used_pct: Option<u8>,
+) -> (Option<String>, Option<u64>, Option<u64>) {
+    let slurm_gres = slurm.and_then(|s| s.gres.clone());
+    let vram_total = host_pulse.and_then(|h| h.vram_total_mib);
+    let vram_used = host_pulse.and_then(|h| h.vram_used_mib);
+    let gtt_total = host_pulse.and_then(|h| h.gtt_total_mib);
+    let gtt_used = host_pulse.and_then(|h| h.gtt_used_mib);
+
+    // If local GTT > VRAM, report GTT as the effective GPU memory pool (AMD APU / unified GTT).
+    if let Some(gtt_tot) = gtt_total
+        && gtt_tot > vram_total.unwrap_or(0)
+    {
+        let label = slurm_gres.or_else(|| {
+            Some(format!("AMD Unified GTT ({} GiB)", gtt_tot / 1024))
+        });
+        return (label, gtt_used, Some(gtt_tot));
+    }
+    if let Some(vram_tot) = vram_total {
+        let label = slurm_gres.or_else(|| {
+            Some(format!("Discrete GPU ({} GiB VRAM)", vram_tot / 1024))
+        });
+        return (label, vram_used, Some(vram_tot));
+    }
+    if is_strix_halo_host(host_name) && mem_total_mib >= STRIX_HALO_UNIFIED_MIN_MEM_MIB {
+        let est_used = mem_used_pct.map(|pct| {
+            mem_total_mib.saturating_mul(u64::from(pct.min(100))) / 100
+        });
+        let label = slurm_gres.or_else(|| {
+            Some(format!(
+                "AMD Strix Halo Unified (~{} GiB)",
+                mem_total_mib / 1024
+            ))
+        });
+        return (label, est_used, Some(mem_total_mib));
+    }
+    (slurm_gres, None, None)
+}
+
+fn evaluate_inference_readiness(
+    host_healthy: bool,
+    slurm_available: bool,
+    gpu_mem_total_mib: Option<u64>,
+    gpu_mem_free_mib: Option<u64>,
+    mem_used_pct: Option<u8>,
+    gpu_util_pct: Option<u8>,
+    local_models_running: &[String],
+) -> (bool, String) {
+    if !host_healthy || !slurm_available {
+        return (false, "Unavailable (host/slurm draining or down)".to_owned());
+    }
+    let total = gpu_mem_total_mib.unwrap_or(0);
+    if total < INFERENCE_MIN_GPU_MEM_MIB {
+        return (false, "Insufficient GPU memory (<16 GiB)".to_owned());
+    }
+    if mem_used_pct.is_some_and(|m| m >= READY_MAX_MEM_USED_PCT)
+        || gpu_util_pct.is_some_and(|g| g >= READY_MAX_GPU_UTIL_PCT)
+    {
+        return (false, "Busy (high memory or GPU utilization)".to_owned());
+    }
+    let free = gpu_mem_free_mib.unwrap_or(0);
+    if free < INFERENCE_MIN_GPU_MEM_MIB {
+        return (false, "Insufficient free GPU memory (<16 GiB free)".to_owned());
+    }
+    let free_gib = free / 1024;
+    let tier = if free >= 65_536 {
+        format!("Ready (~{free_gib} GiB free; 70B+ Q4 / 32B FP16)")
+    } else {
+        format!("Ready (~{free_gib} GiB free; 7B-32B local inference)")
+    };
+    if local_models_running.is_empty() {
+        (true, tier)
+    } else {
+        (
+            true,
+            format!("{tier}; serving {}", local_models_running.join(", ")),
+        )
+    }
+}
+
+fn evaluate_training_readiness(
+    host_healthy: bool,
+    slurm_available: bool,
+    gpu_mem_total_mib: Option<u64>,
+    gpu_mem_free_mib: Option<u64>,
+    mem_used_pct: Option<u8>,
+    cpu_used_pct: Option<u8>,
+    gpu_util_pct: Option<u8>,
+) -> (bool, String) {
+    if !host_healthy || !slurm_available {
+        return (false, "Unavailable (host/slurm draining or down)".to_owned());
+    }
+    let total = gpu_mem_total_mib.unwrap_or(0);
+    if total < TRAINING_MIN_GPU_MEM_MIB {
+        return (
+            false,
+            "Insufficient GPU memory (<48 GiB for training)".to_owned(),
+        );
+    }
+    if mem_used_pct.is_some_and(|m| m >= READY_MAX_MEM_USED_PCT)
+        || cpu_used_pct.is_some_and(|c| c >= READY_MAX_CPU_USED_PCT)
+        || gpu_util_pct.is_some_and(|g| g >= READY_MAX_GPU_UTIL_PCT)
+    {
+        return (
+            false,
+            "Host under load (offload or wait before training)".to_owned(),
+        );
+    }
+    let free = gpu_mem_free_mib.unwrap_or(0);
+    if free < TRAINING_MIN_GPU_MEM_MIB {
+        return (
+            false,
+            "Insufficient free GPU memory (<48 GiB free)".to_owned(),
+        );
+    }
+    let free_gib = free / 1024;
+    (
+        true,
+        format!("Ready (~{free_gib} GiB free; LoRA/fine-tune capable)"),
+    )
+}
+
+/// Compute a deterministic fleet workload offload recommendation from live host pressure.
+///
+/// Triggers when any host has `cpu_pct >= 80`, `mem_pct >= 80`, or `active_agents >= 4`,
+/// and another healthy non-draining host has `cpu_pct <= 40` and `mem_pct <= 70`.
+#[must_use]
+pub fn compute_offload_recommendation(hosts: &[HostPulseSummary]) -> OffloadRecommendation {
+    let source = hosts
+        .iter()
+        .filter(|h| {
+            h.cpu_pct.is_some_and(|c| c >= OFFLOAD_SOURCE_CPU_PCT)
+                || h.mem_pct.is_some_and(|m| m >= OFFLOAD_SOURCE_MEM_PCT)
+                || h.active_agents >= OFFLOAD_SOURCE_AGENTS
+        })
+        .max_by(|a, b| {
+            let a_peak = a.cpu_pct.unwrap_or(0).max(a.mem_pct.unwrap_or(0));
+            let b_peak = b.cpu_pct.unwrap_or(0).max(b.mem_pct.unwrap_or(0));
+            a_peak
+                .cmp(&b_peak)
+                .then_with(|| a.active_agents.cmp(&b.active_agents))
+                .then_with(|| b.host.cmp(&a.host))
+        });
+
+    let Some(src) = source else {
+        return OffloadRecommendation {
+            should_offload: false,
+            source_host: None,
+            target_host: None,
+            severity: "ok".to_owned(),
+            summary: "Fleet load balanced; no offload needed".to_owned(),
+        };
+    };
+
+    let target = hosts
+        .iter()
+        .filter(|h| {
+            h.host != src.host
+                && h.ready
+                && !h.draining
+                && h.cpu_pct.is_some_and(|c| c <= OFFLOAD_TARGET_MAX_CPU_PCT)
+                && h.mem_pct.is_some_and(|m| m <= OFFLOAD_TARGET_MAX_MEM_PCT)
+        })
+        .min_by(|a, b| {
+            let a_score = u16::from(a.cpu_pct.unwrap_or(0)) + u16::from(a.mem_pct.unwrap_or(0));
+            let b_score = u16::from(b.cpu_pct.unwrap_or(0)) + u16::from(b.mem_pct.unwrap_or(0));
+            a_score
+                .cmp(&b_score)
+                .then_with(|| a.active_agents.cmp(&b.active_agents))
+                .then_with(|| a.host.cmp(&b.host))
+        });
+
+    let Some(tgt) = target else {
+        return OffloadRecommendation {
+            should_offload: false,
+            source_host: None,
+            target_host: None,
+            severity: "ok".to_owned(),
+            summary: format!(
+                "Load elevated on {} ({}), no idle target host available",
+                src.host,
+                format_host_pressure_stats(src),
+            ),
+        };
+    };
+
+    let is_urgent = src.cpu_pct.is_some_and(|c| c >= OFFLOAD_URGENT_PCT)
+        || src.mem_pct.is_some_and(|m| m >= OFFLOAD_URGENT_PCT);
+    let severity = if is_urgent { "urgent" } else { "advisory" };
+
+    OffloadRecommendation {
+        should_offload: true,
+        source_host: Some(src.host.clone()),
+        target_host: Some(tgt.host.clone()),
+        severity: severity.to_owned(),
+        summary: format!(
+            "Offload from {} ({}) to {} ({})",
+            src.host,
+            format_host_pressure_stats(src),
+            tgt.host,
+            format_host_pressure_stats(tgt),
+        ),
+    }
+}
+
+fn format_host_pressure_stats(host: &HostPulseSummary) -> String {
+    let cpu = host
+        .cpu_pct
+        .map_or_else(|| "n/a".to_owned(), |c| format!("{c}%"));
+    let mem = host
+        .mem_pct
+        .map_or_else(|| "n/a".to_owned(), |m| format!("{m}%"));
+    format!("CPU {cpu}, MEM {mem}, {} agents", host.active_agents)
 }
 
 /// Strip trailing RFC-5322 `<...@...>` angle-bracket email boilerplate from a `swarm-news`
@@ -1196,11 +2639,11 @@ pub fn sanitize_swarm_author(raw: &str) -> String {
         return String::new();
     }
     let cleaned = if let Some(without_gt) = trimmed.strip_suffix('>')
-        && let Some(lt_idx) = without_gt.rfind('<')
+        && let Some((prefix_raw, inside_raw)) = without_gt.rsplit_once('<')
     {
-        let inside = without_gt[lt_idx + 1..].trim();
+        let inside = inside_raw.trim();
         if inside.contains('@') {
-            let prefix = without_gt[..lt_idx].trim();
+            let prefix = prefix_raw.trim();
             if prefix.is_empty() {
                 inside
             } else {

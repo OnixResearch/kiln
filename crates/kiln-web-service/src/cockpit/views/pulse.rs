@@ -267,6 +267,8 @@ mod tests {
                 observed_at_ms: 1_796_519_400_000,
                 duration_ms: Some(18_700),
                 finished_at: Some("2026-12-06T01:10:00Z".to_owned()),
+                active_stage: "complete".to_owned(),
+                nodes: Vec::new(),
             },
             crate::pulse::core::LatticeRunSummary {
                 run_id: "120".to_owned(),
@@ -277,6 +279,8 @@ mod tests {
                 observed_at_ms: 1_796_519_000_000,
                 duration_ms: Some(450),
                 finished_at: None,
+                active_stage: "failed".to_owned(),
+                nodes: Vec::new(),
             },
         ];
         let card = render_deploys_and_lattice_card(&deploys, &runs);

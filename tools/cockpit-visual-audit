@@ -2,10 +2,15 @@
 'use strict';
 
 /**
- * Zero-dependency headless Chromium CDP 10-page visual & route audit for Kiln Cockpit (~12s).
+ * Zero-dependency headless Chromium CDP visual & route audit for the Kiln Cockpit's four
+ * Bloomberg-style function-key desks (F1 DESK, F2 CAIRN, F3 COMPUTE, F4 LATTICE), a
+ * dark-mode F1 DESK capture, and the SSR fallback (~12s).
  *
  * Usage:
  *   tools/cockpit-visual-audit [--url https://kiln.blr.dev/] [--out-dir /tmp/cockpit-visual-audit] [--json]
+ *
+ * `COCKPIT_VISUAL_AUDIT_OUT_DIR` overrides the default output directory (used when
+ * `/tmp` is full); the Chromium profile honours `TMPDIR`.
  */
 
 const { spawn, execFileSync } = require('node:child_process');
@@ -16,24 +21,22 @@ const os = require('node:os');
 const path = require('node:path');
 
 const DEFAULT_URL = 'https://kiln.blr.dev/';
-const DEFAULT_OUT_DIR = '/tmp/cockpit-visual-audit';
+const DEFAULT_OUT_DIR = process.env.COCKPIT_VISUAL_AUDIT_OUT_DIR || '/tmp/cockpit-visual-audit';
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_SETTLE_MS = 450;
 const FALLBACK_CHROMIUM = '/etc/profiles/per-user/brittonr/bin/chromium';
 
 const COCKPIT_TABS = [
-  { slug: '01-command-deck', hash: '#/factory', chord: 'f' },
-  { slug: '02-machines', hash: '#/machines', chord: 'm', captureScrolled: true },
-  { slug: '03-inbox', hash: '#/inbox', chord: 'i' },
-  { slug: '04-claims', hash: '#/claims', chord: 'c' },
-  { slug: '05-work-queue', hash: '#/work', chord: 'w' },
-  { slug: '06-merge-queue', hash: '#/merge-queue', chord: 'q' },
-  { slug: '07-live-panes', hash: '#/panes', chord: 'p' },
-  { slug: '08-cairn', hash: '#/cairn', chord: 'a' },
-  { slug: '09-visual-editor', hash: '#/editor', chord: 'e' },
+  { slug: '01-desk', hash: '#/desk' },
+  { slug: '02-cairn', hash: '#/cairn' },
+  { slug: '03-compute', hash: '#/compute', captureScrolled: true },
+  { slug: '04-lattice', hash: '#/lattice' },
 ];
 
-const HASH_NAV_PROBES = ['#/claims', '#/panes', '#/machines'];
+/** Desk re-captured after a reload under `prefers-color-scheme: dark`. */
+const DARK_CAPTURE = { slug: '01-desk-dark', hash: '#/desk' };
+
+const HASH_NAV_PROBES = ['#/desk', '#/cairn', '#/compute', '#/lattice'];
 
 function parseArgs(argv) {
   const opts = {
@@ -190,9 +193,9 @@ class CdpClient {
   }
 }
 
-async function navigateAndWait(cdp, url, timeoutMs) {
+function waitForLoad(cdp, timeoutMs) {
   let loaded = false;
-  const loadPromise = new Promise((resolve) => {
+  return new Promise((resolve) => {
     const onLoad = () => {
       if (!loaded) {
         loaded = true;
@@ -202,7 +205,17 @@ async function navigateAndWait(cdp, url, timeoutMs) {
     cdp.on('Page.loadEventFired', onLoad);
     setTimeout(onLoad, timeoutMs);
   });
+}
+
+async function navigateAndWait(cdp, url, timeoutMs) {
+  const loadPromise = waitForLoad(cdp, timeoutMs);
   await cdp.send('Page.navigate', { url });
+  await loadPromise;
+}
+
+async function reloadAndWait(cdp, timeoutMs) {
+  const loadPromise = waitForLoad(cdp, timeoutMs);
+  await cdp.send('Page.reload', { ignoreCache: false });
   await loadPromise;
 }
 
@@ -270,6 +283,9 @@ async function runAudit(opts) {
   const assetVersions = { js: [], wasm: [] };
   const captures = [];
   const hashChecks = [];
+  // Request ids of live-data loads; captures wait until snapshot and pulse bodies land.
+  const hydrationRequests = new Map();
+  const hydrated = { snapshot: false, pulse: false };
   let cdp = null;
 
   try {
@@ -303,6 +319,12 @@ async function runAudit(opts) {
         consoleErrors.push({ source: 'log', text: params.entry.text || 'log error' });
       }
     });
+    cdp.on('Network.loadingFinished', (params) => {
+      const kind = hydrationRequests.get(params.requestId);
+      if (kind) {
+        hydrated[kind] = true;
+      }
+    });
     cdp.on('Network.responseReceived', (params) => {
       const status = params.response?.status ?? 0;
       const respUrl = params.response?.url || '';
@@ -310,6 +332,13 @@ async function runAudit(opts) {
         assetVersions.js.push(respUrl);
       } else if (respUrl.includes('kiln_cockpit_gui_bg.wasm')) {
         assetVersions.wasm.push(respUrl);
+      }
+      if (status >= 200 && status < 300) {
+        if (/\/(v1|api\/fleet)\/snapshot(\?|$)/.test(respUrl)) {
+          hydrationRequests.set(params.requestId, 'snapshot');
+        } else if (/\/api\/cockpit\/pulse(\?|$)/.test(respUrl)) {
+          hydrationRequests.set(params.requestId, 'pulse');
+        }
       }
       if (status >= 400) {
         httpErrors.push({
@@ -323,8 +352,13 @@ async function runAudit(opts) {
     const baseUrl = new URL(opts.url);
     await navigateAndWait(cdp, baseUrl.toString(), opts.timeoutMs);
     await waitForCockpitReady(cdp, opts.timeoutMs);
-    // Allow initial SSE / /api/cockpit/pulse hydration to complete before capturing tab 01
-    await sleep(Math.max(opts.settleMs, 2200));
+    // Wait for the first /v1/snapshot and /api/cockpit/pulse bodies so tab 01 shows live
+    // data, then let one render frame settle.
+    const hydrationDeadline = Date.now() + opts.timeoutMs;
+    while (!(hydrated.snapshot && hydrated.pulse) && Date.now() < hydrationDeadline) {
+      await sleep(100);
+    }
+    await sleep(Math.max(opts.settleMs, 900));
 
     // Fail-closed DOM boot integrity check: forbid visible fatal overlay, LinkError text, or unmounted canvas
     const bootHealth = await evalJs(
@@ -372,7 +406,7 @@ async function runAudit(opts) {
         jsVers[0] === wasmVers[0],
     };
 
-    // Capture all 9 Cockpit tabs + scrolled 02-machines
+    // Capture the four function-key desks (+ scrolled F3 COMPUTE)
     for (const tab of COCKPIT_TABS) {
       await evalJs(
         cdp,
@@ -401,7 +435,9 @@ async function runAudit(opts) {
       }
     }
 
-    // Verify live window.location.hash navigation (#/claims, #/panes, #/machines)
+    // Verify live window.location.hash navigation. A view may deep-link into its own
+    // sub-route after settling (Cairn auto-inspects its top-priority change as
+    // `#/cairn/<repo>/<change>`), so the settled hash must stay inside the target route.
     for (const targetHash of HASH_NAV_PROBES) {
       const observed = await evalJs(
         cdp,
@@ -413,13 +449,33 @@ async function runAudit(opts) {
       );
       await sleep(200);
       const afterSettle = await evalJs(cdp, 'window.location.hash');
+      const staysInRoute = (h) => h === targetHash || (typeof h === 'string' && h.startsWith(`${targetHash}/`));
       hashChecks.push({
         expected: targetHash,
         immediate: observed,
         after_settle: afterSettle,
-        passed: observed === targetHash && afterSettle === targetHash,
+        passed: observed === targetHash && staysInRoute(afterSettle),
       });
     }
+
+    // Dark-mode desk: the cockpit reads `prefers-color-scheme` at boot, so emulate it and
+    // reload on `#/desk`, wait for live data, capture, then restore the light scheme.
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-color-scheme', value: 'dark' }],
+    });
+    await evalJs(cdp, `window.location.hash = ${JSON.stringify(DARK_CAPTURE.hash)}`);
+    hydrated.snapshot = false;
+    hydrated.pulse = false;
+    await reloadAndWait(cdp, opts.timeoutMs);
+    await waitForCockpitReady(cdp, opts.timeoutMs);
+    const darkDeadline = Date.now() + opts.timeoutMs;
+    while (!(hydrated.snapshot && hydrated.pulse) && Date.now() < darkDeadline) {
+      await sleep(100);
+    }
+    await sleep(Math.max(opts.settleMs, 900));
+    const darkShot = await capturePng(cdp, opts.outDir, DARK_CAPTURE.slug);
+    captures.push({ ...darkShot, hash: DARK_CAPTURE.hash, dark: true });
+    await cdp.send('Emulation.setEmulatedMedia', { features: [] });
 
     // Visit /cockpit/ssr and capture
     const ssrUrl = new URL('/cockpit/ssr', baseUrl.origin).toString();
@@ -453,6 +509,7 @@ async function runAudit(opts) {
       out_dir: opts.outDir,
       captured_count: captures.length,
       boot_health: bootHealth,
+      hydration: hydrated,
       asset_pinning: assetPinning,
       captures,
       hash_checks: hashChecks,

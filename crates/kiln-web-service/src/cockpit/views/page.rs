@@ -364,7 +364,12 @@ mod tests {
                 observed_at_ms: 1_796_518_800_000,
                 duration_ms: Some(12_300),
                 finished_at: Some("2026-12-06T01:00:12Z".to_owned()),
+                active_stage: "complete".to_owned(),
+                nodes: Vec::new(),
             }],
+            ai_subscriptions: Vec::new(),
+            compute_capacity: Vec::new(),
+            offload_recommendation: None,
         };
         let data = crate::cockpit::core::types::RenderData {
             service_label: "https://kiln.blr.dev",

@@ -10,9 +10,10 @@ pub mod core;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
@@ -34,17 +35,21 @@ const PROC_ROOT: &str = "/proc";
 const DRM_SYSFS_ROOT: &str = "/sys/class/drm";
 const DEFAULT_DEPLOY_RECEIPT_FALLBACK: &str = "/home/brittonr/.local/state/kiln-deploy/receipts";
 const DEFAULT_LATTICE_BIN_FALLBACK: &str = "/home/brittonr/.local/bin/lattice";
+const DEFAULT_WORKFLOWS_DIR_FALLBACK: &str = "/home/brittonr/git/OnixResearch/kiln/workflows";
+const DEFAULT_UNDERCLASS_MONITOR_SOCK: &str = "/run/underclass/monitor.sock";
 const DEFAULT_SWARM_NEWS_GROUP: &str = "bots.announce";
 const DEFAULT_SYSTEM_BIN_DIRS: &[&str] = &["/run/current-system/sw/bin", "/usr/bin", "/bin"];
 
 const MAX_HOSTNAME_BYTES: usize = 256;
 const MAX_COMM_BYTES: usize = 128;
+const MAX_CMDLINE_BYTES: usize = 512;
 const MAX_SYSFS_METRIC_BYTES: usize = 64;
 const MAX_PROC_ENTRIES: usize = 8_192;
 const MAX_DRM_CARDS: usize = 16;
 const MAX_RECEIPT_FILES_SCANNED: usize = 128;
 const MAX_LATTICE_FILES_SCANNED: usize = 64;
 const MAX_RECEIPT_FILE_BYTES: usize = 64 * 1024;
+const MAX_WORKFLOW_NCL_BYTES: usize = 64 * 1024;
 const MAX_SWARM_NEWS_BYTES: usize = 256 * 1024;
 const MAX_SWARM_NEWS_STDERR_BYTES: usize = 16 * 1024;
 const SWARM_NEWS_TIMEOUT_MS: u64 = 1_500;
@@ -57,6 +62,15 @@ const LATTICE_TIMEOUT_MS: u64 = 1_500;
 const LATTICE_POLL_MS: u64 = 10;
 const LATTICE_TEARDOWN_MS: u64 = 500;
 const LATTICE_CACHE_TTL_MS: u64 = 30_000;
+const MAX_UNDERCLASS_BYTES: usize = 256 * 1024;
+const UNDERCLASS_TIMEOUT_MS: u64 = 1_000;
+const UNDERCLASS_CACHE_TTL_MS: u64 = 15_000;
+const MAX_SLURM_OUTPUT_BYTES: usize = 128 * 1024;
+const MAX_SLURM_STDERR_BYTES: usize = 16 * 1024;
+const SLURM_TIMEOUT_MS: u64 = 1_500;
+const SLURM_POLL_MS: u64 = 10;
+const SLURM_TEARDOWN_MS: u64 = 500;
+const SLURM_CACHE_TTL_MS: u64 = 15_000;
 
 #[derive(Debug, Default)]
 struct SwarmNewsCache {
@@ -73,6 +87,22 @@ struct LatticeRunsCache {
 }
 
 static LATTICE_RUNS_CACHE: OnceLock<Mutex<LatticeRunsCache>> = OnceLock::new();
+
+#[derive(Debug, Default)]
+struct UnderclassCache {
+    fetched_mono_ms: Option<u64>,
+    items: Vec<core::AiSubscriptionSummary>,
+}
+
+static UNDERCLASS_CACHE: OnceLock<Mutex<UnderclassCache>> = OnceLock::new();
+
+#[derive(Debug, Default)]
+struct SlurmNodesCache {
+    fetched_mono_ms: Option<u64>,
+    items: Vec<core::SlurmNodeRecord>,
+}
+
+static SLURM_NODES_CACHE: OnceLock<Mutex<SlurmNodesCache>> = OnceLock::new();
 
 /// HTTP handler for `GET /api/cockpit/pulse`.
 pub(crate) fn pulse_response(
@@ -113,6 +143,8 @@ pub(crate) fn collect_pulse_snapshot(
     let swarm_news = collect_swarm_news_cached();
     let deploy_receipts = collect_deploy_receipts();
     let lattice_runs = collect_lattice_runs();
+    let ai_subscriptions = collect_ai_subscriptions_cached(observed_at_ms);
+    let slurm_nodes = collect_slurm_nodes_cached();
 
     core::build_pulse_snapshot(core::PulseInputs {
         observed_at_ms,
@@ -123,6 +155,8 @@ pub(crate) fn collect_pulse_snapshot(
         swarm_news,
         deploy_receipts,
         lattice_runs,
+        ai_subscriptions,
+        slurm_nodes,
     })
 }
 
@@ -167,16 +201,18 @@ fn cas_online_map_from_mantle(
 
 fn read_local_host_telemetry() -> core::LocalHostTelemetry {
     let hostname = read_local_hostname();
-    let active_vms = count_local_vmm_processes(Path::new(PROC_ROOT));
-    let (gpu_util_pct, vram_used_mib, vram_total_mib) =
-        read_local_drm_gpu_telemetry(Path::new(DRM_SYSFS_ROOT));
+    let (active_vms, local_models_running) = scan_local_proc_telemetry(Path::new(PROC_ROOT));
+    let drm = read_local_drm_gpu_telemetry(Path::new(DRM_SYSFS_ROOT));
     let current_system_gen = read_current_system_gen(Path::new(CURRENT_SYSTEM_SYMLINK));
     core::LocalHostTelemetry {
         hostname,
         active_vms,
-        gpu_util_pct,
-        vram_used_mib,
-        vram_total_mib,
+        gpu_util_pct: drm.as_ref().and_then(|d| d.gpu_util_pct),
+        vram_used_mib: drm.as_ref().and_then(|d| d.vram_used_mib),
+        vram_total_mib: drm.as_ref().and_then(|d| d.vram_total_mib),
+        gtt_used_mib: drm.as_ref().and_then(|d| d.gtt_used_mib),
+        gtt_total_mib: drm.as_ref().and_then(|d| d.gtt_total_mib),
+        local_models_running,
         current_system_gen,
     }
 }
@@ -203,11 +239,12 @@ fn read_current_system_gen(symlink_path: &Path) -> Option<String> {
     core::path_basename(&target.to_string_lossy())
 }
 
-fn count_local_vmm_processes(proc_root: &Path) -> u32 {
+pub(crate) fn scan_local_proc_telemetry(proc_root: &Path) -> (u32, Vec<String>) {
     let Ok(entries) = std::fs::read_dir(proc_root) else {
-        return 0;
+        return (0, Vec::new());
     };
-    let mut count: u32 = 0;
+    let mut vm_count: u32 = 0;
+    let mut models: BTreeSet<&'static str> = BTreeSet::new();
     for entry in entries.take(MAX_PROC_ENTRIES).flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -216,7 +253,8 @@ fn count_local_vmm_processes(proc_root: &Path) -> u32 {
         if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let comm_path = entry.path().join("comm");
+        let pid_dir = entry.path();
+        let comm_path = pid_dir.join("comm");
         let Some(bytes) = read_bounded_file(&comm_path, MAX_COMM_BYTES) else {
             continue;
         };
@@ -224,15 +262,27 @@ fn count_local_vmm_processes(proc_root: &Path) -> u32 {
             continue;
         };
         if core::is_vmm_process_name(comm) {
-            count = count.saturating_add(1);
+            vm_count = vm_count.saturating_add(1);
+        }
+        if let Some(model_kind) = core::classify_local_model_process(comm) {
+            if models.len() < core::MAX_LOCAL_MODELS {
+                models.insert(model_kind);
+            }
+        } else if comm.trim().to_ascii_lowercase().starts_with("python")
+            && models.len() < core::MAX_LOCAL_MODELS
+            && let Some(cmdline_bytes) = read_bounded_file(&pid_dir.join("cmdline"), MAX_CMDLINE_BYTES)
+            && let Some(model_kind) = core::classify_local_model_cmdline(&cmdline_bytes)
+        {
+            models.insert(model_kind);
         }
     }
-    count
+    let local_models = models.into_iter().map(str::to_owned).collect();
+    (vm_count, local_models)
 }
 
-fn read_local_drm_gpu_telemetry(drm_root: &Path) -> (Option<u8>, Option<u64>, Option<u64>) {
+pub(crate) fn read_local_drm_gpu_telemetry(drm_root: &Path) -> Option<core::DrmGpuReading> {
     let Ok(entries) = std::fs::read_dir(drm_root) else {
-        return (None, None, None);
+        return None;
     };
     let mut card_dirs: Vec<(String, PathBuf)> = entries
         .take(MAX_DRM_CARDS.saturating_mul(4))
@@ -266,23 +316,27 @@ fn read_local_drm_gpu_telemetry(drm_root: &Path) -> (Option<u8>, Option<u64>, Op
             read_sysfs_u64(&device_dir.join("mem_info_vram_used")).map(core::bytes_to_mib);
         let vram_total_mib =
             read_sysfs_u64(&device_dir.join("mem_info_vram_total")).map(core::bytes_to_mib);
-        if gpu_util_pct.is_some() || vram_used_mib.is_some() || vram_total_mib.is_some() {
+        let gtt_used_mib =
+            read_sysfs_u64(&device_dir.join("mem_info_gtt_used")).map(core::bytes_to_mib);
+        let gtt_total_mib =
+            read_sysfs_u64(&device_dir.join("mem_info_gtt_total")).map(core::bytes_to_mib);
+        if gpu_util_pct.is_some()
+            || vram_used_mib.is_some()
+            || vram_total_mib.is_some()
+            || gtt_used_mib.is_some()
+            || gtt_total_mib.is_some()
+        {
             readings.push(core::DrmGpuReading {
                 card_name,
                 gpu_util_pct,
                 vram_used_mib,
                 vram_total_mib,
+                gtt_used_mib,
+                gtt_total_mib,
             });
         }
     }
-    match core::select_primary_drm_gpu(&readings) {
-        Some(primary) => (
-            primary.gpu_util_pct,
-            primary.vram_used_mib,
-            primary.vram_total_mib,
-        ),
-        None => (None, None, None),
-    }
+    core::select_primary_drm_gpu(&readings)
 }
 
 fn read_sysfs_u64(path: &Path) -> Option<u64> {
@@ -441,12 +495,179 @@ fn run_lattice_runs_list_cli(bin: &Path) -> Vec<core::LatticeRunSummary> {
     }
     let text = String::from_utf8_lossy(&output.stdout.bytes);
     let mut runs = core::parse_lattice_runs_list_output(&text);
+    let mut titles_cache: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
     for run in &mut runs {
         if let Some(show_text) = run_lattice_run_show_cli(bin, &run.run_id) {
-            core::apply_lattice_run_show_summary(run, &show_text);
+            let titles = titles_cache
+                .entry(run.workflow.clone())
+                .or_insert_with(|| load_workflow_node_titles(&run.workflow));
+            core::apply_lattice_run_show_details(run, &show_text, titles);
         }
     }
     runs
+}
+
+fn load_workflow_node_titles(workflow: &str) -> BTreeMap<u32, String> {
+    if !core::is_safe_workflow_filename(workflow) {
+        return BTreeMap::new();
+    }
+    let filename = format!("{}.ncl", workflow.trim());
+    for dir in resolve_workflow_dirs() {
+        let candidate = dir.join(&filename);
+        if let Some(bytes) = read_bounded_file(&candidate, MAX_WORKFLOW_NCL_BYTES)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            let titles = core::parse_workflow_ncl_node_titles(text);
+            if !titles.is_empty() {
+                return titles;
+            }
+        }
+    }
+    BTreeMap::new()
+}
+
+fn resolve_workflow_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(configured) = crate::host::env_var("KILN_WORKFLOWS_DIR") {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed));
+        }
+    }
+    dirs.push(PathBuf::from("workflows"));
+    dirs.push(PathBuf::from(DEFAULT_WORKFLOWS_DIR_FALLBACK));
+    dirs
+}
+
+fn collect_ai_subscriptions_cached(observed_at_ms: u64) -> Vec<core::AiSubscriptionSummary> {
+    if crate::host::env_var("KILN_UNDERCLASS_DISABLE").as_deref() == Some("1") {
+        return Vec::new();
+    }
+    let now_mono = crate::host::mono_ms();
+    let cache = UNDERCLASS_CACHE.get_or_init(|| Mutex::new(UnderclassCache::default()));
+    if let Ok(guard) = cache.lock()
+        && let Some(fetched_at) = guard.fetched_mono_ms
+        && now_mono.saturating_sub(fetched_at) < UNDERCLASS_CACHE_TTL_MS
+    {
+        return guard.items.clone();
+    }
+    let sock_path = resolve_underclass_sock_path();
+    let fresh = fetch_underclass_monitor_unix(&sock_path, observed_at_ms);
+    if let Ok(mut guard) = cache.lock() {
+        guard.fetched_mono_ms = Some(now_mono);
+        guard.items.clone_from(&fresh);
+    }
+    fresh
+}
+
+fn resolve_underclass_sock_path() -> PathBuf {
+    if let Some(configured) = crate::host::env_var("KILN_UNDERCLASS_MONITOR_SOCK") {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    PathBuf::from(DEFAULT_UNDERCLASS_MONITOR_SOCK)
+}
+
+pub(crate) fn fetch_underclass_monitor_unix(
+    sock_path: &Path,
+    observed_at_ms: u64,
+) -> Vec<core::AiSubscriptionSummary> {
+    let Ok(mut stream) = UnixStream::connect(sock_path) else {
+        return Vec::new();
+    };
+    let timeout = Duration::from_millis(UNDERCLASS_TIMEOUT_MS);
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
+    {
+        return Vec::new();
+    }
+    if stream
+        .write_all(b"GET /monitor HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
+    let mut limited = stream.take(MAX_UNDERCLASS_BYTES as u64);
+    if limited.read_to_end(&mut raw).is_err() {
+        return Vec::new();
+    }
+    let Some(body) = core::extract_http_response_body(&raw) else {
+        return Vec::new();
+    };
+    core::parse_underclass_monitor_json(body, observed_at_ms)
+}
+
+fn collect_slurm_nodes_cached() -> Vec<core::SlurmNodeRecord> {
+    if crate::host::env_var("KILN_SLURM_DISABLE").as_deref() == Some("1") {
+        return Vec::new();
+    }
+    let now_mono = crate::host::mono_ms();
+    let cache = SLURM_NODES_CACHE.get_or_init(|| Mutex::new(SlurmNodesCache::default()));
+    if let Ok(guard) = cache.lock()
+        && let Some(fetched_at) = guard.fetched_mono_ms
+        && now_mono.saturating_sub(fetched_at) < SLURM_CACHE_TTL_MS
+    {
+        return guard.items.clone();
+    }
+    let fresh = fetch_slurm_nodes_bounded();
+    if let Ok(mut guard) = cache.lock() {
+        guard.fetched_mono_ms = Some(now_mono);
+        guard.items.clone_from(&fresh);
+    }
+    fresh
+}
+
+fn fetch_slurm_nodes_bounded() -> Vec<core::SlurmNodeRecord> {
+    let Some(bin) = find_executable("sinfo") else {
+        return Vec::new();
+    };
+    run_sinfo_cli(&bin)
+}
+
+fn run_sinfo_cli(bin: &Path) -> Vec<core::SlurmNodeRecord> {
+    let Ok(outcome_policy) = OutcomePolicy::new(vec![0], true, true) else {
+        return Vec::new();
+    };
+    let request = RunRequest {
+        command: CommandSpec {
+            program: bin.to_path_buf(),
+            args: vec![
+                OsString::from("-N"),
+                OsString::from("-h"),
+                OsString::from("-o"),
+                OsString::from("%N|%P|%C|%m|%G|%T"),
+            ],
+            current_dir: PathBuf::from("/"),
+            environment_mode: EnvironmentMode::Inherit,
+            environment: Vec::new(),
+            input: Input::Null,
+        },
+        limits: ExecutionLimits {
+            timeout_ms: SLURM_TIMEOUT_MS,
+            stdin_max_bytes: 1,
+            stdout_max_bytes: MAX_SLURM_OUTPUT_BYTES,
+            stderr_max_bytes: MAX_SLURM_STDERR_BYTES,
+            poll_interval_ms: SLURM_POLL_MS,
+            teardown_timeout_ms: SLURM_TEARDOWN_MS,
+        },
+        termination_scope: TerminationScope::ProcessGroup,
+        outcome_policy,
+    };
+    let Ok(output) = run_bounded(request) else {
+        return Vec::new();
+    };
+    if !matches!(
+        output.disposition,
+        Disposition::Succeeded | Disposition::OutputLimitExceeded(_)
+    ) || output.exit_code != Some(0)
+    {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout.bytes);
+    core::parse_sinfo_output(&text)
 }
 
 fn run_lattice_run_show_cli(bin: &Path, run_id: &str) -> Option<String> {
