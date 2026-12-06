@@ -16,7 +16,11 @@ pub(crate) fn route(
     }
     // Canonical badges admit anonymous readers of public repositories, so
     // they are decided before the authenticated `/api/` admission.
-    if is_read_method && request.target.starts_with(crate::badges::CANONICAL_BADGE_PREFIX) {
+    if is_read_method
+        && request
+            .target
+            .starts_with(crate::badges::CANONICAL_BADGE_PREFIX)
+    {
         return super::api::canonical_badge_response_for_target(
             &request,
             context,
@@ -34,35 +38,11 @@ pub(crate) fn route(
     if let Some(id) = crate::server::wire::framing::trigger_id(&request) {
         return route_signed_trigger(&request, context, principal.as_ref(), id);
     }
-    if is_read_method
-        && (request.target == "/fleet/swarms" || request.target.starts_with("/fleet/swarms/"))
-    {
-        return super::bridge::swarm_html_response(&request, context, principal.as_ref());
-    }
-    if is_read_method {
-        let (cockpit_path, cockpit_query) = request
-            .target
-            .split_once('?')
-            .map_or((request.target.as_str(), None), |(path, query)| {
-                (path, Some(query))
-            });
-        if cockpit_path == crate::cockpit::ROUTE {
-            return super::panel::ops::route_cockpit_get(
-                &request,
-                context,
-                principal.as_ref(),
-                cockpit_query,
-            );
-        }
-    }
-    if request.method == "POST" && request.target == crate::cockpit::ACTION_ROUTE {
-        return super::panel::ops::route_cockpit_post(&request, context, principal.as_ref());
-    }
     if request.target.starts_with("/api/") {
         return route_api(&request, context, repository_catalog, principal.as_ref());
     }
     if is_read_method {
-        return route_static_or_health(&request);
+        return route_health(&request);
     }
     crate::server::wire::framing::error_response(405, "method_denied")
 }
@@ -158,7 +138,7 @@ fn route_api(
     if path == crate::mantle::DIFF_ROUTE {
         return crate::mantle::diff_response(request, context.mantle, principal);
     }
-    if path == crate::cockpit::EVENTS_ROUTE {
+    if path == crate::pulse::EVENTS_ROUTE {
         return crate::server::bus::sse::cockpit_events_response(request, context, principal);
     }
     if path == crate::pulse::PULSE_ROUTE {
@@ -190,21 +170,6 @@ fn try_route_authoring_and_eval(
             ));
         }
         return Some(crate::egglog_verify::response(
-            &request.method,
-            &request.body,
-        ));
-    }
-    if path == crate::cockpit::EVALUATE_ROUTE {
-        if principal.role == crate::engine::Role::Worker {
-            return Some(super::bridge::denied(
-                request,
-                context,
-                Some(principal),
-                403,
-                "cockpit_forbidden",
-            ));
-        }
-        return Some(crate::cockpit::evaluate_response(
             &request.method,
             &request.body,
         ));
@@ -265,9 +230,7 @@ fn try_route_lattice(
     None
 }
 
-fn route_static_or_health(
-    request: &crate::server::wire::framing::Request,
-) -> crate::engine::ApiResponse {
+fn route_health(request: &crate::server::wire::framing::Request) -> crate::engine::ApiResponse {
     let path = request
         .target
         .split_once('?')
@@ -282,14 +245,5 @@ fn route_static_or_health(
             headers: Vec::new(),
         };
     }
-    // r[impl kiln.web.static_asset_caching_and_compression]
-    // r[impl kiln.dashboard.cobs.view]
-    // r[impl kiln.dashboard.cobs.view.scenario.restore]
-    // r[impl kiln.dashboard.cobs.view.scenario.cleared]
-    crate::server::wire::bundle::serve(
-        path,
-        crate::server::wire::framing::header(request, "accept-encoding"),
-        crate::server::wire::framing::header(request, "if-none-match"),
-    )
-    .unwrap_or_else(|| crate::server::wire::framing::error_response(404, "not_found"))
+    crate::server::wire::framing::error_response(404, "not_found")
 }

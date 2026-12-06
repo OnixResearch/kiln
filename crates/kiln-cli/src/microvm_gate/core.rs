@@ -29,16 +29,12 @@ pub(crate) const DEFAULT_VCPU_COUNT: u8 = 2;
 pub(crate) const DEFAULT_MEMORY_MIB: u32 = 2048;
 
 /// Services required to be `active` on every Factory fleet host.
-pub(crate) const BASE_REQUIRED_SERVICES: [&str; 2] = [
-    "mantle-rust-cache.service",
-    "herdr-kiln.service",
-];
+pub(crate) const BASE_REQUIRED_SERVICES: [&str; 2] =
+    ["mantle-rust-cache.service", "herdr-kiln.service"];
 
 /// Additional services required to be `active` on coordinator hosts.
-pub(crate) const COORDINATOR_REQUIRED_SERVICES: [&str; 2] = [
-    "kiln-fleet.service",
-    "kiln-web-service.service",
-];
+pub(crate) const COORDINATOR_REQUIRED_SERVICES: [&str; 2] =
+    ["kiln-fleet.service", "kiln-web-service.service"];
 
 /// Shell metacharacters forbidden inside NixOS closure store paths.
 const FORBIDDEN_PATH_METACHARS: &[u8] = b";|&$`()<>\\'\"*?[]{}!~#=\0";
@@ -407,16 +403,10 @@ impl BootGateVerdict {
                 format!("FAIL: failed systemd unit(s): {}", units.join(", "))
             }
             Self::AutoRestartUnits(units) => {
-                format!(
-                    "FAIL: auto-restart systemd unit(s): {}",
-                    units.join(", ")
-                )
+                format!("FAIL: auto-restart systemd unit(s): {}", units.join(", "))
             }
             Self::MissingRequiredService(units) => {
-                format!(
-                    "FAIL: required service(s) not active: {}",
-                    units.join(", ")
-                )
+                format!("FAIL: required service(s) not active: {}", units.join(", "))
             }
             Self::SmokeCheckFailed { exit_code, detail } => match exit_code {
                 Some(code) => format!("FAIL: smoke check failed (exit {code}): {detail}"),
@@ -642,7 +632,9 @@ pub(crate) fn render_plan_only(options: &GateOptions) -> GateOutcome {
             Err(error) => GateOutcome {
                 exit_code: 1,
                 stdout: None,
-                stderr: Some(format!("failed to serialize MicroVmDeployGatePlan: {error}")),
+                stderr: Some(format!(
+                    "failed to serialize MicroVmDeployGatePlan: {error}"
+                )),
             },
         },
         Err(verdict) => {
@@ -698,7 +690,9 @@ pub(crate) fn render_audit_evaluation(
             Err(error) => GateOutcome {
                 exit_code: 1,
                 stdout: None,
-                stderr: Some(format!("failed to serialize AuditEvaluationReport: {error}")),
+                stderr: Some(format!(
+                    "failed to serialize AuditEvaluationReport: {error}"
+                )),
             },
         }
     } else if passed {
@@ -875,7 +869,10 @@ mod tests {
                 ..text_opts
             };
             let json_outcome = render_plan_only(&json_opts);
-            assert_eq!(json_outcome.exit_code, 1, "expected JSON failure for {path:?}");
+            assert_eq!(
+                json_outcome.exit_code, 1,
+                "expected JSON failure for {path:?}"
+            );
             let parsed: Result<BootGateVerdict, _> =
                 serde_json::from_str(json_outcome.stdout.as_deref().unwrap_or(""));
             assert!(matches!(

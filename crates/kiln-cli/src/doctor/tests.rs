@@ -2,39 +2,25 @@ fn sample_machine(
     name: &str,
     drift_state: Option<&str>,
     pause_reason: Option<&str>,
-) -> kiln_ui_core::fleet_snapshot::MachineSnapshot {
-    kiln_ui_core::fleet_snapshot::MachineSnapshot {
+) -> super::fleet::MachineSnapshot {
+    super::fleet::MachineSnapshot {
         name: name.to_owned(),
-        health: "available".to_owned(),
-        draining: false,
-        cpu_pct: None,
-        mem_pct: None,
-        gpu_pct: None,
-        overloaded: false,
         drift_state: drift_state.map(str::to_owned),
         pause_reason: pause_reason.map(str::to_owned),
-        taint_count: 0,
     }
 }
 
 fn sample_snapshot(
     head_rv: u64,
-    machines: Vec<kiln_ui_core::fleet_snapshot::MachineSnapshot>,
-    finalizers: Vec<kiln_ui_core::fleet_snapshot::FinalizerSnapshot>,
-) -> kiln_ui_core::fleet_snapshot::CockpitSnapshot {
-    kiln_ui_core::fleet_snapshot::CockpitSnapshot {
-        machines,
-        claims: Vec::new(),
-        work: Vec::new(),
-        panes: Vec::new(),
-        dispatch_state: String::new(),
-        error: None,
-        observed_at_ms: 0,
+    machines: Vec<super::fleet::MachineSnapshot>,
+    finalizers: Vec<super::fleet::FinalizerSnapshot>,
+) -> super::fleet::FleetSnapshot {
+    super::fleet::FleetSnapshot {
         head_rv,
+        machines,
+        claim_count: 0,
+        work_count: 0,
         finalizers,
-        work_ready_unclaimed: 0,
-        work_total_ranked: 0,
-        work_truncated: false,
     }
 }
 
@@ -218,12 +204,8 @@ fn snapshot_checks_flag_degraded_drifted_and_stuck_finalizers() {
     let unhealthy = sample_snapshot(
         9,
         vec![sample_machine("aspen1", Some("degraded"), Some("deploy"))],
-        vec![kiln_ui_core::fleet_snapshot::FinalizerSnapshot {
-            attempt: "att-1".to_owned(),
+        vec![super::fleet::FinalizerSnapshot {
             phase: "finalizer_stuck".to_owned(),
-            pending_count: 1,
-            stuck_key: Some("worktree_pruned".to_owned()),
-            last_error: Some("dirty".to_owned()),
         }],
     );
     let bad_report = super::report::evaluate(super::fleet::evaluate_snapshot_checks(&unhealthy));
@@ -242,17 +224,11 @@ fn snapshot_checks_flag_degraded_drifted_and_stuck_finalizers() {
 #[test]
 fn tool_availability_reports_optional_mantle_and_bwrap() {
     let context = crate::runtime::ProcessContext {
-        arg0: Some("kiln".to_owned()),
         current_exe: None,
         current_dir: Ok(std::path::PathBuf::from(".")),
         path_var: None,
-        osc7577_token: None,
         mantle_store: None,
         mantle_state: None,
-        clock: crate::runtime::Clock {
-            now_instant: std::time::Instant::now,
-            now_system: std::time::SystemTime::now,
-        },
     };
     let checks = super::report::check_tool_availability(&context);
     for tool in ["tool.mantle", "tool.bwrap"] {
@@ -268,7 +244,9 @@ fn tool_availability_reports_optional_mantle_and_bwrap() {
 #[test]
 fn factory_probe_evaluator_passes_when_all_host_components_are_ready() -> Result<(), String> {
     let facts = super::core::FactoryProbeFacts {
-        mantle_binary: Some(std::path::PathBuf::from("/run/current-system/sw/bin/mantle")),
+        mantle_binary: Some(std::path::PathBuf::from(
+            "/run/current-system/sw/bin/mantle",
+        )),
         mantle_store_prefix: std::path::PathBuf::from("/var/lib/kiln-mantle/store"),
         mantle_store_exists: true,
         mantle_store_writable: true,
@@ -281,14 +259,17 @@ fn factory_probe_evaluator_passes_when_all_host_components_are_ready() -> Result
             "/run/current-system/sw/bin/kiln-fleet",
         )),
         kiln_fleet_url: Some("http://127.0.0.1:8095".to_owned()),
-        kiln_fleet_reachable: Some(Ok("HTTP 200 at http://127.0.0.1:8095/v1/snapshot".to_owned())),
+        kiln_fleet_reachable: Some(Ok(
+            "HTTP 200 at http://127.0.0.1:8095/v1/snapshot".to_owned()
+        )),
         branchfs_binary: Some(std::path::PathBuf::from(
             "/run/current-system/sw/bin/kiln-branchfs-fuse",
         )),
         fuse_device_present: true,
     };
 
-    let checks = super::core::evaluate_factory_probes(&facts, super::core::FactoryProbePolicy::Strict);
+    let checks =
+        super::core::evaluate_factory_probes(&facts, super::core::FactoryProbePolicy::Strict);
     assert_eq!(checks.len(), 6);
     assert!(
         checks
@@ -307,11 +288,13 @@ fn factory_probe_evaluator_passes_when_all_host_components_are_ready() -> Result
         summary.contains("[ok] factory.mantle_cas_http: mantle-cas-http :7780 healthy"),
         "{summary}"
     );
-    assert!(summary.contains("status: ok (ok=6 warn=0 error=0)"), "{summary}");
+    assert!(
+        summary.contains("status: ok (ok=6 warn=0 error=0)"),
+        "{summary}"
+    );
 
     let json = super::report::render_json(&report)?;
-    let decoded: super::Report =
-        serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    let decoded: super::Report = serde_json::from_str(&json).map_err(|error| error.to_string())?;
     assert_eq!(decoded, report);
     Ok(())
 }
@@ -333,7 +316,8 @@ fn factory_probe_evaluator_flags_degraded_strict_and_unreachable_fleet() -> Resu
         fuse_device_present: false,
     };
 
-    let checks = super::core::evaluate_factory_probes(&facts, super::core::FactoryProbePolicy::Strict);
+    let checks =
+        super::core::evaluate_factory_probes(&facts, super::core::FactoryProbePolicy::Strict);
     let report = super::report::evaluate(checks);
     assert!(!report.is_ok);
     assert_eq!(super::core::exit_code_for(&report), 1);
@@ -382,10 +366,8 @@ fn unix_socket_detection_accepts_real_socket_and_rejects_regular_files() -> Resu
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|err| err.to_string())?
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "kiln-doctor-sock-{}-{unique}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("kiln-doctor-sock-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
 
     let regular_file = dir.join("not-a-socket.sock");
@@ -420,11 +402,19 @@ fn unix_socket_detection_accepts_real_socket_and_rejects_regular_files() -> Resu
         Some(std::path::Path::new("/custom/env.sock")),
         Some(std::path::Path::new("/custom/kiln.sock")),
     );
-    assert_eq!(candidates.first(), Some(&std::path::PathBuf::from("/custom/env.sock")));
-    assert_eq!(candidates.get(1), Some(&std::path::PathBuf::from("/custom/kiln.sock")));
+    assert_eq!(
+        candidates.first(),
+        Some(&std::path::PathBuf::from("/custom/env.sock"))
+    );
+    assert_eq!(
+        candidates.get(1),
+        Some(&std::path::PathBuf::from("/custom/kiln.sock"))
+    );
     assert_eq!(
         candidates.get(2),
-        Some(&std::path::PathBuf::from("/run/mantle-rust-cache/daemon.sock"))
+        Some(&std::path::PathBuf::from(
+            "/run/mantle-rust-cache/daemon.sock"
+        ))
     );
 
     drop(_listener);
@@ -437,7 +427,10 @@ fn mantle_store_selection_supports_var_lib_fallback_and_env_overrides() {
     let (selected, exists) = super::core::select_mantle_store_prefix(None, None, |path| {
         path == std::path::Path::new("/var/lib/kiln-mantle/store")
     });
-    assert_eq!(selected, std::path::PathBuf::from("/var/lib/kiln-mantle/store"));
+    assert_eq!(
+        selected,
+        std::path::PathBuf::from("/var/lib/kiln-mantle/store")
+    );
     assert!(exists);
 
     let (selected_override, override_exists) = super::core::select_mantle_store_prefix(
@@ -482,10 +475,7 @@ fn cas_http_target_resolution_and_response_parsing_cover_positive_and_negative_c
         super::core::resolve_local_cas_http_targets(Some(peers_json), Some("britton-desktop"));
     assert_eq!(
         targets,
-        vec![
-            "100.110.43.11:7780".to_owned(),
-            "127.0.0.1:7780".to_owned()
-        ]
+        vec!["100.110.43.11:7780".to_owned(), "127.0.0.1:7780".to_owned()]
     );
 
     let fallback_targets =

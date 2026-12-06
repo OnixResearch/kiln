@@ -74,7 +74,11 @@ mod tests {
         proxy_oidc_well_known,
     };
 
-    fn make_request(method: &str, target: &str, body: Vec<u8>) -> crate::server::wire::framing::Request {
+    fn make_request(
+        method: &str,
+        target: &str,
+        body: Vec<u8>,
+    ) -> crate::server::wire::framing::Request {
         crate::server::wire::framing::Request {
             method: method.to_owned(),
             target: target.to_owned(),

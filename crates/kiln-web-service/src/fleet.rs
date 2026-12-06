@@ -14,7 +14,6 @@ mod tests;
 pub(crate) type Client = self::http::Client;
 pub(crate) type EventFrame = self::http::EventFrame;
 pub(crate) type ForwardHeaders<'a> = self::http::ForwardHeaders<'a>;
-pub(crate) type Reply = self::http::Reply;
 #[cfg(test)]
 pub(crate) const JSON_CONTENT_TYPE: &str = self::http::JSON_CONTENT_TYPE;
 #[cfg(test)]

@@ -807,8 +807,9 @@ fn validate_service_name(service: &str) -> Result<(), ValidationError> {
     {
         return Err(ValidationError::InvalidService {
             service: service.to_owned(),
-            reason: "service name must be safe ASCII without '/', '..', whitespace, or metacharacters"
-                .to_owned(),
+            reason:
+                "service name must be safe ASCII without '/', '..', whitespace, or metacharacters"
+                    .to_owned(),
         });
     }
     Ok(())
@@ -1542,8 +1543,7 @@ mod tests {
 
     const VALID_STORE_PATH: &str =
         "/mantle/store/0123456789abcdef0123456789abcdef-kiln-web-service-0.1.0";
-    const VALID_BLAKE3: &str =
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const VALID_BLAKE3: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn args(items: &[&str]) -> impl Iterator<Item = String> {
         items
@@ -1797,12 +1797,8 @@ mod tests {
             ShipVerdict::Passed,
             executed.clone(),
         );
-        let receipt_b = ShipReceipt::from_plan(
-            &plan_b,
-            ShipMode::LocalStage,
-            ShipVerdict::Passed,
-            executed,
-        );
+        let receipt_b =
+            ShipReceipt::from_plan(&plan_b, ShipMode::LocalStage, ShipVerdict::Passed, executed);
         assert_eq!(receipt_a, receipt_b);
         assert_eq!(receipt_a.schema, SHIP_RECEIPT_SCHEMA);
         assert_eq!(receipt_a.receipt_digest.len(), BLAKE3_HEX_LEN);

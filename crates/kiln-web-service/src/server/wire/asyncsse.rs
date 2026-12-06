@@ -19,7 +19,7 @@ pub(crate) fn classify_async_sse_route(
     match http_req.path.as_str() {
         "/api/events" => Some(AsyncSseRoute::Events),
         "/api/fleet/events" => Some(AsyncSseRoute::FleetEvents),
-        crate::cockpit::EVENTS_ROUTE => Some(AsyncSseRoute::CockpitEvents),
+        crate::pulse::EVENTS_ROUTE => Some(AsyncSseRoute::CockpitEvents),
         "/api/fleet/watch" => {
             let is_sse_requested = http_req.query.as_deref().is_some_and(|raw| {
                 raw.split('&')

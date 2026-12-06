@@ -203,14 +203,14 @@ Generated files:
 2. Validate the workspace (offline; contacts no external providers):
    {check_cmd}
 
-3. Start the local HTTPS web console:
+3. Start the local HTTPS API server:
    {serve_cmd}
 
    (If running from a source checkout instead of installed binaries, prefix with:
     cargo run --locked -p onix-kiln-cli -- ...)
 
-4. Open {origin} in your browser (accept the local self-signed certificate
-   from {cert}) and sign in with the token inside:
+4. Query {origin}/healthz or authenticated /api/* endpoints (pinning {cert})
+   using the operator bearer token inside:
    {op_token}
 
 Note: `kiln` delegates service checks/serving to `kiln-web-service`.
@@ -242,9 +242,9 @@ Next steps:
      {doctor_cmd}
   2. Validate configuration (no network or providers contacted):
      {check_cmd}
-  3. Start the local web console:
+  3. Start the local HTTPS API server:
      {serve_cmd}
-  4. Open {origin} and sign in with the operator token in:
+  4. Query {origin}/healthz or /api/* with the operator token in:
      {}
      (See {} for file details.)",
         input.out_dir.display(),

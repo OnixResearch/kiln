@@ -272,18 +272,11 @@ async fn http1_requests_and_iroh_rpc_roundtrip() -> TestResult {
     .await?;
     let addr = bridge.local_addr();
 
-    // Positive: GET / (HTML), /app.js, /app.css, and /session over HTTP/1.1.
-    let (html_status, html_body) = send_http1_request(addr, "GET", "/", b"").await?;
-    assert_eq!(html_status, 200);
-    assert!(!html_body.is_empty());
-
-    let (js_status, js_body) = send_http1_request(addr, "GET", "/app.js", b"").await?;
-    assert_eq!(js_status, 200);
-    assert!(!js_body.is_empty());
-
-    let (css_status, css_body) = send_http1_request(addr, "GET", "/app.css", b"").await?;
-    assert_eq!(css_status, 200);
-    assert!(!css_body.is_empty());
+    // Removed UI routes return 404 in headless mode.
+    for removed in ["/", "/app.js", "/app.css"] {
+        let (status, _) = send_http1_request(addr, "GET", removed, b"").await?;
+        assert_eq!(status, 404, "expected 404 for removed UI route {removed}");
+    }
 
     // Positive: HTTP/1.1 keep-alive serves two requests on one TCP socket.
     let mut keepalive_stream = TcpStream::connect(addr).await?;

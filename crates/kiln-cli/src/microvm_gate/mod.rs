@@ -170,14 +170,25 @@ mod tests {
     fn execute_plan_only_and_help_and_usage_errors() {
         let help = execute(args(&["--help"]));
         assert_eq!(help.exit_code, EXIT_OK);
-        assert!(help.stdout.as_deref().unwrap_or("").contains("kiln microvm-gate"));
+        assert!(
+            help.stdout
+                .as_deref()
+                .unwrap_or("")
+                .contains("kiln microvm-gate")
+        );
 
         let missing = execute(args(&[]));
         assert_eq!(missing.exit_code, EXIT_USAGE);
 
         let valid = execute(args(&[VALID_CLOSURE, "--host", "aspen3", "--json"]));
         assert_eq!(valid.exit_code, EXIT_OK);
-        assert!(valid.stdout.as_deref().unwrap_or("").contains(VALID_CLOSURE));
+        assert!(
+            valid
+                .stdout
+                .as_deref()
+                .unwrap_or("")
+                .contains(VALID_CLOSURE)
+        );
 
         let invalid = execute(args(&["/etc/passwd", "--host", "aspen3"]));
         assert_eq!(invalid.exit_code, EXIT_FAILURE);
@@ -276,7 +287,10 @@ mod tests {
     #[test]
     fn execute_onixos_plan_only_and_spec_rejections() -> Result<(), Box<dyn std::error::Error>> {
         let spec_path = temp_audit_path("onixos-plan-spec");
-        std::fs::write(&spec_path, serde_json::to_string_pretty(&valid_onixos_spec())?)?;
+        std::fs::write(
+            &spec_path,
+            serde_json::to_string_pretty(&valid_onixos_spec())?,
+        )?;
         let spec_str = spec_path.to_string_lossy().into_owned();
 
         let outcome = execute(args(&["--onixos-worker-spec", &spec_str, "--json"]));
@@ -299,7 +313,10 @@ mod tests {
         assert_eq!(nix_outcome.exit_code, EXIT_FAILURE);
         let nix_err: onixos::SerialBootExecError =
             serde_json::from_str(nix_outcome.stdout.as_deref().unwrap_or(""))?;
-        assert!(matches!(nix_err, onixos::SerialBootExecError::InvalidSpec(_)));
+        assert!(matches!(
+            nix_err,
+            onixos::SerialBootExecError::InvalidSpec(_)
+        ));
 
         // Reject /nix/store/ kernel_path
         let mut store_spec = valid_onixos_spec();
@@ -341,7 +358,10 @@ mod tests {
     fn execute_onixos_serial_log_covers_ready_and_failure_verdicts()
     -> Result<(), Box<dyn std::error::Error>> {
         let spec_path = temp_audit_path("onixos-serial-spec");
-        std::fs::write(&spec_path, serde_json::to_string_pretty(&valid_onixos_spec())?)?;
+        std::fs::write(
+            &spec_path,
+            serde_json::to_string_pretty(&valid_onixos_spec())?,
+        )?;
         let spec_str = spec_path.to_string_lossy().into_owned();
 
         // Clean serial log -> Ready + boot_proof_digest (exit 0)
@@ -421,10 +441,13 @@ mod tests {
     }
 
     #[test]
-    fn execute_onixos_boot_audit_evaluates_json_directly()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn execute_onixos_boot_audit_evaluates_json_directly() -> Result<(), Box<dyn std::error::Error>>
+    {
         let spec_path = temp_audit_path("onixos-audit-spec");
-        std::fs::write(&spec_path, serde_json::to_string_pretty(&valid_onixos_spec())?)?;
+        std::fs::write(
+            &spec_path,
+            serde_json::to_string_pretty(&valid_onixos_spec())?,
+        )?;
         let spec_str = spec_path.to_string_lossy().into_owned();
 
         let pass_audit_path = temp_audit_path("onixos-audit-pass");
@@ -436,7 +459,10 @@ mod tests {
             "nix_daemon_absent": true,
             "failed_services": []
         });
-        std::fs::write(&pass_audit_path, serde_json::to_string_pretty(&pass_audit_json)?)?;
+        std::fs::write(
+            &pass_audit_path,
+            serde_json::to_string_pretty(&pass_audit_json)?,
+        )?;
         let pass_str = pass_audit_path.to_string_lossy().into_owned();
 
         let ok_outcome = execute(args(&[
@@ -462,7 +488,10 @@ mod tests {
             "nix_daemon_absent": true,
             "failed_services": []
         });
-        std::fs::write(&fail_audit_path, serde_json::to_string_pretty(&fail_audit_json)?)?;
+        std::fs::write(
+            &fail_audit_path,
+            serde_json::to_string_pretty(&fail_audit_json)?,
+        )?;
         let fail_str = fail_audit_path.to_string_lossy().into_owned();
 
         let fail_outcome = execute(args(&[

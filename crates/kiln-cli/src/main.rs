@@ -1,5 +1,3 @@
-mod cockpit;
-mod dashboard;
 mod dispatch;
 mod doctor;
 mod evidence;
@@ -23,8 +21,6 @@ const COMMAND_SHIP: &str = "ship";
 const COMMAND_MICROVM_GATE: &str = "microvm-gate";
 const COMMAND_EVIDENCE: &str = "evidence";
 const COMMAND_HOST_QUALIFY: &str = "host-qualify";
-const COMMAND_COCKPIT: &str = "cockpit";
-const COMMAND_DASHBOARD: &str = "dashboard";
 const COMMAND_NATIVE_GIT: &str = "native-git";
 pub(crate) const COMMAND_NATIVE_GIT_WORKER: &str = "__native-git-worker";
 const COMMAND_HELP: &str = "help";
@@ -38,7 +34,7 @@ const VERSION: &str = concat!("kiln ", env!("CARGO_PKG_VERSION"));
 const USAGE: &str = "\
 usage: kiln <command> [arguments]
 
-Factory & Web Console:
+Factory & Service API:
   init --repo PATH --out DIR [--project ID]
       generate a minimal, self-contained local workspace (kiln.json,
       service.json, access.json, sources.json, START_HERE.txt) for a local Git repository
@@ -47,7 +43,7 @@ Factory & Web Console:
   check --config PATH | --profile PATH [...]
       validate workspace or service configuration without starting the server
   serve --config PATH | --profile PATH [...]
-      start the local HTTPS Factory OS web console
+      start the local HTTPS Factory API server
 
 Fleet & CI:
   fleet [arguments]
@@ -58,10 +54,6 @@ Fleet & CI:
       run live Mantle host preflight or sandboxed builds via kiln-adapter-mantle
   ship <service> --store-path </mantle/store/...> --binary-blake3 <64-hex> --host <host> [options]
       plan, verify, and atomically stage a Nix-free Mantle service bundle deployment
-  cockpit [--url URL] [--view machines|claims|work|panes|egglog] [--filter TEXT] [--once]
-      launch the native terminal Steering Cockpit (OSC 7501 + OSC 7577)
-  dashboard --journal PATH --profile PATH
-      render the read-only dashboard; `kiln dashboard --help` lists every option
 
 Verification & Core:
   demo
@@ -87,10 +79,9 @@ Verification & Core:
       print the version
 
 related binaries:
-  kiln-web-service   web console & local CI (`check`, `serve`, `ci`)
+  kiln-web-service   headless Factory HTTP/JSON API (`check`, `serve`, `ci`)
   kiln-fleet         multi-machine claims & agent dispatch
-  kiln-implementer   automated implementation ledger
-  kiln-dashboard     standalone terminal/HTML dashboard report";
+  kiln-implementer   automated implementation ledger";
 const QUALIFICATION_USAGE: &str = "usage: kiln host-qualify COHORT RECEIPT ARTIFACT_ROOT";
 const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
@@ -151,25 +142,17 @@ fn main() {
     }
 
     let mut arguments = std::env::args();
-    let arg0 = arguments.next();
+    let _arg0 = arguments.next();
     let context = runtime::ProcessContext {
-        arg0,
         current_exe: std::env::current_exe().ok(),
         current_dir: std::env::current_dir().map_err(|error| error.to_string()),
         path_var: std::env::var_os("PATH"),
-        osc7577_token: std::env::var(kiln_ui_core::terminal_protocol::OSC_7577_TOKEN_ENV)
-            .ok()
-            .filter(|value| !value.is_empty()),
         mantle_store: std::env::var_os("KILN_MANTLE_STORE")
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from),
         mantle_state: std::env::var_os("KILN_MANTLE_STATE")
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from),
-        clock: runtime::Clock {
-            now_instant: std::time::Instant::now,
-            now_system: std::time::SystemTime::now,
-        },
     };
     run_cli(arguments, &context);
 }
@@ -206,8 +189,6 @@ fn run_cli(mut arguments: impl Iterator<Item = String>, context: &runtime::Proce
         COMMAND_MICROVM_GATE => std::process::exit(microvm_gate::run(arguments)),
         COMMAND_EVIDENCE => run_evidence(arguments),
         COMMAND_HOST_QUALIFY => run_host_qualify(arguments),
-        COMMAND_COCKPIT => std::process::exit(cockpit::run(arguments, context)),
-        COMMAND_DASHBOARD => std::process::exit(dashboard::run(arguments)),
         COMMAND_NATIVE_GIT => nativegit::supervise(arguments, context),
         COMMAND_NATIVE_GIT_WORKER => nativegit::worker_command(arguments),
         _ => Err(format!("unsupported command: {command}")),

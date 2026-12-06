@@ -10,10 +10,8 @@ use std::path::{Path, PathBuf};
 pub(crate) const DEFAULT_MANTLE_STORE_PREFIX: &str = "/mantle/store";
 
 /// Default Mantle store directory candidates checked when no existing env override is present.
-pub(crate) const MANTLE_STORE_CANDIDATES: [&str; 2] = [
-    "/var/lib/kiln-mantle/store",
-    DEFAULT_MANTLE_STORE_PREFIX,
-];
+pub(crate) const MANTLE_STORE_CANDIDATES: [&str; 2] =
+    ["/var/lib/kiln-mantle/store", DEFAULT_MANTLE_STORE_PREFIX];
 
 /// Candidate Unix socket paths for `mantle-rust-cache`.
 pub(crate) const MANTLE_RUST_CACHE_SOCKET_CANDIDATES: [&str; 3] = [
@@ -351,39 +349,41 @@ pub(crate) fn evaluate_factory_probes(
     );
 
     // 4. kiln-fleet reachability / binary
-    checks.push(match (&facts.kiln_fleet_reachable, &facts.kiln_fleet_binary) {
-        (Some(Ok(summary)), _) => super::Check {
-            name: "factory.kiln_fleet".to_owned(),
-            severity: super::CheckSeverity::Ok,
-            detail: format!("reachable ({summary})"),
-        },
-        (Some(Err(err)), _) => {
-            let target = facts
-                .kiln_fleet_url
-                .as_deref()
-                .unwrap_or("configured fleet URL");
-            super::Check {
+    checks.push(
+        match (&facts.kiln_fleet_reachable, &facts.kiln_fleet_binary) {
+            (Some(Ok(summary)), _) => super::Check {
                 name: "factory.kiln_fleet".to_owned(),
-                severity: super::CheckSeverity::Error,
-                detail: format!("unreachable at {target}: {err}; check kiln-fleet.service"),
+                severity: super::CheckSeverity::Ok,
+                detail: format!("reachable ({summary})"),
+            },
+            (Some(Err(err)), _) => {
+                let target = facts
+                    .kiln_fleet_url
+                    .as_deref()
+                    .unwrap_or("configured fleet URL");
+                super::Check {
+                    name: "factory.kiln_fleet".to_owned(),
+                    severity: super::CheckSeverity::Error,
+                    detail: format!("unreachable at {target}: {err}; check kiln-fleet.service"),
+                }
             }
-        }
-        (None, Some(path)) => super::Check {
-            name: "factory.kiln_fleet".to_owned(),
-            severity: super::CheckSeverity::Ok,
-            detail: format!(
-                "binary found at {} (pass --fleet-url to probe live reachability)",
-                path.display()
-            ),
+            (None, Some(path)) => super::Check {
+                name: "factory.kiln_fleet".to_owned(),
+                severity: super::CheckSeverity::Ok,
+                detail: format!(
+                    "binary found at {} (pass --fleet-url to probe live reachability)",
+                    path.display()
+                ),
+            },
+            (None, None) => super::Check {
+                name: "factory.kiln_fleet".to_owned(),
+                severity: super::CheckSeverity::Warning,
+                detail:
+                    "kiln-fleet binary not found beside kiln or on PATH; deploy kiln client package"
+                        .to_owned(),
+            },
         },
-        (None, None) => super::Check {
-            name: "factory.kiln_fleet".to_owned(),
-            severity: super::CheckSeverity::Warning,
-            detail:
-                "kiln-fleet binary not found beside kiln or on PATH; deploy kiln client package"
-                    .to_owned(),
-        },
-    });
+    );
 
     // 5. branchfs binary & /dev/fuse readiness
     checks.push(match (&facts.branchfs_binary, facts.fuse_device_present) {

@@ -12,16 +12,12 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_HTTP_REQUEST: usize = 8192;
 const MAX_HTTP_CONNECTIONS: usize = 2048;
-const MAX_BROWSER_STARTS: usize = 2;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn validate_catalog_path(path: &Path) -> Result<PathBuf, String> {
@@ -145,7 +141,7 @@ fn valid_launch_url_for(url: &str, identity: &str) -> bool {
         return false;
     };
     let Some((token, descriptor)) = path
-        .strip_suffix("/index.html")
+        .strip_suffix("/descriptor.json")
         .and_then(|path| path.split_once('/'))
     else {
         return false;
@@ -198,7 +194,6 @@ pub struct PreviewServer {
     nars: Vec<PathBuf>,
     started: Instant,
     seconds: u64,
-    browser_starts: AtomicUsize,
     /// Operator-owned record store; absent means reports are refused.
     observations: Option<PathBuf>,
 }
@@ -213,10 +208,6 @@ impl std::fmt::Debug for PreviewServer {
                 &self.engine.as_ref().map(|engine| engine.identity.as_str()),
             )
             .field("seconds", &self.seconds)
-            .field(
-                "browser_starts",
-                &self.browser_starts.load(Ordering::Relaxed),
-            )
             .finish_non_exhaustive()
     }
 }
@@ -328,7 +319,6 @@ impl PreviewServer {
             nars,
             started: Instant::now(),
             seconds,
-            browser_starts: AtomicUsize::new(0),
             observations: None,
         })
     }
@@ -364,7 +354,7 @@ impl PreviewServer {
             .map_err(|e| e.to_string())?
             .port();
         Ok(format!(
-            "http://127.0.0.1:{port}/{}/{}/index.html",
+            "http://127.0.0.1:{port}/{}/{}/descriptor.json",
             self.token, self.identity
         ))
     }
@@ -517,36 +507,6 @@ impl PreviewServer {
             );
         }
         let (mime, data) = match path {
-            "index.html" => ("text/html", include_bytes!("../../../kiln-web-service/src/preview.html").to_vec()),
-            "engine/frame.html" => {
-                if self
-                    .browser_starts
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                        (count < MAX_BROWSER_STARTS).then_some(count + 1)
-                    })
-                    .is_err()
-                {
-                    return response(
-                        stream,
-                        429,
-                        "text/plain",
-                        b"preview browser-session budget exhausted",
-                    );
-                }
-                (
-                    "text/html",
-                    include_bytes!("../../../kiln-web-service/src/preview-frame.html").to_vec(),
-                )
-            }
-            "preview-runtime.js" => (
-                "text/javascript",
-                include_bytes!("../../../kiln-web-service/src/preview-runtime.js").to_vec(),
-            ),
-            "preview-shell.js" => (
-                "text/javascript",
-                include_bytes!("../../../kiln-web-service/src/preview-shell.js").to_vec(),
-            ),
-            "preview.css" => ("text/css", include_bytes!("../../../kiln-web-service/src/preview.css").to_vec()),
             "descriptor.json" => {
                 let engine_manifest = self.engine.as_ref().map(|engine| &engine.manifest);
                 let guest_files = self
@@ -663,7 +623,6 @@ struct PreviewAsyncState {
     nars: Vec<PathBuf>,
     started: Instant,
     seconds: u64,
-    browser_starts: AtomicUsize,
     observations: Option<PathBuf>,
 }
 
@@ -673,10 +632,6 @@ impl std::fmt::Debug for PreviewAsyncState {
             .debug_struct("PreviewAsyncState")
             .field("identity", &self.identity)
             .field("seconds", &self.seconds)
-            .field(
-                "browser_starts",
-                &self.browser_starts.load(Ordering::Relaxed),
-            )
             .finish_non_exhaustive()
     }
 }
@@ -699,7 +654,7 @@ impl AsyncPreviewServer {
         self.local_addr
     }
 
-    /// Capability-bearing loopback launch URL (`http://127.0.0.1:<port>/<token>/<identity>/index.html`).
+    /// Capability-bearing loopback launch URL (`http://127.0.0.1:<port>/<token>/<identity>/descriptor.json`).
     #[must_use]
     pub fn launch_url(&self) -> &str {
         &self.launch_url
@@ -808,7 +763,6 @@ pub async fn serve_preview_async_with_pool(
         nars: server.nars,
         started: server.started,
         seconds: server.seconds,
-        browser_starts: server.browser_starts,
         observations: server.observations,
     });
     let pool = kiln_http_shell::blocking_pool::BlockingPool::with_config(pool_config);
@@ -904,41 +858,6 @@ fn handle_preview_get_async(
     path: &str,
 ) -> kiln_http_shell::HttpResponse {
     match path {
-        "index.html" => kiln_http_shell::HttpResponse::html(
-            200,
-            String::from_utf8_lossy(include_bytes!("../../../kiln-web-service/src/preview.html")).into_owned(),
-        ),
-        "engine/frame.html" => {
-            if state
-                .browser_starts
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                    (count < MAX_BROWSER_STARTS).then_some(count + 1)
-                })
-                .is_err()
-            {
-                return kiln_http_shell::HttpResponse::error(
-                    429,
-                    "preview_browser_budget_exhausted",
-                    "preview browser-session budget exhausted",
-                );
-            }
-            kiln_http_shell::HttpResponse::html(
-                200,
-                String::from_utf8_lossy(include_bytes!("../../../kiln-web-service/src/preview-frame.html")).into_owned(),
-            )
-        }
-        "preview-runtime.js" => kiln_http_shell::HttpResponse::text(
-            200,
-            String::from_utf8_lossy(include_bytes!("../../../kiln-web-service/src/preview-runtime.js")).into_owned(),
-        ),
-        "preview-shell.js" => kiln_http_shell::HttpResponse::text(
-            200,
-            String::from_utf8_lossy(include_bytes!("../../../kiln-web-service/src/preview-shell.js")).into_owned(),
-        ),
-        "preview.css" => kiln_http_shell::HttpResponse::text(
-            200,
-            String::from_utf8_lossy(include_bytes!("../../../kiln-web-service/src/preview.css")).into_owned(),
-        ),
         "descriptor.json" => {
             let engine_manifest = state.engine.as_ref().map(|engine| &engine.manifest);
             let guest_files = state
@@ -1242,7 +1161,7 @@ mod tests {
     fn catalog_launch_urls_are_loopback_capabilities_not_external_execution() {
         let identity = "a".repeat(64);
         let token = "b".repeat(64);
-        let launch = format!("http://127.0.0.1:1234/{token}/{identity}/index.html");
+        let launch = format!("http://127.0.0.1:1234/{token}/{identity}/descriptor.json");
         assert!(valid_launch_url_for(&launch, &identity));
         assert!(!valid_launch_url_for(&launch, &token));
         assert!(!valid_launch_url_for(
@@ -1250,7 +1169,7 @@ mod tests {
             &identity
         ));
         assert!(!valid_launch_url_for(
-            "http://127.0.0.1:1234/short/index.html",
+            "http://127.0.0.1:1234/short/descriptor.json",
             &identity
         ));
         assert!(!valid_launch_url_for(
@@ -1282,7 +1201,7 @@ mod tests {
             executable: "/nix/store/00000000000000000000000000000000-cli/bin/cli".into(),
             expires_at: 200,
             launch_url: format!(
-                "http://127.0.0.1:1234/{}/{}/index.html",
+                "http://127.0.0.1:1234/{}/{}/descriptor.json",
                 "b".repeat(64),
                 "a".repeat(64)
             ),

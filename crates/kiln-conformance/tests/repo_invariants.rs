@@ -14,7 +14,6 @@ const PURE_CORE_CRATE_DIRS: &[&str] = &[
     "crates/kiln-impl-core",
     "crates/kiln-fleet-core",
     "crates/kiln-core",
-    "crates/kiln-ui-core",
     "crates/kiln-observe-core",
 ];
 
@@ -63,33 +62,8 @@ const FORBIDDEN_PRODUCTION_ALLOW_LINTS: &[&str] = &[
     "clippy::panic",
 ];
 
-const FROZEN_VANILLA_JS_FILES: &[&str] = &[
-    "cairn.js",
-    "code-review.js",
-    "fleet-capacity.js",
-    "fleet-runtime.js",
-    "fleet.js",
-    "icons.js",
-    "inventory.js",
-    "preview-review.js",
-    "preview-runtime.js",
-    "preview-shell.js",
-    "project.js",
-    "receipts.js",
-    "runbooks.js",
-    "source.js",
-    "ui.js",
-    "web.js",
-    "work-board.js",
-    "work-evidence.js",
-    "work-interaction.js",
-    "work.js",
-    "workers.js",
-];
-
-// Bug-fix-only headroom ratchet over frozen baseline (27,395 lines / 1,723,275 bytes).
-const FROZEN_VANILLA_JS_MAX_LINES: usize = 27_450;
-const FROZEN_VANILLA_JS_MAX_BYTES: usize = 1_725_000;
+// Headless ratchet: zero embedded web UI assets under crates/kiln-web-service/src/.
+const FORBIDDEN_WEB_UI_EXTENSIONS: &[&str] = &["js", "css", "html"];
 
 // Empirical ablation ratchet across Passes 1–4 (36 blinded replicates across two worker families):
 // Pass 3 C3 (208 B safety-only AGENTS.md + 3.2 KB docs) beat 518 KB docs (A3) and 340 B AGENTS.md (B3)
@@ -243,7 +217,11 @@ fn find_forbidden_allows_in_source(source: &str) -> Vec<(usize, &'static str)> {
     hits
 }
 
-fn parse_toml_string_array(toml_src: &str, section: &str, key: &str) -> Result<Vec<String>, String> {
+fn parse_toml_string_array(
+    toml_src: &str,
+    section: &str,
+    key: &str,
+) -> Result<Vec<String>, String> {
     let mut in_section = false;
     let mut collecting = false;
     let mut items = Vec::new();
@@ -376,8 +354,8 @@ fn core_crates_are_no_std_and_ambient_effect_free() -> Result<(), String> {
             if is_test_only_source_file(&rel) {
                 continue;
             }
-            let src = fs::read_to_string(&file)
-                .map_err(|err| format!("failed to read {rel}: {err}"))?;
+            let src =
+                fs::read_to_string(&file).map_err(|err| format!("failed to read {rel}: {err}"))?;
             let hits = find_ambient_effects_in_source(&src);
             if !hits.is_empty() {
                 return Err(format!(
@@ -426,8 +404,8 @@ fn jj_adapter_is_source_only_no_forge_or_collab() -> Result<(), String> {
         if is_test_only_source_file(&rel) {
             continue;
         }
-        let body = fs::read_to_string(&file)
-            .map_err(|err| format!("failed to read {rel}: {err}"))?;
+        let body =
+            fs::read_to_string(&file).map_err(|err| format!("failed to read {rel}: {err}"))?;
         loaded.push((rel, body));
     }
     let refs: Vec<(&str, &str)> = loaded
@@ -461,7 +439,9 @@ fn workspace_adapter_tiers_and_lints_floor() -> Result<(), String> {
 
     for &d in &default_set {
         if !member_set.contains(d) {
-            return Err(format!("default-member `{d}` missing from workspace.members"));
+            return Err(format!(
+                "default-member `{d}` missing from workspace.members"
+            ));
         }
     }
     for &exp in OFF_BY_DEFAULT_EXPERIMENTAL_ADAPTERS {
@@ -510,51 +490,31 @@ fn workspace_adapter_tiers_and_lints_floor() -> Result<(), String> {
 }
 
 #[test]
-fn vanilla_js_frontend_freeze_ratchet() -> Result<(), String> {
+fn zero_embedded_web_ui_assets_ratchet() -> Result<(), String> {
     let root = workspace_root()?;
-    let web_src = root.join("crates/kiln-web-service/src");
-    let expected: BTreeSet<&str> = FROZEN_VANILLA_JS_FILES.iter().copied().collect();
-    let mut actual = BTreeSet::new();
-    let mut total_lines: usize = 0;
-    let mut total_bytes: usize = 0;
-
-    let entries = fs::read_dir(&web_src)
-        .map_err(|err| format!("failed to read {}: {err}", web_src.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("dir entry error: {err}"))?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("js") {
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|err| format!("failed to read root Cargo.toml: {err}"))?;
+    let members = parse_toml_string_array(&cargo_toml, "workspace", "members")?;
+    for member in members {
+        let src_dir = root.join(&member).join("src");
+        if !src_dir.is_dir() {
             continue;
         }
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| format!("non-UTF8 JS filename: {}", path.display()))?
-            .to_owned();
-        if !expected.contains(name.as_str()) {
-            return Err(format!(
-                "vanilla-JS frontend freeze violated: unexpected new JS file `{name}` under crates/kiln-web-service/src/"
-            ));
+        let entries = fs::read_dir(&src_dir)
+            .map_err(|err| format!("failed to read {}: {err}", src_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| format!("dir entry error: {err}"))?;
+            let path = entry.path();
+            if let Some(ext) = path.extension().and_then(|e| e.to_str())
+                && FORBIDDEN_WEB_UI_EXTENSIONS.contains(&ext)
+            {
+                return Err(format!(
+                    "headless workspace invariant violated: unexpected UI asset `{}` under {member}/src/",
+                    path.display()
+                ));
+            }
         }
-        let body = fs::read_to_string(&path)
-            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-        total_lines = total_lines.saturating_add(body.lines().count());
-        total_bytes = total_bytes.saturating_add(body.len());
-        actual.insert(name);
     }
-
-    if total_lines > FROZEN_VANILLA_JS_MAX_LINES {
-        return Err(format!(
-            "vanilla-JS freeze line ratchet exceeded: {total_lines} > {FROZEN_VANILLA_JS_MAX_LINES}"
-        ));
-    }
-    if total_bytes > FROZEN_VANILLA_JS_MAX_BYTES {
-        return Err(format!(
-            "vanilla-JS freeze byte ratchet exceeded: {total_bytes} > {FROZEN_VANILLA_JS_MAX_BYTES}"
-        ));
-    }
-    // Note: shrinking or deleting frozen JS files during the Rats/WASM migration is encouraged.
-    assert!(actual.len() <= expected.len());
     Ok(())
 }
 
@@ -582,8 +542,8 @@ fn zero_production_bug_class_lint_suppressions() -> Result<(), String> {
             if is_test_only_source_file(&rel) {
                 continue;
             }
-            let src = fs::read_to_string(&file)
-                .map_err(|err| format!("failed to read {rel}: {err}"))?;
+            let src =
+                fs::read_to_string(&file).map_err(|err| format!("failed to read {rel}: {err}"))?;
             for (line, lint) in find_forbidden_allows_in_source(&src) {
                 violations.push(format!("{rel}:{line} forbids #[allow(...{lint}...)]"));
             }
@@ -616,7 +576,11 @@ mod tests {
 }
 "#;
     let hits = find_forbidden_allows_in_source(bad_src);
-    assert_eq!(hits.len(), 2, "expected 2 prod suppression hits, got {hits:?}");
+    assert_eq!(
+        hits.len(),
+        2,
+        "expected 2 prod suppression hits, got {hits:?}"
+    );
 }
 
 fn validate_agents_md(content: &str) -> Result<(), String> {
@@ -656,9 +620,7 @@ fn find_unchecked_attempt_increments(source: &str) -> Vec<(usize, &'static str)>
 fn validate_doc_has_no_stale_tier_claims(path: &str, content: &str) -> Result<(), String> {
     for &pat in FORBIDDEN_STALE_DOC_PATTERNS {
         if content.contains(pat) {
-            return Err(format!(
-                "{path} contains stale adapter-tier claim `{pat}`"
-            ));
+            return Err(format!("{path} contains stale adapter-tier claim `{pat}`"));
         }
     }
     Ok(())
@@ -696,8 +658,8 @@ fn pure_core_attempt_counters_use_checked_arithmetic() -> Result<(), String> {
             if is_test_only_source_file(&rel) {
                 continue;
             }
-            let src = fs::read_to_string(&file)
-                .map_err(|err| format!("failed to read {rel}: {err}"))?;
+            let src =
+                fs::read_to_string(&file).map_err(|err| format!("failed to read {rel}: {err}"))?;
             for (line, pat) in find_unchecked_attempt_increments(&src) {
                 violations.push(format!(
                     "{rel}:{line} uses unchecked `{pat}`; use checked_add/saturating_add"
@@ -736,7 +698,12 @@ mod tests {
 #[test]
 fn maintained_docs_have_no_stale_adapter_tier_claims() -> Result<(), String> {
     let root = workspace_root()?;
-    for rel in ["README.md", "CONTRIBUTING.md", "docs/README.md", "docs/operator.md"] {
+    for rel in [
+        "README.md",
+        "CONTRIBUTING.md",
+        "docs/README.md",
+        "docs/operator.md",
+    ] {
         let content = fs::read_to_string(root.join(rel))
             .map_err(|err| format!("failed to read {rel}: {err}"))?;
         validate_doc_has_no_stale_tier_claims(rel, &content)?;
@@ -785,7 +752,9 @@ fn foundational_crates_keep_compile_time_safety_denies() -> Result<(), String> {
             "clippy::cast_possible_truncation",
         ] {
             if !src.contains(required) {
-                return Err(format!("{rel} must keep compile-time deny for `{required}`"));
+                return Err(format!(
+                    "{rel} must keep compile-time deny for `{required}`"
+                ));
             }
         }
     }
@@ -917,8 +886,8 @@ fn maintained_markdown_has_zero_broken_relative_links() -> Result<(), String> {
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
-        let body = fs::read_to_string(&file)
-            .map_err(|err| format!("failed to read {rel}: {err}"))?;
+        let body =
+            fs::read_to_string(&file).map_err(|err| format!("failed to read {rel}: {err}"))?;
         let base_dir = file.parent().unwrap_or(&root);
         broken.extend(check_broken_links_in_markdown(base_dir, &rel, &body));
     }
@@ -939,7 +908,12 @@ fn negative_broken_link_scanner_rejects_missing_target() -> Result<(), String> {
         "README.md",
         "See [missing](docs/definitely-does-not-exist.md) and [ok](AGENTS.md) and [ext](https://example.com).",
     );
-    assert_eq!(broken, vec![String::from("README.md -> docs/definitely-does-not-exist.md")]);
+    assert_eq!(
+        broken,
+        vec![String::from(
+            "README.md -> docs/definitely-does-not-exist.md"
+        )]
+    );
     Ok(())
 }
 
@@ -1054,8 +1028,8 @@ fn workspace_forbids_panicking_split_at() -> Result<(), String> {
             if is_test_only_source_file(&rel) {
                 continue;
             }
-            let src = fs::read_to_string(&file)
-                .map_err(|err| format!("failed to read {rel}: {err}"))?;
+            let src =
+                fs::read_to_string(&file).map_err(|err| format!("failed to read {rel}: {err}"))?;
             for (line, pat) in find_panicking_split_at_calls(&src) {
                 violations.push(format!(
                     "{rel}:{line} calls panicking `{pat}`; use split_at_checked / get"

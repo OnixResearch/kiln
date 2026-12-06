@@ -27,7 +27,7 @@ cargo run --locked -p onix-kiln-cli -- check --config /tmp/my-kiln/kiln.json
 cargo run --locked -p onix-kiln-cli -- serve --config /tmp/my-kiln/kiln.json
 ```
 
-Primary binaries: `kiln` (`onix-kiln-cli`), `kiln-web-service`, `kiln-fleet`, `kiln-implementer` (`kiln-adapter-github`), and `kiln-dashboard`.
+Primary binaries: `kiln` (`onix-kiln-cli`), `kiln-web-service`, `kiln-fleet`, and `kiln-implementer` (`kiln-adapter-github`).
 
 `Cargo.toml` `default-members` selects the live Factory tier and keeps experimental adapters (`kiln-adapter-slurm`, `kiln-adapter-tangled`, `kiln-adapter-gitea`) in `workspace.members` for explicit `-p` / `--workspace` runs. All crate DAG boundaries, `#![no_std]` purity, adapter tiers, and lint invariants are enforced mechanically by `crates/kiln-conformance/`.
 

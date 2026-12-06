@@ -143,7 +143,11 @@ fn badge_label(owner: &str, repo: &str, branch: Option<&str>) -> String {
     }
 }
 
-fn svg_response(label: &str, status: BadgeStatus, cache_control: &str) -> crate::engine::ApiResponse {
+fn svg_response(
+    label: &str,
+    status: BadgeStatus,
+    cache_control: &str,
+) -> crate::engine::ApiResponse {
     crate::engine::ApiResponse {
         status: 200,
         content_type: SVG_CONTENT_TYPE,
@@ -210,7 +214,9 @@ pub fn repository_visibility(
             || fact_projects.contains(project.project_id.as_str())
     });
     let first = matched.next()?.visibility;
-    let declared = matched.fold(first, |visibility, project| visibility.restrict(project.visibility));
+    let declared = matched.fold(first, |visibility, project| {
+        visibility.restrict(project.visibility)
+    });
     // Facts for a repository no enrolled project declares stay private.
     let orphan_fact = fact_projects
         .iter()

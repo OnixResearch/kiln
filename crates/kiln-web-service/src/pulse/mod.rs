@@ -26,6 +26,9 @@ use bounded_exec::{
 /// HTTP route for live fleet pulse snapshots.
 pub const PULSE_ROUTE: &str = "/api/cockpit/pulse";
 
+/// HTTP route for live cockpit telemetry SSE events.
+pub const EVENTS_ROUTE: &str = "/api/cockpit/events";
+
 /// SSE event name emitted on `GET /api/cockpit/events`.
 pub const PULSE_SSE_EVENT: &str = "fleet_pulse";
 
@@ -173,10 +176,7 @@ fn encode_pulse_response(snapshot: &core::FleetPulseSnapshot) -> crate::engine::
     }
 }
 
-fn fetch_fleet_json(
-    fleet: Option<&crate::fleet::Client>,
-    path: &str,
-) -> Option<serde_json::Value> {
+fn fetch_fleet_json(fleet: Option<&crate::fleet::Client>, path: &str) -> Option<serde_json::Value> {
     fleet.and_then(|client| {
         client
             .call("GET", path, None)
@@ -270,7 +270,8 @@ pub(crate) fn scan_local_proc_telemetry(proc_root: &Path) -> (u32, Vec<String>) 
             }
         } else if comm.trim().to_ascii_lowercase().starts_with("python")
             && models.len() < core::MAX_LOCAL_MODELS
-            && let Some(cmdline_bytes) = read_bounded_file(&pid_dir.join("cmdline"), MAX_CMDLINE_BYTES)
+            && let Some(cmdline_bytes) =
+                read_bounded_file(&pid_dir.join("cmdline"), MAX_CMDLINE_BYTES)
             && let Some(model_kind) = core::classify_local_model_cmdline(&cmdline_bytes)
         {
             models.insert(model_kind);
@@ -292,9 +293,9 @@ pub(crate) fn read_local_drm_gpu_telemetry(drm_root: &Path) -> Option<core::DrmG
             let name_str = name.to_str()?;
             if name_str.starts_with("card")
                 && !name_str.contains('-')
-                && name_str
-                    .strip_prefix("card")
-                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+                && name_str.strip_prefix("card").is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                })
             {
                 Some((name_str.to_owned(), entry.path()))
             } else {
@@ -742,7 +743,10 @@ fn resolve_lattice_runs_dir() -> Option<PathBuf> {
         return None;
     }
     let base = PathBuf::from(trimmed);
-    for rel in [".local/state/lattice/runs", ".local/state/kiln-lattice/runs"] {
+    for rel in [
+        ".local/state/lattice/runs",
+        ".local/state/kiln-lattice/runs",
+    ] {
         let candidate = base.join(rel);
         if candidate.is_dir() {
             return Some(candidate);

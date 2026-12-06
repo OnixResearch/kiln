@@ -155,18 +155,7 @@ async fn assert_preview_assets_and_budget(
     cap_prefix: &str,
     identity: &str,
 ) -> super::support::TestResult {
-    // Positive: capability-scoped index.html and descriptor.json succeed.
-    let (status, head, body) = super::support::send_http(
-        addr,
-        &format!(
-            "GET {cap_prefix}index.html HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-        ),
-    )
-    .await?;
-    assert_eq!(status, 200);
-    assert!(head.contains("text/html"), "expected HTML header: {head}");
-    assert!(!body.is_empty());
-
+    // Positive: capability-scoped descriptor.json succeeds.
     let (status, _head, body) = super::support::send_http(
         addr,
         &format!(
@@ -182,19 +171,6 @@ async fn assert_preview_assets_and_budget(
             .and_then(serde_json::Value::as_str),
         Some(identity)
     );
-
-    // Positive + Negative: browser-session budget permits 2 starts, rejects 3rd with 429.
-    for attempt in 0..3 {
-        let (status, _head, _body) = super::support::send_http(
-            addr,
-            &format!(
-                "GET {cap_prefix}engine/frame.html HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-            ),
-        )
-        .await?;
-        let expected = if attempt < 2 { 200 } else { 429 };
-        assert_eq!(status, expected, "frame start attempt {attempt}");
-    }
     Ok(())
 }
 
@@ -206,7 +182,7 @@ async fn assert_preview_rejections(
     let (status, _head, _body) = super::support::send_http(
         addr,
         &format!(
-            "GET /wrong/prefix/index.html HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            "GET /wrong/prefix/descriptor.json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
         ),
     )
     .await?;
@@ -216,7 +192,7 @@ async fn assert_preview_rejections(
     let (status, _head, _body) = super::support::send_http(
         addr,
         &format!(
-            "DELETE {cap_prefix}index.html HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            "DELETE {cap_prefix}descriptor.json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
         ),
     )
     .await?;
@@ -226,7 +202,7 @@ async fn assert_preview_rejections(
     let mut slow = tokio::net::TcpStream::connect(addr)
         .await
         .map_err(super::support::err)?;
-    slow.write_all(format!("GET {cap_prefix}index.html HTTP/1.1\r\nHost: {addr}").as_bytes())
+    slow.write_all(format!("GET {cap_prefix}descriptor.json HTTP/1.1\r\nHost: {addr}").as_bytes())
         .await
         .map_err(super::support::err)?;
     let mut slow_resp = Vec::new();
@@ -274,7 +250,7 @@ fn async_preview_serves_capability_assets_enforces_bounds_and_drains() -> super:
         let launch_url = server.launch_url().to_owned();
         let cap_prefix = launch_url
             .strip_prefix(&format!("http://{addr}"))
-            .and_then(|path| path.strip_suffix("index.html"))
+            .and_then(|path| path.strip_suffix("descriptor.json"))
             .ok_or_else(|| String::from("missing capability prefix"))?
             .to_owned();
 

@@ -3844,7 +3844,6 @@ name = "kiln-adapter-rex"
 version = "0.1.0"
 dependencies = [
  "bounded-exec",
- "kiln-ui-core",
  "serde",
  "serde_json",
 ]
@@ -4046,37 +4045,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "kiln-console-bff"
-version = "0.1.0"
-dependencies = [
- "kiln-cairn-service",
- "kiln-http-shell",
- "kiln-review-service",
- "kiln-ui-core",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "kiln-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "serde",
-]
-
-[[package]]
-name = "kiln-dashboard"
-version = "0.1.0"
-dependencies = [
- "kiln-adapter-sqlite",
- "kiln-codec",
- "kiln-observe-core",
- "kiln-provider-api",
- "onix-kiln-core",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -4490,13 +4463,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kiln-ui-core"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "kiln-web-service"
 version = "0.1.0"
 dependencies = [
@@ -4526,14 +4492,12 @@ dependencies = [
  "kiln-build-graph",
  "kiln-cairn-service",
  "kiln-codec",
- "kiln-dashboard",
  "kiln-highlight",
  "kiln-http-shell",
  "kiln-implementer",
  "kiln-observe-core",
  "kiln-provider-api",
  "kiln-review-service",
- "kiln-ui-core",
  "lattice-workflow-contract",
  "lattice-workflow-transport",
  "libc",
@@ -5579,18 +5543,15 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "bounded-exec",
- "crossterm",
  "git2",
  "kiln-adapter-cairn",
  "kiln-adapter-egglog",
  "kiln-adapter-git",
  "kiln-adapter-mantle",
  "kiln-codec",
- "kiln-dashboard",
  "kiln-implementer",
  "kiln-provider-api",
  "kiln-standalone",
- "kiln-ui-core",
  "kiln-web-service",
  "onix-kiln-core",
  "serde",

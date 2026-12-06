@@ -537,7 +537,10 @@ pub(crate) fn render_plan_only(spec: &OnixosWorkerVmSpec, is_json: bool) -> Gate
                 stderr: Some(format!("failed to serialize OnixosWorkerVmPlan: {error}")),
             },
         },
-        Err(error) => render_exec_error(&SerialBootExecError::InvalidSpec(error.to_string()), is_json),
+        Err(error) => render_exec_error(
+            &SerialBootExecError::InvalidSpec(error.to_string()),
+            is_json,
+        ),
     }
 }
 

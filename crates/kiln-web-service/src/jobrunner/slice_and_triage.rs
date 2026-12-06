@@ -276,8 +276,8 @@ pub fn triage_failed_job_with_mneme(
     retry_history: &RetryHistory,
     memories: &[MnemeRepairMemoryEntry],
 ) -> Result<EnrichedJobTriageAction, EnrichedTriageError> {
-    let action = triage_failed_job(receipt, stderr, retry_history)
-        .map_err(EnrichedTriageError::Triage)?;
+    let action =
+        triage_failed_job(receipt, stderr, retry_history).map_err(EnrichedTriageError::Triage)?;
     match action {
         JobTriageAction::AutoRetry {
             attempt_number,
@@ -743,9 +743,7 @@ mod tests {
                 );
             }
             other => {
-                return Err(format!(
-                    "expected DispatchEnrichedRepair, got {other:?}"
-                ));
+                return Err(format!("expected DispatchEnrichedRepair, got {other:?}"));
             }
         }
         Ok(())
@@ -766,9 +764,7 @@ mod tests {
                 assert_eq!(dispatch.dispatch_digest.as_str().len(), 64);
             }
             other => {
-                return Err(format!(
-                    "expected DispatchEnrichedRepair, got {other:?}"
-                ));
+                return Err(format!("expected DispatchEnrichedRepair, got {other:?}"));
             }
         }
 

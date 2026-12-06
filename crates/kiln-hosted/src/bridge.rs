@@ -158,38 +158,6 @@ async fn exchange(
             return response(&mut stream, 400, "text/plain", b"GET body rejected").await;
         }
         return match *path {
-            "/" => {
-                response(
-                    &mut stream,
-                    200,
-                    "text/html; charset=utf-8",
-                    include_bytes!("web.html"),
-                )
-                .await
-            }
-            "/app.js" => {
-                response(
-                    &mut stream,
-                    200,
-                    "text/javascript; charset=utf-8",
-                    include_bytes!("web.js"),
-                )
-                .await
-            }
-            // r[impl kiln.identity.shared] The shared identity leads the page stylesheet in one same-origin response.
-            "/app.css" => {
-                response(
-                    &mut stream,
-                    200,
-                    "text/css; charset=utf-8",
-                    concat!(
-                        include_str!("../../kiln-dashboard/src/render/identity.css"),
-                        include_str!("web.css")
-                    )
-                    .as_bytes(),
-                )
-                .await
-            }
             "/.well-known/openid-configuration" | "/jwks.json" => {
                 let request = Request {
                     schema: crate::SCHEMA.into(),
@@ -654,17 +622,6 @@ async fn dispatch_async_request(
             return HttpResponse::error(400, "get_body_rejected", "GET body rejected");
         }
         return match req.path.as_str() {
-            "/" => HttpResponse::html(200, include_str!("web.html").to_owned()),
-            "/app.js" => HttpResponse::text(200, include_str!("web.js").to_owned()),
-            // r[impl kiln.identity.shared] The shared identity leads the page stylesheet in one same-origin response.
-            "/app.css" => HttpResponse::text(
-                200,
-                concat!(
-                    include_str!("../../kiln-dashboard/src/render/identity.css"),
-                    include_str!("web.css")
-                )
-                .to_owned(),
-            ),
             "/.well-known/openid-configuration" | "/jwks.json" => {
                 let peer_label = backend.peer_label();
                 let Ok(now) = crate::now_ms() else {

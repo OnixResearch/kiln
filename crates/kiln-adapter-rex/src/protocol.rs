@@ -41,10 +41,7 @@ pub fn is_rex_block_id(raw: &str) -> bool {
         return false;
     }
     raw.strip_prefix("block:").is_some_and(|rest| {
-        !rest.is_empty()
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
 }
 
@@ -109,7 +106,11 @@ pub fn rex_global_args(server: Option<&str>) -> Vec<String> {
 
 #[must_use]
 pub fn rex_server_status_args() -> Vec<String> {
-    vec!["server".to_owned(), "status".to_owned(), "--json".to_owned()]
+    vec![
+        "server".to_owned(),
+        "status".to_owned(),
+        "--json".to_owned(),
+    ]
 }
 
 #[must_use]
@@ -494,8 +495,7 @@ struct RexSizeResponse {
 /// # Errors
 /// Returns a diagnostic if stdout is not a valid server status object.
 pub fn decode_rex_server_status(stdout: &[u8]) -> Result<RexServerStatus, String> {
-    serde_json::from_slice(stdout)
-        .map_err(|_| "rex server status response is malformed".to_owned())
+    serde_json::from_slice(stdout).map_err(|_| "rex server status response is malformed".to_owned())
 }
 
 /// Decode `rex ls --json` into bounded [`RexSessionItem`] entries.
@@ -503,8 +503,8 @@ pub fn decode_rex_server_status(stdout: &[u8]) -> Result<RexServerStatus, String
 /// # Errors
 /// Returns a diagnostic if stdout is malformed JSON.
 pub fn decode_rex_sessions(stdout: &[u8]) -> Result<Vec<RexSessionItem>, String> {
-    let parsed: RexSessionsResponse =
-        serde_json::from_slice(stdout).map_err(|_| "rex ls --json response is malformed".to_owned())?;
+    let parsed: RexSessionsResponse = serde_json::from_slice(stdout)
+        .map_err(|_| "rex ls --json response is malformed".to_owned())?;
     let mut sessions = parsed.sessions.unwrap_or_default();
     if sessions.len() > MAX_REX_SESSIONS {
         sessions.truncate(MAX_REX_SESSIONS);
@@ -615,12 +615,22 @@ pub fn enrich_from_program_status(pane: &mut RexPane, stdout: &[u8]) {
         pane.app = Some(app);
     }
     pane.status_kind = sanitize_text(rec.kind.as_deref(), MAX_LABEL_BYTES);
-    pane.status_msg = sanitize_text(rec.msg.as_deref().map(strip_ansi).as_deref(), MAX_TITLE_BYTES);
+    pane.status_msg = sanitize_text(
+        rec.msg.as_deref().map(strip_ansi).as_deref(),
+        MAX_TITLE_BYTES,
+    );
     pane.status_progress = rec.progress.map(|p| p.min(100));
-    if let Some(title) = sanitize_text(rec.title.as_deref().map(strip_ansi).as_deref(), MAX_TITLE_BYTES) {
+    if let Some(title) = sanitize_text(
+        rec.title.as_deref().map(strip_ansi).as_deref(),
+        MAX_TITLE_BYTES,
+    ) {
         pane.title_stripped = Some(title);
     }
-    if let Some(ts) = rec.updated_at.as_deref().and_then(parse_rfc3339_to_epoch_ms) {
+    if let Some(ts) = rec
+        .updated_at
+        .as_deref()
+        .and_then(parse_rfc3339_to_epoch_ms)
+    {
         pane.status_ms = Some(ts);
     }
 }
@@ -651,10 +661,9 @@ pub fn enrich_from_process(pane: &mut RexPane, stdout: &[u8]) {
         return;
     };
     if let Some(fg) = resp.foreground {
-        if let Some(cmd) = sanitize_text(
-            fg.name.as_deref().or(fg.argv0.as_deref()),
-            MAX_LABEL_BYTES,
-        ) {
+        if let Some(cmd) =
+            sanitize_text(fg.name.as_deref().or(fg.argv0.as_deref()), MAX_LABEL_BYTES)
+        {
             pane.foreground_cmd = Some(cmd.clone());
             if pane.app.is_none() {
                 pane.app = Some(cmd);
@@ -668,8 +677,10 @@ pub fn enrich_from_process(pane: &mut RexPane, stdout: &[u8]) {
         }
     }
     if pane.cwd.is_none()
-        && let Some(child_cwd) =
-            sanitize_text(resp.child.as_ref().and_then(|c| c.cwd.as_deref()), MAX_PATH_BYTES)
+        && let Some(child_cwd) = sanitize_text(
+            resp.child.as_ref().and_then(|c| c.cwd.as_deref()),
+            MAX_PATH_BYTES,
+        )
     {
         pane.cwd = Some(child_cwd);
     }
@@ -691,16 +702,66 @@ pub fn enrich_from_ports(pane: &mut RexPane, stdout: &[u8]) {
         .collect();
 }
 
-/// Apply `com.superlogical.terminal.pwd` (OSC 7) JSON to `pane` using `kiln-ui-core`.
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+const fn is_control_char(ch: char) -> bool {
+    matches!(ch as u32, 0x00..=0x1F | 0x7F | 0x80..=0x9F)
+}
+
+/// Decode an OSC 7 working-directory URI (`file://hostname/abs/path`) or plain
+/// absolute path (as returned by Rex `com.superlogical.terminal.pwd`).
+///
+/// Rejects control characters, malformed percent-escapes, and relative paths.
+#[must_use]
+pub fn parse_osc7_pwd(raw: &str) -> Option<String> {
+    const MAX_PWD_BYTES: usize = 1_024;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PWD_BYTES || trimmed.chars().any(is_control_char) {
+        return None;
+    }
+    let path_part = if let Some(rest) = trimmed.strip_prefix("file://") {
+        let slash = rest.find('/')?;
+        rest.get(slash..)?
+    } else if trimmed.starts_with('/') {
+        trimmed
+    } else {
+        return None;
+    };
+    let bytes = path_part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = *bytes.get(i)?;
+        if b == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if !decoded.starts_with('/') || decoded.chars().any(is_control_char) {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Apply `com.superlogical.terminal.pwd` (OSC 7) JSON to `pane`.
 pub fn enrich_from_pwd(pane: &mut RexPane, stdout: &[u8]) {
     let Ok(resp) = serde_json::from_slice::<RexPwdResponse>(stdout) else {
         return;
     };
-    if let Some(decoded) = resp
-        .pwd
-        .as_deref()
-        .and_then(kiln_ui_core::terminal_protocol::parse_osc7_pwd)
-    {
+    if let Some(decoded) = resp.pwd.as_deref().and_then(parse_osc7_pwd) {
         if pane.cwd.is_none() {
             pane.cwd = Some(decoded.clone());
         }
@@ -874,7 +935,9 @@ mod tests {
 
     #[test]
     fn rex_block_ids_and_arg_builders_match_rex_v1_contract() {
-        assert!(is_rex_block_id("block:01234567-89ab-cdef-0123-456789abcde1"));
+        assert!(is_rex_block_id(
+            "block:01234567-89ab-cdef-0123-456789abcde1"
+        ));
         assert!(!is_rex_block_id("t11"));
         assert!(!is_rex_block_id("w1:p1"));
         assert!(!is_rex_block_id("block:"));
@@ -887,7 +950,14 @@ mod tests {
         );
         assert_eq!(
             rex_events_args(Some("aspen3")),
-            vec!["--autostart=false", "-S", "aspen3", "events", "--all", "--json"]
+            vec![
+                "--autostart=false",
+                "-S",
+                "aspen3",
+                "events",
+                "--all",
+                "--json"
+            ]
         );
         assert_eq!(
             rex_stream_args(None, "block:abc"),
@@ -924,7 +994,8 @@ mod tests {
         )
         .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(blocks.len(), 1);
-        let mut pane = base_pane_from_block(session, blocks.first().unwrap_or_else(|| unreachable!()));
+        let mut pane =
+            base_pane_from_block(session, blocks.first().unwrap_or_else(|| unreachable!()));
 
         enrich_from_program_status(
             &mut pane,

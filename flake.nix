@@ -282,7 +282,6 @@
         let
           base = workspaceBaseFor system;
           inherit (base) pkgs rustPlatform commonArgs;
-          rustTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
         in
         rustPlatform.buildRustPackage (
           commonArgs
@@ -316,28 +315,13 @@
               "-p"
               "kiln-radicle-ci"
               "-p"
-              "kiln-dashboard"
-              "-p"
               "kiln-hosted"
               "-p"
               "kiln-nix-store"
               "--bins"
             ];
             doCheck = false;
-            postBuild = ''
-              cargo build \
-                -j "$NIX_BUILD_CORES" \
-                --target "${rustTarget}" \
-                --offline \
-                --frozen \
-                --profile release \
-                -p kiln-web-service \
-                --example explore
-            '';
             postInstall = ''
-              install -Dm755 \
-                "target/${rustTarget}/release/examples/explore" \
-                "$out/libexec/kiln/kiln-website-exploration"
               install -Dm644 config/implementation-campaign-drive.ncl \
                 "$out/share/kiln/implementation-campaign-drive.ncl"
             '';
@@ -465,46 +449,6 @@
             meta.description = "Explicit local scripted implementation fixtures; no production provider fallback";
           }
         );
-      # r[impl kiln.web.exploration.scenario.deploy]
-      websiteExplorationPackageFor =
-        system:
-        let
-          pkgs = import nixpkgs { inherit system; };
-          workspace = workspaceFor system;
-        in
-        pkgs.runCommand "kiln-website-exploration"
-          {
-            meta = {
-              description = "Disposable loopback-only Kiln website exploration with synthetic examples";
-              mainProgram = "kiln-website-exploration";
-            };
-          }
-          ''
-            mkdir -p "$out/bin" "$out/share/systemd/user"
-            ln -s "${workspace}/libexec/kiln/kiln-website-exploration" \
-              "$out/bin/kiln-website-exploration"
-            install -Dm644 ${./deployment/kiln-website-exploration.service.in} \
-              "$out/share/systemd/user/kiln-website-exploration.service"
-            substituteInPlace "$out/share/systemd/user/kiln-website-exploration.service" \
-              --replace-fail '@out@' "$out"
-          '';
-      # r[impl kiln.web.exploration.browser_property_rail.scenario.cohort]
-      webExplorationBombadilPackageFor =
-        system:
-        let
-          pkgs = import nixpkgs { inherit system; };
-        in
-        pkgs.writeShellApplication {
-          name = "kiln-web-exploration-bombadil";
-          text = ''
-            exec ${pkgs.python3}/bin/python3 ${./scripts/web-exploration-bombadil.py} \
-              --bombadil ${bombadilPackageFor system}/bin/bombadil \
-              --program ${websiteExplorationPackageFor system}/bin/kiln-website-exploration \
-              --browser ${pkgs.chromium}/bin/chromium \
-              --specification ${./checks/bombadil/kiln-web-exploration.spec.ts} \
-              "$@"
-          '';
-        };
       # Standalone Cairn intake binary from the adapter package.
       kilnCairnIntakePackageFor =
         system:
@@ -1182,176 +1126,6 @@
             mainProgram = "kiln-branchfs-fuse";
           };
         };
-      # r[impl kiln.dashboard.live.supervision]
-      # r[impl kiln.dashboard.live.supervision.scenario.cadence]
-      dashboardToolsPackageFor =
-        system:
-        let
-          pkgs = import nixpkgs { inherit system; };
-        in
-        pkgs.stdenvNoCC.mkDerivation {
-          pname = "kiln-dashboard-tools";
-          version = "0.1.0";
-          dontUnpack = true;
-          nativeBuildInputs = [ pkgs.makeWrapper ];
-          installPhase = ''
-            runHook preInstall
-            mkdir -p "$out/bin"
-            install -Dm644 ${./scripts/dashboard-refresh.py} "$out/libexec/kiln-dashboard/dashboard-refresh.py"
-            install -Dm644 ${./scripts/dashboard-publish.py} "$out/libexec/kiln-dashboard/dashboard-publish.py"
-            for tool in refresh publish; do
-              makeWrapper ${pkgs.python3}/bin/python3 "$out/bin/kiln-dashboard-$tool" \
-                --add-flags "-I -B $out/libexec/kiln-dashboard/dashboard-$tool.py" \
-                --prefix PATH : ${
-                  pkgs.lib.makeBinPath [
-                    pkgs.rsync
-                    pkgs.openssh
-                  ]
-                }
-            done
-            install -Dm644 ${./config/systemd/kiln-dashboard-refresh.service} \
-              "$out/share/systemd/user/kiln-dashboard-refresh.service"
-            install -Dm644 ${./config/systemd/kiln-dashboard-refresh.timer} \
-              "$out/share/systemd/user/kiln-dashboard-refresh.timer"
-            runHook postInstall
-          '';
-          meta.description = "Finite read-only dashboard collection and atomic HTML publication tools";
-        };
-
-      # r[impl kiln.dashboard.rats.provenance]
-      # r[verify kiln.dashboard.rats.provenance]
-      dashboardIndexPackageFor =
-        system:
-        let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ (import rust-overlay) ];
-          };
-          toolchain = pkgs.rust-bin.fromRustupToolchainFile ./web/dashboard-index/rust-toolchain.toml;
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = toolchain;
-            rustc = toolchain;
-          };
-        in
-        rustPlatform.buildRustPackage {
-          pname = "kiln-dashboard-index-assets";
-          version = "0.1.0";
-          # Embed the same WASM bytes as the explicit browser dev shell build.
-          # Native Kiln binaries retain their normal cargo-auditable policy.
-          auditable = false;
-          src = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [
-              ./web/dashboard-index/Cargo.toml
-              ./web/dashboard-index/Cargo.lock
-              ./web/dashboard-index/rust-toolchain.toml
-              ./web/dashboard-index/src
-              ./web/dashboard-index/rat-table/Cargo.toml
-              ./web/dashboard-index/loader.js
-              ./web/dashboard-index/notices
-              ./vendor/subwayrat
-              ./vendor/subwayrat.source.json
-              ./scripts/build-dashboard-index.py
-              ./scripts/browser_wasm_assets.py
-              ./crates/kiln-dashboard/src/render/generated
-              ./LICENSE-MIT
-              ./LICENSE-APACHE
-            ];
-          };
-          cargoRoot = "web/dashboard-index";
-          cargoLock.lockFile = ./web/dashboard-index/Cargo.lock;
-          nativeBuildInputs = [
-            pkgs.python3
-            pkgs.wasm-bindgen-cli
-            pkgs.esbuild
-          ];
-          buildPhase = ''
-            runHook preBuild
-            python3 scripts/build-dashboard-index.py --check
-            runHook postBuild
-          '';
-          checkPhase = ''
-            runHook preCheck
-            cargo test --locked --offline --manifest-path web/dashboard-index/Cargo.toml --lib
-            cargo clippy --locked --offline --manifest-path web/dashboard-index/Cargo.toml \
-              --target wasm32-unknown-unknown -- -D warnings
-            cargo fmt --manifest-path web/dashboard-index/Cargo.toml --package kiln-dashboard-index -- --check
-            runHook postCheck
-          '';
-          installPhase = ''
-            runHook preInstall
-            mkdir -p "$out/share/kiln-dashboard-index"
-            cp crates/kiln-dashboard/src/render/generated/* "$out/share/kiln-dashboard-index/"
-            runHook postInstall
-          '';
-          meta.description = "Reproduced locked offline Rats/Ratzilla dashboard index assets";
-        };
-
-      # r[impl kiln.sdlc.herdr_viewer]
-      herdrViewerPackageFor =
-        system:
-        let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ (import rust-overlay) ];
-          };
-          toolchain = pkgs.rust-bin.fromRustupToolchainFile ./web/herdr-viewer/rust-toolchain.toml;
-          rustPlatform = pkgs.makeRustPlatform {
-            cargo = toolchain;
-            rustc = toolchain;
-          };
-        in
-        rustPlatform.buildRustPackage {
-          pname = "kiln-herdr-viewer-assets";
-          version = "0.1.0";
-          # Embed the same WASM bytes as the explicit browser dev shell build.
-          auditable = false;
-          src = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [
-              ./web/herdr-viewer/Cargo.toml
-              ./web/herdr-viewer/Cargo.lock
-              ./web/herdr-viewer/rust-toolchain.toml
-              ./web/herdr-viewer/src
-              ./web/herdr-viewer/rio
-              ./web/herdr-viewer/loader.js
-              ./vendor/rio
-              ./vendor/rio.source.json
-              ./scripts/build-herdr-viewer.py
-              ./scripts/browser_wasm_assets.py
-              ./crates/kiln-web-service/src/generated
-              ./LICENSE-MIT
-              ./LICENSE-APACHE
-            ];
-          };
-          cargoRoot = "web/herdr-viewer";
-          cargoLock.lockFile = ./web/herdr-viewer/Cargo.lock;
-          nativeBuildInputs = [
-            pkgs.python3
-            pkgs.wasm-bindgen-cli
-            pkgs.esbuild
-          ];
-          buildPhase = ''
-            runHook preBuild
-            python3 scripts/build-herdr-viewer.py --check
-            runHook postBuild
-          '';
-          checkPhase = ''
-            runHook preCheck
-            cargo test --locked --offline --manifest-path web/herdr-viewer/Cargo.toml --lib
-            cargo clippy --locked --offline --manifest-path web/herdr-viewer/Cargo.toml \
-              --target wasm32-unknown-unknown -- -D warnings
-            cargo fmt --manifest-path web/herdr-viewer/Cargo.toml --package kiln-herdr-viewer -- --check
-            runHook postCheck
-          '';
-          installPhase = ''
-            runHook preInstall
-            mkdir -p "$out/share/kiln-herdr-viewer"
-            cp crates/kiln-web-service/src/generated/* "$out/share/kiln-herdr-viewer/"
-            runHook postInstall
-          '';
-          meta.description = "Reproduced locked read-only Rio Herdr pane viewer assets";
-        };
     in
     {
       lib.unikernelImage = args: (unikernelFor "x86_64-linux").mkImage args;
@@ -1387,16 +1161,11 @@
           kiln-zulip-bridge = kilnZulipBridgePackageFor system;
           web-service = webServicePackageFor system;
           implementation-fixtures = implementationFixturesPackageFor system;
-          website-exploration = websiteExplorationPackageFor system;
           bombadil = bombadilPackageFor system;
-          web-exploration-bombadil = webExplorationBombadilPackageFor system;
           kiln-aspen-host = kilnAspenHostPackageFor system;
           kiln-migration-bridge = kilnMigrationBridgePackageFor system;
           kiln-radicle-nix-provider = kilnRadicleNixProviderPackageFor system;
           kiln-branchfs-fuse = kilnBranchFsFusePackageFor system;
-          dashboard-tools = dashboardToolsPackageFor system;
-          dashboard-index-assets = dashboardIndexPackageFor system;
-          herdr-viewer-assets = herdrViewerPackageFor system;
           celld-cohort = celldCohortPackageFor system;
           pijul-cohort-fixture-producer = pijulCohortPackageFor system;
           secretspec-cohort = secretspecPackageFor system;
@@ -1489,11 +1258,6 @@
           program = "${packageFor system}/bin/kiln-radicle-ci";
           meta.description = "Run source-bound Radicle CI and original-operation recovery";
         };
-        kiln-dashboard = {
-          type = "app";
-          program = "${packageFor system}/bin/kiln-dashboard";
-          meta.description = "Render the local operator dashboard over a canonical Kiln journal";
-        };
         kiln-hosted = {
           type = "app";
           program = "${packageFor system}/bin/kiln-hosted";
@@ -1504,35 +1268,15 @@
           program = "${webServicePackageFor system}/bin/kiln-web-service";
           meta.description = "Run the authenticated source-bound single-tenant CI web service";
         };
-        kiln-website-exploration = {
-          type = "app";
-          program = "${websiteExplorationPackageFor system}/bin/kiln-website-exploration";
-          meta.description = "Explore the real console with isolated synthetic examples on IPv4 loopback";
-        };
         bombadil = {
           type = "app";
           program = "${bombadilPackageFor system}/bin/bombadil";
           meta.description = "Run the existing pinned Bombadil property-testing tool";
         };
-        kiln-web-exploration-bombadil = {
-          type = "app";
-          program = "${webExplorationBombadilPackageFor system}/bin/kiln-web-exploration-bombadil";
-          meta.description = "Run bounded read-only browser properties on real Kiln website examples";
-        };
         kiln-nix-cache = {
           type = "app";
           program = "${packageFor system}/bin/kiln-nix-cache";
           meta.description = "Render a bounded read-only Nix binary-cache projection";
-        };
-        kiln-dashboard-refresh = {
-          type = "app";
-          program = "${dashboardToolsPackageFor system}/bin/kiln-dashboard-refresh";
-          meta.description = "Collect bounded canonical CI histories and publish one dashboard report";
-        };
-        kiln-dashboard-publish = {
-          type = "app";
-          program = "${dashboardToolsPackageFor system}/bin/kiln-dashboard-publish";
-          meta.description = "Render and atomically deliver an explicitly configured dashboard catalog";
         };
         onix-worktree-gc = {
           type = "app";
@@ -1790,8 +1534,6 @@
           tests = package;
           boundaries = package;
           runtime-independence = package;
-          dashboard-index-assets = dashboardIndexPackageFor system;
-          herdr-viewer-assets = herdrViewerPackageFor system;
           # r[verify kiln.web.deploy.install.scenario.install] r[verify kiln.web.deploy.install.scenario.denied]
           # r[verify kiln.web.deploy.runtime.scenario.ready] r[verify kiln.web.deploy.runtime.scenario.denied]
           # r[impl kiln.web.deploy.evidence]
@@ -2159,7 +1901,6 @@
               cargoLock = ./Cargo.lock;
               packages = [
                 "kiln-types"
-                "kiln-ui-core"
               ];
               cargoExtraArgs = "--all-targets --ignore-rust-version --locked";
             }).overrideAttrs
@@ -2175,7 +1916,6 @@
                 "kiln-provider-api"
                 "kiln-impl-core"
                 "kiln-fleet-core"
-                "kiln-ui-core"
                 "kiln-adapter-linear"
                 "kiln-adapter-zulip"
                 "kiln-fleet"
@@ -2184,7 +1924,9 @@
               ];
               packageArgs = builtins.concatStringsSep " " (map (p: "-p ${p}") factoryPackages);
               cargoExtraArgs = "--all-targets --ignore-rust-version --locked";
-              octetCommand = "${octetInput.packages.${system}.cargo-octet}/bin/cargo-octet check ${packageArgs} -- ${cargoExtraArgs}";
+              octetCommand = "${
+                octetInput.packages.${system}.cargo-octet
+              }/bin/cargo-octet check ${packageArgs} -- ${cargoExtraArgs}";
               octetNeedle = builtins.unsafeDiscardStringContext octetCommand;
               verifyScript = pkgs.writeText "verify-factory-octet.py" ''
                 import json
@@ -2196,7 +1938,6 @@
                     "crates/kiln-provider-api/",
                     "crates/kiln-impl-core/",
                     "crates/kiln-fleet-core/",
-                    "crates/kiln-ui-core/",
                     "crates/kiln-adapter-linear/",
                     "crates/kiln-adapter-zulip/",
                     "crates/kiln-fleet/",
@@ -2258,7 +1999,9 @@
               '';
               gatedCommand = ''
                 report_json="$NIX_BUILD_TOP/factory-octet-report.json"
-                ${octetInput.packages.${system}.cargo-octet}/bin/cargo-octet check ${packageArgs} --output-format json -- ${cargoExtraArgs} > "$report_json"
+                ${
+                  octetInput.packages.${system}.cargo-octet
+                }/bin/cargo-octet check ${packageArgs} --output-format json -- ${cargoExtraArgs} > "$report_json"
                 ${pkgs.python3}/bin/python3 ${verifyScript} "$report_json"
               '';
             in
@@ -2436,16 +2179,6 @@
               config/observation-profile.ncl \
               config/fixtures/observation-positive.ncl \
               config/fixtures/negative-observation-*.ncl \
-              config/dashboard-profile.ncl \
-              config/dashboard-catalog.ncl \
-              config/dashboard-kiln.ncl \
-              config/dashboard-publication.ncl \
-              config/dashboard-refresh.ncl \
-              config/fixtures/dashboard-catalog-*.ncl \
-              config/fixtures/dashboard-publication-*.ncl \
-              config/fixtures/dashboard-positive.ncl \
-              config/fixtures/negative-dashboard-*.ncl \
-              config/fixtures/dashboard-refresh-positive.ncl \
               config/web-service.ncl \
               config/web-worker.ncl \
               config/web-cache.ncl \
@@ -2618,9 +2351,6 @@
             nickel export config/observation-profile.ncl >/dev/null
             nickel export --format json config/observation-profile.ncl > observation-profile.json
             cmp observation-profile.json fixtures/observation/profile-v1.json
-            nickel export config/dashboard-profile.ncl >/dev/null
-            nickel export --format json config/dashboard-profile.ncl > dashboard-profile.json
-            cmp dashboard-profile.json fixtures/dashboard/profile-v1.json
             nickel export config/http-observation-profile.ncl >/dev/null
             nickel export --format json config/http-observation-profile.ncl > http-observation-profile.json
             cmp http-observation-profile.json fixtures/http-observation/profile-v1.json
@@ -2696,14 +2426,6 @@
             nickel export config/fixtures/mantle-build-positive.ncl >/dev/null
             nickel export config/fixtures/nix-eval-jobs-positive.ncl >/dev/null
             nickel export config/fixtures/observation-positive.ncl >/dev/null
-            nickel export config/fixtures/dashboard-positive.ncl >/dev/null
-            nickel typecheck config/dashboard-catalog.ncl
-            nickel typecheck config/dashboard-publication.ncl
-            nickel typecheck config/dashboard-refresh.ncl
-            nickel export config/dashboard-kiln.ncl >/dev/null
-            nickel export config/fixtures/dashboard-catalog-positive.ncl >/dev/null
-            nickel export config/fixtures/dashboard-publication-positive.ncl >/dev/null
-            nickel export config/fixtures/dashboard-refresh-positive.ncl >/dev/null
             nickel export config/fixtures/http-observation-positive.ncl >/dev/null
             nickel export config/fixtures/iroh-observation-positive.ncl >/dev/null
             nickel export config/fixtures/nix-build-positive.ncl >/dev/null
@@ -2737,63 +2459,14 @@
             done
             touch "$out"
           '';
-          dashboard-publication =
-            pkgs.runCommand "kiln-dashboard-publication" { nativeBuildInputs = [ pkgs.python3 ]; }
-              ''
-                ${copySource}
-                export KILN_DASHBOARD_EXECUTABLE=${package}/bin/kiln-dashboard
-                python3 -m unittest discover -s scripts -p test_dashboard_publish.py
-                python3 -m unittest discover -s scripts -p test_dashboard_refresh.py
-                touch "$out"
-              '';
-          live-console-ui = pkgs.runCommand "kiln-live-console-ui" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
-            ${copySource}
-            node --test tests/live-console-ui.test.mjs tests/work-views.test.mjs tests/kiln-identity.test.mjs tests/console-inventory.test.mjs
-            touch "$out"
-          '';
-          # Property-based terminal rail for the operator dashboard. The
+          # Property-based terminal rail for the CLI. The
           # tool is separately executed and never linked into a Kiln package.
-          # r[impl kiln.observe.dashboard.property_rail.cohort]
-          # r[impl kiln.observe.dashboard.property_rail.cohort.scenario.pin]
           bombadil =
             pkgs.runCommand "kiln-bombadil" { nativeBuildInputs = [ (bombadilPackageFor system) ]; }
               ''
                 ${copySource}
                 export HOME="$PWD/home"
                 mkdir -p "$HOME" traces
-                cp checks/bombadil/journal-4-runs.json checks/bombadil/journal.json
-                bombadil terminal test \
-                  --specification checks/bombadil/kiln-dashboard.spec.ts \
-                  --rows 200 --columns 160 --time-limit 60s \
-                  --output-path "$PWD/traces/admitted-4-runs" --output-path-overwrite \
-                  -- ${packageFor system}/bin/kiln-dashboard \
-                  --journal checks/bombadil/journal.json \
-                  --profile fixtures/dashboard/profile-v1.json
-                cp checks/bombadil/journal-20-runs.json checks/bombadil/journal.json
-                bombadil terminal test \
-                  --specification checks/bombadil/kiln-dashboard.spec.ts \
-                  --rows 200 --columns 160 --time-limit 60s \
-                  --output-path "$PWD/traces/bounded-20-runs" --output-path-overwrite \
-                  -- ${packageFor system}/bin/kiln-dashboard \
-                  --journal checks/bombadil/journal.json \
-                  --profile fixtures/dashboard/profile-v1.json
-                cp checks/bombadil/journal-pilot.json checks/bombadil/journal.json
-                bombadil terminal test \
-                  --specification checks/bombadil/kiln-dashboard.spec.ts \
-                  --rows 200 --columns 160 --time-limit 60s \
-                  --output-path "$PWD/traces/admitted-pilot-journal" --output-path-overwrite \
-                  -- ${packageFor system}/bin/kiln-dashboard \
-                  --journal checks/bombadil/journal.json \
-                  --profile fixtures/dashboard/profile-v1.json
-                cp checks/bombadil/journal-tampered.json checks/bombadil/journal.json
-                bombadil terminal test \
-                  --specification checks/bombadil/kiln-dashboard-rejected.spec.ts \
-                  --rows 200 --columns 160 --time-limit 60s \
-                  --output-path "$PWD/traces/rejected-tampered" --output-path-overwrite \
-                  -- ${packageFor system}/bin/kiln-dashboard \
-                  --journal checks/bombadil/journal.json \
-                  --profile fixtures/dashboard/profile-v1.json
-                rm checks/bombadil/journal.json
                 bombadil terminal test \
                   --specification checks/bombadil/kiln-cli-demo.spec.ts \
                   --rows 200 --columns 160 --time-limit 60s \
@@ -3212,27 +2885,8 @@
           };
           # r[related kiln.toolchain.pin.scenario.shell]
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-          browserToolchain = pkgs.rust-bin.fromRustupToolchainFile ./web/dashboard-index/rust-toolchain.toml;
         in
         {
-          dashboard-index = pkgs.mkShell {
-            packages = [
-              browserToolchain
-              pkgs.python3
-              pkgs.wasm-bindgen-cli
-              pkgs.esbuild
-              pkgs.b3sum
-            ];
-          };
-          web-testing = pkgs.mkShell {
-            packages = [
-              pkgs.python3
-              pkgs.chromium
-              (bombadilPackageFor system)
-              (websiteExplorationPackageFor system)
-            ];
-            CHROME = "${pkgs.chromium}/bin/chromium";
-          };
           default =
             let
               kilnCairn = cairnPackageFor system;

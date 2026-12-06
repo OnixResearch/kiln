@@ -197,8 +197,7 @@ fn probe_factory_host(
         std::path::Path::is_dir,
     );
     let mantle_store_writable = mantle_store_exists
-        && std::fs::metadata(&mantle_store_prefix)
-            .is_ok_and(|meta| !meta.permissions().readonly());
+        && std::fs::metadata(&mantle_store_prefix).is_ok_and(|meta| !meta.permissions().readonly());
 
     let env_rust_cache_socket = read_non_empty_env_path("MANTLE_RUST_CACHE_SOCKET");
     let kiln_env_rust_cache_socket = read_non_empty_env_path("KILN_MANTLE_RUST_CACHE_SOCKET");
@@ -212,10 +211,8 @@ fn probe_factory_host(
         .unwrap_or_else(|| std::path::PathBuf::from(core::DEFAULT_MANTLE_CAS_PEERS_FILE));
     let cas_peers_json = std::fs::read_to_string(&cas_peers_path).ok();
     let local_hostname = read_local_hostname();
-    let cas_targets = core::resolve_local_cas_http_targets(
-        cas_peers_json.as_deref(),
-        local_hostname.as_deref(),
-    );
+    let cas_targets =
+        core::resolve_local_cas_http_targets(cas_peers_json.as_deref(), local_hostname.as_deref());
     let mantle_cas_http_health = Some(probe_cas_http_health_targets(
         &cas_targets,
         std::time::Duration::from_millis(core::MANTLE_CAS_PROBE_TIMEOUT_MS),

@@ -147,15 +147,14 @@ fn run_step<'a>(
             .upload_log_chunk(&target, chunk, &mut state.log_uploads)
     })?;
     if output.code != 0 {
-        state.last_failure_triage =
-            crate::jobrunner::slice_and_triage::record_step_failure_triage(
-                ctx.binding,
-                step,
-                output.code,
-                &stderr_excerpt,
-                ctx.slice_plan,
-                &kiln_core::failure_triage::RetryHistory::default(),
-            );
+        state.last_failure_triage = crate::jobrunner::slice_and_triage::record_step_failure_triage(
+            ctx.binding,
+            step,
+            output.code,
+            &stderr_excerpt,
+            ctx.slice_plan,
+            &kiln_core::failure_triage::RetryHistory::default(),
+        );
     }
     let measurement = clock.finish(crate::jobrunner::exec::io::StepSummary {
         step_index: u32::try_from(step_index).map_err(|_| "worker step index exceeds bound")?,

@@ -4,7 +4,6 @@ mod accessmod;
 pub mod access {
     pub use crate::accessmod::*;
 }
-pub(crate) mod assets;
 mod automod;
 pub mod automation {
     pub use crate::automod::*;
@@ -25,7 +24,6 @@ pub mod ci_projection {
     pub use crate::ciproj::*;
 }
 pub mod cobs;
-pub mod cockpit;
 pub mod code_review {
     pub use kiln_review_service::code_review::*;
 
@@ -130,12 +128,8 @@ mod treebundle;
 pub mod snapshot {
     pub use crate::treebundle::*;
 }
-pub mod sources;
-mod swarmview;
-pub mod swarm_view {
-    pub use crate::swarmview::*;
-}
 mod metricswire;
+pub mod sources;
 pub mod telemetry {
     pub use crate::metricswire::*;
 }

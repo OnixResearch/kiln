@@ -3,21 +3,21 @@ use std::collections::BTreeMap;
 use serde_json::json;
 
 use super::core::{
-    AiSubscriptionSummary, DeployReceiptSummary, DrmGpuReading, FleetPulseSnapshot,
-    HostPulseSummary, LatticeNodeStage, LatticeRunSummary, LocalHostTelemetry, PulseInputs,
-    RawReceiptInput, SlurmNodeRecord, SwarmNewsSummary, apply_lattice_run_show_details,
-    apply_lattice_run_show_summary, build_compute_capacity, build_pulse_snapshot, bytes_to_mib,
-    classify_lattice_node_phase, classify_local_model_cmdline, classify_local_model_process,
-    compute_active_stage, compute_config_synced, compute_offload_recommendation,
-    count_active_agents_by_host, expand_slurm_hostlist, extract_http_response_body,
-    format_epoch_ms_rfc3339_utc, is_safe_workflow_filename, is_vmm_process_name,
-    parse_active_agents, parse_and_sort_deploy_receipts, parse_lattice_run_json,
-    parse_lattice_run_show_nodes, parse_lattice_run_show_summary, parse_lattice_runs_list_output,
-    parse_sinfo_output, parse_swarm_news_json, parse_sysfs_u64, parse_underclass_monitor_json,
-    parse_workflow_ncl_node_titles, path_basename, sanitize_subscription_label,
-    sanitize_swarm_author, select_primary_drm_gpu, DEPLOY_RECEIPT_SCHEMA, FLEET_PULSE_SCHEMA,
-    MAX_ACTIVE_AGENTS, MAX_AI_SUBSCRIPTIONS, MAX_DEPLOY_RECEIPTS, MAX_LATTICE_RUNS,
-    MAX_PULSE_HOSTS, MAX_SWARM_NEWS, MAX_TOUCHED_SAMPLE, SHIP_RECEIPT_SCHEMA,
+    AiSubscriptionSummary, DEPLOY_RECEIPT_SCHEMA, DeployReceiptSummary, DrmGpuReading,
+    FLEET_PULSE_SCHEMA, FleetPulseSnapshot, HostPulseSummary, LatticeNodeStage, LatticeRunSummary,
+    LocalHostTelemetry, MAX_ACTIVE_AGENTS, MAX_AI_SUBSCRIPTIONS, MAX_DEPLOY_RECEIPTS,
+    MAX_LATTICE_RUNS, MAX_PULSE_HOSTS, MAX_SWARM_NEWS, MAX_TOUCHED_SAMPLE, PulseInputs,
+    RawReceiptInput, SHIP_RECEIPT_SCHEMA, SlurmNodeRecord, SwarmNewsSummary,
+    apply_lattice_run_show_details, apply_lattice_run_show_summary, build_compute_capacity,
+    build_pulse_snapshot, bytes_to_mib, classify_lattice_node_phase, classify_local_model_cmdline,
+    classify_local_model_process, compute_active_stage, compute_config_synced,
+    compute_offload_recommendation, count_active_agents_by_host, expand_slurm_hostlist,
+    extract_http_response_body, format_epoch_ms_rfc3339_utc, is_safe_workflow_filename,
+    is_vmm_process_name, parse_active_agents, parse_and_sort_deploy_receipts,
+    parse_lattice_run_json, parse_lattice_run_show_nodes, parse_lattice_run_show_summary,
+    parse_lattice_runs_list_output, parse_sinfo_output, parse_swarm_news_json, parse_sysfs_u64,
+    parse_underclass_monitor_json, parse_workflow_ncl_node_titles, path_basename,
+    sanitize_subscription_label, sanitize_swarm_author, select_primary_drm_gpu,
 };
 
 #[test]
@@ -392,7 +392,9 @@ fn deploy_and_ship_receipts_parse_sort_newest_first_and_skip_malformed() -> Resu
 
     let scanned = super::scan_deploy_receipt_dir(dir.path());
     assert_eq!(scanned.len(), 2);
-    let first_scanned = scanned.first().ok_or_else(|| "missing scanned[0]".to_owned())?;
+    let first_scanned = scanned
+        .first()
+        .ok_or_else(|| "missing scanned[0]".to_owned())?;
     assert_eq!(first_scanned.host, "aspen3");
     Ok(())
 }
@@ -526,8 +528,7 @@ fn sse_fleet_pulse_frame_encodes_and_roundtrips_cleanly() -> Result<(), String> 
         .strip_prefix("event: fleet_pulse\ndata: ")
         .and_then(|s| s.strip_suffix("\n\n"))
         .ok_or_else(|| "unexpected SSE frame format".to_owned())?;
-    let decoded: FleetPulseSnapshot =
-        serde_json::from_str(data_line).map_err(|e| e.to_string())?;
+    let decoded: FleetPulseSnapshot = serde_json::from_str(data_line).map_err(|e| e.to_string())?;
     assert_eq!(decoded, snap);
     assert_eq!(decoded.schema, FLEET_PULSE_SCHEMA);
     Ok(())
@@ -611,7 +612,9 @@ fn parse_lattice_runs_list_sorts_numerically_caps_and_rejects_malformed() -> Res
     assert_eq!(second.workflow, "kiln-coevolution-gate");
     assert_eq!(second.verdict, "FAIL");
 
-    let oldest = runs.last().ok_or_else(|| "missing runs.last()".to_owned())?;
+    let oldest = runs
+        .last()
+        .ok_or_else(|| "missing runs.last()".to_owned())?;
     assert_eq!(oldest.run_id, "110");
 
     // Verify numeric descending order (100 before 99 before 9) is preserved through build_pulse_snapshot.
@@ -630,9 +633,17 @@ fn parse_lattice_runs_list_sorts_numerically_caps_and_rejects_malformed() -> Res
         ai_subscriptions: Vec::new(),
         slurm_nodes: Vec::new(),
     });
-    let ids: Vec<&str> = snap.lattice_runs.iter().map(|r| r.run_id.as_str()).collect();
+    let ids: Vec<&str> = snap
+        .lattice_runs
+        .iter()
+        .map(|r| r.run_id.as_str())
+        .collect();
     assert_eq!(ids, vec!["100", "99", "9"]);
-    let verdicts: Vec<&str> = snap.lattice_runs.iter().map(|r| r.verdict.as_str()).collect();
+    let verdicts: Vec<&str> = snap
+        .lattice_runs
+        .iter()
+        .map(|r| r.verdict.as_str())
+        .collect();
     assert_eq!(verdicts, vec!["PASS", "FAIL", "RUNNING"]);
     Ok(())
 }
@@ -840,8 +851,8 @@ fn machine_targeted_claims_attribute_to_target_host_and_deduplicate() -> Result<
 }
 
 #[test]
-fn select_primary_drm_gpu_prefers_discrete_vram_and_tiebreaks_deterministically() -> Result<(), String>
-{
+fn select_primary_drm_gpu_prefers_discrete_vram_and_tiebreaks_deterministically()
+-> Result<(), String> {
     assert_eq!(select_primary_drm_gpu(&[]), None);
     assert_eq!(
         select_primary_drm_gpu(&[DrmGpuReading {
@@ -930,8 +941,11 @@ fn select_primary_drm_gpu_prefers_discrete_vram_and_tiebreaks_deterministically(
 
     let mib = 1024_u64 * 1024;
     std::fs::write(c0_dev.join("gpu_busy_percent"), "0\n").map_err(|e| e.to_string())?;
-    std::fs::write(c0_dev.join("mem_info_vram_used"), format!("{}\n", 104 * mib))
-        .map_err(|e| e.to_string())?;
+    std::fs::write(
+        c0_dev.join("mem_info_vram_used"),
+        format!("{}\n", 104 * mib),
+    )
+    .map_err(|e| e.to_string())?;
     std::fs::write(
         c0_dev.join("mem_info_vram_total"),
         format!("{}\n", 2048 * mib),
@@ -957,11 +971,8 @@ fn select_primary_drm_gpu_prefers_discrete_vram_and_tiebreaks_deterministically(
         format!("{}\n", 24_576 * mib),
     )
     .map_err(|e| e.to_string())?;
-    std::fs::write(
-        c1_dev.join("mem_info_gtt_used"),
-        format!("{}\n", 512 * mib),
-    )
-    .map_err(|e| e.to_string())?;
+    std::fs::write(c1_dev.join("mem_info_gtt_used"), format!("{}\n", 512 * mib))
+        .map_err(|e| e.to_string())?;
     std::fs::write(
         c1_dev.join("mem_info_gtt_total"),
         format!("{}\n", 32_768 * mib),
@@ -1124,10 +1135,14 @@ owner unscoped
 
     // 3. Running workflow without numeric finished_epoch_ms.
     let show_running = "lifecycle terminal=false started_epoch_ms=100 finished_epoch_ms=none nodes=4 failures=0 cache_hits=0\n";
-    assert_eq!(parse_lattice_run_show_summary(show_running), Some((4, 4, None)));
+    assert_eq!(
+        parse_lattice_run_show_summary(show_running),
+        Some((4, 4, None))
+    );
 
     // 4. Failures > nodes saturates nodes_passed to 0.
-    let show_saturating = "lifecycle terminal=true finished_epoch_ms=999 nodes=3 failures=9 cache_hits=0\n";
+    let show_saturating =
+        "lifecycle terminal=true finished_epoch_ms=999 nodes=3 failures=9 cache_hits=0\n";
     assert_eq!(
         parse_lattice_run_show_summary(show_saturating),
         Some((0, 3, Some(999)))
@@ -1135,9 +1150,18 @@ owner unscoped
 
     // 5. Negative / malformed cases return None.
     assert_eq!(parse_lattice_run_show_summary(""), None);
-    assert_eq!(parse_lattice_run_show_summary("run 121 valid=true\nowner unscoped\n"), None);
-    assert_eq!(parse_lattice_run_show_summary("lifecycle terminal=true nodes=10\n"), None);
-    assert_eq!(parse_lattice_run_show_summary("lifecycle terminal=true failures=0\n"), None);
+    assert_eq!(
+        parse_lattice_run_show_summary("run 121 valid=true\nowner unscoped\n"),
+        None
+    );
+    assert_eq!(
+        parse_lattice_run_show_summary("lifecycle terminal=true nodes=10\n"),
+        None
+    );
+    assert_eq!(
+        parse_lattice_run_show_summary("lifecycle terminal=true failures=0\n"),
+        None
+    );
     assert_eq!(
         parse_lattice_run_show_summary("lifecycle terminal=true nodes=abc failures=0\n"),
         None
@@ -1148,9 +1172,8 @@ owner unscoped
     );
 
     // 6. End-to-end enrichment via apply_lattice_run_show_summary populates nodes + RFC 3339 finished_at.
-    let mut runs = parse_lattice_runs_list_output(
-        "run 121 | kiln-coevolution-gate | succeeded | attrs={}\n",
-    );
+    let mut runs =
+        parse_lattice_runs_list_output("run 121 | kiln-coevolution-gate | succeeded | attrs={}\n");
     let run = runs
         .first_mut()
         .ok_or_else(|| "expected parsed run 121".to_owned())?;
@@ -1222,8 +1245,8 @@ fn sanitize_subscription_label_redacts_oc_sk_prefixes_and_edge_cases() {
 }
 
 #[test]
-fn underclass_monitor_parser_and_unix_socket_reader_handle_all_account_types()
--> Result<(), String> {
+fn underclass_monitor_parser_and_unix_socket_reader_handle_all_account_types() -> Result<(), String>
+{
     let now_ms = 1_796_528_238_199_u64;
     let payload = json!({
         "now_ms": now_ms,
@@ -1359,7 +1382,9 @@ fn underclass_monitor_parser_and_unix_socket_reader_handle_all_account_types()
     // Past 5h reset (1_796_500_000_000 < now_ms) must be excluded; earliest future is 7d.
     assert_eq!(oc_lim.next_reset_ms, Some(1_796_601_600_000));
 
-    let codex_lim = parsed.get(4).ok_or_else(|| "missing codex_lim".to_owned())?;
+    let codex_lim = parsed
+        .get(4)
+        .ok_or_else(|| "missing codex_lim".to_owned())?;
     assert_eq!(codex_lim.status, "limited");
     assert_eq!(codex_lim.seven_day_remaining_pct, Some(0));
 
@@ -1389,8 +1414,7 @@ fn underclass_monitor_parser_and_unix_socket_reader_handle_all_account_types()
 
     // Live Unix-socket shell round-trip with a mock listener.
     let sock_path = dir.path().join("monitor.sock");
-    let listener =
-        std::os::unix::net::UnixListener::bind(&sock_path).map_err(|e| e.to_string())?;
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).map_err(|e| e.to_string())?;
     let response_body = bytes.clone();
     let server = std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
@@ -1598,7 +1622,10 @@ worker-down|batch*|0/0/16/16|32768|gpu:1|drain
     assert!(!c_down.training_ready);
 
     // 3. Local model process & procfs scan tests (positive + negative).
-    assert_eq!(classify_local_model_process("llama-server\n"), Some("llama-server"));
+    assert_eq!(
+        classify_local_model_process("llama-server\n"),
+        Some("llama-server")
+    );
     assert_eq!(classify_local_model_process("llamacpp"), Some("llamacpp"));
     assert_eq!(classify_local_model_process("ollama"), Some("ollama"));
     assert_eq!(classify_local_model_process("vllm"), Some("vllm"));
@@ -1607,17 +1634,18 @@ worker-down|batch*|0/0/16/16|32768|gpu:1|drain
         classify_local_model_cmdline(b"python3\0-m\0vllm.entrypoints.openai.api_server\0"),
         Some("vllm")
     );
-    assert_eq!(
-        classify_local_model_cmdline(b"python3\0script.py\0"),
-        None
-    );
+    assert_eq!(classify_local_model_cmdline(b"python3\0script.py\0"), None);
 
     let fake_proc = tempfile::tempdir().map_err(|e| e.to_string())?;
     for (pid, comm, cmdline) in [
         ("101", "cloud-hypervisor\n", None),
         ("102", "llama-server\n", None),
         ("103", "ollama\n", None),
-        ("104", "python3\n", Some(&b"python3\0-m\0vllm.entrypoints.api_server\0"[..])),
+        (
+            "104",
+            "python3\n",
+            Some(&b"python3\0-m\0vllm.entrypoints.api_server\0"[..]),
+        ),
         ("105", "rustc\n", None),
     ] {
         let pdir = fake_proc.path().join(pid);
@@ -1635,7 +1663,12 @@ worker-down|batch*|0/0/16/16|32768|gpu:1|drain
 
 #[test]
 fn offload_recommendation_handles_ok_advisory_urgent_and_no_idle_target() {
-    let make_host = |host: &str, ready: bool, draining: bool, cpu: Option<u8>, mem: Option<u8>, agents: usize| {
+    let make_host = |host: &str,
+                     ready: bool,
+                     draining: bool,
+                     cpu: Option<u8>,
+                     mem: Option<u8>,
+                     agents: usize| {
         HostPulseSummary {
             host: host.to_owned(),
             health: "available".to_owned(),
@@ -1754,12 +1787,30 @@ fn lattice_run_node_stages_workflow_title_parsing_and_active_stage() -> Result<(
     );
 
     // 3. Phase classification across all 7 categories.
-    assert_eq!(classify_lattice_node_phase("Affected-Slice & Workspace Check"), "plan");
-    assert_eq!(classify_lattice_node_phase("Mantle Unit Build & Cache-Hit Check"), "build");
-    assert_eq!(classify_lattice_node_phase("Dual-Host Reproducibility & Verification"), "test");
-    assert_eq!(classify_lattice_node_phase("visual-audit-10-pages"), "review");
-    assert_eq!(classify_lattice_node_phase("Gate Hot-Ship Verdict"), "patch_gate");
-    assert_eq!(classify_lattice_node_phase("patch_gate check"), "patch_gate");
+    assert_eq!(
+        classify_lattice_node_phase("Affected-Slice & Workspace Check"),
+        "plan"
+    );
+    assert_eq!(
+        classify_lattice_node_phase("Mantle Unit Build & Cache-Hit Check"),
+        "build"
+    );
+    assert_eq!(
+        classify_lattice_node_phase("Dual-Host Reproducibility & Verification"),
+        "test"
+    );
+    assert_eq!(
+        classify_lattice_node_phase("visual-audit-10-pages"),
+        "review"
+    );
+    assert_eq!(
+        classify_lattice_node_phase("Gate Hot-Ship Verdict"),
+        "patch_gate"
+    );
+    assert_eq!(
+        classify_lattice_node_phase("patch_gate check"),
+        "patch_gate"
+    );
     assert_eq!(classify_lattice_node_phase("hot-ship-services"), "deploy");
     assert_eq!(classify_lattice_node_phase("node-7"), "other");
 
@@ -1771,8 +1822,11 @@ node 0 status=completed cached=true outputs=10 error_present=false
 node 1 status=running cached=false outputs=0 error_present=false
 node 2 status=pending cached=false outputs=0 error_present=false
 ";
-    let mut runs = parse_lattice_runs_list_output("run 200 | kiln-ship-mantle | running | attrs={}\n");
-    let run = runs.first_mut().ok_or_else(|| "missing run 200".to_owned())?;
+    let mut runs =
+        parse_lattice_runs_list_output("run 200 | kiln-ship-mantle | running | attrs={}\n");
+    let run = runs
+        .first_mut()
+        .ok_or_else(|| "missing run 200".to_owned())?;
     apply_lattice_run_show_details(run, show_running, &titles);
     assert_eq!(run.nodes.len(), 3);
     assert_eq!(run.active_stage, "building");
@@ -1805,10 +1859,7 @@ node 1 status=completed cached=true
         fallback_nodes.first().map(|n| n.id.as_str()),
         Some("node-0")
     );
-    assert_eq!(
-        fallback_nodes.get(1).map(|n| n.id.as_str()),
-        Some("node-1")
-    );
+    assert_eq!(fallback_nodes.get(1).map(|n| n.id.as_str()), Some("node-1"));
     assert_eq!(compute_active_stage(&fallback_nodes), "complete");
 
     // 7. Pending / empty nodes -> "pending".
@@ -1876,17 +1927,16 @@ node 1 status=completed cached=true
             "duration_ms": 1000
         }]
     });
-    let decoded: FleetPulseSnapshot =
-        serde_json::from_value(legacy).map_err(|e| e.to_string())?;
+    let decoded: FleetPulseSnapshot = serde_json::from_value(legacy).map_err(|e| e.to_string())?;
     assert!(decoded.ai_subscriptions.is_empty());
     assert!(decoded.compute_capacity.is_empty());
     assert_eq!(decoded.offload_recommendation, None);
+    assert_eq!(decoded.hosts.first().and_then(|h| h.gtt_total_mib), None);
     assert_eq!(
-        decoded.hosts.first().and_then(|h| h.gtt_total_mib),
-        None
-    );
-    assert_eq!(
-        decoded.lattice_runs.first().map(|r| r.active_stage.as_str()),
+        decoded
+            .lattice_runs
+            .first()
+            .map(|r| r.active_stage.as_str()),
         Some("")
     );
     assert!(

@@ -69,7 +69,6 @@ fn live_workspace_no_deps_dag_satisfies_architecture_boundaries() -> Result<(), 
         "kiln-review-core",
         "kiln-impl-core",
         "kiln-fleet-core",
-        "kiln-ui-core",
     ] {
         if !edges.contains_key(required) {
             return Err(format!(
@@ -98,7 +97,6 @@ fn live_workspace_resolved_dag_has_no_forbidden_providers_or_async_runtime() -> 
         "kiln-review-core",
         "kiln-impl-core",
         "kiln-fleet-core",
-        "kiln-ui-core",
     ] {
         if !edges.contains_key(required) {
             return Err(format!(
@@ -137,7 +135,6 @@ fn valid_split_domain_dag_passes_boundary_rules() -> Result<(), String> {
                 "kiln-fleet-core",
             ],
         ),
-        ("kiln-ui-core", &["kiln-types", "serde"]),
         ("kiln-adapter-github", &["onix-kiln-core", "reqwest"]),
         ("kiln-fleet", &["onix-kiln-core", "rusqlite", "tokio"]),
     ]);
@@ -215,8 +212,8 @@ fn rejects_synthetic_forbidden_provider_edges() -> Result<(), String> {
     );
 
     let transitive = edge_map(&[
-        ("kiln-ui-core", &["ui-helper"]),
-        ("ui-helper", &["rusqlite@0.40.2#1"]),
+        ("kiln-observe-core", &["obs-helper"]),
+        ("obs-helper", &["rusqlite@0.40.2#1"]),
         ("kiln-types", &["git2", "reqwest", "ureq"]),
     ]);
     let Err(violations) = validate_workspace_dag(&transitive, &rules) else {
@@ -227,7 +224,7 @@ fn rejects_synthetic_forbidden_provider_edges() -> Result<(), String> {
     assert!(violations.iter().any(|v| matches!(
         v,
         DagViolation::ForbiddenProviderEdge { source_crate, target_crate, .. }
-            if source_crate == "kiln-ui-core" && target_crate == "rusqlite"
+            if source_crate == "kiln-observe-core" && target_crate == "rusqlite"
     )));
     for forbidden in ["git2", "reqwest", "ureq"] {
         assert!(

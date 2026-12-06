@@ -197,10 +197,7 @@ fn execute_local_stage_ship(args: &core::ShipArgs, plan: &core::ShipPlan) -> cor
         core::ExecutedStep {
             step: core::ShipStep::AtomicSwap,
             status: core::ShipStepStatus::Staged,
-            detail: format!(
-                "atomic swap prepared for {} on {}",
-                plan.service, plan.host
-            ),
+            detail: format!("atomic swap prepared for {} on {}", plan.service, plan.host),
         }
     });
 
@@ -525,7 +522,10 @@ fn execute_remote_ssh_ship(
             steps.push(core::ExecutedStep {
                 step: core::ShipStep::AtomicSwap,
                 status: core::ShipStepStatus::Passed,
-                detail: format!("remote atomic swap succeeded on {ssh_target}: {}", stdout.trim()),
+                detail: format!(
+                    "remote atomic swap succeeded on {ssh_target}: {}",
+                    stdout.trim()
+                ),
             });
             steps.push(match &plan.slo_url {
                 Some(url) => core::ExecutedStep {
@@ -780,17 +780,22 @@ fn read_existing_symlink(active_link: &Path) -> Result<Option<PathBuf>, String> 
 }
 
 fn temp_symlink_path(active_link: &Path, phase: &str) -> Result<PathBuf, String> {
-    let parent = active_link
-        .parent()
-        .ok_or_else(|| format!("active link has no parent directory: {}", active_link.display()))?;
+    let parent = active_link.parent().ok_or_else(|| {
+        format!(
+            "active link has no parent directory: {}",
+            active_link.display()
+        )
+    })?;
     let file_name = active_link
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("active link has invalid filename: {}", active_link.display()))?;
-    Ok(parent.join(format!(
-        ".{file_name}.kiln-{phase}-{}",
-        std::process::id()
-    )))
+        .ok_or_else(|| {
+            format!(
+                "active link has invalid filename: {}",
+                active_link.display()
+            )
+        })?;
+    Ok(parent.join(format!(".{file_name}.kiln-{phase}-{}", std::process::id())))
 }
 
 fn atomic_replace_symlink(target: &Path, active_link: &Path, phase: &str) -> Result<(), String> {
@@ -932,9 +937,7 @@ fn verify_local_digest(store_path: &str, expected_hex: &str) -> core::ExecutedSt
         Ok(_) => core::ExecutedStep {
             step: core::ShipStep::VerifyDigest,
             status: core::ShipStepStatus::Failed,
-            detail: format!(
-                "store path is neither a regular file nor a directory: {store_path}"
-            ),
+            detail: format!("store path is neither a regular file nor a directory: {store_path}"),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => core::ExecutedStep {
             step: core::ShipStep::VerifyDigest,
@@ -1057,8 +1060,8 @@ fn hash_dir_blake3(root: &Path) -> Result<String, String> {
                         return Err("short read buffer bounds mismatch".to_owned());
                     };
                     hasher.update(chunk);
-                    total_read = total_read
-                        .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+                    total_read =
+                        total_read.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
                 }
                 if total_read != expected_len {
                     return Err(format!(
@@ -1210,8 +1213,7 @@ mod tests {
 
     const VALID_STORE_PATH: &str =
         "/mantle/store/0123456789abcdef0123456789abcdef-kiln-web-service-0.1.0";
-    const VALID_BLAKE3: &str =
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const VALID_BLAKE3: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn args(items: &[&str]) -> impl Iterator<Item = String> {
         items
@@ -1252,8 +1254,7 @@ mod tests {
         ]));
         assert_eq!(dry_json.exit_code, EXIT_OK);
         assert!(dry_json.stderr.is_none());
-        let plan: core::ShipPlan =
-            serde_json::from_str(dry_json.stdout.as_deref().unwrap_or(""))?;
+        let plan: core::ShipPlan = serde_json::from_str(dry_json.stdout.as_deref().unwrap_or(""))?;
         assert_eq!(plan.schema, core::SHIP_PLAN_SCHEMA);
         assert!(plan.dry_run);
         assert!(plan.verify_digest());
@@ -1805,9 +1806,7 @@ mod tests {
         let happy_outcome = execute_ship_with_ports(
             &ship_args,
             Some(&root),
-            |_| {
-                Ok(())
-            },
+            |_| Ok(()),
             |unit| {
                 let target = std::fs::read_link(&active_for_restart)
                     .map_err(|err| format!("read_link failed: {err}"))?;
@@ -1854,7 +1853,9 @@ mod tests {
         assert!(receipt.steps.iter().any(|step| {
             step.step == core::ShipStep::RollbackOnFailure
                 && step.status == core::ShipStepStatus::Passed
-                && step.detail.contains("restarted unit kiln-web-service.service")
+                && step
+                    .detail
+                    .contains("restarted unit kiln-web-service.service")
         }));
 
         let _ = std::fs::remove_dir_all(&root);

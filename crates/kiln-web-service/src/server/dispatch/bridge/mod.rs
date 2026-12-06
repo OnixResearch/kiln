@@ -1,13 +1,3 @@
-mod views;
-
-pub(crate) fn swarm_html_response(
-    request: &crate::server::wire::framing::Request,
-    context: &crate::server::boot::runtime::Context<'_>,
-    principal: Option<&crate::access::Principal>,
-) -> crate::engine::ApiResponse {
-    views::swarm_html_response(request, context, principal)
-}
-
 pub(crate) fn fleet_response(
     request: &crate::server::wire::framing::Request,
     context: &crate::server::boot::runtime::Context<'_>,

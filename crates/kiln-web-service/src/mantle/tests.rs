@@ -104,12 +104,18 @@ fn status_snapshot_matches_shared_json_contract() {
                 "bounded-exec".to_owned(),
                 "cap-root".to_owned(),
             ],
-            host_system_path: Some("/nix/store/00000000000000000000000000000000-nixos-system-britton-desktop".to_owned()),
+            host_system_path: Some(
+                "/nix/store/00000000000000000000000000000000-nixos-system-britton-desktop"
+                    .to_owned(),
+            ),
         },
         &metrics,
     );
     let value = serde_json::to_value(&status).unwrap_or_else(|_| unreachable!());
-    assert_eq!(value.get("schema"), Some(&serde_json::json!(MANTLE_STATUS_SCHEMA)));
+    assert_eq!(
+        value.get("schema"),
+        Some(&serde_json::json!(MANTLE_STATUS_SCHEMA))
+    );
     assert_eq!(value.get("available"), Some(&serde_json::json!(true)));
     assert_eq!(value.get("doctor_ok"), Some(&serde_json::json!(true)));
     assert_eq!(
@@ -159,7 +165,11 @@ fn status_snapshot_matches_shared_json_contract() {
     );
     assert_eq!(value.get("cache_hits"), Some(&serde_json::json!(0)));
     assert_eq!(value.get("cache_misses"), Some(&serde_json::json!(0)));
-    assert!(value.get("last_build").is_some_and(serde_json::Value::is_null));
+    assert!(
+        value
+            .get("last_build")
+            .is_some_and(serde_json::Value::is_null)
+    );
 
     // Roundtrip back into MantleStatus
     let decoded: MantleStatus = serde_json::from_value(value).unwrap_or_else(|_| unreachable!());
@@ -194,7 +204,10 @@ fn builders_and_projects_parsers_handle_v1_schema_and_reject_malformed() {
     assert_eq!(projects, vec!["kiln".to_owned(), "bounded-exec".to_owned()]);
 
     // Negative cases: malformed JSON, wrong schema, empty host/name, over-bound
-    assert_eq!(parse_builders_json(b"{not json"), Err("mantle_builders_malformed"));
+    assert_eq!(
+        parse_builders_json(b"{not json"),
+        Err("mantle_builders_malformed")
+    );
     assert_eq!(
         parse_builders_json(br#"{"schema":"wrong.v1","builders":[]}"#),
         Err("mantle_builders_schema_mismatch")
@@ -206,15 +219,17 @@ fn builders_and_projects_parsers_handle_v1_schema_and_reject_malformed() {
     let too_many_builders: Vec<_> = (0..=MAX_BUILDERS)
         .map(|i| serde_json::json!({"host": format!("h{i}"), "address": "10.0.0.1", "role": "b"}))
         .collect();
-    let too_many_bytes =
-        serde_json::to_vec(&serde_json::json!({"builders": too_many_builders}))
-            .unwrap_or_else(|_| unreachable!());
+    let too_many_bytes = serde_json::to_vec(&serde_json::json!({"builders": too_many_builders}))
+        .unwrap_or_else(|_| unreachable!());
     assert_eq!(
         parse_builders_json(&too_many_bytes),
         Err("mantle_builders_limit_exceeded")
     );
 
-    assert_eq!(parse_projects_json(b"invalid"), Err("mantle_projects_malformed"));
+    assert_eq!(
+        parse_projects_json(b"invalid"),
+        Err("mantle_projects_malformed")
+    );
     assert_eq!(
         parse_projects_json(br#"{"schema":"wrong.v1","projects":[]}"#),
         Err("mantle_projects_schema_mismatch")
@@ -244,7 +259,10 @@ fn doctor_ttl_cache_and_parser_work_deterministically() {
     let mut state = MantleMetricsState::default();
     assert_eq!(state.cached_doctor_ok(1_000, DOCTOR_CACHE_TTL_MS), None);
     state.update_doctor_cache(true, 1_000);
-    assert_eq!(state.cached_doctor_ok(1_000, DOCTOR_CACHE_TTL_MS), Some(true));
+    assert_eq!(
+        state.cached_doctor_ok(1_000, DOCTOR_CACHE_TTL_MS),
+        Some(true)
+    );
     assert_eq!(
         state.cached_doctor_ok(30_999, DOCTOR_CACHE_TTL_MS),
         Some(true)
@@ -271,7 +289,11 @@ fn canary_observation_updates_hits_misses_and_last_build() {
     assert_eq!(last.nar_size, Some(136));
     assert_eq!(last.observed_at_ms, 1_700_000_001_000);
 
-    let hit_obs = sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::Local, false);
+    let hit_obs = sample_observation(
+        BuildEvaluationOutcome::Success,
+        BuildCacheKind::Local,
+        false,
+    );
     state.record_observation("config/mantle-canary.ncl", &hit_obs, 1_700_000_002_000);
     assert_eq!(state.cache_misses, 1);
     assert_eq!(state.cache_hits, 1);
@@ -309,7 +331,10 @@ fn http_handlers_enforce_role_and_method_boundaries() {
         headers: BTreeMap::new(),
         body: Vec::new(),
     };
-    assert_eq!(status_response(&get_status, &service, None, &worker).status, 403);
+    assert_eq!(
+        status_response(&get_status, &service, None, &worker).status,
+        403
+    );
     let viewer_res = status_response(&get_status, &service, None, &viewer);
     assert_eq!(viewer_res.status, 200);
     let parsed: MantleStatus =
@@ -333,8 +358,14 @@ fn http_handlers_enforce_role_and_method_boundaries() {
         headers: BTreeMap::new(),
         body: Vec::new(),
     };
-    assert_eq!(canary_response(&post_canary, &service, None, &viewer).status, 403);
-    assert_eq!(canary_response(&post_canary, &service, None, &worker).status, 403);
+    assert_eq!(
+        canary_response(&post_canary, &service, None, &viewer).status,
+        403
+    );
+    assert_eq!(
+        canary_response(&post_canary, &service, None, &worker).status,
+        403
+    );
 
     let get_canary = crate::server::wire::framing::Request {
         method: "GET".to_owned(),
@@ -395,7 +426,7 @@ fn http_handlers_enforce_role_and_method_boundaries() {
     assert_eq!(diff_response(&get_diff, &service, &worker).status, 403);
     let diff_res = diff_response(&get_diff, &service, &viewer);
     assert_eq!(diff_res.status, 200);
-    let diff_parsed: kiln_ui_core::mantle_snapshot::MantleCacheDiffSummary =
+    let diff_parsed: super::snapshot::MantleCacheDiffSummary =
         serde_json::from_slice(&diff_res.body).unwrap_or_else(|_| unreachable!());
     assert!(diff_parsed.changed_inputs.is_empty());
     assert!(diff_parsed.summary.contains("No cache-miss diff"));
@@ -429,7 +460,7 @@ fn recent_builds_ring_diff_reproducibility_and_project_validation() {
     assert!(select_allowlisted_project(&configs, "unknown").is_none());
 
     let mut state = MantleMetricsState::default();
-    for idx in 0..(kiln_ui_core::mantle_snapshot::MAX_RECENT_BUILDS + 4) {
+    for idx in 0..(super::snapshot::MAX_RECENT_BUILDS + 4) {
         let mut obs = sample_observation(
             BuildEvaluationOutcome::Success,
             if idx % 2 == 0 {
@@ -440,51 +471,65 @@ fn recent_builds_ring_diff_reproducibility_and_project_validation() {
             true,
         );
         obs.receipt_identity = Some(sample_content_id(u8::try_from(idx + 1).unwrap_or(1)));
-        state.record_observation(&format!("project:p{idx}"), &obs, 1_700_000_000_000 + idx as u64);
+        state.record_observation(
+            &format!("project:p{idx}"),
+            &obs,
+            1_700_000_000_000 + idx as u64,
+        );
     }
     assert_eq!(
         state.recent_builds.len(),
-        kiln_ui_core::mantle_snapshot::MAX_RECENT_BUILDS
+        super::snapshot::MAX_RECENT_BUILDS
     );
     assert_eq!(
         state.reproducibility,
-        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::SingleHost
+        super::snapshot::MantleReproducibilityState::SingleHost
     );
     assert!(state.provenance.is_some());
     let diff = state.latest_diff();
     assert!(!diff.previous_receipt.is_empty());
     assert!(!diff.current_receipt.is_empty());
     assert_ne!(diff.previous_receipt, diff.current_receipt);
-    assert!(diff.changed_inputs.iter().any(|r| r.contains("receipt_identity")));
+    assert!(
+        diff.changed_inputs
+            .iter()
+            .any(|r| r.contains("receipt_identity"))
+    );
 
     // Dual-host matched rebuild promotes reproducibility to VerifiedDualHost
-    let mut matched_obs = sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::Local, true);
-    matched_obs.rebuild.push(kiln_core::build::BuildRebuildObservation {
-        output: Alias::new("out").unwrap_or_else(|_| unreachable!()),
-        path: "/mantle/store/out".to_owned(),
-        check: kiln_core::build::RebuildCheck::Matched,
-        retained_path: None,
-        log_identity: sample_content_id(0x99),
-    });
+    let mut matched_obs =
+        sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::Local, true);
+    matched_obs
+        .rebuild
+        .push(kiln_core::build::BuildRebuildObservation {
+            output: Alias::new("out").unwrap_or_else(|_| unreachable!()),
+            path: "/mantle/store/out".to_owned(),
+            check: kiln_core::build::RebuildCheck::Matched,
+            retained_path: None,
+            log_identity: sample_content_id(0x99),
+        });
     state.record_observation("project:kiln", &matched_obs, 1_700_000_999_000);
     assert_eq!(
         state.reproducibility,
-        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::VerifiedDualHost
+        super::snapshot::MantleReproducibilityState::VerifiedDualHost
     );
 
     // Differing rebuild check flags Equivocation
-    let mut equiv_obs = sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::None, true);
-    equiv_obs.rebuild.push(kiln_core::build::BuildRebuildObservation {
-        output: Alias::new("out").unwrap_or_else(|_| unreachable!()),
-        path: "/mantle/store/out".to_owned(),
-        check: kiln_core::build::RebuildCheck::Differed,
-        retained_path: Some("/mantle/store/out.check".to_owned()),
-        log_identity: sample_content_id(0xaa),
-    });
+    let mut equiv_obs =
+        sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::None, true);
+    equiv_obs
+        .rebuild
+        .push(kiln_core::build::BuildRebuildObservation {
+            output: Alias::new("out").unwrap_or_else(|_| unreachable!()),
+            path: "/mantle/store/out".to_owned(),
+            check: kiln_core::build::RebuildCheck::Differed,
+            retained_path: Some("/mantle/store/out.check".to_owned()),
+            log_identity: sample_content_id(0xaa),
+        });
     state.record_observation("project:kiln", &equiv_obs, 1_700_001_000_000);
     assert_eq!(
         state.reproducibility,
-        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::Equivocation
+        super::snapshot::MantleReproducibilityState::Equivocation
     );
 }
 
@@ -507,7 +552,10 @@ fn cockpit_sse_frame_builder_emits_typed_json_frames() {
             }],
             cas_peer_health: Vec::new(),
             enrolled_projects: vec!["kiln".to_owned()],
-            host_system_path: Some("/nix/store/11111111111111111111111111111111-nixos-system-britton-desktop".to_owned()),
+            host_system_path: Some(
+                "/nix/store/11111111111111111111111111111111-nixos-system-britton-desktop"
+                    .to_owned(),
+            ),
         },
         &MantleMetricsState::default(),
     );
@@ -520,7 +568,10 @@ fn cockpit_sse_frame_builder_emits_typed_json_frames() {
     );
     let mantle_json: serde_json::Value =
         serde_json::from_str(&frames.mantle_status).unwrap_or_else(|_| unreachable!());
-    assert_eq!(mantle_json.get("schema"), Some(&serde_json::json!(MANTLE_STATUS_SCHEMA)));
+    assert_eq!(
+        mantle_json.get("schema"),
+        Some(&serde_json::json!(MANTLE_STATUS_SCHEMA))
+    );
     assert_eq!(
         mantle_json
             .get("provenance")
@@ -531,11 +582,17 @@ fn cockpit_sse_frame_builder_emits_typed_json_frames() {
     );
     let fleet_json: serde_json::Value =
         serde_json::from_str(&frames.fleet_summary).unwrap_or_else(|_| unreachable!());
-    assert_eq!(fleet_json.get("builders_online"), Some(&serde_json::json!(1)));
+    assert_eq!(
+        fleet_json.get("builders_online"),
+        Some(&serde_json::json!(1))
+    );
     assert_eq!(fleet_json.get("ci_version"), Some(&serde_json::json!(7)));
     let hb_json: serde_json::Value =
         serde_json::from_str(&frames.heartbeat).unwrap_or_else(|_| unreachable!());
-    assert_eq!(hb_json.get("mantle_healthy"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        hb_json.get("mantle_healthy"),
+        Some(&serde_json::json!(true))
+    );
 }
 
 #[test]
@@ -590,7 +647,10 @@ fn parse_cas_peers_json_validates_v1_schema_and_rejects_invalid_inputs() {
     );
 
     // Negative cases: malformed JSON, unknown field, wrong schema, empty capabilities, over-bound
-    assert_eq!(parse_cas_peers_json(b"{bad"), Err("mantle_cas_peers_malformed"));
+    assert_eq!(
+        parse_cas_peers_json(b"{bad"),
+        Err("mantle_cas_peers_malformed")
+    );
     assert_eq!(
         parse_cas_peers_json(
             br#"{"schema":"kiln.mantle-cas-peers.v1","transport":"tailscale-only","store_prefix":"/mantle/store","peers":[],"unexpected":true}"#
@@ -722,7 +782,12 @@ fn fleet_scheduler_places_on_healthy_builder_and_excludes_draining_or_offline() 
 
     // Empty pool returns EmptyPool
     assert_eq!(
-        plan_build_dispatch(sample_content_id(0x42), "x86_64-linux", BTreeSet::new(), &[]),
+        plan_build_dispatch(
+            sample_content_id(0x42),
+            "x86_64-linux",
+            BTreeSet::new(),
+            &[]
+        ),
         Err(PlacementError::EmptyPool)
     );
 }
@@ -730,7 +795,8 @@ fn fleet_scheduler_places_on_healthy_builder_and_excludes_draining_or_offline() 
 #[test]
 fn causal_diff_wire_emits_structured_reasons_for_consecutive_fingerprints() {
     let mut state = MantleMetricsState::default();
-    let mut first_obs = sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::None, true);
+    let mut first_obs =
+        sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::None, true);
     first_obs.inputs.push(BuildInputObservation {
         path: "/mantle/store/aaa-rustc".to_owned(),
         nar_sha256: "11".repeat(32),
@@ -748,7 +814,8 @@ fn causal_diff_wire_emits_structured_reasons_for_consecutive_fingerprints() {
         },
     );
 
-    let mut second_obs = sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::None, true);
+    let mut second_obs =
+        sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::None, true);
     second_obs.builder_identity = sample_content_id(0x77);
     second_obs.receipt_identity = Some(sample_content_id(0xbc));
     second_obs.inputs.push(BuildInputObservation {
@@ -799,19 +866,19 @@ fn causal_diff_wire_emits_structured_reasons_for_consecutive_fingerprints() {
 fn dual_host_reproducibility_proof_verifies_distinct_hosts_and_detects_equivocation() {
     assert_eq!(
         map_reproducibility_verdict(ReproducibilityVerdict::VerifiedBitForBit),
-        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::VerifiedDualHost
+        super::snapshot::MantleReproducibilityState::VerifiedDualHost
     );
     assert_eq!(
         map_reproducibility_verdict(ReproducibilityVerdict::EquivocationDetected),
-        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::Equivocation
+        super::snapshot::MantleReproducibilityState::Equivocation
     );
     assert_eq!(
         map_reproducibility_verdict(ReproducibilityVerdict::SameHostRejected),
-        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::SingleHost
+        super::snapshot::MantleReproducibilityState::SingleHost
     );
     assert_eq!(
         map_reproducibility_verdict(ReproducibilityVerdict::InvalidDigest),
-        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::None
+        super::snapshot::MantleReproducibilityState::None
     );
 
     let obs = sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::Local, true);
@@ -831,7 +898,7 @@ fn dual_host_reproducibility_proof_verifies_distinct_hosts_and_detects_equivocat
     );
     assert_eq!(
         state.reproducibility,
-        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::SingleHost
+        super::snapshot::MantleReproducibilityState::SingleHost
     );
     assert_eq!(
         state
@@ -855,7 +922,7 @@ fn dual_host_reproducibility_proof_verifies_distinct_hosts_and_detects_equivocat
     );
     assert_eq!(
         state.reproducibility,
-        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::SingleHost
+        super::snapshot::MantleReproducibilityState::SingleHost
     );
 
     // Distinct second host with identical digests -> VerifiedDualHost
@@ -872,7 +939,7 @@ fn dual_host_reproducibility_proof_verifies_distinct_hosts_and_detects_equivocat
     );
     assert_eq!(
         state.reproducibility,
-        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::VerifiedDualHost
+        super::snapshot::MantleReproducibilityState::VerifiedDualHost
     );
 
     // Distinct host with divergent output_blake3 -> Equivocation
@@ -885,7 +952,7 @@ fn dual_host_reproducibility_proof_verifies_distinct_hosts_and_detects_equivocat
     let current_build = state.last_build.as_ref().unwrap_or_else(|| unreachable!());
     assert_eq!(
         compute_reproducibility(None, current_build, &diverged_obs, &[att_a, att_b]),
-        kiln_ui_core::mantle_snapshot::MantleReproducibilityState::Equivocation
+        super::snapshot::MantleReproducibilityState::Equivocation
     );
 }
 
@@ -914,9 +981,15 @@ fn parse_cas_health_response_and_reconcile_peer_health() {
         ))
     );
     assert_eq!(parse_cas_http_endpoint("https://100.108.13.4:7780"), None);
-    assert_eq!(parse_cas_http_endpoint("http://user@100.108.13.4:7780"), None);
+    assert_eq!(
+        parse_cas_http_endpoint("http://user@100.108.13.4:7780"),
+        None
+    );
     assert_eq!(parse_cas_http_endpoint("http://100.108.13.4:0"), None);
-    assert_eq!(parse_cas_http_endpoint("http://100.108.13.4:7780/../x"), None);
+    assert_eq!(
+        parse_cas_http_endpoint("http://100.108.13.4:7780/../x"),
+        None
+    );
 
     // HTTP framing splitter
     let (status, body) = parse_http_status_and_body(
@@ -974,7 +1047,10 @@ fn parse_cas_health_response_and_reconcile_peer_health() {
     let malformed = parse_cas_health_response(&peer, Some(200), b"{bad json", None);
     assert!(malformed.reachable);
     assert!(!malformed.healthy);
-    assert_eq!(malformed.error.as_deref(), Some("cas_health_malformed_json"));
+    assert_eq!(
+        malformed.error.as_deref(),
+        Some("cas_health_malformed_json")
+    );
 
     let oversized = vec![b' '; MAX_CAS_HEALTH_RESPONSE_BYTES + 1];
     let too_large = parse_cas_health_response(&peer, Some(200), &oversized, None);

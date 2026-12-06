@@ -16,7 +16,9 @@ use kiln_adapter_mantle::{
     BoundedMantleRuntime, MantleAdapter, MantleAdapterLimits, MantleProfile, MantleRuntime,
     MantleRuntimeBinding,
 };
-use kiln_core::build::{BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome};
+use kiln_core::build::{
+    BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
+};
 use kiln_core::types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
@@ -376,7 +378,10 @@ fn domain_content_id(domain: &str, payload: &str) -> Result<ContentId, String> {
         .map_err(|error| format!("{error:?}"))
 }
 
-fn resolve_absolute_path(path: &Path, context: &crate::runtime::ProcessContext) -> Result<PathBuf, String> {
+fn resolve_absolute_path(
+    path: &Path,
+    context: &crate::runtime::ProcessContext,
+) -> Result<PathBuf, String> {
     if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
@@ -448,8 +453,11 @@ fn run_doctor(
         .map(|path| resolve_absolute_path(path, context))
         .transpose()?
         .or_else(|| context.find_executable_on_path("bwrap"));
-    let (store, state) =
-        resolve_store_and_state(options.store.as_deref(), options.state_dir.as_deref(), context);
+    let (store, state) = resolve_store_and_state(
+        options.store.as_deref(),
+        options.state_dir.as_deref(),
+        context,
+    );
     let store = resolve_absolute_path(&store, context)?;
     let state = resolve_absolute_path(&state, context)?;
 
@@ -546,8 +554,11 @@ fn run_build(
         .transpose()?
         .or_else(|| context.find_executable_on_path("bwrap"));
     let plan_path = resolve_absolute_path(&options.plan, context)?;
-    let (store, state) =
-        resolve_store_and_state(options.store.as_deref(), options.state_dir.as_deref(), context);
+    let (store, state) = resolve_store_and_state(
+        options.store.as_deref(),
+        options.state_dir.as_deref(),
+        context,
+    );
     let store_path = resolve_absolute_path(&store, context)?;
     let state_path = resolve_absolute_path(&state, context)?;
     let store_prefix = resolve_absolute_path(&options.store_prefix, context)?;
@@ -606,13 +617,9 @@ fn run_build(
         bwrap_executable: bwrap,
     };
     let profile_id = ProviderProfileId::new(PROFILE_ID).map_err(|error| format!("{error:?}"))?;
-    let profile = MantleProfile::operator_host(
-        profile_id.clone(),
-        DEFAULT_REVISION_LABEL,
-        binding,
-        limits,
-    )
-    .map_err(|error| format!("invalid mantle profile: {error:?}"))?;
+    let profile =
+        MantleProfile::operator_host(profile_id.clone(), DEFAULT_REVISION_LABEL, binding, limits)
+            .map_err(|error| format!("invalid mantle profile: {error:?}"))?;
 
     let required_products = options
         .products
@@ -621,7 +628,11 @@ fn run_build(
         .collect::<Result<Vec<_>, _>>()?;
     let idempotency_key = domain_content_id(
         IDEMPOTENCY_DOMAIN,
-        &format!("{}:{}", plan_identity.as_str(), executable_identity.as_str()),
+        &format!(
+            "{}:{}",
+            plan_identity.as_str(),
+            executable_identity.as_str()
+        ),
     )?;
     let effect_plan = BuildEffectPlan {
         effect_id: EffectId::new("kiln-mantle-cli-build").map_err(|error| format!("{error:?}"))?,
@@ -661,17 +672,11 @@ mod tests {
 
     fn test_context(store: Option<&str>, state: Option<&str>) -> crate::runtime::ProcessContext {
         crate::runtime::ProcessContext {
-            arg0: Some("kiln".to_owned()),
             current_exe: None,
             current_dir: Ok(PathBuf::from("/tmp")),
             path_var: None,
-            osc7577_token: None,
             mantle_store: store.map(PathBuf::from),
             mantle_state: state.map(PathBuf::from),
-            clock: crate::runtime::Clock {
-                now_instant: std::time::Instant::now,
-                now_system: std::time::SystemTime::now,
-            },
         }
     }
 

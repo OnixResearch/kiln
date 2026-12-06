@@ -5,6 +5,7 @@
 //! `MantleAdapter::new_operator_host` canary execution.
 
 pub mod core;
+pub mod snapshot;
 
 #[cfg(test)]
 mod tests;
@@ -77,7 +78,10 @@ impl MantleService {
     /// Observe current Mantle availability, TTL-cached doctor status, builders, projects,
     /// and in-process canary counters.
     #[must_use]
-    pub(crate) fn status_snapshot(&self, fleet: Option<&crate::fleet::Client>) -> core::MantleStatus {
+    pub(crate) fn status_snapshot(
+        &self,
+        fleet: Option<&crate::fleet::Client>,
+    ) -> core::MantleStatus {
         let cfg = HostMantleConfig::from_host_env();
         let now_mono = crate::host::mono_ms();
         let doctor_ok = match (&cfg.mantle_bin, self.cached_doctor_ok(now_mono)) {
@@ -224,7 +228,7 @@ impl MantleService {
 
     /// Returns the latest computed cache-miss diff between consecutive Mantle builds.
     #[must_use]
-    pub(crate) fn latest_diff(&self) -> kiln_ui_core::mantle_snapshot::MantleCacheDiffSummary {
+    pub(crate) fn latest_diff(&self) -> snapshot::MantleCacheDiffSummary {
         self.state
             .lock()
             .map(|guard| guard.latest_diff())
@@ -264,11 +268,7 @@ impl MantleService {
                 .collect();
         }
         let fleet_machines = fetch_fleet_machines_json(fleet);
-        core::reconcile_builder_liveness(
-            &mut builder_pool,
-            fleet_machines.as_ref(),
-            doctor_ok,
-        );
+        core::reconcile_builder_liveness(&mut builder_pool, fleet_machines.as_ref(), doctor_ok);
         let cas_peer_health = self.resolve_cas_peer_health(cas_peers.as_ref());
         core::reconcile_cas_peer_health(
             &mut builder_pool,
@@ -348,28 +348,13 @@ pub(crate) fn probe_cas_peer_health(
         );
     };
     let Ok(mut addrs) = (host.as_str(), port).to_socket_addrs() else {
-        return core::parse_cas_health_response(
-            peer,
-            None,
-            &[],
-            Some("cas_health_resolve_failed"),
-        );
+        return core::parse_cas_health_response(peer, None, &[], Some("cas_health_resolve_failed"));
     };
     let Some(addr) = addrs.next() else {
-        return core::parse_cas_health_response(
-            peer,
-            None,
-            &[],
-            Some("cas_health_resolve_empty"),
-        );
+        return core::parse_cas_health_response(peer, None, &[], Some("cas_health_resolve_empty"));
     };
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
-        return core::parse_cas_health_response(
-            peer,
-            None,
-            &[],
-            Some("cas_health_connect_failed"),
-        );
+        return core::parse_cas_health_response(peer, None, &[], Some("cas_health_connect_failed"));
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
@@ -405,7 +390,9 @@ pub(crate) fn probe_cas_peers_bounded(
     peers: &[core::MantleCasPeer],
     timeout: Duration,
 ) -> Vec<core::CasPeerHealth> {
-    let bounded = peers.get(..peers.len().min(core::MAX_CAS_PEERS)).unwrap_or(&[]);
+    let bounded = peers
+        .get(..peers.len().min(core::MAX_CAS_PEERS))
+        .unwrap_or(&[]);
     std::thread::scope(|scope| {
         let handles: Vec<_> = bounded
             .iter()
@@ -463,7 +450,10 @@ pub(crate) fn canary_response(
     principal: &crate::access::Principal,
 ) -> crate::engine::ApiResponse {
     if principal.role != crate::engine::Role::Operator {
-        return crate::server::wire::framing::error_response(403, "mantle_canary_operator_required");
+        return crate::server::wire::framing::error_response(
+            403,
+            "mantle_canary_operator_required",
+        );
     }
     if request.method != "POST" {
         return crate::server::wire::framing::error_response(405, "mantle_canary_post_only");
@@ -894,13 +884,16 @@ fn execute_canary_build(
     };
     let profile_id =
         ProviderProfileId::new(PROFILE_ID).map_err(|_| (500, "mantle_profile_id_invalid"))?;
-    let profile =
-        MantleProfile::operator_host(profile_id.clone(), REVISION_LABEL, binding, limits)
-            .map_err(|_| (503, "mantle_profile_invalid"))?;
+    let profile = MantleProfile::operator_host(profile_id.clone(), REVISION_LABEL, binding, limits)
+        .map_err(|_| (503, "mantle_profile_invalid"))?;
 
     let idempotency_key = domain_content_id(
         IDEMPOTENCY_DOMAIN,
-        &format!("{}:{}", plan_identity.as_str(), executable_identity.as_str()),
+        &format!(
+            "{}:{}",
+            plan_identity.as_str(),
+            executable_identity.as_str()
+        ),
     )?;
     let effect_plan = BuildEffectPlan {
         effect_id: EffectId::new("kiln-web-mantle-canary")
@@ -917,9 +910,7 @@ fn execute_canary_build(
         provider_profile: profile_id,
         platform: Alias::new(PLATFORM_LINUX_X86_64)
             .map_err(|_| (500, "mantle_platform_invalid"))?,
-        required_products: vec![
-            Alias::new("out").map_err(|_| (500, "mantle_product_invalid"))?,
-        ],
+        required_products: vec![Alias::new("out").map_err(|_| (500, "mantle_product_invalid"))?],
         constraints: None,
     };
 

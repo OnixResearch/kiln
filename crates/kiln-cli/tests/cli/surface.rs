@@ -1,11 +1,10 @@
-const COMMANDS: [&str; 11] = [
+const COMMANDS: [&str; 10] = [
     "init",
     "doctor",
     "check",
     "serve",
     "fleet",
     "ci",
-    "dashboard",
     "demo",
     "evidence",
     "host-qualify",
@@ -137,7 +136,7 @@ fn help_lists_related_binaries_for_newcomers() -> Result<(), String> {
     assert_eq!(usage.status.code(), Some(crate::harness::EXIT_SUCCESS));
     let stdout = crate::harness::utf8_text(&usage.stdout)?;
     for section in [
-        "Factory & Web Console:",
+        "Factory & Service API:",
         "Fleet & CI:",
         "Verification & Core:",
     ] {

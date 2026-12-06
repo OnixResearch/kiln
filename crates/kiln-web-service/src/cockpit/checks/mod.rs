@@ -1,2 +1,0 @@
-mod parta;
-mod partb;

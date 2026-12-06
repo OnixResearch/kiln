@@ -291,7 +291,6 @@ pub fn audit_reference_boundary(root: &Path) -> std::io::Result<Vec<BoundaryFind
         "crates/kiln-adapter-sqlite",
         "crates/kiln-adapter-celld",
         "crates/kiln-cli",
-        "crates/kiln-dashboard",
     ] {
         let selected = root.join(relative);
         visit(&selected, &mut |path| {
@@ -498,7 +497,6 @@ pub fn default_workspace_boundary_rules() -> BoundaryRules {
         pure_core_crates: vec![
             String::from("onix-kiln-core"),
             String::from("kiln-types"),
-            String::from("kiln-ui-core"),
             String::from("kiln-ci-core"),
             String::from("kiln-review-core"),
             String::from("kiln-impl-core"),
@@ -532,7 +530,6 @@ pub fn default_workspace_boundary_rules() -> BoundaryRules {
         sync_core_crates: vec![
             String::from("onix-kiln-core"),
             String::from("kiln-types"),
-            String::from("kiln-ui-core"),
             String::from("kiln-ci-core"),
             String::from("kiln-review-core"),
             String::from("kiln-impl-core"),
@@ -1407,24 +1404,6 @@ mod tests {
         assert!(findings.as_ref().is_ok_and(Vec::is_empty));
         let application_findings = audit_application_boundaries(&root);
         assert!(application_findings.as_ref().is_ok_and(Vec::is_empty));
-    }
-
-    // r[verify kiln.observe.dashboard.shell.scenario.read_only]
-    #[test]
-    fn dashboard_core_has_no_shell_runtime() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let findings = audit_shell_core_boundary(
-            &root,
-            "crates/kiln-dashboard",
-            &["main.rs", "shell.rs", "store.rs"],
-        );
-        assert!(findings.as_ref().is_ok_and(Vec::is_empty));
-        let rejected = audit_patterns(
-            Path::new("fixture.rs"),
-            "use std::fs::File;",
-            FORBIDDEN_SHELL_CORE_RUNTIME,
-        );
-        assert!(!rejected.is_empty());
     }
 
     // r[verify kiln.providers.port_ownership]

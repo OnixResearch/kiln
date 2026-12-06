@@ -350,9 +350,9 @@ pub struct PulseInputs<'a> {
 /// Assemble a canonical, bounded [`FleetPulseSnapshot`] from live fleet JSON and local telemetry.
 #[must_use]
 pub fn build_pulse_snapshot(inputs: PulseInputs<'_>) -> FleetPulseSnapshot {
-    let active_agents = inputs
-        .claims_json
-        .map_or_else(Vec::new, |val| parse_active_agents(val, inputs.observed_at_ms));
+    let active_agents = inputs.claims_json.map_or_else(Vec::new, |val| {
+        parse_active_agents(val, inputs.observed_at_ms)
+    });
     let mut deploy_receipts = inputs.deploy_receipts;
     sort_and_cap_deploy_receipts(&mut deploy_receipts);
 
@@ -444,7 +444,11 @@ pub fn parse_active_agents(
             agents.push(summary);
         }
     }
-    agents.sort_by(|a, b| b.fence.cmp(&a.fence).then_with(|| a.claim_id.cmp(&b.claim_id)));
+    agents.sort_by(|a, b| {
+        b.fence
+            .cmp(&a.fence)
+            .then_with(|| a.claim_id.cmp(&b.claim_id))
+    });
     if agents.len() > MAX_ACTIVE_AGENTS {
         agents.truncate(MAX_ACTIVE_AGENTS);
     }
@@ -457,9 +461,7 @@ fn is_claim_open(item: &serde_json::Value) -> bool {
         Some(serde_json::Value::String(state)) => state.eq_ignore_ascii_case("open"),
         Some(serde_json::Value::Object(map)) => map.contains_key("open"),
         Some(
-            serde_json::Value::Bool(_)
-            | serde_json::Value::Number(_)
-            | serde_json::Value::Array(_),
+            serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::Array(_),
         ) => false,
     }
 }
@@ -534,10 +536,7 @@ fn parse_one_claim(item: &serde_json::Value, observed_at_ms: u64) -> Option<Acti
                 .collect()
         });
     let touched_count = touched_list.len();
-    let touched_sample = touched_list
-        .into_iter()
-        .take(MAX_TOUCHED_SAMPLE)
-        .collect();
+    let touched_sample = touched_list.into_iter().take(MAX_TOUCHED_SAMPLE).collect();
 
     let purpose = item
         .get("purpose")
@@ -552,7 +551,9 @@ fn parse_one_claim(item: &serde_json::Value, observed_at_ms: u64) -> Option<Acti
     let expires_in_secs = item
         .get("expires_ms")
         .and_then(serde_json::Value::as_u64)
-        .map_or(0, |expires_ms| expires_ms.saturating_sub(observed_at_ms) / 1_000);
+        .map_or(0, |expires_ms| {
+            expires_ms.saturating_sub(observed_at_ms) / 1_000
+        });
     let renew_count = item
         .get("renew_count")
         .and_then(serde_json::Value::as_u64)
@@ -626,7 +627,10 @@ pub fn count_active_agents_by_host(
                     .or_default()
                     .insert(claim_id.to_owned());
             }
-            if let Some(extras) = item.get("extra_scopes").and_then(serde_json::Value::as_array) {
+            if let Some(extras) = item
+                .get("extra_scopes")
+                .and_then(serde_json::Value::as_array)
+            {
                 for extra in extras {
                     if let Some(target_machine) = extra
                         .pointer("/target/machine")
@@ -1171,9 +1175,7 @@ pub fn parse_lattice_run_json(bytes: &[u8], fallback_mtime_ms: u64) -> Option<La
                 .and_then(parse_rfc3339_ms)
         })
         .unwrap_or(fallback_mtime_ms);
-    let duration_ms = val
-        .get("duration_ms")
-        .and_then(serde_json::Value::as_u64);
+    let duration_ms = val.get("duration_ms").and_then(serde_json::Value::as_u64);
     let finished_at = val
         .get("finished_at")
         .and_then(serde_json::Value::as_str)
@@ -1351,10 +1353,7 @@ pub fn parse_workflow_ncl_node_titles(ncl_text: &str) -> BTreeMap<u32, String> {
 fn parse_ncl_node_header(header: &str) -> Option<(u32, String)> {
     let (_, after_id) = header.split_once("id")?;
     let after_id = after_id.trim_start().strip_prefix('=')?.trim_start();
-    let id_digits: String = after_id
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
+    let id_digits: String = after_id.chars().take_while(char::is_ascii_digit).collect();
     let node_id = id_digits.parse::<u32>().ok()?;
 
     let (_, after_label) = after_id.split_once("label")?;
@@ -1663,11 +1662,16 @@ pub fn sort_and_cap_lattice_runs(runs: &mut Vec<LatticeRunSummary>) {
     runs.sort_by(|a, b| {
         b.observed_at_ms
             .cmp(&a.observed_at_ms)
-            .then_with(|| match (parse_numeric_run_id(&b.run_id), parse_numeric_run_id(&a.run_id)) {
-                (Some(b_num), Some(a_num)) => b_num.cmp(&a_num),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => b.run_id.cmp(&a.run_id),
+            .then_with(|| {
+                match (
+                    parse_numeric_run_id(&b.run_id),
+                    parse_numeric_run_id(&a.run_id),
+                ) {
+                    (Some(b_num), Some(a_num)) => b_num.cmp(&a_num),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => b.run_id.cmp(&a.run_id),
+                }
             })
             .then_with(|| b.run_id.cmp(&a.run_id))
     });
@@ -1766,13 +1770,13 @@ pub fn select_primary_drm_gpu(candidates: &[DrmGpuReading]) -> Option<DrmGpuRead
 /// Extract the body of a raw HTTP/1.x 2xx response (used for Unix-socket `/monitor` responses).
 #[must_use]
 pub fn extract_http_response_body(raw: &[u8]) -> Option<&[u8]> {
-    let (header_bytes, body_bytes) = if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-    {
-        (raw.get(..pos)?, raw.get(pos.saturating_add(4)..)?)
-    } else {
-        let pos = raw.windows(2).position(|w| w == b"\n\n")?;
-        (raw.get(..pos)?, raw.get(pos.saturating_add(2)..)?)
-    };
+    let (header_bytes, body_bytes) =
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            (raw.get(..pos)?, raw.get(pos.saturating_add(4)..)?)
+        } else {
+            let pos = raw.windows(2).position(|w| w == b"\n\n")?;
+            (raw.get(..pos)?, raw.get(pos.saturating_add(2)..)?)
+        };
     let header_text = std::str::from_utf8(header_bytes).ok()?;
     let status_line = header_text.lines().next()?.trim();
     if !status_line.starts_with("HTTP/") {
@@ -1901,10 +1905,7 @@ pub fn parse_underclass_monitor_json(
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return Vec::new();
     };
-    let Some(accounts) = val
-        .get("accounts")
-        .and_then(serde_json::Value::as_array)
-    else {
+    let Some(accounts) = val.get("accounts").and_then(serde_json::Value::as_array) else {
         return Vec::new();
     };
     let reference_now_ms = if observed_at_ms > 0 {
@@ -1950,7 +1951,10 @@ fn parse_one_underclass_account(
     let plan = acc
         .get("plan")
         .and_then(serde_json::Value::as_str)
-        .or_else(|| acc.pointer("/observation/plan").and_then(serde_json::Value::as_str))
+        .or_else(|| {
+            acc.pointer("/observation/plan")
+                .and_then(serde_json::Value::as_str)
+        })
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
@@ -1990,7 +1994,10 @@ fn parse_one_underclass_account(
         .and_then(serde_json::Value::as_f64)
         .and_then(utilization_to_remaining_pct);
 
-    for window_ptr in ["/quota/rate_limit/primary_window", "/quota/rate_limit/secondary_window"] {
+    for window_ptr in [
+        "/quota/rate_limit/primary_window",
+        "/quota/rate_limit/secondary_window",
+    ] {
         if let Some(win) = acc.pointer(window_ptr) {
             let window_secs = win
                 .get("limit_window_seconds")
@@ -2024,11 +2031,17 @@ fn parse_one_underclass_account(
             .unwrap_or(false);
 
     let mut reset_candidates: Vec<u64> = Vec::new();
-    if let Some(obs_map) = acc.get("observation").and_then(serde_json::Value::as_object) {
+    if let Some(obs_map) = acc
+        .get("observation")
+        .and_then(serde_json::Value::as_object)
+    {
         for value in obs_map.values() {
             if let Some(win) = value.as_object() {
                 if win.get("limited").and_then(serde_json::Value::as_bool) == Some(true)
-                    || win.get("limit_reached").and_then(serde_json::Value::as_bool) == Some(true)
+                    || win
+                        .get("limit_reached")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
                 {
                     is_limited = true;
                 }
@@ -2139,15 +2152,17 @@ pub fn parse_sinfo_output(text: &str) -> Vec<SlurmNodeRecord> {
             if by_host.len() >= MAX_PULSE_HOSTS && !by_host.contains_key(&host) {
                 continue;
             }
-            let entry = by_host.entry(host.clone()).or_insert_with(|| SlurmNodeRecord {
-                host,
-                cpus_total,
-                cpus_idle,
-                mem_total_mib,
-                gres: gres.clone(),
-                state: state.clone(),
-                partitions: Vec::new(),
-            });
+            let entry = by_host
+                .entry(host.clone())
+                .or_insert_with(|| SlurmNodeRecord {
+                    host,
+                    cpus_total,
+                    cpus_idle,
+                    mem_total_mib,
+                    gres: gres.clone(),
+                    state: state.clone(),
+                    partitions: Vec::new(),
+                });
             entry.cpus_total = entry.cpus_total.max(cpus_total);
             if let Some(idle) = cpus_idle {
                 entry.cpus_idle = Some(entry.cpus_idle.map_or(idle, |prev| prev.min(idle)));
@@ -2249,7 +2264,8 @@ fn push_expanded_host_token(raw_token: &str, out: &mut Vec<String>) {
             continue;
         }
         if let Some((start_s, end_s)) = piece.split_once('-')
-            && let (Ok(start), Ok(end)) = (start_s.trim().parse::<u32>(), end_s.trim().parse::<u32>())
+            && let (Ok(start), Ok(end)) =
+                (start_s.trim().parse::<u32>(), end_s.trim().parse::<u32>())
             && start <= end
         {
             let width = if start_s.trim().starts_with('0') {
@@ -2331,8 +2347,8 @@ pub fn build_compute_capacity(
         let (gpu_label, gpu_mem_used_mib, gpu_mem_total_mib) =
             resolve_gpu_memory_tier(host_name, host_pulse, slurm, mem_total_mib, mem_used_pct);
 
-        let active_agents = host_pulse
-            .map_or(0, |h| u32::try_from(h.active_agents).unwrap_or(u32::MAX));
+        let active_agents =
+            host_pulse.map_or(0, |h| u32::try_from(h.active_agents).unwrap_or(u32::MAX));
         let active_vms = host_pulse.map_or(0, |h| h.active_vms);
         let local_models_running = if is_local {
             local
@@ -2425,21 +2441,18 @@ fn resolve_gpu_memory_tier(
     if let Some(gtt_tot) = gtt_total
         && gtt_tot > vram_total.unwrap_or(0)
     {
-        let label = slurm_gres.or_else(|| {
-            Some(format!("AMD Unified GTT ({} GiB)", gtt_tot / 1024))
-        });
+        let label =
+            slurm_gres.or_else(|| Some(format!("AMD Unified GTT ({} GiB)", gtt_tot / 1024)));
         return (label, gtt_used, Some(gtt_tot));
     }
     if let Some(vram_tot) = vram_total {
-        let label = slurm_gres.or_else(|| {
-            Some(format!("Discrete GPU ({} GiB VRAM)", vram_tot / 1024))
-        });
+        let label =
+            slurm_gres.or_else(|| Some(format!("Discrete GPU ({} GiB VRAM)", vram_tot / 1024)));
         return (label, vram_used, Some(vram_tot));
     }
     if is_strix_halo_host(host_name) && mem_total_mib >= STRIX_HALO_UNIFIED_MIN_MEM_MIB {
-        let est_used = mem_used_pct.map(|pct| {
-            mem_total_mib.saturating_mul(u64::from(pct.min(100))) / 100
-        });
+        let est_used =
+            mem_used_pct.map(|pct| mem_total_mib.saturating_mul(u64::from(pct.min(100))) / 100);
         let label = slurm_gres.or_else(|| {
             Some(format!(
                 "AMD Strix Halo Unified (~{} GiB)",
@@ -2461,7 +2474,10 @@ fn evaluate_inference_readiness(
     local_models_running: &[String],
 ) -> (bool, String) {
     if !host_healthy || !slurm_available {
-        return (false, "Unavailable (host/slurm draining or down)".to_owned());
+        return (
+            false,
+            "Unavailable (host/slurm draining or down)".to_owned(),
+        );
     }
     let total = gpu_mem_total_mib.unwrap_or(0);
     if total < INFERENCE_MIN_GPU_MEM_MIB {
@@ -2474,7 +2490,10 @@ fn evaluate_inference_readiness(
     }
     let free = gpu_mem_free_mib.unwrap_or(0);
     if free < INFERENCE_MIN_GPU_MEM_MIB {
-        return (false, "Insufficient free GPU memory (<16 GiB free)".to_owned());
+        return (
+            false,
+            "Insufficient free GPU memory (<16 GiB free)".to_owned(),
+        );
     }
     let free_gib = free / 1024;
     let tier = if free >= 65_536 {
@@ -2502,7 +2521,10 @@ fn evaluate_training_readiness(
     gpu_util_pct: Option<u8>,
 ) -> (bool, String) {
     if !host_healthy || !slurm_available {
-        return (false, "Unavailable (host/slurm draining or down)".to_owned());
+        return (
+            false,
+            "Unavailable (host/slurm draining or down)".to_owned(),
+        );
     }
     let total = gpu_mem_total_mib.unwrap_or(0);
     if total < TRAINING_MIN_GPU_MEM_MIB {
@@ -2644,11 +2666,7 @@ pub fn sanitize_swarm_author(raw: &str) -> String {
         let inside = inside_raw.trim();
         if inside.contains('@') {
             let prefix = prefix_raw.trim();
-            if prefix.is_empty() {
-                inside
-            } else {
-                prefix
-            }
+            if prefix.is_empty() { inside } else { prefix }
         } else {
             trimmed
         }

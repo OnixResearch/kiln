@@ -15,28 +15,20 @@ fn verify_health_and_navigation(
         response.text().map_err(crate::support::err)?,
         "{\"status\":\"ok\"}"
     );
-    for navigation in [
+    for removed_ui in [
         "/?page=runs&run=retained-run&view=logs&node=build",
         "/?page=settings&theme=dark&density=compact",
+        "/missing?page=runs",
     ] {
-        let response = client
-            .get(format!("{origin}{navigation}"))
-            .send()
-            .map_err(crate::support::err)?;
-        assert_eq!(response.status(), 200);
         assert_eq!(
-            super::helpers::header_str(&response, "content-type"),
-            Some("text/html; charset=utf-8")
+            client
+                .get(format!("{origin}{removed_ui}"))
+                .send()
+                .map_err(crate::support::err)?
+                .status(),
+            404
         );
     }
-    assert_eq!(
-        client
-            .get(format!("{origin}/missing?page=runs"))
-            .send()
-            .map_err(crate::support::err)?
-            .status(),
-        404
-    );
     assert_eq!(
         client
             .get(format!("{origin}/api/runs?limit=1"))

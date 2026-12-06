@@ -1,5 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use super::snapshot::{
+    MAX_DIFF_REASONS, MAX_RECENT_BUILDS, MantleCacheDiffSummary, MantleProvenanceChain,
+    MantleReproducibilityState,
+};
 use kiln_adapter_mantle::{
     BuilderHealth, CacheMissCausalDiff, CausalDiffEntry, DerivationFingerprint,
     DerivationPlacementRequest, DualHostReproducibilityProof, FleetBuilderCandidate,
@@ -10,10 +14,6 @@ use kiln_core::build::{
     BuildCacheKind, BuildEvaluationObservation, BuildEvaluationOutcome, RebuildCheck,
 };
 use kiln_core::types::ContentId;
-use kiln_ui_core::mantle_snapshot::{
-    MAX_DIFF_REASONS, MAX_RECENT_BUILDS, MantleCacheDiffSummary, MantleProvenanceChain,
-    MantleReproducibilityState,
-};
 use serde::{Deserialize, Serialize};
 
 pub const MANTLE_STATUS_SCHEMA: &str = "kiln.mantle-status.v1";
@@ -250,11 +250,7 @@ impl MantleMetricsState {
         }
     }
 
-    pub fn update_cas_health_cache(
-        &mut self,
-        peers: Vec<CasPeerHealth>,
-        checked_at_mono_ms: u64,
-    ) {
+    pub fn update_cas_health_cache(&mut self, peers: Vec<CasPeerHealth>, checked_at_mono_ms: u64) {
         self.cas_health_cache = Some(CasHealthCacheEntry {
             peers,
             checked_at_mono_ms,
@@ -375,8 +371,7 @@ impl MantleMetricsState {
 
     fn push_attestation(&mut self, attestation: HostBuildAttestation) {
         self.attestations.push_front(attestation);
-        self.attestations
-            .truncate(MAX_REPRODUCIBILITY_ATTESTATIONS);
+        self.attestations.truncate(MAX_REPRODUCIBILITY_ATTESTATIONS);
     }
 
     /// Returns the latest computed cache-miss diff, or a clean empty/no-diff state.
@@ -452,11 +447,7 @@ pub fn fingerprint_from_observation(
         .clone()
         .unwrap_or_else(|| observation.plan_identity.clone());
     let mut input_derivations = BTreeMap::new();
-    for input in observation
-        .inputs
-        .iter()
-        .take(MAX_FINGERPRINT_MAP_ENTRIES)
-    {
+    for input in observation.inputs.iter().take(MAX_FINGERPRINT_MAP_ENTRIES) {
         let digest = content_id_or_domain_hash(
             INPUT_NAR_DOMAIN,
             &input.nar_sha256,
@@ -541,10 +532,16 @@ pub fn format_causal_diff_entry(entry: &CausalDiffEntry) -> String {
             candidate,
         } => format!("builder_changed: {baseline} -> {candidate}"),
         CausalDiffEntry::TargetAdded { target, digest } => {
-            format!("target_added: {target} (b3:{})", short_digest(digest.as_str()))
+            format!(
+                "target_added: {target} (b3:{})",
+                short_digest(digest.as_str())
+            )
         }
         CausalDiffEntry::TargetRemoved { target, digest } => {
-            format!("target_removed: {target} (b3:{})", short_digest(digest.as_str()))
+            format!(
+                "target_removed: {target} (b3:{})",
+                short_digest(digest.as_str())
+            )
         }
         CausalDiffEntry::OutputHashDiverged {
             output_name,
@@ -736,17 +733,16 @@ pub fn attestation_from_observation(
         .derivation_identity
         .clone()
         .unwrap_or_else(|| observation.plan_identity.clone());
-    let output_blake3 = observation
-        .products
-        .first()
-        .map_or_else(
-            || observation.plan_identity.as_str().to_owned(),
-            |product| product.artifact_identity.as_str().to_owned(),
-        );
-    let raw_nar = observation
-        .products
-        .iter()
-        .find_map(|product| product.store.as_ref().map(|store| store.nar_sha256.as_str()));
+    let output_blake3 = observation.products.first().map_or_else(
+        || observation.plan_identity.as_str().to_owned(),
+        |product| product.artifact_identity.as_str().to_owned(),
+    );
+    let raw_nar = observation.products.iter().find_map(|product| {
+        product
+            .store
+            .as_ref()
+            .map(|store| store.nar_sha256.as_str())
+    });
     let nar_sha256 = match raw_nar {
         Some(nar) if is_canonical_hex64(nar) => nar.to_owned(),
         Some(nar) => domain_blake3_hex(OUTPUT_NAR_DOMAIN, nar),
@@ -1234,7 +1230,14 @@ pub fn parse_cas_health_response(
     } else {
         Some("cas_health_unhealthy".to_owned())
     };
-    base(true, healthy, Some(code), store_prefix, objects_count, error)
+    base(
+        true,
+        healthy,
+        Some(code),
+        store_prefix,
+        objects_count,
+        error,
+    )
 }
 
 /// Reconcile builder liveness with live CAS `:7780` peer health observations.
@@ -1694,10 +1697,7 @@ pub struct MantleHostFacts {
 
 /// Assemble the wire `MantleStatus` snapshot from observed host facts + in-process state.
 #[must_use]
-pub fn build_status_snapshot(
-    facts: MantleHostFacts,
-    metrics: &MantleMetricsState,
-) -> MantleStatus {
+pub fn build_status_snapshot(facts: MantleHostFacts, metrics: &MantleMetricsState) -> MantleStatus {
     let available = facts.mantle_bin.is_some();
     let provenance = match (&metrics.provenance, &facts.host_system_path) {
         (Some(existing), _) => Some(existing.clone()),
