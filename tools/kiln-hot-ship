@@ -114,19 +114,23 @@ def run_in_cargo_shell(
     *,
     repo_dir: Path,
     env: dict[str, str],
+    dev_shell: str | None = None,
 ) -> None:
     """Run a Cargo build command directly if already inside a full dev shell, else inside `nix develop`."""
     has_dev_toolchain = bool(
-        shutil.which("cargo") and shutil.which("pkg-config") and env.get("PKG_CONFIG_PATH")
+        dev_shell is None
+        and shutil.which("cargo")
+        and shutil.which("pkg-config")
+        and env.get("PKG_CONFIG_PATH")
     )
     if has_dev_toolchain:
         run_cmd(["bash", "-lc", shell_cmd], cwd=repo_dir, env=env)
     else:
-        run_cmd(
-            ["nix", "develop", "-c", "bash", "-lc", shell_cmd],
-            cwd=repo_dir,
-            env=env,
-        )
+        cmd = ["nix", "develop"]
+        if dev_shell:
+            cmd.append(dev_shell)
+        cmd.extend(["-c", "bash", "-lc", shell_cmd])
+        run_cmd(cmd, cwd=repo_dir, env=env)
 
 
 def find_kiln_bin(kiln_dir: Path, env: dict[str, str]) -> Path:
@@ -282,7 +286,7 @@ def stage_cockpit_wasm(
     env = build_cargo_env(spec.name)
     build_cmd = "cargo build --profile wasm-release --target wasm32-unknown-unknown --lib"
     if not dry_run:
-        run_in_cargo_shell(build_cmd, repo_dir=cockpit_dir, env=env)
+        run_in_cargo_shell(build_cmd, repo_dir=cockpit_dir, env=env, dev_shell=".#web")
     build_s = time.monotonic() - t0
 
     t1 = time.monotonic()
@@ -308,48 +312,23 @@ def stage_cockpit_wasm(
     staging_dir = MANTLE_STORE_DIR / f".staging-{spec.service}-{os.getpid()}-{int(time.time() * 1000)}"
     try:
         staging_dir.mkdir(parents=True, exist_ok=True)
-        wasm_bindgen = shutil.which("wasm-bindgen")
-        if not wasm_bindgen:
-            raise RuntimeError("wasm-bindgen not found on PATH")
-        run_cmd(
-            [
-                wasm_bindgen,
-                "--target",
-                "web",
-                "--out-dir",
-                str(staging_dir),
-                "--no-typescript",
-                str(wasm_path),
-            ],
-            cwd=cockpit_dir,
-            env=env,
+        bindgen_cmd = (
+            f"wasm-bindgen --target web --out-dir {shlex.quote(str(staging_dir))} "
+            f"--no-typescript {shlex.quote(str(wasm_path))}"
         )
+        if optimize:
+            bg_q = shlex.quote(str(staging_dir / "kiln_cockpit_gui_bg.wasm"))
+            opt_q = shlex.quote(str(staging_dir / "kiln_cockpit_gui_bg.opt.wasm"))
+            bindgen_cmd += (
+                f" && wasm-opt -Oz --enable-bulk-memory --enable-mutable-globals"
+                f" --enable-nontrapping-float-to-int --enable-sign-ext"
+                f" --enable-reference-types --enable-multivalue"
+                f" --strip-debug --strip-producers -o {opt_q} {bg_q} && mv {opt_q} {bg_q}"
+            )
+        run_in_cargo_shell(bindgen_cmd, repo_dir=cockpit_dir, env=env, dev_shell=".#web")
 
         bg_wasm = staging_dir / "kiln_cockpit_gui_bg.wasm"
         js_glue = staging_dir / "kiln_cockpit_gui.js"
-        if optimize:
-            wasm_opt = shutil.which("wasm-opt")
-            if wasm_opt:
-                opt_out = staging_dir / "kiln_cockpit_gui_bg.opt.wasm"
-                run_cmd(
-                    [
-                        wasm_opt,
-                        "-Oz",
-                        "--enable-bulk-memory",
-                        "--enable-mutable-globals",
-                        "--enable-nontrapping-float-to-int",
-                        "--enable-sign-ext",
-                        "--enable-reference-types",
-                        "--enable-multivalue",
-                        "--strip-debug",
-                        "--strip-producers",
-                        "-o",
-                        str(opt_out),
-                        str(bg_wasm),
-                    ],
-                    cwd=staging_dir,
-                )
-                opt_out.replace(bg_wasm)
 
         index_src = cockpit_dir / "web" / "index.html"
         if not index_src.is_file():
