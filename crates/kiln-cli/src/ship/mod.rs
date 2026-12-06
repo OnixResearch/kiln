@@ -840,22 +840,35 @@ fn restore_previous_symlink(
     }
 }
 
+const SLO_PROBE_MAX_ATTEMPTS: u32 = 8;
+const SLO_PROBE_RETRY_DELAY_MS: u64 = 350;
+
 fn probe_slo_http(url: &str) -> Result<(), String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(SLO_PROBE_TIMEOUT_SECS))
         .build();
-    match agent.get(url).call() {
-        Ok(response) => {
-            let status = response.status();
-            if (200..300).contains(&status) {
-                Ok(())
-            } else {
-                Err(format!("unexpected HTTP status {status}"))
+    let mut last_err = String::new();
+    for attempt in 1..=SLO_PROBE_MAX_ATTEMPTS {
+        match agent.get(url).call() {
+            Ok(response) => {
+                let status = response.status();
+                if (200..300).contains(&status) {
+                    return Ok(());
+                }
+                last_err = format!("unexpected HTTP status {status}");
+            }
+            Err(ureq::Error::Status(status, _)) => {
+                last_err = format!("HTTP status {status}");
+            }
+            Err(ureq::Error::Transport(transport)) => {
+                last_err = format!("transport error: {transport}");
             }
         }
-        Err(ureq::Error::Status(status, _)) => Err(format!("HTTP status {status}")),
-        Err(ureq::Error::Transport(transport)) => Err(format!("transport error: {transport}")),
+        if attempt < SLO_PROBE_MAX_ATTEMPTS {
+            std::thread::sleep(Duration::from_millis(SLO_PROBE_RETRY_DELAY_MS));
+        }
     }
+    Err(last_err)
 }
 
 fn run_ssh_script(ssh_target: &str, script: &str) -> Result<String, String> {
