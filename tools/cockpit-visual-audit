@@ -316,7 +316,8 @@ async function runAudit(opts) {
     const baseUrl = new URL(opts.url);
     await navigateAndWait(cdp, baseUrl.toString(), opts.timeoutMs);
     await waitForCockpitReady(cdp, opts.timeoutMs);
-    await sleep(opts.settleMs);
+    // Allow initial SSE / /api/cockpit/pulse hydration to complete before capturing tab 01
+    await sleep(Math.max(opts.settleMs, 2200));
 
     // Capture all 9 Cockpit tabs + scrolled 02-machines
     for (const tab of COCKPIT_TABS) {

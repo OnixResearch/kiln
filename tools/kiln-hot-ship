@@ -71,7 +71,10 @@ SPECS: dict[str, ComponentSpec] = {
 def build_cargo_env(component: str) -> dict[str, str]:
     """Construct warm incremental Cargo environment, enabling Mantle rustc cache if available."""
     env = os.environ.copy()
-    target_dir = CACHE_ROOT / component
+    # Share one warm target dir across all crates in the `kiln` workspace (`cli`, `web-service`, `fleet`)
+    # so incremental builds reuse compiled shared crates instead of cold-rebuilding per service.
+    target_bucket = "kiln" if component in ("cli", "web-service", "fleet") else component
+    target_dir = CACHE_ROOT / target_bucket
     target_dir.mkdir(parents=True, exist_ok=True)
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env["CARGO_INCREMENTAL"] = "1"
@@ -112,8 +115,11 @@ def run_in_cargo_shell(
     repo_dir: Path,
     env: dict[str, str],
 ) -> None:
-    """Run a Cargo build command directly if cargo is on PATH, else inside `nix develop`."""
-    if shutil.which("cargo"):
+    """Run a Cargo build command directly if already inside a full dev shell, else inside `nix develop`."""
+    has_dev_toolchain = bool(
+        shutil.which("cargo") and shutil.which("pkg-config") and env.get("PKG_CONFIG_PATH")
+    )
+    if has_dev_toolchain:
         run_cmd(["bash", "-lc", shell_cmd], cwd=repo_dir, env=env)
     else:
         run_cmd(
@@ -130,6 +136,7 @@ def find_kiln_bin(kiln_dir: Path, env: dict[str, str]) -> Path:
         candidates.append(Path(found))
     candidates.extend(
         [
+            CACHE_ROOT / "kiln" / "release" / "kiln",
             CACHE_ROOT / "cli" / "release" / "kiln",
             CACHE_ROOT / "web-service" / "release" / "kiln",
             kiln_dir / "target" / "release" / "kiln",
