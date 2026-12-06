@@ -137,6 +137,33 @@ pub fn admit_remote_completion(observation: &RemoteObservation) -> CoreResult<Ou
     Ok(observation.outcome)
 }
 
+/// Admits a remote completion observation and enforces that its reported `operation` matches
+/// the requested `expected_operation` ref (rejecting missing or cross-operation observations).
+pub fn admit_remote_operation_completion(
+    observation: &RemoteObservation,
+    expected_operation: &ExternalRef,
+) -> CoreResult<Outcome> {
+    expected_operation.validate()?;
+    match observation.operation.as_ref() {
+        Some(observed) if observed == expected_operation => {}
+        Some(_) => {
+            return Err(Diagnostic::new(
+                "remote_operation_mismatch",
+                "remote.operation",
+                "remote observation operation does not match the requested operation",
+            ));
+        }
+        None => {
+            return Err(Diagnostic::new(
+                "remote_operation_missing",
+                "remote.operation",
+                "remote observation omits the expected operation reference",
+            ));
+        }
+    }
+    admit_remote_completion(observation)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +221,39 @@ mod tests {
             ),
         );
         assert_eq!(observation.map(|value| value.outcome), Ok(Outcome::Unknown));
+    }
+
+    #[test]
+    fn operation_correlation_rejects_missing_and_mismatched_operations() {
+        let expected =
+            ExternalRef::new("reapi", "operation", "op-1").unwrap_or_else(|_| unreachable!());
+        let wrong =
+            ExternalRef::new("reapi", "operation", "op-2").unwrap_or_else(|_| unreachable!());
+        let action =
+            ExternalRef::new("reapi", "action", "act-1").unwrap_or_else(|_| unreachable!());
+        let matching = RemoteObservation {
+            action: action.clone(),
+            operation: Some(expected.clone()),
+            cache_result: None,
+            execution: None,
+            worker: None,
+            logs: Vec::new(),
+            outcome: Outcome::Success,
+            required_outputs_present: true,
+        };
+        assert_eq!(
+            admit_remote_operation_completion(&matching, &expected),
+            Ok(Outcome::Success)
+        );
+        let mismatched = RemoteObservation {
+            operation: Some(wrong),
+            ..matching.clone()
+        };
+        assert!(admit_remote_operation_completion(&mismatched, &expected).is_err());
+        let missing = RemoteObservation {
+            operation: None,
+            ..matching
+        };
+        assert!(admit_remote_operation_completion(&missing, &expected).is_err());
     }
 }

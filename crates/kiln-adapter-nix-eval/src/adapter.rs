@@ -494,7 +494,11 @@ fn decode_stream(profile: &NixEvalProfile, bytes: &[u8]) -> (StreamAdmission, bo
 fn invalid_stream(error: PortFailure) -> StreamAdmission {
     let diagnostic = match error {
         PortFailure::Domain(diagnostic) => diagnostic,
-        _ => Diagnostic::new(
+        PortFailure::Infrastructure(_)
+        | PortFailure::Retryable(_)
+        | PortFailure::TimedOut(_)
+        | PortFailure::Cancelled(_)
+        | PortFailure::Unknown(_) => Diagnostic::new(
             "nix_eval_stream_failure",
             "nix_eval.stream",
             "stream admission failed outside its domain error boundary",

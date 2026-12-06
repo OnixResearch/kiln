@@ -39,7 +39,7 @@ impl<'de> Deserialize<'de> for Identity {
 impl Identity {
     pub fn new(value: String) -> Result<Self, ContractError> {
         let digest = value.strip_prefix("b3:");
-        if value.len() == BLAKE3_HEX_LENGTH + "b3:".len()
+        if value.len() == BLAKE3_HEX_LENGTH.saturating_add("b3:".len())
             && digest.is_some_and(|digest| {
                 digest
                     .bytes()
@@ -275,13 +275,19 @@ pub fn validate_observation(
         | BuildOutcome::TimedOut
             if observation.receipt_identity.is_some() => {}
         BuildOutcome::Unknown if observation.receipt_identity.is_none() => {}
-        _ => return Err(ContractError::OutcomeContradiction),
+        BuildOutcome::Success
+        | BuildOutcome::Failed
+        | BuildOutcome::Cancelled
+        | BuildOutcome::TimedOut
+        | BuildOutcome::Unknown => return Err(ContractError::OutcomeContradiction),
     }
     match observation.cache.kind {
         CacheKind::None if observation.cache.source_identity.is_none() => {}
         CacheKind::Local | CacheKind::Substitution
             if observation.cache.source_identity.is_some() => {}
-        _ => return Err(ContractError::CacheContradiction),
+        CacheKind::None | CacheKind::Local | CacheKind::Substitution => {
+            return Err(ContractError::CacheContradiction);
+        }
     }
     if observation.non_claims
         != REQUIRED_NON_CLAIMS

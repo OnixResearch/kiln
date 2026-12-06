@@ -459,7 +459,7 @@ pub(crate) fn validate_chunk_range(
             "NAR chunk range must be non-empty",
         ));
     }
-    let requested_chunks = chunk_range.end - chunk_range.start;
+    let requested_chunks = chunk_range.end.saturating_sub(chunk_range.start);
     if requested_chunks > MAX_NAR_RANGE_CHUNKS {
         return Err(diagnostic(
             "nix_bao_range_bound",

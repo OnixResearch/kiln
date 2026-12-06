@@ -143,7 +143,7 @@ pub fn input_closure_identity(inputs: &[BuildInputObservation]) -> Option<Conten
     if inputs.is_empty() {
         return None;
     }
-    let mut fields = Vec::with_capacity(inputs.len() * 3);
+    let mut fields = Vec::with_capacity(inputs.len().saturating_mul(3));
     for input in inputs {
         fields.push(input.path.as_bytes().to_vec());
         fields.push(input.nar_sha256.as_bytes().to_vec());

@@ -907,7 +907,7 @@ fn redacted_transport_error(prefix: &str, err: &dyn fmt::Display) -> GossipPrese
         .filter(|ch| !ch.is_control())
         .take(MAX_TRANSPORT_DETAIL_BYTES)
         .collect();
-    if sanitized.contains("endpoint") && sanitized.len() > prefix.len() + 32 {
+    if sanitized.contains("endpoint") && sanitized.len() > prefix.len().saturating_add(32) {
         return GossipPresenceError::Transport {
             detail: format!("{prefix} [REDACTED]"),
         };

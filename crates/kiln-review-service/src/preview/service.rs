@@ -443,7 +443,9 @@ impl PreviewServer {
         if header_end > MAX_HTTP_REQUEST {
             return Err("preview_http_exhausted".into());
         }
-        let (head, rest) = bytes.split_at(header_end);
+        let (head, rest) = bytes
+            .split_at_checked(header_end)
+            .ok_or("preview_http_invalid")?;
         let body_prefix = rest.get(4..).unwrap_or_default();
         let request = std::str::from_utf8(head).map_err(|_| "preview_http_invalid")?;
         let mut lines = request.split("\r\n");

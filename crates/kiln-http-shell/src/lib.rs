@@ -5,6 +5,14 @@
 //! broadcast watch fanout hub, and bounded blocking execution pool.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation
+    )
+)]
 
 use std::io::{Read, Write};
 
@@ -471,7 +479,9 @@ pub fn serve_connection<S: Read + Write>(
     for served in 0..max_requests {
         match read_request_buffered(stream, &mut buffer, limits) {
             Ok(request) => {
-                let keep = allow_keepalive && request.keep_alive && served + 1 < max_requests;
+                let keep = allow_keepalive
+                    && request.keep_alive
+                    && served.saturating_add(1) < max_requests;
                 let response = handler(&request);
                 if write_response(stream, &response, keep).is_err() || !keep {
                     break;

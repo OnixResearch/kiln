@@ -6,6 +6,14 @@
 //! crates and performs no ambient I/O.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation
+    )
+)]
 
 pub mod bao_stream;
 #[cfg(feature = "iroh-blobs-pilot")]

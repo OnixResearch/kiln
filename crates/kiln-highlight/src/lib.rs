@@ -11,6 +11,15 @@
 //! explicit [`Status::Skipped`] result with a [`Reason`] and no tokens; it is
 //! never an error and never a partial token stream beyond a bound.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation
+    )
+)]
+
 // r[impl kiln.highlight.core]
 
 mod classes;

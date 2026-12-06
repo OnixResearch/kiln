@@ -1012,7 +1012,7 @@ fn render(
         region.high = region.high.max(row.high);
         match row.row.side {
             RowSide::Old => region.old.push(row.row),
-            _ => region.new.push(row.row),
+            RowSide::New | RowSide::Both => region.new.push(row.row),
         }
     }
 

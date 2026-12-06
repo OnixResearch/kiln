@@ -188,7 +188,8 @@ fn count(value: usize) -> u64 {
 fn outcome_counts(outcomes: impl Iterator<Item = Outcome>) -> Vec<OutcomeCount> {
     let mut counts: BTreeMap<Outcome, u64> = BTreeMap::new();
     for outcome in outcomes {
-        *counts.entry(outcome).or_insert(0) += 1;
+        let entry = counts.entry(outcome).or_insert(0);
+        *entry = entry.saturating_add(1);
     }
     OUTCOME_ORDER
         .iter()
@@ -214,7 +215,8 @@ fn project_state_summary(state: &State) -> StateSummaryView {
 fn attempt_counts(state: &State) -> BTreeMap<&RunId, u64> {
     let mut counts = BTreeMap::new();
     for attempt in state.attempts.values() {
-        *counts.entry(&attempt.run_id).or_insert(0) += 1;
+        let entry = counts.entry(&attempt.run_id).or_insert(0_u64);
+        *entry = entry.saturating_add(1);
     }
     counts
 }
@@ -870,7 +872,7 @@ fn project_log_range(
             "retained log window start is beyond its end",
         ));
     }
-    let retained_len = log.meta.retained_end - log.meta.retained_start;
+    let retained_len = log.meta.retained_end.saturating_sub(log.meta.retained_start);
     let retained_len_usize = usize::try_from(retained_len).map_err(|_| {
         Diagnostic::new(
             "log_window_range",
@@ -917,9 +919,9 @@ fn project_log_range(
                 false,
             )
         } else {
-            let available = log.meta.retained_end - cursor;
+            let available = log.meta.retained_end.saturating_sub(cursor);
             let take = available.min(effective);
-            let offset = cursor - log.meta.retained_start;
+            let offset = cursor.saturating_sub(log.meta.retained_start);
             let offset_usize = usize::try_from(offset).map_err(|_| {
                 Diagnostic::new(
                     "log_window_range",

@@ -396,7 +396,21 @@ fn run_detail(error: &RunError) -> String {
             operation: Operation::Spawn,
             ..
         } => "swarm client is unavailable".to_owned(),
-        _ => "swarm client failed".to_owned(),
+        RunError::InvalidLimits(_)
+        | RunError::EmptyProgram
+        | RunError::ProgramNotAbsolute
+        | RunError::EmptyCurrentDirectory
+        | RunError::CurrentDirectoryNotAbsolute
+        | RunError::DuplicateEnvironmentName
+        | RunError::InputLimitExceeded
+        | RunError::MissingPipe(_)
+        | RunError::Io { .. }
+        | RunError::CaptureCountOverflow(_)
+        | RunError::WorkerDisconnected(_)
+        | RunError::WorkerPanicked(_)
+        | RunError::WorkerTeardownTimedOut(_)
+        | RunError::ChildTeardownTimedOut
+        | RunError::ProcessIdentifierOverflow => "swarm client failed".to_owned(),
     }
 }
 

@@ -82,7 +82,9 @@ fn push_retained(
             .filter(|available| *available > 0)
             .ok_or("worker stream pending chunk bound invalid")?;
         let take = bytes.len().min(available);
-        let (next, remaining) = bytes.split_at(take);
+        let (next, remaining) = bytes
+            .split_at_checked(take)
+            .ok_or("worker stream chunk split out of bounds")?;
         state.pending.extend_from_slice(next);
         bytes = remaining;
         if state.pending.len() == spec.chunk_bytes {

@@ -308,7 +308,7 @@ pub fn admit_review_window(profile: &ObservationProfile, window: &ReviewWindow) 
     if window.start_ms >= window.end_ms {
         return Err(range_error());
     }
-    let span = i128::from(window.end_ms) - i128::from(window.start_ms);
+    let span = i128::from(window.end_ms).saturating_sub(i128::from(window.start_ms));
     if span > i128::from(bounds.max_review_window_ms) {
         return Err(window_error(
             "review_window_span",
@@ -448,7 +448,7 @@ fn distribution(mut values: Vec<u64>) -> Distribution {
 }
 
 fn elapsed(from: i64, to: i64) -> u64 {
-    u64::try_from(i128::from(to) - i128::from(from)).unwrap_or(0)
+    u64::try_from(i128::from(to).saturating_sub(i128::from(from))).unwrap_or(0)
 }
 
 /// Per-class friction over an admitted review window.
@@ -494,8 +494,12 @@ pub(crate) fn project_review_friction(window: &ReviewWindow) -> ReviewFrictionVi
                 ),
                 merged_changes: count(merged),
                 merged_without_suggestion: count(merged_without_suggestion),
-                merged_without_suggestion_per_mille: (merged > 0)
-                    .then(|| count(merged_without_suggestion) * PER_MILLE / count(merged)),
+                merged_without_suggestion_per_mille: (merged > 0).then(|| {
+                    count(merged_without_suggestion)
+                        .saturating_mul(PER_MILLE)
+                        .checked_div(count(merged))
+                        .unwrap_or(0)
+                }),
                 advisory_approvals: changes
                     .iter()
                     .map(|change| u64::from(change.advisory_approvals))
@@ -518,7 +522,8 @@ pub(crate) fn project_review_friction(window: &ReviewWindow) -> ReviewFrictionVi
     let mut agent_harnesses = BTreeMap::new();
     for change in &window.changes {
         for harness in &change.agent_harnesses {
-            *agent_harnesses.entry(harness.clone()).or_insert(0) += 1;
+            let entry = agent_harnesses.entry(harness.clone()).or_insert(0_u64);
+            *entry = entry.saturating_add(1);
         }
     }
     ReviewFrictionView {
@@ -558,7 +563,7 @@ pub(crate) fn project_suggestion_anchors(
             let entry = groups
                 .entry((suggestion.path.as_str(), suggestion.owner.as_deref()))
                 .or_default();
-            entry.0 += 1;
+            entry.0 = entry.0.saturating_add(1);
             entry.1.insert(change.change_id.as_str());
         }
     }
@@ -617,7 +622,8 @@ pub(crate) fn project_suggestion_anchors(
         redacted.insert(ViewField::SuggestionOwners);
     }
     let returned = count(anchors.len());
-    let has_more = cursor + returned < total;
+    let next_cursor = cursor.saturating_add(returned);
+    let has_more = next_cursor < total;
     Ok(SuggestionAnchorsView {
         start_ms: window.start_ms,
         end_ms: window.end_ms,
@@ -630,7 +636,7 @@ pub(crate) fn project_suggestion_anchors(
             total,
             capped: requested_limit > max_page,
             has_more,
-            next: has_more.then_some(cursor + returned),
+            next: has_more.then_some(next_cursor),
         },
     })
 }

@@ -7,6 +7,15 @@
 //! unavailable. Claim formatting, redaction and overlap rules live in
 //! `kiln_core::implementation::swarm`.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation
+    )
+)]
+
 pub mod client;
 pub mod config;
 pub mod gossip_presence;

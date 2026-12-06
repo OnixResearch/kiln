@@ -5,6 +5,15 @@
 //! bounded-exec runtime is AGPL-3.0-or-later. Executable provenance and runtime
 //! closure remain operator responsibilities.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation
+    )
+)]
+
 mod mapping;
 mod profile;
 mod runtime;

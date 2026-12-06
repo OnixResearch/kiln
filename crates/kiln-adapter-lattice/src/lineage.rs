@@ -521,7 +521,7 @@ fn compose(admitted: &[u8], lineage: &BudgetLineage) -> Result<Vec<u8>, LineageR
         .iter()
         .rposition(|byte| !byte.is_ascii_whitespace())
         .map_or(0, |index| index + 1);
-    let (head, tail) = admitted.split_at(end);
+    let (head, tail) = admitted.split_at_checked(end).ok_or_else(unrepresentable)?;
     let snapshot =
         serde_json::to_vec(lineage).map_err(|error| LineageRefusal::Unrepresentable {
             detail: error.to_string(),

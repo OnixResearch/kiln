@@ -222,7 +222,7 @@ impl Sink<'_> {
         if tokens.len() >= self.bounds.max_tokens_per_line || *self.budget == 0 {
             return Err(Reason::TooLarge);
         }
-        *self.budget -= 1;
+        *self.budget = self.budget.saturating_sub(1);
         tokens.push(Token { start, end, class });
         Ok(())
     }

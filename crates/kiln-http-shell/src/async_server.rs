@@ -428,7 +428,9 @@ async fn preflight_connection(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> PreflightOutcome {
     let mut buf = Vec::new();
-    let deadline = tokio::time::Instant::now() + limits.header_read_timeout;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(limits.header_read_timeout)
+        .unwrap_or_else(tokio::time::Instant::now);
     let max_preflight_bytes = limits.max_header_bytes.saturating_add(HEADER_END.len());
 
     loop {

@@ -1599,7 +1599,7 @@ impl JjMergeTrainShell {
         subcommand_args: &[&str],
         accepted_exit_codes: Vec<i32>,
     ) -> PortResult<ExecutionOutput> {
-        let mut args: Vec<OsString> = Vec::with_capacity(subcommand_args.len() + 6);
+        let mut args: Vec<OsString> = Vec::with_capacity(subcommand_args.len().saturating_add(6));
         args.extend([
             "--repository".into(),
             self.config.workspace_path.as_os_str().to_owned(),
@@ -1659,7 +1659,8 @@ impl JjMergeTrainShell {
 
     fn run_regenerator(&self, id: &str, command: &RegeneratorCommand) -> PortResult<()> {
         let timeout_ms = command.timeout_ms.unwrap_or(self.config.command_timeout_ms);
-        let mut env_pairs: Vec<(OsString, OsString)> = Vec::with_capacity(command.env.len() + 1);
+        let mut env_pairs: Vec<(OsString, OsString)> =
+            Vec::with_capacity(command.env.len().saturating_add(1));
         if !command.env.contains_key("PATH") {
             let path_env = join_parent_dirs(&[
                 &command.program,

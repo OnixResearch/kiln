@@ -458,7 +458,9 @@ fn validate_paths(profile: &NixEvalProfile) -> PortResult<()> {
     } else {
         std::path::MAIN_SEPARATOR_STR.len()
     };
-    let maximum_base_bytes = DEFAULT_MAX_ID_BYTES - BLAKE3_HEX_BYTES - separator_bytes;
+    let maximum_base_bytes = DEFAULT_MAX_ID_BYTES
+        .saturating_sub(BLAKE3_HEX_BYTES)
+        .saturating_sub(separator_bytes);
     if root_base.len() > maximum_base_bytes {
         return Err(domain(
             "nix_eval_gc_root_identity",

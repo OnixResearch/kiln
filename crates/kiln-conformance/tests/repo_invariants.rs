@@ -100,16 +100,8 @@ const README_MD_MAX_BYTES: usize = 4_096;
 const CONTRIBUTING_MD_MAX_BYTES: usize = 2_560;
 const DOCS_MD_TOTAL_MAX_BYTES: usize = 6_144;
 const RUNTIME_ASPEN_HOST_README_MAX_BYTES: usize = 2_048;
-const SUBSYSTEM_DOCS_TOTAL_MAX_BYTES: usize = 16_384;
-const LOCKED_ADAPTER_SHELL_CRATE_DIRS: &[&str] = &[
-    "crates/kiln-standalone",
-    "crates/kiln-adapter-cob",
-    "crates/kiln-adapter-remote",
-    "crates/kiln-adapter-cdevents",
-    "crates/kiln-adapter-opentelemetry",
-    "crates/kiln-adapter-valence",
-    "crates/kiln-adapter-webhook",
-];
+const TOOLS_RADICLE_PATCH_README_MAX_BYTES: usize = 2_048;
+const SUBSYSTEM_DOCS_TOTAL_MAX_BYTES: usize = 12_288;
 const PANICKING_SPLIT_AT_PATTERNS: &[&str] = &[".split_at(", ".split_at_mut("];
 const FORBIDDEN_AGENTS_MD_PATTERNS: &[&str] = &[
     "Read `README.md`",
@@ -762,15 +754,28 @@ fn foundational_crates_keep_compile_time_safety_denies() -> Result<(), String> {
     let root = workspace_root()?;
     for rel in [
         "crates/kiln-types/src/lib.rs",
+        "crates/kiln-core/src/lib.rs",
+        "crates/kiln-observe-core/src/lib.rs",
+        "crates/kiln-provider-api/src/lib.rs",
         "crates/kiln-codec/src/lib.rs",
         "crates/kiln-radicle-source-contract/src/lib.rs",
         "crates/kiln-standalone/src/lib.rs",
+        "crates/kiln-http-shell/src/lib.rs",
+        "crates/kiln-highlight/src/lib.rs",
+        "crates/kiln-nix-store/src/lib.rs",
+        "crates/kiln-nix-build/src/lib.rs",
         "crates/kiln-adapter-cob/src/lib.rs",
         "crates/kiln-adapter-remote/src/lib.rs",
         "crates/kiln-adapter-cdevents/src/lib.rs",
         "crates/kiln-adapter-opentelemetry/src/lib.rs",
         "crates/kiln-adapter-valence/src/lib.rs",
         "crates/kiln-adapter-webhook/src/lib.rs",
+        "crates/kiln-adapter-nix/src/lib.rs",
+        "crates/kiln-adapter-nix-eval/src/lib.rs",
+        "crates/kiln-adapter-patchgate/src/lib.rs",
+        "crates/kiln-adapter-jj/src/lib.rs",
+        "crates/kiln-adapter-mantle/src/lib.rs",
+        "crates/kiln-adapter-swarm/src/lib.rs",
     ] {
         let src = fs::read_to_string(root.join(rel))
             .map_err(|err| format!("failed to read {rel}: {err}"))?;
@@ -979,6 +984,14 @@ fn docs_and_readme_byte_budget_ratchet() -> Result<(), String> {
             "runtime/kiln-aspen-host/README.md exceeds byte budget: {aspen_readme_len} > {RUNTIME_ASPEN_HOST_README_MAX_BYTES}"
         ));
     }
+    let radicle_patch_readme_len = fs::metadata(root.join("tools/radicle-patch/README.md"))
+        .map_err(|err| format!("stat tools/radicle-patch/README.md: {err}"))?
+        .len() as usize;
+    if radicle_patch_readme_len > TOOLS_RADICLE_PATCH_README_MAX_BYTES {
+        return Err(format!(
+            "tools/radicle-patch/README.md exceeds byte budget: {radicle_patch_readme_len} > {TOOLS_RADICLE_PATCH_README_MAX_BYTES}"
+        ));
+    }
     let mut subsystem_mds = Vec::new();
     for subdir in ["runtime", "tools", "runbooks"] {
         let dir = root.join(subdir);
@@ -1019,15 +1032,19 @@ fn find_panicking_split_at_calls(source: &str) -> Vec<(usize, &'static str)> {
 }
 
 #[test]
-fn pure_core_forbids_panicking_split_at() -> Result<(), String> {
+fn workspace_forbids_panicking_split_at() -> Result<(), String> {
     let root = workspace_root()?;
     let mut violations = Vec::new();
-    for &crate_dir in PURE_CORE_CRATE_DIRS
-        .iter()
-        .chain(LOCKED_ADAPTER_SHELL_CRATE_DIRS.iter())
-    {
+    let entries = fs::read_dir(root.join("crates"))
+        .map_err(|err| format!("failed to read crates/: {err}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("dir entry error in crates/: {err}"))?;
+        let src_dir = entry.path().join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
         let mut rs_files = Vec::new();
-        collect_rs_files(&root.join(crate_dir).join("src"), &mut rs_files)?;
+        collect_rs_files(&src_dir, &mut rs_files)?;
         for file in rs_files {
             let rel = file
                 .strip_prefix(&root)
@@ -1048,7 +1065,7 @@ fn pure_core_forbids_panicking_split_at() -> Result<(), String> {
     }
     if !violations.is_empty() {
         return Err(format!(
-            "panicking split_at calls found in pure core:\n{}",
+            "panicking split_at calls found in workspace crates:\n{}",
             violations.join("\n")
         ));
     }

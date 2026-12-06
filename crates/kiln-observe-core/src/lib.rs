@@ -1,4 +1,12 @@
 #![no_std]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation
+    )
+)]
 
 // r[impl kiln.observe.projection]
 extern crate alloc;
