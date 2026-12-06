@@ -44,12 +44,11 @@ kiln ci --help
 
 ## Experimental adapter tier
 
-The live Factory workspace `Cargo.toml` `default-members` list includes Git,
-Jujutsu, GitHub, Radicle, Lattice, Nix, Cairn, Patchgate, Mantle, Aspen, and
-Iroh. Four experimental/off-by-default adapters (`kiln-adapter-slurm`,
-`kiln-adapter-tangled`, `kiln-adapter-pijul`, and `kiln-adapter-gitea`) stay in
-`workspace.members` but are excluded from `default-members`; build or test them
-explicitly via `-p <crate>` or `--workspace`. See
+The live Factory workspace `Cargo.toml` `default-members` list excludes
+experimental/off-by-default adapters (`kiln-adapter-slurm`,
+`kiln-adapter-tangled`, and `kiln-adapter-gitea`), which stay in
+`workspace.members` for explicit `-p <crate>` or `--workspace` runs (enforced
+by `crates/kiln-conformance/tests/repo_invariants.rs`). See
 [CI & providers](operator/ci-and-providers.md#gitea-and-forgejo-ci-adapter).
 
 ## Jujutsu (`intake.jujutsu`) boundary

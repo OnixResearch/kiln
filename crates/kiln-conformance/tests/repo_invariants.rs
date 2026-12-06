@@ -91,6 +91,27 @@ const FROZEN_VANILLA_JS_FILES: &[&str] = &[
 const FROZEN_VANILLA_JS_MAX_LINES: usize = 27_450;
 const FROZEN_VANILLA_JS_MAX_BYTES: usize = 1_725_000;
 
+// Empirical ablation ratchet: Condition C (minimal root, 345 B) beat bloated prose
+// under pre-registered prune rules (same probes, 54% fewer tokens, 0 timeouts).
+const AGENTS_MD_MAX_BYTES: usize = 1_024;
+const FORBIDDEN_AGENTS_MD_PATTERNS: &[&str] = &[
+    "Read `README.md`",
+    "52 crates",
+    "excludes four experimental",
+];
+const FORBIDDEN_STALE_DOC_PATTERNS: &[&str] = &[
+    "All 52 crates",
+    "excludes four experimental/off-by-default adapters (`kiln-adapter-slurm`,\n`kiln-adapter-tangled`, `kiln-adapter-pijul`",
+    "Four experimental/off-by-default adapters (`kiln-adapter-slurm`,\n`kiln-adapter-tangled`, `kiln-adapter-pijul`",
+];
+const UNCHECKED_ATTEMPT_INCREMENT_PATTERNS: &[&str] = &[
+    "attempt_count + 1",
+    "attempt_count+1",
+    "retry_count + 1",
+    "retry_count+1",
+    "attempts + 1",
+];
+
 const JJ_FORBIDDEN_FORGE_TOKENS: &[&str] = &[
     "kiln-forge-shell",
     "kiln-review-service",
@@ -587,4 +608,134 @@ mod tests {
 "#;
     let hits = find_forbidden_allows_in_source(bad_src);
     assert_eq!(hits.len(), 2, "expected 2 prod suppression hits, got {hits:?}");
+}
+
+fn validate_agents_md(content: &str) -> Result<(), String> {
+    if content.len() > AGENTS_MD_MAX_BYTES {
+        return Err(format!(
+            "AGENTS.md exceeds minimal context budget: {} > {AGENTS_MD_MAX_BYTES} bytes",
+            content.len()
+        ));
+    }
+    for &pat in FORBIDDEN_AGENTS_MD_PATTERNS {
+        if content.contains(pat) {
+            return Err(format!(
+                "AGENTS.md contains forbidden bloat/stale pattern `{pat}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn find_unchecked_attempt_increments(source: &str) -> Vec<(usize, &'static str)> {
+    let prod = strip_cfg_test_sections(source);
+    let mut hits = Vec::new();
+    for (idx, line) in prod.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        for &pat in UNCHECKED_ATTEMPT_INCREMENT_PATTERNS {
+            if line.contains(pat) {
+                hits.push((idx.saturating_add(1), pat));
+            }
+        }
+    }
+    hits
+}
+
+fn validate_doc_has_no_stale_tier_claims(path: &str, content: &str) -> Result<(), String> {
+    for &pat in FORBIDDEN_STALE_DOC_PATTERNS {
+        if content.contains(pat) {
+            return Err(format!(
+                "{path} contains stale adapter-tier claim `{pat}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn root_agents_md_stays_minimal_and_stale_free() -> Result<(), String> {
+    let root = workspace_root()?;
+    let content = fs::read_to_string(root.join("AGENTS.md"))
+        .map_err(|err| format!("failed to read AGENTS.md: {err}"))?;
+    validate_agents_md(&content)
+}
+
+#[test]
+fn negative_agents_md_ratchet_rejects_bloat_and_stale_claims() {
+    let bloated = "x".repeat(AGENTS_MD_MAX_BYTES.saturating_add(1));
+    assert!(validate_agents_md(&bloated).is_err());
+    assert!(validate_agents_md("Read `README.md` before changing this repository.").is_err());
+    assert!(validate_agents_md("Keep all 52 crates in workspace.members.").is_err());
+}
+
+#[test]
+fn pure_core_attempt_counters_use_checked_arithmetic() -> Result<(), String> {
+    let root = workspace_root()?;
+    let mut violations = Vec::new();
+    for &crate_dir in PURE_CORE_CRATE_DIRS {
+        let mut rs_files = Vec::new();
+        collect_rs_files(&root.join(crate_dir).join("src"), &mut rs_files)?;
+        for file in rs_files {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_test_only_source_file(&rel) {
+                continue;
+            }
+            let src = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read {rel}: {err}"))?;
+            for (line, pat) in find_unchecked_attempt_increments(&src) {
+                violations.push(format!(
+                    "{rel}:{line} uses unchecked `{pat}`; use checked_add/saturating_add"
+                ));
+            }
+        }
+    }
+    if !violations.is_empty() {
+        return Err(format!(
+            "unchecked attempt-counter arithmetic found in pure core:\n{}",
+            violations.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_attempt_counter_scanner_rejects_raw_plus_one() {
+    let bad_src = r#"
+pub fn next(attempt_count: u32) -> u32 {
+    attempt_count + 1
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ignored_in_test() {
+        let attempt_count = 1u32;
+        let _ = attempt_count + 1;
+    }
+}
+"#;
+    let hits = find_unchecked_attempt_increments(bad_src);
+    assert_eq!(hits.len(), 1, "expected 1 prod hit, got {hits:?}");
+}
+
+#[test]
+fn maintained_docs_have_no_stale_adapter_tier_claims() -> Result<(), String> {
+    let root = workspace_root()?;
+    for rel in ["README.md", "CONTRIBUTING.md", "docs/README.md", "docs/operator.md"] {
+        let content = fs::read_to_string(root.join(rel))
+            .map_err(|err| format!("failed to read {rel}: {err}"))?;
+        validate_doc_has_no_stale_tier_claims(rel, &content)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_stale_doc_scanner_rejects_52_crates_claim() {
+    assert!(validate_doc_has_no_stale_tier_claims("README.md", "All 52 crates remain.").is_err());
 }

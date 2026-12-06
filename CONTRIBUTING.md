@@ -85,44 +85,11 @@ cairn gate design <change> --root . --policy "$PWD/cairn-policy/generated/cairn-
 cairn gate tasks <change> --root . --policy "$PWD/cairn-policy/generated/cairn-policy.json"
 ```
 
-## Design constraints
+## Design constraints & tests
 
-- Kiln owns provider-neutral CI domain semantics. Keep Aspen, Mantle, Lattice,
-  GitHub, Radicle, Git, Pijul and Jujutsu behind versioned adapter ports. Treat
-  Jujutsu as a source provider, not a forge or collaboration provider.
-- Core crates must not import provider implementations. Provider identifiers
-  must not become primary Kiln identifiers.
-- Unsupported capabilities must fail before external effects.
-- Keep a pure functional core and thin imperative shells. Pure functions decide
-  state transitions, admission, ordering, retry classification and requested
-  effects. Shells own files, databases, clocks, networks, processes,
-  credentials and provider calls.
-- Use typed Nickel for human-authored configuration. Use BLAKE3 for Kiln-owned
-  content identities and deterministic identifiers, and preserve
-  protocol-mandated algorithms and provider-native identities where
-  interoperability requires them.
-- Bind every gate result to one exact candidate-set identity. A moved target or
-  failed dependency requires a new candidate and evaluation.
-- Keep merge authority in collaboration-provider shells. Keep Remote Execution
-  API, SLSA, in-toto, CDEvents, CloudEvents and OpenTelemetry types out of core
-  crates.
-- Radicle is the canonical repository host. This choice must not add a Radicle
-  dependency to core crates, standalone builds, source archives or local core
-  tests. Do not run Radicle initialization, signing, push, synchronization,
-  announcement, delegate or threshold mutation, or mirror publication without
-  an explicit operator request.
+Architectural crate boundaries (`no_std`, zero provider/async/Radicle/interchange deps in core crates, Jujutsu source-only port boundary, workspace adapter tiers, vanilla-JS freeze, zero production bug-class `#[allow]` suppressions, and checked attempt-counter arithmetic) are enforced mechanically by `cargo test --locked -p kiln-conformance`.
 
-## Tests
-
-- Write positive and negative tests together.
-- Adapter conformance must test valid operations, malformed inputs, unsupported
-  capabilities, stale identities, replayed triggers, timeouts, cancellation,
-  ambiguous outcomes and provider failure.
-- A test must exercise core logic without starting an external service. Test
-  behavior, boundaries, invariants, transitions and errors rather than source
-  text or wiring.
-- Record the exact commands and results in the change package or pull request.
-  Label a simulated or partial run as such.
+Record the exact verification commands and results in the change package or pull request; label simulated or partial runs as such.
 
 ## Version control and generated inputs
 

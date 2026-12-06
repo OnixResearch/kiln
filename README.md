@@ -201,11 +201,10 @@ tools on one host; **fixture-tested** means tests and fixtures only. None is
 a production claim, and no receipt validates later source.
 
 **Workspace adapter tiers:** `Cargo.toml` `default-members` selects the live
-Factory workspace crates and excludes four experimental/off-by-default adapters
-(`kiln-adapter-slurm`, `kiln-adapter-tangled`, `kiln-adapter-pijul`, and
-`kiln-adapter-gitea`). All 52 crates remain in `workspace.members` so
-`cargo test --locked --workspace` and explicit `-p <crate>` builds/tests keep
-exercising them.
+Factory workspace crates (enforced by `crates/kiln-conformance/tests/repo_invariants.rs`)
+and keeps experimental/off-by-default adapters (`kiln-adapter-slurm`,
+`kiln-adapter-tangled`, and `kiln-adapter-gitea`) in `workspace.members` for
+explicit `-p <crate>` and `--workspace` builds/tests.
 
 | Area | What exists | Evidence | Start here |
 | --- | --- | --- | --- |
