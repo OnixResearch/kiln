@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 
+// r[related kiln.web.console_inventory]
 // Cross-checks docs/console-port-inventory.json against the served console, the
 // reference for the Rats/Meteorite port (#68). Every problem names its entry and
 // the missing reference; an empty list means the inventory matches the console.

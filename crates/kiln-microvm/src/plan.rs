@@ -214,6 +214,7 @@ mod tests {
     }
 
     // r[verify kiln.hosted.microvm.plan]
+    // r[verify kiln.hosted.microvm.network.nongoal.scenario.escape]
     #[test]
     fn plan_has_one_read_only_source_drive_vsock_and_no_network() {
         let config = vm_config(&paths(), &policy());

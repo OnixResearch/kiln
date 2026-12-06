@@ -1,6 +1,7 @@
 #![no_std]
 
 // r[impl kiln.radicle.source_contract.boundary]
+// r[impl kiln.radicle.source_contract.nonclaims]
 extern crate alloc;
 
 mod admission;

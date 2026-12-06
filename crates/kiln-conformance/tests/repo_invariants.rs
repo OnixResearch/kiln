@@ -739,3 +739,17 @@ fn maintained_docs_have_no_stale_adapter_tier_claims() -> Result<(), String> {
 fn negative_stale_doc_scanner_rejects_52_crates_claim() {
     assert!(validate_doc_has_no_stale_tier_claims("README.md", "All 52 crates remain.").is_err());
 }
+
+#[test]
+fn kiln_types_keeps_compile_time_wildcard_and_arithmetic_denies() -> Result<(), String> {
+    let root = workspace_root()?;
+    let src = fs::read_to_string(root.join("crates/kiln-types/src/lib.rs"))
+        .map_err(|err| format!("failed to read crates/kiln-types/src/lib.rs: {err}"))?;
+    let required = "#![deny(clippy::wildcard_enum_match_arm, clippy::arithmetic_side_effects)]";
+    if !src.lines().any(|l| l.trim() == required) {
+        return Err(format!(
+            "crates/kiln-types/src/lib.rs must keep `{required}`"
+        ));
+    }
+    Ok(())
+}

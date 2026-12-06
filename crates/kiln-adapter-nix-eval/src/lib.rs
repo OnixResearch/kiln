@@ -24,6 +24,7 @@ pub use onix_pins::{
     ONIX_FIXTURE_REVISION, ONIX_MANIFEST_BLAKE3, ONIX_MANIFEST_PATH, ONIX_SOURCE_BLAKE3,
     ONIX_SOURCE_PATH,
 };
+// r[impl kiln.nix_eval_jobs.nonclaims]
 pub use profile::{
     COHORT_MANIFEST_SCHEMA, NixEvalLimits, NixEvalPolicy, NixEvalProfile, NixEvalRuntimeBinding,
     ONIX_REQUIRED_NON_CLAIMS, PINNED_ADAPTER_VERSION, PINNED_BOUNDED_EXEC_LICENSE,
