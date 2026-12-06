@@ -126,7 +126,7 @@ def run_in_cargo_shell(
     if has_dev_toolchain:
         run_cmd(["bash", "-lc", shell_cmd], cwd=repo_dir, env=env)
     else:
-        cmd = ["nix", "develop"]
+        cmd = ["nix", "develop", "--option", "builders", ""]
         if dev_shell:
             cmd.append(dev_shell)
         cmd.extend(["-c", "bash", "-lc", shell_cmd])
