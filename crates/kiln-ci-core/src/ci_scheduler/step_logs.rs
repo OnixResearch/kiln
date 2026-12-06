@@ -787,7 +787,9 @@ impl ChannelLog {
             };
             let room = bounds.segment_bytes.saturating_sub(segment.bytes.len());
             let take = room.min(bytes.len());
-            let (head, tail) = bytes.split_at(take);
+            let Some((head, tail)) = bytes.split_at_checked(take) else {
+                break;
+            };
             segment.bytes.extend_from_slice(head);
             self.end = self.end.saturating_add(len_u64(take));
             bytes = tail;

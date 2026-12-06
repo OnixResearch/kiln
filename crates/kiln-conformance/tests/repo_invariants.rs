@@ -91,13 +91,14 @@ const FROZEN_VANILLA_JS_FILES: &[&str] = &[
 const FROZEN_VANILLA_JS_MAX_LINES: usize = 27_450;
 const FROZEN_VANILLA_JS_MAX_BYTES: usize = 1_725_000;
 
-// Empirical ablation ratchet: Condition C (minimal root, 340 B) beat bloated prose in Pass 1,
-// and Pass 2 proved 340 B AGENTS.md + pruned docs (B2, median 19.0) beats both retained bloat (A2, 17.75)
-// and 0 B AGENTS.md (C2, 17.0) by +2.0 points.
-const AGENTS_MD_MAX_BYTES: usize = 1_024;
+// Empirical ablation ratchet across Passes 1–3 (27 blinded replicates):
+// Pass 3 C3 (208 B safety-only AGENTS.md + 3.2 KB docs) tied/beat both 518 KB docs (A3)
+// and 340 B AGENTS.md (B3) at median 19.25/20 with the lowest token burn (317k).
+const AGENTS_MD_MAX_BYTES: usize = 384;
 const README_MD_MAX_BYTES: usize = 4_096;
 const CONTRIBUTING_MD_MAX_BYTES: usize = 2_560;
-const DOCS_MD_TOTAL_MAX_BYTES: usize = 530_000;
+const DOCS_MD_TOTAL_MAX_BYTES: usize = 6_144;
+const PANICKING_SPLIT_AT_PATTERNS: &[&str] = &[".split_at(", ".split_at_mut("];
 const FORBIDDEN_AGENTS_MD_PATTERNS: &[&str] = &[
     "Read `README.md`",
     "52 crates",
@@ -939,4 +940,73 @@ fn docs_and_readme_byte_budget_ratchet() -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn find_panicking_split_at_calls(source: &str) -> Vec<(usize, &'static str)> {
+    let prod = strip_cfg_test_sections(source);
+    let mut hits = Vec::new();
+    for (idx, line) in prod.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        for &pat in PANICKING_SPLIT_AT_PATTERNS {
+            if line.contains(pat) {
+                hits.push((idx.saturating_add(1), pat));
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn pure_core_forbids_panicking_split_at() -> Result<(), String> {
+    let root = workspace_root()?;
+    let mut violations = Vec::new();
+    for &crate_dir in PURE_CORE_CRATE_DIRS {
+        let mut rs_files = Vec::new();
+        collect_rs_files(&root.join(crate_dir).join("src"), &mut rs_files)?;
+        for file in rs_files {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_test_only_source_file(&rel) {
+                continue;
+            }
+            let src = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read {rel}: {err}"))?;
+            for (line, pat) in find_panicking_split_at_calls(&src) {
+                violations.push(format!(
+                    "{rel}:{line} calls panicking `{pat}`; use split_at_checked / get"
+                ));
+            }
+        }
+    }
+    if !violations.is_empty() {
+        return Err(format!(
+            "panicking split_at calls found in pure core:\n{}",
+            violations.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_split_at_scanner_rejects_panicking_split_at() {
+    let bad_src = r#"
+pub fn cut(s: &str, n: usize) -> (&str, &str) {
+    s.split_at(n)
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn allowed_in_test() {
+        let _ = "ab".split_at(1);
+    }
+}
+"#;
+    let hits = find_panicking_split_at_calls(bad_src);
+    assert_eq!(hits.len(), 1, "expected 1 prod split_at hit, got {hits:?}");
 }

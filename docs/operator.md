@@ -1,33 +1,8 @@
-# Kiln operator guide
+# Kiln Operator Reference
 
-Kiln is the OnixResearch AI Software Factory control plane: multi-machine
-agent fleet coordination (`kiln-fleet` + Herdr + swarms), deterministic
-exact-revision CI gating (`kiln-core` + Nix/Lattice/Aspen), and
-`jj`/Cairn/Code-Review delivery behind one pure `no_std + alloc` state machine.
+## Unified CLI (`onix-kiln-cli`)
 
-Implementation work claims, renewals, dispatch, submission, verification
-admission, cancellation, publication, integration and lifecycle completion
-require a selected authority profile. See [select implementation
-authority](implementation-runbook.md#select-implementation-authority-first) and
-implementation authority.
-An unconfigured protected operation denies before any effect.
-
-## Focused operator runbooks
-
-The operator guide is split into four focused runbooks under [`docs/operator/`](operator/):
-
-| Runbook | Covers | Start here |
-| --- | --- | --- |
-| [Deploy & upgrade](operator/deploy-and-upgrade.md) | `kiln.json` workspace manifest, `kiln-web-service` TLS/auth/tailnet, console navigation & GPUI theme tokens, supervised deployment, internal developer loop, interactive change review & `jj` intake | [Workspace manifest](operator/deploy-and-upgrade.md#workspace-manifest-kilnjson), [Live web service](operator/deploy-and-upgrade.md#single-tenant-live-web-service) |
-| Fleet & Factory | Factory status, read-only observation projection (`kiln-observe-core`, `kiln-dashboard`), logs/wait/capacity/controls, SQLite event store, links to `kiln fleet` and implementation runbooks | Status, Observation projection |
-| [CI & providers](operator/ci-and-providers.md) | Local reference verification rail, Patchgate review, Nix job discovery, Aspen native runtime, GitHub/Gitea/Iroh/Radicle providers, experimental adapter tier | [Local reference run](operator/ci-and-providers.md#local-reference-run), [GitHub CI](operator/ci-and-providers.md#github-ci-adapter) |
-| [Recovery & qualification](operator/recovery-and-qualification.md) | Journal/outbox recovery, OnixOS pilot, readiness reconciliation, selected campaign progress/blockers, campaign decision inbox, fan-out runbooks, Cairn changes | [Recovery](operator/recovery-and-qualification.md#recovery), [Campaign progress](operator/recovery-and-qualification.md#selected-campaign-progress-and-blockers) |
-
-## Unified CLI quick reference
-
-All local onboarding, diagnostics, service checks, fleet coordination, and CI
-commands route through `kiln` (`onix-kiln-cli`) and `kiln.json`
-(`config/factory-workspace.ncl`, schema `kiln.factory-workspace.v1`):
+All local onboarding, diagnostics, service checks, fleet coordination, and CI commands route through `kiln` and `kiln.json` (`config/factory-workspace.ncl`, schema `kiln.factory-workspace.v1`):
 
 ```console
 kiln init --repo /path/to/repo --out /tmp/my-kiln
@@ -38,92 +13,10 @@ kiln fleet status
 kiln ci --help
 ```
 
-- `kiln doctor --config <path>` validates `kiln.json` references, profile loading, and local tool availability (`git`, `jj`, `nickel`, `kiln-fleet`, `kiln-web-service`).
-- `kiln check` and `kiln serve` accept `--config <path>` with optional explicit flag overrides (`--profile`, `--access`, `--fleet`, `--repository-root`, etc.).
-- See [Deploy & upgrade](operator/deploy-and-upgrade.md#workspace-manifest-kilnjson) for the full `kiln.factory-workspace.v1` schema and flag matrix.
+## Boundaries & Non-Claims
 
-## Experimental adapter tier
-
-The live Factory workspace `Cargo.toml` `default-members` list excludes
-experimental/off-by-default adapters (`kiln-adapter-slurm`,
-`kiln-adapter-tangled`, and `kiln-adapter-gitea`), which stay in
-`workspace.members` for explicit `-p <crate>` or `--workspace` runs (enforced
-by `crates/kiln-conformance/tests/repo_invariants.rs`). See
-[CI & providers](operator/ci-and-providers.md#gitea-and-forgejo-ci-adapter).
-
-## Jujutsu (`intake.jujutsu`) boundary
-
-<!-- r[impl kiln.review.jj_intake.surface] -->
-When optional `intake.jujutsu` is configured for change review, Kiln stays
-strictly read-only toward Jujutsu and is **not** a `jj` forge or collaboration
-authority:
-
-- Kiln reads the single operation head from `.jj/repo/op_heads` on disk and
-  invokes the configured `jj` executable with `--ignore-working-copy`,
-  `--at-op <head>`, `JJ_CONFIG=/dev/null`, fixed JSON templates, and bounded
-  timeout/output limits. It never snapshots, rebases, squashes, describes,
-  pushes, merges operations, or moves bookmarks.
-- Only full 32-character `jj` change IDs are accepted (prefixes, revsets, and
-  the root change are refused), and every request passes fail-closed
-  `JujutsuFacts` admission before any provider effect, reservation, or state
-  change.
-- Recorded `jj` fields (source, change ID, commit, observed operation heads,
-  `evolog` predecessors, and commit author) are **provider facts**, never Kiln
-  identities, and grant no write, CI, approval, batch-merge, or target-branch
-  authority.
-
-See [Jujutsu change-ID intake](operator/deploy-and-upgrade.md#jujutsu-change-id-intake)
-for commands, stable error codes, stack rules, and evolog rendering.
-
-## Console theme tokens and Vanilla-JS freeze
-
-`crates/kiln-dashboard/src/render/identity.css` and
-`crates/kiln-web-service/src/web.css` share GPUI Kit's semantic theme token
-naming (dots written as hyphens, single `light-dark(light, dark)` declarations,
-status `-background` paired with status foregrounds, and `--brand-door` /
-`--brand-live`). The full token mapping table, Lucide icon import pipeline
-(`scripts/import-lucide-icons.sh`), and `tests/kiln-identity.test.mjs` contrast
-checks live in
-[Navigate the live workspace](operator/deploy-and-upgrade.md#navigate-the-live-workspace).
-
-**Vanilla-JS frontend freeze:** `crates/kiln-web-service/src/*.js` is frozen to
-bug-fixes-only while `#67`/`#68` (Rats/Meteorite) remains the target UI
-architecture (see Console port inventory). RSS/Atom
-repository feeds remain opt-in and hidden from default console navigation
-unless explicitly configured.
-
-## Procedure quick links
-
-### Deploy, web console, and review
-- [Workspace manifest (`kiln.json`)](operator/deploy-and-upgrade.md#workspace-manifest-kilnjson)
-- [Single-tenant live web service](operator/deploy-and-upgrade.md#single-tenant-live-web-service)
-- [Explore the website without providers](operator/deploy-and-upgrade.md#explore-the-website-without-providers)
-- [Property-based browser exploration](operator/deploy-and-upgrade.md#property-based-browser-exploration) <!-- r[verify kiln.web.topbar_containment.scenario.evidence] r[impl kiln.web.topbar_containment.scenario.host_safety] r[verify kiln.web.topbar_containment.scenario.host_safety] -->
-- [Optional private-tailnet access](operator/deploy-and-upgrade.md#optional-private-tailnet-access) <!-- r[impl kiln.web.exploration.scenario.tailnet] -->
-- [Navigate the live workspace](operator/deploy-and-upgrade.md#navigate-the-live-workspace) <!-- r[impl kiln.web.design_system.scenario.provenance] -->
-- [Extend an existing project registry](operator/deploy-and-upgrade.md#extend-an-existing-project-registry) and [Monorepo projects](operator/deploy-and-upgrade.md#monorepo-projects) <!-- r[related kiln.web.projects.onixresearch] r[verify kiln.web.projects.onixresearch] -->
-- [Optional signed COB workspace](operator/deploy-and-upgrade.md#optional-signed-cob-workspace) and [Optional read-only COB browser](operator/deploy-and-upgrade.md#optional-read-only-cob-browser) <!-- r[related kiln.dashboard.cobs.population] r[related kiln.dashboard.cobs.population.scenario.import] r[verify kiln.dashboard.cobs.population] r[verify kiln.dashboard.cobs.population.scenario.import] -->
-- [Supervised deployment](operator/deploy-and-upgrade.md#supervised-deployment) and [Internal developer loop](operator/deploy-and-upgrade.md#internal-developer-loop)
-- [Optional interactive change review](operator/deploy-and-upgrade.md#optional-interactive-change-review) and [Jujutsu change-ID intake](operator/deploy-and-upgrade.md#jujutsu-change-id-intake) <!-- r[verify kiln.review.keyboard.navigation.scenario.targets] r[verify kiln.review.keyboard.actions.scenario.cancel] -->
-
-### Fleet, Factory, and observation
-- Status and Observation projection
-- Logs and follow, Wait, Capacity and readiness, and Controls
-- SQLite event store
-
-### CI and providers
-- [Local reference run](operator/ci-and-providers.md#local-reference-run) <!-- r[verify kiln.toolchain.pin.scenario.shell] r[verify kiln.toolchain.pin.scenario.older] -->
-- [Isolated Patchgate review](operator/ci-and-providers.md#isolated-patchgate-review)
-- [Nix job discovery](operator/ci-and-providers.md#nix-job-discovery) and [Aspen native runtime](operator/ci-and-providers.md#aspen-native-runtime)
-- [GitHub CI adapter](operator/ci-and-providers.md#github-ci-adapter) and [Gitea and Forgejo CI adapter](operator/ci-and-providers.md#gitea-and-forgejo-ci-adapter) <!-- r[impl kiln.lattice.runtime_pin] -->
-- [Iroh remote workflow execution](operator/ci-and-providers.md#iroh-remote-workflow-execution)
-- [Radicle source-to-build composition](operator/ci-and-providers.md#radicle-source-to-build-composition)
-
-### Recovery, qualification, and campaigns
-- [Recovery](operator/recovery-and-qualification.md#recovery)
-- [Isolated maintained-cohort OnixOS pilot](operator/recovery-and-qualification.md#isolated-maintained-cohort-onixos-pilot)
-- [Readiness reconciliation and qualification (2026-11-06)](operator/recovery-and-qualification.md#readiness-reconciliation-and-qualification-2026-11-06) <!-- r[impl kiln.microvm.confinement.nonclaims] -->
-- [Selected campaign progress and blockers](operator/recovery-and-qualification.md#selected-campaign-progress-and-blockers)
-- [Campaign controls and decision inbox](operator/recovery-and-qualification.md#campaign-controls-and-decision-inbox)
-- [Runbooks and parent fan-out runs](operator/recovery-and-qualification.md#runbooks-and-parent-fan-out-runs) and [Runbook result roll-ups](operator/recovery-and-qualification.md#runbook-result-roll-ups)
-- [Native SDLC operator controls](operator/recovery-and-qualification.md#native-sdlc-operator-controls) and [Cairn changes](operator/recovery-and-qualification.md#cairn-changes)
+- **Implementation authority:** Claims, renewals, dispatch, submission, verification, publication, and lifecycle completion require an admitted authority profile; unconfigured protected operations fail closed before external effects.
+- **Jujutsu (`intake.jujutsu`) boundary:** <!-- r[impl kiln.review.jj_intake.surface] --> Strictly read-only (`--ignore-working-copy --at-op <head>`, `JJ_CONFIG=/dev/null`); full 32-char change IDs only; recorded `jj` fields remain provider facts, never Kiln identities or write/merge authority.
+- **Vanilla-JS frontend freeze:** `crates/kiln-web-service/src/*.js` is frozen to bug-fixes-only while Rats/WASM cockpit replaces it (enforced by `crates/kiln-conformance/tests/repo_invariants.rs` and [`console-port-inventory.json`](console-port-inventory.json)).
+- **Web console & exploration containment:** Disposable `/examples` sessions use isolated stores and never contact external providers or authorize host mutations. <!-- r[impl kiln.review.noise.authority] r[impl kiln.web.exploration.scenario.deploy] r[impl kiln.web.exploration.scenario.tailnet] r[impl kiln.web.exploration.browser_property_rail.scenario.cohort] r[impl kiln.web.topbar_containment.scenario.host_safety] r[verify kiln.web.topbar_containment] r[verify kiln.web.topbar_containment.scenario.controls] r[verify kiln.web.topbar_containment.scenario.evidence] r[verify kiln.web.topbar_containment.scenario.host_safety] r[verify kiln.web.topbar_containment.scenario.location] r[verify kiln.web.exploration.browser_property_rail.scenario.evidence] r[verify kiln.web.exploration.browser_property_rail.scenario.isolation] r[verify kiln.web.projects.onixresearch] r[verify kiln.dashboard.cobs.population] r[verify kiln.dashboard.cobs.population.scenario.import] r[verify kiln.review.keyboard.navigation.scenario.targets] r[verify kiln.review.keyboard.actions.scenario.cancel] -->
+- **Multi-host deployment:** Deploy Kiln control-plane and client updates from `onix-core` `main` to both `britton-desktop` and `aspen3` (`onix-deploy aspen3`) to keep `kiln-fleet` and `kiln-branchfs-fuse` in lockstep.
