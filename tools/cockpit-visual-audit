@@ -267,6 +267,7 @@ async function runAudit(opts) {
 
   const consoleErrors = [];
   const httpErrors = [];
+  const assetVersions = { js: [], wasm: [] };
   const captures = [];
   const hashChecks = [];
   let cdp = null;
@@ -304,10 +305,16 @@ async function runAudit(opts) {
     });
     cdp.on('Network.responseReceived', (params) => {
       const status = params.response?.status ?? 0;
+      const respUrl = params.response?.url || '';
+      if (respUrl.includes('kiln_cockpit_gui.js')) {
+        assetVersions.js.push(respUrl);
+      } else if (respUrl.includes('kiln_cockpit_gui_bg.wasm')) {
+        assetVersions.wasm.push(respUrl);
+      }
       if (status >= 400) {
         httpErrors.push({
           status,
-          url: params.response?.url || '',
+          url: respUrl,
           type: params.type || '',
         });
       }
@@ -318,6 +325,52 @@ async function runAudit(opts) {
     await waitForCockpitReady(cdp, opts.timeoutMs);
     // Allow initial SSE / /api/cockpit/pulse hydration to complete before capturing tab 01
     await sleep(Math.max(opts.settleMs, 2200));
+
+    // Fail-closed DOM boot integrity check: forbid visible fatal overlay, LinkError text, or unmounted canvas
+    const bootHealth = await evalJs(
+      cdp,
+      `(() => {
+        const text = (document.body ? document.body.innerText : '') || '';
+        const canvas = document.querySelector('canvas');
+        const rect = canvas ? canvas.getBoundingClientRect() : null;
+        const overlay = document.getElementById('boot-overlay');
+        const overlayVisible = Boolean(overlay && !overlay.hidden && getComputedStyle(overlay).display !== 'none');
+        const fatalMatched = /Cockpit failed to load|Cockpit graphics init failed|LinkError|must be callable/i.test(text);
+        return {
+          canvas_mounted: Boolean(canvas && rect && rect.width >= 200 && rect.height >= 200),
+          canvas_width: rect ? Math.round(rect.width) : 0,
+          canvas_height: rect ? Math.round(rect.height) : 0,
+          overlay_visible: overlayVisible,
+          fatal_text_present: fatalMatched,
+          fatal_excerpt: fatalMatched ? text.slice(0, 300) : '',
+        };
+      })()`
+    );
+
+    const extractVer = (u) => {
+      try {
+        const v = new URL(u).searchParams.get('v');
+        return v && /^[0-9a-f]{16}$/.test(v) ? v : null;
+      } catch {
+        return null;
+      }
+    };
+    const jsVers = [...new Set(assetVersions.js.map(extractVer).filter(Boolean))];
+    const wasmVers = [...new Set(assetVersions.wasm.map(extractVer).filter(Boolean))];
+    const assetPinning = {
+      js_urls: assetVersions.js,
+      wasm_urls: assetVersions.wasm,
+      js_versions: jsVers,
+      wasm_versions: wasmVers,
+      passed:
+        assetVersions.js.length > 0 &&
+        assetVersions.wasm.length > 0 &&
+        assetVersions.js.every((u) => extractVer(u) !== null) &&
+        assetVersions.wasm.every((u) => extractVer(u) !== null) &&
+        jsVers.length === 1 &&
+        wasmVers.length === 1 &&
+        jsVers[0] === wasmVers[0],
+    };
 
     // Capture all 9 Cockpit tabs + scrolled 02-machines
     for (const tab of COCKPIT_TABS) {
@@ -378,9 +431,17 @@ async function runAudit(opts) {
 
     const allHashesPassed = hashChecks.every((c) => c.passed);
     const allCapturesNonEmpty = captures.every((c) => c.bytes > 0);
+    const bootOk = Boolean(
+      bootHealth &&
+        bootHealth.canvas_mounted &&
+        !bootHealth.overlay_visible &&
+        !bootHealth.fatal_text_present
+    );
     const passed =
       consoleErrors.length === 0 &&
       httpErrors.length === 0 &&
+      bootOk &&
+      assetPinning.passed &&
       allHashesPassed &&
       allCapturesNonEmpty;
 
@@ -391,6 +452,8 @@ async function runAudit(opts) {
       ssr_url: ssrUrl,
       out_dir: opts.outDir,
       captured_count: captures.length,
+      boot_health: bootHealth,
+      asset_pinning: assetPinning,
       captures,
       hash_checks: hashChecks,
       console_errors: consoleErrors,

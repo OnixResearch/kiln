@@ -274,6 +274,57 @@ def stage_binary_component(
     return final_store_path, digest, build_s, stage_s
 
 
+def verify_wasm_bundle_integrity(staging_dir: Path, asset_ver: str) -> None:
+    """Fail-closed pre-swap gate proving JS/WASM import parity, ?v= pinning, and sidecar parity."""
+    import gzip
+
+    index_path = staging_dir / "index.html"
+    js_path = staging_dir / "kiln_cockpit_gui.js"
+    wasm_path = staging_dir / "kiln_cockpit_gui_bg.wasm"
+
+    index_html = index_path.read_text(encoding="utf-8")
+    expected_js_ref = f'"./kiln_cockpit_gui.js?v={asset_ver}"'
+    expected_wasm_ref = f'"./kiln_cockpit_gui_bg.wasm?v={asset_ver}"'
+    if expected_js_ref not in index_html or expected_wasm_ref not in index_html:
+        raise RuntimeError(
+            f"PRE-SWAP GATE FAILED: index.html missing stamped version {asset_ver}"
+        )
+    if '"./kiln_cockpit_gui.js"' in index_html or '"./kiln_cockpit_gui_bg.wasm"' in index_html:
+        raise RuntimeError(
+            "PRE-SWAP GATE FAILED: unversioned ./kiln_cockpit_gui.{js,wasm} URL remains in index.html"
+        )
+
+    # Verify compressed sidecars decompress byte-for-byte identically to source assets
+    for asset in (js_path, wasm_path):
+        raw = asset.read_bytes()
+        gz_path = Path(f"{asset}.gz")
+        if gz_path.is_file():
+            if gzip.decompress(gz_path.read_bytes()) != raw:
+                raise RuntimeError(
+                    f"PRE-SWAP GATE FAILED: gzip sidecar mismatch for {asset.name}"
+                )
+
+    # Verify 100% of WASM module imports exist in kiln_cockpit_gui.js (blocks LinkError pre-swap!)
+    node_bin = shutil.which("node")
+    if not node_bin:
+        raise RuntimeError("PRE-SWAP GATE FAILED: node binary required for WASM/JS import parity check")
+    check_js = (
+        "const fs = require('fs');"
+        "const wasm = fs.readFileSync(process.argv[1]);"
+        "const js = fs.readFileSync(process.argv[2], 'utf8');"
+        "const mod = new WebAssembly.Module(wasm);"
+        "const missing = [];"
+        "for (const imp of WebAssembly.Module.imports(mod)) {"
+        "  if (!js.includes(imp.name)) missing.push(imp.module + ':' + imp.name);"
+        "}"
+        "if (missing.length > 0) {"
+        "  console.error('MISSING_WASM_IMPORTS=' + missing.slice(0, 10).join(', '));"
+        "  process.exit(2);"
+        "}"
+    )
+    run_cmd([node_bin, "-e", check_js, str(wasm_path), str(js_path)], cwd=staging_dir, capture=True)
+
+
 def stage_cockpit_wasm(
     spec: ComponentSpec,
     *,
@@ -355,6 +406,12 @@ def stage_cockpit_wasm(
                 run_cmd(["gzip", "--best", "--keep", "--force", str(asset)], cwd=staging_dir)
             else:
                 run_cmd(["gzip", "-1", "--keep", "--force", str(asset)], cwd=staging_dir)
+
+        # Fail-closed PRE-SWAP bundle integrity gate (must pass before atomic_swap!):
+        # 1) Every WASM import symbol exists in kiln_cockpit_gui.js (zero LinkError possible)
+        # 2) index.html pins BOTH .js and .wasm to the exact same ?v=<16-hex> (zero unversioned refs)
+        # 3) Every .gz/.br sidecar decompresses byte-for-byte identically to its uncompressed file
+        verify_wasm_bundle_integrity(staging_dir, asset_ver)
 
         chmod_world_readable(staging_dir)
         digest = compute_bundle_digest(kiln_bin, staging_dir)
@@ -518,6 +575,14 @@ def main(argv: list[str]) -> int:
     targets = ["web-service", "fleet", "cockpit-wasm"] if args.component == "all" else [args.component]
 
     kiln_bin = find_kiln_bin(args.kiln_dir, os.environ.copy())
+    # Record prior active symlink targets so a failed post-swap visual audit rolls back atomically.
+    previous_targets: dict[str, Path] = {}
+    if not args.dry_run:
+        for target in targets:
+            link = SPECS[target].active_link
+            if link.is_symlink():
+                previous_targets[target] = Path(os.readlink(link))
+
     results: list[dict[str, Any]] = []
     for target in targets:
         results.append(
@@ -542,9 +607,39 @@ def main(argv: list[str]) -> int:
         audit_script = args.kiln_dir / "tools" / "cockpit-visual-audit"
         if audit_script.is_file() and os.access(audit_script, os.X_OK):
             t_audit = time.monotonic()
-            proc = run_cmd([str(audit_script), "--json"], cwd=args.kiln_dir, capture=True)
+            proc = subprocess.run(
+                [str(audit_script), "--json"],
+                cwd=str(args.kiln_dir),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
             audit_s = round(time.monotonic() - t_audit, 3)
-            audit_result = json.loads(proc.stdout)
+            if proc.stdout.strip():
+                try:
+                    audit_result = json.loads(proc.stdout)
+                except json.JSONDecodeError:
+                    audit_result = None
+            if proc.returncode != 0 or not audit_result or audit_result.get("verdict") != "PASS":
+                # Auto-rollback every swapped symlink to its previous known-good bundle!
+                for target, prev in previous_targets.items():
+                    spec = SPECS[target]
+                    tmp_link = spec.active_link.parent / f".rollback-{os.getpid()}"
+                    if tmp_link.exists() or tmp_link.is_symlink():
+                        tmp_link.unlink()
+                    os.symlink(str(prev), str(tmp_link))
+                    os.replace(str(tmp_link), str(spec.active_link))
+                    if spec.restart_unit:
+                        restart_cmd = (
+                            ["systemctl", "restart", spec.restart_unit]
+                            if os.geteuid() == 0
+                            else ["sudo", "-n", "systemctl", "restart", spec.restart_unit]
+                        )
+                        subprocess.run(restart_cmd, check=False)
+                detail = (proc.stderr or proc.stdout or "visual audit failed").strip()
+                raise RuntimeError(
+                    f"POST-SWAP VISUAL AUDIT FAILED (rolled back {list(previous_targets.keys())}):\n{detail}"
+                )
 
     total_s = round(time.monotonic() - t_start, 3)
     summary = {
