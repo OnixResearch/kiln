@@ -40,6 +40,12 @@ pub const MAX_SWARM_SNIPPET_CHARS: usize = 200;
 pub struct FleetPulseSnapshot {
     pub schema: String,
     pub observed_at_ms: u64,
+    #[serde(default)]
+    pub total_sessions: u32,
+    #[serde(default)]
+    pub cas_peers_online: u32,
+    #[serde(default)]
+    pub cas_peers_total: u32,
     pub active_agents: Vec<ActiveAgentSummary>,
     pub hosts: Vec<HostPulseSummary>,
     pub swarm_news: Vec<SwarmNewsSummary>,
@@ -124,6 +130,15 @@ pub struct LatticeRunSummary {
     pub duration_ms: Option<u64>,
 }
 
+/// One DRM card telemetry reading collected from `/sys/class/drm/card*/device`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrmGpuReading {
+    pub card_name: String,
+    pub gpu_util_pct: Option<u8>,
+    pub vram_used_mib: Option<u64>,
+    pub vram_total_mib: Option<u64>,
+}
+
 /// Local host observations gathered by the imperative shell before pure merging.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalHostTelemetry {
@@ -175,6 +190,9 @@ pub fn build_pulse_snapshot(inputs: PulseInputs<'_>) -> FleetPulseSnapshot {
     );
 
     let mut swarm_news = inputs.swarm_news;
+    for item in &mut swarm_news {
+        item.author = sanitize_swarm_author(&item.author);
+    }
     if swarm_news.len() > MAX_SWARM_NEWS {
         swarm_news.truncate(MAX_SWARM_NEWS);
     }
@@ -182,9 +200,25 @@ pub fn build_pulse_snapshot(inputs: PulseInputs<'_>) -> FleetPulseSnapshot {
     let mut lattice_runs = inputs.lattice_runs;
     sort_and_cap_lattice_runs(&mut lattice_runs);
 
+    let total_sessions = hosts.iter().fold(0_u32, |acc, host| {
+        acc.saturating_add(u32::try_from(host.sessions).unwrap_or(u32::MAX))
+    });
+    let cas_peers_total = u32::try_from(inputs.cas_online_by_host.len()).unwrap_or(u32::MAX);
+    let cas_peers_online = u32::try_from(
+        inputs
+            .cas_online_by_host
+            .values()
+            .filter(|&&online| online)
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+
     FleetPulseSnapshot {
         schema: FLEET_PULSE_SCHEMA.to_owned(),
         observed_at_ms: inputs.observed_at_ms,
+        total_sessions,
+        cas_peers_online,
+        cas_peers_total,
         active_agents,
         hosts,
         swarm_news,
@@ -847,9 +881,7 @@ pub fn parse_swarm_news_json(bytes: &[u8], group: &str) -> Vec<SwarmNewsSummary>
                 .get("from")
                 .or_else(|| row.get("author"))
                 .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .unwrap_or("")
-                .to_owned();
+                .map_or_else(String::new, sanitize_swarm_author);
             let subject = row
                 .get("subject")
                 .and_then(serde_json::Value::as_str)
@@ -1053,6 +1085,76 @@ pub fn is_vmm_process_name(comm: &str) -> bool {
         || name.starts_with("chaoscontrol-")
         || name == "qemu"
         || name.starts_with("qemu-system")
+}
+
+/// Select the primary DRM GPU from card readings, preferring the GPU with the largest
+/// `vram_total_mib` so discrete GPUs win over integrated GPUs, with deterministic tie-breaking
+/// by highest `gpu_util_pct` and then `card_name` ascending.
+///
+/// Candidates with no telemetry metrics at all are ignored.
+#[must_use]
+pub fn select_primary_drm_gpu(candidates: &[DrmGpuReading]) -> Option<DrmGpuReading> {
+    candidates
+        .iter()
+        .filter(|c| {
+            c.gpu_util_pct.is_some() || c.vram_used_mib.is_some() || c.vram_total_mib.is_some()
+        })
+        .max_by(|a, b| {
+            a.vram_total_mib
+                .unwrap_or(0)
+                .cmp(&b.vram_total_mib.unwrap_or(0))
+                .then_with(|| a.vram_total_mib.is_some().cmp(&b.vram_total_mib.is_some()))
+                .then_with(|| {
+                    a.gpu_util_pct
+                        .unwrap_or(0)
+                        .cmp(&b.gpu_util_pct.unwrap_or(0))
+                })
+                .then_with(|| a.gpu_util_pct.is_some().cmp(&b.gpu_util_pct.is_some()))
+                .then_with(|| b.card_name.cmp(&a.card_name))
+        })
+        .cloned()
+}
+
+/// Strip trailing RFC-5322 `<...@...>` angle-bracket email boilerplate from a `swarm-news`
+/// author string and collapse excess whitespace.
+///
+/// If the input contains only an `<email@host>` token with no leading display name,
+/// the angle brackets are stripped and the trimmed email address is preserved.
+#[must_use]
+pub fn sanitize_swarm_author(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let cleaned = if let Some(without_gt) = trimmed.strip_suffix('>')
+        && let Some(lt_idx) = without_gt.rfind('<')
+    {
+        let inside = without_gt[lt_idx + 1..].trim();
+        if inside.contains('@') {
+            let prefix = without_gt[..lt_idx].trim();
+            if prefix.is_empty() {
+                inside
+            } else {
+                prefix
+            }
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    collapse_whitespace(cleaned)
+}
+
+fn collapse_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (idx, part) in input.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 /// Parse an unsigned integer from a sysfs metric file (e.g. `gpu_busy_percent`, `mem_info_vram_used`).

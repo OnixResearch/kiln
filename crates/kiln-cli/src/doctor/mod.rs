@@ -188,19 +188,38 @@ fn probe_factory_host(
     fleet_url: Option<&str>,
 ) -> core::FactoryProbeFacts {
     let mantle_binary = context.find_executable_on_path("mantle");
-    let mantle_store_prefix = context
-        .mantle_store
-        .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from(core::DEFAULT_MANTLE_STORE_PREFIX));
-    let mantle_store_exists = mantle_store_prefix.is_dir();
+    let env_store_dir = read_non_empty_env_path("KILN_MANTLE_STORE_DIR");
+    let env_store =
+        read_non_empty_env_path("KILN_MANTLE_STORE").or_else(|| context.mantle_store.clone());
+    let (mantle_store_prefix, mantle_store_exists) = core::select_mantle_store_prefix(
+        env_store_dir.as_deref(),
+        env_store.as_deref(),
+        std::path::Path::is_dir,
+    );
     let mantle_store_writable = mantle_store_exists
         && std::fs::metadata(&mantle_store_prefix)
             .is_ok_and(|meta| !meta.permissions().readonly());
 
-    let mantle_rust_cache_socket = core::MANTLE_RUST_CACHE_SOCKET_CANDIDATES
-        .iter()
-        .map(std::path::PathBuf::from)
-        .find(|path| path.exists());
+    let env_rust_cache_socket = read_non_empty_env_path("MANTLE_RUST_CACHE_SOCKET");
+    let kiln_env_rust_cache_socket = read_non_empty_env_path("KILN_MANTLE_RUST_CACHE_SOCKET");
+    let socket_candidates = core::resolve_mantle_rust_cache_socket_candidates(
+        env_rust_cache_socket.as_deref(),
+        kiln_env_rust_cache_socket.as_deref(),
+    );
+    let mantle_rust_cache_socket = find_mantle_rust_cache_socket(&socket_candidates);
+
+    let cas_peers_path = read_non_empty_env_path("KILN_MANTLE_CAS_PEERS_FILE")
+        .unwrap_or_else(|| std::path::PathBuf::from(core::DEFAULT_MANTLE_CAS_PEERS_FILE));
+    let cas_peers_json = std::fs::read_to_string(&cas_peers_path).ok();
+    let local_hostname = read_local_hostname();
+    let cas_targets = core::resolve_local_cas_http_targets(
+        cas_peers_json.as_deref(),
+        local_hostname.as_deref(),
+    );
+    let mantle_cas_http_health = Some(probe_cas_http_health_targets(
+        &cas_targets,
+        std::time::Duration::from_millis(core::MANTLE_CAS_PROBE_TIMEOUT_MS),
+    ));
 
     let kiln_fleet_binary = find_tool(context, "kiln-fleet");
     let branchfs_binary = core::BRANCHFS_BINARY_CANDIDATES
@@ -227,12 +246,108 @@ fn probe_factory_host(
         mantle_store_writable,
         mantle_rust_cache_socket,
         mantle_rust_cache_service_active: None,
+        mantle_cas_http_health,
         kiln_fleet_binary,
         kiln_fleet_url: fleet_url.map(str::to_owned),
         kiln_fleet_reachable,
         branchfs_binary,
         fuse_device_present,
     }
+}
+
+fn read_non_empty_env_path(key: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(key)
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn read_local_hostname() -> Option<String> {
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// Returns `true` iff `path` exists as a Unix domain socket via `symlink_metadata`.
+#[must_use]
+pub(crate) fn is_unix_socket(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+/// Find the first candidate path that is a Unix domain socket.
+#[must_use]
+pub(crate) fn find_mantle_rust_cache_socket(
+    candidates: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    candidates.iter().find(|path| is_unix_socket(path)).cloned()
+}
+
+/// Probe candidate `host:port` endpoints with a bounded TCP `GET /v1/cas/health`.
+pub(crate) fn probe_cas_http_health_targets(
+    targets: &[String],
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let mut last_error = "no CAS HTTP endpoints configured".to_owned();
+    for target in targets {
+        match probe_single_cas_http_target(target, timeout) {
+            Ok(_) => return Ok(target.clone()),
+            Err(err) => {
+                last_error = format!("{target}: {err}");
+            }
+        }
+    }
+    Err(last_error)
+}
+
+fn probe_single_cas_http_target(
+    target: &str,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+
+    let sock_addr = if let Ok(parsed) = target.parse::<SocketAddr>() {
+        parsed
+    } else {
+        target
+            .to_socket_addrs()
+            .map_err(|err| format!("resolve failed: {err}"))?
+            .next()
+            .ok_or_else(|| "no resolved socket address".to_owned())?
+    };
+
+    let mut stream = TcpStream::connect_timeout(&sock_addr, timeout)
+        .map_err(|err| format!("connect failed: {err}"))?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|err| format!("read timeout failed: {err}"))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|err| format!("write timeout failed: {err}"))?;
+
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n",
+        core::MANTLE_CAS_HEALTH_PATH
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|err| format!("write failed: {err}"))?;
+
+    let mut buffer = [0_u8; 1024];
+    let bytes_read = stream
+        .read(&mut buffer)
+        .map_err(|err| format!("read failed: {err}"))?;
+    let response = String::from_utf8_lossy(buffer.get(..bytes_read).unwrap_or(&[]));
+    core::parse_cas_health_response(&response)
 }
 
 fn find_tool(

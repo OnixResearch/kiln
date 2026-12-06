@@ -234,7 +234,7 @@ fn read_local_drm_gpu_telemetry(drm_root: &Path) -> (Option<u8>, Option<u64>, Op
     let Ok(entries) = std::fs::read_dir(drm_root) else {
         return (None, None, None);
     };
-    let mut card_dirs: Vec<PathBuf> = entries
+    let mut card_dirs: Vec<(String, PathBuf)> = entries
         .take(MAX_DRM_CARDS.saturating_mul(4))
         .flatten()
         .filter_map(|entry| {
@@ -246,16 +246,20 @@ fn read_local_drm_gpu_telemetry(drm_root: &Path) -> (Option<u8>, Option<u64>, Op
                     .strip_prefix("card")
                     .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
             {
-                Some(entry.path())
+                Some((name_str.to_owned(), entry.path()))
             } else {
                 None
             }
         })
         .collect();
-    card_dirs.sort();
+    card_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for card_dir in card_dirs.into_iter().take(MAX_DRM_CARDS) {
+    let mut readings = Vec::new();
+    for (card_name, card_dir) in card_dirs.into_iter().take(MAX_DRM_CARDS) {
         let device_dir = card_dir.join("device");
+        if !device_dir.is_dir() {
+            continue;
+        }
         let gpu_util_pct = read_sysfs_u64(&device_dir.join("gpu_busy_percent"))
             .and_then(|v| u8::try_from(v.min(100)).ok());
         let vram_used_mib =
@@ -263,10 +267,22 @@ fn read_local_drm_gpu_telemetry(drm_root: &Path) -> (Option<u8>, Option<u64>, Op
         let vram_total_mib =
             read_sysfs_u64(&device_dir.join("mem_info_vram_total")).map(core::bytes_to_mib);
         if gpu_util_pct.is_some() || vram_used_mib.is_some() || vram_total_mib.is_some() {
-            return (gpu_util_pct, vram_used_mib, vram_total_mib);
+            readings.push(core::DrmGpuReading {
+                card_name,
+                gpu_util_pct,
+                vram_used_mib,
+                vram_total_mib,
+            });
         }
     }
-    (None, None, None)
+    match core::select_primary_drm_gpu(&readings) {
+        Some(primary) => (
+            primary.gpu_util_pct,
+            primary.vram_used_mib,
+            primary.vram_total_mib,
+        ),
+        None => (None, None, None),
+    }
 }
 
 fn read_sysfs_u64(path: &Path) -> Option<u64> {

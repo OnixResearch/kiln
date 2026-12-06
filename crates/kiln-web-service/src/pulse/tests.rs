@@ -3,13 +3,14 @@ use std::collections::BTreeMap;
 use serde_json::json;
 
 use super::core::{
-    DeployReceiptSummary, FleetPulseSnapshot, LatticeRunSummary, LocalHostTelemetry, PulseInputs,
-    RawReceiptInput, SwarmNewsSummary, build_pulse_snapshot, bytes_to_mib, compute_config_synced,
-    count_active_agents_by_host, is_vmm_process_name, parse_active_agents,
+    DeployReceiptSummary, DrmGpuReading, FleetPulseSnapshot, LatticeRunSummary, LocalHostTelemetry,
+    PulseInputs, RawReceiptInput, SwarmNewsSummary, build_pulse_snapshot, bytes_to_mib,
+    compute_config_synced, count_active_agents_by_host, is_vmm_process_name, parse_active_agents,
     parse_and_sort_deploy_receipts, parse_lattice_run_json, parse_lattice_runs_list_output,
-    parse_swarm_news_json, parse_sysfs_u64, path_basename, DEPLOY_RECEIPT_SCHEMA,
-    FLEET_PULSE_SCHEMA, MAX_ACTIVE_AGENTS, MAX_DEPLOY_RECEIPTS, MAX_LATTICE_RUNS, MAX_PULSE_HOSTS,
-    MAX_SWARM_NEWS, MAX_TOUCHED_SAMPLE, SHIP_RECEIPT_SCHEMA,
+    parse_swarm_news_json, parse_sysfs_u64, path_basename, sanitize_swarm_author,
+    select_primary_drm_gpu, DEPLOY_RECEIPT_SCHEMA, FLEET_PULSE_SCHEMA, MAX_ACTIVE_AGENTS,
+    MAX_DEPLOY_RECEIPTS, MAX_LATTICE_RUNS, MAX_PULSE_HOSTS, MAX_SWARM_NEWS, MAX_TOUCHED_SAMPLE,
+    SHIP_RECEIPT_SCHEMA,
 };
 
 #[test]
@@ -805,5 +806,233 @@ fn machine_targeted_claims_attribute_to_target_host_and_deduplicate() -> Result<
         .find(|h| h.host == "britton-desktop")
         .ok_or_else(|| "missing britton-desktop".to_owned())?;
     assert_eq!(desktop.active_agents, 2);
+    Ok(())
+}
+
+#[test]
+fn select_primary_drm_gpu_prefers_discrete_vram_and_tiebreaks_deterministically() -> Result<(), String>
+{
+    assert_eq!(select_primary_drm_gpu(&[]), None);
+    assert_eq!(
+        select_primary_drm_gpu(&[DrmGpuReading {
+            card_name: "card0".to_owned(),
+            gpu_util_pct: None,
+            vram_used_mib: None,
+            vram_total_mib: None,
+        }]),
+        None
+    );
+
+    // 2 GiB iGPU on card0 must not shadow 32 GiB discrete GPU on card1 even if card0 is busier.
+    let igpu = DrmGpuReading {
+        card_name: "card0".to_owned(),
+        gpu_util_pct: Some(50),
+        vram_used_mib: Some(104),
+        vram_total_mib: Some(2048),
+    };
+    let discrete = DrmGpuReading {
+        card_name: "card1".to_owned(),
+        gpu_util_pct: Some(12),
+        vram_used_mib: Some(4096),
+        vram_total_mib: Some(32_768),
+    };
+    let winner = select_primary_drm_gpu(&[igpu, discrete.clone()])
+        .ok_or_else(|| "expected discrete GPU winner".to_owned())?;
+    assert_eq!(winner, discrete);
+
+    // Equal VRAM ties break by highest gpu_util_pct.
+    let gpu_idle = DrmGpuReading {
+        card_name: "card0".to_owned(),
+        gpu_util_pct: Some(5),
+        vram_used_mib: Some(1024),
+        vram_total_mib: Some(24_576),
+    };
+    let gpu_busy = DrmGpuReading {
+        card_name: "card1".to_owned(),
+        gpu_util_pct: Some(88),
+        vram_used_mib: Some(12_000),
+        vram_total_mib: Some(24_576),
+    };
+    assert_eq!(
+        select_primary_drm_gpu(&[gpu_idle, gpu_busy.clone()]),
+        Some(gpu_busy)
+    );
+
+    // Equal VRAM and equal util break deterministically by card_name ascending regardless of order.
+    let card1 = DrmGpuReading {
+        card_name: "card1".to_owned(),
+        gpu_util_pct: Some(20),
+        vram_used_mib: Some(2048),
+        vram_total_mib: Some(16_384),
+    };
+    let card0 = DrmGpuReading {
+        card_name: "card0".to_owned(),
+        gpu_util_pct: Some(20),
+        vram_used_mib: Some(2048),
+        vram_total_mib: Some(16_384),
+    };
+    assert_eq!(select_primary_drm_gpu(&[card1, card0.clone()]), Some(card0));
+
+    // Shell scan: card0 (2 GiB iGPU), card0-DP-1 (connector), card1 (24 GiB discrete), card2 (no device dir).
+    let drm = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let c0_dev = drm.path().join("card0/device");
+    let c0_conn = drm.path().join("card0-DP-1/device");
+    let c1_dev = drm.path().join("card1/device");
+    let c2_dir = drm.path().join("card2");
+    std::fs::create_dir_all(&c0_dev).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&c0_conn).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&c1_dev).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&c2_dir).map_err(|e| e.to_string())?;
+
+    let mib = 1024_u64 * 1024;
+    std::fs::write(c0_dev.join("gpu_busy_percent"), "0\n").map_err(|e| e.to_string())?;
+    std::fs::write(c0_dev.join("mem_info_vram_used"), format!("{}\n", 104 * mib))
+        .map_err(|e| e.to_string())?;
+    std::fs::write(
+        c0_dev.join("mem_info_vram_total"),
+        format!("{}\n", 2048 * mib),
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Bogus huge VRAM under connector subdir must be ignored.
+    std::fs::write(c0_conn.join("gpu_busy_percent"), "99\n").map_err(|e| e.to_string())?;
+    std::fs::write(
+        c0_conn.join("mem_info_vram_total"),
+        format!("{}\n", 131_072 * mib),
+    )
+    .map_err(|e| e.to_string())?;
+
+    std::fs::write(c1_dev.join("gpu_busy_percent"), "64\n").map_err(|e| e.to_string())?;
+    std::fs::write(
+        c1_dev.join("mem_info_vram_used"),
+        format!("{}\n", 8192 * mib),
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        c1_dev.join("mem_info_vram_total"),
+        format!("{}\n", 24_576 * mib),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let (util, used, total) = super::read_local_drm_gpu_telemetry(drm.path());
+    assert_eq!((util, used, total), (Some(64), Some(8192), Some(24_576)));
+    Ok(())
+}
+
+#[test]
+fn sanitize_swarm_author_strips_rfc5322_email_and_handles_edge_cases() -> Result<(), String> {
+    assert_eq!(
+        sanitize_swarm_author(
+            "omp on britton-desktop, session unit2nix-four-way <britton-desktop+3834674392b3@swarm.local>"
+        ),
+        "omp on britton-desktop, session unit2nix-four-way"
+    );
+    assert_eq!(
+        sanitize_swarm_author("  omp   on   aspen3,   session   abc   <aspen3+123@swarm.local>  "),
+        "omp on aspen3, session abc"
+    );
+    assert_eq!(sanitize_swarm_author("agent-b"), "agent-b");
+    assert_eq!(
+        sanitize_swarm_author("  claude   on   aspen1  "),
+        "claude on aspen1"
+    );
+    assert_eq!(sanitize_swarm_author(""), "");
+    assert_eq!(sanitize_swarm_author("   \t\n  "), "");
+    assert_eq!(
+        sanitize_swarm_author("<britton-desktop+3834674392b3@swarm.local>"),
+        "britton-desktop+3834674392b3@swarm.local"
+    );
+    assert_eq!(
+        sanitize_swarm_author("  <bot@swarm.local>  "),
+        "bot@swarm.local"
+    );
+    // Negative cases: non-email brackets and unclosed brackets are not stripped.
+    assert_eq!(sanitize_swarm_author("<not-an-email>"), "<not-an-email>");
+    assert_eq!(
+        sanitize_swarm_author("agent <unclosed@swarm.local"),
+        "agent <unclosed@swarm.local"
+    );
+
+    // End-to-end through parse_swarm_news_json.
+    let news_bytes = br#"[
+        {
+            "number": 2112,
+            "from": "omp on britton-desktop, session unit2nix-four-way <britton-desktop+3834674392b3@swarm.local>",
+            "subject": "FINISH unit2nix four-way comparison",
+            "date": "Sun, 6 Dec 2026 00:04:20 +0000",
+            "body": "Completed"
+        }
+    ]"#;
+    let parsed = parse_swarm_news_json(news_bytes, "bots.announce");
+    let first = parsed
+        .first()
+        .ok_or_else(|| "missing parsed swarm news item".to_owned())?;
+    assert_eq!(
+        first.author,
+        "omp on britton-desktop, session unit2nix-four-way"
+    );
+    Ok(())
+}
+
+#[test]
+fn pulse_snapshot_summary_counters_and_backward_compat_deserialization() -> Result<(), String> {
+    let machines = json!({
+        "machines": [
+            { "machine": "aspen1", "health": "available", "sessions": 3 },
+            { "machine": "aspen2", "health": "available", "sessions": 0 },
+            { "machine": "aspen3", "health": "available", "sessions": 5 },
+            { "machine": "britton-desktop", "health": "available", "sessions": 2 }
+        ]
+    });
+    let mut cas_map = BTreeMap::new();
+    cas_map.insert("aspen1".to_owned(), true);
+    cas_map.insert("aspen2".to_owned(), false);
+    cas_map.insert("aspen3".to_owned(), true);
+    cas_map.insert("britton-desktop".to_owned(), true);
+
+    let snap = build_pulse_snapshot(PulseInputs {
+        observed_at_ms: 1_796_507_000_000,
+        claims_json: None,
+        machines_json: Some(&machines),
+        cas_online_by_host: &cas_map,
+        local: &LocalHostTelemetry::default(),
+        swarm_news: Vec::new(),
+        deploy_receipts: Vec::new(),
+        lattice_runs: Vec::new(),
+    });
+    assert_eq!(snap.total_sessions, 10);
+    assert_eq!(snap.cas_peers_online, 3);
+    assert_eq!(snap.cas_peers_total, 4);
+
+    // Negative / boundary: empty inputs yield zero counters.
+    let empty_snap = build_pulse_snapshot(PulseInputs {
+        observed_at_ms: 1_796_507_000_000,
+        claims_json: None,
+        machines_json: None,
+        cas_online_by_host: &BTreeMap::new(),
+        local: &LocalHostTelemetry::default(),
+        swarm_news: Vec::new(),
+        deploy_receipts: Vec::new(),
+        lattice_runs: Vec::new(),
+    });
+    assert_eq!(empty_snap.total_sessions, 0);
+    assert_eq!(empty_snap.cas_peers_online, 0);
+    assert_eq!(empty_snap.cas_peers_total, 0);
+
+    // Backward compatibility: older JSON without summary counter fields deserializes with 0 defaults.
+    let legacy_json = json!({
+        "schema": FLEET_PULSE_SCHEMA,
+        "observed_at_ms": 1_796_507_000_000_u64,
+        "active_agents": [],
+        "hosts": [],
+        "swarm_news": [],
+        "deploy_receipts": [],
+        "lattice_runs": []
+    });
+    let decoded: FleetPulseSnapshot =
+        serde_json::from_value(legacy_json).map_err(|e| e.to_string())?;
+    assert_eq!(decoded.total_sessions, 0);
+    assert_eq!(decoded.cas_peers_online, 0);
+    assert_eq!(decoded.cas_peers_total, 0);
     Ok(())
 }

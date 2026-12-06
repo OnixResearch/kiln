@@ -269,13 +269,14 @@ fn tool_availability_reports_optional_mantle_and_bwrap() {
 fn factory_probe_evaluator_passes_when_all_host_components_are_ready() -> Result<(), String> {
     let facts = super::core::FactoryProbeFacts {
         mantle_binary: Some(std::path::PathBuf::from("/run/current-system/sw/bin/mantle")),
-        mantle_store_prefix: std::path::PathBuf::from("/mantle/store"),
+        mantle_store_prefix: std::path::PathBuf::from("/var/lib/kiln-mantle/store"),
         mantle_store_exists: true,
         mantle_store_writable: true,
         mantle_rust_cache_socket: Some(std::path::PathBuf::from(
-            "/run/mantle-rust-cache/cache.sock",
+            "/run/mantle-rust-cache/daemon.sock",
         )),
         mantle_rust_cache_service_active: Some(true),
+        mantle_cas_http_health: Some(Ok("100.110.43.11:7780".to_owned())),
         kiln_fleet_binary: Some(std::path::PathBuf::from(
             "/run/current-system/sw/bin/kiln-fleet",
         )),
@@ -288,7 +289,7 @@ fn factory_probe_evaluator_passes_when_all_host_components_are_ready() -> Result
     };
 
     let checks = super::core::evaluate_factory_probes(&facts, super::core::FactoryProbePolicy::Strict);
-    assert_eq!(checks.len(), 5);
+    assert_eq!(checks.len(), 6);
     assert!(
         checks
             .iter()
@@ -302,7 +303,11 @@ fn factory_probe_evaluator_passes_when_all_host_components_are_ready() -> Result
 
     let summary = super::core::render_diagnostic_summary(&report);
     assert!(summary.contains("[ok] factory.mantle.store:"), "{summary}");
-    assert!(summary.contains("status: ok (ok=5 warn=0 error=0)"), "{summary}");
+    assert!(
+        summary.contains("[ok] factory.mantle_cas_http: mantle-cas-http :7780 healthy"),
+        "{summary}"
+    );
+    assert!(summary.contains("status: ok (ok=6 warn=0 error=0)"), "{summary}");
 
     let json = super::report::render_json(&report)?;
     let decoded: super::Report =
@@ -320,6 +325,7 @@ fn factory_probe_evaluator_flags_degraded_strict_and_unreachable_fleet() -> Resu
         mantle_store_writable: false,
         mantle_rust_cache_socket: None,
         mantle_rust_cache_service_active: Some(false),
+        mantle_cas_http_health: Some(Err("127.0.0.1:7780: connection refused".to_owned())),
         kiln_fleet_binary: None,
         kiln_fleet_url: Some("http://127.0.0.1:8095".to_owned()),
         kiln_fleet_reachable: Some(Err("connection refused".to_owned())),
@@ -346,10 +352,18 @@ fn factory_probe_evaluator_flags_degraded_strict_and_unreachable_fleet() -> Resu
             report.checks
         );
     }
+    assert!(
+        report.checks.iter().any(|check| {
+            check.name == "factory.mantle_cas_http"
+                && check.severity == super::CheckSeverity::Warning
+        }),
+        "expected advisory Warning for factory.mantle_cas_http, got {:?}",
+        report.checks
+    );
 
     let summary = super::core::render_diagnostic_summary(&report);
     assert!(
-        summary.contains("status: failed (ok=1 warn=0 error=4)"),
+        summary.contains("status: failed (ok=1 warn=1 error=4)"),
         "{summary}"
     );
     let json = super::report::render_json(&report)?;
@@ -359,5 +373,180 @@ fn factory_probe_evaluator_flags_degraded_strict_and_unreachable_fleet() -> Resu
         parsed.get("ok").and_then(serde_json::Value::as_bool),
         Some(false)
     );
+    Ok(())
+}
+
+#[test]
+fn unix_socket_detection_accepts_real_socket_and_rejects_regular_files() -> Result<(), String> {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|err| err.to_string())?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "kiln-doctor-sock-{}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+
+    let regular_file = dir.join("not-a-socket.sock");
+    std::fs::write(&regular_file, b"plain file").map_err(|err| err.to_string())?;
+    assert!(
+        !super::is_unix_socket(&regular_file),
+        "regular file must not be treated as a Unix socket"
+    );
+
+    let missing_path = dir.join("missing.sock");
+    assert!(!super::is_unix_socket(&missing_path));
+
+    let sock_path = dir.join("daemon.sock");
+    let _listener =
+        std::os::unix::net::UnixListener::bind(&sock_path).map_err(|err| err.to_string())?;
+    assert!(
+        super::is_unix_socket(&sock_path),
+        "real Unix domain socket must be detected"
+    );
+
+    let found = super::find_mantle_rust_cache_socket(&[
+        missing_path,
+        regular_file.clone(),
+        sock_path.clone(),
+    ]);
+    assert_eq!(found, Some(sock_path.clone()));
+
+    let not_found = super::find_mantle_rust_cache_socket(&[regular_file]);
+    assert_eq!(not_found, None);
+
+    let candidates = super::core::resolve_mantle_rust_cache_socket_candidates(
+        Some(std::path::Path::new("/custom/env.sock")),
+        Some(std::path::Path::new("/custom/kiln.sock")),
+    );
+    assert_eq!(candidates.first(), Some(&std::path::PathBuf::from("/custom/env.sock")));
+    assert_eq!(candidates.get(1), Some(&std::path::PathBuf::from("/custom/kiln.sock")));
+    assert_eq!(
+        candidates.get(2),
+        Some(&std::path::PathBuf::from("/run/mantle-rust-cache/daemon.sock"))
+    );
+
+    drop(_listener);
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn mantle_store_selection_supports_var_lib_fallback_and_env_overrides() {
+    let (selected, exists) = super::core::select_mantle_store_prefix(None, None, |path| {
+        path == std::path::Path::new("/var/lib/kiln-mantle/store")
+    });
+    assert_eq!(selected, std::path::PathBuf::from("/var/lib/kiln-mantle/store"));
+    assert!(exists);
+
+    let (selected_override, override_exists) = super::core::select_mantle_store_prefix(
+        Some(std::path::Path::new("/custom/store-dir")),
+        Some(std::path::Path::new("/custom/store")),
+        |path| path == std::path::Path::new("/custom/store-dir"),
+    );
+    assert_eq!(
+        selected_override,
+        std::path::PathBuf::from("/custom/store-dir")
+    );
+    assert!(override_exists);
+
+    let (selected_missing, missing_exists) =
+        super::core::select_mantle_store_prefix(None, None, |_| false);
+    assert_eq!(
+        selected_missing,
+        std::path::PathBuf::from(super::core::DEFAULT_MANTLE_STORE_PREFIX)
+    );
+    assert!(!missing_exists);
+}
+
+#[test]
+fn cas_http_target_resolution_and_response_parsing_cover_positive_and_negative_cases() {
+    let peers_json = r#"{
+        "schema": "kiln.mantle-cas-peers.v1",
+        "peers": [
+            {
+                "host": "britton-desktop",
+                "address": "100.110.43.11",
+                "cache_endpoint": "http://100.110.43.11:7780"
+            },
+            {
+                "host": "aspen3",
+                "address": "100.108.13.4",
+                "cache_endpoint": "http://100.108.13.4:7780"
+            }
+        ]
+    }"#;
+
+    let targets =
+        super::core::resolve_local_cas_http_targets(Some(peers_json), Some("britton-desktop"));
+    assert_eq!(
+        targets,
+        vec![
+            "100.110.43.11:7780".to_owned(),
+            "127.0.0.1:7780".to_owned()
+        ]
+    );
+
+    let fallback_targets =
+        super::core::resolve_local_cas_http_targets(Some(peers_json), Some("unknown-host"));
+    assert_eq!(fallback_targets, vec!["127.0.0.1:7780".to_owned()]);
+
+    let malformed_targets =
+        super::core::resolve_local_cas_http_targets(Some("{broken"), Some("britton-desktop"));
+    assert_eq!(malformed_targets, vec!["127.0.0.1:7780".to_owned()]);
+
+    assert!(
+        super::core::parse_cas_health_response(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\"}"
+        )
+        .is_ok()
+    );
+    assert!(
+        super::core::parse_cas_health_response("HTTP/1.1 503 Service Unavailable\r\n\r\n").is_err()
+    );
+    assert!(super::core::parse_cas_health_response("").is_err());
+}
+
+#[test]
+fn cas_http_tcp_probe_distinguishes_healthy_and_unhealthy_endpoints() -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let ok_listener = TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
+    let ok_addr = ok_listener.local_addr().map_err(|err| err.to_string())?;
+    let ok_server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = ok_listener.accept() {
+            let mut req = [0_u8; 256];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\"}",
+            );
+        }
+    });
+
+    let ok_result = super::probe_cas_http_health_targets(
+        &[ok_addr.to_string()],
+        std::time::Duration::from_millis(250),
+    );
+    assert_eq!(ok_result, Ok(ok_addr.to_string()));
+    let _ = ok_server.join();
+
+    let err_listener = TcpListener::bind("127.0.0.1:0").map_err(|err| err.to_string())?;
+    let err_addr = err_listener.local_addr().map_err(|err| err.to_string())?;
+    let err_server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = err_listener.accept() {
+            let mut req = [0_u8; 256];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n");
+        }
+    });
+
+    let err_result = super::probe_cas_http_health_targets(
+        &[err_addr.to_string()],
+        std::time::Duration::from_millis(250),
+    );
+    assert!(err_result.is_err(), "503 response must fail health probe");
+    let _ = err_server.join();
     Ok(())
 }
