@@ -388,3 +388,48 @@ fn cargo_metadata_parsers_filter_dev_deps_and_reject_malformed_json() -> Result<
     assert!(parse_cargo_metadata_resolved_edges("{}").is_err());
     Ok(())
 }
+
+#[test]
+fn rejects_radicle_interchange_and_observe_core_provider_edges() -> Result<(), String> {
+    let rules = default_workspace_boundary_rules();
+
+    let edges = edge_map(&[
+        ("onix-kiln-core", &["radicle-cob"]),
+        ("kiln-ci-core", &["opentelemetry-otlp", "prost"]),
+        ("kiln-observe-core", &["kiln-adapter-http-observe", "tokio"]),
+        ("kiln-fleet-core", &["iroh-blobs", "cdevents-sdk"]),
+    ]);
+    let Err(violations) = validate_workspace_dag(&edges, &rules) else {
+        return Err(String::from(
+            "expected radicle, interchange, and kiln-observe-core provider/async edges to fail",
+        ));
+    };
+
+    for (src, dst) in [
+        ("onix-kiln-core", "radicle-cob"),
+        ("kiln-ci-core", "opentelemetry-otlp"),
+        ("kiln-ci-core", "prost"),
+        ("kiln-observe-core", "kiln-adapter-http-observe"),
+        ("kiln-fleet-core", "iroh-blobs"),
+        ("kiln-fleet-core", "cdevents-sdk"),
+    ] {
+        assert!(
+            violations.iter().any(|v| matches!(
+                v,
+                DagViolation::ForbiddenProviderEdge { source_crate, target_crate, .. }
+                    if source_crate == src && target_crate == dst
+            )),
+            "expected ForbiddenProviderEdge {src} -> {dst}, got {violations:?}"
+        );
+    }
+
+    assert!(
+        violations.iter().any(|v| matches!(
+            v,
+            DagViolation::ForbiddenAsyncRuntimeEdge { source_crate, target_crate, .. }
+                if source_crate == "kiln-observe-core" && target_crate == "tokio"
+        )),
+        "expected ForbiddenAsyncRuntimeEdge kiln-observe-core -> tokio, got {violations:?}"
+    );
+    Ok(())
+}

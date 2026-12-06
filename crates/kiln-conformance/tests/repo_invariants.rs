@@ -1,0 +1,590 @@
+//! Executable repository invariants extracted from agent-facing prose.
+//!
+//! Every rule here replaces unstructured instructions in `AGENTS.md` / `CONTRIBUTING.md`
+//! with a deterministic compile-time or test-time check (paired with a negative self-test).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const PURE_CORE_CRATE_DIRS: &[&str] = &[
+    "crates/kiln-types",
+    "crates/kiln-ci-core",
+    "crates/kiln-review-core",
+    "crates/kiln-impl-core",
+    "crates/kiln-fleet-core",
+    "crates/kiln-core",
+    "crates/kiln-ui-core",
+    "crates/kiln-observe-core",
+];
+
+const AMBIENT_EFFECT_PATTERNS: &[&str] = &[
+    "SystemTime::now",
+    "Instant::now",
+    "std::env::var",
+    "std::env::vars",
+    "std::fs::",
+];
+
+const OFF_BY_DEFAULT_EXPERIMENTAL_ADAPTERS: &[&str] = &[
+    "crates/kiln-adapter-slurm",
+    "crates/kiln-adapter-tangled",
+    "crates/kiln-adapter-gitea",
+];
+
+const REQUIRED_CLIPPY_DENY_LINTS: &[&str] = &[
+    "dbg_macro",
+    "expect_used",
+    "indexing_slicing",
+    "panic",
+    "todo",
+    "unimplemented",
+    "unwrap_used",
+];
+
+const FORBIDDEN_PRODUCTION_ALLOW_LINTS: &[&str] = &[
+    "unwrap_used",
+    "expect_used",
+    "indexing_slicing",
+    "unsafe_code",
+    "dbg_macro",
+    "todo",
+    "unimplemented",
+    "wildcard_enum_match_arm",
+    "catch_all_on_enum",
+    "foreign_enum_catch_all",
+    "state_machine_exhaustiveness",
+    "sentinel_fallback",
+    "ignored_result",
+    "unbounded_collection_growth",
+    "explicit_defaults",
+    "unchecked_narrowing",
+    "raw_arithmetic_overflow",
+    "clippy::panic",
+];
+
+const FROZEN_VANILLA_JS_FILES: &[&str] = &[
+    "cairn.js",
+    "code-review.js",
+    "fleet-capacity.js",
+    "fleet-runtime.js",
+    "fleet.js",
+    "icons.js",
+    "inventory.js",
+    "preview-review.js",
+    "preview-runtime.js",
+    "preview-shell.js",
+    "project.js",
+    "receipts.js",
+    "runbooks.js",
+    "source.js",
+    "ui.js",
+    "web.js",
+    "work-board.js",
+    "work-evidence.js",
+    "work-interaction.js",
+    "work.js",
+    "workers.js",
+];
+
+// Bug-fix-only headroom ratchet over frozen baseline (27,395 lines / 1,723,275 bytes).
+const FROZEN_VANILLA_JS_MAX_LINES: usize = 27_450;
+const FROZEN_VANILLA_JS_MAX_BYTES: usize = 1_725_000;
+
+const JJ_FORBIDDEN_FORGE_TOKENS: &[&str] = &[
+    "kiln-forge-shell",
+    "kiln-review-service",
+    "kiln-adapter-github",
+    "kiln-adapter-radicle",
+    "kiln-adapter-gitea",
+    "kiln-adapter-cob",
+    "CollaborationPort",
+    "ForgePort",
+    "CobPort",
+];
+
+fn workspace_root() -> Result<PathBuf, String> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| String::from("could not resolve workspace root from CARGO_MANIFEST_DIR"))
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| format!("failed to read directory {}: {err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("dir entry error in {}: {err}", dir.display()))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Strips `#[cfg(test)]` tail blocks and line comments so production code checks
+/// inspect only non-test code.
+fn strip_cfg_test_sections(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut lines = source.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed == "#[cfg(test)]" || trimmed.starts_with("#[cfg(test)] ") {
+            // Skip until matching closing brace of the annotated item or module,
+            // or single statement ending in `;` (e.g. `#[cfg(test)] mod tests;`).
+            let mut brace_depth: usize = 0;
+            let mut saw_open_brace = false;
+            if let Some(inline_rest) = trimmed.strip_prefix("#[cfg(test)]") {
+                for ch in inline_rest.chars() {
+                    if ch == '{' {
+                        brace_depth = brace_depth.saturating_add(1);
+                        saw_open_brace = true;
+                    } else if ch == '}' {
+                        brace_depth = brace_depth.saturating_sub(1);
+                    }
+                }
+                if (saw_open_brace && brace_depth == 0) || inline_rest.trim_end().ends_with(';') {
+                    continue;
+                }
+            }
+            for skipped in lines.by_ref() {
+                let s_trim = skipped.trim();
+                for ch in skipped.chars() {
+                    if ch == '{' {
+                        brace_depth = brace_depth.saturating_add(1);
+                        saw_open_brace = true;
+                    } else if ch == '}' {
+                        brace_depth = brace_depth.saturating_sub(1);
+                    }
+                }
+                if !saw_open_brace && s_trim.ends_with(';') {
+                    break;
+                }
+                if saw_open_brace && brace_depth == 0 {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn find_ambient_effects_in_source(source: &str) -> Vec<(usize, &'static str)> {
+    let prod = strip_cfg_test_sections(source);
+    let mut hits = Vec::new();
+    for (idx, line) in prod.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        for &pattern in AMBIENT_EFFECT_PATTERNS {
+            if line.contains(pattern) {
+                hits.push((idx.saturating_add(1), pattern));
+            }
+        }
+    }
+    hits
+}
+
+fn find_forbidden_allows_in_source(source: &str) -> Vec<(usize, &'static str)> {
+    let prod = strip_cfg_test_sections(source);
+    let mut hits = Vec::new();
+    for (idx, line) in prod.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if !(trimmed.contains("#[allow(") || trimmed.contains("#![allow(")) {
+            continue;
+        }
+        for &lint in FORBIDDEN_PRODUCTION_ALLOW_LINTS {
+            if trimmed.contains(lint) {
+                hits.push((idx.saturating_add(1), lint));
+            }
+        }
+    }
+    hits
+}
+
+fn parse_toml_string_array(toml_src: &str, section: &str, key: &str) -> Result<Vec<String>, String> {
+    let mut in_section = false;
+    let mut collecting = false;
+    let mut items = Vec::new();
+    let target_header = format!("[{section}]");
+    for raw_line in toml_src.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line == target_header;
+            collecting = false;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if !collecting {
+            if let Some(rest) = line.strip_prefix(key) {
+                let rest = rest.trim_start();
+                if let Some(after_eq) = rest.strip_prefix('=') {
+                    let after_eq = after_eq.trim();
+                    if after_eq.starts_with('[') {
+                        collecting = true;
+                        extract_quoted_strings(after_eq, &mut items);
+                        if after_eq.contains(']') {
+                            return Ok(items);
+                        }
+                    }
+                }
+            }
+        } else {
+            extract_quoted_strings(line, &mut items);
+            if line.contains(']') {
+                return Ok(items);
+            }
+        }
+    }
+    Err(format!("missing [{section}] {key} array in Cargo.toml"))
+}
+
+fn extract_quoted_strings(fragment: &str, out: &mut Vec<String>) {
+    let mut rest = fragment;
+    while let Some(start) = rest.find('"') {
+        let after_start = rest.get(start.saturating_add(1)..).unwrap_or("");
+        let Some(end) = after_start.find('"') else {
+            break;
+        };
+        if let Some(val) = after_start.get(..end) {
+            out.push(val.to_owned());
+        }
+        rest = after_start.get(end.saturating_add(1)..).unwrap_or("");
+    }
+}
+
+fn parse_toml_section_kv(toml_src: &str, section: &str) -> BTreeSet<(String, String)> {
+    let mut in_section = false;
+    let mut pairs = BTreeSet::new();
+    let target_header = format!("[{section}]");
+    for raw_line in toml_src.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line == target_header;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            pairs.insert((k.trim().to_owned(), v.trim().trim_matches('"').to_owned()));
+        }
+    }
+    pairs
+}
+
+fn check_jj_source_only(cargo_toml: &str, src_contents: &[(&str, &str)]) -> Result<(), String> {
+    for &forbidden in JJ_FORBIDDEN_FORGE_TOKENS {
+        if cargo_toml.contains(forbidden) {
+            return Err(format!(
+                "kiln-adapter-jj Cargo.toml must not reference forge/mutation token `{forbidden}`"
+            ));
+        }
+        for &(path, content) in src_contents {
+            let prod = strip_cfg_test_sections(content);
+            for (line_idx, line) in prod.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if line.contains(forbidden) {
+                    return Err(format!(
+                        "{path}:{} references forbidden forge/mutation token `{forbidden}`",
+                        line_idx.saturating_add(1)
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_test_only_source_file(rel_path: &str) -> bool {
+    rel_path.ends_with("/tests.rs")
+        || rel_path.contains("/tests/")
+        || rel_path.ends_with("_tests.rs")
+        || rel_path == "crates/kiln-adapter-jj/src/fixtures.rs"
+}
+
+#[test]
+fn core_crates_are_no_std_and_ambient_effect_free() -> Result<(), String> {
+    let root = workspace_root()?;
+    for &crate_dir in PURE_CORE_CRATE_DIRS {
+        let lib_rs = root.join(crate_dir).join("src/lib.rs");
+        let lib_src = fs::read_to_string(&lib_rs)
+            .map_err(|err| format!("failed to read {}: {err}", lib_rs.display()))?;
+        if !lib_src.lines().any(|l| l.trim() == "#![no_std]") {
+            return Err(format!("{} must declare #![no_std]", lib_rs.display()));
+        }
+        let mut rs_files = Vec::new();
+        collect_rs_files(&root.join(crate_dir).join("src"), &mut rs_files)?;
+        for file in rs_files {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_test_only_source_file(&rel) {
+                continue;
+            }
+            let src = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read {rel}: {err}"))?;
+            let hits = find_ambient_effects_in_source(&src);
+            if !hits.is_empty() {
+                return Err(format!(
+                    "pure core file {rel} calls ambient host effects: {hits:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_ambient_effect_scanner_rejects_wall_clock_and_env() {
+    let bad_src = r#"
+pub fn decide() {
+    let _now = std::time::SystemTime::now();
+    let _env = std::env::var("HOME");
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn allowed_in_test() {
+        let _now = std::time::SystemTime::now();
+    }
+}
+"#;
+    let hits = find_ambient_effects_in_source(bad_src);
+    assert_eq!(hits.len(), 2, "expected 2 prod hits, got {hits:?}");
+}
+
+#[test]
+fn jj_adapter_is_source_only_no_forge_or_collab() -> Result<(), String> {
+    let root = workspace_root()?;
+    let jj_dir = root.join("crates/kiln-adapter-jj");
+    let cargo_toml = fs::read_to_string(jj_dir.join("Cargo.toml"))
+        .map_err(|err| format!("failed to read kiln-adapter-jj/Cargo.toml: {err}"))?;
+    let mut rs_files = Vec::new();
+    collect_rs_files(&jj_dir.join("src"), &mut rs_files)?;
+    let mut loaded = Vec::new();
+    for file in rs_files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if is_test_only_source_file(&rel) {
+            continue;
+        }
+        let body = fs::read_to_string(&file)
+            .map_err(|err| format!("failed to read {rel}: {err}"))?;
+        loaded.push((rel, body));
+    }
+    let refs: Vec<(&str, &str)> = loaded
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    check_jj_source_only(&cargo_toml, &refs)
+}
+
+#[test]
+fn negative_jj_source_only_rejects_forge_or_collab() {
+    let bad_toml = r#"[dependencies]
+kiln-forge-shell.workspace = true
+"#;
+    assert!(check_jj_source_only(bad_toml, &[]).is_err());
+    let bad_src = r#"impl CollaborationPort for JjAdapter {}"#;
+    assert!(check_jj_source_only("", &[("crates/kiln-adapter-jj/src/cli.rs", bad_src)]).is_err());
+}
+
+#[test]
+fn workspace_adapter_tiers_and_lints_floor() -> Result<(), String> {
+    let root = workspace_root()?;
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|err| format!("failed to read root Cargo.toml: {err}"))?;
+
+    let members = parse_toml_string_array(&cargo_toml, "workspace", "members")?;
+    let default_members = parse_toml_string_array(&cargo_toml, "workspace", "default-members")?;
+
+    let member_set: BTreeSet<&str> = members.iter().map(String::as_str).collect();
+    let default_set: BTreeSet<&str> = default_members.iter().map(String::as_str).collect();
+
+    for &d in &default_set {
+        if !member_set.contains(d) {
+            return Err(format!("default-member `{d}` missing from workspace.members"));
+        }
+    }
+    for &exp in OFF_BY_DEFAULT_EXPERIMENTAL_ADAPTERS {
+        if !member_set.contains(exp) {
+            return Err(format!(
+                "experimental adapter `{exp}` must stay in workspace.members"
+            ));
+        }
+        if default_set.contains(exp) {
+            return Err(format!(
+                "experimental adapter `{exp}` must stay excluded from default-members"
+            ));
+        }
+    }
+
+    // Every workspace member must inherit workspace lints.
+    for member in &members {
+        let member_toml_path = root.join(member).join("Cargo.toml");
+        let member_toml = fs::read_to_string(&member_toml_path)
+            .map_err(|err| format!("failed to read {}: {err}", member_toml_path.display()))?;
+        let lints_kv = parse_toml_section_kv(&member_toml, "lints");
+        if !lints_kv.contains(&(String::from("workspace"), String::from("true"))) {
+            return Err(format!(
+                "{} must declare `[lints] workspace = true`",
+                member_toml_path.display()
+            ));
+        }
+    }
+
+    // Workspace lint floor cannot be silently weakened.
+    let rust_lints = parse_toml_section_kv(&cargo_toml, "workspace.lints.rust");
+    if !rust_lints.contains(&(String::from("unsafe_code"), String::from("forbid"))) {
+        return Err(String::from(
+            "[workspace.lints.rust] must keep unsafe_code = \"forbid\"",
+        ));
+    }
+    let clippy_lints = parse_toml_section_kv(&cargo_toml, "workspace.lints.clippy");
+    for &lint in REQUIRED_CLIPPY_DENY_LINTS {
+        if !clippy_lints.contains(&(lint.to_owned(), String::from("deny"))) {
+            return Err(format!(
+                "[workspace.lints.clippy] must keep {lint} = \"deny\""
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn vanilla_js_frontend_freeze_ratchet() -> Result<(), String> {
+    let root = workspace_root()?;
+    let web_src = root.join("crates/kiln-web-service/src");
+    let expected: BTreeSet<&str> = FROZEN_VANILLA_JS_FILES.iter().copied().collect();
+    let mut actual = BTreeSet::new();
+    let mut total_lines: usize = 0;
+    let mut total_bytes: usize = 0;
+
+    let entries = fs::read_dir(&web_src)
+        .map_err(|err| format!("failed to read {}: {err}", web_src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("dir entry error: {err}"))?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("js") {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("non-UTF8 JS filename: {}", path.display()))?
+            .to_owned();
+        if !expected.contains(name.as_str()) {
+            return Err(format!(
+                "vanilla-JS frontend freeze violated: unexpected new JS file `{name}` under crates/kiln-web-service/src/"
+            ));
+        }
+        let body = fs::read_to_string(&path)
+            .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+        total_lines = total_lines.saturating_add(body.lines().count());
+        total_bytes = total_bytes.saturating_add(body.len());
+        actual.insert(name);
+    }
+
+    if total_lines > FROZEN_VANILLA_JS_MAX_LINES {
+        return Err(format!(
+            "vanilla-JS freeze line ratchet exceeded: {total_lines} > {FROZEN_VANILLA_JS_MAX_LINES}"
+        ));
+    }
+    if total_bytes > FROZEN_VANILLA_JS_MAX_BYTES {
+        return Err(format!(
+            "vanilla-JS freeze byte ratchet exceeded: {total_bytes} > {FROZEN_VANILLA_JS_MAX_BYTES}"
+        ));
+    }
+    // Note: shrinking or deleting frozen JS files during the Rats/WASM migration is encouraged.
+    assert!(actual.len() <= expected.len());
+    Ok(())
+}
+
+#[test]
+fn zero_production_bug_class_lint_suppressions() -> Result<(), String> {
+    let root = workspace_root()?;
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|err| format!("failed to read root Cargo.toml: {err}"))?;
+    let members = parse_toml_string_array(&cargo_toml, "workspace", "members")?;
+    let mut violations = Vec::new();
+
+    for member in members {
+        let src_dir = root.join(&member).join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        let mut rs_files = Vec::new();
+        collect_rs_files(&src_dir, &mut rs_files)?;
+        for file in rs_files {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_test_only_source_file(&rel) {
+                continue;
+            }
+            let src = fs::read_to_string(&file)
+                .map_err(|err| format!("failed to read {rel}: {err}"))?;
+            for (line, lint) in find_forbidden_allows_in_source(&src) {
+                violations.push(format!("{rel}:{line} forbids #[allow(...{lint}...)]"));
+            }
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(format!(
+            "production bug-class lint suppressions found:\n{}",
+            violations.join("\n")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_lint_suppression_scanner_rejects_bug_class_allows() {
+    let bad_src = r#"
+#[allow(clippy::unwrap_used)]
+pub fn bad_one() {}
+
+#[allow(octet::sentinel_fallback)]
+pub fn bad_two() {}
+
+#[cfg(test)]
+mod tests {
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn ok_in_cfg_test() {}
+}
+"#;
+    let hits = find_forbidden_allows_in_source(bad_src);
+    assert_eq!(hits.len(), 2, "expected 2 prod suppression hits, got {hits:?}");
+}
