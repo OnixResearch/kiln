@@ -339,6 +339,111 @@ fn fleet_bodies_still_reject_tokens_secrets_whitespace_and_bounds() {
 }
 
 #[test]
+// r[verify kiln.fleet.mirror]
+fn fleet_bodies_accept_alphabetic_type_pairs_and_reject_real_tokens() {
+    let signature = super::super::FleetSignature {
+        coordinator: "britton-desktop",
+        tool: "antigravity",
+        host: "britton-desktop",
+        session: "20f92de7-0602-4826-9adf-6644eadd59c6",
+    };
+    let base_claim = super::super::FleetClaimBodyFacts {
+        target: "onixresearch/kiln",
+        path: "crates/kiln-impl-core",
+        purpose: "TrackedGuestMemory/HostDirtyBitmap",
+        fence: 4260,
+        lease_minutes: 30,
+        signature,
+    };
+    let base_release = super::super::FleetReleaseBodyFacts {
+        target: "onixresearch/kiln",
+        path: "crates/kiln-impl-core",
+        reason: "landed TrackedGuestMemory/HostDirtyBitmap",
+        fence: 4260,
+        signature,
+    };
+
+    for benign_note in [
+        "TrackedGuestMemory/HostDirtyBitmap",
+        "Landed `TrackedGuestMemory/HostDirtyBitmap` dirty-page tracking.",
+        "FooBarBaz/QuxQuuxCorge",
+        "FooBarBazAlphaBeta/QuxQuuxCorgeGammaDelta",
+        "DeterministicSnapshotCaptureEngine",
+        "implement_dirty_bitmap_page_tracking",
+        "tracked-guest-memory-dirty-bitmap",
+        "disk-image-builder-snapshot-runner",
+        "scope=TrackedGuestMemory/HostDirtyBitmap",
+    ] {
+        assert!(
+            super::super::admit_body(benign_note).is_ok(),
+            "admit_body must accept benign identifier/note: {benign_note}"
+        );
+
+        let mut claim = base_claim;
+        claim.purpose = benign_note;
+        let rendered_claim = super::super::format_fleet_claim_body(&claim)
+            .unwrap_or_else(|error| unreachable!("benign claim purpose {benign_note}: {error}"));
+        assert!(super::super::admit_body(&rendered_claim).is_ok());
+
+        let mut release = base_release;
+        release.reason = benign_note;
+        let rendered_release = super::super::format_fleet_release_body(&release)
+            .unwrap_or_else(|error| unreachable!("benign release reason {benign_note}: {error}"));
+        assert!(super::super::admit_body(&rendered_release).is_ok());
+    }
+
+    for secret_note in [
+        "jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        "wrapped (eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U).",
+        "token=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        "b64 AbCdEf0123456789/qrstuvwxyz01234567=",
+        "b64pad QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=",
+        "b64plus QUJDREVGR0hJSktMTU5PUFFSU1RVVld+WVox",
+        "b64slash x9K2mP7qR4vL8nJ3/cF6hB1tY5zA0eG9",
+        "b64key MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCg",
+        "ghp_1234567890abcdef1234567890abcdef1234",
+        "openai sk-proj-AbCdEf0123456789xyz987654321",
+        "anthropic sk-ant-api03-abcdef1234567890",
+        "stripe sk_live_51AbCdEfGhIjKlMnOpQrSt",
+        "aws AKIAIOSFODNN7EXAMPLE",
+        "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE",
+        "Authorization: Bearer supersecretvalue",
+        "hex 0123456789abcdef0123456789abcdef",
+        "uuid 30cf97c7-d416-4bd3-a690-d562f5a8ca4e",
+        "alnum k9Xm2pQ8vR4wL7nJ3cF6hB1tY5zA0eG9",
+        "TrackedGuestMemory/HostDirtyBitmap sk-proj-AbCdEf0123456789xyz",
+    ] {
+        assert!(
+            super::super::admit_body(secret_note).is_err(),
+            "admit_body must reject secret-shaped note: {secret_note}"
+        );
+
+        let mut claim = base_claim;
+        claim.purpose = secret_note;
+        assert!(
+            super::super::format_fleet_claim_body(&claim).is_err(),
+            "claim purpose must reject secret-shaped note: {secret_note}"
+        );
+
+        let mut release = base_release;
+        release.reason = secret_note;
+        assert!(
+            super::super::format_fleet_release_body(&release).is_err(),
+            "release reason must reject secret-shaped note: {secret_note}"
+        );
+    }
+
+    // Structured secrets smuggled into target or path segments must also fail closed.
+    let mut secret_target = base_claim;
+    secret_target.target = "owner/AKIAIOSFODNN7EXAMPLE";
+    assert!(super::super::format_fleet_claim_body(&secret_target).is_err());
+
+    let mut secret_path = base_claim;
+    secret_path.path = "crates/sk-proj-AbCdEf0123456789";
+    assert!(super::super::format_fleet_claim_body(&secret_path).is_err());
+}
+
+#[test]
 // r[verify kiln.implementation.swarm.transport.scenario.date]
 fn rfc2822_dates_parse() {
     assert_eq!(

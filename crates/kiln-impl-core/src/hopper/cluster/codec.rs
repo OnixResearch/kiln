@@ -293,11 +293,126 @@ fn reject_token_shaped_runs(text: &str) -> Result<(), alloc::string::String> {
     Ok(())
 }
 
+const MIN_JWT_BYTES: usize = 20;
+const MIN_SECRET_KEY_BYTES: usize = 16;
+const MIN_AWS_KEY_BYTES: usize = 16;
+const JWT_SEGMENT_COUNT: usize = 3;
+
 fn is_token_shaped(token: &str) -> bool {
-    token.len() >= super::model::MAX_TOKEN_RUN
-        && token
+    let trimmed = trim_token_delimiters(token);
+    if is_token_shaped_candidate(trimmed) {
+        return true;
+    }
+    if let Some((_, rhs)) = trimmed.split_once('=') {
+        let rhs_trimmed = trim_token_delimiters(rhs);
+        if is_token_shaped_candidate(rhs_trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
+fn trim_token_delimiters(token: &str) -> &str {
+    token.trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '`' | '\''
+                | '"'
+                | ','
+                | ';'
+                | ':'
+                | '.'
+                | ')'
+                | '('
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+        )
+    })
+}
+
+fn is_token_shaped_candidate(candidate: &str) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    if has_structured_secret_segment(candidate) {
+        return true;
+    }
+    if candidate.len() < super::model::MAX_TOKEN_RUN
+        || !candidate
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_+/=".contains(&byte))
+    {
+        return false;
+    }
+    let has_digit = candidate.bytes().any(|byte| byte.is_ascii_digit());
+    let has_base64_symbol = candidate.contains('+') || candidate.ends_with('=');
+    has_digit || has_base64_symbol
+}
+
+fn has_structured_secret_segment(value: &str) -> bool {
+    is_structured_secret(value) || value.split('/').any(is_structured_secret)
+}
+
+fn is_structured_secret(candidate: &str) -> bool {
+    is_jwt_like(candidate) || is_prefixed_api_key(candidate) || is_aws_access_key(candidate)
+}
+
+fn is_jwt_like(candidate: &str) -> bool {
+    if candidate.len() < MIN_JWT_BYTES || !candidate.starts_with("eyJ") {
+        return false;
+    }
+    let mut segment_count: usize = 0;
+    for segment in candidate.split('.') {
+        segment_count = segment_count.saturating_add(1);
+        if segment_count > JWT_SEGMENT_COUNT
+            || segment.is_empty()
+            || !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return false;
+        }
+    }
+    segment_count == JWT_SEGMENT_COUNT
+}
+
+fn is_prefixed_api_key(candidate: &str) -> bool {
+    if candidate.len() < MIN_SECRET_KEY_BYTES
+        || !candidate
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return false;
+    }
+    if candidate.starts_with("sk_live_") || candidate.starts_with("sk_test_") {
+        return true;
+    }
+    if let Some(rest) = candidate.strip_prefix("sk-") {
+        let has_digit_or_upper = rest
+            .bytes()
+            .any(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase());
+        let is_long_opaque_run = rest.len() >= super::model::MAX_TOKEN_RUN && !rest.contains('-');
+        return has_digit_or_upper || is_long_opaque_run;
+    }
+    false
+}
+
+fn is_aws_access_key(candidate: &str) -> bool {
+    if candidate.len() < MIN_AWS_KEY_BYTES
+        || !candidate
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    if candidate.starts_with("AKIA") {
+        return true;
+    }
+    candidate.starts_with("ASIA") && candidate.bytes().any(|byte| byte.is_ascii_digit())
 }
 
 fn strip_admitted_claim_header_scopes(body: &str) -> Option<&str> {
@@ -321,7 +436,9 @@ fn strip_admitted_claim_header_scopes(body: &str) -> Option<&str> {
 }
 
 fn is_admitted_header_target(target: &str) -> bool {
-    if !admit_scope_token(target, super::model::MAX_REPOSITORY_BYTES) {
+    if !admit_scope_token(target, super::model::MAX_REPOSITORY_BYTES)
+        || has_structured_secret_segment(target)
+    {
         return false;
     }
     if let Some((owner, repo)) = target.split_once('/') {
@@ -348,7 +465,10 @@ fn is_repository_part(part: &str) -> bool {
 }
 
 fn is_admitted_header_path(path: &str) -> bool {
-    if !admit_scope_token(path, super::model::MAX_SCOPE_BYTES) || path.contains('\\') {
+    if !admit_scope_token(path, super::model::MAX_SCOPE_BYTES)
+        || path.contains('\\')
+        || has_structured_secret_segment(path)
+    {
         return false;
     }
     if path == "." {
