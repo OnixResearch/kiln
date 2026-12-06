@@ -1,3 +1,12 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation
+    )
+)]
+
 use kiln_core::cob::{
     CobCapability, CobEffectPlan, CobObservation, CobProfile, INITIAL_CAIRN_TYPES,
     admit_cob_freshness, admit_resolution, plan_effect, select_profile,

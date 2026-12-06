@@ -752,6 +752,13 @@ fn foundational_crates_keep_compile_time_safety_denies() -> Result<(), String> {
         "crates/kiln-types/src/lib.rs",
         "crates/kiln-codec/src/lib.rs",
         "crates/kiln-radicle-source-contract/src/lib.rs",
+        "crates/kiln-standalone/src/lib.rs",
+        "crates/kiln-adapter-cob/src/lib.rs",
+        "crates/kiln-adapter-remote/src/lib.rs",
+        "crates/kiln-adapter-cdevents/src/lib.rs",
+        "crates/kiln-adapter-opentelemetry/src/lib.rs",
+        "crates/kiln-adapter-valence/src/lib.rs",
+        "crates/kiln-adapter-webhook/src/lib.rs",
     ] {
         let src = fs::read_to_string(root.join(rel))
             .map_err(|err| format!("failed to read {rel}: {err}"))?;
@@ -761,7 +768,7 @@ fn foundational_crates_keep_compile_time_safety_denies() -> Result<(), String> {
             "clippy::cast_possible_truncation",
         ] {
             if !src.contains(required) {
-                return Err(format!("{rel} must keep `#![deny({required})]`"));
+                return Err(format!("{rel} must keep compile-time deny for `{required}`"));
             }
         }
     }
