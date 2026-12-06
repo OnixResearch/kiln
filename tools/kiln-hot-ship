@@ -333,7 +333,20 @@ def stage_cockpit_wasm(
         index_src = cockpit_dir / "web" / "index.html"
         if not index_src.is_file():
             raise RuntimeError(f"expected cockpit index.html at {index_src}")
-        shutil.copy2(index_src, staging_dir / "index.html")
+        # Stamp a matching content hash onto both JS glue and WASM URLs in index.html so no browser
+        # or proxy cache can ever pair an old kiln_cockpit_gui.js with a newly hot-shipped WASM.
+        import hashlib
+        pair_hash = hashlib.sha256()
+        pair_hash.update(js_glue.read_bytes())
+        pair_hash.update(bg_wasm.read_bytes())
+        asset_ver = pair_hash.hexdigest()[:16]
+        index_html = index_src.read_text(encoding="utf-8")
+        index_html = index_html.replace(
+            '"./kiln_cockpit_gui.js"', f'"./kiln_cockpit_gui.js?v={asset_ver}"'
+        ).replace(
+            '"./kiln_cockpit_gui_bg.wasm"', f'"./kiln_cockpit_gui_bg.wasm?v={asset_ver}"'
+        )
+        (staging_dir / "index.html").write_text(index_html, encoding="utf-8")
 
         for asset in (bg_wasm, js_glue):
             if optimize:
