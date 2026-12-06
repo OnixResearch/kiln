@@ -272,8 +272,11 @@
             ];
           };
         };
-      # Single shared workspace build for all factory binaries plus the synthetic
-      # exploration example so bumping Kiln compiles shared crates once.
+      # Single shared build for the packages whose binaries are exposed by
+      # kiln-workspace, its wrapper packages/apps, and microVM guests, plus the
+      # synthetic exploration example, so bumping Kiln compiles shared crates
+      # once without compiling unused workspace adapters/harnesses. Full
+      # workspace test coverage stays in `workspaceCheckFor`.
       workspaceFor =
         system:
         let
@@ -286,7 +289,38 @@
           // {
             pname = "kiln-workspace";
             cargoBuildFlags = [
-              "--workspace"
+              "-p"
+              "onix-kiln-cli"
+              "-p"
+              "kiln-web-service"
+              "-p"
+              "kiln-fleet"
+              "-p"
+              "kiln-adapter-cairn"
+              "-p"
+              "kiln-adapter-linear"
+              "-p"
+              "kiln-adapter-zulip"
+              "-p"
+              "kiln-microvm"
+              "-p"
+              "kiln-adapter-github"
+              "-p"
+              "kiln-adapter-lattice"
+              "-p"
+              "kiln-adapter-gitea"
+              "-p"
+              "kiln-adapter-iroh"
+              "-p"
+              "kiln-adapter-patchgate"
+              "-p"
+              "kiln-radicle-ci"
+              "-p"
+              "kiln-dashboard"
+              "-p"
+              "kiln-hosted"
+              "-p"
+              "kiln-nix-store"
               "--bins"
             ];
             doCheck = false;

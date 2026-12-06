@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""Atomic Mantle hot-ship helper for Kiln services & Cockpit WASM (~15-20s loop).
+
+Usage:
+  tools/kiln-hot-ship <web-service|fleet|cockpit-wasm|all> \
+      [--opt] [--no-audit] [--no-cas] \
+      [--kiln-dir PATH] [--cockpit-dir PATH] [--json] [--dry-run]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+MANTLE_STORE_DIR = Path("/var/lib/kiln-mantle/store")
+MANTLE_BUNDLES_DIR = Path("/var/lib/kiln-mantle/bundles")
+RUST_CACHE_SOCK = Path("/run/mantle-rust-cache/daemon.sock")
+DEFAULT_CAS_ENDPOINT = "http://100.110.43.11:7780"
+DEFAULT_HOST = "britton-desktop"
+DEFAULT_KILN_DIR = Path("/home/brittonr/git/OnixResearch/kiln")
+DEFAULT_COCKPIT_DIR = Path("/home/brittonr/git/OnixResearch/kiln-cockpit-gui")
+CACHE_ROOT = Path.home() / ".cache" / "kiln-hot-ship"
+
+
+@dataclass(frozen=True)
+class ComponentSpec:
+    name: str
+    service: str
+    active_link: Path
+    restart_unit: str | None
+    slo_url: str
+
+
+SPECS: dict[str, ComponentSpec] = {
+    "web-service": ComponentSpec(
+        name="web-service",
+        service="kiln-web-service",
+        active_link=MANTLE_BUNDLES_DIR / "kiln-web-service" / "current",
+        restart_unit="kiln-web-service.service",
+        slo_url="https://kiln.blr.dev/api/cockpit/pulse",
+    ),
+    "fleet": ComponentSpec(
+        name="fleet",
+        service="kiln-fleet",
+        active_link=MANTLE_BUNDLES_DIR / "kiln-fleet" / "current",
+        restart_unit="kiln-fleet.service",
+        slo_url="http://127.0.0.1:8095/v1/health",
+    ),
+    "cockpit-wasm": ComponentSpec(
+        name="cockpit-wasm",
+        service="kiln-cockpit-wasm",
+        active_link=MANTLE_BUNDLES_DIR / "kiln-cockpit-wasm" / "current",
+        restart_unit=None,
+        slo_url="https://kiln.blr.dev/",
+    ),
+}
+
+
+def build_cargo_env(component: str) -> dict[str, str]:
+    """Construct warm incremental Cargo environment, enabling Mantle rustc cache if available."""
+    env = os.environ.copy()
+    target_dir = CACHE_ROOT / component
+    target_dir.mkdir(parents=True, exist_ok=True)
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    env["CARGO_INCREMENTAL"] = "1"
+    wrapper = shutil.which("mantle-rustc-wrapper")
+    if wrapper and RUST_CACHE_SOCK.exists():
+        env["RUSTC_WRAPPER"] = wrapper
+        env["MANTLE_RUST_CACHE_SOCK"] = str(RUST_CACHE_SOCK)
+    return env
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    capture: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        text=True,
+        capture_output=capture,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(
+            f"command failed (rc={result.returncode}): {shlex.join(cmd)}"
+            + (f"\n{detail}" if detail else "")
+        )
+    return result
+
+
+def run_in_cargo_shell(
+    shell_cmd: str,
+    *,
+    repo_dir: Path,
+    env: dict[str, str],
+) -> None:
+    """Run a Cargo build command directly if cargo is on PATH, else inside `nix develop`."""
+    if shutil.which("cargo"):
+        run_cmd(["bash", "-lc", shell_cmd], cwd=repo_dir, env=env)
+    else:
+        run_cmd(
+            ["nix", "develop", "-c", "bash", "-lc", shell_cmd],
+            cwd=repo_dir,
+            env=env,
+        )
+
+
+def find_kiln_bin(kiln_dir: Path, env: dict[str, str]) -> Path:
+    """Locate a `kiln` binary that supports `kiln ship --digest`."""
+    candidates: list[Path] = []
+    if found := shutil.which("kiln"):
+        candidates.append(Path(found))
+    candidates.extend(
+        [
+            CACHE_ROOT / "cli" / "release" / "kiln",
+            CACHE_ROOT / "web-service" / "release" / "kiln",
+            kiln_dir / "target" / "release" / "kiln",
+            kiln_dir / "target" / "debug" / "kiln",
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            probe = subprocess.run(
+                [str(candidate), "ship", "--help"],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if probe.returncode == 0 and "--digest" in probe.stdout:
+                return candidate
+
+    cli_env = build_cargo_env("cli")
+    run_in_cargo_shell(
+        "cargo build --release -p onix-kiln-cli --bin kiln",
+        repo_dir=kiln_dir,
+        env=cli_env,
+    )
+    built = Path(cli_env["CARGO_TARGET_DIR"]) / "release" / "kiln"
+    if not built.is_file():
+        raise RuntimeError(f"built kiln binary not found at {built}")
+    return built
+
+
+def chmod_world_readable(root: Path) -> None:
+    """Recursively apply `a+rX` permissions to staged Mantle store directory."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dpath = Path(dirpath)
+        mode = dpath.stat().st_mode
+        dpath.chmod(mode | stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        for fname in filenames:
+            fpath = dpath / fname
+            if fpath.is_symlink():
+                continue
+            fmode = fpath.stat().st_mode
+            add_bits = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
+            if fmode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
+                add_bits |= stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+            fpath.chmod(fmode | add_bits)
+
+
+def compute_bundle_digest(kiln_bin: Path, bundle_path: Path) -> str:
+    proc = run_cmd(
+        [str(kiln_bin), "ship", "--digest", str(bundle_path)],
+        cwd=bundle_path.parent,
+        capture=True,
+    )
+    digest = proc.stdout.strip()
+    if len(digest) != 64:
+        raise RuntimeError(f"unexpected digest from kiln ship --digest: {digest!r}")
+    return digest
+
+
+def publish_to_cas(digest: str, service: str, store_path: Path) -> str:
+    """Best-effort non-fatal publish of bundle metadata to local Mantle CAS (:7780)."""
+    payload = json.dumps(
+        {
+            "schema": "kiln.mantle-hot-ship-cas.v1",
+            "service": service,
+            "blake3": digest,
+            "store_path": str(store_path),
+        }
+    ).encode("utf-8")
+    url = f"{DEFAULT_CAS_ENDPOINT}/v1/objects/{digest}"
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="PUT",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            return f"published ({resp.status})"
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        return f"skipped (unreachable: {exc})"
+
+
+def stage_binary_component(
+    spec: ComponentSpec,
+    *,
+    kiln_dir: Path,
+    kiln_bin: Path,
+    binary_name: str,
+    dry_run: bool,
+) -> tuple[Path, str, float, float]:
+    t0 = time.monotonic()
+    env = build_cargo_env(spec.name)
+    build_cmd = f"cargo build --release -p {spec.service} --bin {binary_name}"
+    if not dry_run:
+        run_in_cargo_shell(build_cmd, repo_dir=kiln_dir, env=env)
+    build_s = time.monotonic() - t0
+
+    t1 = time.monotonic()
+    if dry_run:
+        fake_digest = "0" * 64
+        return (
+            MANTLE_STORE_DIR / f"{fake_digest}-{spec.service}",
+            fake_digest,
+            build_s,
+            0.0,
+        )
+
+    built_bin = Path(env["CARGO_TARGET_DIR"]) / "release" / binary_name
+    if not built_bin.is_file():
+        raise RuntimeError(f"expected compiled binary at {built_bin}")
+
+    MANTLE_STORE_DIR.mkdir(parents=True, exist_ok=True)
+    staging_dir = MANTLE_STORE_DIR / f".staging-{spec.service}-{os.getpid()}-{int(time.time() * 1000)}"
+    try:
+        bin_dir = staging_dir / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(built_bin, bin_dir / binary_name)
+        chmod_world_readable(staging_dir)
+
+        digest = compute_bundle_digest(kiln_bin, staging_dir)
+        final_store_path = MANTLE_STORE_DIR / f"{digest}-{spec.service}"
+        if final_store_path.exists():
+            shutil.rmtree(staging_dir)
+        else:
+            staging_dir.rename(final_store_path)
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    stage_s = time.monotonic() - t1
+    return final_store_path, digest, build_s, stage_s
+
+
+def stage_cockpit_wasm(
+    spec: ComponentSpec,
+    *,
+    cockpit_dir: Path,
+    kiln_bin: Path,
+    optimize: bool,
+    dry_run: bool,
+) -> tuple[Path, str, float, float]:
+    t0 = time.monotonic()
+    env = build_cargo_env(spec.name)
+    build_cmd = "cargo build --profile wasm-release --target wasm32-unknown-unknown --lib"
+    if not dry_run:
+        run_in_cargo_shell(build_cmd, repo_dir=cockpit_dir, env=env)
+    build_s = time.monotonic() - t0
+
+    t1 = time.monotonic()
+    if dry_run:
+        fake_digest = "0" * 64
+        return (
+            MANTLE_STORE_DIR / f"{fake_digest}-{spec.service}",
+            fake_digest,
+            build_s,
+            0.0,
+        )
+
+    wasm_path = (
+        Path(env["CARGO_TARGET_DIR"])
+        / "wasm32-unknown-unknown"
+        / "wasm-release"
+        / "kiln_cockpit_gui.wasm"
+    )
+    if not wasm_path.is_file():
+        raise RuntimeError(f"expected compiled wasm artifact at {wasm_path}")
+
+    MANTLE_STORE_DIR.mkdir(parents=True, exist_ok=True)
+    staging_dir = MANTLE_STORE_DIR / f".staging-{spec.service}-{os.getpid()}-{int(time.time() * 1000)}"
+    try:
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        wasm_bindgen = shutil.which("wasm-bindgen")
+        if not wasm_bindgen:
+            raise RuntimeError("wasm-bindgen not found on PATH")
+        run_cmd(
+            [
+                wasm_bindgen,
+                "--target",
+                "web",
+                "--out-dir",
+                str(staging_dir),
+                "--no-typescript",
+                str(wasm_path),
+            ],
+            cwd=cockpit_dir,
+            env=env,
+        )
+
+        bg_wasm = staging_dir / "kiln_cockpit_gui_bg.wasm"
+        js_glue = staging_dir / "kiln_cockpit_gui.js"
+        if optimize:
+            wasm_opt = shutil.which("wasm-opt")
+            if wasm_opt:
+                opt_out = staging_dir / "kiln_cockpit_gui_bg.opt.wasm"
+                run_cmd(
+                    [
+                        wasm_opt,
+                        "-Oz",
+                        "--enable-bulk-memory",
+                        "--enable-mutable-globals",
+                        "--enable-nontrapping-float-to-int",
+                        "--enable-sign-ext",
+                        "--enable-reference-types",
+                        "--enable-multivalue",
+                        "--strip-debug",
+                        "--strip-producers",
+                        "-o",
+                        str(opt_out),
+                        str(bg_wasm),
+                    ],
+                    cwd=staging_dir,
+                )
+                opt_out.replace(bg_wasm)
+
+        index_src = cockpit_dir / "web" / "index.html"
+        if not index_src.is_file():
+            raise RuntimeError(f"expected cockpit index.html at {index_src}")
+        shutil.copy2(index_src, staging_dir / "index.html")
+
+        for asset in (bg_wasm, js_glue):
+            if optimize:
+                if brotli := shutil.which("brotli"):
+                    run_cmd([brotli, "--best", "--keep", "--force", str(asset)], cwd=staging_dir)
+                run_cmd(["gzip", "--best", "--keep", "--force", str(asset)], cwd=staging_dir)
+            else:
+                run_cmd(["gzip", "-1", "--keep", "--force", str(asset)], cwd=staging_dir)
+
+        chmod_world_readable(staging_dir)
+        digest = compute_bundle_digest(kiln_bin, staging_dir)
+        final_store_path = MANTLE_STORE_DIR / f"{digest}-{spec.service}"
+        if final_store_path.exists():
+            shutil.rmtree(staging_dir)
+        else:
+            staging_dir.rename(final_store_path)
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    stage_s = time.monotonic() - t1
+    return final_store_path, digest, build_s, stage_s
+
+
+def ship_component(
+    component: str,
+    *,
+    kiln_dir: Path,
+    cockpit_dir: Path,
+    kiln_bin: Path,
+    optimize: bool,
+    enable_cas: bool,
+    dry_run: bool,
+) -> dict[str, Any]:
+    spec = SPECS[component]
+    t_total = time.monotonic()
+
+    if component == "web-service":
+        store_path, digest, build_s, stage_s = stage_binary_component(
+            spec,
+            kiln_dir=kiln_dir,
+            kiln_bin=kiln_bin,
+            binary_name="kiln-web-service",
+            dry_run=dry_run,
+        )
+    elif component == "fleet":
+        store_path, digest, build_s, stage_s = stage_binary_component(
+            spec,
+            kiln_dir=kiln_dir,
+            kiln_bin=kiln_bin,
+            binary_name="kiln-fleet",
+            dry_run=dry_run,
+        )
+    elif component == "cockpit-wasm":
+        store_path, digest, build_s, stage_s = stage_cockpit_wasm(
+            spec,
+            cockpit_dir=cockpit_dir,
+            kiln_bin=kiln_bin,
+            optimize=optimize,
+            dry_run=dry_run,
+        )
+    else:
+        raise ValueError(f"unsupported component: {component}")
+
+    cas_status = "disabled"
+    if enable_cas and not dry_run:
+        cas_status = publish_to_cas(digest, spec.service, store_path)
+
+    t_ship = time.monotonic()
+    ship_cmd = [
+        str(kiln_bin),
+        "ship",
+        spec.service,
+        "--store-path",
+        str(store_path),
+        "--binary-blake3",
+        digest,
+        "--host",
+        DEFAULT_HOST,
+        "--active-link",
+        str(spec.active_link),
+        "--slo-url",
+        spec.slo_url,
+        "--json",
+    ]
+    if spec.restart_unit is not None:
+        ship_cmd.extend(["--restart-unit", spec.restart_unit])
+    if dry_run:
+        ship_cmd.append("--dry-run")
+    else:
+        spec.active_link.parent.mkdir(parents=True, exist_ok=True)
+        ship_cmd.append("--execute")
+
+    proc = run_cmd(ship_cmd, cwd=kiln_dir, capture=True)
+    ship_s = time.monotonic() - t_ship
+    total_s = time.monotonic() - t_total
+
+    ship_payload = json.loads(proc.stdout)
+    return {
+        "component": component,
+        "service": spec.service,
+        "store_path": str(store_path),
+        "blake3": digest,
+        "active_link": str(spec.active_link),
+        "restart_unit": spec.restart_unit,
+        "cas_status": cas_status,
+        "dry_run": dry_run,
+        "build_s": round(build_s, 3),
+        "stage_s": round(stage_s, 3),
+        "ship_s": round(ship_s, 3),
+        "total_s": round(total_s, 3),
+        "receipt": ship_payload,
+    }
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="kiln-hot-ship",
+        description="Atomic Mantle hot-ship helper for Kiln services and Cockpit WASM.",
+    )
+    parser.add_argument(
+        "component",
+        choices=("web-service", "fleet", "cockpit-wasm", "all"),
+        help="Component to build, stage, and atomically ship.",
+    )
+    parser.add_argument(
+        "--opt",
+        action="store_true",
+        help="Enable full wasm-opt -Oz + brotli --best for cockpit-wasm.",
+    )
+    parser.add_argument(
+        "--no-audit",
+        action="store_true",
+        help="Skip post-ship cockpit-visual-audit run.",
+    )
+    parser.add_argument(
+        "--no-cas",
+        action="store_true",
+        help="Skip best-effort local Mantle CAS (:7780) publish.",
+    )
+    parser.add_argument(
+        "--kiln-dir",
+        type=Path,
+        default=DEFAULT_KILN_DIR,
+        help=f"Path to OnixResearch/kiln checkout (default: {DEFAULT_KILN_DIR}).",
+    )
+    parser.add_argument(
+        "--cockpit-dir",
+        type=Path,
+        default=DEFAULT_COCKPIT_DIR,
+        help=f"Path to OnixResearch/kiln-cockpit-gui checkout (default: {DEFAULT_COCKPIT_DIR}).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit structured JSON output.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Plan and validate without building or mutating live symlinks.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    t_start = time.monotonic()
+    targets = ["web-service", "fleet", "cockpit-wasm"] if args.component == "all" else [args.component]
+
+    kiln_bin = find_kiln_bin(args.kiln_dir, os.environ.copy())
+    results: list[dict[str, Any]] = []
+    for target in targets:
+        results.append(
+            ship_component(
+                target,
+                kiln_dir=args.kiln_dir,
+                cockpit_dir=args.cockpit_dir,
+                kiln_bin=kiln_bin,
+                optimize=args.opt,
+                enable_cas=not args.no_cas,
+                dry_run=args.dry_run,
+            )
+        )
+
+    audit_result: dict[str, Any] | None = None
+    audit_s = 0.0
+    if (
+        not args.no_audit
+        and not args.dry_run
+        and ("cockpit-wasm" in targets or "web-service" in targets)
+    ):
+        audit_script = args.kiln_dir / "tools" / "cockpit-visual-audit"
+        if audit_script.is_file() and os.access(audit_script, os.X_OK):
+            t_audit = time.monotonic()
+            proc = run_cmd([str(audit_script), "--json"], cwd=args.kiln_dir, capture=True)
+            audit_s = round(time.monotonic() - t_audit, 3)
+            audit_result = json.loads(proc.stdout)
+
+    total_s = round(time.monotonic() - t_start, 3)
+    summary = {
+        "schema": "kiln.hot-ship.v1",
+        "verdict": "PASS",
+        "components": results,
+        "audit": audit_result,
+        "build_s": round(sum(r["build_s"] for r in results), 3),
+        "stage_s": round(sum(r["stage_s"] for r in results), 3),
+        "ship_s": round(sum(r["ship_s"] for r in results), 3),
+        "audit_s": audit_s,
+        "total_s": total_s,
+    }
+
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        for r in results:
+            print(
+                f"HOT-SHIP OK  {r['service']:<20} blake3={r['blake3'][:16]}.. "
+                f"build={r['build_s']:.2f}s stage={r['stage_s']:.2f}s "
+                f"ship={r['ship_s']:.2f}s total={r['total_s']:.2f}s cas={r['cas_status']}"
+            )
+        if audit_result is not None:
+            print(
+                f"VISUAL-AUDIT {audit_result.get('verdict', 'UNKNOWN')}  "
+                f"pages={audit_result.get('captured_count', 0)} "
+                f"console_errors={len(audit_result.get('console_errors', []))} "
+                f"http_errors={len(audit_result.get('http_errors', []))} "
+                f"elapsed={audit_s:.2f}s"
+            )
+        print(
+            f"TOTAL: build_s={summary['build_s']:.2f}s stage_s={summary['stage_s']:.2f}s "
+            f"ship_s={summary['ship_s']:.2f}s total_s={summary['total_s']:.2f}s"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        sys.exit(1)

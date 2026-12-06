@@ -1,0 +1,427 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * Zero-dependency headless Chromium CDP 10-page visual & route audit for Kiln Cockpit (~12s).
+ *
+ * Usage:
+ *   tools/cockpit-visual-audit [--url https://kiln.blr.dev/] [--out-dir /tmp/cockpit-visual-audit] [--json]
+ */
+
+const { spawn, execFileSync } = require('node:child_process');
+const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+
+const DEFAULT_URL = 'https://kiln.blr.dev/';
+const DEFAULT_OUT_DIR = '/tmp/cockpit-visual-audit';
+const DEFAULT_TIMEOUT_MS = 15000;
+const DEFAULT_SETTLE_MS = 450;
+const FALLBACK_CHROMIUM = '/etc/profiles/per-user/brittonr/bin/chromium';
+
+const COCKPIT_TABS = [
+  { slug: '01-command-deck', hash: '#/factory', chord: 'f' },
+  { slug: '02-machines', hash: '#/machines', chord: 'm', captureScrolled: true },
+  { slug: '03-inbox', hash: '#/inbox', chord: 'i' },
+  { slug: '04-claims', hash: '#/claims', chord: 'c' },
+  { slug: '05-work-queue', hash: '#/work', chord: 'w' },
+  { slug: '06-merge-queue', hash: '#/merge-queue', chord: 'q' },
+  { slug: '07-live-panes', hash: '#/panes', chord: 'p' },
+  { slug: '08-cairn', hash: '#/cairn', chord: 'a' },
+  { slug: '09-visual-editor', hash: '#/editor', chord: 'e' },
+];
+
+const HASH_NAV_PROBES = ['#/claims', '#/panes', '#/machines'];
+
+function parseArgs(argv) {
+  const opts = {
+    url: DEFAULT_URL,
+    outDir: DEFAULT_OUT_DIR,
+    json: false,
+    chromium: null,
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    settleMs: DEFAULT_SETTLE_MS,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '-h' || arg === '--help') {
+      console.log(
+        'usage: cockpit-visual-audit [--url <url>] [--out-dir <dir>] [--chromium <path>] [--timeout-ms <ms>] [--settle-ms <ms>] [--json]'
+      );
+      process.exit(0);
+    } else if (arg === '--url' && argv[i + 1]) {
+      opts.url = argv[++i];
+    } else if (arg === '--out-dir' && argv[i + 1]) {
+      opts.outDir = argv[++i];
+    } else if (arg === '--chromium' && argv[i + 1]) {
+      opts.chromium = argv[++i];
+    } else if (arg === '--timeout-ms' && argv[i + 1]) {
+      opts.timeoutMs = Number.parseInt(argv[++i], 10);
+    } else if (arg === '--settle-ms' && argv[i + 1]) {
+      opts.settleMs = Number.parseInt(argv[++i], 10);
+    } else if (arg === '--json') {
+      opts.json = true;
+    } else {
+      throw new Error(`unknown option: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+function findChromium(overridePath) {
+  if (overridePath) {
+    return overridePath;
+  }
+  for (const name of ['chromium', 'chromium-browser', 'google-chrome']) {
+    try {
+      const resolved = execFileSync('which', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      if (resolved && fsSync.existsSync(resolved)) {
+        return resolved;
+      }
+    } catch {
+      // continue searching
+    }
+  }
+  if (fsSync.existsSync(FALLBACK_CHROMIUM)) {
+    return FALLBACK_CHROMIUM;
+  }
+  throw new Error(`chromium not found on PATH or at ${FALLBACK_CHROMIUM}`);
+}
+
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForDebuggerUrl(port, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json/list`);
+      if (res.ok) {
+        const targets = await res.json();
+        const page = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+        if (page) {
+          return page.webSocketDebuggerUrl;
+        }
+      }
+    } catch {
+      // retry until Chromium opens the debugging socket
+    }
+    await sleep(100);
+  }
+  throw new Error(`timed out waiting for Chromium CDP endpoint on port ${port}`);
+}
+
+class CdpClient {
+  constructor(wsUrl, timeoutMs) {
+    this.wsUrl = wsUrl;
+    this.timeoutMs = timeoutMs;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.listeners = new Map();
+    this.ws = null;
+  }
+
+  connect() {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(this.wsUrl);
+      this.ws = ws;
+      ws.addEventListener('open', () => resolve());
+      ws.addEventListener('error', (err) => reject(new Error(`CDP WebSocket error: ${err.message || err}`)));
+      ws.addEventListener('message', (event) => {
+        const msg = JSON.parse(String(event.data));
+        if (msg.id && this.pending.has(msg.id)) {
+          const { resolve: res, reject: rej, timer } = this.pending.get(msg.id);
+          clearTimeout(timer);
+          this.pending.delete(msg.id);
+          if (msg.error) {
+            rej(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
+          } else {
+            res(msg.result || {});
+          }
+        } else if (msg.method) {
+          const handlers = this.listeners.get(msg.method) || [];
+          for (const handler of handlers) {
+            handler(msg.params || {});
+          }
+        }
+      });
+    });
+  }
+
+  on(method, handler) {
+    if (!this.listeners.has(method)) {
+      this.listeners.set(method, []);
+    }
+    this.listeners.get(method).push(handler);
+  }
+
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP timeout calling ${method}`));
+      }, this.timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  close() {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.close();
+    }
+  }
+}
+
+async function navigateAndWait(cdp, url, timeoutMs) {
+  let loaded = false;
+  const loadPromise = new Promise((resolve) => {
+    const onLoad = () => {
+      if (!loaded) {
+        loaded = true;
+        resolve();
+      }
+    };
+    cdp.on('Page.loadEventFired', onLoad);
+    setTimeout(onLoad, timeoutMs);
+  });
+  await cdp.send('Page.navigate', { url });
+  await loadPromise;
+}
+
+async function evalJs(cdp, expression) {
+  const result = await cdp.send('Runtime.evaluate', {
+    expression,
+    returnByValue: true,
+    awaitPromise: true,
+  });
+  return result.result ? result.result.value : undefined;
+}
+
+async function capturePng(cdp, outDir, name) {
+  const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' });
+  const buf = Buffer.from(data, 'base64');
+  const filePath = path.join(outDir, `${name}.png`);
+  await fs.writeFile(filePath, buf);
+  return { name, file: filePath, bytes: buf.length };
+}
+
+async function waitForCockpitReady(cdp, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ready = await evalJs(
+      cdp,
+      `(() => {
+        const c = document.querySelector('canvas');
+        if (c && c.width > 0 && c.height > 0) return true;
+        return document.readyState === 'complete' && document.body && document.body.innerText.length > 0;
+      })()`
+    );
+    if (ready) {
+      return true;
+    }
+    await sleep(150);
+  }
+  return false;
+}
+
+async function runAudit(opts) {
+  const startedAt = Date.now();
+  const chromiumBin = findChromium(opts.chromium);
+  await fs.mkdir(opts.outDir, { recursive: true });
+  const userDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cockpit-visual-audit-'));
+  const port = await findFreePort();
+
+  const chrome = spawn(
+    chromiumBin,
+    [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu',
+      '--disable-dev-shm-usage',
+      '--disable-background-networking',
+      '--window-size=1440,900',
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${userDataDir}`,
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'ignore', 'pipe'] }
+  );
+
+  const consoleErrors = [];
+  const httpErrors = [];
+  const captures = [];
+  const hashChecks = [];
+  let cdp = null;
+
+  try {
+    const wsUrl = await waitForDebuggerUrl(port, opts.timeoutMs);
+    cdp = new CdpClient(wsUrl, opts.timeoutMs);
+    await cdp.connect();
+
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('Log.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    cdp.on('Runtime.consoleAPICalled', (params) => {
+      if (params.type === 'error') {
+        const text = (params.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
+        consoleErrors.push({ source: 'console', text });
+      }
+    });
+    cdp.on('Runtime.exceptionThrown', (params) => {
+      const desc = params.exceptionDetails?.exception?.description || params.exceptionDetails?.text || 'uncaught exception';
+      consoleErrors.push({ source: 'exception', text: desc });
+    });
+    cdp.on('Log.entryAdded', (params) => {
+      if (params.entry?.level === 'error') {
+        consoleErrors.push({ source: 'log', text: params.entry.text || 'log error' });
+      }
+    });
+    cdp.on('Network.responseReceived', (params) => {
+      const status = params.response?.status ?? 0;
+      if (status >= 400) {
+        httpErrors.push({
+          status,
+          url: params.response?.url || '',
+          type: params.type || '',
+        });
+      }
+    });
+
+    const baseUrl = new URL(opts.url);
+    await navigateAndWait(cdp, baseUrl.toString(), opts.timeoutMs);
+    await waitForCockpitReady(cdp, opts.timeoutMs);
+    await sleep(opts.settleMs);
+
+    // Capture all 9 Cockpit tabs + scrolled 02-machines
+    for (const tab of COCKPIT_TABS) {
+      await evalJs(
+        cdp,
+        `(() => {
+          window.location.hash = ${JSON.stringify(tab.hash)};
+          window.dispatchEvent(new HashChangeEvent('hashchange'));
+          return window.location.hash;
+        })()`
+      );
+      await sleep(opts.settleMs);
+      const shot = await capturePng(cdp, opts.outDir, tab.slug);
+      captures.push({ ...shot, hash: tab.hash });
+
+      if (tab.captureScrolled) {
+        await cdp.send('Input.dispatchMouseEvent', {
+          type: 'mouseWheel',
+          x: 720,
+          y: 450,
+          deltaX: 0,
+          deltaY: 600,
+        });
+        await evalJs(cdp, 'window.scrollBy(0, 600)');
+        await sleep(250);
+        const scrolledShot = await capturePng(cdp, opts.outDir, `${tab.slug}-scrolled`);
+        captures.push({ ...scrolledShot, hash: tab.hash, scrolled: true });
+      }
+    }
+
+    // Verify live window.location.hash navigation (#/claims, #/panes, #/machines)
+    for (const targetHash of HASH_NAV_PROBES) {
+      const observed = await evalJs(
+        cdp,
+        `(() => {
+          window.location.hash = ${JSON.stringify(targetHash)};
+          window.dispatchEvent(new HashChangeEvent('hashchange'));
+          return window.location.hash;
+        })()`
+      );
+      await sleep(200);
+      const afterSettle = await evalJs(cdp, 'window.location.hash');
+      hashChecks.push({
+        expected: targetHash,
+        immediate: observed,
+        after_settle: afterSettle,
+        passed: observed === targetHash && afterSettle === targetHash,
+      });
+    }
+
+    // Visit /cockpit/ssr and capture
+    const ssrUrl = new URL('/cockpit/ssr', baseUrl.origin).toString();
+    await navigateAndWait(cdp, ssrUrl, opts.timeoutMs);
+    await sleep(opts.settleMs);
+    const ssrTextLen = await evalJs(cdp, 'document.body ? document.body.innerText.trim().length : 0');
+    const ssrShot = await capturePng(cdp, opts.outDir, '10-cockpit-ssr');
+    captures.push({ ...ssrShot, url: ssrUrl, text_len: ssrTextLen });
+
+    const allHashesPassed = hashChecks.every((c) => c.passed);
+    const allCapturesNonEmpty = captures.every((c) => c.bytes > 0);
+    const passed =
+      consoleErrors.length === 0 &&
+      httpErrors.length === 0 &&
+      allHashesPassed &&
+      allCapturesNonEmpty;
+
+    return {
+      schema: 'kiln.cockpit-visual-audit.v1',
+      verdict: passed ? 'PASS' : 'FAIL',
+      url: baseUrl.toString(),
+      ssr_url: ssrUrl,
+      out_dir: opts.outDir,
+      captured_count: captures.length,
+      captures,
+      hash_checks: hashChecks,
+      console_errors: consoleErrors,
+      http_errors: httpErrors,
+      elapsed_s: Number(((Date.now() - startedAt) / 1000).toFixed(3)),
+    };
+  } finally {
+    if (cdp) {
+      cdp.close();
+    }
+    chrome.kill('SIGKILL');
+    await fs.rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const report = await runAudit(opts);
+  if (opts.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(
+      `COCKPIT VISUAL AUDIT ${report.verdict}  url=${report.url} captures=${report.captured_count} ` +
+        `hash_checks=${report.hash_checks.filter((h) => h.passed).length}/${report.hash_checks.length} ` +
+        `console_errors=${report.console_errors.length} http_errors=${report.http_errors.length} ` +
+        `elapsed=${report.elapsed_s}s out=${report.out_dir}`
+    );
+  }
+  process.exit(report.verdict === 'PASS' ? 0 : 1);
+}
+
+main().catch((err) => {
+  console.error(`FAIL: ${err.message}`);
+  process.exit(1);
+});

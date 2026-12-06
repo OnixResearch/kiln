@@ -6,8 +6,11 @@
 
 use std::path::{Path, PathBuf};
 
-/// Required prefix for every Mantle store path.
+/// Primary prefix for Mantle store paths.
 pub(crate) const MANTLE_STORE_PREFIX: &str = "/mantle/store/";
+
+/// Alternate live-host prefix for Mantle store paths (e.g. `britton-desktop`).
+pub(crate) const KILN_MANTLE_STORE_PREFIX: &str = "/var/lib/kiln-mantle/store/";
 
 /// Forbidden Nix store prefix (rejected fail-closed by `kiln ship`).
 pub(crate) const NIX_STORE_PREFIX: &str = "/nix/store/";
@@ -39,6 +42,9 @@ pub(crate) const MAX_ACTIVE_LINK_BYTES: usize = 512;
 /// Maximum accepted byte length for an `--ssh-target` (`user@host`) specification.
 pub(crate) const MAX_SSH_TARGET_BYTES: usize = 128;
 
+/// Maximum accepted byte length for a `--restart-unit` systemd service name.
+pub(crate) const MAX_RESTART_UNIT_BYTES: usize = 128;
+
 /// Prefix length (in hex chars) used for receipt filenames.
 pub(crate) const RECEIPT_FILENAME_DIGEST_PREFIX_LEN: usize = 16;
 
@@ -52,22 +58,25 @@ const PLAN_DIGEST_DOMAIN: &[u8] = b"kiln.ship-plan.v1\0";
 const RECEIPT_DIGEST_DOMAIN: &[u8] = b"kiln.ship-receipt.v1\0";
 
 pub(crate) const USAGE: &str = "\
-usage: kiln ship <service> --store-path </mantle/store/...> --binary-blake3 <64-hex> --host <host> [--fence <N>] [--slo-url <url>] [--cas-peers <path>] [--receipt-dir <path>] [--active-link <path>] [--ssh-target <user@host>] [--execute] [--dry-run] [--json]
+usage: kiln ship <service> --store-path </mantle/store/...|/var/lib/kiln-mantle/store/...> --binary-blake3 <64-hex> --host <host> [--fence <N>] [--slo-url <url>] [--cas-peers <path>] [--receipt-dir <path>] [--active-link <path>] [--restart-unit <unit.service>] [--ssh-target <user@host>] [--execute] [--dry-run] [--json]
+       kiln ship --digest <path> [--json]
 
 Plan, verify, and atomically stage or execute a Nix-free Mantle service bundle deployment.
 
 required arguments:
   <service>                     target service identifier (e.g. kiln-web-service)
-  --store-path <path>           Mantle store path (must start with /mantle/store/; /nix/store/ rejected)
-  --binary-blake3 <64-hex>      expected 64-character hex BLAKE3 digest of the service binary
+  --store-path <path>           Mantle store path (/mantle/store/... or /var/lib/kiln-mantle/store/...; /nix/store/ rejected)
+  --binary-blake3 <64-hex>      expected 64-character hex BLAKE3 digest of the service binary or directory bundle
   --host <host>                 target fleet host identity
 
 options:
+  --digest <path>               compute and print the canonical 64-hex BLAKE3 digest for a file or directory bundle
   --fence <N>                   optional Kiln claim fence token (must be > 0)
   --slo-url <url>               optional post-swap HTTP/HTTPS SLO verification endpoint
   --cas-peers <path>            optional path to Mantle CAS peer list for replication
   --receipt-dir <path>          optional directory to atomically write ShipReceipt JSON
   --active-link <path>          absolute, traversal-free symlink path for atomic bundle swap
+  --restart-unit <unit.service> optional systemd service unit to restart after atomic swap (and on rollback)
   --ssh-target <user@host>      remote SSH target for fail-closed POSIX atomic swap script
   --execute                     execute live atomic symlink swap (with automatic rollback on failure)
   --dry-run                     validate and emit canonical ShipPlan without staging or executing
@@ -78,6 +87,7 @@ options:
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
     Help,
+    Digest { path: PathBuf, is_json: bool },
     Ship(Box<ShipArgs>),
 }
 
@@ -93,6 +103,7 @@ pub(crate) struct ShipArgs {
     pub(crate) cas_peers: Option<PathBuf>,
     pub(crate) receipt_dir: Option<PathBuf>,
     pub(crate) active_link: Option<PathBuf>,
+    pub(crate) restart_unit: Option<String>,
     pub(crate) ssh_target: Option<String>,
     pub(crate) execute: bool,
     pub(crate) dry_run: bool,
@@ -117,6 +128,7 @@ pub(crate) enum ValidationError {
     InvalidFence { fence: u64, reason: String },
     InvalidSloUrl { url: String, reason: String },
     InvalidActiveLink { path: String, reason: String },
+    InvalidRestartUnit { unit: String, reason: String },
     InvalidSshTarget { target: String, reason: String },
     ConflictingExecutionFlags { reason: String },
 }
@@ -148,6 +160,9 @@ impl ValidationError {
             }
             Self::InvalidActiveLink { path, reason } => {
                 format!("FAIL: invalid --active-link {path:?}: {reason}")
+            }
+            Self::InvalidRestartUnit { unit, reason } => {
+                format!("FAIL: invalid --restart-unit {unit:?}: {reason}")
             }
             Self::InvalidSshTarget { target, reason } => {
                 format!("FAIL: invalid --ssh-target {target:?}: {reason}")
@@ -226,6 +241,8 @@ pub(crate) struct ShipPlan {
     pub(crate) receipt_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) active_link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) restart_unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ssh_target: Option<String>,
     #[serde(default)]
@@ -337,6 +354,8 @@ pub(crate) struct ShipReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) active_link: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) restart_unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ssh_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) remote_script: Option<String>,
@@ -366,6 +385,7 @@ impl ShipReceipt {
             slo_url: plan.slo_url.clone(),
             cas_peers: plan.cas_peers.clone(),
             active_link: plan.active_link.clone(),
+            restart_unit: plan.restart_unit.clone(),
             ssh_target: plan.ssh_target.clone(),
             remote_script: plan.remote_script.clone(),
             plan_digest: plan.plan_digest.clone(),
@@ -405,6 +425,7 @@ pub(crate) struct ShipOutcome {
 /// Pure argument parser for `kiln ship`.
 pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Action, ParseError> {
     let mut iter = arguments;
+    let mut digest_path: Option<PathBuf> = None;
     let mut service: Option<String> = None;
     let mut store_path: Option<String> = None;
     let mut binary_blake3: Option<String> = None;
@@ -414,6 +435,7 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
     let mut cas_peers: Option<PathBuf> = None;
     let mut receipt_dir: Option<PathBuf> = None;
     let mut active_link: Option<PathBuf> = None;
+    let mut restart_unit: Option<String> = None;
     let mut ssh_target: Option<String> = None;
     let mut execute = false;
     let mut dry_run = false;
@@ -427,6 +449,19 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
                     return Ok(Action::Help);
                 }
                 return Err(ParseError::Usage(USAGE.to_owned()));
+            }
+            "--digest" | "--print-digest" | "--hash-bundle" => {
+                let Some(value) = iter.next() else {
+                    return Err(ParseError::Usage(format!(
+                        "{arg} requires a file or directory path\n\n{USAGE}"
+                    )));
+                };
+                if value.is_empty() {
+                    return Err(ParseError::Usage(format!(
+                        "{arg} path must not be empty\n\n{USAGE}"
+                    )));
+                }
+                digest_path = Some(PathBuf::from(value));
             }
             "--store-path" => {
                 let Some(value) = iter.next() else {
@@ -507,6 +542,14 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
                 };
                 active_link = Some(PathBuf::from(value));
             }
+            "--restart-unit" => {
+                let Some(value) = iter.next() else {
+                    return Err(ParseError::Usage(format!(
+                        "--restart-unit requires a systemd .service unit name\n\n{USAGE}"
+                    )));
+                };
+                restart_unit = Some(value);
+            }
             "--ssh-target" => {
                 let Some(value) = iter.next() else {
                     return Err(ParseError::Usage(format!(
@@ -541,6 +584,28 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
         saw_any_arg = true;
     }
 
+    if let Some(path) = digest_path {
+        let has_ship_args = service.is_some()
+            || store_path.is_some()
+            || binary_blake3.is_some()
+            || host.is_some()
+            || fence.is_some()
+            || slo_url.is_some()
+            || cas_peers.is_some()
+            || receipt_dir.is_some()
+            || active_link.is_some()
+            || restart_unit.is_some()
+            || ssh_target.is_some()
+            || execute
+            || dry_run;
+        if has_ship_args {
+            return Err(ParseError::Usage(format!(
+                "--digest cannot be combined with deployment arguments\n\n{USAGE}"
+            )));
+        }
+        return Ok(Action::Digest { path, is_json });
+    }
+
     let Some(service) = service else {
         return Err(ParseError::Usage(format!(
             "missing required <service> argument\n\n{USAGE}"
@@ -572,6 +637,7 @@ pub(crate) fn parse_args(arguments: impl Iterator<Item = String>) -> Result<Acti
         cas_peers,
         receipt_dir,
         active_link,
+        restart_unit,
         ssh_target,
         execute,
         dry_run,
@@ -599,6 +665,9 @@ pub(crate) fn validate_args(args: &ShipArgs) -> Result<(), ValidationError> {
     if let Some(active_link) = &args.active_link {
         validate_active_link(active_link)?;
     }
+    if let Some(restart_unit) = &args.restart_unit {
+        validate_restart_unit(restart_unit)?;
+    }
     if let Some(ssh_target) = &args.ssh_target {
         validate_ssh_target(ssh_target)?;
     }
@@ -620,8 +689,9 @@ pub(crate) fn validate_args(args: &ShipArgs) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Validate a Mantle store path: reject `/nix/store/`, require `/mantle/store/`,
-/// and forbid traversal, whitespace, control bytes, and shell metacharacters.
+/// Validate a Mantle store path: reject `/nix/store/`, require `/mantle/store/`
+/// or `/var/lib/kiln-mantle/store/`, and forbid traversal, whitespace, control
+/// bytes, and shell metacharacters.
 pub(crate) fn validate_mantle_store_path(path: &str) -> Result<(), ValidationError> {
     if path.is_empty() {
         return Err(ValidationError::InvalidStorePath {
@@ -644,20 +714,25 @@ pub(crate) fn validate_mantle_store_path(path: &str) -> Result<(), ValidationErr
     if path.starts_with(NIX_STORE_PREFIX) || path == "/nix/store" {
         return Err(ValidationError::NixStorePathForbidden {
             path: path.to_owned(),
-            reason: "kiln ship is Nix-free and forbids /nix/store/ paths; use /mantle/store/"
+            reason: "kiln ship is Nix-free and forbids /nix/store/ paths; use /mantle/store/ or /var/lib/kiln-mantle/store/"
                 .to_owned(),
         });
     }
-    let Some(remainder) = path.strip_prefix(MANTLE_STORE_PREFIX) else {
+    let Some(remainder) = path
+        .strip_prefix(MANTLE_STORE_PREFIX)
+        .or_else(|| path.strip_prefix(KILN_MANTLE_STORE_PREFIX))
+    else {
         return Err(ValidationError::InvalidStorePath {
             path: path.to_owned(),
-            reason: format!("store path must start with {MANTLE_STORE_PREFIX}"),
+            reason: format!(
+                "store path must start with {MANTLE_STORE_PREFIX} or {KILN_MANTLE_STORE_PREFIX}"
+            ),
         });
     };
     if remainder.is_empty() || remainder.starts_with('/') {
         return Err(ValidationError::InvalidStorePath {
             path: path.to_owned(),
-            reason: "store path must name a bundle entry under /mantle/store/".to_owned(),
+            reason: "store path must name a bundle entry under /mantle/store/ or /var/lib/kiln-mantle/store/".to_owned(),
         });
     }
     for byte in path.bytes() {
@@ -883,6 +958,86 @@ pub(crate) fn validate_active_link(path: &Path) -> Result<(), ValidationError> {
         });
     }
     Ok(())
+}
+
+/// Validate a `--restart-unit` systemd service name strictly against
+/// `^[a-zA-Z0-9@_.-]+\.service$` (also rejecting leading `-` and `..`).
+pub(crate) fn validate_restart_unit(unit: &str) -> Result<(), ValidationError> {
+    if unit.is_empty() {
+        return Err(ValidationError::InvalidRestartUnit {
+            unit: unit.to_owned(),
+            reason: "restart unit must not be empty".to_owned(),
+        });
+    }
+    if unit.len() > MAX_RESTART_UNIT_BYTES {
+        return Err(ValidationError::InvalidRestartUnit {
+            unit: unit.to_owned(),
+            reason: format!(
+                "restart unit exceeds maximum length of {MAX_RESTART_UNIT_BYTES} bytes"
+            ),
+        });
+    }
+    let Some(stem) = unit.strip_suffix(".service") else {
+        return Err(ValidationError::InvalidRestartUnit {
+            unit: unit.to_owned(),
+            reason: "restart unit must end with '.service'".to_owned(),
+        });
+    };
+    if stem.is_empty() {
+        return Err(ValidationError::InvalidRestartUnit {
+            unit: unit.to_owned(),
+            reason: "restart unit must have a non-empty name before '.service'".to_owned(),
+        });
+    }
+    if stem.starts_with('-') || unit.contains("..") {
+        return Err(ValidationError::InvalidRestartUnit {
+            unit: unit.to_owned(),
+            reason: "restart unit must not start with '-' or contain '..'".to_owned(),
+        });
+    }
+    if !stem
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'_' | b'.' | b'-'))
+    {
+        return Err(ValidationError::InvalidRestartUnit {
+            unit: unit.to_owned(),
+            reason: "restart unit must match ^[a-zA-Z0-9@_.-]+\\.service$".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Write the canonical framing header (`path\0len\0`) for one entry of a
+/// deterministic directory-bundle BLAKE3 tree hash.
+///
+/// The full tree hash walks all regular files and symlink targets in
+/// lexicographical order of their POSIX relative path (`/`-separated) and hashes
+/// `rel_path\0<decimal_byte_len>\0<payload_bytes>` for each entry.
+pub(crate) fn update_bundle_entry_header(
+    hasher: &mut blake3::Hasher,
+    rel_path: &str,
+    byte_len: u64,
+) {
+    hasher.update(rel_path.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(byte_len.to_string().as_bytes());
+    hasher.update(b"\0");
+}
+
+/// Pure helper computing the canonical directory-bundle BLAKE3 digest from
+/// in-memory `(relative_path, payload_bytes)` entries (sorted lexicographically).
+#[cfg(test)]
+#[must_use]
+pub(crate) fn hash_bundle_entries(entries: &[(&str, &[u8])]) -> String {
+    let mut sorted: Vec<(&str, &[u8])> = entries.to_vec();
+    sorted.sort_by(|left, right| left.0.cmp(right.0));
+    let mut hasher = blake3::Hasher::new();
+    for (rel_path, payload) in sorted {
+        let len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        update_bundle_entry_header(&mut hasher, rel_path, len);
+        hasher.update(payload);
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 /// Validate an `--ssh-target` (`user@host`) specification against injection.
@@ -1115,6 +1270,7 @@ pub(crate) fn build_plan(args: &ShipArgs) -> Result<ShipPlan, ValidationError> {
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
         active_link: active_link_str,
+        restart_unit: args.restart_unit.clone(),
         ssh_target: args.ssh_target.clone(),
         execute: args.execute,
         remote_script,
@@ -1171,6 +1327,7 @@ pub(crate) fn compute_plan_digest(plan: &ShipPlan) -> String {
     update_opt_str(&mut hasher, plan.cas_peers.as_deref());
     update_opt_str(&mut hasher, plan.receipt_dir.as_deref());
     update_opt_str(&mut hasher, plan.active_link.as_deref());
+    update_opt_str(&mut hasher, plan.restart_unit.as_deref());
     update_opt_str(&mut hasher, plan.ssh_target.as_deref());
     hasher.update(&[u8::from(plan.execute)]);
     update_opt_str(&mut hasher, plan.remote_script.as_deref());
@@ -1201,6 +1358,7 @@ pub(crate) fn compute_receipt_digest(receipt: &ShipReceipt) -> String {
     update_opt_str(&mut hasher, receipt.slo_url.as_deref());
     update_opt_str(&mut hasher, receipt.cas_peers.as_deref());
     update_opt_str(&mut hasher, receipt.active_link.as_deref());
+    update_opt_str(&mut hasher, receipt.restart_unit.as_deref());
     update_opt_str(&mut hasher, receipt.ssh_target.as_deref());
     update_opt_str(&mut hasher, receipt.remote_script.as_deref());
     update_len_prefixed(&mut hasher, receipt.plan_digest.as_bytes());
@@ -1329,6 +1487,10 @@ fn format_plan_table(plan: &ShipPlan) -> String {
             plan.active_link.as_deref().unwrap_or("none")
         ),
         format!(
+            "  restart_unit:  {}",
+            plan.restart_unit.as_deref().unwrap_or("none")
+        ),
+        format!(
             "  ssh_target:    {}",
             plan.ssh_target.as_deref().unwrap_or("none")
         ),
@@ -1402,6 +1564,7 @@ mod tests {
             cas_peers: Some(PathBuf::from("/etc/mantle/cas-peers.json")),
             receipt_dir: Some(PathBuf::from("/var/lib/kiln/ship-receipts")),
             active_link: None,
+            restart_unit: None,
             ssh_target: None,
             execute: false,
             dry_run: true,
@@ -1457,6 +1620,7 @@ mod tests {
                 cas_peers: None,
                 receipt_dir: None,
                 active_link: None,
+                restart_unit: None,
                 ssh_target: None,
                 execute: false,
                 dry_run: false,
@@ -1831,6 +1995,136 @@ mod tests {
             ),
             Err(ValidationError::InvalidSloUrl { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_accepts_var_lib_kiln_mantle_store_and_rejects_traversal() {
+        let valid_live = "/var/lib/kiln-mantle/store/0123456789abcdef-kiln-web-service";
+        assert!(validate_mantle_store_path(valid_live).is_ok());
+        assert!(
+            validate_mantle_store_path(
+                "/var/lib/kiln-mantle/store/abcd-kiln-web-service/bin/kiln-web-service"
+            )
+            .is_ok()
+        );
+
+        for bad in [
+            "/var/lib/kiln-mantle/store/",
+            "/var/lib/kiln-mantle/store//double",
+            "/var/lib/kiln-mantle/store/../etc/passwd",
+            "/var/lib/kiln-mantle/store/bundle;rm -rf /",
+            "/var/lib/kiln-mantle/store/bundle$(id)",
+        ] {
+            assert!(
+                matches!(
+                    validate_mantle_store_path(bad),
+                    Err(ValidationError::InvalidStorePath { .. })
+                ),
+                "expected InvalidStorePath for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_restart_unit_accepts_valid_and_rejects_injection() {
+        for valid in [
+            "kiln-web-service.service",
+            "kiln-fleet.service",
+            "kiln-worker@1.service",
+            "app_v2.0-prod.service",
+        ] {
+            assert!(
+                validate_restart_unit(valid).is_ok(),
+                "expected valid restart unit for {valid:?}"
+            );
+        }
+
+        for invalid in [
+            "",
+            ".service",
+            "kiln-web-service",
+            "kiln-web-service.timer",
+            "-kiln-web-service.service",
+            "kiln..web.service",
+            "kiln-web-service.service;id",
+            "kiln-web-service.service && rm -rf /",
+            "kiln-web-service$(id).service",
+            "kiln/web.service",
+            "kiln web.service",
+            "kiln\nweb.service",
+        ] {
+            assert!(
+                matches!(
+                    validate_restart_unit(invalid),
+                    Err(ValidationError::InvalidRestartUnit { .. })
+                ),
+                "expected InvalidRestartUnit for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_args_handles_digest_and_restart_unit_flags() -> Result<(), String> {
+        let digest = parse_args(args(&["--digest", "/var/lib/kiln-mantle/store/abc"]))
+            .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(
+            digest,
+            Action::Digest {
+                path: PathBuf::from("/var/lib/kiln-mantle/store/abc"),
+                is_json: false,
+            }
+        );
+
+        let digest_json = parse_args(args(&[
+            "--print-digest",
+            "/var/lib/kiln-mantle/store/abc",
+            "--json",
+        ]))
+        .map_err(|err| format!("{err:?}"))?;
+        assert_eq!(
+            digest_json,
+            Action::Digest {
+                path: PathBuf::from("/var/lib/kiln-mantle/store/abc"),
+                is_json: true,
+            }
+        );
+
+        // Negative: --digest combined with ship flags is rejected.
+        assert!(parse_args(args(&["--digest", "/tmp/a", "--execute"])).is_err());
+
+        // Positive: --restart-unit parsed into ShipArgs.
+        let ship = parse_args(args(&[
+            "kiln-web-service",
+            "--store-path",
+            "/var/lib/kiln-mantle/store/abc-kiln-web-service",
+            "--binary-blake3",
+            VALID_BLAKE3,
+            "--host",
+            "britton-desktop",
+            "--active-link",
+            "/var/lib/kiln-mantle/bundles/kiln-web-service/current",
+            "--restart-unit",
+            "kiln-web-service.service",
+            "--execute",
+        ]))
+        .map_err(|err| format!("{err:?}"))?;
+        let Action::Ship(ship_args) = ship else {
+            return Err("expected Action::Ship".to_owned());
+        };
+        assert_eq!(
+            ship_args.restart_unit.as_deref(),
+            Some("kiln-web-service.service")
+        );
+        assert!(validate_args(&ship_args).is_ok());
+
+        // Determinism of directory bundle tree hashing.
+        let hash_a = hash_bundle_entries(&[("b.txt", b"two"), ("a.txt", b"one")]);
+        let hash_b = hash_bundle_entries(&[("a.txt", b"one"), ("b.txt", b"two")]);
+        let hash_c = hash_bundle_entries(&[("a.txt", b"one"), ("b.txt", b"TWO")]);
+        assert_eq!(hash_a, hash_b);
+        assert_ne!(hash_a, hash_c);
+        assert_eq!(hash_a.len(), BLAKE3_HEX_LEN);
         Ok(())
     }
 }
