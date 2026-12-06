@@ -91,13 +91,25 @@ const FROZEN_VANILLA_JS_FILES: &[&str] = &[
 const FROZEN_VANILLA_JS_MAX_LINES: usize = 27_450;
 const FROZEN_VANILLA_JS_MAX_BYTES: usize = 1_725_000;
 
-// Empirical ablation ratchet across Passes 1–3 (27 blinded replicates):
-// Pass 3 C3 (208 B safety-only AGENTS.md + 3.2 KB docs) tied/beat both 518 KB docs (A3)
-// and 340 B AGENTS.md (B3) at median 19.25/20 with the lowest token burn (317k).
+// Empirical ablation ratchet across Passes 1–4 (36 blinded replicates across two worker families):
+// Pass 3 C3 (208 B safety-only AGENTS.md + 3.2 KB docs) beat 518 KB docs (A3) and 340 B AGENTS.md (B3)
+// at median 19.25/20; Pass 4 C4 (208 B AGENTS.md + 1.2 KB runtime/kiln-aspen-host/README.md) beat the
+// +628 B adapter-port prose falsification arm B4 (median 17.0 vs 16.5, +44% token burn, < +2.0 bar).
 const AGENTS_MD_MAX_BYTES: usize = 384;
 const README_MD_MAX_BYTES: usize = 4_096;
 const CONTRIBUTING_MD_MAX_BYTES: usize = 2_560;
 const DOCS_MD_TOTAL_MAX_BYTES: usize = 6_144;
+const RUNTIME_ASPEN_HOST_README_MAX_BYTES: usize = 2_048;
+const SUBSYSTEM_DOCS_TOTAL_MAX_BYTES: usize = 16_384;
+const LOCKED_ADAPTER_SHELL_CRATE_DIRS: &[&str] = &[
+    "crates/kiln-standalone",
+    "crates/kiln-adapter-cob",
+    "crates/kiln-adapter-remote",
+    "crates/kiln-adapter-cdevents",
+    "crates/kiln-adapter-opentelemetry",
+    "crates/kiln-adapter-valence",
+    "crates/kiln-adapter-webhook",
+];
 const PANICKING_SPLIT_AT_PATTERNS: &[&str] = &[".split_at(", ".split_at_mut("];
 const FORBIDDEN_AGENTS_MD_PATTERNS: &[&str] = &[
     "Read `README.md`",
@@ -878,7 +890,20 @@ fn maintained_markdown_has_zero_broken_relative_links() -> Result<(), String> {
         root.join("SECURITY.md"),
         root.join("CODE_OF_CONDUCT.md"),
     ];
-    collect_md_files(&root.join("docs"), &mut files)?;
+    for subdir in [
+        "docs",
+        "runtime",
+        "tools",
+        "runbooks",
+        "checks",
+        "fixtures",
+        "cairn-policy",
+    ] {
+        let dir = root.join(subdir);
+        if dir.is_dir() {
+            collect_md_files(&dir, &mut files)?;
+        }
+    }
 
     let mut broken = Vec::new();
     for file in files {
@@ -946,6 +971,33 @@ fn docs_and_readme_byte_budget_ratchet() -> Result<(), String> {
             "docs/**/*.md exceeds downward byte ratchet: {total_bytes} > {DOCS_MD_TOTAL_MAX_BYTES}"
         ));
     }
+    let aspen_readme_len = fs::metadata(root.join("runtime/kiln-aspen-host/README.md"))
+        .map_err(|err| format!("stat runtime/kiln-aspen-host/README.md: {err}"))?
+        .len() as usize;
+    if aspen_readme_len > RUNTIME_ASPEN_HOST_README_MAX_BYTES {
+        return Err(format!(
+            "runtime/kiln-aspen-host/README.md exceeds byte budget: {aspen_readme_len} > {RUNTIME_ASPEN_HOST_README_MAX_BYTES}"
+        ));
+    }
+    let mut subsystem_mds = Vec::new();
+    for subdir in ["runtime", "tools", "runbooks"] {
+        let dir = root.join(subdir);
+        if dir.is_dir() {
+            collect_md_files(&dir, &mut subsystem_mds)?;
+        }
+    }
+    let mut subsystem_bytes: usize = 0;
+    for path in subsystem_mds {
+        let len = fs::metadata(&path)
+            .map_err(|err| format!("stat {}: {err}", path.display()))?
+            .len() as usize;
+        subsystem_bytes = subsystem_bytes.saturating_add(len);
+    }
+    if subsystem_bytes > SUBSYSTEM_DOCS_TOTAL_MAX_BYTES {
+        return Err(format!(
+            "runtime/+tools/+runbooks/ markdown exceeds byte ratchet: {subsystem_bytes} > {SUBSYSTEM_DOCS_TOTAL_MAX_BYTES}"
+        ));
+    }
     Ok(())
 }
 
@@ -970,7 +1022,10 @@ fn find_panicking_split_at_calls(source: &str) -> Vec<(usize, &'static str)> {
 fn pure_core_forbids_panicking_split_at() -> Result<(), String> {
     let root = workspace_root()?;
     let mut violations = Vec::new();
-    for &crate_dir in PURE_CORE_CRATE_DIRS {
+    for &crate_dir in PURE_CORE_CRATE_DIRS
+        .iter()
+        .chain(LOCKED_ADAPTER_SHELL_CRATE_DIRS.iter())
+    {
         let mut rs_files = Vec::new();
         collect_rs_files(&root.join(crate_dir).join("src"), &mut rs_files)?;
         for file in rs_files {
