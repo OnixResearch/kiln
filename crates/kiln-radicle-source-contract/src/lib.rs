@@ -1,4 +1,9 @@
 #![no_std]
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
 
 // r[impl kiln.radicle.source_contract.boundary]
 // r[impl kiln.radicle.source_contract.nonclaims]

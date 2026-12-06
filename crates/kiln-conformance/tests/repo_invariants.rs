@@ -745,20 +745,63 @@ fn negative_stale_doc_scanner_rejects_52_crates_claim() {
 }
 
 #[test]
-fn kiln_types_keeps_compile_time_wildcard_and_arithmetic_denies() -> Result<(), String> {
+fn foundational_crates_keep_compile_time_safety_denies() -> Result<(), String> {
     let root = workspace_root()?;
-    let src = fs::read_to_string(root.join("crates/kiln-types/src/lib.rs"))
-        .map_err(|err| format!("failed to read crates/kiln-types/src/lib.rs: {err}"))?;
-    for required in [
-        "clippy::wildcard_enum_match_arm",
-        "clippy::arithmetic_side_effects",
-        "clippy::cast_possible_truncation",
+    for rel in [
+        "crates/kiln-types/src/lib.rs",
+        "crates/kiln-codec/src/lib.rs",
+        "crates/kiln-radicle-source-contract/src/lib.rs",
     ] {
-        if !src.contains(required) {
-            return Err(format!(
-                "crates/kiln-types/src/lib.rs must keep `#![deny({required})]`"
-            ));
+        let src = fs::read_to_string(root.join(rel))
+            .map_err(|err| format!("failed to read {rel}: {err}"))?;
+        for required in [
+            "clippy::wildcard_enum_match_arm",
+            "clippy::arithmetic_side_effects",
+            "clippy::cast_possible_truncation",
+        ] {
+            if !src.contains(required) {
+                return Err(format!("{rel} must keep `#![deny({required})]`"));
+            }
         }
+    }
+    Ok(())
+}
+
+// r[impl kiln.lattice.runtime_pin]
+// r[verify kiln.toolchain.pin.scenario.shell]
+// r[verify kiln.toolchain.pin.scenario.older]
+#[test]
+fn toolchain_and_lattice_runtime_pins_match_workspace() -> Result<(), String> {
+    let root = workspace_root()?;
+    let toolchain = fs::read_to_string(root.join("rust-toolchain.toml"))
+        .map_err(|err| format!("failed to read rust-toolchain.toml: {err}"))?;
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|err| format!("failed to read Cargo.toml: {err}"))?;
+
+    let tc_kv = parse_toml_section_kv(&toolchain, "toolchain");
+    let channel = tc_kv
+        .iter()
+        .find(|(k, _)| k == "channel")
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| String::from("rust-toolchain.toml missing channel"))?;
+    let ws_pkg = parse_toml_section_kv(&cargo_toml, "workspace.package");
+    let rust_version = ws_pkg
+        .iter()
+        .find(|(k, _)| k == "rust-version")
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| String::from("Cargo.toml missing [workspace.package] rust-version"))?;
+    if channel != rust_version {
+        return Err(format!(
+            "rust-toolchain.toml channel `{channel}` != Cargo.toml rust-version `{rust_version}`"
+        ));
+    }
+    if !root
+        .join("vendor/lattice/crates/lattice-workflow-contract/Cargo.toml")
+        .is_file()
+    {
+        return Err(String::from(
+            "pinned vendored lattice-workflow-contract crate is missing",
+        ));
     }
     Ok(())
 }

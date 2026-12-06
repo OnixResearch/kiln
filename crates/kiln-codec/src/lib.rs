@@ -1,3 +1,9 @@
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation
+)]
+
 use preserves::PackedWriter;
 use serde::Serialize;
 use std::fmt::{Display, Formatter};

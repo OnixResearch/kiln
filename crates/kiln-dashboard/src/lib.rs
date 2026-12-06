@@ -17,6 +17,15 @@ pub use journal::{
     AdmittedJournal, EventIdentityConvention, JournalDocument, JournalFacts, MAX_JOURNAL_BYTES,
     MAX_JOURNAL_RECORDS,
 };
+// r[impl kiln.dashboard.product.scope]
+// r[impl kiln.dashboard.product.scope.scenario.delivery]
+// r[impl kiln.dashboard.rats.claims]
+// r[impl kiln.dashboard.rats.claims.scenario.scope]
+// r[impl kiln.identity.shared.scenario.surfaces]
+// r[verify kiln.dashboard.rats.claims]
+// r[verify kiln.dashboard.rats.claims.scenario.scope]
+// r[verify kiln.dashboard.offline]
+// r[verify kiln.dashboard.offline.scenario.fallback]
 pub use profile::{
     DASHBOARD_NON_CLAIMS, DASHBOARD_PROFILE_SCHEMA_VERSION, DashboardProfile, ProfileDocument,
 };

@@ -308,6 +308,12 @@ fn publication_fixture() -> (HostingProfile, PublicationBundle) {
     (profile, bundle)
 }
 
+// r[impl kiln.public_release.claims]
+// r[impl kiln.public_release.gates]
+// r[impl kiln.public_release.sources]
+// r[impl kiln.mantle.cohort_refresh.records]
+// r[verify kiln.dashboard.repositories.real_ci]
+// r[verify kiln.dashboard.repositories.real_ci.scenario.scope]
 #[test]
 fn consistent_publication_bundle_passes() {
     let (profile, bundle) = publication_fixture();

@@ -1,3 +1,4 @@
+// r[impl kiln.microvm.confinement.nonclaims]
 //! Bounded host observation of the Firecracker VMM process.
 //!
 //! The pure module parses the selected `/proc/<pid>/status` fields and admits
