@@ -245,6 +245,9 @@ pub struct Service {
     /// Unified control-plane readiness; absent outside unified mode.
     pub(in crate::gateway) control_plane:
         std::sync::OnceLock<std::sync::Arc<crate::orchestrate::plane::ControlPlaneStatus>>,
+    /// Ingress to the CI trigger actor; absent unless unified mode runs one.
+    pub(in crate::gateway) ci_triggers:
+        std::sync::OnceLock<crate::orchestrate::triggers::TriggerHandle>,
     pub(in crate::gateway) watch_hub:
         std::sync::RwLock<kiln_http_shell::watch_hub::WatchHub<String>>,
     pub(in crate::gateway) watch_publish_rv: std::sync::Mutex<u64>,

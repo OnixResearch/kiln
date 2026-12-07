@@ -16,9 +16,11 @@ in
   options.services.kiln.unifiedControlPlane = {
     enable = lib.mkEnableOption ''
       unified control-plane mode: one `kiln-fleet run --unified` process hosts
-      the fleet authority, push-based watch fanout and CI trigger scheduling
-      under one runtime, and replaces the standalone polling units listed in
-      `redundantPollingUnits`
+      the fleet authority, the watch epoch observer (live epoch and subscriber
+      count in `/v1/health`; event fanout stays in the shared `WatchHub`), CI
+      trigger scheduling, and the `POST /v1/triggers/*` ingress under one
+      runtime. Standalone units named in `redundantPollingUnits` (none by
+      default) are disabled while it runs
     '';
 
     package = lib.mkOption {
@@ -68,26 +70,32 @@ in
               schedulers = [ "main-ci" ];
             }
           ];
+          # Required for periodic, nightly, force and dependent schedulers,
+          # which carry no repository of their own.
+          work_targets = [
+            { scheduler = "nightly"; repository = "OnixResearch/kiln"; }
+          ];
         }
       '';
       description = ''
-        Typed scheduler definitions and change pollers rendered to
-        `ci-triggers.json` in the state directory. `null` leaves the CI trigger
+        Typed scheduler definitions, change pollers and per-scheduler
+        `work_targets` rendered to `ci-triggers.json` in the state directory.
+        Every admitted start becomes one idempotent fleet work item in an
+        implementation-enrolled repository. `null` leaves the CI trigger
         component disabled (or lets an existing file be managed out of band).
       '';
     };
 
     redundantPollingUnits = lib.mkOption {
       type = lib.types.listOf lib.types.str;
-      default = [
-        "kiln-ci-trigger-poller"
-        "kiln-fleet-watch-poller"
-        "kiln-web-fleet-poller"
-      ];
+      default = [ ];
+      example = [ "my-legacy-ci-poller" ];
       description = ''
-        Names (without `.service`/`.timer`) of standalone polling units that the
-        unified supervisor makes redundant. They are force-disabled while this
-        mode is enabled so nothing polls fleet state over localhost a second time.
+        Explicit opt-in list of legacy standalone polling units (names without
+        `.service`/`.timer`) that this host really runs and that the unified
+        supervisor makes redundant. Each is force-disabled while this mode is
+        enabled. The default is empty: no unit name is assumed, so verify the
+        names on the host (`systemctl list-units`) before listing them.
       '';
     };
 
@@ -105,7 +113,7 @@ in
     systemd = {
       services = {
         kiln-fleet = {
-          description = "Kiln Fleet Unified Control Plane (authority, watch fanout, CI triggers)";
+          description = "Kiln Fleet Unified Control Plane (authority, watch observer, CI triggers)";
           after = [ "network-online.target" ];
           wants = [ "network-online.target" ];
           wantedBy = [ "multi-user.target" ];

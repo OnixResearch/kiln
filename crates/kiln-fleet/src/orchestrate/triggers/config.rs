@@ -13,6 +13,14 @@ pub const MAX_POLL_TARGETS: usize = 64;
 const MAX_REMOTE_BYTES: usize = 2_048;
 const MAX_REPOSITORY_BYTES: usize = 256;
 const MAX_REF_BYTES: usize = 256;
+/// Bound on configured work targets (one per scheduler).
+pub const MAX_WORK_TARGETS: usize = 256;
+const DEFAULT_WORK_PRIORITY: u16 = 100;
+const MAX_WORK_PRIORITY: u16 = 255;
+const DEFAULT_WORK_BUDGET_ATTEMPTS: u32 = 3;
+const MAX_WORK_BUDGET_ATTEMPTS: u32 = 10;
+const MAX_WORK_PATHS: usize = 64;
+const MAX_WORK_PATH_BYTES: usize = 512;
 /// Bound on a configuration file.
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -75,6 +83,88 @@ impl PollTarget {
     }
 }
 
+const fn default_work_priority() -> u16 {
+    DEFAULT_WORK_PRIORITY
+}
+
+const fn default_work_budget_attempts() -> u32 {
+    DEFAULT_WORK_BUDGET_ATTEMPTS
+}
+
+/// Where a scheduler's admitted starts become durable fleet work.
+///
+/// Poller and webhook deliveries name their repository themselves; ticks,
+/// forces and dependent starts do not, so those schedulers MUST declare a
+/// target (validation enforces it). A declared target also overrides the
+/// repository of a delivery for its scheduler.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkTarget {
+    /// Scheduler id this target serves.
+    pub scheduler: String,
+    /// Repository enrolled for implementation, for example `OnixResearch/kiln`.
+    pub repository: String,
+    /// Work queue priority, `1..=255`.
+    #[serde(default = "default_work_priority")]
+    pub priority: u16,
+    /// Attempt budget, `1..=10`.
+    #[serde(default = "default_work_budget_attempts")]
+    pub budget_attempts: u32,
+    /// Paths the work may touch; empty permits the repository's default scope.
+    #[serde(default)]
+    pub permitted_paths: Vec<String>,
+}
+
+impl WorkTarget {
+    /// Default-priority target for a delivery that names its own `repository`.
+    #[must_use]
+    pub fn for_repository(scheduler: &str, repository: &str) -> Self {
+        Self {
+            scheduler: scheduler.to_owned(),
+            repository: repository.to_owned(),
+            priority: DEFAULT_WORK_PRIORITY,
+            budget_attempts: DEFAULT_WORK_BUDGET_ATTEMPTS,
+            permitted_paths: Vec::new(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let text_ok = |value: &str, max: usize| {
+            !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+        };
+        if !text_ok(&self.repository, MAX_REPOSITORY_BYTES) {
+            return Err(format!(
+                "work target for `{}` needs a non-empty control-free repository",
+                self.scheduler
+            ));
+        }
+        if !(1..=MAX_WORK_PRIORITY).contains(&self.priority) {
+            return Err(format!(
+                "work target priority for `{}` must be within 1..={MAX_WORK_PRIORITY}",
+                self.scheduler
+            ));
+        }
+        if !(1..=MAX_WORK_BUDGET_ATTEMPTS).contains(&self.budget_attempts) {
+            return Err(format!(
+                "work target budget for `{}` must be within 1..={MAX_WORK_BUDGET_ATTEMPTS}",
+                self.scheduler
+            ));
+        }
+        if self.permitted_paths.len() > MAX_WORK_PATHS
+            || self
+                .permitted_paths
+                .iter()
+                .any(|path| !text_ok(path, MAX_WORK_PATH_BYTES))
+        {
+            return Err(format!(
+                "work target paths for `{}` exceed their bounds",
+                self.scheduler
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Parsed and validated `ci-triggers.json`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,6 +173,9 @@ pub struct TriggerRuntimeConfig {
     pub schedulers: Vec<SchedulerDefinition>,
     #[serde(default)]
     pub pollers: Vec<PollTarget>,
+    /// Durable work destination per scheduler; see [`WorkTarget`].
+    #[serde(default)]
+    pub work_targets: Vec<WorkTarget>,
 }
 
 impl TriggerRuntimeConfig {
@@ -163,6 +256,51 @@ impl TriggerRuntimeConfig {
                         target.repository
                     ));
                 }
+            }
+        }
+        self.validate_work_targets()?;
+        Ok(())
+    }
+
+    fn validate_work_targets(&self) -> Result<(), String> {
+        if self.work_targets.len() > MAX_WORK_TARGETS {
+            return Err(format!(
+                "at most {MAX_WORK_TARGETS} work targets may be configured"
+            ));
+        }
+        let mut targeted = std::collections::BTreeSet::new();
+        for target in &self.work_targets {
+            target.validate()?;
+            if !self
+                .schedulers
+                .iter()
+                .any(|definition| definition.id.as_str() == target.scheduler)
+            {
+                return Err(format!(
+                    "work target names `{}`, which is not a configured scheduler",
+                    target.scheduler
+                ));
+            }
+            if !targeted.insert(target.scheduler.as_str()) {
+                return Err(format!(
+                    "work target for `{}` is declared twice",
+                    target.scheduler
+                ));
+            }
+        }
+        for definition in &self.schedulers {
+            let names_no_repository = matches!(
+                definition.rule,
+                SchedulerRule::Periodic { .. }
+                    | SchedulerRule::Nightly { .. }
+                    | SchedulerRule::Force { .. }
+                    | SchedulerRule::Dependent { .. }
+            );
+            if names_no_repository && !targeted.contains(definition.id.as_str()) {
+                return Err(format!(
+                    "scheduler `{}` carries no repository, so it needs a `work_targets` entry",
+                    definition.id.as_str()
+                ));
             }
         }
         Ok(())

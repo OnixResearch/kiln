@@ -4,6 +4,7 @@ pub(in crate::gateway) mod groups;
 pub(in crate::gateway) mod known;
 pub(in crate::gateway) mod ops;
 pub(in crate::gateway) mod tier;
+pub(in crate::gateway) mod triggers;
 
 pub(in crate::gateway) struct DispatchCtx<'a> {
     pub(in crate::gateway) principal: &'a kiln_fleet_core::multi_user::PrincipalIdentity,
@@ -59,7 +60,9 @@ impl crate::gateway::core::Service {
             request,
             now_ms,
         };
-        let response = self.dispatch_v1(method, rest, &ctx);
+        let response = self
+            .dispatch_trigger_ingress(method, rest, &ctx)
+            .unwrap_or_else(|| self.dispatch_v1(method, rest, &ctx));
         if method != "GET" && (200..300).contains(&response.status) {
             self.notify_watch();
         }

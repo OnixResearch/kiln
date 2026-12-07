@@ -140,8 +140,10 @@ pub enum PlaneComponent {
     Api,
     /// Dispatch thread (claim authority and herdr dispatch).
     Dispatcher,
-    /// Epoch-driven watch fanout observer.
-    WatchFanout,
+    /// In-process watch observer: mirrors the live watch epoch and subscriber
+    /// count into `/v1/health` without polling `/v1/watch` over localhost.
+    /// Event fanout itself belongs to the shared `WatchHub`, not to this component.
+    WatchObserver,
     /// CI trigger scheduling actor.
     CiTriggers,
 }
@@ -155,7 +157,7 @@ pub struct ControlPlaneStatus {
     bound: std::sync::OnceLock<Vec<String>>,
     api: Component,
     dispatcher: Component,
-    watch_fanout: Component,
+    watch_observer: Component,
     ci_triggers: Component,
     watch_epoch: AtomicU64,
     watch_subscribers: AtomicU64,
@@ -177,7 +179,7 @@ impl ControlPlaneStatus {
             bound: std::sync::OnceLock::new(),
             api: Component::default(),
             dispatcher: Component::default(),
-            watch_fanout: Component::default(),
+            watch_observer: Component::default(),
             ci_triggers: Component::default(),
             watch_epoch: AtomicU64::new(0),
             watch_subscribers: AtomicU64::new(0),
@@ -193,7 +195,7 @@ impl ControlPlaneStatus {
         match which {
             PlaneComponent::Api => &self.api,
             PlaneComponent::Dispatcher => &self.dispatcher,
-            PlaneComponent::WatchFanout => &self.watch_fanout,
+            PlaneComponent::WatchObserver => &self.watch_observer,
             PlaneComponent::CiTriggers => &self.ci_triggers,
         }
     }
@@ -233,7 +235,7 @@ impl ControlPlaneStatus {
         let all_servable = [
             PlaneComponent::Api,
             PlaneComponent::Dispatcher,
-            PlaneComponent::WatchFanout,
+            PlaneComponent::WatchObserver,
             PlaneComponent::CiTriggers,
         ]
         .into_iter()
@@ -275,14 +277,14 @@ impl ControlPlaneStatus {
             && [
                 PlaneComponent::Api,
                 PlaneComponent::Dispatcher,
-                PlaneComponent::WatchFanout,
+                PlaneComponent::WatchObserver,
                 PlaneComponent::CiTriggers,
             ]
             .into_iter()
             .all(|which| self.component(which).state().is_servable())
     }
 
-    /// Publish the watch epoch and live subscriber count seen by the fanout task.
+    /// Publish the watch epoch and live subscriber count seen by the watch observer task.
     pub fn record_watch(&self, epoch: u64, subscribers: usize) {
         self.watch_epoch.store(epoch, Ordering::Release);
         self.watch_subscribers.store(
@@ -321,7 +323,7 @@ impl ControlPlaneStatus {
             "components": {
                 "api": self.api.json(),
                 "dispatcher": self.dispatcher.json(),
-                "watch_fanout": self.watch_fanout.json(),
+                "watch_observer": self.watch_observer.json(),
                 "ci_triggers": self.ci_triggers.json(),
             },
             "watch": {
@@ -368,7 +370,7 @@ mod tests {
     fn all_running(status: &ControlPlaneStatus) {
         status.set_component(PlaneComponent::Api, ComponentState::Running, 1);
         status.set_component(PlaneComponent::Dispatcher, ComponentState::Running, 1);
-        status.set_component(PlaneComponent::WatchFanout, ComponentState::Running, 1);
+        status.set_component(PlaneComponent::WatchObserver, ComponentState::Running, 1);
         status.set_component(PlaneComponent::CiTriggers, ComponentState::Disabled, 1);
     }
 

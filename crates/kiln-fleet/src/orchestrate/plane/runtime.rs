@@ -1,14 +1,20 @@
 //! The unified supervisor: one process, one Tokio runtime, one shutdown path.
 //!
-//! Compared with running the fleet authority, the watch fanout and the CI
-//! trigger poller as independent loops, the unified plane
-//! - hosts the API listeners, watch fanout observer and CI pollers as tasks of
-//!   one multi-threaded runtime sharing one blocking pool and one `WatchHub`,
-//! - reacts to the in-process watch epoch (a `tokio::sync::watch`) instead of
-//!   polling `/v1/watch` over localhost,
+//! Compared with running the fleet authority, the watch epoch observer and the
+//! CI trigger poller as independent loops, the unified plane
+//! - hosts the API listeners, the watch observer and the CI pollers as tasks of
+//!   one multi-threaded runtime sharing one blocking pool and one `WatchHub`
+//!   (the hub, not the observer, fans committed events out to SSE subscribers),
+//! - mirrors the in-process watch epoch (a `tokio::sync::watch`) and the live
+//!   subscriber count into `/v1/health` instead of polling `/v1/watch` over
+//!   localhost,
 //! - owns scheduled CI windows through a sleeping actor rather than a ticker,
+//!   and exposes that actor to the API (`POST /v1/triggers/*`) and to the
+//!   pollers through one handle, with every admitted start becoming an
+//!   idempotent fleet work item,
 //! - and drains everything in dependency order on SIGTERM/SIGINT or when any
-//!   required component dies.
+//!   required component dies; an in-flight `git ls-remote` is torn down at
+//!   once instead of being waited out.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -184,14 +190,14 @@ async fn supervise(supervision: Supervision) -> Result<(), String> {
     status.set_component(PlaneComponent::Api, ComponentState::Running, clock());
 
     let (task_stop_tx, task_stop_rx) = tokio::sync::watch::channel(false);
-    let fanout = tokio::spawn(watch_fanout(
+    let observer = tokio::spawn(watch_observer(
         Arc::clone(&service),
         server.watch_hub().clone(),
         Arc::clone(&status),
         task_stop_rx.clone(),
     ));
     status.set_component(
-        PlaneComponent::WatchFanout,
+        PlaneComponent::WatchObserver,
         ComponentState::Running,
         clock(),
     );
@@ -280,17 +286,18 @@ async fn supervise(supervision: Supervision) -> Result<(), String> {
     if task_stop_tx.send(true).is_err() {
         // No task is listening any more.
     }
+    // Pollers observe `task_stop_rx` and cancel any in-flight `git ls-remote`
+    // child themselves, so they are awaited, never aborted mid-probe.
     for poller in pollers {
-        poller.abort();
         if poller.await.is_err() {
-            // Aborted while a blocking probe was in flight.
+            crate::log::warn("ci_trigger.poller_task_failed", serde_json::json!({}));
         }
     }
-    if fanout.await.is_err() {
-        crate::log::warn("watch.fanout_task_failed", serde_json::json!({}));
+    if observer.await.is_err() {
+        crate::log::warn("watch.observer_task_failed", serde_json::json!({}));
     }
     status.set_component(
-        PlaneComponent::WatchFanout,
+        PlaneComponent::WatchObserver,
         ComponentState::Stopped,
         clock(),
     );
@@ -327,9 +334,11 @@ async fn stop_actor(actor: TriggerActor) {
     }
 }
 
-/// Push-based watch observer: wakes only when the in-process watch epoch
-/// advances (a committed mutation), never on a timer.
-async fn watch_fanout(
+/// Watch observer: mirrors the in-process watch epoch and the live
+/// `WatchHub` subscriber count into the health status. It wakes only when the
+/// epoch advances (a committed mutation), never on a timer; fanning events out
+/// to subscribers is the `WatchHub`'s job, not this task's.
+async fn watch_observer(
     service: Arc<crate::api::Service>,
     hub: kiln_http_shell::watch_hub::WatchHub<String>,
     status: Arc<ControlPlaneStatus>,
@@ -338,7 +347,7 @@ async fn watch_fanout(
     let mut epochs = service.subscribe_watch_epoch();
     loop {
         status.record_watch(*epochs.borrow_and_update(), hub.active_subscribers());
-        status.beat(PlaneComponent::WatchFanout, (service.clock)());
+        status.beat(PlaneComponent::WatchObserver, (service.clock)());
         tokio::select! {
             changed = epochs.changed() => {
                 if changed.is_err() {
@@ -399,7 +408,7 @@ fn stop_dispatch(stop: &AtomicBool, dispatch: DispatchRun) {
 }
 
 fn prepare_triggers(
-    service: &crate::api::Service,
+    service: &Arc<crate::api::Service>,
     status: &Arc<ControlPlaneStatus>,
 ) -> Result<Option<TriggerSetup>, String> {
     let directory = match service.config.implementer.database.parent() {
@@ -418,12 +427,16 @@ fn prepare_triggers(
             "{CONFIG_FILE_NAME} declares pollers but the fleet configuration has no `capture.git`"
         ));
     }
+    // Every newly admitted start becomes an idempotent work item before the
+    // coordinator acknowledges (and persists) it.
     let coordinator = TriggerCoordinator::open(
         config.schedulers.clone(),
         Some(StateFile::new(directory.join(STATE_FILE_NAME))),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| error.to_string())?
+    .with_start_sink(service.ci_start_sink(&config.work_targets));
     let actor = spawn_actor(coordinator, service.clock, Some(Arc::clone(status)))?;
+    service.attach_trigger_handle(actor.handle());
     Ok(Some(TriggerSetup {
         actor,
         config,

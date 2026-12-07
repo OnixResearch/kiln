@@ -992,7 +992,12 @@ fn actor_serialises_deliveries_and_counts_outcomes() -> Result<(), String> {
 struct FixedObserver(Result<Option<String>, String>);
 
 impl RefObserver for FixedObserver {
-    fn observe(&self, _remote: &str, _ref_name: &str) -> Result<Option<String>, String> {
+    fn observe(
+        &self,
+        _remote: &str,
+        _ref_name: &str,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<String>, String> {
         self.0.clone()
     }
 }
@@ -1064,6 +1069,340 @@ fn poller_task_starts_each_revision_once_and_survives_observer_errors() -> Resul
         failing.await.map_err(dbg)?;
         Ok::<(), String>(())
     })?;
+    actor.shutdown()?;
+    Ok(())
+}
+
+// ---- bounded retention and compaction -------------------------------------
+
+/// Small bound so the tests drive deliveries far past capacity cheaply.
+const TEST_CAPACITY: usize = 8;
+
+fn revision(n: usize) -> String {
+    format!("{n:040x}")
+}
+
+fn open_capped(
+    definitions: Vec<SchedulerDefinition>,
+    path: &std::path::Path,
+) -> Result<TriggerCoordinator, String> {
+    TriggerCoordinator::open_with_capacity(
+        definitions,
+        Some(StateFile::new(path.to_path_buf())),
+        TEST_CAPACITY,
+    )
+    .map_err(dbg)
+}
+
+fn is_admitted(decision: &StartDecision) -> bool {
+    matches!(decision, StartDecision::Admitted(_))
+}
+
+#[test]
+fn ledger_compacts_past_capacity_and_keeps_admitting_across_restarts() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(dbg)?;
+    let path = dir.path().join("state.json");
+    let total = TEST_CAPACITY * 6;
+    let mut coordinator = open_capped(vec![main_ci()?], &path)?;
+    for n in 0..total {
+        let decisions = coordinator
+            .poll_ref(&change(&revision(n))?, &[])
+            .map_err(|error| format!("delivery {n} refused: {error}"))?;
+        assert!(is_admitted(decision_for(&decisions, "main-ci")?), "{n}");
+        assert!(coordinator.logical_start_count() <= TEST_CAPACITY, "{n}");
+    }
+
+    // The persisted snapshot is itself bounded and keeps the cursor.
+    let state = StateFile::new(path.clone()).load().map_err(dbg)?;
+    assert!(state.journal.len() <= TEST_CAPACITY * 4);
+    let last = revision(total - 1);
+    assert_eq!(
+        state
+            .cursors
+            .first()
+            .map(|cursor| cursor.last_seen_revision.as_str()),
+        Some(last.as_str())
+    );
+    drop(coordinator);
+
+    // A restarted daemon replays the compacted snapshot and is not wedged.
+    let mut restarted = open_capped(vec![main_ci()?], &path)?;
+    assert!(restarted.logical_start_count() <= TEST_CAPACITY);
+    let unchanged = restarted.poll_ref(&change(&last)?, &[]).map_err(dbg)?;
+    assert_eq!(
+        decision_for(&unchanged, "main-ci")?,
+        &StartDecision::NoChange,
+        "the cursor survived compaction and the restart"
+    );
+    for n in total..total + TEST_CAPACITY * 3 {
+        let decisions = restarted
+            .poll_ref(&change(&revision(n))?, &[])
+            .map_err(|error| format!("post-restart delivery {n} refused: {error}"))?;
+        assert!(is_admitted(decision_for(&decisions, "main-ci")?), "{n}");
+    }
+    // Recent idempotency keys are preserved: a webhook for the newest
+    // revision converges instead of starting a second run.
+    let newest = revision(total + TEST_CAPACITY * 3 - 1);
+    let hook = restarted
+        .deliver_webhook("late-hook", &change(&newest)?)
+        .map_err(dbg)?;
+    assert!(
+        matches!(
+            decision_for(&hook, "main-ci")?,
+            StartDecision::Deduplicated { .. }
+        ),
+        "{hook:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn journal_compacts_when_one_start_collects_many_origins() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(dbg)?;
+    let path = dir.path().join("state.json");
+    let mut coordinator = open_capped(vec![main_ci()?], &path)?;
+    // Every webhook delivery id is a new origin and a new journal entry for
+    // the same logical start; far more than the journal bound must keep working.
+    for n in 0..TEST_CAPACITY * 4 * 3 {
+        let decisions = coordinator
+            .deliver_webhook(&format!("delivery-{n}"), &change(REV_A)?)
+            .map_err(|error| format!("delivery {n} refused: {error}"))?;
+        let decision = decision_for(&decisions, "main-ci")?;
+        assert_eq!(is_admitted(decision), n == 0, "{n}: {decision:?}");
+    }
+    let state = StateFile::new(path).load().map_err(dbg)?;
+    assert!(state.journal.len() <= TEST_CAPACITY * 4);
+    assert_eq!(coordinator.logical_start_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn parent_results_compact_instead_of_wedging_dependent_schedulers() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(dbg)?;
+    let path = dir.path().join("state.json");
+    let mut coordinator = open_capped(vec![main_ci()?, dependent(true)?], &path)?;
+    for n in 0..TEST_CAPACITY * 3 {
+        let blocked = coordinator
+            .on_parent_result(
+                "post-build",
+                &parent(ParentStatus::Failed, &format!("eval-{n}"))?,
+            )
+            .map_err(|error| format!("parent {n} refused: {error}"))?;
+        assert_eq!(blocked, StartDecision::Blocked(BlockReason::ParentFailed));
+    }
+    let state = StateFile::new(path).load().map_err(dbg)?;
+    assert!(state.parent_results.len() <= TEST_CAPACITY);
+    // A retained parent record still detects a contradictory report.
+    let newest = format!("eval-{}", TEST_CAPACITY * 3 - 1);
+    let conflict = coordinator
+        .on_parent_result("post-build", &parent(ParentStatus::Succeeded, &newest)?)
+        .err()
+        .ok_or("a contradictory parent report was accepted")?;
+    assert_eq!(code(&conflict), "parent_result_conflict");
+    Ok(())
+}
+
+// ---- admitted-start work sink ---------------------------------------------
+
+#[derive(Debug, Default)]
+struct RecordingSink {
+    admitted: std::sync::Mutex<Vec<(String, String, Option<String>)>>,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl super::StartSink for RecordingSink {
+    fn admit(&self, work: &super::StartWork) -> Result<(), String> {
+        if self.failing.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("queue unavailable".to_owned());
+        }
+        self.admitted
+            .lock()
+            .map_err(|_| "sink poisoned".to_owned())?
+            .push((
+                work.scheduler.clone(),
+                work.start.logical_start_id.as_str().to_owned(),
+                work.repository.clone(),
+            ));
+        Ok(())
+    }
+}
+
+#[test]
+fn sink_sees_each_new_start_once_and_a_refusal_records_nothing() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(dbg)?;
+    let path = dir.path().join("state.json");
+    let sink = Arc::new(RecordingSink::default());
+    let mut coordinator = open_with(vec![main_ci()?], &path)?.with_start_sink(sink.clone());
+
+    sink.failing
+        .store(true, std::sync::atomic::Ordering::Release);
+    let refused = coordinator
+        .poll_ref(&change(REV_A)?, &[])
+        .err()
+        .ok_or("a refused work admission was acknowledged")?;
+    assert!(
+        matches!(refused, TriggerError::WorkAdmission(_)),
+        "{refused:?}"
+    );
+    assert!(
+        coordinator
+            .poller_cursor(&repository()?, "refs/heads/main")
+            .is_none(),
+        "a refused start must not advance the poller cursor"
+    );
+    assert_eq!(
+        StateFile::new(path.clone())
+            .load()
+            .map_err(dbg)?
+            .journal
+            .len(),
+        0
+    );
+
+    // The poller's next observation of the same revision retries and succeeds.
+    sink.failing
+        .store(false, std::sync::atomic::Ordering::Release);
+    let decisions = coordinator.poll_ref(&change(REV_A)?, &[]).map_err(dbg)?;
+    let StartDecision::Admitted(start) = decision_for(&decisions, "main-ci")? else {
+        return Err("the retried start was not admitted".to_owned());
+    };
+    // Replays converge: neither a dedup webhook nor a restart re-sends it.
+    coordinator
+        .deliver_webhook("hook-1", &change(REV_A)?)
+        .map_err(dbg)?;
+    drop(coordinator);
+    let mut restarted = open_with(vec![main_ci()?], &path)?.with_start_sink(sink.clone());
+    restarted
+        .deliver_webhook("hook-2", &change(REV_A)?)
+        .map_err(dbg)?;
+
+    let seen = sink.admitted.lock().map_err(dbg)?.clone();
+    assert_eq!(
+        seen,
+        vec![(
+            "main-ci".to_owned(),
+            start.logical_start_id.as_str().to_owned(),
+            Some("OnixResearch/kiln".to_owned()),
+        )]
+    );
+    Ok(())
+}
+
+// ---- work targets ---------------------------------------------------------
+
+#[test]
+fn schedulers_without_a_repository_source_need_a_work_target() -> Result<(), String> {
+    let hourly = serde_json::json!({
+        "id": "hourly",
+        "rule": { "kind": "periodic", "schedule": {
+            "interval_seconds": HOUR, "timezone": utc(), "missed_tick_policy": "skip",
+        } },
+    });
+    let refused = TriggerRuntimeConfig::from_json(
+        serde_json::json!({ "schedulers": [hourly.clone()] })
+            .to_string()
+            .as_bytes(),
+    )
+    .err()
+    .ok_or("a tick scheduler without a work target was accepted")?;
+    assert!(refused.contains("work_targets"), "{refused}");
+
+    let accepted = TriggerRuntimeConfig::from_json(
+        serde_json::json!({
+            "schedulers": [hourly.clone()],
+            "work_targets": [{ "scheduler": "hourly", "repository": "OnixResearch/kiln" }],
+        })
+        .to_string()
+        .as_bytes(),
+    )?;
+    assert_eq!(accepted.work_targets.len(), 1);
+    assert_eq!(
+        accepted.work_targets.first().map(|target| target.priority),
+        Some(100)
+    );
+
+    for bad in [
+        serde_json::json!({ "scheduler": "ghost", "repository": "a/b" }),
+        serde_json::json!({ "scheduler": "hourly", "repository": "a/b", "priority": 0 }),
+        serde_json::json!({ "scheduler": "hourly", "repository": "a/b", "budget_attempts": 11 }),
+    ] {
+        TriggerRuntimeConfig::from_json(
+            serde_json::json!({ "schedulers": [hourly.clone()], "work_targets": [bad] })
+                .to_string()
+                .as_bytes(),
+        )
+        .err()
+        .ok_or("an unsafe work target was accepted")?;
+    }
+    Ok(())
+}
+
+// ---- poller shutdown ------------------------------------------------------
+
+#[derive(Debug)]
+struct HangingObserver {
+    started: std::sync::atomic::AtomicBool,
+}
+
+impl RefObserver for HangingObserver {
+    fn observe(
+        &self,
+        _remote: &str,
+        _ref_name: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<String>, String> {
+        self.started
+            .store(true, std::sync::atomic::Ordering::Release);
+        // Stand-in for a `git ls-remote` that would otherwise run for 30 s.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !cancel.load(std::sync::atomic::Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Err("cancelled".to_owned())
+    }
+}
+
+#[test]
+fn poller_shutdown_cancels_an_in_flight_probe_promptly() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(dbg)?;
+    let coordinator = open_with(vec![main_ci()?], &dir.path().join("state.json"))?;
+    let status = Arc::new(ControlPlaneStatus::new(fixed_clock()));
+    let actor = spawn_actor(coordinator, fixed_clock, Some(Arc::clone(&status)))?;
+    let observer = Arc::new(HangingObserver {
+        started: std::sync::atomic::AtomicBool::new(false),
+    });
+    let rt = runtime()?;
+    let began = std::time::Instant::now();
+    rt.block_on(async {
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let poller = tokio::spawn(super::run_poller(
+            target(),
+            observer.clone(),
+            actor.handle(),
+            stop_rx,
+            Arc::clone(&status),
+            fixed_clock,
+        ));
+        for _ in 0..500 {
+            if observer.started.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if !observer.started.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("the probe never started".to_owned());
+        }
+        if stop_tx.send(true).is_err() {
+            return Err("the poller exited before shutdown".to_owned());
+        }
+        poller.await.map_err(dbg)
+    })?;
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(10),
+        "shutdown waited out the hanging probe"
+    );
     actor.shutdown()?;
     Ok(())
 }

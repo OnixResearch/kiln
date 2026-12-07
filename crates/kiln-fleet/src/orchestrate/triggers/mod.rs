@@ -21,10 +21,10 @@ mod state;
 mod tests;
 
 pub use actor::{TriggerActor, TriggerHandle, spawn_actor};
-pub use config::{PollTarget, TriggerRuntimeConfig};
+pub use config::{PollTarget, TriggerRuntimeConfig, WorkTarget};
 pub use coordinator::{
-    BlockReason, ForceAdmission, ForceRequest, ParentOutcome, RefChange, StartDecision,
-    TickAdmission, TickReport, TriggerCoordinator, TriggerError,
+    BlockReason, ForceAdmission, ForceRequest, ParentOutcome, RefChange, StartDecision, StartSink,
+    StartWork, TickAdmission, TickReport, TriggerCoordinator, TriggerError,
 };
 pub use observer::{GitRefObserver, RefObserver, run_poller};
 pub use state::{ParentStatus, StateFile, TriggerState};

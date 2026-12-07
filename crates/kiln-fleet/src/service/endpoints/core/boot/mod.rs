@@ -77,6 +77,7 @@ impl crate::gateway::core::Service {
             )),
             watch_epoch_tx: tokio::sync::watch::channel(0).0,
             control_plane: std::sync::OnceLock::new(),
+            ci_triggers: std::sync::OnceLock::new(),
             watch_hub: std::sync::RwLock::new(kiln_http_shell::watch_hub::WatchHub::new()),
             watch_publish_rv: std::sync::Mutex::new(initial_watch_rv),
             workload_issuer: std::sync::Mutex::new(workload_issuer),
@@ -186,6 +187,23 @@ impl crate::gateway::core::Service {
         if self.control_plane.set(status).is_err() {
             crate::log::warn("service.control_plane_already_attached", serde_json::json!({}));
         }
+    }
+
+    /// Attach the CI trigger actor's ingress, enabling `POST /v1/triggers/*`.
+    /// A second attach is ignored: the first supervisor owns the actor.
+    pub fn attach_trigger_handle(&self, handle: crate::orchestrate::triggers::TriggerHandle) {
+        if self.ci_triggers.set(handle).is_err() {
+            crate::log::warn(
+                "service.trigger_handle_already_attached",
+                serde_json::json!({}),
+            );
+        }
+    }
+
+    pub(in crate::gateway) fn trigger_handle(
+        &self,
+    ) -> Option<&crate::orchestrate::triggers::TriggerHandle> {
+        self.ci_triggers.get()
     }
 
     /// Structured control-plane readiness, present only in unified mode.

@@ -41,7 +41,7 @@ pub use crate::orchestrate::plane::{
 pub use crate::orchestrate::triggers::{
     BlockReason, CONFIG_FILE_NAME as CI_TRIGGER_CONFIG_FILE, ForceAdmission, ForceRequest,
     GitRefObserver, ParentOutcome, ParentStatus, PollTarget, RefChange, RefObserver,
-    STATE_FILE_NAME as CI_TRIGGER_STATE_FILE, StartDecision, StateFile, TickAdmission, TickReport,
-    TriggerActor, TriggerCoordinator, TriggerError, TriggerHandle, TriggerRuntimeConfig,
-    TriggerState, run_poller, spawn_actor,
+    STATE_FILE_NAME as CI_TRIGGER_STATE_FILE, StartDecision, StartSink, StartWork, StateFile,
+    TickAdmission, TickReport, TriggerActor, TriggerCoordinator, TriggerError, TriggerHandle,
+    TriggerRuntimeConfig, TriggerState, WorkTarget, run_poller, spawn_actor,
 };

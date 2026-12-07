@@ -15,13 +15,22 @@ const SHA256_HEX_BYTES: usize = 64;
 /// Observes the current revision of one remote ref (blocking).
 pub trait RefObserver: Send + Sync + std::fmt::Debug {
     /// Current revision of `ref_name` at `remote`; `None` when the ref is absent.
+    /// Implementations MUST return promptly (after tearing down any child
+    /// process) once `cancel` is raised, so shutdown never waits out a
+    /// remote that is hanging.
     ///
     /// # Errors
-    /// Returns a bounded diagnostic when the remote cannot be queried.
-    fn observe(&self, remote: &str, ref_name: &str) -> Result<Option<String>, String>;
+    /// Returns a bounded diagnostic when the remote cannot be queried or the
+    /// observation was cancelled.
+    fn observe(
+        &self,
+        remote: &str,
+        ref_name: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<String>, String>;
 }
 
-/// `git ls-remote` observer run through the bounded child runner.
+/// `git ls-remote` observer run as a bounded, cancellable child process.
 #[derive(Clone, Debug)]
 pub struct GitRefObserver {
     git: std::path::PathBuf,
@@ -36,7 +45,12 @@ impl GitRefObserver {
 }
 
 impl RefObserver for GitRefObserver {
-    fn observe(&self, remote: &str, ref_name: &str) -> Result<Option<String>, String> {
+    fn observe(
+        &self,
+        remote: &str,
+        ref_name: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<String>, String> {
         let mut child = crate::exec::Child::new(
             &self.git,
             std::path::Path::new("."),
@@ -49,7 +63,7 @@ impl RefObserver for GitRefObserver {
                 child = child.env(key, value);
             }
         }
-        let finished = child.args(["ls-remote", remote, ref_name]).run()?;
+        let finished = run_cancellable(child.args(["ls-remote", remote, ref_name]), cancel)?;
         if !finished.succeeded() {
             return Err(format!(
                 "git ls-remote failed: {}",
@@ -57,6 +71,66 @@ impl RefObserver for GitRefObserver {
             ));
         }
         parse_ls_remote(&finished.stdout_text()?, ref_name)
+    }
+}
+
+/// Run `child` like [`crate::exec::Child::run`], but tear its process group
+/// down as soon as `cancel` is raised instead of waiting for the deadline.
+fn run_cancellable(
+    child: crate::exec::Child,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<crate::exec::Finished, String> {
+    let name = child.program.file_name().map_or_else(
+        || "child".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let max_output_bytes = child
+        .max_output_bytes
+        .and_then(|limit| usize::try_from(limit).ok())
+        .ok_or_else(|| format!("{name}: output bound exceeds host address space"))?;
+    let policy = bounded_exec::OutcomePolicy::new(vec![0], true, true)
+        .map_err(|_| format!("{name}: execution policy is invalid"))?;
+    let request = bounded_exec::RunRequest {
+        command: bounded_exec::CommandSpec {
+            program: child.program,
+            args: child.args,
+            current_dir: child.current_dir,
+            environment_mode: bounded_exec::EnvironmentMode::Clear,
+            environment: child.environment,
+            input: bounded_exec::Input::Null,
+        },
+        limits: bounded_exec::ExecutionLimits {
+            timeout_ms: child.timeout_ms,
+            stdin_max_bytes: crate::exec::STDIN_MAX_BYTES,
+            stdout_max_bytes: max_output_bytes,
+            stderr_max_bytes: max_output_bytes,
+            poll_interval_ms: crate::exec::POLL_INTERVAL_MS,
+            teardown_timeout_ms: crate::exec::TEARDOWN_TIMEOUT_MS,
+        },
+        termination_scope: bounded_exec::TerminationScope::ProcessGroup,
+        outcome_policy: policy,
+    };
+    let output = bounded_exec::run_with_cancellation(request, cancel)
+        .map_err(|error| format!("{name} could not run: {error}"))?;
+    match (output.completion, output.disposition) {
+        (bounded_exec::Completion::TimedOut, _) | (_, bounded_exec::Disposition::TimedOut) => {
+            Err(format!("{name} timed out"))
+        }
+        (bounded_exec::Completion::Cancelled, _) | (_, bounded_exec::Disposition::Cancelled) => {
+            Err(format!("{name} was cancelled"))
+        }
+        (_, bounded_exec::Disposition::OutputLimitExceeded(_)) => {
+            Err(format!("{name} output exceeds its bound"))
+        }
+        (
+            bounded_exec::Completion::Exited,
+            bounded_exec::Disposition::Succeeded | bounded_exec::Disposition::ExitFailed,
+        ) => Ok(crate::exec::Finished {
+            program: name,
+            exit_code: output.exit_code,
+            stdout: output.stdout.bytes,
+            stderr: output.stderr.bytes,
+        }),
     }
 }
 
@@ -114,9 +188,27 @@ pub async fn run_poller(
         let remote = target.remote.clone();
         let ref_name = target.ref_name.clone();
         let blocking_observer = std::sync::Arc::clone(&observer);
-        let observed =
-            tokio::task::spawn_blocking(move || blocking_observer.observe(&remote, &ref_name))
-                .await;
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observer_cancel = std::sync::Arc::clone(&cancel);
+        let mut probe = tokio::task::spawn_blocking(move || {
+            blocking_observer.observe(&remote, &ref_name, &observer_cancel)
+        });
+        let observed = tokio::select! {
+            joined = &mut probe => joined,
+            () = async {
+                if shutdown.wait_for(|requested| *requested).await.is_err() {
+                    // The sender is gone, which also means shutdown.
+                }
+            } => {
+                // Tear the in-flight probe's child down now and wait for the
+                // blocking thread, so shutdown never outlives a hanging remote.
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                if probe.await.is_err() {
+                    // The probe panicked while being cancelled; nothing to recover.
+                }
+                break;
+            }
+        };
         let revision = match observed {
             Ok(Ok(Some(revision))) => revision,
             Ok(Ok(None)) => continue,

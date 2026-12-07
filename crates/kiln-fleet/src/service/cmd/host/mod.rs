@@ -105,7 +105,7 @@ enum ServeMode {
     Async,
     /// Synchronous accept threads plus the dispatch thread (`--legacy-sync`).
     LegacySync,
-    /// One supervised runtime for authority, watch fanout and CI triggers (`--unified`).
+    /// One supervised runtime for authority, watch observer and CI triggers (`--unified`).
     Unified,
 }
 

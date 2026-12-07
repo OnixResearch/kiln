@@ -1,5 +1,5 @@
 //! Integration test of the unified supervisor: readiness, push-based watch
-//! fanout, CI trigger state persistence, `/v1/health` exposure, and drain.
+//! observer, CI trigger state persistence, `/v1/health` exposure, and drain.
 
 use std::io::{Read as _, Write as _};
 use std::sync::Arc;
@@ -112,6 +112,7 @@ fn unified_plane_is_ready_pushes_watch_epochs_and_drains_in_order() -> Result<()
                     "missed_tick_policy": "skip",
                 } },
             }],
+            "work_targets": [{ "scheduler": "hourly", "repository": "onix/kiln" }],
         })
         .to_string(),
     )
@@ -136,7 +137,7 @@ fn unified_plane_is_ready_pushes_watch_epochs_and_drains_in_order() -> Result<()
         .ok_or("control plane status missing")?;
     assert_eq!(at(&snapshot, "/mode"), "unified");
     assert_eq!(at(&snapshot, "/healthy"), true);
-    for component in ["api", "dispatcher", "watch_fanout", "ci_triggers"] {
+    for component in ["api", "dispatcher", "watch_observer", "ci_triggers"] {
         assert_eq!(
             at(&snapshot, &format!("/components/{component}/state")),
             "running",
@@ -162,7 +163,7 @@ fn unified_plane_is_ready_pushes_watch_epochs_and_drains_in_order() -> Result<()
     assert!(health.contains("\"control_plane\""), "{health}");
     assert!(health.contains("\"mode\":\"unified\""), "{health}");
 
-    // Push-based fanout: a committed mutation wakes the observer without polling.
+    // Push-based observer: a committed mutation wakes the observer without polling.
     service.notify_watch();
     wait_for("watch epoch push", || {
         service.control_plane_snapshot().is_some_and(|value| {
@@ -183,7 +184,7 @@ fn unified_plane_is_ready_pushes_watch_epochs_and_drains_in_order() -> Result<()
         .ok_or("control plane status missing after drain")?;
     assert_eq!(at(&stopped, "/phase"), "stopped");
     assert_eq!(at(&stopped, "/ready"), false);
-    for component in ["api", "dispatcher", "watch_fanout", "ci_triggers"] {
+    for component in ["api", "dispatcher", "watch_observer", "ci_triggers"] {
         assert_eq!(
             at(&stopped, &format!("/components/{component}/state")),
             "stopped",
@@ -246,5 +247,261 @@ fn invalid_trigger_config_fails_start_closed_and_stops_the_dispatcher() -> Resul
         .err()
         .ok_or("start succeeded with an unusable poller configuration")?;
     assert!(error.contains("capture.git"), "{error}");
+    Ok(())
+}
+
+fn http_post(
+    address: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<(u16, serde_json::Value), String> {
+    let payload = body.to_string();
+    let mut stream = std::net::TcpStream::connect(address).map_err(dbg)?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .map_err(dbg)?;
+    stream
+        .write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            )
+            .as_bytes(),
+        )
+        .map_err(dbg)?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).map_err(dbg)?;
+    parse_response(&response)
+}
+
+fn http_get_json(address: &str, path: &str) -> Result<(u16, serde_json::Value), String> {
+    parse_response(&http_get(address, path)?)
+}
+
+fn parse_response(response: &str) -> Result<(u16, serde_json::Value), String> {
+    let status = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("no status line in {response}"))?;
+    // The body is the outermost JSON object, whatever the transfer framing.
+    let (Some(start), Some(end)) = (response.find('{'), response.rfind('}')) else {
+        return Err(format!("no JSON body in {response}"));
+    };
+    let json = response
+        .get(start..=end)
+        .ok_or("response body out of range")?;
+    let body = serde_json::from_str(json).map_err(dbg)?;
+    Ok((status, body))
+}
+
+fn work_total(address: &str) -> Result<u64, String> {
+    let (status, listing) = http_get_json(address, "/v1/work")?;
+    assert_eq!(status, 200, "{listing}");
+    at(&listing, "/work_total")
+        .as_u64()
+        .ok_or_else(|| format!("work_total missing in {listing}"))
+}
+
+fn outcome(body: &serde_json::Value, pointer: &str) -> String {
+    at(body, pointer).as_str().unwrap_or_default().to_owned()
+}
+
+/// `base` with the given top-level fields set.
+fn with_fields(
+    base: &serde_json::Value,
+    fields: &[(&str, serde_json::Value)],
+) -> serde_json::Value {
+    let mut document = base.clone();
+    if let Some(object) = document.as_object_mut() {
+        for (key, value) in fields {
+            object.insert((*key).to_owned(), value.clone());
+        }
+    }
+    document
+}
+
+const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+#[test]
+fn http_trigger_ingress_admits_each_start_as_one_durable_work_item() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(dbg)?;
+    std::fs::write(
+        dir.path()
+            .join(crate::orchestrate::triggers::CONFIG_FILE_NAME),
+        serde_json::json!({
+            "schedulers": [
+                { "id": "main-ci", "rule": { "kind": "single_branch", "branch": "main" } },
+                { "id": "deploy", "rule": { "kind": "force", "schema": { "params": [
+                    { "name": "target",
+                      "param_type": { "type": "choice", "allowed": ["x86", "arm"] },
+                      "required": true },
+                ] } } },
+                { "id": "post-build", "rule": {
+                    "kind": "dependent", "upstream_scheduler": "main-ci", "require_green": true } },
+            ],
+            "work_targets": [
+                { "scheduler": "deploy", "repository": "onix/kiln" },
+                { "scheduler": "post-build", "repository": "onix/kiln" },
+            ],
+        })
+        .to_string(),
+    )
+    .map_err(dbg)?;
+    let service = test_service(dir.path())?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let plan = UnifiedPlan {
+        service: Arc::clone(&service),
+        addresses: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0))],
+        limits: limits(),
+        has_wal: true,
+    };
+    let supervisor = std::thread::spawn(move || run_with_shutdown(plan, shutdown_rx));
+    wait_for("readiness", || {
+        service
+            .control_plane_snapshot()
+            .is_some_and(|snapshot| at(&snapshot, "/ready") == true)
+    })?;
+    let snapshot = service
+        .control_plane_snapshot()
+        .ok_or("control plane status missing")?;
+    let address = at(&snapshot, "/bound/0")
+        .as_str()
+        .ok_or("bound address missing")?
+        .to_owned();
+    assert_eq!(work_total(&address)?, 0);
+
+    // HTTP webhook -> TriggerHandle -> admitted start -> one durable work item.
+    let webhook = serde_json::json!({
+        "delivery_id": "delivery-1",
+        "repository": "onix/kiln",
+        "ref": "refs/heads/main",
+        "revision": REV_A,
+        "author": "alice",
+    });
+    let (status, first) = http_post(&address, "/v1/triggers/webhook", &webhook)?;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(outcome(&first, "/decisions/0/scheduler"), "main-ci");
+    assert_eq!(
+        outcome(&first, "/decisions/0/decision/outcome"),
+        "admitted",
+        "{first}"
+    );
+    let start_id = outcome(&first, "/decisions/0/decision/logical_start_id");
+    assert_eq!(work_total(&address)?, 1);
+    let (_, listing) = http_get_json(&address, "/v1/work")?;
+    assert!(
+        listing.to_string().contains(&start_id),
+        "the work item is keyed by the logical start id: {listing}"
+    );
+
+    // Replays and redeliveries never double-admit.
+    let (_, replay) = http_post(&address, "/v1/triggers/webhook", &webhook)?;
+    assert_eq!(
+        outcome(&replay, "/decisions/0/decision/outcome"),
+        "deduplicated"
+    );
+    let redelivery = with_fields(&webhook, &[("delivery_id", "delivery-2".into())]);
+    let (_, again) = http_post(&address, "/v1/triggers/webhook", &redelivery)?;
+    assert_eq!(
+        outcome(&again, "/decisions/0/decision/outcome"),
+        "deduplicated"
+    );
+    assert_eq!(work_total(&address)?, 1);
+
+    // Force: typed params, idempotent nonce, work lands on the configured target.
+    let force = serde_json::json!({
+        "scheduler": "deploy",
+        "candidate_id": "cand-1",
+        "request_nonce": "nonce-1",
+        "params": { "target": { "type": "choice", "value": "x86" } },
+    });
+    let (status, forced) = http_post(&address, "/v1/triggers/force", &force)?;
+    assert_eq!(status, 200, "{forced}");
+    assert_eq!(outcome(&forced, "/decision/outcome"), "admitted");
+    assert_eq!(work_total(&address)?, 2);
+    let (_, forced_again) = http_post(&address, "/v1/triggers/force", &force)?;
+    assert_eq!(outcome(&forced_again, "/decision/outcome"), "deduplicated");
+    assert_eq!(work_total(&address)?, 2);
+    let invalid_force = serde_json::json!({
+        "scheduler": "deploy", "candidate_id": "cand-1", "request_nonce": "nonce-2", "params": {},
+    });
+    let (status, refused) = http_post(&address, "/v1/triggers/force", &invalid_force)?;
+    assert_eq!(status, 400, "{refused}");
+    assert_eq!(work_total(&address)?, 2);
+
+    // Parent result: success fires the dependent start, failure only blocks.
+    let parent = |evaluation: &str, status: &str| {
+        serde_json::json!({
+            "scheduler": "post-build", "upstream_scheduler": "main-ci",
+            "evaluation_id": evaluation, "candidate_id": format!("git:{REV_A}"), "status": status,
+        })
+    };
+    let (code, fired) = http_post(
+        &address,
+        "/v1/triggers/parent-result",
+        &parent("eval-1", "succeeded"),
+    )?;
+    assert_eq!(code, 200, "{fired}");
+    assert_eq!(outcome(&fired, "/decision/outcome"), "admitted");
+    assert_eq!(work_total(&address)?, 3);
+    let (_, blocked) = http_post(
+        &address,
+        "/v1/triggers/parent-result",
+        &parent("eval-2", "failed"),
+    )?;
+    assert_eq!(outcome(&blocked, "/decision/outcome"), "blocked");
+    assert_eq!(work_total(&address)?, 3);
+
+    // A refused work admission acknowledges nothing: the unenrolled
+    // repository is a 503, and no phantom start or work item remains.
+    let stray = with_fields(
+        &webhook,
+        &[
+            ("repository", "stranger/repo".into()),
+            ("delivery_id", "delivery-3".into()),
+            (
+                "revision",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            ),
+        ],
+    );
+    let (status, unenrolled) = http_post(&address, "/v1/triggers/webhook", &stray)?;
+    assert_eq!(status, 503, "{unenrolled}");
+    assert_eq!(work_total(&address)?, 3);
+
+    // Malformed input, unknown routes and unauthorised callers are refused.
+    let unknown_field = with_fields(&webhook, &[("surprise", true.into())]);
+    assert_eq!(
+        http_post(&address, "/v1/triggers/webhook", &unknown_field)?.0,
+        400
+    );
+    let ghost = serde_json::json!({
+        "scheduler": "ghost", "candidate_id": "c", "request_nonce": "n", "params": {},
+    });
+    assert_eq!(http_post(&address, "/v1/triggers/force", &ghost)?.0, 404);
+    assert_eq!(http_post(&address, "/v1/triggers/nope", &webhook)?.0, 404);
+    assert_eq!(http_get_json(&address, "/v1/triggers/webhook")?.0, 405);
+    let peer = service.route(
+        "some-peer",
+        &crate::http::Request {
+            method: "POST".to_owned(),
+            path: "/v1/triggers/webhook".to_owned(),
+            query: None,
+            body: webhook.to_string().into_bytes(),
+            authorization: None,
+            if_none_match: None,
+        },
+        (service.clock)(),
+    );
+    assert_eq!(peer.status, 403, "{}", peer.body);
+    assert_eq!(work_total(&address)?, 3);
+
+    if shutdown_tx.send(true).is_err() {
+        return Err("supervisor exited before shutdown".to_owned());
+    }
+    supervisor
+        .join()
+        .map_err(|_| "supervisor panicked".to_owned())??;
     Ok(())
 }

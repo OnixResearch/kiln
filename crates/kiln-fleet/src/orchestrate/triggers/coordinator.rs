@@ -6,7 +6,8 @@
 //! then swaps the copy in. A persistence failure therefore never acknowledges a
 //! start and never leaves memory ahead of disk.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use kiln_ci_core::ci_scheduler::{
     AdmittedLogicalStart, CapabilityTier, ChangeFilterExclusion, ChangeFilterMatch, DedupKey,
@@ -21,10 +22,11 @@ use kiln_ci_core::types::{CandidateId, ContentId, Diagnostic, EvaluationId, Exte
 
 use super::state::{ParentRecord, ParentStatus, StateFile, TriggerState};
 
-/// Journal bound: every state-changing delivery is one entry.
-const MAX_JOURNAL_ENTRIES: usize = MAX_START_LEDGER_ENTRIES * 4;
-/// Terminal parent results remembered for conflict detection.
-const MAX_PARENT_RECORDS: usize = MAX_START_LEDGER_ENTRIES;
+/// Journal entries retained per logical start before compaction is forced.
+const JOURNAL_ENTRIES_PER_START: usize = 4;
+/// Compaction keeps this fraction (as a divisor) of the capacity so the next
+/// compaction is a full half-capacity of deliveries away.
+const COMPACTION_KEEP_DIVISOR: usize = 2;
 const MAX_ACTOR_BYTES: usize = 128;
 const MAX_DELIVERY_ID_BYTES: usize = 128;
 const MAX_REF_BYTES: usize = 256;
@@ -40,7 +42,7 @@ pub enum TriggerError {
     Rejected(Diagnostic),
     /// No scheduler with that id is configured.
     UnknownScheduler(String),
-    /// The persistent journal reached its named bound.
+    /// The persistent journal could not take the delivery even after compaction.
     JournalFull,
     /// The new state could not be persisted; nothing was acknowledged.
     Persist(String),
@@ -48,6 +50,9 @@ pub enum TriggerError {
     State(String),
     /// The coordinator actor has stopped.
     Stopped,
+    /// The admitted-start sink refused the work item; nothing was recorded, so
+    /// a redelivery (or the next poll) retries the same idempotent admission.
+    WorkAdmission(String),
 }
 
 impl std::fmt::Display for TriggerError {
@@ -61,6 +66,7 @@ impl std::fmt::Display for TriggerError {
             Self::UnknownScheduler(id) => write!(formatter, "unknown scheduler `{id}`"),
             Self::JournalFull => write!(formatter, "trigger journal reached its bound"),
             Self::Persist(error) => write!(formatter, "cannot persist trigger state: {error}"),
+            Self::WorkAdmission(error) => write!(formatter, "work admission failed: {error}"),
             Self::State(error) => write!(formatter, "trigger state is invalid: {error}"),
             Self::Stopped => write!(formatter, "trigger coordinator stopped"),
         }
@@ -210,17 +216,53 @@ pub struct TickReport {
     pub rejected: Vec<(String, Diagnostic)>,
 }
 
+/// One newly admitted logical start handed to a [`StartSink`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StartWork {
+    /// Scheduler that admitted the start.
+    pub scheduler: String,
+    /// The admitted logical start; `logical_start_id` is the idempotency key.
+    pub start: AdmittedLogicalStart,
+    /// Repository named by the delivery itself (poller/webhook); `None` for
+    /// ticks, forces and dependent starts.
+    pub repository: Option<String>,
+}
+
+/// Durable consumer of newly admitted logical starts (the fleet work queue).
+///
+/// The coordinator calls [`StartSink::admit`] *before* it persists the new
+/// ledger state, and the call MUST be idempotent per
+/// `start.logical_start_id`. A refusal aborts the delivery with nothing
+/// recorded, so the next delivery or poll retries the same admission; a crash
+/// between a successful call and the persist replays the same idempotent call.
+pub trait StartSink: Send + Sync + std::fmt::Debug {
+    /// Admit the work item for `work`.
+    ///
+    /// # Errors
+    /// Returns a bounded diagnostic when the work item cannot be admitted.
+    fn admit(&self, work: &StartWork) -> Result<(), String>;
+}
+
 #[derive(Default)]
 struct Mutation {
     requests: Vec<LogicalStartRequest>,
+    repository: Option<String>,
     cursor: Option<PollerCursor>,
     force_params: Option<(String, Params)>,
     parent: Option<ParentRecord>,
     tick_marks: Vec<(String, u64)>,
 }
 
+/// Ledger plus its logical-start index, rebuilt from the persisted journal.
+type Replayed = (LogicalStartLedger, BTreeMap<String, AdmittedLogicalStart>);
+
 /// The CI trigger authority: configured schedulers, the pure ledger and its
 /// durable state.
+///
+/// The ledger, journal and parent-result table are bounded by
+/// `start_capacity`; when a delivery would exceed a bound the oldest starts
+/// are compacted away (see [`compact_journal`]) and the compacted snapshot is
+/// persisted atomically together with the delivery.
 #[derive(Debug)]
 pub struct TriggerCoordinator {
     definitions: BTreeMap<String, SchedulerDefinition>,
@@ -228,6 +270,8 @@ pub struct TriggerCoordinator {
     state: TriggerState,
     starts: BTreeMap<String, AdmittedLogicalStart>,
     file: Option<StateFile>,
+    start_capacity: usize,
+    sink: Option<Arc<dyn StartSink>>,
 }
 
 impl TriggerCoordinator {
@@ -239,6 +283,20 @@ impl TriggerCoordinator {
     pub fn open(
         definitions: Vec<SchedulerDefinition>,
         file: Option<StateFile>,
+    ) -> Result<Self, TriggerError> {
+        Self::open_with_capacity(definitions, file, MAX_START_LEDGER_ENTRIES)
+    }
+
+    /// [`Self::open`] with an explicit start-ledger bound (at most
+    /// [`MAX_START_LEDGER_ENTRIES`]); the journal and parent-result bounds
+    /// derive from it.
+    ///
+    /// # Errors
+    /// As [`Self::open`], and for a zero or oversized `start_capacity`.
+    pub(super) fn open_with_capacity(
+        definitions: Vec<SchedulerDefinition>,
+        file: Option<StateFile>,
+        start_capacity: usize,
     ) -> Result<Self, TriggerError> {
         let mut by_id = BTreeMap::new();
         for definition in definitions {
@@ -271,29 +329,24 @@ impl TriggerCoordinator {
             Some(file) => file.load().map_err(TriggerError::State)?,
             None => TriggerState::default(),
         };
-        let mut ledger =
-            LogicalStartLedger::new(MAX_START_LEDGER_ENTRIES).map_err(TriggerError::Rejected)?;
-        let mut starts = BTreeMap::new();
-        for request in &state.journal {
-            let outcome = ledger.admit_start(request.clone()).map_err(|diagnostic| {
-                TriggerError::State(format!("journal replay: {}", diagnostic.code))
-            })?;
-            record_outcome(&mut starts, &outcome, request);
-        }
-        for cursor in &state.cursors {
-            ledger
-                .advance_poller_cursor(cursor.clone())
-                .map_err(|diagnostic| {
-                    TriggerError::State(format!("cursor replay: {}", diagnostic.code))
-                })?;
-        }
+        let (ledger, starts) = replay(start_capacity, &state)?;
         Ok(Self {
             definitions: by_id,
             ledger,
             state,
             starts,
             file,
+            start_capacity,
+            sink: None,
         })
+    }
+
+    /// Route every newly admitted logical start to `sink` before it is
+    /// acknowledged (see [`StartSink`]).
+    #[must_use]
+    pub fn with_start_sink(mut self, sink: Arc<dyn StartSink>) -> Self {
+        self.sink = Some(sink);
+        self
     }
 
     /// Persisted cursor for `(repository, ref_name)`.
@@ -456,6 +509,7 @@ impl TriggerCoordinator {
         let mut decisions = self
             .commit(Mutation {
                 requests,
+                repository: Some(change.repository.native_id.as_str().to_owned()),
                 cursor,
                 ..Mutation::default()
             })?
@@ -746,7 +800,13 @@ impl TriggerCoordinator {
         let mut starts = self.starts.clone();
         let mut state = self.state.clone();
         let mut changed = false;
-        let mut decisions = Vec::with_capacity(mutation.requests.len());
+        let incoming = mutation.requests.len();
+        if self.needs_compaction(&ledger, &state, incoming, mutation.parent.is_some()) {
+            (ledger, starts) = self.compact(&mut state, incoming, mutation.parent.is_some())?;
+            changed = true;
+        }
+        let mut decisions = Vec::with_capacity(incoming);
+        let mut admitted = Vec::new();
         for request in mutation.requests {
             let known_origin = starts
                 .get(request.dedup_key.digest.as_str())
@@ -756,7 +816,7 @@ impl TriggerCoordinator {
                 .map_err(TriggerError::Rejected)?;
             let is_new = matches!(outcome, StartAdmissionOutcome::Admitted(_)) || !known_origin;
             if is_new {
-                if state.journal.len() >= MAX_JOURNAL_ENTRIES {
+                if state.journal.len() >= self.journal_capacity() {
                     return Err(TriggerError::JournalFull);
                 }
                 state.journal.push(request.clone());
@@ -767,7 +827,14 @@ impl TriggerCoordinator {
             }
             record_outcome(&mut starts, &outcome, &request);
             decisions.push(match outcome {
-                StartAdmissionOutcome::Admitted(start) => StartDecision::Admitted(start),
+                StartAdmissionOutcome::Admitted(start) => {
+                    admitted.push(StartWork {
+                        scheduler: start.dedup_key.scheduler_id.as_str().to_owned(),
+                        start: start.clone(),
+                        repository: mutation.repository.clone(),
+                    });
+                    StartDecision::Admitted(start)
+                }
                 StartAdmissionOutcome::Deduplicated {
                     logical_start_id,
                     observed_origins,
@@ -790,7 +857,7 @@ impl TriggerCoordinator {
             changed = true;
         }
         if let Some(record) = mutation.parent {
-            if state.parent_results.len() >= MAX_PARENT_RECORDS {
+            if state.parent_results.len() >= self.start_capacity {
                 return Err(TriggerError::JournalFull);
             }
             state.parent_results.push(record);
@@ -802,6 +869,14 @@ impl TriggerCoordinator {
                 changed = true;
             }
         }
+        // The work item is admitted before the ledger is persisted: both steps
+        // are idempotent per logical start, so a failure or crash anywhere
+        // converges on the next delivery instead of losing the start.
+        if let Some(sink) = &self.sink {
+            for work in &admitted {
+                sink.admit(work).map_err(TriggerError::WorkAdmission)?;
+            }
+        }
         if changed && let Some(file) = &self.file {
             file.persist(&state).map_err(TriggerError::Persist)?;
         }
@@ -810,6 +885,124 @@ impl TriggerCoordinator {
         self.state = state;
         Ok(decisions)
     }
+
+    const fn journal_capacity(&self) -> usize {
+        self.start_capacity
+            .saturating_mul(JOURNAL_ENTRIES_PER_START)
+    }
+
+    /// Would admitting `incoming` starts (and one parent record) overflow a bound?
+    fn needs_compaction(
+        &self,
+        ledger: &LogicalStartLedger,
+        state: &TriggerState,
+        incoming: usize,
+        has_parent: bool,
+    ) -> bool {
+        ledger.len().saturating_add(incoming) > self.start_capacity
+            || state.journal.len().saturating_add(incoming) > self.journal_capacity()
+            || state
+                .parent_results
+                .len()
+                .saturating_add(usize::from(has_parent))
+                > self.start_capacity
+    }
+
+    /// Deterministically drop the oldest starts, journal entries and parent
+    /// results until half the capacity is free, then rebuild the ledger from
+    /// what is retained. Operates on the transaction's working copy, so a
+    /// later failure leaves the committed state untouched; success is
+    /// persisted atomically together with the delivery that triggered it.
+    /// Poller cursors and scheduler tick marks are never compacted: they are
+    /// bounded by configuration and losing them would re-fire old revisions.
+    fn compact(
+        &self,
+        state: &mut TriggerState,
+        incoming: usize,
+        has_parent: bool,
+    ) -> Result<Replayed, TriggerError> {
+        let capacity = self.start_capacity;
+        let journal_capacity = self.journal_capacity();
+        let keep_starts =
+            (capacity / COMPACTION_KEEP_DIVISOR).min(capacity.saturating_sub(incoming));
+        let keep_entries = (journal_capacity / COMPACTION_KEEP_DIVISOR)
+            .min(journal_capacity.saturating_sub(incoming));
+        let before = (state.journal.len(), state.parent_results.len());
+        state.journal = compact_journal(&state.journal, keep_starts, keep_entries);
+        let live: BTreeSet<&str> = state
+            .journal
+            .iter()
+            .map(|request| request.dedup_key.digest.as_str())
+            .collect();
+        state
+            .force_params
+            .retain(|digest, _| live.contains(digest.as_str()));
+        let keep_parents = (capacity / COMPACTION_KEEP_DIVISOR)
+            .min(capacity.saturating_sub(usize::from(has_parent)));
+        if state.parent_results.len() > keep_parents {
+            let excess = state.parent_results.len() - keep_parents;
+            state.parent_results.drain(..excess);
+        }
+        crate::log::info(
+            "ci_trigger.state_compacted",
+            serde_json::json!({
+                "journal_before": before.0,
+                "journal_after": state.journal.len(),
+                "parents_before": before.1,
+                "parents_after": state.parent_results.len(),
+                "start_capacity": capacity,
+            }),
+        );
+        replay(capacity, state)
+    }
+}
+
+/// Rebuild the ledger and its start index from `state`'s journal and cursors.
+fn replay(capacity: usize, state: &TriggerState) -> Result<Replayed, TriggerError> {
+    let mut ledger = LogicalStartLedger::new(capacity).map_err(TriggerError::Rejected)?;
+    let mut starts = BTreeMap::new();
+    for request in &state.journal {
+        let outcome = ledger.admit_start(request.clone()).map_err(|diagnostic| {
+            TriggerError::State(format!("journal replay: {}", diagnostic.code))
+        })?;
+        record_outcome(&mut starts, &outcome, request);
+    }
+    for cursor in &state.cursors {
+        ledger
+            .advance_poller_cursor(cursor.clone())
+            .map_err(|diagnostic| {
+                TriggerError::State(format!("cursor replay: {}", diagnostic.code))
+            })?;
+    }
+    Ok((ledger, starts))
+}
+
+/// Keep the newest journal entries of the newest `keep_starts` distinct logical
+/// starts, at most `keep_entries` in total, in their original order. The
+/// selection is a pure function of the journal, so every replica and every
+/// restart compacts identically.
+fn compact_journal(
+    journal: &[LogicalStartRequest],
+    keep_starts: usize,
+    keep_entries: usize,
+) -> Vec<LogicalStartRequest> {
+    let mut kept_digests: BTreeSet<&str> = BTreeSet::new();
+    let mut retained = Vec::new();
+    for request in journal.iter().rev() {
+        if retained.len() >= keep_entries {
+            break;
+        }
+        let digest = request.dedup_key.digest.as_str();
+        if !kept_digests.contains(digest) {
+            if kept_digests.len() >= keep_starts {
+                continue;
+            }
+            kept_digests.insert(digest);
+        }
+        retained.push(request.clone());
+    }
+    retained.reverse();
+    retained
 }
 
 const fn is_ref_rule(rule: &SchedulerRule) -> bool {

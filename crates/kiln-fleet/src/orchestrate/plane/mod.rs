@@ -1,6 +1,8 @@
 //! Unified control-plane mode: fleet authority (dispatch thread), the async
-//! API with push-based watch fanout, and CI trigger scheduling supervised by
-//! one coordinated runtime with structured readiness and graceful shutdown.
+//! API with a push-based watch observer (the `WatchHub` still fans events
+//! out), CI trigger scheduling and its `POST /v1/triggers/*` ingress,
+//! supervised by one coordinated runtime with structured readiness and
+//! graceful shutdown.
 
 mod runtime;
 mod status;

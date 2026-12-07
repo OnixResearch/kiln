@@ -62,6 +62,70 @@ impl TriggerHandle {
         response.await.map_err(|_| TriggerError::Stopped)?
     }
 
+    /// Synchronous twin of [`Self::call`] for the fleet's blocking HTTP
+    /// handlers, which run on `spawn_blocking` or plain OS threads.
+    ///
+    /// # Panics
+    /// Tokio panics when called from inside an async execution context; the
+    /// fleet's request handlers never are.
+    fn call_blocking<T>(&self, build: impl FnOnce(Reply<T>) -> Command) -> Result<T, TriggerError> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        self.tx
+            .send(build(reply))
+            .map_err(|_| TriggerError::Stopped)?;
+        response
+            .blocking_recv()
+            .map_err(|_| TriggerError::Stopped)?
+    }
+
+    /// Blocking [`Self::deliver_webhook`] for synchronous request handlers.
+    ///
+    /// # Errors
+    /// Propagates the coordinator's refusal or [`TriggerError::Stopped`].
+    pub fn deliver_webhook_blocking(
+        &self,
+        delivery_id: String,
+        change: RefChange,
+    ) -> Result<Vec<(String, StartDecision)>, TriggerError> {
+        self.call_blocking(|reply| Command::Webhook {
+            delivery_id,
+            change: Box::new(change),
+            reply,
+        })
+    }
+
+    /// Blocking [`Self::submit_force`] for synchronous request handlers.
+    ///
+    /// # Errors
+    /// Propagates the coordinator's refusal or [`TriggerError::Stopped`].
+    pub fn submit_force_blocking(
+        &self,
+        scheduler: String,
+        request: ForceRequest,
+    ) -> Result<ForceAdmission, TriggerError> {
+        self.call_blocking(|reply| Command::Force {
+            scheduler,
+            request: Box::new(request),
+            reply,
+        })
+    }
+
+    /// Blocking [`Self::on_parent_result`] for synchronous request handlers.
+    ///
+    /// # Errors
+    /// Propagates the coordinator's refusal or [`TriggerError::Stopped`].
+    pub fn on_parent_result_blocking(
+        &self,
+        scheduler: String,
+        parent: ParentOutcome,
+    ) -> Result<StartDecision, TriggerError> {
+        self.call_blocking(|reply| Command::Parent {
+            scheduler,
+            parent: Box::new(parent),
+            reply,
+        })
+    }
+
     /// Admit a poller observation (see [`TriggerCoordinator::poll_ref`]).
     ///
     /// # Errors

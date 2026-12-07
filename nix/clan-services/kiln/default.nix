@@ -66,10 +66,32 @@
               type = lib.types.bool;
               default = false;
               description = ''
-                Run `kiln-fleet run --unified`: fleet authority, push-based watch
-                fanout and CI trigger scheduling in one supervised runtime with
-                graceful shutdown and `/v1/health` readiness, and disable the
-                standalone polling units it consolidates.
+                Run `kiln-fleet run --unified`: fleet authority, the watch epoch
+                observer (live epoch and subscriber count in `/v1/health`), CI
+                trigger scheduling and the `POST /v1/triggers/*` ingress in one
+                supervised runtime with graceful shutdown and `/v1/health`
+                readiness. Legacy standalone units are only disabled when named
+                explicitly in `redundantPollingUnits`.
+              '';
+            };
+
+            ciTriggers = lib.mkOption {
+              type = lib.types.nullOr (lib.types.attrsOf lib.types.anything);
+              default = null;
+              description = ''
+                Scheduler, poller and `work_targets` declaration rendered to
+                `ci-triggers.json` in unified mode (see
+                `services.kiln.unifiedControlPlane.ciTriggers`).
+              '';
+            };
+
+            redundantPollingUnits = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              description = ''
+                Explicit opt-in list of operator-verified legacy polling unit
+                names (without `.service`/`.timer`) to disable in unified mode.
+                Empty by default; no unit name is assumed to exist.
               '';
             };
           };
@@ -86,6 +108,8 @@
           enableDeployGuard = settings.enableDeployGuard or true;
           fleetServerUrl = settings.fleetServerUrl or "http://127.0.0.1:8095";
           unifiedControlPlane = settings.unifiedControlPlane or false;
+          ciTriggers = settings.ciTriggers or null;
+          redundantPollingUnits = settings.redundantPollingUnits or [ ];
         in
         {
           nixosModule =
@@ -112,11 +136,11 @@
                 enable = true;
                 package = resolvedFleetPkg;
                 configPath = fleetConfigPath;
-                inherit consoleUrl;
+                inherit consoleUrl ciTriggers redundantPollingUnits;
               };
 
-              # Unified mode replaces this unit (and the standalone polling
-              # units it consolidates) with `kiln-fleet run --unified`.
+              # Unified mode replaces this unit with `kiln-fleet run --unified`;
+              # other legacy units are only disabled when listed explicitly.
               systemd.services.kiln-fleet = lib.mkIf (!unifiedControlPlane) {
                 description = "Kiln Fleet Coordinator and Claim Authority";
                 after = [ "network-online.target" ];

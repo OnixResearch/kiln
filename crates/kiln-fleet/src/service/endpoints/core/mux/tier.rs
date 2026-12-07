@@ -173,7 +173,12 @@ fn required_post_token_action(trimmed: &str) -> kiln_fleet_core::tokens::ApiToke
     ) {
         return kiln_fleet_core::tokens::ApiTokenAction::ManageEffects;
     }
-    if matches!(trimmed, "/v1/slurm/submit" | "/v1/slurm/cairn-dag/launch") {
+    if matches!(trimmed, "/v1/slurm/submit" | "/v1/slurm/cairn-dag/launch")
+        || matches!(
+            trimmed,
+            "/v1/triggers/webhook" | "/v1/triggers/force" | "/v1/triggers/parent-result"
+        )
+    {
         return kiln_fleet_core::tokens::ApiTokenAction::TriggerBuild;
     }
     kiln_fleet_core::tokens::ApiTokenAction::AdminControl
