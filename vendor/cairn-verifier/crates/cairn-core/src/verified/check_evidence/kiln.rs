@@ -3,7 +3,7 @@
 //! executed-test coverage or current Cairn applicability exists in this DTO.
 use super::{ProducerIssue, MAX_CHECKS, MAX_TEXT_BYTES};
 use crate::canonical_json_hash;
-use kiln_core::workflow::{admit_workflow_observation, WorkflowEffectPlan, WorkflowObservation};
+use kiln_ci_core::workflow::{admit_workflow_observation, WorkflowEffectPlan, WorkflowObservation};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -13,9 +13,9 @@ const MAX_NATIVE_VALUES: usize = 8192;
 #[derive(Debug, Serialize)]
 pub struct KilnAdmission {
     pub producer_revision: &'static str,
-    pub native_status: kiln_core::workflow::WorkflowState,
-    pub native_outcome: kiln_core::domain::Outcome,
-    pub native_node_states: Vec<kiln_core::workflow::WorkflowNodeState>,
+    pub native_status: kiln_ci_core::workflow::WorkflowState,
+    pub native_outcome: kiln_ci_core::domain::Outcome,
+    pub native_node_states: Vec<kiln_ci_core::workflow::WorkflowNodeState>,
     pub native_plan_hash: String,
     pub native_observation_hash: String,
     pub completion_eligible: bool,
@@ -51,7 +51,7 @@ pub fn admit_kiln_json(plan: &Value, observation: &Value) -> Result<KilnAdmissio
 // Upstream DTO deserialization does not call its nominal constructors. Apply
 // those original constructors at the JSON boundary before workflow admission.
 fn nominal_values(p: &WorkflowEffectPlan, o: &WorkflowObservation) -> Result<(), ProducerIssue> {
-    use kiln_core::types::{Alias, BoundedText, ContentId, ExternalRef, DEFAULT_MAX_ID_BYTES};
+    use kiln_types::{Alias, BoundedText, ContentId, ExternalRef, DEFAULT_MAX_ID_BYTES};
     let reject = |_| ProducerIssue::Observation;
     for value in [
         p.effect_id.as_str(),

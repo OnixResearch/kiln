@@ -704,7 +704,8 @@ dependencies = [
  "artifact-auth-ed25519",
  "blake3",
  "iddqd",
- "kiln-core",
+ "kiln-ci-core",
+ "kiln-types",
  "preserves 4.996.0",
  "serde",
  "serde_json",
@@ -1431,6 +1432,8 @@ dependencies = [
 [[package]]
 name = "detect-coding-agent"
 version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be8df8d4e032e29ed623c6d5815d8ac7b8b82106f2f04a4e174f93fc807145a3"
 
 [[package]]
 name = "dialoguer"
@@ -1682,7 +1685,6 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek 4.1.3",
  "ed25519 2.2.3",
- "rand_core 0.6.4",
  "serde",
  "sha2 0.10.9",
  "subtle",
@@ -4042,14 +4044,6 @@ dependencies = [
  "kiln-provider-api",
  "kiln-standalone",
  "onix-kiln-core",
-]
-
-[[package]]
-name = "kiln-core"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "serde",
 ]
 
 [[package]]
@@ -6542,15 +6536,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redb"
-version = "2.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d64e07496d293ad8ed401c4d193d5b9f0f97671fbd5bf21d691a0c7d2c53dc8"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8572,7 +8557,7 @@ dependencies = [
  "sha2 0.10.9",
  "snafu",
  "ucan-core",
- "verified-logic",
+ "ucan-verified-logic",
  "zeroize",
 ]
 
@@ -8595,6 +8580,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "ucan-verified-logic"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "bs58 0.5.1",
+ "ed25519-dalek 2.2.0",
+ "vstd",
 ]
 
 [[package]]
@@ -8731,21 +8726,6 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
-
-[[package]]
-name = "verified-logic"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "blake3",
- "bs58 0.5.1",
- "ed25519-dalek 2.2.0",
- "redb",
- "regex",
- "serde",
- "serde_json",
- "vstd",
-]
 
 [[package]]
 name = "version_check"

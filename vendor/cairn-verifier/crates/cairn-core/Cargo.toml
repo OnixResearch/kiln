@@ -13,7 +13,8 @@ artifact-auth-core = { workspace = true, features = ["serde"] }
 artifact-auth-ed25519.workspace = true
 blake3.workspace = true
 iddqd.workspace = true
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-types.workspace = true
 preserves.workspace = true
 serde.workspace = true
 serde_json.workspace = true

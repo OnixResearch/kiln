@@ -26,7 +26,8 @@ ed25519-dalek = "2.2"
 englishc = { git = "https://github.com/Aaryan-Kapoor/english-rs", rev = "336ed696eec73e5b9858c5d7952b54c8e93b9df9" }
 git2 = { version = "0.20.4", features = ["vendored-libgit2"], default-features = false }
 iddqd = "0.4.5"
-kiln-core = { git = "https://github.com/OnixResearch/kiln.git", rev = "5d99f4e9bb954743443e340baece31256b4c53f1" }
+kiln-ci-core = { path = "../../crates/kiln-ci-core" }
+kiln-types = { path = "../../crates/kiln-types" }
 mantle-build-contract = { git = "https://github.com/OnixResearch/mantle.git", rev = "0bbab77e23ab95caa4e4184b9945cfaa5c8040e2" }
 nickel-export-core = { git = "https://github.com/OnixResearch/nickel-export", rev = "257fafc1c746f1faf156207043a4c826bfb16d49" }
 nonempty = "0.9"

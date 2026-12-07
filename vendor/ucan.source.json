@@ -32,8 +32,7 @@
     "scripts",
     "src",
     "tests",
-    "tools",
-    "vendor"
+    "tools"
   ],
   "archive_blake3": "55c68cddbaa7dc62bbb9c65ba254917911bda54ce82436534423d1a9f85b6722",
   "importer": "scripts/import-pinned-source.sh",
@@ -41,9 +40,9 @@
     "ucan": "AGPL-3.0-or-later",
     "ucan-core": "MPL-2.0",
     "ucan-nostr": "AGPL-3.0-or-later",
-    "verified-logic": "MPL-2.0"
+    "ucan-verified-logic": "MPL-2.0"
   },
-  "scope": "Selected upstream files; the retained root manifest has absent workspace members pruned, and a tree-local rustfmt configuration disables host formatting. Unselected producer applications are not dependencies.",
+  "scope": "Selected upstream files; the full nested vendor/verified-logic snapshot is amputated and replaced by crates/ucan-verified-logic containing strictly the 40-module MPL-2.0 transitive closure used by ucan (Trellis revision 1f03111b92cc36aade07359c96773e086908c95f). Unselected producer applications are not dependencies.",
   "nonclaims": "This local immutable import is not remote publication, source authority, source trust, or release eligibility. A source checkout is needed only to reproduce the import, never to build Kiln.",
   "manifest_normalization": "Absent workspace members are pruned from the retained root manifest so Cargo can read the partial import without resolving unselected upstream producers.",
   "formatter_scope": "Tree-local rustfmt configuration sets disable_all_formatting so the host workspace formatter covers Kiln-owned sources without rewriting pinned upstream bytes."

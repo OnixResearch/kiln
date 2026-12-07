@@ -1549,3 +1549,102 @@ fn negative_zero_python_and_zero_posix_ratchet_rejects_violations() {
         "fixtures/workspace-corpus/corpus.json"
     ));
 }
+
+const AMPUTATED_VENDOR_PATHS: &[&str] = &[
+    "vendor/ucan/vendor",
+    "vendor/detect-coding-agent",
+    "vendor/detect-coding-agent.source.json",
+    "vendor/cairn-kiln-core",
+    "vendor/cairn-kiln-core.source.json",
+];
+
+const FORBIDDEN_ROOT_MANIFEST_VENDOR_TOKENS: &[&str] = &[
+    "vendor/cairn-kiln-core",
+    "vendor/detect-coding-agent",
+    "[patch.\"https://github.com/OnixResearch/kiln.git\"]",
+];
+
+fn validate_vendor_amputation_manifests(
+    root_cargo_toml: &str,
+    cairn_verifier_cargo_toml: &str,
+    ucan_cargo_toml: &str,
+) -> Result<(), String> {
+    let mut violations = Vec::new();
+    for &token in FORBIDDEN_ROOT_MANIFEST_VENDOR_TOKENS {
+        if root_cargo_toml.contains(token) {
+            violations.push(format!(
+                "Cargo.toml must not contain amputated vendor entry `{token}`"
+            ));
+        }
+    }
+    for line in cairn_verifier_cargo_toml.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.starts_with("kiln-core") && trimmed.contains("OnixResearch/kiln") {
+            violations.push(String::from(
+                "vendor/cairn-verifier/Cargo.toml must not pin duplicate git kiln-core",
+            ));
+        }
+    }
+    if ucan_cargo_toml.contains("vendor/verified-logic") {
+        violations.push(String::from(
+            "vendor/ucan/Cargo.toml must not reference amputated vendor/verified-logic",
+        ));
+    }
+    if !violations.is_empty() {
+        return Err(violations.join("\n"));
+    }
+    Ok(())
+}
+
+// r[verify kiln.build.vendor_amputation]
+// r[verify kiln.build.vendor_amputation.scenario]
+#[test]
+fn amputated_vendor_trees_and_duplicate_kiln_core_patch_absent() -> Result<(), String> {
+    let root = workspace_root()?;
+    let mut violations = Vec::new();
+    for &rel in AMPUTATED_VENDOR_PATHS {
+        if root.join(rel).exists() {
+            violations.push(format!("amputated vendor path still exists: {rel}"));
+        }
+    }
+    if !root
+        .join("vendor/ucan/crates/ucan-verified-logic/Cargo.toml")
+        .is_file()
+    {
+        violations.push(String::from(
+            "narrow vendor/ucan/crates/ucan-verified-logic/Cargo.toml is missing",
+        ));
+    }
+    if !violations.is_empty() {
+        return Err(violations.join("\n"));
+    }
+
+    let root_cargo = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|err| format!("failed to read Cargo.toml: {err}"))?;
+    let cairn_verifier_cargo = fs::read_to_string(root.join("vendor/cairn-verifier/Cargo.toml"))
+        .map_err(|err| format!("failed to read vendor/cairn-verifier/Cargo.toml: {err}"))?;
+    let ucan_cargo = fs::read_to_string(root.join("vendor/ucan/Cargo.toml"))
+        .map_err(|err| format!("failed to read vendor/ucan/Cargo.toml: {err}"))?;
+
+    validate_vendor_amputation_manifests(&root_cargo, &cairn_verifier_cargo, &ucan_cargo)
+}
+
+#[test]
+fn negative_vendor_amputation_ratchet_rejects_resurrected_vendor_or_patch() {
+    let clean_root = "[workspace]\nmembers = []\n";
+    let clean_cairn = "[workspace.dependencies]\nkiln-ci-core = { path = \"../../crates/kiln-ci-core\" }\n";
+    let clean_ucan = "[dependencies]\nverified-logic = { package = \"ucan-verified-logic\", path = \"crates/ucan-verified-logic\" }\n";
+    assert!(validate_vendor_amputation_manifests(clean_root, clean_cairn, clean_ucan).is_ok());
+
+    let bad_patch = "[patch.\"https://github.com/OnixResearch/kiln.git\"]\nkiln-core = { path = \"vendor/cairn-kiln-core/crates/kiln-core\" }\n";
+    assert!(validate_vendor_amputation_manifests(bad_patch, clean_cairn, clean_ucan).is_err());
+
+    let bad_detect = "[patch.crates-io]\ndetect-coding-agent = { path = \"vendor/detect-coding-agent\" }\n";
+    assert!(validate_vendor_amputation_manifests(bad_detect, clean_cairn, clean_ucan).is_err());
+
+    let bad_cairn = "kiln-core = { git = \"https://github.com/OnixResearch/kiln.git\", rev = \"5d99f4e9\" }\n";
+    assert!(validate_vendor_amputation_manifests(clean_root, bad_cairn, clean_ucan).is_err());
+
+    let bad_ucan = "verified-logic = { path = \"vendor/verified-logic\" }\n";
+    assert!(validate_vendor_amputation_manifests(clean_root, clean_cairn, bad_ucan).is_err());
+}

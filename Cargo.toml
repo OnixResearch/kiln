@@ -143,7 +143,6 @@ exclude = [
   "vendor/lattice/crates/lattice-workflow-contract/transport",
   "vendor/cairn",
   "vendor/cairn-verifier",
-  "vendor/cairn-kiln-core",
   "vendor/valence",
   "vendor/artifact",
   "vendor/bounded-exec",
@@ -155,7 +154,6 @@ exclude = [
   "vendor/subwayrat",
   "vendor/heartwood-canonical",
   "vendor/basalt",
-  "vendor/detect-coding-agent",
   "vendor/durable-file-publication",
   "vendor/bounded-cache",
   "vendor/bounded-observability",
@@ -357,12 +355,6 @@ todo = "deny"
 unimplemented = "deny"
 unwrap_used = "deny"
 
-[patch.crates-io]
-# Registry 0.1.1 declares Rust 1.91. This exact source was patched in for Kiln's
-# former 1.88 pin and differs only in its recorded rust-version; the 1.97.1 pin
-# no longer needs it, and returning to the registry source is a separate change.
-detect-coding-agent = { path = "vendor/detect-coding-agent" }
-
 [patch."ssh://git@github.com/OnixResearch/onix-artifact.git"]
 artifact-auth-core = { path = "vendor/artifact/crates/artifact-auth-core" }
 
@@ -370,6 +362,3 @@ artifact-auth-core = { path = "vendor/artifact/crates/artifact-auth-core" }
 [patch."https://github.com/OnixResearch/onix-artifact.git"]
 artifact-auth-core = { path = "vendor/artifact/crates/artifact-auth-core" }
 artifact-auth-ed25519 = { path = "vendor/artifact/crates/artifact-auth-ed25519" }
-
-[patch."https://github.com/OnixResearch/kiln.git"]
-kiln-core = { path = "vendor/cairn-kiln-core/crates/kiln-core" }

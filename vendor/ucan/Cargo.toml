@@ -1,6 +1,5 @@
 [workspace]
-members = ["crates/ucan-core", "crates/ucan-nostr"]
-exclude = ["vendor/verified-logic"]
+members = ["crates/ucan-core", "crates/ucan-nostr", "crates/ucan-verified-logic"]
 resolver = "2"
 
 [workspace.metadata.tigerstyle]
@@ -51,7 +50,7 @@ replay-ledger-core = { git = "https://seed.radicle.garden/z3kGDT73ja8rewvGLwJFLF
 revocation-view-core = { git = "https://seed.radicle.garden/z3kGDT73ja8rewvGLwJFLF5MTx1ih.git", rev = "a0de79303f3f45c18a34fff535b690a85cb3cf59", optional = true }
 ucan-core = { path = "crates/ucan-core", default-features = false, features = ["verification-cache"] }
 zeroize = "=1.9.0"
-verified-logic = { path = "vendor/verified-logic" }
+verified-logic = { package = "ucan-verified-logic", path = "crates/ucan-verified-logic" }
 
 [dev-dependencies]
 hegeltest = "0.2"

@@ -1,0 +1,20 @@
+[package]
+name = "ucan-verified-logic"
+version = "0.2.0"
+edition = "2024"
+license = "MPL-2.0"
+description = "Narrow UCAN and Web-of-Trust slice of Trellis verified-logic (Verus-verified)."
+repository = "https://github.com/OnixResearch/trellis"
+
+[dependencies]
+blake3 = "1.8"
+bs58 = "0.5"
+ed25519-dalek = "=2.2.0"
+vstd = "=0.0.0-2026-01-25-0057"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "allow"
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)'] }
+unused_imports = "allow"
+unused_variables = "allow"

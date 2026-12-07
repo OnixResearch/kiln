@@ -20,7 +20,7 @@
   "package_licenses": {
     "cairn-core": "MIT OR Apache-2.0"
   },
-  "scope": "Selected immutable cairn-core: the authoritative completion evaluator, the cairn.selected-work.v1 snapshot DTO and portable admission, and the workflow-obligation export consumed by kiln-adapter-cairn. It shares its revision with the gate contract and producer fixtures in vendor/cairn. Its transitive artifact-auth and kiln-core Git dependencies resolve to the verified vendor/artifact and vendor/cairn-kiln-core imports through root manifest patches.",
+  "scope": "Selected immutable cairn-core: the authoritative completion evaluator, the cairn.selected-work.v1 snapshot DTO and portable admission, and the workflow-obligation export consumed by kiln-adapter-cairn. It shares its revision with the gate contract and producer fixtures in vendor/cairn. Its transitive artifact-auth Git dependencies resolve to the verified vendor/artifact import through root manifest patches, and its workflow admission consumes Kiln's canonical crates/kiln-ci-core and crates/kiln-types directly without a duplicate vendored kiln-core snapshot.",
   "nonclaims": "The evaluator checks supplied trusted-execution evidence; importing it does not execute checks, create evidence, grant authority, publish source, or establish release eligibility.",
   "manifest_normalization": "Absent workspace members are pruned from the retained root manifest so Cargo resolves only selected packages.",
   "formatter_scope": "Tree-local rustfmt.toml disables host formatting of immutable producer source."
