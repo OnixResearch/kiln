@@ -8,6 +8,7 @@ mod cmd;
     reason = "the binary composition root captures process env and injects system clock and entropy handles once"
 )]
 fn main() {
+    kiln_adapter_github::status::run_internal_resolver_if_requested();
     static BOOT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let _is_boot_set = BOOT.set(std::time::Instant::now()).is_ok();
     kiln_web_service::host::install(kiln_web_service::host::Caps {
