@@ -124,7 +124,8 @@ fn parse_cli_args() -> Result<CliArgs, String> {
 }
 
 fn main() -> ExitCode {
-    if std::process::id() == 1 || is_in_vm() {
+    let explicit_campaign = std::env::args().skip(1).any(|arg| arg == "--campaign");
+    if !explicit_campaign && (std::process::id() == 1 || is_in_vm()) {
         run_kvm_pid1_guest();
     }
 
