@@ -97,7 +97,6 @@ pub(in crate::devcli) struct ShadowStatusPayload {
 #[derive(Debug)]
 pub(in crate::devcli) struct ShadowStatusOutcome {
     pub(in crate::devcli) output: serde_json::Value,
-    pub(in crate::devcli) published: bool,
 }
 
 fn identifier(value: &str, what: &str) -> Result<(), String> {
@@ -501,7 +500,7 @@ where
         "run_id": snapshot.run_id,
         "payload": payload,
     });
-    Ok(ShadowStatusOutcome { output, published })
+    Ok(ShadowStatusOutcome { output })
 }
 
 pub(in crate::devcli) fn run_shadow_status(

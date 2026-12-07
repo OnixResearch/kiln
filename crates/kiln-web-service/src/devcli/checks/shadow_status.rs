@@ -248,6 +248,11 @@ fn run_with_env(
     }
 }
 
+/// Non-panicking JSON pointer lookup; missing paths read as `null`.
+fn field(value: &serde_json::Value, pointer: &str) -> serde_json::Value {
+    value.pointer(pointer).cloned().unwrap_or_default()
+}
+
 fn payload_of(matrix: serde_json::Value) -> Result<serde_json::Value, String> {
     let outcome = run(
         &Fixture::one(matrix),
@@ -256,7 +261,7 @@ fn payload_of(matrix: serde_json::Value) -> Result<serde_json::Value, String> {
         Recorder::default(),
     )
     .result?;
-    Ok(outcome.output["payload"].clone())
+    Ok(field(&outcome.output, "/payload"))
 }
 
 use AttributeStatus::{Failed, Queued, Running, Succeeded};
@@ -264,36 +269,36 @@ use AttributeStatus::{Failed, Queued, Running, Succeeded};
 #[test]
 fn matrix_outcomes_map_to_shadow_success_failure_pending_and_error() {
     let success = payload_of(single_page(true, true, &[Succeeded; 4])).unwrap_or_default();
-    assert_eq!(success["state"], "success");
-    assert_eq!(success["context"], "kiln/ci-shadow");
+    assert_eq!(field(&success, "/state"), "success");
+    assert_eq!(field(&success, "/context"), "kiln/ci-shadow");
     assert!(
-        success["description"]
+        field(&success, "/description")
             .as_str()
             .is_some_and(|text| text.starts_with("Kiln run ") && text.ends_with(" state success"))
     );
     assert_eq!(
-        success["summary"],
+        field(&success, "/summary"),
         "4 of 4 succeeded, 0 failed, 0 pending, 0 errored, 0 skipped"
     );
 
     let failure =
         payload_of(single_page(true, false, &[Succeeded, Succeeded, Succeeded, Failed])).unwrap_or_default();
-    assert_eq!(failure["state"], "failure");
+    assert_eq!(field(&failure, "/state"), "failure");
 
     let pending =
         payload_of(single_page(false, true, &[Succeeded, Succeeded, Running, Queued])).unwrap_or_default();
-    assert_eq!(pending["state"], "pending");
+    assert_eq!(field(&pending, "/state"), "pending");
 
     let error = payload_of(single_page(true, true, &[])).unwrap_or_default();
-    assert_eq!(error["state"], "error");
+    assert_eq!(field(&error, "/state"), "error");
 }
 
 #[test]
 fn success_is_never_projected_for_an_unfinished_run_or_failed_gate() {
     let unfinished = payload_of(single_page(false, true, &[Succeeded; 4])).unwrap_or_default();
-    assert_eq!(unfinished["state"], "pending");
+    assert_eq!(field(&unfinished, "/state"), "pending");
     let gate = payload_of(single_page(true, false, &[Succeeded; 4])).unwrap_or_default();
-    assert_eq!(gate["state"], "failure");
+    assert_eq!(field(&gate, "/state"), "failure");
 }
 
 #[test]
@@ -325,8 +330,8 @@ fn matrix_pages_are_read_to_completion_and_stay_consistent() {
     assert_eq!(snapshot.rows, all);
     let requests = fixture.requests();
     assert_eq!(requests.len(), 2);
-    assert!(requests[0].contains("&limit=500"));
-    assert!(requests[1].ends_with(&format!("&after={cursor}")));
+    assert!(requests.first().is_some_and(|url| url.contains("&limit=500")));
+    assert!(requests.get(1).is_some_and(|url| url.ends_with(&format!("&after={cursor}"))));
 
     // A different run on a later page is refused.
     let switched = Fixture {
@@ -377,7 +382,9 @@ fn plan_fails_closed_on_mismatched_or_malformed_matrices() {
         ("cursor", "next_cursor", serde_json::json!(7)),
     ] {
         let mut changed = good.clone();
-        changed[key] = value;
+        if let Some(map) = changed.as_object_mut() {
+            map.insert(key.to_owned(), value);
+        }
         cases.push((name, changed));
     }
     cases.push(("empty object", serde_json::json!({})));
@@ -425,12 +432,12 @@ fn dry_run_is_the_default_and_never_connects_to_github() {
         assert_eq!(outcome.connected, 0);
         assert!(outcome.recorder.statuses().is_empty());
         let outcome = outcome.result.unwrap_or_else(|error| unreachable!("{error}"));
-        assert!(!outcome.published);
-        assert_eq!(outcome.output["schema"], OUTPUT_SCHEMA);
-        assert_eq!(outcome.output["mode"], "dry-run");
-        assert_eq!(outcome.output["payload"]["context"], "kiln/ci-shadow");
-        assert_eq!(outcome.output["payload"]["state"], "success");
-        assert_eq!(outcome.output["revision"], SHA);
+        assert_eq!(field(&outcome.output, "/published"), false);
+        assert_eq!(field(&outcome.output, "/schema"), OUTPUT_SCHEMA);
+        assert_eq!(field(&outcome.output, "/mode"), "dry-run");
+        assert_eq!(field(&outcome.output, "/payload/context"), "kiln/ci-shadow");
+        assert_eq!(field(&outcome.output, "/payload/state"), "success");
+        assert_eq!(field(&outcome.output, "/revision"), SHA);
     }
 }
 
@@ -458,9 +465,9 @@ fn execute_publishes_exactly_one_isolated_shadow_status_through_the_sink() {
     assert_eq!(plan.revision, SHA);
     assert_eq!(plan.state, kiln_adapter_github::status::StatusState::Failure);
     let outcome = outcome.result.unwrap_or_else(|error| unreachable!("{error}"));
-    assert!(outcome.published);
-    assert_eq!(outcome.output["mode"], "execute");
-    assert_eq!(outcome.output["payload"]["description"], plan.description());
+    assert_eq!(field(&outcome.output, "/published"), true);
+    assert_eq!(field(&outcome.output, "/mode"), "execute");
+    assert_eq!(field(&outcome.output, "/payload/description"), plan.description());
     assert!(!outcome.output.to_string().contains(TOKEN));
 }
 
@@ -507,7 +514,9 @@ fn missing_matrix_or_mismatch_fails_closed_before_any_connection() {
     assert_eq!(outcome.connected, 0);
 
     let mut stale = single_page(true, true, &[Succeeded; 4]);
-    stale["revision"] = serde_json::json!(OTHER_SHA);
+    if let Some(map) = stale.as_object_mut() {
+        map.insert("revision".to_owned(), serde_json::json!(OTHER_SHA));
+    }
     let outcome = run(&Fixture::one(stale), &options(&["--execute"]), &policy(), Recorder::default());
     assert!(outcome.result.err().unwrap_or_default().contains("revision mismatch"));
     assert_eq!(outcome.connected, 0);
