@@ -7,9 +7,10 @@
 let
   waveGateWorkflow = root + "/workflows/kiln-wave-gate.ncl";
   factoryLoopWorkflow = root + "/workflows/kiln-factory-loop.ncl";
+  verify100xWorkflow = root + "/workflows/kiln-100x-verify.ncl";
   workflowScriptsDir = root + "/workflows/scripts";
 
-  # Pure Nushell verifier for workflows/kiln-wave-gate.ncl and workflows/kiln-factory-loop.ncl
+  # Pure Nushell verifier for Lattice Nickel workflows and their Nushell scripts
   verifyWorkflowsScriptFor =
     pkgs:
     pkgs.writeText "verify-lattice-workflows.nu" ''
@@ -40,12 +41,19 @@ let
         mkdir $out_dir
         verify-workflow "${waveGateWorkflow}" "kiln-wave-gate" ($out_dir | path join "kiln-wave-gate.json")
         verify-workflow "${factoryLoopWorkflow}" "kiln-factory-loop" ($out_dir | path join "kiln-factory-loop.json")
+        verify-workflow "${verify100xWorkflow}" "kiln-100x-verify" ($out_dir | path join "kiln-100x-verify.json")
 
         let required_scripts = [
           "wave-gate-bundle.nu"
           "wave-gate-astra.nu"
           "wave-gate-verdict.nu"
           "factory-loop.nu"
+          "verify-100x-preflight.nu"
+          "verify-100x-conformance.nu"
+          "verify-100x-diff-parity.nu"
+          "verify-100x-chaoscontrol.nu"
+          "verify-100x-benchmarks.nu"
+          "verify-100x-verdict.nu"
         ]
         for script_name in $required_scripts {
           let script_path = ("${workflowScriptsDir}" | path join $script_name)
@@ -144,11 +152,21 @@ let
       storeWorkflow = factoryLoopWorkflow;
       description = "Run or validate the Lattice 14-node kiln-factory-loop autonomous factory workflow";
     };
+
+  verify100xPackageFor =
+    system:
+    mkWorkflowRunnerFor system {
+      name = "kiln-100x-verify";
+      workflowFile = "kiln-100x-verify.ncl";
+      storeWorkflow = verify100xWorkflow;
+      description = "Run or validate the Lattice 7-node kiln-100x-verify parallel verification and benchmark workflow";
+    };
 in
 {
   inherit
     waveWorkflowsCheckFor
     waveGatePackageFor
     factoryLoopPackageFor
+    verify100xPackageFor
     ;
 }
