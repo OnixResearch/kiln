@@ -90,6 +90,16 @@ pub trait AspenPlacementFencePort {
         grant: &DestinationPlacementGrant,
     ) -> Result<StepReply<ContentId>, String>;
 
+    /// Roll back a granted destination placement after a definitive restore or
+    /// reconnect failure. Ownership returns to the source host under a fencing
+    /// token strictly above the destination's, so any late destination action is
+    /// fenced out. Never called for lost replies (outcome unknown).
+    fn revoke_destination_placement(
+        &mut self,
+        plan: &GuestMovePlan,
+        grant: &DestinationPlacementGrant,
+    ) -> Result<StepReply<ContentId>, String>;
+
     fn read_native_placement(
         &self,
         plan: &GuestMovePlan,
@@ -195,6 +205,15 @@ impl AspenPlacementFencePort for UnavailableAspenPlacementFence {
     }
 
     fn fence_source_resources(
+        &mut self,
+        _plan: &GuestMovePlan,
+        _grant: &DestinationPlacementGrant,
+    ) -> Result<StepReply<ContentId>, String> {
+        self.check_available()?;
+        unreachable!("check_available always fails closed")
+    }
+
+    fn revoke_destination_placement(
         &mut self,
         _plan: &GuestMovePlan,
         _grant: &DestinationPlacementGrant,
@@ -570,6 +589,20 @@ impl MoltenAspenPlacementFence {
             "contending-placement",
             &format!("{lock_key}:{owner}:{fence_token}"),
         )?;
+        let floor = fence_token.max(self.min_admitted_fence.saturating_add(1));
+        self.bind_placement_lock(&lock_key, owner, floor, &commit_receipt_ref)
+    }
+
+    /// Issue the next strictly increasing fencing token for `lock_key`, bound to
+    /// `owner` and a committed Raft receipt. The token never regresses below the
+    /// token already held on the lock or the highest admitted fence.
+    fn bind_placement_lock(
+        &mut self,
+        lock_key: &str,
+        owner: &str,
+        token_floor: u64,
+        commit_receipt_ref: &str,
+    ) -> Result<FencingToken, String> {
         self.clock_ticks = self.clock_ticks.saturating_add(10);
         let sample = CoordinationTimeSample {
             time_basis_ref: self.coordination.time_basis_ref.clone(),
@@ -580,24 +613,29 @@ impl MoltenAspenPlacementFence {
         let expires_at = lease_expiry(Some(GUEST_MOVE_LEASE_TTL_TICKS), admitted_now)
             .map_err(|err| format!("molten-coordination-core lease expiry failed: {err}"))?;
 
-        let issued_token = fence_token
-            .max(self.coordination.next_fencing_token)
-            .max(self.min_admitted_fence.saturating_add(1));
+        let issued_token = token_floor.max(self.coordination.next_fencing_token);
+        if let Some(held) = self.coordination.locks.get(lock_key)
+            && issued_token <= held.token
+        {
+            return Err(format!(
+                "guest_move_fence_regression: token {issued_token} does not advance past held token {} on {lock_key}",
+                held.token
+            ));
+        }
         self.coordination.next_fencing_token = issued_token
             .checked_add(1)
             .ok_or_else(|| "molten fencing token overflow".to_owned())?;
         self.coordination.time_ticks = admitted_now;
-        self.coordination.locks.remove(&lock_key);
-        let term = self.current_raft_term();
+        self.coordination.locks.remove(lock_key);
         let claim = CoordinationTokenClaim {
             service: SERVICE_LOCK.to_owned(),
-            key: lock_key,
+            key: lock_key.to_owned(),
             owner: owner.to_owned(),
             token: issued_token,
-            lease_epoch: term,
+            lease_epoch: self.current_raft_term(),
             lease_expires_at: expires_at,
         };
-        let token = bind_token_claim(&mut self.coordination, &claim, &commit_receipt_ref)
+        let token = bind_token_claim(&mut self.coordination, &claim, commit_receipt_ref)
             .map_err(|err| format!("molten-coordination-core bind_token_claim failed: {err}"))?;
         self.min_admitted_fence = self.min_admitted_fence.max(token.token);
         Ok(token)
@@ -808,14 +846,12 @@ impl AspenPlacementFencePort for MoltenAspenPlacementFence {
             });
         }
         if let Some(existing) = self.coordination.locks.get(&lock_key)
-            && (plan.request.fence < existing.token
-                || (existing.owner != plan.source_host
-                    && existing.owner != plan.request.destination))
+            && (plan.request.fence < existing.token || existing.owner != plan.source_host)
         {
             return Ok(StepReply::Failed {
                 cause: format!(
-                    "guest_move_stale_fence: placement lock {lock_key} already held by {} at token {} (request fence {})",
-                    existing.owner, existing.token, plan.request.fence
+                    "guest_move_stale_fence: placement lock {lock_key} held by {} at token {}, not by source {} (request fence {})",
+                    existing.owner, existing.token, plan.source_host, plan.request.fence
                 ),
             });
         }
@@ -833,38 +869,12 @@ impl AspenPlacementFencePort for MoltenAspenPlacementFence {
             Err(cause) => return Ok(StepReply::Failed { cause }),
         };
 
-        self.clock_ticks = self.clock_ticks.saturating_add(10);
-        let sample = CoordinationTimeSample {
-            time_basis_ref: self.coordination.time_basis_ref.clone(),
-            ticks: self.clock_ticks,
-        };
-        let admitted_now = admit_time_sample(&self.coordination, &sample)
-            .map_err(|err| format!("molten-coordination-core clock admission failed: {err}"))?;
-        let expires_at = lease_expiry(Some(GUEST_MOVE_LEASE_TTL_TICKS), admitted_now)
-            .map_err(|err| format!("molten-coordination-core lease expiry failed: {err}"))?;
-
-        let issued_token = plan
-            .request
-            .fence
-            .max(self.coordination.next_fencing_token);
-        self.coordination.next_fencing_token = issued_token
-            .checked_add(1)
-            .ok_or_else(|| "molten fencing token overflow".to_owned())?;
-        self.coordination.time_ticks = admitted_now;
-        self.coordination.locks.remove(&lock_key);
-
-        let term = self.current_raft_term();
-        let claim = CoordinationTokenClaim {
-            service: SERVICE_LOCK.to_owned(),
-            key: lock_key.clone(),
-            owner: plan.request.destination.clone(),
-            token: issued_token,
-            lease_epoch: term,
-            lease_expires_at: expires_at,
-        };
-        let fencing_token = bind_token_claim(&mut self.coordination, &claim, &commit_receipt_ref)
-            .map_err(|err| format!("molten-coordination-core bind_token_claim failed: {err}"))?;
-        self.min_admitted_fence = self.min_admitted_fence.max(fencing_token.token);
+        let fencing_token = self.bind_placement_lock(
+            &lock_key,
+            &plan.request.destination,
+            plan.request.fence,
+            &commit_receipt_ref,
+        )?;
 
         let grant_id = content_id_from_blake3_ref(&fencing_token.token_ref)?;
         let source_fence_ref = GuestMoveRaftIdentity::labeled_ref(
@@ -931,15 +941,73 @@ impl AspenPlacementFencePort for MoltenAspenPlacementFence {
         Ok(StepReply::Confirmed(grant.source_resources_fenced.clone()))
     }
 
+    fn revoke_destination_placement(
+        &mut self,
+        plan: &GuestMovePlan,
+        grant: &DestinationPlacementGrant,
+    ) -> Result<StepReply<ContentId>, String> {
+        if let Err(cause) = self.check_available() {
+            return Ok(StepReply::Failed { cause });
+        }
+        let lock_key = guest_placement_lock_key(&plan.request.attempt, &plan.request.session);
+        let expected_token_ref = format!("blake3:{}", grant.grant_id.as_str());
+        match self.coordination.locks.get(&lock_key) {
+            Some(lock)
+                if lock.owner == grant.destination_host && lock.token_ref == expected_token_ref => {
+            }
+            Some(lock)
+                if lock.owner == plan.source_host && !self.grants.contains_key(&lock_key) =>
+            {
+                // Idempotent retry after a lost revoke reply: the source already owns it.
+                return Ok(StepReply::Confirmed(content_id_from_blake3_ref(
+                    &lock.token_ref,
+                )?));
+            }
+            Some(lock) => {
+                return Ok(StepReply::Failed {
+                    cause: format!(
+                        "guest_move_stale_fence: cannot revoke {lock_key}: held by {} at token {}",
+                        lock.owner, lock.token
+                    ),
+                });
+            }
+            None => {
+                return Ok(StepReply::Failed {
+                    cause: format!("guest_move_stale_fence: missing coordination lock {lock_key}"),
+                });
+            }
+        }
+        let commit_receipt_ref = match self.commit_raft_command(
+            "revoke-destination-placement",
+            &format!(
+                "{}:{}:{}",
+                plan.identity.as_str(),
+                plan.source_host,
+                grant.grant_id.as_str()
+            ),
+        ) {
+            Ok(receipt) => receipt,
+            Err(cause) => return Ok(StepReply::Failed { cause }),
+        };
+        let floor = self.min_admitted_fence.saturating_add(1);
+        let token =
+            self.bind_placement_lock(&lock_key, &plan.source_host, floor, &commit_receipt_ref)?;
+        self.grants.remove(&lock_key);
+        Ok(StepReply::Confirmed(content_id_from_blake3_ref(
+            &token.token_ref,
+        )?))
+    }
+
     fn read_native_placement(
         &self,
         plan: &GuestMovePlan,
     ) -> Result<NativePlacementObservation, String> {
         self.check_available()?;
         let lock_key = guest_placement_lock_key(&plan.request.attempt, &plan.request.session);
-        if let (Some(lock), Some(grant)) =
-            (self.coordination.locks.get(&lock_key), self.grants.get(&lock_key))
-            && lock.owner == plan.request.destination
+        if let (Some(lock), Some(grant)) = (
+            self.coordination.locks.get(&lock_key),
+            self.grants.get(&lock_key),
+        ) && lock.owner == plan.request.destination
             && lock.token_ref == format!("blake3:{}", grant.grant_id.as_str())
         {
             return Ok(NativePlacementObservation::DestinationOwned(grant.clone()));
@@ -1080,6 +1148,101 @@ pub fn load_move(db: &Connection, plan: &ContentId) -> Result<Option<GuestMoveSt
         .transpose()
 }
 
+/// A reconnect is accepted only at the exact epoch this plan admitted: the
+/// target placement epoch, strictly past the source's, and the epoch of the
+/// destination grant. Anything else is a stale (or forged) session.
+fn validate_reconnect_epoch(
+    plan: &GuestMovePlan,
+    grant: &DestinationPlacementGrant,
+    confirmation: &ReconnectConfirmation,
+) -> Result<(), String> {
+    if confirmation.epoch <= plan.request.placement_version
+        || confirmation.epoch != plan.target_placement_version
+        || confirmation.epoch != grant.destination_placement_version
+    {
+        return Err(format!(
+            "guest_move_stale_epoch: reconnect epoch {} must equal target placement epoch {} (source epoch {})",
+            confirmation.epoch, plan.target_placement_version, plan.request.placement_version
+        ));
+    }
+    Ok(())
+}
+
+/// Definitive post-grant failure: return placement ownership to the source
+/// under a strictly higher fencing token. If the revoke is not confirmed the
+/// move stays `Uncertain` (blocking any duplicate move) until
+/// [`reconcile_move`] observes the source owning placement natively.
+fn rollback_destination_grant<A: AspenPlacementFencePort>(
+    db: &mut Connection,
+    aspen: &mut A,
+    state: &mut GuestMoveState,
+    failed: GuestMoveStepKind,
+    now_ms: u64,
+) -> Result<(), String> {
+    if let Some(grant) = state.aspen_grant.clone() {
+        let unconfirmed = match aspen.revoke_destination_placement(&state.plan, &grant) {
+            Ok(StepReply::Confirmed(_)) => None,
+            Ok(StepReply::LostReply { cause } | StepReply::Failed { cause }) | Err(cause) => {
+                Some(cause)
+            }
+        };
+        match unconfirmed {
+            None => {
+                state.aspen_grant = None;
+                state.source_fence = None;
+            }
+            Some(cause) => {
+                state.outcome = GuestMoveOutcome::Uncertain;
+                if let Ok(slot) = usize::try_from(failed.index())
+                    && let Some(step) = state.plan.steps.get_mut(slot)
+                {
+                    let prior = step.diagnostic.take().unwrap_or_default();
+                    step.diagnostic = Some(
+                        format!("{prior}; guest_move_rollback_unconfirmed: {cause}")
+                            .chars()
+                            .take(512)
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
+    persist_state(db, state, now_ms)
+}
+
+/// Resolve a move left `Uncertain` by an unconfirmed rollback: once Aspen
+/// natively reports source ownership the original failure outcome is restored.
+fn reconcile_unconfirmed_rollback<A: AspenPlacementFencePort>(
+    db: &mut Connection,
+    aspen: &A,
+    mut state: GuestMoveState,
+    now_ms: u64,
+) -> Result<GuestMoveState, String> {
+    let failed = state
+        .plan
+        .steps
+        .iter()
+        .find(|step| step.status == GuestMoveStepStatus::Failed)
+        .map(|step| step.kind);
+    let (true, Some(failed_kind)) = (
+        state.outcome == GuestMoveOutcome::Uncertain && state.aspen_grant.is_some(),
+        failed,
+    ) else {
+        return Ok(state);
+    };
+    if aspen.read_native_placement(&state.plan)? == NativePlacementObservation::SourceOwned {
+        state.aspen_grant = None;
+        state.source_fence = None;
+        state.outcome = if failed_kind == GuestMoveStepKind::Restore {
+            GuestMoveOutcome::RestoreFailedPaused
+        } else {
+            GuestMoveOutcome::Aborted
+        };
+        persist_state(db, &state, now_ms)?;
+    }
+    Ok(state)
+}
+
 fn active_source_moves(db: &Connection) -> Result<Vec<ContentId>, String> {
     let mut stmt = db
         .prepare("SELECT attempt,session FROM hosted_guest_move WHERE outcome IN ('planned','in_progress','uncertain')")
@@ -1122,6 +1285,13 @@ where
     let active = active_source_moves(db)?;
     let plan = plan_guest_move(source, request, &admission, &active)
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
+    if let Some(existing) = load_move(db, &plan.identity)? {
+        return Err(format!(
+            "guest_move_replay: plan {} is already journaled as {}; reconcile it instead of re-executing",
+            plan.identity.as_str(),
+            outcome_label(existing.outcome)
+        ));
+    }
     let mut state = GuestMoveState::new(plan).map_err(|e| format!("{}: {}", e.code, e.message))?;
     persist_state(db, &state, now_ms)?;
 
@@ -1295,7 +1465,7 @@ where
                         state
                             .observe_step(kind, GuestMoveStepObservation::Failed { cause })
                             .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                        persist_state(db, &state, now_ms)?;
+                        rollback_destination_grant(db, aspen, &mut state, kind, now_ms)?;
                         return Ok(state);
                     }
                 }
@@ -1303,13 +1473,23 @@ where
             GuestMoveStepKind::Reconnect => {
                 let grant = state
                     .aspen_grant
-                    .as_ref()
+                    .clone()
                     .ok_or("guest_move_missing_grant: Aspen placement grant missing")?;
-                match lattice.reconnect_restored_guest(&effect, &state.plan, grant)? {
+                match lattice.reconnect_restored_guest(&effect, &state.plan, &grant)? {
                     StepReply::Confirmed(confirmation) => {
-                        state
-                            .record_reconnect(confirmation)
-                            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                        let accepted = validate_reconnect_epoch(&state.plan, &grant, &confirmation)
+                            .and_then(|()| {
+                                state
+                                    .record_reconnect(confirmation)
+                                    .map_err(|e| format!("{}: {}", e.code, e.message))
+                            });
+                        if let Err(cause) = accepted {
+                            state
+                                .observe_step(kind, GuestMoveStepObservation::Failed { cause })
+                                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                            rollback_destination_grant(db, aspen, &mut state, kind, now_ms)?;
+                            return Ok(state);
+                        }
                     }
                     StepReply::LostReply { cause } => {
                         state
@@ -1322,7 +1502,7 @@ where
                         state
                             .observe_step(kind, GuestMoveStepObservation::Failed { cause })
                             .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                        persist_state(db, &state, now_ms)?;
+                        rollback_destination_grant(db, aspen, &mut state, kind, now_ms)?;
                         return Ok(state);
                     }
                 }
@@ -1397,15 +1577,29 @@ where
         })
         .map(|step| step.kind)
     else {
-        return Ok(state);
+        return reconcile_unconfirmed_rollback(db, aspen, state, now_ms);
     };
 
     match uncertain_kind {
         GuestMoveStepKind::Reconnect => match lattice.read_native_reconnect(&state.plan)? {
             NativeReconnectObservation::Reconnected(conf) => {
-                state
-                    .record_reconnect(conf)
-                    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                let epoch = match state.aspen_grant.clone() {
+                    Some(grant) => validate_reconnect_epoch(&state.plan, &grant, &conf),
+                    None => Err("guest_move_missing_grant: Aspen placement grant missing".into()),
+                };
+                match epoch {
+                    Ok(()) => state
+                        .record_reconnect(conf)
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?,
+                    // A stale-epoch session is never accepted; the step stays
+                    // uncertain and the source stays unretired.
+                    Err(cause) => state
+                        .reconcile_step(
+                            uncertain_kind,
+                            GuestMoveReconcileObservation::StillUnknown { cause },
+                        )
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?,
+                }
             }
             NativeReconnectObservation::NotConnected { cause } => {
                 state
@@ -1467,623 +1661,6 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use kiln_fleet_core::guest_move::{GuestRunState, GuestSourceKind};
-    use std::cell::RefCell;
-    use std::collections::BTreeMap;
-    use std::rc::Rc;
-
-    fn id(ch: char) -> ContentId {
-        ContentId::from_blake3_hex(ch.to_string().repeat(64))
-            .unwrap_or_else(|e| unreachable!("{e:?}"))
-    }
-
-    fn durable_db() -> Result<(tempfile::TempDir, Connection), String> {
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let db =
-            Connection::open(dir.path().join("guest_move.sqlite")).map_err(|e| e.to_string())?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
-            .map_err(|e| e.to_string())?;
-        init(&db)?;
-        Ok((dir, db))
-    }
-
-    fn profile() -> GuestCompatibilityProfile {
-        GuestCompatibilityProfile {
-            vmm_version: "v54.0".into(),
-            vmm_binary: id('1'),
-            kernel: id('2'),
-            initrd: id('3'),
-            cpu_profile: id('4'),
-            memory_backing: id('5'),
-            devices: id('6'),
-            vcpus: 2,
-            memory_mib: 1024,
-        }
-    }
-
-    fn source() -> GuestMoveSource {
-        GuestMoveSource {
-            attempt: id('a'),
-            session: id('b'),
-            vm: id('c'),
-            work: id('d'),
-            work_revision: 1,
-            fence: 5,
-            placement_version: 1,
-            source_host: "host-a".into(),
-            kind: GuestSourceKind::Guest,
-            state: GuestRunState::Running,
-            unresolved_prior_move: false,
-            profile: profile(),
-        }
-    }
-
-    fn request(src: &GuestMoveSource) -> GuestMoveRequest {
-        GuestMoveRequest {
-            attempt: src.attempt.clone(),
-            session: src.session.clone(),
-            fence: src.fence,
-            placement_version: src.placement_version,
-            destination: "host-b".into(),
-        }
-    }
-
-    #[derive(Clone, Default)]
-    struct MockPorts {
-        calls: Rc<RefCell<Vec<String>>>,
-        lost_on_step: Option<GuestMoveStepKind>,
-        fail_restore: bool,
-        incompatible_dst: bool,
-        native_reconcile: BTreeMap<GuestMoveStepKind, GuestMoveReconcileObservation>,
-    }
-
-    impl AspenPlacementFencePort for MockPorts {
-        fn check_available(&self) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn admit_destination(
-            &self,
-            destination: &str,
-            profile: &GuestCompatibilityProfile,
-        ) -> Result<DestinationAdmission, String> {
-            let mut prof = profile.clone();
-            if self.incompatible_dst {
-                prof.vmm_version = "v53.0".into();
-            }
-            Ok(DestinationAdmission {
-                host: destination.into(),
-                profile: prof,
-                disk_ready: true,
-                has_free_capacity: true,
-                draining: false,
-            })
-        }
-
-        fn grant_destination_placement(
-            &mut self,
-            plan: &GuestMovePlan,
-        ) -> Result<StepReply<DestinationPlacementGrant>, String> {
-            self.calls.borrow_mut().push("aspen_grant".into());
-            Ok(StepReply::Confirmed(DestinationPlacementGrant {
-                plan: plan.identity.clone(),
-                attempt: plan.request.attempt.clone(),
-                session: plan.request.session.clone(),
-                fence: plan.request.fence,
-                source_host: plan.source_host.clone(),
-                source_placement_version: plan.request.placement_version,
-                destination_host: plan.request.destination.clone(),
-                destination_placement_version: plan.target_placement_version,
-                grant_id: id('8'),
-                source_resources_fenced: id('9'),
-            }))
-        }
-
-        fn fence_source_resources(
-            &mut self,
-            _plan: &GuestMovePlan,
-            grant: &DestinationPlacementGrant,
-        ) -> Result<StepReply<ContentId>, String> {
-            self.calls.borrow_mut().push("aspen_fence".into());
-            Ok(StepReply::Confirmed(grant.source_resources_fenced.clone()))
-        }
-
-        fn read_native_placement(
-            &self,
-            plan: &GuestMovePlan,
-        ) -> Result<NativePlacementObservation, String> {
-            Ok(NativePlacementObservation::DestinationOwned(
-                DestinationPlacementGrant {
-                    plan: plan.identity.clone(),
-                    attempt: plan.request.attempt.clone(),
-                    session: plan.request.session.clone(),
-                    fence: plan.request.fence,
-                    source_host: plan.source_host.clone(),
-                    source_placement_version: plan.request.placement_version,
-                    destination_host: plan.request.destination.clone(),
-                    destination_placement_version: plan.target_placement_version,
-                    grant_id: id('8'),
-                    source_resources_fenced: id('9'),
-                },
-            ))
-        }
-    }
-
-    impl LatticeGuestReconnectPort for MockPorts {
-        fn check_available(&self) -> Result<(), String> {
-            Ok(())
-        }
-
-        fn reconnect_restored_guest(
-            &mut self,
-            _effect: &GuestMoveEffect,
-            plan: &GuestMovePlan,
-            grant: &DestinationPlacementGrant,
-        ) -> Result<StepReply<ReconnectConfirmation>, String> {
-            self.calls.borrow_mut().push("reconnect".into());
-            if self.lost_on_step == Some(GuestMoveStepKind::Reconnect) {
-                return Ok(StepReply::LostReply {
-                    cause: "lattice reconnect reply lost".into(),
-                });
-            }
-            Ok(StepReply::Confirmed(ReconnectConfirmation {
-                plan: plan.identity.clone(),
-                attempt: plan.request.attempt.clone(),
-                session: plan.request.session.clone(),
-                epoch: grant.destination_placement_version,
-                reconnect_id: id('7'),
-            }))
-        }
-
-        fn read_native_reconnect(
-            &self,
-            plan: &GuestMovePlan,
-        ) -> Result<NativeReconnectObservation, String> {
-            Ok(NativeReconnectObservation::Reconnected(
-                ReconnectConfirmation {
-                    plan: plan.identity.clone(),
-                    attempt: plan.request.attempt.clone(),
-                    session: plan.request.session.clone(),
-                    epoch: plan.target_placement_version,
-                    reconnect_id: id('7'),
-                },
-            ))
-        }
-    }
-
-    impl GuestRuntimePort for MockPorts {
-        fn pause_source(
-            &mut self,
-            _effect: &GuestMoveEffect,
-            _plan: &GuestMovePlan,
-        ) -> Result<StepReply<ContentId>, String> {
-            self.calls.borrow_mut().push("pause".into());
-            if self.lost_on_step == Some(GuestMoveStepKind::Pause) {
-                return Ok(StepReply::LostReply {
-                    cause: "pause reply lost".into(),
-                });
-            }
-            Ok(StepReply::Confirmed(id('1')))
-        }
-
-        fn capture_checkpoint(
-            &mut self,
-            _effect: &GuestMoveEffect,
-            _plan: &GuestMovePlan,
-        ) -> Result<StepReply<ContentId>, String> {
-            self.calls.borrow_mut().push("checkpoint".into());
-            if self.lost_on_step == Some(GuestMoveStepKind::Checkpoint) {
-                return Ok(StepReply::LostReply {
-                    cause: "checkpoint reply lost".into(),
-                });
-            }
-            Ok(StepReply::Confirmed(id('2')))
-        }
-
-        fn transfer_checkpoint(
-            &mut self,
-            _effect: &GuestMoveEffect,
-            _plan: &GuestMovePlan,
-            _checkpoint: &ContentId,
-        ) -> Result<StepReply<ContentId>, String> {
-            self.calls.borrow_mut().push("transfer".into());
-            if self.lost_on_step == Some(GuestMoveStepKind::Transfer) {
-                return Ok(StepReply::LostReply {
-                    cause: "transfer reply lost".into(),
-                });
-            }
-            Ok(StepReply::Confirmed(id('3')))
-        }
-
-        fn restore_destination(
-            &mut self,
-            _effect: &GuestMoveEffect,
-            _plan: &GuestMovePlan,
-            _grant: &DestinationPlacementGrant,
-        ) -> Result<StepReply<ContentId>, String> {
-            self.calls.borrow_mut().push("restore".into());
-            if self.fail_restore {
-                return Ok(StepReply::Failed {
-                    cause: "destination restore failed".into(),
-                });
-            }
-            if self.lost_on_step == Some(GuestMoveStepKind::Restore) {
-                return Ok(StepReply::LostReply {
-                    cause: "restore reply lost".into(),
-                });
-            }
-            Ok(StepReply::Confirmed(id('4')))
-        }
-
-        fn retire_source(
-            &mut self,
-            _effect: &GuestMoveEffect,
-            _plan: &GuestMovePlan,
-            _grant: &DestinationPlacementGrant,
-            _reconnect: &ReconnectConfirmation,
-        ) -> Result<StepReply<ContentId>, String> {
-            self.calls.borrow_mut().push("retire_source".into());
-            if self.lost_on_step == Some(GuestMoveStepKind::RetireSource) {
-                return Ok(StepReply::LostReply {
-                    cause: "retire reply lost".into(),
-                });
-            }
-            Ok(StepReply::Confirmed(id('5')))
-        }
-
-        fn read_native_step(
-            &self,
-            _plan: &GuestMovePlan,
-            step: GuestMoveStepKind,
-        ) -> Result<GuestMoveReconcileObservation, String> {
-            Ok(self
-                .native_reconcile
-                .get(&step)
-                .cloned()
-                .unwrap_or(GuestMoveReconcileObservation::Observed { evidence: id('f') }))
-        }
-    }
-
-    // r[verify kiln.sdlc.guest_move]
-    #[test]
-    fn fails_closed_by_default_before_journal_write_or_external_effect() -> Result<(), String> {
-        let (_dir, mut db) = durable_db()?;
-        let mut aspen = UnavailableAspenPlacementFence;
-        let mut lattice = UnavailableLatticeGuestReconnect;
-        let mut runtime = MockPorts::default();
-        let src = source();
-        let req = request(&src);
-
-        let err = execute_move(
-            &mut db,
-            &mut aspen,
-            &mut lattice,
-            &mut runtime,
-            &src,
-            &req,
-            100,
-        )
-        .err()
-        .ok_or("default ports must fail closed")?;
-        assert!(err.starts_with("guest_move_unsupported:"));
-        assert!(runtime.calls.borrow().is_empty());
-        let rows: i64 = db
-            .query_row("SELECT COUNT(*) FROM hosted_guest_move", [], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        assert_eq!(rows, 0);
-        Ok(())
-    }
-
-    // r[verify kiln.sdlc.guest_move.scenario.restored]
-    #[test]
-    fn executes_full_ordered_move_and_rejects_duplicate_source() -> Result<(), String> {
-        let (_dir, mut db) = durable_db()?;
-        let mut ports = MockPorts::default();
-        let mut aspen = ports.clone();
-        let mut lattice = ports.clone();
-        let src = source();
-        let req = request(&src);
-
-        let result = execute_move(
-            &mut db,
-            &mut aspen,
-            &mut lattice,
-            &mut ports,
-            &src,
-            &req,
-            1_000,
-        )?;
-        assert_eq!(result.outcome, GuestMoveOutcome::Completed);
-        assert!(result.source_retired());
-        assert_eq!(
-            *ports.calls.borrow(),
-            vec![
-                "pause",
-                "checkpoint",
-                "transfer",
-                "aspen_grant",
-                "restore",
-                "reconnect",
-                "aspen_fence",
-                "retire_source"
-            ]
-        );
-        Ok(())
-    }
-
-    // r[verify kiln.sdlc.guest_move.scenario.uncertain]
-    #[test]
-    fn lost_reply_at_each_step_marks_uncertain_never_retries_or_retires_source()
-    -> Result<(), String> {
-        for step in GuestMoveStepKind::ORDERED {
-            let (_dir, mut db) = durable_db()?;
-            let mut ports = MockPorts {
-                lost_on_step: Some(step),
-                ..Default::default()
-            };
-            let mut aspen = ports.clone();
-            let mut lattice = ports.clone();
-            let src = source();
-            let req = request(&src);
-
-            let state = execute_move(
-                &mut db,
-                &mut aspen,
-                &mut lattice,
-                &mut ports,
-                &src,
-                &req,
-                1_000,
-            )?;
-            assert_eq!(state.outcome, GuestMoveOutcome::Uncertain, "step={step:?}");
-            assert_eq!(
-                state.step(step).map(|s| s.status),
-                Some(GuestMoveStepStatus::Uncertain),
-                "step={step:?}"
-            );
-            assert!(!state.source_retired(), "step={step:?}");
-            // Duplicate source attempt is refused while Uncertain!
-            let dup = execute_move(
-                &mut db,
-                &mut aspen,
-                &mut lattice,
-                &mut ports,
-                &src,
-                &req,
-                1_001,
-            );
-            assert!(
-                dup.err()
-                    .is_some_and(|e| e.starts_with("guest_move_duplicate_source:")),
-                "step={step:?}"
-            );
-
-            // Reconcile reads native state without repeating the effect.
-            let calls_before = ports.calls.borrow().len();
-            let reconciled = reconcile_move(
-                &mut db,
-                &aspen,
-                &lattice,
-                &ports,
-                &state.plan.identity,
-                1_002,
-            )?;
-            assert_eq!(ports.calls.borrow().len(), calls_before);
-            assert_eq!(
-                reconciled.step(step).map(|s| s.status),
-                Some(GuestMoveStepStatus::Observed),
-                "step={step:?}"
-            );
-        }
-        Ok(())
-    }
-
-    // r[verify kiln.sdlc.guest_move.scenario.uncertain]
-    #[test]
-    fn failed_restore_and_incompatible_destination_never_retire_source() -> Result<(), String> {
-        let (_dir, mut db) = durable_db()?;
-        let mut ports = MockPorts {
-            incompatible_dst: true,
-            ..Default::default()
-        };
-        let mut aspen = ports.clone();
-        let mut lattice = ports.clone();
-        let src = source();
-        let req = request(&src);
-        let incompatible = execute_move(
-            &mut db,
-            &mut aspen,
-            &mut lattice,
-            &mut ports,
-            &src,
-            &req,
-            10,
-        );
-        assert!(
-            incompatible
-                .err()
-                .is_some_and(|e| e.starts_with("guest_move_incompatible_destination:"))
-        );
-        assert!(ports.calls.borrow().is_empty());
-
-        let mut ports = MockPorts {
-            fail_restore: true,
-            ..Default::default()
-        };
-        let mut aspen = ports.clone();
-        let mut lattice = ports.clone();
-        let state = execute_move(
-            &mut db,
-            &mut aspen,
-            &mut lattice,
-            &mut ports,
-            &src,
-            &req,
-            20,
-        )?;
-        assert_eq!(state.outcome, GuestMoveOutcome::RestoreFailedPaused);
-        assert!(!state.source_retired());
-        assert!(
-            !ports
-                .calls
-                .borrow()
-                .iter()
-                .any(|call| call == "retire_source")
-        );
-        Ok(())
-    }
-
-    // r[verify kiln.aspen_molten.consensus_coordination]
-    // r[verify kiln.aspen_molten.consensus_coordination.scenario]
-    #[test]
-    fn molten_raft_and_coordination_fencing_admits_move_and_rejects_stale_and_split_brain()
-    -> Result<(), String> {
-        let voters = vec![
-            "britton-desktop".to_owned(),
-            "aspen3".to_owned(),
-            "aspen1".to_owned(),
-        ];
-
-        // 1. Happy path: 3-voter Raft quorum + molten-coordination-core FencingToken admits full move.
-        {
-            let (_dir, mut db) = durable_db()?;
-            let mut aspen = MoltenAspenPlacementFence::new(
-                voters.clone(),
-                "britton-desktop",
-                vec!["host-a".to_owned(), "host-b".to_owned()],
-            )?;
-            assert_eq!(aspen.current_raft_term(), 1);
-            let commit_before = aspen.current_commit_index();
-            let mut runtime = MockPorts::default();
-            let mut lattice = runtime.clone();
-            let mut src = source();
-            src.source_host = "britton-desktop".to_owned();
-            let mut req = request(&src);
-            req.destination = "aspen3".to_owned();
-
-            let state = execute_move(
-                &mut db,
-                &mut aspen,
-                &mut lattice,
-                &mut runtime,
-                &src,
-                &req,
-                5_000,
-            )?;
-            assert_eq!(state.outcome, GuestMoveOutcome::Completed);
-            assert!(state.source_retired());
-            assert!(aspen.current_commit_index() > commit_before);
-
-            let lock = aspen
-                .active_lock(&src.attempt, &src.session)
-                .ok_or("expected committed molten-coordination-core LockState")?;
-            assert_eq!(lock.owner, "aspen3");
-            assert_eq!(lock.token, req.fence);
-            let grant = state
-                .aspen_grant
-                .as_ref()
-                .ok_or("expected recorded DestinationPlacementGrant")?;
-            assert_eq!(lock.token_ref, format!("blake3:{}", grant.grant_id.as_str()));
-            assert_eq!(
-                aspen.read_native_placement(&state.plan)?,
-                NativePlacementObservation::DestinationOwned(grant.clone())
-            );
-        }
-
-        // 2. Stale-fence rejection: a contending host commits a higher FencingToken -> stale move aborts fail-closed!
-        {
-            let (_dir, mut db) = durable_db()?;
-            let mut aspen = MoltenAspenPlacementFence::new(
-                voters.clone(),
-                "britton-desktop",
-                vec!["aspen3".to_owned(), "aspen1".to_owned()],
-            )?;
-            let mut runtime = MockPorts::default();
-            let mut lattice = runtime.clone();
-            let mut src = source();
-            src.source_host = "britton-desktop".to_owned();
-            src.fence = 5;
-            let mut req = request(&src);
-            req.destination = "aspen3".to_owned();
-
-            let higher_tok = aspen.commit_contending_placement_lock(
-                &src.attempt,
-                &src.session,
-                "aspen1",
-                9,
-            )?;
-            assert_eq!(higher_tok.token, 9);
-
-            let state = execute_move(
-                &mut db,
-                &mut aspen,
-                &mut lattice,
-                &mut runtime,
-                &src,
-                &req,
-                6_000,
-            )?;
-            assert_eq!(state.outcome, GuestMoveOutcome::Aborted);
-            assert!(!state.source_retired());
-            assert!(
-                !runtime
-                    .calls
-                    .borrow()
-                    .iter()
-                    .any(|c| c == "restore" || c == "retire_source"),
-                "stale-fence move must never restore destination or retire source"
-            );
-            let diag = state
-                .step(GuestMoveStepKind::Restore)
-                .and_then(|s| s.diagnostic.as_deref())
-                .unwrap_or("");
-            assert!(
-                diag.starts_with("guest_move_stale_fence:"),
-                "expected guest_move_stale_fence diagnostic, got: {diag}"
-            );
-        }
-
-        // 3. Split-brain / quorum loss: partitioning 2 of 3 Raft voters fails closed before any write or effect!
-        {
-            let (_dir, mut db) = durable_db()?;
-            let mut aspen = MoltenAspenPlacementFence::new(
-                voters,
-                "britton-desktop",
-                vec!["aspen3".to_owned()],
-            )?;
-            aspen.set_node_partitioned("aspen3", true);
-            aspen.set_node_partitioned("aspen1", true);
-
-            let mut runtime = MockPorts::default();
-            let mut lattice = runtime.clone();
-            let mut src = source();
-            src.source_host = "britton-desktop".to_owned();
-            let mut req = request(&src);
-            req.destination = "aspen3".to_owned();
-
-            let err = execute_move(
-                &mut db,
-                &mut aspen,
-                &mut lattice,
-                &mut runtime,
-                &src,
-                &req,
-                7_000,
-            )
-            .err()
-            .ok_or("quorum loss must fail closed")?;
-            assert!(
-                err.starts_with("guest_move_quorum_unavailable:"),
-                "expected quorum_unavailable error, got: {err}"
-            );
-            assert!(runtime.calls.borrow().is_empty());
-            let rows: i64 = db
-                .query_row("SELECT COUNT(*) FROM hosted_guest_move", [], |r| r.get(0))
-                .map_err(|e| e.to_string())?;
-            assert_eq!(rows, 0, "split-brain refusal must write zero journal rows");
-        }
-        Ok(())
-    }
-}
+mod hardening_tests;
+#[cfg(test)]
+mod tests;

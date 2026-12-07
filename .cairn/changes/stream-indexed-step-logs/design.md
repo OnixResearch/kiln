@@ -1,6 +1,6 @@
 ## Context
 
-Kiln Cockpit already has a virtualized ANSI log viewer (`#L` permalinks, collapsible sections). Backing it with an indexed append-only step-log store gives instant history and live tailing.
+Headless clients (web and API) tail and range-read CI step logs. Backing them with an indexed append-only step-log store gives instant history and live tailing; the former Cockpit GUI log viewer was retired with the UI nuke.
 
 ## Decisions
 

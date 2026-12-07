@@ -1,8 +1,11 @@
 ## 1. Port
 
 - [ ] [serial] Port the native-host, durability, effect and content shells of `runtime/kiln-aspen-host` to the selected current Molten revision. r[kiln.aspen_host.cohort.linked]
+  - Audit (2026-12-07): Wave 5B commit `37033205` repinned `runtime/kiln-aspen-host/Cargo.toml` (`molten` rev `a81dc0322abc71c67e16c78816112a4741cdbf99`) and edited the cohort, content, durability, effect and runtime shells, but the port is unproven and stays unchecked: `runtime/kiln-aspen-host/Cargo.lock` still resolves `22f8ded2…` sources, and `cargo metadata --locked --offline --manifest-path runtime/kiln-aspen-host/Cargo.toml` fails here (`revspec 'a81dc0322…' not found` in the local git cache), so the host has not been compiled against the new revision in this worktree.
 - [ ] [serial] Repin the Kiln protocol/adapter cohort and Aspen profile contracts to that revision; regenerate the Aspen producer fixtures; refuse a profile naming another revision. r[kiln.aspen_host.cohort.linked.scenario.stale]
+  - Audit (2026-12-07): verified against files and `cargo test --locked --offline -p kiln-adapter-aspen` (40 passed). `ASPEN_REVISION` (`crates/kiln-adapter-aspen/src/profile/model.rs`), `SELECTED_MOLTEN_REVISION` (`crates/kiln-hosted/src/microvm/retained.rs`), `config/aspen-runtime-profile.ncl` and `config/contracts.ncl` name `a81dc0322…`; `fixtures/aspen/runtime/a81dc0322…/` holds the regenerated producer fixture; `ported_cohort_admits_a81dc0322_and_rejects_stale_revisions_fail_closed` refuses `22f8ded2…`, `171f25b5…` and `mutable-main` with `aspen_profile_drift`. Residual outside this task's text: `config/stack-profiles.ncl` (`aspen-runtime-v2`, line 84) and `evidence/release-stack-profiles.ncl` still name `22f8ded2…`; the old `fixtures/aspen/runtime/22f8ded2…/` directory remains.
 
 ## 2. Verification
 
 - [ ] [serial] Run the host's tests, Clippy, Nix package and Octet checks, and the native qualification drills for the new cohort. r[kiln.aspen_host.cohort.linked.scenario.admitted]
+  - Not done (2026-12-07): no host `cargo test`, Clippy, `kiln-aspen-host-package`/`-octet-deny-all` Nix check or native qualification drill was run for the new cohort; the drills need operator-owned Aspen hosts. Old receipts do not carry over.

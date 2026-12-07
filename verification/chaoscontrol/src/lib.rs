@@ -28,11 +28,14 @@ pub mod claim_authority_chaos;
 pub mod fleet_cas_and_liveness_chaos;
 pub mod implementer_wal_chaos;
 pub mod jobrunner_chaos;
+pub mod kvm_preflight;
 pub mod mantle_adapter_chaos;
 pub mod merge_train_chaos;
+pub mod negative_fault;
 pub mod ops_and_tokens_chaos;
 pub mod pane_lease_chaos;
 pub mod protocol_chaos;
+pub mod run_mode;
 pub mod scheduler_and_migrate_chaos;
 pub mod service_bundle_chaos;
 pub mod speculative_train_chaos;
@@ -669,7 +672,7 @@ pub fn run_offline_campaign(
         "FAIL".to_owned()
     };
 
-    let mut receipt = CampaignEvidenceReceipt {
+    let receipt = CampaignEvidenceReceipt {
         schema: EVIDENCE_SCHEMA.to_owned(),
         vcpus: REQUIRED_VCPUS,
         seeds,
@@ -687,6 +690,14 @@ pub fn run_offline_campaign(
         ],
     };
 
+    seal_receipt(receipt)
+}
+
+/// Seal a receipt with its canonical BLAKE3 digest, computed over the
+/// serialized receipt with an empty `canonical_blake3` field.
+#[must_use]
+pub fn seal_receipt(mut receipt: CampaignEvidenceReceipt) -> CampaignEvidenceReceipt {
+    receipt.canonical_blake3 = String::new();
     let body = serde_json::to_vec(&receipt).unwrap_or_default();
     receipt.canonical_blake3 = format!("b3:{}", blake3::hash(&body).to_hex());
     receipt

@@ -8,11 +8,17 @@
 //!   workflow lifecycle, and OSC 7501/7577/Rex protocol invariants on every round.
 //! - **Offline Campaign CLI Mode**:
 //!   `kiln-chaos-guest --campaign [--seeds N] [--steps M] [--base-seed U64] [--emit-evidence PATH]`
+//!   An explicit `--campaign` takes precedence over `is_in_vm()` / PID 1.
+//! - **Diagnostics** (always terminate, never enter the guest loop):
+//!   `--negative-fault-check` injects a stale fencing token and a corrupted replay
+//!   digest and must exit non-zero with `verdict: "FAIL"`; `--kvm-preflight`
+//!   prints `/dev/kvm`, `is_in_vm()`, vCPU and guest readiness as JSON (exit 0).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use chaoscontrol_sdk::prelude::*;
+use kiln_chaos_guest::run_mode::RunMode;
 use serde_json::json;
 
 const DEFAULT_CAMPAIGN_SEEDS: usize = 32;
@@ -123,10 +129,56 @@ fn parse_cli_args() -> Result<CliArgs, String> {
     })
 }
 
+fn render_json<T: serde::Serialize>(value: &T) -> Result<String, ExitCode> {
+    serde_json::to_string_pretty(value).map_err(|error| {
+        eprintln!("error: failed to serialize report: {error}");
+        ExitCode::FAILURE
+    })
+}
+
+/// `--kvm-preflight`: always terminates; exit 0 means the diagnostic ran, the
+/// JSON carries the readiness verdict.
+fn run_kvm_preflight(in_vm: bool, pid1: bool) -> ExitCode {
+    match render_json(&kiln_chaos_guest::kvm_preflight::probe(in_vm, pid1)) {
+        Ok(rendered) => {
+            println!("{rendered}");
+            ExitCode::SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+/// `--negative-fault-check`: deliberate violations must produce a `FAIL`
+/// verdict and a non-zero exit. A `PASS` would mean the gate is broken (exit 2).
+fn run_negative_fault_check() -> ExitCode {
+    let receipt = kiln_chaos_guest::negative_fault::run_negative_fault_check();
+    let rendered = match render_json(&receipt) {
+        Ok(rendered) => rendered,
+        Err(code) => return code,
+    };
+    println!("{rendered}");
+    if kiln_chaos_guest::negative_fault::fails_closed_as_expected(&receipt) {
+        eprintln!("negative fault check: injected violations failed closed (verdict FAIL)");
+        ExitCode::FAILURE
+    } else {
+        eprintln!("error: injected violations were NOT detected; the gate does not fail closed");
+        ExitCode::from(2)
+    }
+}
+
 fn main() -> ExitCode {
-    let explicit_campaign = std::env::args().skip(1).any(|arg| arg == "--campaign");
-    if !explicit_campaign && (std::process::id() == 1 || is_in_vm()) {
-        run_kvm_pid1_guest();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let pid1 = std::process::id() == 1;
+    let in_vm = is_in_vm();
+    match kiln_chaos_guest::run_mode::select_run_mode(&raw_args, pid1, in_vm) {
+        Ok(RunMode::KvmGuest) => run_kvm_pid1_guest(),
+        Ok(RunMode::KvmPreflight) => return run_kvm_preflight(in_vm, pid1),
+        Ok(RunMode::NegativeFaultCheck) => return run_negative_fault_check(),
+        Ok(RunMode::Campaign) => {}
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
     }
 
     let args = match parse_cli_args() {

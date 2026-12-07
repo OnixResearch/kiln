@@ -23,3 +23,4 @@
 ## 6. Later milestones (not this change)
 
 - [ ] [serial] M2–M5 per `milestones.md`: admitted placement/fencing provider, onix-core service integration, Lattice #10/#11, two-host paused and live relocation over Iroh/Aspen and draining. r[kiln.lattice.worker.session]
+  - Progress (2026-12-07): `kiln_hosted::guest_move` now supplies the Aspen placement-fencing and Lattice reconnect ports for the M2 provider (see `move-running-guest-workloads`), still behind injected ports and unqualified on real hosts. Nothing under M2–M5 is checked: no admitted production provider, onix-core integration, two-host relocation or draining has run.

@@ -183,4 +183,37 @@ mod tests {
             json!([])
         );
     }
+
+    #[test]
+    fn duplicate_registration_fails_closed_without_minting_overlap_evidence() {
+        let db = Connection::open_in_memory().unwrap_or_else(|error| unreachable!("{error}"));
+        db.execute_batch("CREATE TABLE hosted_execution(org TEXT,attempt TEXT,state TEXT); INSERT INTO hosted_execution VALUES('a','one','running'),('b','two','running');").unwrap_or_else(|error| unreachable!("{error}"));
+        init(&db).unwrap_or_else(|error| unreachable!("{error}"));
+        begin(&db, "a", "one", "first", std::process::id())
+            .unwrap_or_else(|error| unreachable!("{error}"));
+        begin(&db, "b", "two", "second", std::process::id())
+            .unwrap_or_else(|error| unreachable!("{error}"));
+        let count = |table: &str| -> i64 {
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap_or_else(|error| unreachable!("{error}"))
+        };
+        assert_eq!(
+            (count("hosted_vm_active"), count("hosted_vm_overlap")),
+            (2, 2)
+        );
+
+        // A second claim on the same (org, attempt, job) must be refused and
+        // roll back, never double-register one VMM or add overlap rows.
+        assert!(begin(&db, "b", "two", "second", std::process::id()).is_err());
+        assert_eq!(
+            (count("hosted_vm_active"), count("hosted_vm_overlap")),
+            (2, 2)
+        );
+        assert_eq!(
+            finish(&db, "b", "two", "second", true).unwrap_or_else(|error| unreachable!("{error}")),
+            json!([{"organization":"a","attempt":"one","job":"first"}])
+        );
+    }
 }
