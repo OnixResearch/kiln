@@ -34,6 +34,13 @@ pub fn resolve_default_kiln_dir() -> PathBuf {
     expand_tilde(DEFAULT_KILN_DIR)
 }
 
+/// Anonymous headless liveness probe for the web service. `/healthz` is served
+/// before API admission and returns `{"status":"ok"}`; `/api/mantle/status`
+/// requires an authenticated principal and would 401 from the probe.
+pub const WEB_SERVICE_SLO_URL: &str = "https://kiln.blr.dev/healthz";
+/// Local Fleet coordinator health endpoint used as the Fleet SLO probe.
+pub const FLEET_SLO_URL: &str = "http://127.0.0.1:8095/v1/health";
+
 /// Static specification of a hot-shippable component.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComponentSpec {
@@ -82,6 +89,10 @@ pub struct HotShipArgs {
     pub kiln_dir: PathBuf,
     pub json: bool,
     pub dry_run: bool,
+    /// Stage verified pre-built release binaries from this directory instead of building.
+    pub prebuilt_dir: Option<PathBuf>,
+    /// Allow the fallback cargo build to touch the network (default: `--offline`).
+    pub online: bool,
 }
 
 /// Subprocess execution abstraction for deterministic pure-Rust unit tests.
@@ -136,14 +147,14 @@ pub fn component_spec(name: &str) -> Option<ComponentSpec> {
             service: "kiln-web-service",
             active_link: bundles.join("kiln-web-service").join("current"),
             restart_unit: Some("kiln-web-service.service"),
-            slo_url: "https://kiln.blr.dev/api/cockpit/pulse",
+            slo_url: WEB_SERVICE_SLO_URL,
         }),
         "fleet" => Some(ComponentSpec {
             name: "fleet",
             service: "kiln-fleet",
             active_link: bundles.join("kiln-fleet").join("current"),
             restart_unit: Some("kiln-fleet.service"),
-            slo_url: "http://127.0.0.1:8095/v1/health",
+            slo_url: FLEET_SLO_URL,
         }),
         _ => None,
     }
@@ -399,28 +410,90 @@ fn publish_to_cas(digest: &str, service: &str, store_path: &Path) -> String {
     }
 }
 
-fn stage_binary_component(
-    spec: &ComponentSpec,
-    kiln_dir: &Path,
-    kiln_bin: &Path,
-    binary_name: &str,
-    dry_run: bool,
-    runner: &mut dyn HotShipRunner,
-) -> Result<(PathBuf, String, f64, f64), String> {
-    let t0 = Instant::now();
-    let env_map = build_cargo_env(spec.name)?;
-    let build_args = vec![
+/// Where a hot-shipped binary comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinarySource<'a> {
+    /// Pre-built release binaries living directly in this directory.
+    Prebuilt(&'a Path),
+    /// Build with cargo inside the kiln checkout.
+    Build { online: bool },
+}
+
+/// Cargo invocation for the fallback build. Always `--locked` so hot-ship never
+/// drifts `Cargo.lock`; `--offline` unless the operator opted in with `--online`.
+fn cargo_build_args(service: &str, binary_name: &str, online: bool) -> Vec<String> {
+    let mut args = vec![
         String::from("cargo"),
         String::from("build"),
         String::from("--release"),
+        String::from("--locked"),
+    ];
+    if !online {
+        args.push(String::from("--offline"));
+    }
+    args.extend([
         String::from("-p"),
-        spec.service.to_owned(),
+        service.to_owned(),
         String::from("--bin"),
         binary_name.to_owned(),
-    ];
-    if !dry_run {
-        run_in_dev_env(&build_args, kiln_dir, &env_map, runner)?;
+    ]);
+    args
+}
+
+/// Resolve a pre-built binary, failing closed if it is missing, not a regular
+/// file, or empty.
+fn resolve_prebuilt_binary(dir: &Path, binary_name: &str) -> Result<PathBuf, String> {
+    let path = dir.join(binary_name);
+    if !is_executable_file(&path) {
+        return Err(format!(
+            "prebuilt binary {} is missing or not a regular file",
+            path.display()
+        ));
     }
+    let len = fs::metadata(&path)
+        .map_err(|e| format!("failed to stat prebuilt binary {}: {e}", path.display()))?
+        .len();
+    if len == 0 {
+        return Err(format!("prebuilt binary {} is empty", path.display()));
+    }
+    Ok(path)
+}
+
+/// Verify every requested component has a usable pre-built binary before any
+/// component is staged or shipped.
+fn preflight_prebuilt(dir: &Path, targets: &[String]) -> Result<(), String> {
+    for target in targets {
+        let spec =
+            component_spec(target).ok_or_else(|| format!("unsupported component: {target}"))?;
+        let _ = resolve_prebuilt_binary(dir, spec.service)?;
+    }
+    Ok(())
+}
+
+fn stage_binary_component(
+    spec: &ComponentSpec,
+    ctx: &ShipComponentCtx<'_>,
+    binary_name: &str,
+    runner: &mut dyn HotShipRunner,
+) -> Result<(PathBuf, String, f64, f64), String> {
+    let kiln_dir = ctx.kiln_dir;
+    let kiln_bin = ctx.kiln_bin;
+    let dry_run = ctx.dry_run;
+    let t0 = Instant::now();
+    let built_bin = match ctx.source {
+        BinarySource::Prebuilt(dir) => resolve_prebuilt_binary(dir, binary_name)?,
+        BinarySource::Build { online } => {
+            let env_map = build_cargo_env(spec.name)?;
+            if !dry_run {
+                let build_args = cargo_build_args(spec.service, binary_name, online);
+                run_in_dev_env(&build_args, kiln_dir, &env_map, runner)?;
+            }
+            let target_dir = env_map
+                .get("CARGO_TARGET_DIR")
+                .ok_or_else(|| String::from("CARGO_TARGET_DIR missing"))?;
+            PathBuf::from(target_dir).join("release").join(binary_name)
+        }
+    };
     let build_s = t0.elapsed().as_secs_f64();
 
     let t1 = Instant::now();
@@ -431,10 +504,6 @@ fn stage_binary_component(
         return Ok((store_path, fake_digest, build_s, 0.0));
     }
 
-    let target_dir = env_map
-        .get("CARGO_TARGET_DIR")
-        .ok_or_else(|| String::from("CARGO_TARGET_DIR missing"))?;
-    let built_bin = PathBuf::from(target_dir).join("release").join(binary_name);
     if !built_bin.is_file() {
         return Err(format!(
             "expected compiled binary at {}",
@@ -495,6 +564,7 @@ struct ShipComponentCtx<'a> {
     kiln_bin: &'a Path,
     enable_cas: bool,
     dry_run: bool,
+    source: BinarySource<'a>,
 }
 
 fn ship_component(
@@ -506,25 +576,8 @@ fn ship_component(
         component_spec(component).ok_or_else(|| format!("unsupported component: {component}"))?;
     let t_total = Instant::now();
 
-    let (store_path, digest, build_s, stage_s) = match spec.name {
-        "web-service" => stage_binary_component(
-            &spec,
-            ctx.kiln_dir,
-            ctx.kiln_bin,
-            "kiln-web-service",
-            ctx.dry_run,
-            runner,
-        )?,
-        "fleet" => stage_binary_component(
-            &spec,
-            ctx.kiln_dir,
-            ctx.kiln_bin,
-            "kiln-fleet",
-            ctx.dry_run,
-            runner,
-        )?,
-        other => return Err(format!("unsupported component: {other}")),
-    };
+    let (store_path, digest, build_s, stage_s) =
+        stage_binary_component(&spec, ctx, spec.service, runner)?;
 
     let cas_status = if ctx.enable_cas && !ctx.dry_run {
         publish_to_cas(&digest, spec.service, &store_path)
@@ -594,6 +647,11 @@ Atomic Mantle hot-ship helper for headless Kiln services.
 Options:
   --no-cas             Skip best-effort local Mantle CAS (:7780) publish
   --kiln-dir PATH      Path to OnixResearch/kiln checkout
+  --prebuilt-dir PATH  Stage pre-built release binaries from PATH (e.g. a cargo
+                       target `release` dir) instead of building; fails closed if
+                       any requested binary is missing or empty
+  --online             Let the fallback cargo build use the network (default:
+                       `cargo build --release --locked --offline`)
   --json               Emit structured JSON verdict output
   --dry-run            Plan and validate without building or mutating live symlinks
 ";
@@ -610,6 +668,8 @@ fn parse_args(argv: &[String]) -> Result<ParseResult, String> {
     let mut kiln_dir = resolve_default_kiln_dir();
     let mut json = false;
     let mut dry_run = false;
+    let mut prebuilt_dir: Option<PathBuf> = None;
+    let mut online = false;
 
     let mut idx = 0usize;
     while let Some(raw) = argv.get(idx) {
@@ -628,6 +688,10 @@ fn parse_args(argv: &[String]) -> Result<ParseResult, String> {
                 dry_run = true;
                 idx = idx.saturating_add(1);
             }
+            "--online" => {
+                online = true;
+                idx = idx.saturating_add(1);
+            }
             "--kiln-dir" => {
                 let Some(val) = argv.get(idx.saturating_add(1)) else {
                     return Err(String::from("--kiln-dir requires a path"));
@@ -635,9 +699,19 @@ fn parse_args(argv: &[String]) -> Result<ParseResult, String> {
                 kiln_dir = PathBuf::from(val);
                 idx = idx.saturating_add(2);
             }
+            "--prebuilt-dir" => {
+                let Some(val) = argv.get(idx.saturating_add(1)) else {
+                    return Err(String::from("--prebuilt-dir requires a path"));
+                };
+                prebuilt_dir = Some(expand_tilde(val));
+                idx = idx.saturating_add(2);
+            }
             other => {
                 if let Some(val) = other.strip_prefix("--kiln-dir=") {
                     kiln_dir = PathBuf::from(val);
+                    idx = idx.saturating_add(1);
+                } else if let Some(val) = other.strip_prefix("--prebuilt-dir=") {
+                    prebuilt_dir = Some(expand_tilde(val));
                     idx = idx.saturating_add(1);
                 } else if other.starts_with('-') {
                     return Err(format!("unrecognized argument: {other}"));
@@ -674,12 +748,20 @@ fn parse_args(argv: &[String]) -> Result<ParseResult, String> {
         }
     }
 
+    if prebuilt_dir.is_some() && online {
+        return Err(String::from(
+            "--online has no effect with --prebuilt-dir (nothing is built)",
+        ));
+    }
+
     Ok(ParseResult::Args(HotShipArgs {
         targets,
         no_cas,
         kiln_dir,
         json,
         dry_run,
+        prebuilt_dir,
+        online,
     }))
 }
 
@@ -716,6 +798,9 @@ fn run_inner(
     };
 
     let t_start = Instant::now();
+    if let Some(dir) = &args.prebuilt_dir {
+        preflight_prebuilt(dir, &args.targets)?;
+    }
     let kiln_bin = match kiln_bin_override {
         Some(p) => p.to_path_buf(),
         None => find_kiln_bin(&args.kiln_dir, runner)?,
@@ -726,6 +811,12 @@ fn run_inner(
         kiln_bin: &kiln_bin,
         enable_cas: !args.no_cas,
         dry_run: args.dry_run,
+        source: match &args.prebuilt_dir {
+            Some(dir) => BinarySource::Prebuilt(dir),
+            None => BinarySource::Build {
+                online: args.online,
+            },
+        },
     };
     let mut results = Vec::new();
     for target in &args.targets {
@@ -902,6 +993,190 @@ mod tests {
         assert_eq!(verdict.components.len(), 2);
         assert!(verdict.components.iter().all(|c| c.dry_run));
         assert_eq!(runner.captured_cmds.len(), 2);
+        Ok(())
+    }
+
+    fn write_prebuilt(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+        fs::write(dir.join(name), bytes).map_err(|e| format!("write prebuilt {name}: {e}"))
+    }
+
+    fn hot_ship_argv(td: &TempDir, prebuilt: &Path, target: &str) -> Vec<String> {
+        vec![
+            target.to_owned(),
+            String::from("--dry-run"),
+            String::from("--json"),
+            String::from("--kiln-dir"),
+            td.0.to_string_lossy().into_owned(),
+            String::from("--prebuilt-dir"),
+            prebuilt.to_string_lossy().into_owned(),
+        ]
+    }
+
+    #[test]
+    fn parse_args_reads_prebuilt_dir_and_online_flags() -> Result<(), String> {
+        let ParseResult::Args(args) = parse_args(&[
+            String::from("web-service"),
+            String::from("--prebuilt-dir"),
+            String::from("/opt/rel"),
+        ])?
+        else {
+            return Err(String::from("expected Args"));
+        };
+        assert_eq!(args.prebuilt_dir, Some(PathBuf::from("/opt/rel")));
+        assert!(!args.online);
+
+        let ParseResult::Args(eq_form) = parse_args(&[
+            String::from("fleet"),
+            String::from("--prebuilt-dir=/opt/rel2"),
+        ])?
+        else {
+            return Err(String::from("expected Args"));
+        };
+        assert_eq!(eq_form.prebuilt_dir, Some(PathBuf::from("/opt/rel2")));
+
+        let ParseResult::Args(online) =
+            parse_args(&[String::from("fleet"), String::from("--online")])?
+        else {
+            return Err(String::from("expected Args"));
+        };
+        assert!(online.online);
+        assert!(online.prebuilt_dir.is_none());
+
+        assert!(parse_args(&[String::from("fleet"), String::from("--prebuilt-dir")]).is_err());
+        assert!(
+            parse_args(&[
+                String::from("fleet"),
+                String::from("--prebuilt-dir=/opt/rel"),
+                String::from("--online"),
+            ])
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_build_args_are_locked_and_offline_unless_online() {
+        let offline = cargo_build_args("kiln-web-service", "kiln-web-service", false);
+        assert_eq!(
+            offline,
+            vec![
+                "cargo",
+                "build",
+                "--release",
+                "--locked",
+                "--offline",
+                "-p",
+                "kiln-web-service",
+                "--bin",
+                "kiln-web-service",
+            ]
+        );
+        let online = cargo_build_args("kiln-fleet", "kiln-fleet", true);
+        assert!(online.iter().any(|a| a == "--locked"));
+        assert!(!online.iter().any(|a| a == "--offline"));
+    }
+
+    #[test]
+    fn prebuilt_dir_dry_run_plans_without_building_and_uses_headless_probe() -> Result<(), String> {
+        let td = TempDir::new("prebuilt-ok")?;
+        let rel = td.0.join("release");
+        fs::create_dir_all(&rel).map_err(|e| format!("mkdir release: {e}"))?;
+        write_prebuilt(&rel, "kiln-web-service", b"web-bin")?;
+        write_prebuilt(&rel, "kiln-fleet", b"fleet-bin")?;
+        let fake_kiln = td.0.join("fake-kiln");
+        let mut runner = FakeHotShipRunner {
+            captured_cmds: Vec::new(),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let rc = run_with_runner(
+            &hot_ship_argv(&td, &rel, "all"),
+            Some(&fake_kiln),
+            &mut runner,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(rc, 0, "stderr: {}", String::from_utf8_lossy(&err));
+
+        // Only `kiln ship` invocations: no cargo/nix build was issued.
+        assert_eq!(runner.captured_cmds.len(), 2);
+        assert!(
+            runner
+                .captured_cmds
+                .iter()
+                .all(|cmd| cmd.get(1).map(String::as_str) == Some("ship"))
+        );
+        let web_ship = runner
+            .captured_cmds
+            .iter()
+            .find(|cmd| cmd.get(2).map(String::as_str) == Some("kiln-web-service"))
+            .ok_or_else(|| String::from("missing web-service ship command"))?;
+        let slo_idx = web_ship
+            .iter()
+            .position(|a| a == "--slo-url")
+            .ok_or_else(|| String::from("missing --slo-url"))?;
+        assert_eq!(
+            web_ship.get(slo_idx.saturating_add(1)).map(String::as_str),
+            Some("https://kiln.blr.dev/healthz")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prebuilt_dir_fails_closed_before_shipping_anything() -> Result<(), String> {
+        let td = TempDir::new("prebuilt-missing")?;
+        let rel = td.0.join("release");
+        fs::create_dir_all(&rel).map_err(|e| format!("mkdir release: {e}"))?;
+        write_prebuilt(&rel, "kiln-web-service", b"web-bin")?;
+        let fake_kiln = td.0.join("fake-kiln");
+        let mut runner = FakeHotShipRunner {
+            captured_cmds: Vec::new(),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let rc = run_with_runner(
+            &hot_ship_argv(&td, &rel, "all"),
+            Some(&fake_kiln),
+            &mut runner,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(rc, 1);
+        let stderr = String::from_utf8_lossy(&err);
+        assert!(stderr.contains("kiln-fleet"), "stderr: {stderr}");
+        assert!(
+            runner.captured_cmds.is_empty(),
+            "web-service must not ship when fleet binary is missing"
+        );
+        assert!(out.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn prebuilt_binary_rejects_empty_and_non_file_entries() -> Result<(), String> {
+        let td = TempDir::new("prebuilt-bad")?;
+        write_prebuilt(&td.0, "kiln-fleet", b"")?;
+        fs::create_dir_all(td.0.join("kiln-web-service")).map_err(|e| format!("mkdir: {e}"))?;
+        assert!(resolve_prebuilt_binary(&td.0, "kiln-fleet").is_err());
+        assert!(resolve_prebuilt_binary(&td.0, "kiln-web-service").is_err());
+        assert!(resolve_prebuilt_binary(&td.0, "absent").is_err());
+        write_prebuilt(&td.0, "kiln-fleet", b"x")?;
+        assert_eq!(
+            resolve_prebuilt_binary(&td.0, "kiln-fleet")?,
+            td.0.join("kiln-fleet")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn web_service_slo_probe_targets_headless_healthz() -> Result<(), String> {
+        let web = component_spec("web-service").ok_or_else(|| String::from("web spec"))?;
+        assert_eq!(web.slo_url, "https://kiln.blr.dev/healthz");
+        assert!(!web.slo_url.contains("cockpit"));
+        let fleet = component_spec("fleet").ok_or_else(|| String::from("fleet spec"))?;
+        assert_eq!(fleet.slo_url, "http://127.0.0.1:8095/v1/health");
         Ok(())
     }
 }

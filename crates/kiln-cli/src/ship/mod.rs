@@ -1788,7 +1788,7 @@ mod tests {
             binary_blake3: new_digest,
             host: "britton-desktop".to_owned(),
             fence: Some(4239),
-            slo_url: Some("https://kiln.blr.dev/api/cockpit/pulse".to_owned()),
+            slo_url: Some("https://kiln.blr.dev/healthz".to_owned()),
             cas_peers: None,
             receipt_dir: None,
             active_link: Some(active_link.clone()),
