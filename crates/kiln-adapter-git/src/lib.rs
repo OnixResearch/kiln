@@ -4,19 +4,19 @@ pub mod native_publication;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use git2::{ObjectType, Oid, Repository, Tree};
-use kiln_codec::identity_from_bytes;
+use git2::{Config, ConfigLevel, ErrorCode, ObjectType, Oid, Repository, Tree};
 use kiln_ci_core::source::{
     GitEntryKind, GitObjectFormat, GitResolutionFacts, GitSnapshotEntry, GitSnapshotLimits,
     SourceCapability, SourceNativeFacts, SourceProviderProfile, SourceResolution,
     admit_git_resolution, admit_source_capability, build_git_snapshot_manifest,
     validate_resolution,
 };
-use kiln_types::{Alias, Diagnostic, ExternalRef, ProviderProfileId};
+use kiln_codec::identity_from_bytes;
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, SourceRepositoryBackend,
     SourceRepositoryObservation, SourceRepositoryPort, SourceResolutionObservation,
 };
+use kiln_types::{Alias, Diagnostic, ExternalRef, ProviderProfileId};
 use serde::{Deserialize, Serialize};
 
 pub const PINNED_GIT2_SOURCE: &str = "crates.io:git2:0.21.0";
@@ -25,6 +25,12 @@ pub const PINNED_LIBGIT2_SOURCE: &str = "crates.io:libgit2-sys:0.18.7+1.9.6";
 pub const PINNED_LIBGIT2_LICENSE: &str = "GPL-2.0-only with libgit2 linking exception";
 pub const PINNED_OBJECT_FORMAT: &str = "sha1";
 pub const PINNED_REPOSITORY_FORMAT_VERSION: i64 = 0;
+/// Highest `core.repositoryformatversion` admitted; version 1 only with allowlisted extensions.
+pub const MAX_ADMITTED_REPOSITORY_FORMAT_VERSION: i64 = 1;
+const EXTENSIONS_ENTRY_PATTERN: &str = "^extensions\\.";
+const EXTENSIONS_NAME_PREFIX: &str = "extensions.";
+const EXTENSION_RELATIVE_WORKTREES: &str = "relativeworktrees";
+const EXTENSION_OBJECT_FORMAT: &str = "objectformat";
 pub const PINNED_PLATFORM: &str = "linux";
 
 const MODE_REGULAR: i32 = 0o100_644;
@@ -210,20 +216,31 @@ impl LocalGitAdapter {
         ExternalRef::new("git", "repository", identity.as_str()).map_err(PortFailure::Domain)
     }
 
+    // r[impl kiln.git.profile]
     fn inspect_repository(&self, repository: &Repository) -> PortResult<RepositoryFeatures> {
-        let config = repository.config().map_err(git_failure)?;
-        let format_version = config
-            .get_i64("core.repositoryformatversion")
-            .unwrap_or(PINNED_REPOSITORY_FORMAT_VERSION);
-        let object_format = match config.get_string("extensions.objectformat") {
-            Ok(value) if value.eq_ignore_ascii_case(PINNED_OBJECT_FORMAT) => GitObjectFormat::Sha1,
-            Ok(_) => GitObjectFormat::Other,
-            Err(_) => GitObjectFormat::Sha1,
+        // Git itself only honors `core.repositoryformatversion` and `[extensions]`
+        // from the repository-local config; global/system layers are ignored.
+        let local = local_config(repository)?;
+        let format_version = match local.as_ref() {
+            Some(config) => match config.get_i64("core.repositoryformatversion") {
+                Ok(value) => value,
+                Err(error) if error.code() == ErrorCode::NotFound => {
+                    PINNED_REPOSITORY_FORMAT_VERSION
+                }
+                Err(_) => {
+                    return Err(feature_rejection(
+                        "Git repository format version is not an integer",
+                    ));
+                }
+            },
+            None => PINNED_REPOSITORY_FORMAT_VERSION,
         };
-        let partial_repository = config.get_string("extensions.partialclone").is_ok();
-        let worktree_extension = config
-            .get_bool("extensions.worktreeconfig")
-            .unwrap_or(false);
+        admit_format_version(format_version).map_err(feature_rejection)?;
+        let extensions = match local.as_ref() {
+            Some(config) => read_extension_entries(config)?,
+            None => Vec::new(),
+        };
+        admit_extensions(&extensions).map_err(feature_rejection)?;
         let replacement_objects = repository
             .references_glob("refs/replace/*")
             .map_err(git_failure)?
@@ -232,26 +249,17 @@ impl LocalGitAdapter {
         let git_dir = repository.path();
         let alternate_object_database = git_dir.join("objects/info/alternates").exists();
         let features = RepositoryFeatures {
-            format_version,
-            object_format,
-            partial_repository,
-            worktree_extension,
+            object_format: GitObjectFormat::Sha1,
             replacement_objects,
             alternate_object_database,
         };
-        if features.format_version != self.profile.repository_format_version
-            || features.object_format != self.profile.object_format
-            || features.partial_repository
-            || features.worktree_extension
+        if features.object_format != self.profile.object_format
             || features.replacement_objects
             || features.alternate_object_database
         {
-            return Err(Diagnostic::new(
-                "git_repository_feature",
-                "git.repository_features",
+            return Err(feature_rejection(
                 "Git repository requires a feature outside the selected profile",
-            )
-            .into());
+            ));
         }
         Ok(features)
     }
@@ -410,12 +418,94 @@ impl LocalGitAdapter {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RepositoryFeatures {
-    format_version: i64,
     object_format: GitObjectFormat,
-    partial_repository: bool,
-    worktree_extension: bool,
     replacement_objects: bool,
     alternate_object_database: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ExtensionEntry {
+    name: String,
+    value: Option<String>,
+}
+
+fn feature_rejection(message: &str) -> PortFailure {
+    Diagnostic::new("git_repository_feature", "git.repository_features", message).into()
+}
+
+/// The repository-local config layer, or `None` when the repository has no config file.
+fn local_config(repository: &Repository) -> PortResult<Option<Config>> {
+    let config = repository.config().map_err(git_failure)?;
+    match config.open_level(ConfigLevel::Local) {
+        Ok(local) => Ok(Some(local)),
+        Err(error) if error.code() == ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(git_failure(error)),
+    }
+}
+
+fn read_extension_entries(config: &Config) -> PortResult<Vec<ExtensionEntry>> {
+    let mut entries = Vec::new();
+    config
+        .entries(Some(EXTENSIONS_ENTRY_PATTERN))
+        .map_err(git_failure)?
+        .for_each(|entry| {
+            entries.push(ExtensionEntry {
+                name: String::from_utf8_lossy(entry.name_bytes()).into_owned(),
+                value: entry
+                    .has_value()
+                    .then(|| String::from_utf8_lossy(entry.value_bytes()).into_owned()),
+            });
+        })
+        .map_err(git_failure)?;
+    Ok(entries)
+}
+
+/// Format 0, or format 1 whose `[extensions]` are validated by [`admit_extensions`].
+fn admit_format_version(version: i64) -> Result<(), &'static str> {
+    if (PINNED_REPOSITORY_FORMAT_VERSION..=MAX_ADMITTED_REPOSITORY_FORMAT_VERSION)
+        .contains(&version)
+    {
+        Ok(())
+    } else {
+        Err("Git repository format version is outside the selected profile")
+    }
+}
+
+/// Admits only extensions this read-only adapter handles correctly:
+/// `relativeworktrees` (boolean; the adapter reads objects and refs through the
+/// common directory, which libgit2 resolves for relative worktree links) and
+/// `objectformat = sha1`. Everything else, valueless or conflicting entries
+/// included, is rejected.
+fn admit_extensions(entries: &[ExtensionEntry]) -> Result<(), &'static str> {
+    let mut relative_worktrees: Option<bool> = None;
+    for entry in entries {
+        let lowered = entry.name.to_ascii_lowercase();
+        let Some(name) = lowered.strip_prefix(EXTENSIONS_NAME_PREFIX) else {
+            return Err("Git repository extension entry is malformed");
+        };
+        let Some(value) = entry.value.as_deref() else {
+            return Err("Git repository extension has no value");
+        };
+        match name {
+            EXTENSION_RELATIVE_WORKTREES => {
+                let parsed = Config::parse_bool(value)
+                    .map_err(|_| "Git repository relativeworktrees extension is not a boolean")?;
+                if relative_worktrees.is_some_and(|previous| previous != parsed) {
+                    return Err(
+                        "Git repository relativeworktrees extension has conflicting values",
+                    );
+                }
+                relative_worktrees = Some(parsed);
+            }
+            EXTENSION_OBJECT_FORMAT => {
+                if !value.eq_ignore_ascii_case(PINNED_OBJECT_FORMAT) {
+                    return Err("Git repository object format is not sha1");
+                }
+            }
+            _ => return Err("Git repository declares an extension outside the selected profile"),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -526,7 +616,7 @@ pub fn resolve_and_acquire(
         observed_ref_before: exact_commit.clone(),
         observed_ref_after: acquired.observed_after,
         object_format: acquired.features.object_format,
-        partial_repository: acquired.features.partial_repository,
+        partial_repository: false,
         replacement_objects: acquired.features.replacement_objects,
         alternate_object_database: acquired.features.alternate_object_database,
         signature_observed: acquired.signature_observed,
@@ -570,6 +660,8 @@ pub fn profile_has_forbidden_authority(profile: &GitSourceProfile) -> bool {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Write;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use git2::{Repository, Signature};
@@ -808,6 +900,222 @@ mod tests {
         assert!(adapter.observe().is_err());
         drop(config);
         drop(repository);
+        fs::remove_dir_all(path).unwrap_or_else(|_| unreachable!());
+    }
+
+    fn adapter_for(path: &Path) -> LocalGitAdapter {
+        LocalGitAdapter::new(path.to_path_buf(), "refs/heads/main".to_string(), profile())
+            .unwrap_or_else(|_| unreachable!())
+    }
+
+    /// Sets `core.repositoryformatversion` through libgit2 and appends raw `[extensions]` text.
+    fn configure_format(path: &Path, version: &str, extensions: &str) {
+        let repository = Repository::open(path).unwrap_or_else(|_| unreachable!());
+        let mut config = repository.config().unwrap_or_else(|_| unreachable!());
+        config
+            .set_str("core.repositoryformatversion", version)
+            .unwrap_or_else(|_| unreachable!());
+        drop(config);
+        drop(repository);
+        if !extensions.is_empty() {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(path.join(".git/config"))
+                .unwrap_or_else(|_| unreachable!());
+            file.write_all(format!("[extensions]\n{extensions}").as_bytes())
+                .unwrap_or_else(|_| unreachable!());
+        }
+    }
+
+    fn entry(name: &str, value: Option<&str>) -> ExtensionEntry {
+        ExtensionEntry {
+            name: name.to_string(),
+            value: value.map(str::to_string),
+        }
+    }
+
+    fn assert_admitted_and_readable(label: &str, version: &str, extensions: &str) {
+        let (path, repository, commit) = fixture(label);
+        drop(repository);
+        let baseline = resolve_and_acquire(&adapter_for(&path), profile().id)
+            .unwrap_or_else(|_| unreachable!());
+        configure_format(&path, version, extensions);
+        let adapter = adapter_for(&path);
+        assert!(adapter.observe().is_ok(), "{label}: observe");
+        let resolution = resolve_and_acquire(&adapter, profile().id)
+            .unwrap_or_else(|_| unreachable!("{label}: resolve_and_acquire failed"));
+        assert_eq!(
+            resolution.exact_revision.native_id.as_str(),
+            commit.to_string()
+        );
+        assert_eq!(resolution.canonical_tree, baseline.canonical_tree);
+        assert_eq!(resolution.native_facts, baseline.native_facts);
+        let manifest = adapter
+            .acquire_canonical_manifest(&resolution.exact_revision)
+            .unwrap_or_else(|_| unreachable!());
+        assert!(!manifest.is_empty());
+        fs::remove_dir_all(path).unwrap_or_else(|_| unreachable!());
+    }
+
+    fn assert_rejected(label: &str, version: &str, extensions: &str) {
+        let (path, repository, _commit) = fixture(label);
+        drop(repository);
+        configure_format(&path, version, extensions);
+        let adapter = adapter_for(&path);
+        assert!(adapter.observe().is_err(), "{label}: observe admitted");
+        assert!(
+            resolve_and_acquire(&adapter, profile().id).is_err(),
+            "{label}: resolve_and_acquire admitted"
+        );
+        fs::remove_dir_all(path).unwrap_or_else(|_| unreachable!());
+    }
+
+    #[test]
+    fn format_version_one_with_relative_worktrees_is_readable() {
+        assert_admitted_and_readable("v1-relative", "1", "\trelativeworktrees = true\n");
+        assert_admitted_and_readable("v1-relative-false", "1", "\trelativeworktrees = false\n");
+    }
+
+    #[test]
+    fn format_version_one_with_sha1_and_relative_worktrees_is_readable() {
+        assert_admitted_and_readable(
+            "v1-sha1-relative",
+            "1",
+            "\tobjectformat = sha1\n\trelativeworktrees = true\n",
+        );
+        assert_admitted_and_readable("v1-bare", "1", "");
+    }
+
+    #[test]
+    fn unsupported_format_versions_and_extensions_fail_closed() {
+        for (label, version, extensions) in [
+            ("v2", "2", "\trelativeworktrees = true\n"),
+            ("v2-bare", "2", ""),
+            ("v-negative", "-1", ""),
+            ("v-text", "one", ""),
+            ("partialclone", "1", "\tpartialclone = origin\n"),
+            ("reftable", "1", "\trefstorage = reftable\n"),
+            ("unknown", "1", "\tunknownext = true\n"),
+            ("precious", "1", "\tpreciousobjects = true\n"),
+            ("worktreeconfig", "1", "\tworktreeconfig = true\n"),
+            ("sha256", "1", "\tobjectformat = sha256\n"),
+            (
+                "sha256-with-relative",
+                "1",
+                "\tobjectformat = sha256\n\trelativeworktrees = true\n",
+            ),
+            (
+                "unknown-beside-allowed",
+                "1",
+                "\trelativeworktrees = true\n\tunknownext = true\n",
+            ),
+            ("v0-unknown", "0", "\tunknownext = true\n"),
+            ("valueless", "1", "\trelativeworktrees\n"),
+            ("non-boolean", "1", "\trelativeworktrees = maybe\n"),
+            (
+                "conflicting-duplicate",
+                "1",
+                "\trelativeworktrees = true\n\trelativeworktrees = false\n",
+            ),
+            (
+                "sha256-after-sha1",
+                "1",
+                "\tobjectformat = sha1\n\tobjectformat = sha256\n",
+            ),
+            ("subsection", "1", "[extensions \"x\"]\n\tfoo = true\n"),
+        ] {
+            assert_rejected(label, version, extensions);
+        }
+    }
+
+    #[test]
+    fn extension_allowlist_is_exact() {
+        assert_eq!(admit_extensions(&[]), Ok(()));
+        assert_eq!(
+            admit_extensions(&[
+                entry("extensions.objectformat", Some("SHA1")),
+                entry("extensions.relativeworktrees", Some("true")),
+                entry("extensions.relativeworktrees", Some("yes")),
+            ]),
+            Ok(())
+        );
+        for rejected in [
+            vec![entry("extensions.objectformat", Some("sha256"))],
+            vec![entry("extensions.objectformat", None)],
+            vec![entry("extensions.relativeworktrees", None)],
+            vec![entry("extensions.relativeworktrees", Some("perhaps"))],
+            vec![
+                entry("extensions.relativeworktrees", Some("true")),
+                entry("extensions.relativeworktrees", Some("false")),
+            ],
+            vec![entry("extensions.worktreeconfig", Some("true"))],
+            vec![entry("extensions.partialclone", Some("origin"))],
+            vec![entry("extensions.refstorage", Some("reftable"))],
+            vec![entry("extensions.compatobjectformat", Some("sha256"))],
+            vec![entry("extensions.relativeworktrees.sub", Some("true"))],
+            vec![entry("core.relativeworktrees", Some("true"))],
+        ] {
+            assert!(admit_extensions(&rejected).is_err(), "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn format_version_admits_only_zero_and_one() {
+        assert_eq!(admit_format_version(0), Ok(()));
+        assert_eq!(admit_format_version(1), Ok(()));
+        assert!(admit_format_version(2).is_err());
+        assert!(admit_format_version(-1).is_err());
+    }
+
+    #[test]
+    fn relative_linked_worktree_of_format_one_repository_is_readable() {
+        let (path, repository, commit) = fixture("wt-main");
+        configure_format(&path, "1", "\trelativeworktrees = true\n");
+        let worktree_path = fixture_path("wt-linked");
+        let head_commit = repository
+            .find_commit(commit)
+            .unwrap_or_else(|_| unreachable!());
+        let linked_branch = repository
+            .branch("linked", &head_commit, false)
+            .unwrap_or_else(|_| unreachable!());
+        let main_reference = linked_branch.into_reference();
+        let mut options = git2::WorktreeAddOptions::new();
+        options.reference(Some(&main_reference));
+        let worktree = repository
+            .worktree("linked", &worktree_path, Some(&options))
+            .unwrap_or_else(|error| unreachable!("{error}"));
+        let main_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_else(|| unreachable!());
+        let worktree_name = worktree_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_else(|| unreachable!());
+        // Rewrite both worktree links as relative paths, as `extensions.relativeworktrees` does.
+        fs::write(
+            worktree_path.join(".git"),
+            format!("gitdir: ../{main_name}/.git/worktrees/linked\n"),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        fs::write(
+            path.join(".git/worktrees/linked/gitdir"),
+            format!("../../../{worktree_name}/.git\n"),
+        )
+        .unwrap_or_else(|_| unreachable!());
+
+        let adapter = adapter_for(&worktree_path);
+        let resolution =
+            resolve_and_acquire(&adapter, profile().id).unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            resolution.exact_revision.native_id.as_str(),
+            commit.to_string()
+        );
+        drop(worktree);
+        drop(main_reference);
+        drop(head_commit);
+        drop(repository);
+        fs::remove_dir_all(worktree_path).unwrap_or_else(|_| unreachable!());
         fs::remove_dir_all(path).unwrap_or_else(|_| unreachable!());
     }
 
