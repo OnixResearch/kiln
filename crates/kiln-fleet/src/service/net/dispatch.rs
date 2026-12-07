@@ -184,11 +184,23 @@ async fn run_watch_sse_task(
     {
         return;
     }
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_millis(
+        kiln_fleet_core::watch::DEFAULT_WATCH_BOOKMARK_INTERVAL_MS,
+    ));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let _first_tick = keepalive.tick().await;
     loop {
-        let next_item = tokio::select! {
+        let tick = tokio::select! {
             biased;
             _ = shutdown.wait_for(|is_shutting_down| *is_shutting_down) => break,
-            item = subscription.recv() => item,
+            item = subscription.recv() => Some(item),
+            _ = keepalive.tick() => None,
+        };
+        let Some(next_item) = tick else {
+            if sender.send_comment("keepalive").await.is_err() {
+                break;
+            }
+            continue;
         };
         match next_item {
             Some(kiln_http_shell::watch_hub::WatchItem::Event(payload)) => {

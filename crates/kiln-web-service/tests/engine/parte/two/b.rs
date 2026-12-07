@@ -203,15 +203,15 @@ fn inject_db_fault(
     if is_corrupt {
         connection
             .execute(
-                "UPDATE service_state SET state=?1 WHERE id=1",
-                [b"malformed state".as_slice()],
+                "UPDATE service_meta SET snapshots_json=?1 WHERE id=1",
+                ["malformed state"],
             )
             .map_err(crate::support::err)?;
         return Ok(());
     }
     connection
         .execute_batch(
-            "CREATE TRIGGER reject_extension BEFORE UPDATE OF profile ON service_state BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+            "CREATE TRIGGER reject_extension BEFORE UPDATE OF profile ON service_meta BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
         )
         .map_err(crate::support::err)
 }

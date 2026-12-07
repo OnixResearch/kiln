@@ -126,16 +126,24 @@ fn unscoped_repository_state_keeps_the_previous_record_shape() -> crate::support
     drop(engine);
     let connection = rusqlite::Connection::open(profile.state_directory.join("service.sqlite"))
         .map_err(crate::support::err)?;
-    let state: Vec<u8> = connection
-        .query_row("SELECT state FROM service_state WHERE id=1", [], |row| {
-            row.get(0)
-        })
+    let heads_json: String = connection
+        .query_row(
+            "SELECT automation_heads_json FROM service_meta WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(crate::support::err)?;
+    let (affected_json, scope_json): (Option<String>, Option<String>) = connection
+        .query_row(
+            "SELECT affected_json, scope_json FROM runs WHERE run_id=?1",
+            rusqlite::params![crate::support::client::str_field(&run, "id")?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .map_err(crate::support::err)?;
     drop(connection);
-    let text = String::from_utf8_lossy(&state);
-    for key in ["\"affected\"", "\"scope\":{\"identity\"", "\"heads\""] {
-        assert!(!text.contains(key), "unscoped state gained {key}");
-    }
+    assert!(affected_json.is_none(), "unscoped state gained affected");
+    assert!(scope_json.is_none(), "unscoped state gained scope");
+    assert_eq!(heads_json, "{}", "unscoped state gained heads");
     let mut engine = crate::support::env::open(profile, backend)?;
     let projects = crate::support::client::get(
         &mut engine,

@@ -105,16 +105,17 @@ pub fn retain_trigger_start_gap(
 ) -> crate::support::TestResult {
     let connection = rusqlite::Connection::open(root.join("state/service.sqlite"))
         .map_err(crate::support::err)?;
-    let bytes: Vec<u8> = connection
-        .query_row("SELECT state FROM service_state WHERE id=1", [], |row| {
-            row.get(0)
-        })
+    let sources_raw: String = connection
+        .query_row(
+            "SELECT automation_sources_json FROM service_meta WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
         .map_err(crate::support::err)?;
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(crate::support::err)?;
-    let wrong_fingerprint = at(&state, "/requests/enroll/fingerprint");
-    let source = state
-        .pointer_mut(&format!("/automation/sources/{source_id}"))
+    let mut sources: serde_json::Value =
+        serde_json::from_str(&sources_raw).map_err(crate::support::err)?;
+    let source = sources
+        .get_mut(source_id)
         .ok_or_else(|| "source missing".to_owned())?;
     *source
         .get_mut("status")
@@ -122,27 +123,46 @@ pub fn retain_trigger_start_gap(
     *source
         .get_mut("run_id")
         .ok_or_else(|| "source run missing".to_owned())? = serde_json::Value::Null;
-    let request_id = format!("automation-{}", blake3::hash(source_id.as_bytes()).to_hex());
-    let request = state
-        .pointer_mut(&format!("/requests/{request_id}"))
-        .ok_or_else(|| "start request missing".to_owned())?;
-    assert_eq!(at(request, "/kind"), "start");
-    *request
-        .get_mut("response")
-        .ok_or_else(|| "start response missing".to_owned())? = serde_json::Value::Null;
-    *request
-        .get_mut("status")
-        .ok_or_else(|| "start status missing".to_owned())? = serde_json::json!(503);
-    if is_mismatch {
-        assert_ne!(at(request, "/fingerprint"), wrong_fingerprint);
-        *request
-            .get_mut("fingerprint")
-            .ok_or_else(|| "start fingerprint missing".to_owned())? = wrong_fingerprint;
-    }
-    let encoded = serde_json::to_vec(&state).map_err(crate::support::err)?;
+    let updated_sources = serde_json::to_string(&sources).map_err(crate::support::err)?;
     connection
-        .execute("UPDATE service_state SET state=?1 WHERE id=1", [encoded])
+        .execute(
+            "UPDATE service_meta SET automation_sources_json=?1 WHERE id=1",
+            rusqlite::params![updated_sources],
+        )
         .map_err(crate::support::err)?;
+
+    let wrong_fingerprint: String = connection
+        .query_row(
+            "SELECT fingerprint FROM requests WHERE request_id='enroll'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(crate::support::err)?;
+    let request_id = format!("automation-{}", blake3::hash(source_id.as_bytes()).to_hex());
+    let (kind, current_fp): (String, String) = connection
+        .query_row(
+            "SELECT kind, fingerprint FROM requests WHERE request_id=?1",
+            rusqlite::params![&request_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(crate::support::err)?;
+    assert_eq!(kind, "start");
+    if is_mismatch {
+        assert_ne!(current_fp, wrong_fingerprint);
+        connection
+            .execute(
+                "UPDATE requests SET response_json=NULL, status=503, fingerprint=?1 WHERE request_id=?2",
+                rusqlite::params![wrong_fingerprint, request_id],
+            )
+            .map_err(crate::support::err)?;
+    } else {
+        connection
+            .execute(
+                "UPDATE requests SET response_json=NULL, status=503 WHERE request_id=?1",
+                rusqlite::params![request_id],
+            )
+            .map_err(crate::support::err)?;
+    }
     Ok(())
 }
 

@@ -1,5 +1,6 @@
 //! Dispatcher struct, lifecycle initialization, and bounded tick loop.
 
+pub(crate) mod concurrent;
 pub(crate) mod converge;
 mod init;
 pub(crate) mod occupancy;
@@ -69,6 +70,9 @@ pub struct Dispatcher {
     pub(crate) merge_train_driver: Option<crate::merge_train::MergeTrainDriver>,
     pub(crate) last_merge_train_step_ms: Option<u64>,
     pub(crate) merge_train_step_interval_ms: u64,
+    pub(crate) shutdown_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) coordination_gate: std::sync::Arc<dyn concurrent::CoordinatorLeaseGate>,
+    pub(crate) fast_lane_interval_override_ms: Option<u64>,
 }
 
 impl Dispatcher {
@@ -108,6 +112,8 @@ impl Dispatcher {
             total_slots,
         );
         let merge_train_driver = init_merge_train_driver(&config, &deploy_working_dir);
+        let coordination_gate: std::sync::Arc<dyn concurrent::CoordinatorLeaseGate> =
+            std::sync::Arc::new(concurrent::SingleHostCoordinatorLease::new(&config.machine));
         Ok(Self {
             store,
             service,
@@ -137,6 +143,9 @@ impl Dispatcher {
             merge_train_driver,
             last_merge_train_step_ms: None,
             merge_train_step_interval_ms: DEFAULT_MERGE_TRAIN_STEP_INTERVAL_MS,
+            shutdown_flag: None,
+            coordination_gate,
+            fast_lane_interval_override_ms: None,
         })
     }
 
@@ -174,34 +183,48 @@ impl Dispatcher {
         self.pressure_sampler.set_enabled(is_enabled);
     }
 
-    /// Tick on the configured cadence up to [`super::helpers::constants::MAX_DISPATCH_TICKS`].
-    pub fn run(mut self) {
-        for _ in 0..super::helpers::constants::MAX_DISPATCH_TICKS {
-            let now_ms = (self.service.clock)();
-            match self.tick(now_ms) {
-                Ok(report) if !report.performed.is_empty() => {
-                    self.service.notify_watch();
-                    crate::log::info(
-                        "dispatch.tick",
-                        super::helpers::format::bounded_tick_log_fields(
-                            report.free_slots,
-                            &report.performed,
-                        ),
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => crate::log::warn(
-                    "dispatch.tick_failed",
-                    serde_json::json!({ "error": super::helpers::format::bounded_reason(&error) }),
-                ),
-            }
-            let tick_ms = self
-                .service
-                .live_policy_snapshot()
-                .tick_ms
-                .unwrap_or(self.service.config.policy.tick_ms);
-            std::thread::sleep(std::time::Duration::from_millis(tick_ms));
-        }
+    /// Attach an external shutdown flag observed by [`Self::run`] so callers
+    /// and tests can stop all concurrent lanes cleanly without waiting for
+    /// `MAX_DISPATCH_TICKS`.
+    pub fn set_shutdown_flag(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.shutdown_flag = Some(stop);
+    }
+
+    /// Override the multi-host leadership/fencing-token coordination gate
+    /// consulted by every concurrent lane before mutating durable state
+    /// (compatible with Aspen/Molten leadership leases).
+    pub fn set_leadership_check<F>(&mut self, check: F)
+    where
+        F: Fn(&str, u64) -> Option<u64> + Send + Sync + 'static,
+    {
+        self.coordination_gate = std::sync::Arc::new(concurrent::ClosureCoordinatorLease::new(
+            &self.service.config.machine,
+            std::sync::Arc::new(check),
+        ));
+    }
+
+    /// Override the fast-control lane cadence in milliseconds (clamped to `>= 1` ms)
+    /// independently of `policy.tick_ms` so high-responsiveness control loops or
+    /// deterministic concurrency tests can sweep claims and dispatch work at sub-second cadence.
+    pub fn set_fast_lane_interval_ms(&mut self, interval_ms: u64) {
+        self.fast_lane_interval_override_ms = Some(interval_ms.max(1));
+    }
+
+    // Local concurrent fast/slow lane split foundation; Aspen/Molten fencing & Lattice routing remain in Wave 4.
+    /// Run the dispatcher across bounded concurrent fast-control and
+    /// slow-maintenance lanes up to [`super::helpers::constants::MAX_DISPATCH_TICKS`].
+    pub fn run(self) {
+        let shutdown = concurrent::DispatcherShutdown::new(self.shutdown_flag.clone());
+        self.run_concurrent(shutdown);
+    }
+
+    // Local concurrent fast/slow lane split foundation; Aspen/Molten fencing & Lattice routing remain in Wave 4.
+    /// Run the concurrent dispatcher lanes until `stop` transitions to `true`
+    /// or [`super::helpers::constants::MAX_DISPATCH_TICKS`] elapses.
+    pub fn run_until(mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.shutdown_flag = Some(std::sync::Arc::clone(&stop));
+        let shutdown = concurrent::DispatcherShutdown::new(Some(stop));
+        self.run_concurrent(shutdown);
     }
 
     // r[impl kiln.fleet.dispatch]
@@ -243,41 +266,13 @@ impl Dispatcher {
     }
 
     fn merge_train_driver_step(&mut self, now_ms: u64) {
-        if let Some(last_ms) = self.last_merge_train_step_ms
-            && now_ms.saturating_sub(last_ms) < self.merge_train_step_interval_ms
-        {
-            return;
-        }
-        let Some(driver) = self.merge_train_driver.as_mut() else {
-            return;
-        };
-        self.last_merge_train_step_ms = Some(now_ms);
-        match driver.step(now_ms) {
-            Ok(report)
-                if !report.landed_prefixes.is_empty()
-                    || !report.evicted_candidates.is_empty()
-                    || !report.bisect_probes_scheduled.is_empty() =>
-            {
-                self.service.notify_watch();
-                crate::log::info(
-                    "dispatch.merge_train_step",
-                    serde_json::json!({
-                        "observed_ms": now_ms,
-                        "synced": report.speculative_synced,
-                        "landed_batches": report.landed_prefixes.len(),
-                        "evicted": report.evicted_candidates.len(),
-                        "bisect_probes": report.bisect_probes_scheduled.len(),
-                    }),
-                );
-            }
-            Ok(_) => {}
-            Err(error) => {
-                crate::log::warn(
-                    "dispatch.merge_train_step_failed",
-                    serde_json::json!({ "observed_ms": now_ms, "error": error }),
-                );
-            }
-        }
+        run_merge_train_driver_step(
+            &self.service,
+            self.merge_train_driver.as_mut(),
+            &mut self.last_merge_train_step_ms,
+            self.merge_train_step_interval_ms,
+            now_ms,
+        );
     }
 
     fn dispatch_herdr_tick(
@@ -319,6 +314,10 @@ impl Dispatcher {
         );
         self.store
             .fleet_record_issued_with_policy(now_ms, free_slots, &performed, &policy)?;
+        // r[impl kiln.fleet.watch_log_delta_stream]
+        if !performed.is_empty() {
+            self.service.notify_watch();
+        }
         self.service
             .record_tick_summary(crate::controls::summarize_tick(
                 now_ms,
@@ -358,6 +357,50 @@ impl Dispatcher {
             }
         }
         performed
+    }
+}
+
+pub(super) fn run_merge_train_driver_step(
+    service: &crate::api::Service,
+    merge_train_driver: Option<&mut crate::merge_train::MergeTrainDriver>,
+    last_step_ms: &mut Option<u64>,
+    step_interval_ms: u64,
+    now_ms: u64,
+) {
+    if let Some(last_ms) = *last_step_ms
+        && now_ms.saturating_sub(last_ms) < step_interval_ms
+    {
+        return;
+    }
+    let Some(driver) = merge_train_driver else {
+        return;
+    };
+    *last_step_ms = Some(now_ms);
+    match driver.step(now_ms) {
+        Ok(report)
+            if !report.landed_prefixes.is_empty()
+                || !report.evicted_candidates.is_empty()
+                || !report.bisect_probes_scheduled.is_empty() =>
+        {
+            service.notify_watch();
+            crate::log::info(
+                "dispatch.merge_train_step",
+                serde_json::json!({
+                    "observed_ms": now_ms,
+                    "synced": report.speculative_synced,
+                    "landed_batches": report.landed_prefixes.len(),
+                    "evicted": report.evicted_candidates.len(),
+                    "bisect_probes": report.bisect_probes_scheduled.len(),
+                }),
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            crate::log::warn(
+                "dispatch.merge_train_step_failed",
+                serde_json::json!({ "observed_ms": now_ms, "error": error }),
+            );
+        }
     }
 }
 

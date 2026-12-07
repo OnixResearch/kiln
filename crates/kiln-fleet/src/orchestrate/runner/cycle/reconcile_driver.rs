@@ -124,33 +124,53 @@ impl super::Dispatcher {
     }
 
     pub(super) fn sync_reconcile_driver(&mut self, is_autonomous: bool) {
-        if self.reconcile_driver_overridden {
-            return;
-        }
-        let target_mode = if is_autonomous && !self.reconcile_dry_run {
-            ReconcileDriverMode::Subprocess
-        } else {
-            ReconcileDriverMode::DryRun
-        };
-        if self.reconcile_driver_mode == target_mode {
-            return;
-        }
-        match target_mode {
-            ReconcileDriverMode::Subprocess => {
-                let driver: std::sync::Arc<dyn crate::reconcile_exec::DeployDriver> =
-                    std::sync::Arc::new(crate::reconcile_exec::SubprocessDeployDriver::new(
-                        self.deploy_binary.clone(),
-                        self.deploy_working_dir.clone(),
-                    ));
-                self.reconciler.set_driver(driver);
-            }
-            ReconcileDriverMode::DryRun => {
-                let driver: std::sync::Arc<dyn crate::reconcile_exec::DeployDriver> =
-                    std::sync::Arc::new(crate::reconcile_exec::DryRunDeployDriver::new());
-                self.reconciler.set_driver(driver);
-            }
-            ReconcileDriverMode::Custom => {}
-        }
-        self.reconcile_driver_mode = target_mode;
+        sync_reconcile_driver_state(
+            &mut self.reconciler,
+            &mut self.reconcile_driver_mode,
+            self.reconcile_driver_overridden,
+            self.reconcile_dry_run,
+            &self.deploy_binary,
+            &self.deploy_working_dir,
+            is_autonomous,
+        );
     }
+}
+
+pub(super) fn sync_reconcile_driver_state(
+    reconciler: &mut crate::reconcile_exec::ReconcileExecutor,
+    reconcile_driver_mode: &mut ReconcileDriverMode,
+    is_overridden: bool,
+    is_dry_run: bool,
+    deploy_binary: &std::path::Path,
+    deploy_working_dir: &std::path::Path,
+    is_autonomous: bool,
+) {
+    if is_overridden {
+        return;
+    }
+    let target_mode = if is_autonomous && !is_dry_run {
+        ReconcileDriverMode::Subprocess
+    } else {
+        ReconcileDriverMode::DryRun
+    };
+    if *reconcile_driver_mode == target_mode {
+        return;
+    }
+    match target_mode {
+        ReconcileDriverMode::Subprocess => {
+            let driver: std::sync::Arc<dyn crate::reconcile_exec::DeployDriver> =
+                std::sync::Arc::new(crate::reconcile_exec::SubprocessDeployDriver::new(
+                    deploy_binary.to_path_buf(),
+                    deploy_working_dir.to_path_buf(),
+                ));
+            reconciler.set_driver(driver);
+        }
+        ReconcileDriverMode::DryRun => {
+            let driver: std::sync::Arc<dyn crate::reconcile_exec::DeployDriver> =
+                std::sync::Arc::new(crate::reconcile_exec::DryRunDeployDriver::new());
+            reconciler.set_driver(driver);
+        }
+        ReconcileDriverMode::Custom => {}
+    }
+    *reconcile_driver_mode = target_mode;
 }

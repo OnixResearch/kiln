@@ -42,6 +42,17 @@ pub(crate) fn classify_async_sse_route(
 pub(crate) struct AsyncSseReady {
     ready_payload: String,
     event_name: &'static str,
+    route: AsyncSseRouteKind,
+    channels: [bool; 4],
+    after: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum AsyncSseRouteKind {
+    Events,
+    FleetEvents,
+    FleetWatch,
+    CockpitEvents,
 }
 
 pub(crate) struct SseDispatchInput {
@@ -54,6 +65,7 @@ pub(crate) struct SseDispatchInput {
     pub(crate) sse_route: AsyncSseRoute,
 }
 
+// r[impl kiln.web.multiplexed_sse_events]
 pub(crate) async fn handle_async_sse_route(
     input: SseDispatchInput,
 ) -> kiln_http_shell::async_server::AsyncHttpResponse {
@@ -81,7 +93,7 @@ pub(crate) async fn handle_async_sse_route(
         }
     };
 
-    let ready = match admitted {
+    let (ready, hub_subscription, initial_snapshot) = match admitted {
         Ok(ready) => ready,
         Err(response) => {
             return kiln_http_shell::async_server::AsyncHttpResponse::Buffered(
@@ -101,6 +113,8 @@ pub(crate) async fn handle_async_sse_route(
 
     let (sender, stream_handle) =
         kiln_http_shell::async_server::SseStreamHandle::channel(ASYNC_SSE_STREAM_CHANNEL_CAPACITY);
+    let stream_handle =
+        stream_handle.with_headers(super::asyncnet::convert::web_security_headers(true));
     let mut tasks = input.sse_tasks.lock().await;
     while tasks.try_join_next().is_some() {}
     if is_cockpit_stream {
@@ -108,13 +122,16 @@ pub(crate) async fn handle_async_sse_route(
             sender,
             input.context,
             subscription,
+            hub_subscription,
             input.sse_shutdown,
         ));
     } else {
         let _abort_handle = tasks.spawn(pump_async_sse_stream(
             sender,
             ready,
+            initial_snapshot,
             subscription,
+            hub_subscription,
             input.sse_shutdown,
         ));
     }
@@ -160,6 +177,9 @@ async fn pump_cockpit_sse_stream(
     sender: kiln_http_shell::async_server::SseStreamSender,
     context: std::sync::Arc<super::state::ServiceContext>,
     mut subscription: kiln_http_shell::watch_hub::WatchSubscription<String>,
+    mut hub_subscription: kiln_http_shell::watch_hub::WatchSubscription<
+        crate::server::bus::model::BroadcastEvent,
+    >,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let Some((initial, initial_pulse)) =
@@ -213,6 +233,24 @@ async fn pump_cockpit_sse_stream(
                     None => break,
                 }
             }
+            ev = hub_subscription.recv() => {
+                match ev {
+                    Some(_) => {
+                        let Some((frames, pulse_payload)) =
+                            collect_cockpit_snapshot(std::sync::Arc::clone(&context)).await
+                        else {
+                            break;
+                        };
+                        if sender.send_event(Some("mantle_status"), &frames.mantle_status).await.is_err()
+                            || sender.send_event(Some("fleet_summary"), &frames.fleet_summary).await.is_err()
+                            || sender.send_event(Some(crate::pulse::PULSE_SSE_EVENT), &pulse_payload).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
             _ = heartbeat.tick() => {
                 let Some((frames, pulse_payload)) =
                     collect_cockpit_snapshot(std::sync::Arc::clone(&context)).await
@@ -229,10 +267,71 @@ async fn pump_cockpit_sse_stream(
     }
 }
 
+async fn emit_hub_event(
+    sender: &kiln_http_shell::async_server::SseStreamSender,
+    route: AsyncSseRouteKind,
+    channels: [bool; 4],
+    after: &mut Option<String>,
+    event: crate::server::bus::model::BroadcastEvent,
+) -> bool {
+    let ch = event.channel_index();
+    if !channels.get(ch).copied().unwrap_or(false) {
+        return true;
+    }
+    match route {
+        AsyncSseRouteKind::Events => {
+            let Ok(text) = std::str::from_utf8(event.payload()) else {
+                return true;
+            };
+            sender
+                .send_event(Some(event.event_name()), text)
+                .await
+                .is_ok()
+        }
+        AsyncSseRouteKind::FleetEvents => match event {
+            crate::server::bus::model::BroadcastEvent::Fleet { version, data } => {
+                if after.as_deref() == Some(version.as_str()) {
+                    return true;
+                }
+                *after = Some(version);
+                let Ok(text) = std::str::from_utf8(&data) else {
+                    return true;
+                };
+                sender.send_event(Some("snapshot"), text).await.is_ok()
+            }
+            crate::server::bus::model::BroadcastEvent::FleetUnavailable { .. } => {
+                let _ = sender.send_comment("unavailable").await;
+                false
+            }
+            _ => true,
+        },
+        AsyncSseRouteKind::FleetWatch => match event {
+            crate::server::bus::model::BroadcastEvent::Fleet { data, .. } => {
+                let Ok(text) = std::str::from_utf8(&data) else {
+                    return true;
+                };
+                sender.send_event(Some("watch"), text).await.is_ok()
+            }
+            crate::server::bus::model::BroadcastEvent::FleetUnavailable { data } => {
+                let Ok(text) = std::str::from_utf8(&data) else {
+                    return true;
+                };
+                sender.send_event(Some("watch"), text).await.is_ok()
+            }
+            _ => true,
+        },
+        AsyncSseRouteKind::CockpitEvents => true,
+    }
+}
+
 async fn pump_async_sse_stream(
     sender: kiln_http_shell::async_server::SseStreamSender,
-    ready: AsyncSseReady,
+    mut ready: AsyncSseReady,
+    initial_snapshot: crate::server::bus::model::InitialSnapshot,
     mut subscription: kiln_http_shell::watch_hub::WatchSubscription<String>,
+    mut hub_subscription: kiln_http_shell::watch_hub::WatchSubscription<
+        crate::server::bus::model::BroadcastEvent,
+    >,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     if sender
@@ -241,6 +340,19 @@ async fn pump_async_sse_stream(
         .is_err()
     {
         return;
+    }
+    for initial_event in initial_snapshot.events {
+        if !emit_hub_event(
+            &sender,
+            ready.route,
+            ready.channels,
+            &mut ready.after,
+            initial_event,
+        )
+        .await
+        {
+            return;
+        }
     }
     let mut keepalive = tokio::time::interval(crate::server::bus::model::SSE_KEEPALIVE_INTERVAL);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -252,6 +364,33 @@ async fn pump_async_sse_stream(
             item = subscription.recv() => {
                 if !forward_watch_item(&sender, ready.event_name, item).await {
                     break;
+                }
+            }
+            hub_item = hub_subscription.recv() => {
+                match hub_item {
+                    Some(kiln_http_shell::watch_hub::WatchItem::Event(event)) => {
+                        if !emit_hub_event(
+                            &sender,
+                            ready.route,
+                            ready.channels,
+                            &mut ready.after,
+                            event,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Some(kiln_http_shell::watch_hub::WatchItem::ResyncRequired { lagged_count }) => {
+                        let resync = serde_json::json!({
+                            "code": "resync_required",
+                            "lagged_count": lagged_count,
+                        })
+                        .to_string();
+                        let _ = sender.send_event(Some("resync_required"), &resync).await;
+                        break;
+                    }
+                    None => break,
                 }
             }
             _ = keepalive.tick() => {
@@ -301,11 +440,17 @@ async fn forward_watch_item(
     }
 }
 
+type AdmittedAsyncSse = (
+    AsyncSseReady,
+    kiln_http_shell::watch_hub::WatchSubscription<crate::server::bus::model::BroadcastEvent>,
+    crate::server::bus::model::InitialSnapshot,
+);
+
 fn admit_async_sse(
     request: &super::framing::Request,
     context: &super::state::ServiceContext,
     sse_route: AsyncSseRoute,
-) -> Result<AsyncSseReady, crate::engine::ApiResponse> {
+) -> Result<AdmittedAsyncSse, crate::engine::ApiResponse> {
     let ctx = context.as_context();
     let principal = match super::syncio::authenticate_http(request, &ctx) {
         Ok(Some(principal)) => principal,
@@ -339,24 +484,42 @@ fn admit_async_sse(
             code,
         ));
     }
-    let (ci_version, fleet_version) = context.events.versions_snapshot();
-    build_sse_ready_payload(request, context, sse_route, ci_version, fleet_version)
+    let channels = match sse_route {
+        AsyncSseRoute::Events => {
+            let Ok(parsed) = crate::server::bus::sse::parse_channels(&request.target) else {
+                return Err(super::framing::error_response(400, "events_query_invalid"));
+            };
+            parsed
+        }
+        AsyncSseRoute::FleetEvents | AsyncSseRoute::FleetWatch => [false, true, false, false],
+        AsyncSseRoute::CockpitEvents => [true, true, true, true],
+    };
+    let (hub_sub, initial) = context
+        .events
+        .subscribe_async(channels)
+        .map_err(|_| super::framing::error_response(503, "events_capacity_exceeded"))?;
+    let ready = build_sse_ready_payload(
+        request,
+        context,
+        sse_route,
+        channels,
+        initial.ci_version,
+        initial.fleet_version.clone(),
+    )?;
+    Ok((ready, hub_sub, initial))
 }
 
 fn build_sse_ready_payload(
     request: &super::framing::Request,
     context: &super::state::ServiceContext,
     sse_route: AsyncSseRoute,
+    channels: [bool; 4],
     ci_version: u64,
     fleet_version: Option<String>,
 ) -> Result<AsyncSseReady, crate::engine::ApiResponse> {
     match sse_route {
         AsyncSseRoute::Events => {
-            let Ok([is_ci, is_fleet, is_cairn, is_attention]) =
-                crate::server::bus::sse::parse_channels(&request.target)
-            else {
-                return Err(super::framing::error_response(400, "events_query_invalid"));
-            };
+            let [is_ci, is_fleet, is_cairn, is_attention] = channels;
             let channel_names: Vec<&'static str> = [
                 is_ci.then_some("ci"),
                 is_fleet.then_some("fleet"),
@@ -378,6 +541,9 @@ fn build_sse_ready_payload(
             Ok(AsyncSseReady {
                 ready_payload,
                 event_name: "event",
+                route: AsyncSseRouteKind::Events,
+                channels,
+                after: None,
             })
         }
         AsyncSseRoute::FleetEvents => {
@@ -395,6 +561,9 @@ fn build_sse_ready_payload(
             Ok(AsyncSseReady {
                 ready_payload,
                 event_name: "snapshot",
+                route: AsyncSseRouteKind::FleetEvents,
+                channels,
+                after,
             })
         }
         AsyncSseRoute::FleetWatch => {
@@ -412,11 +581,17 @@ fn build_sse_ready_payload(
             Ok(AsyncSseReady {
                 ready_payload,
                 event_name: "watch",
+                route: AsyncSseRouteKind::FleetWatch,
+                channels,
+                after: None,
             })
         }
         AsyncSseRoute::CockpitEvents => Ok(AsyncSseReady {
             ready_payload: String::new(),
             event_name: "mantle_status",
+            route: AsyncSseRouteKind::CockpitEvents,
+            channels,
+            after: None,
         }),
     }
 }

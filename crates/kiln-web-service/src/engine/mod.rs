@@ -11,10 +11,68 @@ pub(crate) mod untrusted {
 
 pub use fanouts::FleetClaimsSnapshot;
 pub use kiln_review_service::support::{ApiResponse, PreviewBuildEvidence, Role};
+pub use model::life::poll::poll_engine_lock_free;
 pub use queue::admit::extend_projects;
 pub use queue::nodes::WorkerStatusProfile;
 pub use runbooks::auto::{NotificationCompletion, NotificationWork};
 pub use verify::PreviewServerSpec;
+
+// r[impl kiln.storage.web_lock_free_io]
+pub(crate) type PortHandle =
+    std::sync::Arc<std::sync::Mutex<Box<dyn kiln_provider_api::WorkflowPort + Send>>>;
+
+pub(crate) struct DispatchPlan {
+    pub(crate) run_id: String,
+    pub(crate) plan: kiln_core::workflow::WorkflowEffectPlan,
+    pub(crate) port: PortHandle,
+}
+
+pub(crate) struct PendingControl {
+    pub(crate) run_id: String,
+    pub(crate) request_id: String,
+    pub(crate) request: kiln_core::workflow::WorkflowControlRequest,
+    pub(crate) port: PortHandle,
+}
+
+pub(crate) struct DiagnosticLogPlan {
+    pub(crate) run_id: String,
+    pub(crate) plan: kiln_core::workflow::WorkflowEffectPlan,
+    pub(crate) request: kiln_core::workflow::WorkflowLogReadRequest,
+    pub(crate) node: String,
+    pub(crate) stream_name: &'static str,
+    pub(crate) stream: kiln_core::workflow::WorkflowLogStream,
+    pub(crate) cursor: u64,
+    pub(crate) max: usize,
+    pub(crate) is_known: bool,
+    pub(crate) port: PortHandle,
+}
+
+pub(crate) enum PendingRequestFinish {
+    RunEnqueue {
+        request_id: String,
+        run_id: String,
+        request_kind: model::RequestKind,
+    },
+    UntrustedApprove {
+        request_id: String,
+        run_id: String,
+    },
+    FanoutDispatch {
+        request_id: String,
+        fanout_id: String,
+    },
+    FanoutContinue {
+        request_id: String,
+        fanout_id: String,
+    },
+}
+
+pub(crate) struct PendingSupersedeCancel {
+    pub(crate) run_id: String,
+    pub(crate) body: Vec<u8>,
+    pub(crate) new_run: String,
+    pub(crate) new_revision: String,
+}
 
 pub(crate) fn identity<T: serde::Serialize>(
     value: &T,
@@ -61,7 +119,7 @@ pub struct Engine {
     profile: crate::profile::ServiceProfile,
     store: model::store::Store,
     state: model::DurableState,
-    ports: std::collections::BTreeMap<String, Box<dyn kiln_provider_api::WorkflowPort + Send>>,
+    ports: std::collections::BTreeMap<String, PortHandle>,
     known: std::collections::BTreeSet<String>,
     storage_failed: bool,
     automation_profile: Option<crate::automation::AutomationProfile>,
@@ -78,6 +136,21 @@ pub struct Engine {
     /// subscription links and Atom self links.
     feeds_token: Option<zeroize::Zeroizing<String>>,
     fleet_claims: FleetClaimsSnapshot,
+    /// When true, in-lock mutations defer `WorkflowPort` RPCs so callers can
+    /// execute provider I/O after dropping `Mutex<Engine>`.
+    defer_port_io: bool,
+    /// Pre-fetched refresh result produced lock-free before entering a handler.
+    pre_refresh_outcome: Option<(model::life::poll::RefreshPlan, model::life::poll::RefreshOutcome)>,
+    /// Pending `port.control` call deferred out of `Mutex<Engine>`.
+    pending_control: Option<PendingControl>,
+    /// Pending request finalizations whose `dispatch_queued` was deferred out of `Mutex<Engine>`.
+    pending_finishes: Vec<PendingRequestFinish>,
+    /// Pending active-run supersede cancellations deferred out of `Mutex<Engine>`.
+    pending_supersede_cancels: Vec<PendingSupersedeCancel>,
+    /// Runs currently executing `port.dispatch` outside `Mutex<Engine>`.
+    in_flight_dispatches: std::collections::BTreeSet<String>,
+    /// Runs currently executing `port.control` outside `Mutex<Engine>`.
+    in_flight_controls: std::collections::BTreeSet<String>,
     _lock: model::store::StateLock,
 }
 
@@ -181,5 +254,138 @@ impl Engine {
             .iter()
             .map(|project| crate::cfgmodel::canonical_repository(&project.repository_path))
             .collect()
+    }
+
+    pub(crate) fn port_handle(&self, project: &str) -> Result<PortHandle, String> {
+        self.ports
+            .get(project)
+            .cloned()
+            .ok_or_else(|| "project port missing".to_owned())
+    }
+
+    pub(crate) fn max_response_bytes(&self) -> usize {
+        self.profile.bounds.max_response_bytes
+    }
+
+    pub(crate) fn with_deferred_port_io<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prior = self.defer_port_io;
+        self.defer_port_io = true;
+        let result = f(self);
+        self.defer_port_io = prior;
+        result
+    }
+
+    pub(crate) fn with_pre_refresh_outcome<T>(
+        &mut self,
+        pre_refresh: Option<(
+            model::life::poll::RefreshPlan,
+            model::life::poll::RefreshOutcome,
+        )>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let prior = std::mem::replace(&mut self.pre_refresh_outcome, pre_refresh);
+        let result = f(self);
+        self.pre_refresh_outcome = prior;
+        result
+    }
+
+    pub(crate) fn take_pending_control(&mut self) -> Option<PendingControl> {
+        self.pending_control.take()
+    }
+
+    pub(crate) fn take_pending_finishes(&mut self) -> Vec<PendingRequestFinish> {
+        std::mem::take(&mut self.pending_finishes)
+    }
+
+    pub(crate) fn take_pending_supersede_cancels(&mut self) -> Vec<PendingSupersedeCancel> {
+        std::mem::take(&mut self.pending_supersede_cancels)
+    }
+
+    pub(crate) fn complete_pending_finishes(
+        &mut self,
+        finishes: Vec<PendingRequestFinish>,
+    ) -> Result<Option<ApiResponse>, String> {
+        let mut last_response = None;
+        for finish in finishes {
+            let response = match finish {
+                PendingRequestFinish::RunEnqueue {
+                    request_id,
+                    run_id,
+                    request_kind,
+                } => {
+                    let run = self.state.runs.get(&run_id).ok_or("run missing")?;
+                    let status = if run.waiting() { 202 } else { 201 };
+                    let body = if request_kind == model::RequestKind::RunbookDispatch {
+                        let rb = run.runbook.as_ref().ok_or("runbook binding missing")?;
+                        serde_json::to_value(crate::engine::runbooks::dispatch_response(
+                            &request_id,
+                            false,
+                            run,
+                            rb,
+                        ))
+                        .map_err(|_| "runbook dispatch encoding failed".to_owned())?
+                    } else {
+                        serde_json::to_value(run.view())
+                            .map_err(|_| "run view encoding failed".to_owned())?
+                    };
+                    self.finish_request(&request_id, status, body)?
+                }
+                PendingRequestFinish::UntrustedApprove { request_id, run_id } => {
+                    let value = serde_json::to_value(
+                        self.state.runs.get(&run_id).ok_or("run missing")?.view(),
+                    )
+                    .map_err(|_| "run view encoding failed".to_owned())?;
+                    self.finish_request(&request_id, 200, value)?
+                }
+                PendingRequestFinish::FanoutDispatch {
+                    request_id,
+                    fanout_id,
+                } => {
+                    self.sync_fanouts()?;
+                    let (status, encoded) =
+                        self.encode_fanout_dispatch_response(&fanout_id, &request_id)?;
+                    self.finish_request(&request_id, status, encoded)?
+                }
+                PendingRequestFinish::FanoutContinue {
+                    request_id,
+                    fanout_id,
+                } => {
+                    self.sync_fanouts()?;
+                    let encoded =
+                        self.encode_fanout_control_response(&fanout_id, "continue", &request_id)?;
+                    self.finish_request(&request_id, 200, encoded)?
+                }
+            };
+            last_response = Some(response);
+        }
+        Ok(last_response)
+    }
+
+    pub(crate) fn sync_audit_status(
+        &mut self,
+        method: &str,
+        path: &str,
+        actor_id: &str,
+        status: u16,
+    ) -> Result<(), String> {
+        let Some(entry) = self
+            .state
+            .audit
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.method == method && entry.target == path && entry.actor_id == actor_id)
+        else {
+            return Ok(());
+        };
+        if entry.status == status {
+            return Ok(());
+        }
+        entry.status = status;
+        entry.decision = if status < 400 {
+            "accepted".into()
+        } else {
+            "denied".into()
+        };
+        self.persist()
     }
 }

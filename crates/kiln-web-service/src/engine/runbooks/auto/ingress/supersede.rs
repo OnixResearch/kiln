@@ -102,6 +102,16 @@ impl crate::engine::Engine {
             let Ok(body) = serde_json::to_vec(&body) else {
                 continue;
             };
+            if self.defer_port_io {
+                self.pending_supersede_cancels
+                    .push(crate::engine::PendingSupersedeCancel {
+                        run_id: id.clone(),
+                        body,
+                        new_run: new_run.to_owned(),
+                        new_revision: new_revision.to_owned(),
+                    });
+                continue;
+            }
             if let Ok(response) = self.control(id, &body)
                 && response.status == 200
                 && let Some(run) = self.state.runs.get_mut(id)
@@ -109,6 +119,26 @@ impl crate::engine::Engine {
                 run.error_code = Some("superseded".into());
                 run.superseded_by = Some(new_run.to_owned());
                 run.superseded_revision = Some(new_revision.to_owned());
+            }
+        }
+    }
+
+    // r[impl kiln.storage.web_lock_free_io]
+    pub(crate) fn flush_supersede_cancels_lock_free(
+        engine: &std::sync::Mutex<Self>,
+        cancels: Vec<crate::engine::PendingSupersedeCancel>,
+    ) {
+        for cancel in cancels {
+            if let Ok(response) =
+                Self::control_run_lock_free(engine, &cancel.run_id, &cancel.body)
+                && response.status == 200
+                && let Ok(mut guard) = engine.lock()
+                && let Some(run) = guard.state.runs.get_mut(&cancel.run_id)
+            {
+                run.error_code = Some("superseded".into());
+                run.superseded_by = Some(cancel.new_run);
+                run.superseded_revision = Some(cancel.new_revision);
+                let _ = guard.persist();
             }
         }
     }

@@ -12,8 +12,10 @@ mod queryextra;
 mod tests;
 
 pub(crate) type Client = self::http::Client;
+#[cfg(test)]
 pub(crate) type EventFrame = self::http::EventFrame;
 pub(crate) type ForwardHeaders<'a> = self::http::ForwardHeaders<'a>;
+pub(crate) use self::http::{WatchFrame, WatchOpenError, WatchRead};
 #[cfg(test)]
 pub(crate) const JSON_CONTENT_TYPE: &str = self::http::JSON_CONTENT_TYPE;
 #[cfg(test)]

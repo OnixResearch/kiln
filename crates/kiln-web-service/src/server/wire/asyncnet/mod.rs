@@ -122,6 +122,38 @@ pub async fn serve_async_http(
     .await
 }
 
+/// Start serving `kiln-web-service` asynchronously over TLS 1.3 + HTTP/1.1 + HTTP/2
+/// on `address` using default `BlockingPoolConfig` and `WatchHubConfig` bounds.
+///
+/// # Errors
+/// Returns a diagnostic if binding `address` or starting the async TLS listener fails.
+// r[impl kiln.transport.web_async_cutover]
+// r[impl kiln.transport.async.hyper_shell]
+// r[impl kiln.transport.async.watch_fanout]
+pub(crate) async fn serve_async_https(
+    address: std::net::SocketAddr,
+    tls: std::sync::Arc<rustls::ServerConfig>,
+    context: std::sync::Arc<super::state::ServiceContext>,
+    limits: kiln_http_shell::async_server::AsyncHttpLimits,
+) -> Result<AsyncWeb, String> {
+    serve_async_inner(
+        address,
+        Some(tls),
+        context,
+        limits,
+        kiln_http_shell::blocking_pool::BlockingPoolConfig {
+            reader_permits: kiln_http_shell::blocking_pool::DEFAULT_READER_PERMITS,
+            writer_permits: kiln_http_shell::blocking_pool::MAX_WRITERS,
+            acquire_timeout: kiln_http_shell::blocking_pool::DEFAULT_ACQUIRE_TIMEOUT,
+        },
+        kiln_http_shell::watch_hub::WatchHubConfig {
+            max_subscribers: kiln_http_shell::watch_hub::MAX_CONCURRENT_WATCH_STREAMS,
+            broadcast_capacity: kiln_http_shell::watch_hub::WATCH_BROADCAST_CAPACITY,
+        },
+    )
+    .await
+}
+
 /// Start serving `kiln-web-service` asynchronously over HTTP/1.1 + HTTP/2 on
 /// `address` with explicit blocking-pool and watch-hub bounds.
 ///
@@ -131,6 +163,17 @@ pub async fn serve_async_http(
 // r[impl kiln.transport.async.watch_fanout]
 pub async fn serve_async_http_with_config(
     address: std::net::SocketAddr,
+    context: std::sync::Arc<super::state::ServiceContext>,
+    limits: kiln_http_shell::async_server::AsyncHttpLimits,
+    pool_config: kiln_http_shell::blocking_pool::BlockingPoolConfig,
+    watch_config: kiln_http_shell::watch_hub::WatchHubConfig,
+) -> Result<AsyncWeb, String> {
+    serve_async_inner(address, None, context, limits, pool_config, watch_config).await
+}
+
+async fn serve_async_inner(
+    address: std::net::SocketAddr,
+    tls: Option<std::sync::Arc<rustls::ServerConfig>>,
     context: std::sync::Arc<super::state::ServiceContext>,
     limits: kiln_http_shell::async_server::AsyncHttpLimits,
     pool_config: kiln_http_shell::blocking_pool::BlockingPoolConfig,
@@ -156,15 +199,18 @@ pub async fn serve_async_http_with_config(
         sse_tasks: std::sync::Arc::clone(&sse_tasks),
     };
 
-    let handle = kiln_http_shell::async_server::serve_async(
-        listener,
-        limits,
-        move |http_req: kiln_http_shell::HttpRequest, _peer: std::net::SocketAddr| {
-            let state = shared.clone();
-            async move { convert::dispatch_async_web_request(state, http_req).await }
-        },
-    )
-    .await
+    let handler = move |http_req: kiln_http_shell::HttpRequest, _peer: std::net::SocketAddr| {
+        let state = shared.clone();
+        async move { convert::dispatch_async_web_request(state, http_req).await }
+    };
+
+    let handle = match tls {
+        Some(tls_config) => {
+            kiln_http_shell::async_server::serve_async_tls(listener, tls_config, limits, handler)
+                .await
+        }
+        None => kiln_http_shell::async_server::serve_async(listener, limits, handler).await,
+    }
     .map_err(|error| format!("cannot start async web server on {bound}: {error}"))?;
 
     Ok(AsyncWeb {

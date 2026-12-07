@@ -81,6 +81,7 @@ pub(crate) fn run_engine_poll_loop(
     );
 }
 
+// r[impl kiln.storage.web_lock_free_io]
 fn poll_engine_once(context: &super::runtime::Context<'_>) -> Result<(), String> {
     let now = crate::engine::host_time_ms()?;
     let now = i64::try_from(now).map_err(|_| "engine poll clock overflow".to_owned())?;
@@ -88,18 +89,32 @@ fn poll_engine_once(context: &super::runtime::Context<'_>) -> Result<(), String>
         Ok(claims) => crate::engine::FleetClaimsSnapshot::Available(claims),
         Err(()) => crate::engine::FleetClaimsSnapshot::Unavailable,
     });
-    let notifications = {
+    if let Some(snapshot) = fleet_snapshot {
         let mut engine = context
             .engine
             .lock()
             .map_err(|_| "engine mutex poisoned".to_owned())?;
-        if let Some(snapshot) = fleet_snapshot {
-            engine.set_fleet_claims_snapshot(snapshot);
-        }
-        let notifications = engine.poll()?;
-        context.code_review.advance_queue(&mut *engine, now)?;
-        notifications
+        engine.set_fleet_claims_snapshot(snapshot);
+    }
+    let notifications = crate::engine::poll_engine_lock_free(context.engine)?;
+    let review_pending = {
+        let mut engine = context
+            .engine
+            .lock()
+            .map_err(|_| "engine mutex poisoned".to_owned())?;
+        engine.with_deferred_port_io(|engine| {
+            context.code_review.advance_queue(engine, now)?;
+            Ok::<_, String>(engine.take_pending_finishes())
+        })?
     };
+    if !review_pending.is_empty() {
+        crate::engine::Engine::dispatch_queued_lock_free(context.engine)?;
+        let mut engine = context
+            .engine
+            .lock()
+            .map_err(|_| "engine mutex poisoned".to_owned())?;
+        engine.complete_pending_finishes(review_pending)?;
+    }
     if let Some(hub) = context.events {
         hub.wake_watcher();
     }

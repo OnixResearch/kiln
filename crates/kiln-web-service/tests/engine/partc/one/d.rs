@@ -98,31 +98,27 @@ fn strip_historical_fields(
     profile: &kiln_web_service::profile::ServiceProfile,
     run: &serde_json::Value,
 ) -> crate::support::TestResult {
-    let (connection, mut state) = super::helpers::open_state_json(profile)?;
-    let record = state
-        .pointer_mut(&format!("/runs/{}", super::helpers::run_id(run)?))
-        .ok_or_else(|| "run record missing".to_owned())?
-        .as_object_mut()
-        .ok_or_else(|| "run record is not an object".to_owned())?;
-    for field in [
-        "created_at_ms",
-        "started_at_ms",
-        "completed_at_ms",
-        "parent_run_id",
-        "selected_nodes",
-        "node_timing",
-        "reports",
-        "event_recorded_at_ms",
-    ] {
-        record.remove(field);
-    }
-    let state_object = state
-        .as_object_mut()
-        .ok_or_else(|| "service state is not an object".to_owned())?;
-    for field in ["audit", "automation", "access_policy_identity"] {
-        state_object.remove(field);
-    }
-    super::helpers::write_state_json(&connection, &state)
+    let connection = super::helpers::open_state_db(profile)?;
+    let changed = connection
+        .execute(
+            "UPDATE runs SET created_at_ms=NULL, started_at_ms=NULL, completed_at_ms=NULL, \
+             parent_run_id=NULL, selected_nodes_json='[]', node_timing_json='{}', \
+             reports_json='[]', event_recorded_at_ms_json='[]' WHERE run_id=?1",
+            rusqlite::params![super::helpers::run_id(run)?],
+        )
+        .map_err(crate::support::err)?;
+    assert_eq!(changed, 1);
+    connection
+        .execute_batch(
+            "DELETE FROM audit_events;
+             DELETE FROM notifications WHERE kind='automation';
+             UPDATE service_meta SET access_policy_identity=NULL, automation_policy_identity=NULL,
+                 automation_next_registration=0, automation_settings_json='{}',
+                 automation_sources_json='{}', automation_requests_json='{}',
+                 automation_heads_json='{}' WHERE id=1;",
+        )
+        .map_err(crate::support::err)?;
+    Ok(())
 }
 
 #[test]

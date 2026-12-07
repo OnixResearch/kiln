@@ -203,6 +203,17 @@ impl crate::engine::Engine {
             id.to_owned(),
             crate::engine::model::RequestKind::Control,
         )?;
+        if self.defer_port_io {
+            self.pending_finishes
+                .push(crate::engine::PendingRequestFinish::UntrustedApprove {
+                    request_id: request.request_id,
+                    run_id: id.to_owned(),
+                });
+            let value =
+                serde_json::to_value(self.state.runs.get(id).ok_or("run missing")?.view())
+                    .map_err(|_| "run view encoding failed")?;
+            return crate::engine::api::json_response(200, value);
+        }
         self.dispatch_queued()?;
         let value = serde_json::to_value(self.state.runs.get(id).ok_or("run missing")?.view())
             .map_err(|_| "run view encoding failed")?;

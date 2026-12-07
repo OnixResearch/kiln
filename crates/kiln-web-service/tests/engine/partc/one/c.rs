@@ -39,13 +39,18 @@ fn tamper_selected_nodes(
     profile: &kiln_web_service::profile::ServiceProfile,
     retried: &serde_json::Value,
 ) -> crate::support::TestResult {
-    let (connection, mut state) = super::helpers::open_state_json(profile)?;
-    let pointer = format!("/runs/{}/selected_nodes", super::helpers::run_id(retried)?);
-    *state
-        .pointer_mut(&pointer)
-        .ok_or_else(|| "selected nodes missing".to_owned())? =
-        serde_json::json!(["build", "test", "publish"]);
-    super::helpers::write_state_json(&connection, &state)
+    let connection = super::helpers::open_state_db(profile)?;
+    let changed = connection
+        .execute(
+            "UPDATE runs SET selected_nodes_json=?1 WHERE run_id=?2",
+            rusqlite::params![
+                serde_json::json!(["build", "test", "publish"]).to_string(),
+                super::helpers::run_id(retried)?,
+            ],
+        )
+        .map_err(crate::support::err)?;
+    assert_eq!(changed, 1);
+    Ok(())
 }
 
 #[test]

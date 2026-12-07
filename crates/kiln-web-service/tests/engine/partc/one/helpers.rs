@@ -104,27 +104,9 @@ pub fn list_runs(
         .clone())
 }
 
-pub fn open_state_json(
+pub fn open_state_db(
     profile: &kiln_web_service::profile::ServiceProfile,
-) -> crate::support::TestResult<(rusqlite::Connection, serde_json::Value)> {
-    let connection = rusqlite::Connection::open(profile.state_directory.join("service.sqlite"))
-        .map_err(crate::support::err)?;
-    let bytes: Vec<u8> = connection
-        .query_row("SELECT state FROM service_state WHERE id=1", [], |row| {
-            row.get(0)
-        })
-        .map_err(crate::support::err)?;
-    let state: serde_json::Value = serde_json::from_slice(&bytes).map_err(crate::support::err)?;
-    Ok((connection, state))
-}
-
-pub fn write_state_json(
-    connection: &rusqlite::Connection,
-    state: &serde_json::Value,
-) -> crate::support::TestResult {
-    let encoded = serde_json::to_vec(state).map_err(crate::support::err)?;
-    connection
-        .execute("UPDATE service_state SET state=?1 WHERE id=1", [encoded])
-        .map_err(crate::support::err)?;
-    Ok(())
+) -> crate::support::TestResult<rusqlite::Connection> {
+    rusqlite::Connection::open(profile.state_directory.join("service.sqlite"))
+        .map_err(crate::support::err)
 }

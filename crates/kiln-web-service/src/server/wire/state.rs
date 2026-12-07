@@ -246,10 +246,6 @@ impl ServiceContext {
         std::sync::Arc::clone(&self.stop)
     }
 
-    pub(crate) const fn repository_catalog(&self) -> &crate::repository_catalog::CatalogService {
-        &self.repository_catalog
-    }
-
     pub(crate) fn as_context(&self) -> crate::server::boot::runtime::Context<'_> {
         crate::server::boot::runtime::Context {
             profile: &self.profile,

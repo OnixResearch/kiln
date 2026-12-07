@@ -121,40 +121,25 @@ fn snapshot_api_rejects_unauthorized_unsafe_and_mismatched_inputs() -> crate::su
     Ok(())
 }
 
-fn apply_tamper(
-    state: &mut serde_json::Value,
-    case: TamperCase,
-    snapshot_id: &str,
+fn read_snapshot_and_run_state(
+    database: &rusqlite::Connection,
     run_id: &str,
-) -> crate::support::TestResult {
-    match case {
-        TamperCase::Manifest => {
-            *state
-                .pointer_mut(&format!(
-                    "/snapshots/{snapshot_id}/manifest/files/0/body_base64"
-                ))
-                .ok_or_else(|| "retained snapshot file missing".to_owned())? =
-                serde_json::json!("Y29ycnVwdA==");
-        }
-        TamperCase::Base => {
-            *state
-                .pointer_mut(&format!(
-                    "/snapshots/{snapshot_id}/provenance/base_revision"
-                ))
-                .ok_or_else(|| "retained snapshot base missing".to_owned())? =
-                serde_json::json!("f".repeat(40));
-        }
-        TamperCase::Missing => {
-            crate::support::client::set(state, "snapshots", serde_json::json!({}))?;
-        }
-        TamperCase::Run => {
-            *state
-                .pointer_mut(&format!("/runs/{run_id}/dirty_snapshot/synthetic_revision"))
-                .ok_or_else(|| "retained dirty run missing".to_owned())? =
-                serde_json::json!("f".repeat(40));
-        }
-    }
-    Ok(())
+) -> crate::support::TestResult<(String, Option<String>)> {
+    let snapshots_json: String = database
+        .query_row(
+            "SELECT snapshots_json FROM service_meta WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(crate::support::err)?;
+    let dirty_snapshot_json: Option<String> = database
+        .query_row(
+            "SELECT dirty_snapshot_json FROM runs WHERE run_id=?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .map_err(crate::support::err)?;
+    Ok((snapshots_json, dirty_snapshot_json))
 }
 
 fn corrupt_stored_snapshot(
@@ -162,20 +147,62 @@ fn corrupt_stored_snapshot(
     case: TamperCase,
     snapshot_id: &str,
     run_id: &str,
-) -> crate::support::TestResult<Vec<u8>> {
-    let bytes: Vec<u8> = database
-        .query_row("SELECT state FROM service_state WHERE id=1", [], |row| {
-            row.get(0)
-        })
-        .map_err(crate::support::err)?;
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(crate::support::err)?;
-    apply_tamper(&mut state, case, snapshot_id, run_id)?;
-    let corrupted = serde_json::to_vec(&state).map_err(crate::support::err)?;
-    let _ = database
-        .execute("UPDATE service_state SET state=?1 WHERE id=1", [&corrupted])
-        .map_err(crate::support::err)?;
-    Ok(corrupted)
+) -> crate::support::TestResult<(String, Option<String>)> {
+    let (snapshots_raw, dirty_raw) = read_snapshot_and_run_state(database, run_id)?;
+    match case {
+        TamperCase::Manifest => {
+            let mut snapshots: serde_json::Value =
+                serde_json::from_str(&snapshots_raw).map_err(crate::support::err)?;
+            *snapshots
+                .pointer_mut(&format!("/{snapshot_id}/manifest/files/0/body_base64"))
+                .ok_or_else(|| "retained snapshot file missing".to_owned())? =
+                serde_json::json!("Y29ycnVwdA==");
+            let updated = serde_json::to_string(&snapshots).map_err(crate::support::err)?;
+            database
+                .execute(
+                    "UPDATE service_meta SET snapshots_json=?1 WHERE id=1",
+                    [&updated],
+                )
+                .map_err(crate::support::err)?;
+        }
+        TamperCase::Base => {
+            let mut snapshots: serde_json::Value =
+                serde_json::from_str(&snapshots_raw).map_err(crate::support::err)?;
+            *snapshots
+                .pointer_mut(&format!("/{snapshot_id}/provenance/base_revision"))
+                .ok_or_else(|| "retained snapshot base missing".to_owned())? =
+                serde_json::json!("f".repeat(40));
+            let updated = serde_json::to_string(&snapshots).map_err(crate::support::err)?;
+            database
+                .execute(
+                    "UPDATE service_meta SET snapshots_json=?1 WHERE id=1",
+                    [&updated],
+                )
+                .map_err(crate::support::err)?;
+        }
+        TamperCase::Missing => {
+            database
+                .execute("UPDATE service_meta SET snapshots_json='{}' WHERE id=1", [])
+                .map_err(crate::support::err)?;
+        }
+        TamperCase::Run => {
+            let dirty_text = dirty_raw.ok_or_else(|| "retained dirty run missing".to_owned())?;
+            let mut dirty: serde_json::Value =
+                serde_json::from_str(&dirty_text).map_err(crate::support::err)?;
+            *dirty
+                .pointer_mut("/synthetic_revision")
+                .ok_or_else(|| "retained dirty run synthetic_revision missing".to_owned())? =
+                serde_json::json!("f".repeat(40));
+            let updated = serde_json::to_string(&dirty).map_err(crate::support::err)?;
+            database
+                .execute(
+                    "UPDATE runs SET dirty_snapshot_json=?1 WHERE run_id=?2",
+                    rusqlite::params![updated, run_id],
+                )
+                .map_err(crate::support::err)?;
+        }
+    }
+    read_snapshot_and_run_state(database, run_id)
 }
 
 fn verify_tamper_case(case: TamperCase) -> crate::support::TestResult {
@@ -216,11 +243,7 @@ fn verify_tamper_case(case: TamperCase) -> crate::support::TestResult {
         "corrupt snapshot case {} must fail closed",
         case.label()
     );
-    let retained: Vec<u8> = database
-        .query_row("SELECT state FROM service_state WHERE id=1", [], |row| {
-            row.get(0)
-        })
-        .map_err(crate::support::err)?;
+    let retained = read_snapshot_and_run_state(&database, run_id)?;
     assert_eq!(
         retained, corrupted,
         "recovery must preserve unknown retained data"

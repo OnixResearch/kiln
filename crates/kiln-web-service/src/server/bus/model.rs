@@ -1,9 +1,5 @@
-pub(crate) const SSE_STREAM_LIFETIME_MS: u64 = 45 * 60 * 1_000;
-pub(crate) const SSE_DISCONNECT_POLL_INTERVAL: std::time::Duration =
-    std::time::Duration::from_millis(200);
 pub(crate) const SSE_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
-pub(crate) const SSE_KEEPALIVE_INTERVAL_MS: u64 = 15 * 1_000;
-pub(crate) const FLEET_HEARTBEAT_INTERVAL_MS: u64 = 4 * 1_000;
+#[cfg(test)]
 pub(crate) const MAX_SSE_SUBSCRIBER_QUEUE: usize = 64;
 pub(crate) const EVENT_HUB_SCHEMA: &str = "kiln.events.v1";
 pub(crate) const CHANNEL_CI: usize = 0;
@@ -15,6 +11,7 @@ pub(crate) const CHANNEL_ATTENTION: usize = 3;
 pub(crate) struct CachedFleetData {
     pub(crate) available: bool,
     pub(crate) version: Option<String>,
+    pub(crate) head_rv: Option<u64>,
     pub(crate) snapshot_bytes: Option<std::sync::Arc<Vec<u8>>>,
     pub(crate) claims_bytes: Option<std::sync::Arc<Vec<u8>>>,
     pub(crate) decisions_bytes: Option<std::sync::Arc<Vec<u8>>>,
@@ -76,12 +73,14 @@ impl BroadcastEvent {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct SubscriberQueue {
     pub(crate) events: std::collections::VecDeque<BroadcastEvent>,
     pub(crate) closed: bool,
 }
 
+#[cfg(test)]
 pub(crate) struct SubscriberHandle {
     pub(crate) id: u64,
     pub(crate) channels: [bool; 4],

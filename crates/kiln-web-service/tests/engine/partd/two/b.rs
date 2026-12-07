@@ -3,22 +3,30 @@ fn retained(
     pointer: &str,
     replacement: serde_json::Value,
 ) -> crate::support::TestResult {
+    let settings_pointer = pointer
+        .strip_prefix("/automation/settings")
+        .ok_or_else(|| format!("unexpected pointer {pointer}"))?;
     let connection = rusqlite::Connection::open(profile.state_directory.join("service.sqlite"))
         .map_err(crate::support::err)?;
-    let bytes: Vec<u8> = connection
-        .query_row("SELECT state FROM service_state WHERE id=1", [], |row| {
-            row.get(0)
-        })
+    let raw: String = connection
+        .query_row(
+            "SELECT automation_settings_json FROM service_meta WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
         .map_err(crate::support::err)?;
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(crate::support::err)?;
-    let slot = state
-        .pointer_mut(pointer)
+    let mut settings: serde_json::Value =
+        serde_json::from_str(&raw).map_err(crate::support::err)?;
+    let slot = settings
+        .pointer_mut(settings_pointer)
         .ok_or_else(|| "retained field missing".to_owned())?;
     *slot = replacement;
-    let encoded = serde_json::to_vec(&state).map_err(crate::support::err)?;
+    let encoded = serde_json::to_string(&settings).map_err(crate::support::err)?;
     let updated = connection
-        .execute("UPDATE service_state SET state=?1 WHERE id=1", [encoded])
+        .execute(
+            "UPDATE service_meta SET automation_settings_json=?1 WHERE id=1",
+            [encoded],
+        )
         .map_err(crate::support::err)?;
     assert_eq!(updated, 1);
     Ok(())

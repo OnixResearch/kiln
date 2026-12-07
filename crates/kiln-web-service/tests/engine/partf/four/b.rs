@@ -74,16 +74,18 @@ fn verify_tampered_telemetry_pointer(pointer: &str) -> crate::support::TestResul
     drop(engine);
     let database = rusqlite::Connection::open(profile.state_directory.join("service.sqlite"))
         .map_err(crate::support::err)?;
-    let bytes: Vec<u8> = database
-        .query_row("SELECT state FROM service_state WHERE id=1", [], |row| {
-            row.get(0)
-        })
-        .map_err(crate::support::err)?;
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(crate::support::err)?;
     let run_id = crate::support::client::str_field(&run, "id")?;
-    let record = state
-        .pointer_mut(&format!("/runs/{run_id}/step_telemetry/0"))
+    let raw: String = database
+        .query_row(
+            "SELECT step_telemetry_json FROM runs WHERE run_id=?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .map_err(crate::support::err)?;
+    let mut telemetry: serde_json::Value =
+        serde_json::from_str(&raw).map_err(crate::support::err)?;
+    let record = telemetry
+        .pointer_mut("/0")
         .ok_or_else(|| "stored record missing".to_owned())?;
     let slot = record
         .pointer_mut(pointer)
@@ -93,9 +95,12 @@ fn verify_tampered_telemetry_pointer(pointer: &str) -> crate::support::TestResul
     } else {
         serde_json::json!("foreign")
     };
-    let encoded = serde_json::to_vec(&state).map_err(crate::support::err)?;
+    let encoded = serde_json::to_string(&telemetry).map_err(crate::support::err)?;
     let _ = database
-        .execute("UPDATE service_state SET state=?1 WHERE id=1", [encoded])
+        .execute(
+            "UPDATE runs SET step_telemetry_json=?1 WHERE run_id=?2",
+            rusqlite::params![encoded, run_id],
+        )
         .map_err(crate::support::err)?;
     drop(database);
     assert!(

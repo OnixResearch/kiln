@@ -64,24 +64,13 @@ fn missing_reply_after_durable_start_returns_original_resource_without_redispatc
     drop(engine);
     let database = rusqlite::Connection::open(root.path().join("state/service.sqlite"))
         .map_err(crate::support::err)?;
-    let bytes: Vec<u8> = database
-        .query_row("SELECT state FROM service_state WHERE id=1", [], |row| {
-            row.get(0)
-        })
-        .map_err(crate::support::err)?;
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(crate::support::err)?;
-    let request = state
-        .pointer_mut("/requests/start")
-        .ok_or_else(|| "fixture start request missing".to_owned())?;
-    crate::support::client::set(request, "response", serde_json::Value::Null)?;
-    let updated = serde_json::to_vec(&state).map_err(crate::support::err)?;
-    database
+    let changed = database
         .execute(
-            "UPDATE service_state SET state=?1 WHERE id=1",
-            rusqlite::params![updated],
+            "UPDATE requests SET response_json=NULL WHERE request_id='start'",
+            [],
         )
         .map_err(crate::support::err)?;
+    assert_eq!(changed, 1);
     drop(database);
     let mut engine = crate::support::env::open(profile, backend.clone())?;
     let replay = crate::support::client::start(&mut engine, "start")?;
@@ -106,7 +95,7 @@ fn failed_durable_reservation_prevents_provider_effects_and_further_authority()
         .map_err(crate::support::err)?;
     database
         .execute_batch(
-            "CREATE TRIGGER reject_state BEFORE UPDATE ON service_state \
+            "CREATE TRIGGER reject_state BEFORE UPDATE ON service_meta \
              BEGIN SELECT RAISE(ABORT, 'isolated disk failure'); END;",
         )
         .map_err(crate::support::err)?;

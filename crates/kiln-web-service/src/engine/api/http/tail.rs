@@ -55,15 +55,19 @@ fn parse_log_query<'a>(
 }
 
 fn format_diagnostic_chunk(
-    parsed: &LogQuery<'_>,
+    node: &str,
+    stream_name: &str,
+    stream: kiln_core::workflow::WorkflowLogStream,
+    cursor: u64,
+    max: usize,
     request: &kiln_core::workflow::WorkflowLogReadRequest,
     chunk: &kiln_core::workflow::WorkflowLogChunk,
 ) -> Result<crate::engine::ApiResponse, String> {
-    if chunk.bytes.len() > parsed.max
+    if chunk.bytes.len() > max
         || chunk.reference.node_id != request.node_id
-        || chunk.reference.stream != parsed.stream
+        || chunk.reference.stream != stream
         || chunk.reference.bytes != chunk.bytes.len()
-        || chunk.reference.cursor < parsed.cursor
+        || chunk.reference.cursor < cursor
     {
         return crate::engine::api::error(503, "log_identity_conflict");
     }
@@ -76,8 +80,8 @@ fn format_diagnostic_chunk(
     crate::engine::api::json_response(
         200,
         serde_json::json!({
-            "node_id": parsed.node,
-            "stream": parsed.stream_name,
+            "node_id": node,
+            "stream": stream_name,
             "source": "native-provider",
             "cursor": chunk.reference.cursor,
             "next_cursor": next,
@@ -142,16 +146,16 @@ impl crate::engine::Engine {
         self.read_diagnostic_log(id, &parsed)
     }
 
-    fn read_diagnostic_log(
-        &mut self,
+    fn plan_diagnostic_log(
+        &self,
         id: &str,
         parsed: &LogQuery<'_>,
-    ) -> Result<crate::engine::ApiResponse, String> {
+    ) -> Result<Result<crate::engine::DiagnosticLogPlan, crate::engine::ApiResponse>, String> {
         let run = self.state.runs.get(id).ok_or("run missing")?;
         let Some(observation) = &run.observation else {
-            return crate::engine::api::error(409, "execution_unavailable");
+            return crate::engine::api::error(409, "execution_unavailable").map(Err);
         };
-        let project = run.project_id.clone();
+        let port = self.port_handle(&run.project_id)?;
         let request = kiln_core::workflow::WorkflowLogReadRequest {
             effect_id: run.plan.effect_id.clone(),
             execution: observation.execution.clone(),
@@ -161,24 +165,129 @@ impl crate::engine::Engine {
             cursor: parsed.cursor,
             max_bytes: parsed.max,
         };
-        if !self.known.contains(id) {
-            let port = self.ports.get_mut(&project).ok_or("project port missing")?;
-            match port.recover_dispatch(&run.plan) {
-                Ok(recovered) if recovered.execution == request.execution => {
-                    self.known.insert(id.to_string());
-                }
-                _ => return crate::engine::api::error(503, "log_recovery_unavailable"),
-            };
-        }
-        let chunk = match self
-            .ports
-            .get_mut(&project)
-            .ok_or("project port missing")?
-            .read_log(&request)
+        Ok(Ok(crate::engine::DiagnosticLogPlan {
+            run_id: id.to_owned(),
+            plan: run.plan.clone(),
+            request,
+            node: parsed.node.clone(),
+            stream_name: "diagnostic",
+            stream: parsed.stream,
+            cursor: parsed.cursor,
+            max: parsed.max,
+            is_known: self.known.contains(id),
+            port,
+        }))
+    }
+
+    // r[impl kiln.storage.web_lock_free_io]
+    pub(crate) fn plan_diagnostic_log_request(
+        &self,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        principal: &crate::access::Principal,
+    ) -> Result<Option<crate::engine::DiagnosticLogPlan>, String> {
+        if self.storage_failed
+            || method != "GET"
+            || !body.is_empty()
+            || principal.role == crate::engine::Role::Worker
+            || principal.id.is_empty()
+            || principal.id.len() > 256
+            || principal.label.is_empty()
+            || principal.label.len() > 256
         {
-            Ok(v) => v,
-            Err(_) => return crate::engine::api::error(503, "log_unavailable"),
+            return Ok(None);
+        }
+        let Ok((path, params)) = crate::engine::api::query(target) else {
+            return Ok(None);
         };
-        format_diagnostic_chunk(parsed, &request, &chunk)
+        let Some(rest) = path.strip_prefix("/api/runs/") else {
+            return Ok(None);
+        };
+        let Some((id, "logs")) = rest.split_once('/') else {
+            return Ok(None);
+        };
+        if !crate::profile::identifier(id) || id == "." || id == ".." {
+            return Ok(None);
+        }
+        let Some(run) = self.state.runs.get(id) else {
+            return Ok(None);
+        };
+        let Ok(parsed) = parse_log_query(&params, self.profile.bounds.max_log_read_bytes)? else {
+            return Ok(None);
+        };
+        if parsed.raw_search.is_some()
+            || parsed.stream != kiln_core::workflow::WorkflowLogStream::Diagnostic
+        {
+            return Ok(None);
+        }
+        if !run.plan.nodes.iter().any(|n| n.id.as_str() == parsed.node)
+            || parsed.max > run.plan.bounds.max_log_read_bytes
+        {
+            return Ok(None);
+        }
+        match self.plan_diagnostic_log(id, &parsed)? {
+            Ok(plan) => Ok(Some(plan)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    // r[impl kiln.storage.web_lock_free_io]
+    pub(crate) fn execute_diagnostic_log(
+        plan: &crate::engine::DiagnosticLogPlan,
+    ) -> Result<(bool, crate::engine::ApiResponse), String> {
+        let mut port = plan
+            .port
+            .lock()
+            .map_err(|_| "project port mutex poisoned".to_owned())?;
+        let mut recovered_known = false;
+        if !plan.is_known {
+            match port.recover_dispatch(&plan.plan) {
+                Ok(recovered) if recovered.execution == plan.request.execution => {
+                    recovered_known = true;
+                }
+                _ => {
+                    return crate::engine::api::error(503, "log_recovery_unavailable")
+                        .map(|resp| (false, resp));
+                }
+            }
+        }
+        let chunk = match port.read_log(&plan.request) {
+            Ok(v) => v,
+            Err(_) => {
+                return crate::engine::api::error(503, "log_unavailable")
+                    .map(|resp| (recovered_known, resp));
+            }
+        };
+        let response = format_diagnostic_chunk(
+            &plan.node,
+            plan.stream_name,
+            plan.stream,
+            plan.cursor,
+            plan.max,
+            &plan.request,
+            &chunk,
+        )?;
+        Ok((recovered_known, response))
+    }
+
+    pub(crate) fn commit_diagnostic_log_known(&mut self, run_id: String) {
+        self.known.insert(run_id);
+    }
+
+    fn read_diagnostic_log(
+        &mut self,
+        id: &str,
+        parsed: &LogQuery<'_>,
+    ) -> Result<crate::engine::ApiResponse, String> {
+        let plan = match self.plan_diagnostic_log(id, parsed)? {
+            Ok(plan) => plan,
+            Err(response) => return Ok(response),
+        };
+        let (recovered_known, response) = Self::execute_diagnostic_log(&plan)?;
+        if recovered_known {
+            self.commit_diagnostic_log_known(id.to_owned());
+        }
+        Ok(response)
     }
 }

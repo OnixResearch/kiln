@@ -62,6 +62,21 @@ fn is_active_artifact_binding(run: &crate::engine::model::RunRecord, upload: &Up
 }
 
 impl crate::engine::Engine {
+    // r[impl kiln.storage.web_lock_free_io]
+    pub(crate) fn plan_upload_artifact_refresh(
+        &self,
+        id: &str,
+        body: &[u8],
+    ) -> Result<Option<crate::engine::model::life::poll::RefreshPlan>, String> {
+        if !self.state.runs.contains_key(id) {
+            return Ok(None);
+        }
+        if decode_upload(body, self.profile.bounds.max_artifact_bytes).is_err() {
+            return Ok(None);
+        }
+        self.plan_refresh(id)
+    }
+
     // r[impl kiln.web.artifacts]
     pub(crate) fn upload(
         &mut self,
@@ -73,7 +88,7 @@ impl crate::engine::Engine {
             Ok(parsed) => parsed,
             Err(code) => return crate::engine::api::error(400, code),
         };
-        self.refresh(id)?;
+        self.refresh_or_commit_pre_refresh(id)?;
         let run = self.state.runs.get(id).ok_or("run missing")?;
         if !is_active_artifact_binding(run, &upload) {
             return crate::engine::api::error(409, "artifact_stale_identity");

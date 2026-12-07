@@ -52,6 +52,16 @@ impl crate::engine::Engine {
             .transpose()?
             .map(zeroize::Zeroizing::new);
         let (store, state, lock) = crate::engine::model::store::Store::open(&profile)?;
+        // r[impl kiln.storage.web_lock_free_io]
+        let ports = ports
+            .into_iter()
+            .map(|(project_id, port)| {
+                (
+                    project_id,
+                    std::sync::Arc::new(std::sync::Mutex::new(port)),
+                )
+            })
+            .collect();
         let mut engine = Self {
             profile,
             store,
@@ -69,6 +79,13 @@ impl crate::engine::Engine {
             pending_untrusted: None,
             feeds_token,
             fleet_claims: crate::engine::FleetClaimsSnapshot::Unconfigured,
+            defer_port_io: false,
+            pre_refresh_outcome: None,
+            pending_control: None,
+            pending_finishes: Vec::new(),
+            pending_supersede_cancels: Vec::new(),
+            in_flight_dispatches: std::collections::BTreeSet::new(),
+            in_flight_controls: std::collections::BTreeSet::new(),
             _lock: lock,
         };
         engine.recover_stale_summary_notifications()?;

@@ -74,14 +74,35 @@ fn route_signed_trigger(
         event: event.to_owned(),
         signature: signature.to_owned(),
     };
-    match context.engine.lock() {
-        Ok(mut engine) => engine
-            .automation_trigger(id, &headers, &request.body)
-            .unwrap_or_else(|_| {
-                crate::server::wire::framing::error_response(503, "service_unavailable")
-            }),
-        Err(_) => crate::server::wire::framing::error_response(503, "service_unavailable"),
+    // r[impl kiln.storage.web_lock_free_io]
+    let (response, pending_finishes, pending_supersede) = match context.engine.lock() {
+        Ok(mut engine) => engine.with_deferred_port_io(|engine| {
+            let response = engine
+                .automation_trigger(id, &headers, &request.body)
+                .unwrap_or_else(|_| {
+                    crate::server::wire::framing::error_response(503, "service_unavailable")
+                });
+            let finishes = engine.take_pending_finishes();
+            let supersede = engine.take_pending_supersede_cancels();
+            (response, finishes, supersede)
+        }),
+        Err(_) => {
+            return crate::server::wire::framing::error_response(503, "service_unavailable");
+        }
+    };
+    if !pending_finishes.is_empty()
+        && crate::engine::Engine::dispatch_queued_lock_free(context.engine).is_ok()
+        && let Ok(mut engine) = context.engine.lock()
+    {
+        let _ = engine.complete_pending_finishes(pending_finishes);
     }
+    if !pending_supersede.is_empty() {
+        crate::engine::Engine::flush_supersede_cancels_lock_free(
+            context.engine,
+            pending_supersede,
+        );
+    }
+    response
 }
 
 fn route_api(

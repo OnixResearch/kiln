@@ -230,11 +230,14 @@ impl Response {
             status: self.status,
             body: self.body.clone(),
             raw_json: None,
+            raw_body: None,
             html: self.html.clone(),
             text: self.text.clone(),
             sse: self.sse.clone(),
             location: self.location.clone(),
             etag: self.etag.clone(),
+            extra_headers: (!self.extra_headers.is_empty())
+                .then(|| Box::new(self.extra_headers.clone())),
         }
     }
 }

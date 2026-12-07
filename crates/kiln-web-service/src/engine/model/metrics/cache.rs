@@ -45,6 +45,44 @@ impl crate::engine::Engine {
         Ok(())
     }
 
+    // r[impl kiln.storage.web_lock_free_io]
+    pub(crate) fn plan_cache_request_refresh(
+        &self,
+        role: crate::engine::Role,
+        actor: &str,
+        id: &str,
+        operation: &str,
+        body: &[u8],
+    ) -> Result<Option<crate::engine::model::life::poll::RefreshPlan>, String> {
+        if role != crate::engine::Role::Worker || actor.is_empty() {
+            return Ok(None);
+        }
+        if self.untrusted_cache_denied(id).is_some() {
+            return Ok(None);
+        }
+        let Some(store) = self.cache_store.as_ref() else {
+            return Ok(None);
+        };
+        if !matches!(operation, "restore" | "publish")
+            || body.len() > store.profile.maximum_wire_bytes()
+        {
+            return Ok(None);
+        }
+        let Ok(request) = serde_json::from_slice::<Request>(body) else {
+            return Ok(None);
+        };
+        if !store.profile.admits_key(&request.key) {
+            return Ok(None);
+        }
+        let Some(run) = self.state.runs.get(id) else {
+            return Ok(None);
+        };
+        if !is_active(run, &request) {
+            return Ok(None);
+        }
+        self.plan_refresh(id)
+    }
+
     pub(crate) fn cache_request(
         &mut self,
         role: crate::engine::Role,
@@ -79,7 +117,7 @@ impl crate::engine::Engine {
         if !is_active(run, &request) {
             return crate::engine::api::error(409, "cache_stale_identity");
         }
-        self.refresh(id)?;
+        self.refresh_or_commit_pre_refresh(id)?;
         if self
             .state
             .runs

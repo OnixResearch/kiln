@@ -13,8 +13,22 @@ struct ControlPayload {
     superseded_revision: Option<String>,
 }
 
+fn execute_dispatch(
+    plan: &crate::engine::DispatchPlan,
+) -> Result<kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation>, String> {
+    let mut port = plan
+        .port
+        .lock()
+        .map_err(|_| "project port mutex poisoned".to_owned())?;
+    Ok(port.dispatch(&plan.plan))
+}
+
 impl crate::engine::Engine {
-    pub(crate) fn dispatch_queued(&mut self) -> Result<(), String> {
+    // r[impl kiln.storage.web_lock_free_io]
+    pub(crate) fn reserve_next_queued_dispatch(
+        &mut self,
+        attempted: &mut std::collections::BTreeSet<String>,
+    ) -> Result<Option<crate::engine::DispatchPlan>, String> {
         let mut busy: std::collections::BTreeSet<_> = self
             .state
             .runs
@@ -24,6 +38,11 @@ impl crate::engine::Engine {
             })
             .map(|r| r.project_id.clone())
             .collect();
+        busy.extend(attempted.iter().cloned());
+        let max_projects = self.profile.projects.len();
+        if busy.len() >= max_projects {
+            return Ok(None);
+        }
         let mut queued: Vec<_> = self
             .state
             .runs
@@ -32,10 +51,9 @@ impl crate::engine::Engine {
             .map(|r| (r.ordinal, r.id.clone(), r.project_id.clone()))
             .collect();
         queued.sort();
-        let max_projects = self.profile.projects.len();
         for (_, id, project) in queued {
-            if busy.len() >= max_projects {
-                break;
+            if busy.contains(&project) {
+                continue;
             }
             // r[impl kiln.untrusted.execution]
             if !self.untrusted_dispatchable(self.state.runs.get(&id).ok_or("queued run missing")?) {
@@ -46,20 +64,65 @@ impl crate::engine::Engine {
             {
                 continue;
             }
-            if !busy.insert(project.clone()) {
-                continue;
-            }
+            let port = self.port_handle(&project)?;
             let run = self.state.runs.get_mut(&id).ok_or("queued run missing")?;
             run.phase = "dispatch_reserved".into();
             let plan = run.plan.clone();
             // Reserve durably before the sole dispatch call. Restart recovers, never dispatches this phase.
             self.persist()?;
-            let result = self
-                .ports
-                .get_mut(&project)
-                .ok_or("project port missing")?
-                .dispatch(&plan);
-            self.accept(&id, result)?;
+            self.in_flight_dispatches.insert(id.clone());
+            attempted.insert(project);
+            return Ok(Some(crate::engine::DispatchPlan {
+                run_id: id,
+                plan,
+                port,
+            }));
+        }
+        Ok(None)
+    }
+
+    // r[impl kiln.storage.web_lock_free_io]
+    pub(crate) fn commit_dispatch(
+        &mut self,
+        plan: &crate::engine::DispatchPlan,
+        result: Result<
+            kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation>,
+            String,
+        >,
+    ) -> Result<(), String> {
+        self.in_flight_dispatches.remove(&plan.run_id);
+        let result = result?;
+        self.accept(&plan.run_id, result)
+    }
+
+    // r[impl kiln.storage.web_lock_free_io]
+    pub(crate) fn dispatch_queued_lock_free(
+        engine: &std::sync::Mutex<Self>,
+    ) -> Result<(), String> {
+        let mut attempted = std::collections::BTreeSet::new();
+        loop {
+            let plan = {
+                let mut guard = engine
+                    .lock()
+                    .map_err(|_| "engine mutex poisoned".to_owned())?;
+                guard.reserve_next_queued_dispatch(&mut attempted)?
+            };
+            let Some(plan) = plan else {
+                return Ok(());
+            };
+            let result = execute_dispatch(&plan);
+            let mut guard = engine
+                .lock()
+                .map_err(|_| "engine mutex poisoned".to_owned())?;
+            guard.commit_dispatch(&plan, result)?;
+        }
+    }
+
+    pub(crate) fn dispatch_queued(&mut self) -> Result<(), String> {
+        let mut attempted = std::collections::BTreeSet::new();
+        while let Some(plan) = self.reserve_next_queued_dispatch(&mut attempted)? {
+            let result = execute_dispatch(&plan);
+            self.commit_dispatch(&plan, result)?;
         }
         Ok(())
     }

@@ -44,6 +44,28 @@ impl crate::engine::Engine {
         self.apply_control_action(fanout_id, action, &req.request_id, fingerprint)
     }
 
+    pub(in crate::engine) fn encode_fanout_control_response(
+        &self,
+        fanout_id: &str,
+        action: &'static str,
+        request_id: &str,
+    ) -> Result<serde_json::Value, String> {
+        let updated = self
+            .state
+            .fanouts
+            .get(fanout_id)
+            .ok_or_else(|| "fanout missing after control".to_owned())?;
+        let response = crate::fanouts::FanoutControlResponse {
+            schema: crate::fanouts::FANOUT_CONTROL_RESULT_SCHEMA,
+            request_id: request_id.to_owned(),
+            replayed: false,
+            action,
+            fanout_id: fanout_id.to_owned(),
+            fanout: crate::fanouts::fanout_view(updated),
+        };
+        serde_json::to_value(response).map_err(|_| "fanout control encoding failed".to_owned())
+    }
+
     fn apply_control_action(
         &mut self,
         fanout_id: &str,
@@ -76,25 +98,23 @@ impl crate::engine::Engine {
         )?;
         if action == "continue" {
             self.advance_fanouts()?;
+            if self.defer_port_io {
+                self.sync_fanouts()?;
+                self.pending_finishes.push(
+                    crate::engine::PendingRequestFinish::FanoutContinue {
+                        request_id: request_id.to_owned(),
+                        fanout_id: fanout_id.to_owned(),
+                    },
+                );
+                let encoded =
+                    self.encode_fanout_control_response(fanout_id, action, request_id)?;
+                return crate::engine::api::json_response(200, encoded);
+            }
             self.dispatch_queued()?;
         }
         self.sync_fanouts()?;
 
-        let updated = self
-            .state
-            .fanouts
-            .get(fanout_id)
-            .ok_or_else(|| "fanout missing after control".to_owned())?;
-        let response = crate::fanouts::FanoutControlResponse {
-            schema: crate::fanouts::FANOUT_CONTROL_RESULT_SCHEMA,
-            request_id: request_id.to_owned(),
-            replayed: false,
-            action,
-            fanout_id: fanout_id.to_owned(),
-            fanout: crate::fanouts::fanout_view(updated),
-        };
-        let encoded = serde_json::to_value(response)
-            .map_err(|_| "fanout control encoding failed".to_owned())?;
+        let encoded = self.encode_fanout_control_response(fanout_id, action, request_id)?;
         self.finish_request(request_id, 200, encoded)
     }
 

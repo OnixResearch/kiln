@@ -103,6 +103,34 @@ impl crate::engine::Engine {
         self.persist_and_finish_dispatch(fanout_id, fanout, &req.request_id, fingerprint)
     }
 
+    pub(in crate::engine) fn encode_fanout_dispatch_response(
+        &self,
+        fanout_id: &str,
+        request_id: &str,
+    ) -> Result<(u16, serde_json::Value), String> {
+        let stored = self
+            .state
+            .fanouts
+            .get(fanout_id)
+            .ok_or_else(|| "fanout missing after admission".to_owned())?;
+        let view = crate::fanouts::fanout_view(stored);
+        let status = if view.counts.pending > 0 || view.counts.active > 0 {
+            202
+        } else {
+            201
+        };
+        let response = crate::fanouts::FanoutDispatchResponse {
+            schema: crate::fanouts::FANOUT_DISPATCH_RESULT_SCHEMA,
+            request_id: request_id.to_owned(),
+            replayed: false,
+            fanout_id: fanout_id.to_owned(),
+            fanout: view,
+        };
+        let encoded = serde_json::to_value(response)
+            .map_err(|_| "fanout dispatch encoding failed".to_owned())?;
+        Ok((status, encoded))
+    }
+
     fn persist_and_finish_dispatch(
         &mut self,
         fanout_id: String,
@@ -118,29 +146,20 @@ impl crate::engine::Engine {
             crate::engine::model::RequestKind::FanoutDispatch,
         )?;
         self.advance_fanouts()?;
+        if self.defer_port_io {
+            self.sync_fanouts()?;
+            self.pending_finishes
+                .push(crate::engine::PendingRequestFinish::FanoutDispatch {
+                    request_id: request_id.to_owned(),
+                    fanout_id: fanout_id.clone(),
+                });
+            let (status, encoded) = self.encode_fanout_dispatch_response(&fanout_id, request_id)?;
+            return crate::engine::api::json_response(status, encoded);
+        }
         self.dispatch_queued()?;
         self.sync_fanouts()?;
 
-        let stored = self
-            .state
-            .fanouts
-            .get(&fanout_id)
-            .ok_or_else(|| "fanout missing after admission".to_owned())?;
-        let view = crate::fanouts::fanout_view(stored);
-        let status = if view.counts.pending > 0 || view.counts.active > 0 {
-            202
-        } else {
-            201
-        };
-        let response = crate::fanouts::FanoutDispatchResponse {
-            schema: crate::fanouts::FANOUT_DISPATCH_RESULT_SCHEMA,
-            request_id: request_id.to_owned(),
-            replayed: false,
-            fanout_id,
-            fanout: view,
-        };
-        let encoded = serde_json::to_value(response)
-            .map_err(|_| "fanout dispatch encoding failed".to_owned())?;
+        let (status, encoded) = self.encode_fanout_dispatch_response(&fanout_id, request_id)?;
         self.finish_request(request_id, status, encoded)
     }
 }

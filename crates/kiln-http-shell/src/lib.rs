@@ -76,18 +76,22 @@ pub struct HttpRequest {
     pub keep_alive: bool,
 }
 
-/// One HTTP response payload (JSON, raw pre-serialized JSON, HTML, Prometheus/plain text, or SSE).
+/// One HTTP response payload (JSON, raw pre-serialized JSON, arbitrary raw bytes, HTML, Prometheus/plain text, or SSE).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HttpResponse {
     pub status: u16,
     pub body: Value,
     /// Pre-serialized raw JSON bytes (`application/json`), avoiding `Value` round-tripping.
     pub raw_json: Option<Box<Vec<u8>>>,
+    /// Arbitrary raw payload bytes paired with an explicit `Content-Type` header.
+    pub raw_body: Option<Box<(String, Vec<u8>)>>,
     pub html: Option<String>,
     pub text: Option<String>,
     pub sse: Option<String>,
     pub location: Option<String>,
     pub etag: Option<String>,
+    /// Additional response headers `(name, value)` forwarded verbatim.
+    pub extra_headers: Option<Box<Vec<(String, String)>>>,
 }
 
 impl HttpResponse {
@@ -97,11 +101,13 @@ impl HttpResponse {
             status,
             body,
             raw_json: None,
+            raw_body: None,
             html: None,
             text: None,
             sse: None,
             location: None,
             etag: None,
+            extra_headers: None,
         }
     }
 
@@ -111,11 +117,29 @@ impl HttpResponse {
             status,
             body: Value::Null,
             raw_json: Some(Box::new(bytes)),
+            raw_body: None,
             html: None,
             text: None,
             sse: None,
             location: None,
             etag: None,
+            extra_headers: None,
+        }
+    }
+
+    #[must_use]
+    pub fn raw_body(status: u16, content_type: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self {
+            status,
+            body: Value::Null,
+            raw_json: None,
+            raw_body: Some(Box::new((content_type.into(), bytes))),
+            html: None,
+            text: None,
+            sse: None,
+            location: None,
+            etag: None,
+            extra_headers: None,
         }
     }
 
@@ -125,11 +149,13 @@ impl HttpResponse {
             status: 304,
             body: Value::Null,
             raw_json: None,
+            raw_body: None,
             html: None,
             text: None,
             sse: None,
             location: None,
             etag: Some(etag),
+            extra_headers: None,
         }
     }
 
@@ -140,16 +166,41 @@ impl HttpResponse {
     }
 
     #[must_use]
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers
+            .get_or_insert_with(|| Box::new(Vec::new()))
+            .push((name.into(), value.into()));
+        self
+    }
+
+    #[must_use]
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        if !headers.is_empty() {
+            self.extra_headers
+                .get_or_insert_with(|| Box::new(Vec::new()))
+                .extend(headers);
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn extra_headers(&self) -> &[(String, String)] {
+        self.extra_headers.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    #[must_use]
     pub const fn html(status: u16, document: String) -> Self {
         Self {
             status,
             body: Value::Null,
             raw_json: None,
+            raw_body: None,
             html: Some(document),
             text: None,
             sse: None,
             location: None,
             etag: None,
+            extra_headers: None,
         }
     }
 
@@ -159,11 +210,13 @@ impl HttpResponse {
             status: 303,
             body: Value::Null,
             raw_json: None,
+            raw_body: None,
             html: Some(document),
             text: None,
             sse: None,
             location: Some(location),
             etag: None,
+            extra_headers: None,
         }
     }
 
@@ -173,11 +226,13 @@ impl HttpResponse {
             status,
             body: Value::Null,
             raw_json: None,
+            raw_body: None,
             html: None,
             text: Some(body),
             sse: None,
             location: None,
             etag: None,
+            extra_headers: None,
         }
     }
 
@@ -187,11 +242,13 @@ impl HttpResponse {
             status: 200,
             body: Value::Null,
             raw_json: None,
+            raw_body: None,
             html: None,
             text: None,
             sse: Some(body),
             location: None,
             etag: None,
+            extra_headers: None,
         }
     }
 
@@ -435,37 +492,88 @@ pub fn write_response(
         }
         None => String::new(),
     };
+    let extra_headers = response.extra_headers();
+    let has_custom_cache = extra_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("cache-control"));
+    let has_custom_nosniff = extra_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("x-content-type-options"));
+    let has_custom_csp = extra_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"));
+    let mut extra_block = String::new();
+    for (name, value) in extra_headers {
+        if name.is_empty()
+            || name.bytes().any(|byte| !byte.is_ascii_graphic() || byte == b':')
+            || value.bytes().any(|byte| byte.is_ascii_control())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "response extra header contains illegal characters",
+            ));
+        }
+        extra_block.push_str(name);
+        extra_block.push_str(": ");
+        extra_block.push_str(value);
+        extra_block.push_str("\r\n");
+    }
+    let default_nosniff = if has_custom_nosniff {
+        ""
+    } else {
+        "X-Content-Type-Options: nosniff\r\n"
+    };
+    let default_cache = if has_custom_cache {
+        ""
+    } else {
+        "Cache-Control: no-store\r\n"
+    };
     let connection = if keep_alive { "keep-alive" } else { "close" };
     if response.status == 304 {
         write!(
             writer,
-            "HTTP/1.1 304 Not Modified\r\n{etag_header}X-Content-Type-Options: nosniff\r\nConnection: {connection}\r\nCache-Control: no-store\r\n\r\n"
+            "HTTP/1.1 304 Not Modified\r\n{etag_header}{default_nosniff}Connection: {connection}\r\n{default_cache}{extra_block}\r\n"
         )?;
         return writer.flush();
     }
     let (content_type, body, policy) = match (
+        &response.raw_body,
         &response.html,
         &response.text,
         &response.sse,
         &response.raw_json,
     ) {
-        (Some(document), _, _, _) => (
+        (Some(raw_body), _, _, _, _) => {
+            let (ct, bytes) = &**raw_body;
+            if ct.bytes().any(|byte| byte.is_ascii_control()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "response Content-Type header contains control characters",
+                ));
+            }
+            (ct.as_str(), bytes.clone(), "")
+        }
+        (None, Some(document), _, _, _) => (
             "text/html; charset=utf-8",
             document.as_bytes().to_vec(),
-            "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'\r\n",
+            if has_custom_csp {
+                ""
+            } else {
+                "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'\r\n"
+            },
         ),
-        (None, Some(text), _, _) => (
+        (None, None, Some(text), _, _) => (
             "text/plain; version=0.0.4; charset=utf-8",
             text.as_bytes().to_vec(),
             "",
         ),
-        (None, None, Some(sse), _) => (
+        (None, None, None, Some(sse), _) => (
             "text/event-stream; charset=utf-8",
             sse.as_bytes().to_vec(),
             "",
         ),
-        (None, None, None, Some(raw)) => ("application/json", (**raw).clone(), ""),
-        (None, None, None, None) => (
+        (None, None, None, None, Some(raw)) => ("application/json", (**raw).clone(), ""),
+        (None, None, None, None, None) => (
             "application/json",
             serde_json::to_vec(&response.body).unwrap_or_else(|_| b"{}".to_vec()),
             "",
@@ -488,7 +596,7 @@ pub fn write_response(
     };
     write!(
         writer,
-        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\n{location_header}{etag_header}{policy}X-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: {connection}\r\nCache-Control: no-store\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\n{location_header}{etag_header}{policy}{default_nosniff}Content-Length: {}\r\nConnection: {connection}\r\n{default_cache}{extra_block}\r\n",
         response.status,
         reason_phrase(response.status),
         body.len()

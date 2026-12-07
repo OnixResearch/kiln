@@ -127,8 +127,32 @@ fn check_cursor_and_retention(
 }
 
 impl crate::engine::Engine {
+    // r[impl kiln.storage.web_lock_free_io]
+    pub(crate) fn plan_upload_log_refresh(
+        &self,
+        id: &str,
+        body: &[u8],
+    ) -> Result<Option<crate::engine::model::life::poll::RefreshPlan>, String> {
+        let Ok(upload) = serde_json::from_slice::<Upload>(body) else {
+            return Ok(None);
+        };
+        if !matches!(upload.stream.as_str(), "stdout" | "stderr")
+            || !crate::engine::model::store::hex_identity(&upload.blake3)
+        {
+            return Ok(None);
+        }
+        let Some(run) = self.state.runs.get(id) else {
+            return Ok(None);
+        };
+        if !is_active_binding(run, &upload) {
+            return Ok(None);
+        }
+        self.plan_refresh(id)
+    }
+
     // r[impl kiln.web.worker]
     // r[impl kiln.storage.web_batched_log_ingest]
+    // r[impl kiln.storage.web_lock_free_io]
     pub(crate) fn upload_log(
         &mut self,
         id: &str,
@@ -148,7 +172,7 @@ impl crate::engine::Engine {
         if !is_active_binding(run, &upload) {
             return crate::engine::api::error(409, "log_stale_identity");
         }
-        self.refresh(id)?;
+        self.refresh_or_commit_pre_refresh(id)?;
         let run = self.state.runs.get(id).ok_or("run missing")?;
         if !is_active_binding(run, &upload) {
             return crate::engine::api::error(409, "log_stale_identity");

@@ -41,6 +41,7 @@ pub(super) fn check_read_only_files(
     Ok((path, max_state_bytes))
 }
 
+// r[impl kiln.storage.web_relational_tables]
 pub(super) fn read_state_snapshot(
     connection: &rusqlite::Connection,
     profile: &crate::profile::ServiceProfile,
@@ -52,6 +53,31 @@ pub(super) fn read_state_snapshot(
     if !matches!(version, 1 | 2) {
         return Err("service database schema version unsupported".into());
     }
+    let profile_id = crate::engine::identity(profile)?;
+    let mut state = if super::db::table_exists(connection, "service_meta")? {
+        let max_bytes = usize::try_from(max_state_bytes)
+            .map_err(|_| "durable state exceeds its configured bound")?;
+        super::db::load_relational_state(connection, profile_id.as_str(), max_bytes)?
+    } else {
+        read_legacy_service_state(connection, profile_id.as_str(), max_state_bytes)?
+    };
+    super::audit::bounds::validate(&state, &profile.bounds)?;
+    if state
+        .enrolled
+        .iter()
+        .any(|id| !profile.projects.iter().any(|project| &project.id == id))
+    {
+        return Err("stored enrollment is not allowlisted".into());
+    }
+    super::audit::runs::validate_restored(profile, &mut state)?;
+    Ok(state)
+}
+
+fn read_legacy_service_state(
+    connection: &rusqlite::Connection,
+    profile_id: &str,
+    max_state_bytes: u64,
+) -> Result<crate::engine::model::DurableState, String> {
     let state_length: i64 = connection
         .query_row(
             "SELECT length(state) FROM service_state WHERE id=1",
@@ -73,21 +99,12 @@ pub(super) fn read_state_snapshot(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(|_| "durable state unavailable")?;
-    if binding != crate::engine::identity(profile)?.as_str() || bytes.len() != expected_len {
+    if binding != profile_id || bytes.len() != expected_len {
         return Err("durable profile binding or state size conflict".into());
     }
     let mut state: crate::engine::model::DurableState =
         serde_json::from_slice(&bytes).map_err(|_| "durable state is malformed")?;
-    let rehydrated = super::db::rehydrate_relational_media(connection, &mut state)?;
+    let rehydrated = super::db::rehydrate_legacy_media(connection, &mut state)?;
     state.version = state.version.saturating_add(rehydrated);
-    super::audit::bounds::validate(&state, &profile.bounds)?;
-    if state
-        .enrolled
-        .iter()
-        .any(|id| !profile.projects.iter().any(|project| &project.id == id))
-    {
-        return Err("stored enrollment is not allowlisted".into());
-    }
-    super::audit::runs::validate_restored(profile, &mut state)?;
     Ok(state)
 }

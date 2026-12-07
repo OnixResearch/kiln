@@ -120,7 +120,7 @@ fn tamper_log_metadata(
     let run_id = crate::support::client::str_field(run, "id")?;
     let changed = database
         .execute(
-            "UPDATE run_log_chunks SET truncated=1 WHERE run_id=?1 AND seq=0",
+            "UPDATE run_logs SET truncated=1 WHERE run_id=?1 AND seq=0",
             rusqlite::params![run_id],
         )
         .map_err(crate::support::err)?;

@@ -2,29 +2,16 @@ fn strip_legacy_timestamps(
     profile: &kiln_web_service::profile::ServiceProfile,
     completed_id: &str,
 ) -> crate::support::TestResult {
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&super::helpers::stored_state(profile)?)
-            .map_err(crate::support::err)?;
-    let record = state
-        .get_mut("runs")
-        .and_then(|runs| runs.get_mut(completed_id))
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(|| "run record missing".to_owned())?;
-    for name in [
-        "created_at_ms",
-        "started_at_ms",
-        "completed_at_ms",
-        "event_recorded_at_ms",
-        "node_timing",
-    ] {
-        let _ = record.remove(name);
-    }
     let connection = rusqlite::Connection::open(profile.state_directory.join("service.sqlite"))
         .map_err(crate::support::err)?;
-    let encoded = serde_json::to_vec(&state).map_err(crate::support::err)?;
-    let _ = connection
-        .execute("UPDATE service_state SET state=?1 WHERE id=1", [encoded])
+    let changed = connection
+        .execute(
+            "UPDATE runs SET created_at_ms=NULL, started_at_ms=NULL, completed_at_ms=NULL, \
+             event_recorded_at_ms_json='[]', node_timing_json='{}' WHERE run_id=?1",
+            [completed_id],
+        )
         .map_err(crate::support::err)?;
+    assert_eq!(changed, 1);
     Ok(())
 }
 

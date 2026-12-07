@@ -193,6 +193,18 @@ impl crate::engine::Engine {
         self.state.runs.insert(id.clone(), record);
         self.supersede_untrusted(&id)?;
         self.reserve_request(request_id.to_owned(), fingerprint, id.clone(), request_kind)?;
+        if self.defer_port_io {
+            self.pending_finishes
+                .push(crate::engine::PendingRequestFinish::RunEnqueue {
+                    request_id: request_id.to_owned(),
+                    run_id: id.clone(),
+                    request_kind,
+                });
+            let run = self.state.runs.get(&id).ok_or("run missing")?;
+            let status = if run.waiting() { 202 } else { 201 };
+            let body = build_response(run)?;
+            return crate::engine::api::json_response(status, body);
+        }
         self.dispatch_queued()?;
         let run = self.state.runs.get(&id).ok_or("run missing")?;
         let status = if run.waiting() { 202 } else { 201 };

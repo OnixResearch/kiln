@@ -141,81 +141,101 @@ impl super::Dispatcher {
         &mut self,
         window: Option<&[kiln_adapter_swarm::Article]>,
     ) -> Result<(), String> {
-        let Some(swarm) = self.service.swarm.clone() else {
-            return Ok(());
-        };
-        let coordinator = self.service.config.machine.clone();
-        if let Some(articles) = window {
-            self.learn_swarm_message_ids(&swarm, articles, &coordinator)?;
-        }
-        for effect in self
-            .store
-            .fleet_pending_mirror(&coordinator)?
-            .into_iter()
-            .take(super::super::helpers::constants::MAX_MIRROR_POSTS_PER_TICK)
-        {
-            let (identity, is_release) = match &effect {
-                kiln_fleet_core::ClaimEffect::PostClaim { identity, .. } => {
-                    (identity.clone(), false)
-                }
-                kiln_fleet_core::ClaimEffect::PostRelease { identity, .. } => {
-                    (identity.clone(), true)
-                }
-                kiln_fleet_core::ClaimEffect::CarveNotice { .. }
-                | kiln_fleet_core::ClaimEffect::WaiterPing { .. } => continue,
-            };
-            let receipt = swarm.post(&effect);
-            crate::log::info(
-                "mirror.post",
-                serde_json::json!({ "claim": identity, "release": is_release, "outcome": receipt.outcome.as_str() }),
-            );
-            if let Some(status) = crate::swarm::mirror_status(receipt) {
-                self.store.fleet_claim(
-                    kiln_fleet_core::ClaimCommand::MirrorObserved {
-                        identity,
-                        release: is_release,
-                        status,
-                    },
-                    (self.service.clock)(),
-                    &coordinator,
-                    &[],
-                )?;
-            }
-        }
+        let _mutated = run_mirror_swarm_claims(&self.service, &mut self.store, window)?;
         Ok(())
     }
+}
 
-    fn learn_swarm_message_ids(
-        &mut self,
-        swarm: &crate::swarm::SwarmLink,
-        articles: &[kiln_adapter_swarm::Article],
-        coordinator: &str,
-    ) -> Result<(), String> {
-        let state = self.store.fleet_state()?;
-        for (identity, release, message_id) in
-            crate::swarm::learned_message_ids(&state.claims, articles, swarm.own_address())
-        {
-            let observed = self.store.fleet_claim(
+/// Mirror pending claims to `swarm-news` and learn posted message IDs using
+/// the caller's dedicated SQLite store connection, notifying `WatchHub` when
+/// any mirror state mutation commits.
+// r[impl kiln.fleet.mirror]
+pub(super) fn run_mirror_swarm_claims(
+    service: &crate::api::Service,
+    store: &mut kiln_implementer::Implementer,
+    window: Option<&[kiln_adapter_swarm::Article]>,
+) -> Result<bool, String> {
+    let Some(swarm) = service.swarm.clone() else {
+        return Ok(false);
+    };
+    let coordinator = service.config.machine.clone();
+    let mut mutated = false;
+    if let Some(articles) = window {
+        mutated |= learn_swarm_message_ids(service, store, &swarm, articles, &coordinator)?;
+    }
+    for effect in store
+        .fleet_pending_mirror(&coordinator)?
+        .into_iter()
+        .take(super::super::helpers::constants::MAX_MIRROR_POSTS_PER_TICK)
+    {
+        let (identity, is_release) = match &effect {
+            kiln_fleet_core::ClaimEffect::PostClaim { identity, .. } => (identity.clone(), false),
+            kiln_fleet_core::ClaimEffect::PostRelease { identity, .. } => (identity.clone(), true),
+            kiln_fleet_core::ClaimEffect::CarveNotice { .. }
+            | kiln_fleet_core::ClaimEffect::WaiterPing { .. } => continue,
+        };
+        let receipt = swarm.post(&effect);
+        crate::log::info(
+            "mirror.post",
+            serde_json::json!({ "claim": identity, "release": is_release, "outcome": receipt.outcome.as_str() }),
+        );
+        if let Some(status) = crate::swarm::mirror_status(receipt) {
+            store.fleet_claim(
                 kiln_fleet_core::ClaimCommand::MirrorObserved {
-                    identity: identity.clone(),
-                    release,
-                    status: kiln_fleet_core::MirrorStatus::Posted {
-                        message_id: Some(message_id.clone()),
-                    },
+                    identity,
+                    release: is_release,
+                    status,
                 },
-                (self.service.clock)(),
-                coordinator,
+                (service.clock)(),
+                &coordinator,
                 &[],
-            );
-            if let Err(error) = observed {
+            )?;
+            mutated = true;
+        }
+    }
+    if mutated {
+        service.notify_watch();
+    }
+    Ok(mutated)
+}
+
+fn learn_swarm_message_ids(
+    service: &crate::api::Service,
+    store: &mut kiln_implementer::Implementer,
+    swarm: &crate::swarm::SwarmLink,
+    articles: &[kiln_adapter_swarm::Article],
+    coordinator: &str,
+) -> Result<bool, String> {
+    let state = store.fleet_state()?;
+    let mut mutated = false;
+    for (identity, release, message_id) in
+        crate::swarm::learned_message_ids(&state.claims, articles, swarm.own_address())
+    {
+        let observed = store.fleet_claim(
+            kiln_fleet_core::ClaimCommand::MirrorObserved {
+                identity: identity.clone(),
+                release,
+                status: kiln_fleet_core::MirrorStatus::Posted {
+                    message_id: Some(message_id.clone()),
+                },
+            },
+            (service.clock)(),
+            coordinator,
+            &[],
+        );
+        match observed {
+            Ok(_) => {
+                mutated = true;
+            }
+            Err(error) => {
                 crate::log::warn(
                     "mirror.learn_failed",
                     serde_json::json!({ "claim": identity, "error": error }),
                 );
             }
         }
-        Ok(())
     }
+    Ok(mutated)
 }
 
 fn remove_machines(

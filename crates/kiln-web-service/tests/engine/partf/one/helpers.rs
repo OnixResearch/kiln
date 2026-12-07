@@ -95,11 +95,36 @@ pub fn stored_state(
 ) -> crate::support::TestResult<Vec<u8>> {
     let connection = rusqlite::Connection::open(profile.state_directory.join("service.sqlite"))
         .map_err(crate::support::err)?;
-    connection
-        .query_row("SELECT state FROM service_state WHERE id=1", [], |row| {
-            row.get(0)
-        })
-        .map_err(crate::support::err)
+    let mut snapshot = Vec::new();
+    let meta: String = connection
+        .query_row(
+            "SELECT profile || '|' || version || '|' || COALESCE(access_policy_identity, '') || '|' || \
+             COALESCE(automation_policy_identity, '') || '|' || automation_next_registration || '|' || \
+             automation_settings_json || '|' || automation_sources_json || '|' || \
+             automation_requests_json || '|' || automation_heads_json || '|' || snapshots_json \
+             FROM service_meta WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(crate::support::err)?;
+    snapshot.extend_from_slice(meta.as_bytes());
+    for sql in [
+        "SELECT project_id FROM enrolled_projects ORDER BY project_id",
+        "SELECT run_id || ':' || phase || ':' || events_json || ':' || COALESCE(observation_json, '') FROM runs ORDER BY run_id",
+        "SELECT run_id || ':' || chunk_id FROM run_logs ORDER BY run_id, seq",
+        "SELECT run_id || ':' || artifact_id FROM artifacts ORDER BY run_id, seq",
+        "SELECT request_id || ':' || status FROM requests ORDER BY request_id",
+    ] {
+        snapshot.push(b'\n');
+        let mut stmt = connection.prepare(sql).map_err(crate::support::err)?;
+        let mut rows = stmt.query([]).map_err(crate::support::err)?;
+        while let Some(row) = rows.next().map_err(crate::support::err)? {
+            let line: String = row.get(0).map_err(crate::support::err)?;
+            snapshot.extend_from_slice(line.as_bytes());
+            snapshot.push(b';');
+        }
+    }
+    Ok(snapshot)
 }
 
 pub fn install_reject_trigger(
@@ -109,7 +134,7 @@ pub fn install_reject_trigger(
     let connection = rusqlite::Connection::open(profile.state_directory.join("service.sqlite"))
         .map_err(crate::support::err)?;
     let statement = format!(
-        "CREATE TRIGGER reject_state BEFORE UPDATE ON service_state BEGIN SELECT RAISE(ABORT, '{reason}'); END;"
+        "CREATE TRIGGER reject_state BEFORE UPDATE ON service_meta BEGIN SELECT RAISE(ABORT, '{reason}'); END;"
     );
     connection
         .execute_batch(&statement)

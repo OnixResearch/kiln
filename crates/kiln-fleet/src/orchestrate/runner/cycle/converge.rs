@@ -9,48 +9,69 @@ impl super::Dispatcher {
         now_ms: u64,
         foreign_claims: &[kiln_fleet_core::ForeignClaim],
     ) {
-        let state = match self.store.fleet_state() {
-            Ok(state) => state,
-            Err(error) => {
-                log_reconcile_failure(now_ms, &error);
-                return;
-            }
-        };
-        let head_rv = match self.store.fleet_head_rv() {
-            Ok(rv) => rv,
-            Err(error) => {
-                log_reconcile_failure(now_ms, &error);
-                return;
-            }
-        };
-        let inputs = collect_host_inputs(&self.service.config.machines(), &state, now_ms);
-        let drift_plan = kiln_fleet_core::reconciler::plan_drift_reconcile(
-            &inputs,
-            &state.disruption_budgets,
-            self.reconciler.rollout_policy(),
-            now_ms,
-        );
-        let finalizer_plan = kiln_fleet_core::reconciler::plan_finalizer_reconcile(
-            &state.finalizers,
-            self.reconciler.finalizer_attempt_counts(),
-            self.reconciler.finalizer_policy(),
-            now_ms,
-        );
-        let exec_report = self.reconciler.execute_plans(
+        run_autonomous_reconcile_step(
+            &self.service,
             &mut self.store,
-            crate::reconcile_exec::ReconcilePlanBatch {
-                expected_rv: head_rv,
-                drift_plan: &drift_plan,
-                finalizer_plan: &finalizer_plan,
-                foreign_claims,
-                now_ms,
-            },
+            &mut self.reconciler,
+            now_ms,
+            foreign_claims,
         );
-        if exec_report.performed_mutation() {
-            self.service.notify_watch();
-        }
-        log_reconcile_report(now_ms, &drift_plan, &finalizer_plan, &exec_report);
     }
+}
+
+/// Execute one bounded autonomous drift and finalizer reconciliation step using
+/// the caller's dedicated SQLite store connection and [`crate::reconcile_exec::ReconcileExecutor`].
+///
+/// Publishes committed `fleet_watch_log` delta frames onto the shared `WatchHub`
+/// via [`crate::api::Service::notify_watch`] whenever any mutation commits.
+pub(super) fn run_autonomous_reconcile_step(
+    service: &crate::api::Service,
+    store: &mut kiln_implementer::Implementer,
+    reconciler: &mut crate::reconcile_exec::ReconcileExecutor,
+    now_ms: u64,
+    foreign_claims: &[kiln_fleet_core::ForeignClaim],
+) {
+    let state = match store.fleet_state() {
+        Ok(state) => state,
+        Err(error) => {
+            log_reconcile_failure(now_ms, &error);
+            return;
+        }
+    };
+    let head_rv = match store.fleet_head_rv() {
+        Ok(rv) => rv,
+        Err(error) => {
+            log_reconcile_failure(now_ms, &error);
+            return;
+        }
+    };
+    let inputs = collect_host_inputs(&service.config.machines(), &state, now_ms);
+    let drift_plan = kiln_fleet_core::reconciler::plan_drift_reconcile(
+        &inputs,
+        &state.disruption_budgets,
+        reconciler.rollout_policy(),
+        now_ms,
+    );
+    let finalizer_plan = kiln_fleet_core::reconciler::plan_finalizer_reconcile(
+        &state.finalizers,
+        reconciler.finalizer_attempt_counts(),
+        reconciler.finalizer_policy(),
+        now_ms,
+    );
+    let exec_report = reconciler.execute_plans(
+        store,
+        crate::reconcile_exec::ReconcilePlanBatch {
+            expected_rv: head_rv,
+            drift_plan: &drift_plan,
+            finalizer_plan: &finalizer_plan,
+            foreign_claims,
+            now_ms,
+        },
+    );
+    if exec_report.performed_mutation() {
+        service.notify_watch();
+    }
+    log_reconcile_report(now_ms, &drift_plan, &finalizer_plan, &exec_report);
 }
 
 fn log_reconcile_failure(now_ms: u64, error: &str) {

@@ -48,55 +48,91 @@ pub(crate) fn shell_request_to_internal(
     })
 }
 
+const DEFAULT_WEB_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+
+pub(crate) fn web_security_headers(include_default_csp: bool) -> Vec<(String, String)> {
+    let mut headers = Vec::with_capacity(if include_default_csp { 5 } else { 4 });
+    headers.push(("x-content-type-options".to_owned(), "nosniff".to_owned()));
+    headers.push(("referrer-policy".to_owned(), "no-referrer".to_owned()));
+    headers.push(("x-frame-options".to_owned(), "DENY".to_owned()));
+    headers.push((
+        "strict-transport-security".to_owned(),
+        "max-age=31536000".to_owned(),
+    ));
+    if include_default_csp {
+        headers.push((
+            "content-security-policy".to_owned(),
+            DEFAULT_WEB_CSP.to_owned(),
+        ));
+    }
+    headers
+}
+
 pub(crate) fn api_response_to_shell(
     response: crate::engine::ApiResponse,
 ) -> kiln_http_shell::HttpResponse {
-    let location = response
+    let mut location = None;
+    let mut etag = None;
+    let has_custom_csp = response
         .headers
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("location"))
-        .map(|(_, value)| value.clone());
-    let etag = response
-        .headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
-        .map(|(_, value)| value.clone());
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"));
+    let mut extra_headers = web_security_headers(!has_custom_csp);
+    for (name, value) in response.headers {
+        if value.contains(['\r', '\n']) {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("location") {
+            location = Some(value);
+        } else if name.eq_ignore_ascii_case("etag") {
+            etag = Some(value);
+        } else {
+            extra_headers.push((name.to_owned(), value));
+        }
+    }
+    if let Some(name) = response.download_name {
+        let safe: String = name
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        extra_headers.push((
+            "content-disposition".to_owned(),
+            format!("attachment; filename=\"{safe}\""),
+        ));
+    }
     if response.status == 304 {
         return kiln_http_shell::HttpResponse {
             status: 304,
             body: serde_json::Value::Null,
             raw_json: None,
+            raw_body: None,
             html: None,
             text: None,
             sse: None,
             location,
             etag,
+            extra_headers: (!extra_headers.is_empty()).then(|| Box::new(extra_headers)),
         };
     }
-    if response.content_type.starts_with("application/json") {
-        let mut shell = kiln_http_shell::HttpResponse::raw_json(response.status, response.body);
-        shell.location = location;
-        shell.etag = etag;
-        return shell;
-    }
-    let body_text = String::from_utf8_lossy(&response.body).into_owned();
-    let (html, sse, text) = if response.content_type.starts_with("text/html") {
-        (Some(body_text), None, None)
-    } else if response.content_type.starts_with("text/event-stream") {
-        (None, Some(body_text), None)
+    let mut shell = if response.content_type.starts_with("application/json") {
+        kiln_http_shell::HttpResponse::raw_json(response.status, response.body)
     } else {
-        (None, None, Some(body_text))
+        kiln_http_shell::HttpResponse::raw_body(
+            response.status,
+            response.content_type,
+            response.body,
+        )
     };
-    kiln_http_shell::HttpResponse {
-        status: response.status,
-        body: serde_json::Value::Null,
-        raw_json: None,
-        html,
-        text,
-        sse,
-        location,
-        etag,
-    }
+    shell.location = location;
+    shell.etag = etag;
+    shell = shell.with_headers(extra_headers);
+    shell
 }
 
 pub(super) async fn dispatch_async_web_request(
@@ -387,5 +423,67 @@ mod tests {
         assert_eq!(shell.raw_json.as_deref().map(Vec::as_slice), Some(raw.as_slice()));
         assert_eq!(shell.body, serde_json::Value::Null);
         assert_eq!(shell.etag.as_deref(), Some("\"rv-7\""));
+    }
+
+    #[test]
+    fn api_response_to_shell_preserves_binary_svg_atom_headers_and_security_headers() {
+        let binary_payload = vec![0x00, 0xff, 0xfe, 0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let bin_shell = super::api_response_to_shell(crate::engine::ApiResponse {
+            status: 200,
+            content_type: "application/octet-stream",
+            body: binary_payload.clone(),
+            download_name: Some("dir/../artifact 1.bin".to_owned()),
+            headers: vec![("Cache-Control", "private, max-age=60".to_owned())],
+        });
+        assert_eq!(bin_shell.status, 200);
+        let Some(raw_body) = bin_shell.raw_body.as_deref() else {
+            assert!(bin_shell.raw_body.is_some(), "expected raw_body");
+            return;
+        };
+        assert_eq!(raw_body.0, "application/octet-stream");
+        assert_eq!(raw_body.1, binary_payload);
+        let headers = bin_shell.extra_headers();
+        assert!(headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-disposition")
+            && v == "attachment; filename=\"dir_.._artifact_1.bin\""));
+        assert!(headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("cache-control")
+            && v == "private, max-age=60"));
+        assert!(headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("strict-transport-security")
+            && v == "max-age=31536000"));
+        assert!(headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("x-frame-options")
+            && v == "DENY"));
+        assert!(headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("referrer-policy")
+            && v == "no-referrer"));
+        assert!(headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-security-policy")));
+
+        // SVG and Atom/RSS/OPML preserve exact Content-Type without text/plain clobbering.
+        let svg_shell = super::api_response_to_shell(crate::engine::ApiResponse {
+            status: 200,
+            content_type: "image/svg+xml; charset=utf-8",
+            body: b"<svg/>".to_vec(),
+            download_name: None,
+            headers: vec![("Content-Security-Policy", "default-src 'none'".to_owned())],
+        });
+        assert_eq!(
+            svg_shell.raw_body.as_deref().map(|(ct, _)| ct.as_str()),
+            Some("image/svg+xml; charset=utf-8")
+        );
+        let csp_count = svg_shell
+            .extra_headers()
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+            .count();
+        assert_eq!(csp_count, 1, "custom CSP must replace default CSP without duplication");
+
+        let atom_shell = super::api_response_to_shell(crate::engine::ApiResponse {
+            status: 200,
+            content_type: "application/atom+xml; charset=utf-8",
+            body: b"<feed/>".to_vec(),
+            download_name: None,
+            headers: Vec::new(),
+        });
+        assert_eq!(
+            atom_shell.raw_body.as_deref().map(|(ct, _)| ct.as_str()),
+            Some("application/atom+xml; charset=utf-8")
+        );
     }
 }

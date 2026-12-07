@@ -145,6 +145,94 @@ impl crate::engine::Engine {
         crate::engine::api::json_response(200, bound)
     }
 
+    // r[impl kiln.storage.web_lock_free_io]
+    pub(crate) fn plan_pre_refresh_for_route(
+        &self,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        principal: &crate::access::Principal,
+    ) -> Result<Option<crate::engine::model::life::poll::RefreshPlan>, String> {
+        if self.storage_failed
+            || method != "POST"
+            || body.len() > self.profile.bounds.max_request_bytes
+            || principal.role == crate::engine::Role::Viewer
+            || principal.id.is_empty()
+            || principal.id.len() > 256
+            || principal.label.is_empty()
+            || principal.label.len() > 256
+        {
+            return Ok(None);
+        }
+        let Ok((path, params)) = crate::engine::api::query(target) else {
+            return Ok(None);
+        };
+        if !params.is_empty() {
+            return Ok(None);
+        }
+        let Some(rest) = path.strip_prefix("/api/runs/") else {
+            return Ok(None);
+        };
+        let mut parts = rest.split('/');
+        let Some(id) = parts.next() else {
+            return Ok(None);
+        };
+        let resource = parts.next();
+        let sub = parts.next();
+        if parts.next().is_some()
+            || !crate::profile::identifier(id)
+            || id == "."
+            || id == ".."
+            || !self.state.runs.contains_key(id)
+        {
+            return Ok(None);
+        }
+        match (principal.role, resource, sub) {
+            (crate::engine::Role::Worker, Some("logs"), None) => {
+                self.plan_upload_log_refresh(id, body)
+            }
+            (crate::engine::Role::Worker, Some("artifacts"), None) => {
+                self.plan_upload_artifact_refresh(id, body)
+            }
+            (
+                crate::engine::Role::Worker,
+                Some("cache"),
+                Some(operation @ ("restore" | "publish")),
+            ) => self.plan_cache_request_refresh(
+                principal.role,
+                &principal.id,
+                id,
+                operation,
+                body,
+            ),
+            (crate::engine::Role::Operator, Some("reconcile"), None) => {
+                self.plan_reconcile_refresh(id, body)
+            }
+            (crate::engine::Role::Operator, Some("control"), None) => {
+                self.plan_control_refresh(id, body)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn plan_reconcile_refresh(
+        &self,
+        id: &str,
+        body: &[u8],
+    ) -> Result<Option<crate::engine::model::life::poll::RefreshPlan>, String> {
+        if !body.is_empty() {
+            let Ok(req) = serde_json::from_slice::<super::wire::ReconcileRequest>(body) else {
+                return Ok(None);
+            };
+            if let Some(request_id) = req.request_id.as_deref()
+                && !crate::profile::identifier(request_id)
+            {
+                return Ok(None);
+            }
+        }
+        self.plan_refresh(id)
+    }
+
     // r[impl kiln.web.run_supersession_and_reconcile]
     pub(crate) fn reconcile_run(
         &mut self,
@@ -166,7 +254,7 @@ impl crate::engine::Engine {
         let was_waiting = run.waiting();
         let was_engine_owned = run.is_engine_owned_execution();
         let was_terminal = run.outcome().is_terminal();
-        self.refresh(id)?;
+        self.refresh_or_commit_pre_refresh(id)?;
         let view = self.state.runs.get(id).ok_or("run missing")?.view();
         let outcome = view.outcome;
         let phase = view.phase.clone();

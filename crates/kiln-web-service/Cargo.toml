@@ -83,8 +83,14 @@ path = "src/bin/implementation-fixture.rs"
 required-features = ["implementation-fixtures"]
 
 [dev-dependencies]
+bytes = "1.12.1"
+http = "1.5.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.12.0", default-features = false, features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "http1", "http2"] }
 kiln-adapter-basalt = { workspace = true, features = ["test-support"] }
 parking_lot = "0.12.5"
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true

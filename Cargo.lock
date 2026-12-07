@@ -4193,8 +4193,10 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rustls",
  "serde_json",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -4464,11 +4466,16 @@ dependencies = [
  "blake3",
  "bounded-exec",
  "bounded-exec-core",
+ "bytes",
  "ed25519-dalek 2.2.0",
  "fs2",
  "getrandom 0.3.4",
  "git2",
  "hmac 0.12.1",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jiff",
  "kiln-adapter-animus",
  "kiln-adapter-basalt",
@@ -4516,6 +4523,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "zeroize",
 ]
 

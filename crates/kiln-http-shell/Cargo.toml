@@ -13,7 +13,9 @@ async-server = [
   "dep:http-body-util",
   "dep:hyper",
   "dep:hyper-util",
+  "dep:rustls",
   "dep:tokio",
+  "dep:tokio-rustls",
 ]
 
 [dependencies]
@@ -23,7 +25,9 @@ http = { version = "1.5.0", optional = true }
 http-body-util = { version = "0.1.5", optional = true }
 hyper = { version = "1.12.0", default-features = false, features = ["http1", "http2", "server"], optional = true }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "http1", "http2", "server", "server-auto", "server-graceful"], optional = true }
+rustls = { workspace = true, optional = true }
 tokio = { version = "1.53.3", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"], optional = true }
+tokio-rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
 hyper = { version = "1.12.0", default-features = false, features = ["client", "http1", "http2"] }

@@ -29,9 +29,10 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
 
 use crate::{
     DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_HEADERS, HttpError, HttpLimits,
@@ -166,6 +167,18 @@ impl SseStreamSender {
         self.send_raw(Bytes::from(frame)).await
     }
 
+    /// Send a Server-Sent Event comment line (`: <comment>\n\n`), e.g. keepalive or unavailable.
+    ///
+    /// # Errors
+    /// Returns [`SseSendError::Closed`] if the client disconnected.
+    pub async fn send_comment(&self, comment: &str) -> Result<(), SseSendError> {
+        let mut frame = String::with_capacity(comment.len().saturating_add(4));
+        frame.push_str(": ");
+        frame.push_str(comment);
+        frame.push_str("\n\n");
+        self.send_raw(Bytes::from(frame)).await
+    }
+
     /// Whether the underlying HTTP response stream has already closed.
     #[must_use]
     pub fn is_closed(&self) -> bool {
@@ -177,6 +190,7 @@ impl SseStreamSender {
 #[derive(Debug)]
 pub struct SseStreamHandle {
     rx: mpsc::Receiver<Bytes>,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl SseStreamHandle {
@@ -184,7 +198,20 @@ impl SseStreamHandle {
     #[must_use]
     pub fn channel(capacity: usize) -> (SseStreamSender, Self) {
         let (tx, rx) = mpsc::channel(capacity.max(1));
-        (SseStreamSender { tx }, Self { rx })
+        (
+            SseStreamSender { tx },
+            Self {
+                rx,
+                extra_headers: Vec::new(),
+            },
+        )
+    }
+
+    /// Attach additional response headers forwarded verbatim on the SSE HTTP response.
+    #[must_use]
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.extra_headers.extend(headers);
+        self
     }
 }
 
@@ -307,6 +334,42 @@ where
     Fut: Future<Output = R> + Send + 'static,
     R: Into<AsyncHttpResponse> + Send + 'static,
 {
+    serve_async_inner(listener, None, limits, handler).await
+}
+
+/// Start serving HTTPS (TLS 1.3 + HTTP/1.1 + HTTP/2 via ALPN) connections
+/// asynchronously on `listener`.
+///
+/// The TLS handshake is bounded by `limits.header_read_timeout` and cancelled
+/// cleanly on shutdown.
+///
+/// # Errors
+/// Returns an I/O error if querying `listener.local_addr()` fails.
+pub async fn serve_async_tls<H, Fut, R>(
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    limits: AsyncHttpLimits,
+    handler: H,
+) -> std::io::Result<AsyncServerHandle>
+where
+    H: Fn(HttpRequest, SocketAddr) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = R> + Send + 'static,
+    R: Into<AsyncHttpResponse> + Send + 'static,
+{
+    serve_async_inner(listener, Some(TlsAcceptor::from(tls)), limits, handler).await
+}
+
+async fn serve_async_inner<H, Fut, R>(
+    listener: TcpListener,
+    tls_acceptor: Option<TlsAcceptor>,
+    limits: AsyncHttpLimits,
+    handler: H,
+) -> std::io::Result<AsyncServerHandle>
+where
+    H: Fn(HttpRequest, SocketAddr) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = R> + Send + 'static,
+    R: Into<AsyncHttpResponse> + Send + 'static,
+{
     let local_addr = listener.local_addr()?;
     let handler = Arc::new(handler);
     let max_connections = limits.max_connections.max(1);
@@ -348,7 +411,9 @@ where
             let permit = match Arc::clone(&conn_permits).try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => {
-                    if let Ok(reject_permit) = Arc::clone(&reject_permits).try_acquire_owned() {
+                    if tls_acceptor.is_none()
+                        && let Ok(reject_permit) = Arc::clone(&reject_permits).try_acquire_owned()
+                    {
                         tokio::spawn(async move {
                             let _reject_permit = reject_permit;
                             let busy = HttpResponse::error(
@@ -366,13 +431,39 @@ where
 
             let watcher = graceful.watcher();
             let handler = Arc::clone(&handler);
-            let conn_shutdown = shutdown_rx.clone();
+            let mut conn_shutdown = shutdown_rx.clone();
             let conn_guard = ConnectionGuard::new(permit, Arc::clone(&active_for_loop));
+            let tls_acceptor = tls_acceptor.clone();
 
             tokio::spawn(async move {
                 let _guard = conn_guard;
-                serve_one_connection(stream, peer_addr, limits, handler, watcher, conn_shutdown)
+                if let Some(acceptor) = tls_acceptor {
+                    let handshake = tokio::select! {
+                        biased;
+                        _ = conn_shutdown.wait_for(|shutting_down| *shutting_down) => {
+                            return;
+                        }
+                        timed = tokio::time::timeout(
+                            limits.header_read_timeout,
+                            acceptor.accept(stream),
+                        ) => timed,
+                    };
+                    let Ok(Ok(tls_stream)) = handshake else {
+                        return;
+                    };
+                    serve_one_connection(
+                        tls_stream,
+                        peer_addr,
+                        limits,
+                        handler,
+                        watcher,
+                        conn_shutdown,
+                    )
                     .await;
+                } else {
+                    serve_one_connection(stream, peer_addr, limits, handler, watcher, conn_shutdown)
+                        .await;
+                }
             });
         }
 
@@ -422,8 +513,8 @@ enum PreflightOutcome {
     Shutdown,
 }
 
-async fn preflight_connection(
-    stream: &mut TcpStream,
+async fn preflight_connection<S: AsyncRead + Unpin>(
+    stream: &mut S,
     limits: AsyncHttpLimits,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> PreflightOutcome {
@@ -479,14 +570,15 @@ async fn preflight_connection(
     }
 }
 
-async fn serve_one_connection<H, Fut, R>(
-    mut stream: TcpStream,
+async fn serve_one_connection<S, H, Fut, R>(
+    mut stream: S,
     peer_addr: SocketAddr,
     limits: AsyncHttpLimits,
     handler: Arc<H>,
     watcher: hyper_util::server::graceful::Watcher,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: Fn(HttpRequest, SocketAddr) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = R> + Send + 'static,
     R: Into<AsyncHttpResponse> + Send + 'static,
@@ -732,30 +824,74 @@ where
     build_hyper_response(response)
 }
 
+fn append_extra_headers(
+    mut builder: http::response::Builder,
+    extra_headers: &[(String, String)],
+) -> http::response::Builder {
+    for (name, value) in extra_headers {
+        if value.bytes().any(|byte| byte.is_ascii_control()) {
+            continue;
+        }
+        if let (Ok(header_name), Ok(header_value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            builder = builder.header(header_name, header_value);
+        }
+    }
+    builder
+}
+
+fn has_header_ignore_ascii_case(headers: &[(String, String)], target: &str) -> bool {
+    headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case(target))
+}
+
 fn build_hyper_response(response: AsyncHttpResponse) -> Response<ResponseBody> {
     match response {
-        AsyncHttpResponse::SseStream(stream) => Response::builder()
-            .status(StatusCode::OK)
-            .header(
+        AsyncHttpResponse::SseStream(stream) => {
+            let has_custom_nosniff =
+                has_header_ignore_ascii_case(&stream.extra_headers, "x-content-type-options");
+            let has_custom_cache =
+                has_header_ignore_ascii_case(&stream.extra_headers, "cache-control");
+            let mut builder = Response::builder().status(StatusCode::OK).header(
                 CONTENT_TYPE,
                 HeaderValue::from_static("text/event-stream; charset=utf-8"),
-            )
-            .header(
-                HEADER_X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            )
-            .header(CACHE_CONTROL, HeaderValue::from_static("no-store"))
-            .body(ResponseBody::Stream(stream.rx))
-            .unwrap_or_else(|_| fallback_internal_error_response()),
+            );
+            if !has_custom_nosniff {
+                builder = builder.header(
+                    HEADER_X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                );
+            }
+            if !has_custom_cache {
+                builder = builder.header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            }
+            builder = append_extra_headers(builder, &stream.extra_headers);
+            builder
+                .body(ResponseBody::Stream(stream.rx))
+                .unwrap_or_else(|_| fallback_internal_error_response())
+        }
         AsyncHttpResponse::Buffered(response) => {
+            let extra_headers = response.extra_headers().to_vec();
+            let has_custom_nosniff =
+                has_header_ignore_ascii_case(&extra_headers, "x-content-type-options");
+            let has_custom_cache = has_header_ignore_ascii_case(&extra_headers, "cache-control");
+            let has_custom_csp =
+                has_header_ignore_ascii_case(&extra_headers, "content-security-policy");
+
             if response.status == 304 {
-                let mut builder = Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .header(
+                let mut builder = Response::builder().status(StatusCode::NOT_MODIFIED);
+                if !has_custom_nosniff {
+                    builder = builder.header(
                         HEADER_X_CONTENT_TYPE_OPTIONS,
                         HeaderValue::from_static("nosniff"),
-                    )
-                    .header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    );
+                }
+                if !has_custom_cache {
+                    builder = builder.header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                }
                 if let Some(etag) = &response.etag {
                     if etag.bytes().any(|byte| byte.is_ascii_control()) {
                         return fallback_internal_error_response();
@@ -767,40 +903,49 @@ fn build_hyper_response(response: AsyncHttpResponse) -> Response<ResponseBody> {
                         Err(_) => return fallback_internal_error_response(),
                     }
                 }
+                builder = append_extra_headers(builder, &extra_headers);
                 return builder
                     .body(ResponseBody::full(Bytes::new()))
                     .unwrap_or_else(|_| fallback_internal_error_response());
             }
 
             let (content_type, body, csp) = match (
+                response.raw_body,
                 response.html,
                 response.text,
                 response.sse,
                 response.raw_json,
             ) {
-                (Some(document), _, _, _) => (
+                (Some(raw_body), _, _, _, _) => {
+                    let (ct, raw) = *raw_body;
+                    let Ok(header_value) = HeaderValue::from_str(&ct) else {
+                        return fallback_internal_error_response();
+                    };
+                    (header_value, Bytes::from(raw), None)
+                }
+                (None, Some(document), _, _, _) => (
                     HeaderValue::from_static("text/html; charset=utf-8"),
                     Bytes::from(document.into_bytes()),
-                    Some(HeaderValue::from_static(
+                    (!has_custom_csp).then_some(HeaderValue::from_static(
                         "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'",
                     )),
                 ),
-                (None, Some(text), _, _) => (
+                (None, None, Some(text), _, _) => (
                     HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
                     Bytes::from(text.into_bytes()),
                     None,
                 ),
-                (None, None, Some(sse), _) => (
+                (None, None, None, Some(sse), _) => (
                     HeaderValue::from_static("text/event-stream; charset=utf-8"),
                     Bytes::from(sse.into_bytes()),
                     None,
                 ),
-                (None, None, None, Some(raw)) => (
+                (None, None, None, None, Some(raw)) => (
                     HeaderValue::from_static("application/json"),
                     Bytes::from(*raw),
                     None,
                 ),
-                (None, None, None, None) => (
+                (None, None, None, None, None) => (
                     HeaderValue::from_static("application/json"),
                     Bytes::from(
                         serde_json::to_vec(&response.body).unwrap_or_else(|_| b"{}".to_vec()),
@@ -813,12 +958,16 @@ fn build_hyper_response(response: AsyncHttpResponse) -> Response<ResponseBody> {
                 StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let mut builder = Response::builder()
                 .status(status)
-                .header(CONTENT_TYPE, content_type)
-                .header(
+                .header(CONTENT_TYPE, content_type);
+            if !has_custom_nosniff {
+                builder = builder.header(
                     HEADER_X_CONTENT_TYPE_OPTIONS,
                     HeaderValue::from_static("nosniff"),
-                )
-                .header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                );
+            }
+            if !has_custom_cache {
+                builder = builder.header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            }
 
             if let Some(policy) = csp {
                 builder = builder.header(HEADER_CONTENT_SECURITY_POLICY, policy);
@@ -851,6 +1000,8 @@ fn build_hyper_response(response: AsyncHttpResponse) -> Response<ResponseBody> {
                 }
             }
 
+            builder = append_extra_headers(builder, &extra_headers);
+
             builder
                 .body(ResponseBody::full(body))
                 .unwrap_or_else(|_| fallback_internal_error_response())
@@ -876,7 +1027,7 @@ fn fallback_internal_error_response() -> Response<ResponseBody> {
     response
 }
 
-async fn write_raw_http_response(stream: &mut TcpStream, response: &HttpResponse) {
+async fn write_raw_http_response<S: AsyncWrite + Unpin>(stream: &mut S, response: &HttpResponse) {
     let mut wire = Vec::new();
     if write_response(&mut wire, response, false).is_err() {
         return;

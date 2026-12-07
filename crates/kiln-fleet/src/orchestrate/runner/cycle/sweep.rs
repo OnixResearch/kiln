@@ -58,6 +58,7 @@ impl super::Dispatcher {
     pub(super) fn recover_expired(&mut self, now_ms: u64) -> Result<(), String> {
         let recovery = self.store.recover(now_ms)?;
         if !recovery.expired.is_empty() {
+            self.service.notify_watch();
             let max_logged = super::super::helpers::constants::MAX_LOGGED_TICK_ITEMS;
             crate::log::info(
                 "dispatch.expired",
@@ -138,6 +139,7 @@ impl super::Dispatcher {
             return Ok(());
         }
         self.mirror_swept_claims_to_linear(swept);
+        self.service.notify_watch();
         let max_logged = super::super::helpers::constants::MAX_LOGGED_TICK_ITEMS;
         crate::log::info(
             "claims.swept",
@@ -183,58 +185,66 @@ impl super::Dispatcher {
     /// Run a bounded periodic Cairn auto-import across enrolled projects
     /// at most once per `dispatch.cairn_auto_import_interval_ms`.
     pub(super) fn cairn_auto_import_step(&mut self, now_ms: u64) {
-        let interval_ms = self
-            .service
-            .config
-            .dispatch
-            .cairn_auto_import_interval_ms
-            .max(crate::config::MIN_CAIRN_AUTO_IMPORT_INTERVAL_MS);
-        if let Some(last_ms) = self.last_cairn_import_ms
-            && now_ms.saturating_sub(last_ms) < interval_ms
-        {
-            return;
+        run_cairn_auto_import_step(&self.service, &mut self.last_cairn_import_ms, now_ms);
+    }
+}
+
+/// Run a bounded periodic Cairn auto-import across enrolled projects using an
+/// independent pooled SQLite connection, notifying `WatchHub` on imports.
+pub(super) fn run_cairn_auto_import_step(
+    service: &crate::api::Service,
+    last_cairn_import_ms: &mut Option<u64>,
+    now_ms: u64,
+) {
+    let interval_ms = service
+        .config
+        .dispatch
+        .cairn_auto_import_interval_ms
+        .max(crate::config::MIN_CAIRN_AUTO_IMPORT_INTERVAL_MS);
+    if let Some(last_ms) = *last_cairn_import_ms
+        && now_ms.saturating_sub(last_ms) < interval_ms
+    {
+        return;
+    }
+    *last_cairn_import_ms = Some(now_ms);
+    let mut store = service.store.clone();
+    store.enrollment = service
+        .projects
+        .effective_enrollment(&service.store.enrollment);
+    let Ok(mut implementer) = store.open_pooled(&std::collections::BTreeSet::new()) else {
+        return;
+    };
+    let Ok(inner) = implementer.implementer_mut() else {
+        return;
+    };
+    match crate::cairn_dag_slurm::sync_all_enrolled_cairns(
+        &service.projects,
+        inner,
+        crate::cairn_dag_slurm::CairnSyncOptions {
+            enrolled_actors: &service.store.enrollment.actors,
+            caller_actor: &service.config.machine,
+            include_incomplete: false,
+            now_ms,
+        },
+    ) {
+        Ok(resp) if resp.total_imported > 0 => {
+            service.notify_watch();
+            crate::log::info(
+                "dispatch.cairn_auto_import",
+                serde_json::json!({
+                    "total_imported": resp.total_imported,
+                    "total_skipped": resp.total_skipped,
+                    "total_failed": resp.total_failed,
+                    "repositories": resp.summaries.len(),
+                }),
+            );
         }
-        self.last_cairn_import_ms = Some(now_ms);
-        let mut store = self.service.store.clone();
-        store.enrollment = self
-            .service
-            .projects
-            .effective_enrollment(&self.service.store.enrollment);
-        let Ok(mut implementer) = store.open_pooled(&std::collections::BTreeSet::new()) else {
-            return;
-        };
-        let Ok(inner) = implementer.implementer_mut() else {
-            return;
-        };
-        match crate::cairn_dag_slurm::sync_all_enrolled_cairns(
-            &self.service.projects,
-            inner,
-            crate::cairn_dag_slurm::CairnSyncOptions {
-                enrolled_actors: &self.service.store.enrollment.actors,
-                caller_actor: &self.service.config.machine,
-                include_incomplete: false,
-                now_ms,
-            },
-        ) {
-            Ok(resp) if resp.total_imported > 0 => {
-                self.service.notify_watch();
-                crate::log::info(
-                    "dispatch.cairn_auto_import",
-                    serde_json::json!({
-                        "total_imported": resp.total_imported,
-                        "total_skipped": resp.total_skipped,
-                        "total_failed": resp.total_failed,
-                        "repositories": resp.summaries.len(),
-                    }),
-                );
-            }
-            Ok(_) => {}
-            Err(error) => {
-                crate::log::warn(
-                    "dispatch.cairn_auto_import_failed",
-                    serde_json::json!({ "error": error.message() }),
-                );
-            }
+        Ok(_) => {}
+        Err(error) => {
+            crate::log::warn(
+                "dispatch.cairn_auto_import_failed",
+                serde_json::json!({ "error": error.message() }),
+            );
         }
     }
 }
