@@ -13,6 +13,13 @@ impl StateLock {
             .map_err(|_| "service state already has an owner")?;
         Ok(Self(file))
     }
+
+    /// Release ownership without running `Drop`, as the kernel does when a
+    /// process dies. Lets a test reopen the state while the leaked engine stays.
+    #[cfg(test)]
+    pub(crate) fn release_as_if_process_died(&self) -> Result<(), String> {
+        fs2::FileExt::unlock(&self.0).map_err(|error| error.to_string())
+    }
 }
 
 impl Drop for StateLock {

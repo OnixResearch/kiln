@@ -160,12 +160,18 @@ pub struct Engine {
 
 impl Drop for Engine {
     /// Group-committed state (audit records of worker log uploads) is durable
-    /// within a bounded window; settle it when the engine is released.
+    /// within a bounded window; settle it when the engine is released, then
+    /// return the unused version lease so a clean restart keeps its version.
     fn drop(&mut self) {
-        if !self.storage_failed
-            && let Err(error) = self.commit_group()
-        {
+        if self.storage_failed {
+            return;
+        }
+        if let Err(error) = self.commit_group() {
             eprintln!("kiln engine group commit on shutdown failed: {error}");
+            return;
+        }
+        if let Err(error) = self.store.settle_version_high_water(self.state.version) {
+            eprintln!("kiln engine version lease settle on shutdown failed: {error}");
         }
     }
 }

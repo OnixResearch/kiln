@@ -5,6 +5,18 @@ pub(crate) const LOG_BATCH_COMMIT_CHUNKS: usize = 64;
 pub(crate) const GROUP_COMMIT_STATE_OPS: usize = LOG_BATCH_COMMIT_CHUNKS * 2;
 pub(crate) const LOG_BATCH_FLUSH_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(250);
+/// Versions reserved per durable high-water advance. A group-committed mutation
+/// announces its version before its delta reaches disk, so the high-water mark
+/// is persisted under `synchronous = FULL` ahead of every announced version. One
+/// lease covers this many mutations, keeping the fsync off the ingest fast path.
+pub(crate) const VERSION_LEASE: u64 = 65_536;
+
+const VERSION_LEASE_DDL: &str = "
+CREATE TABLE IF NOT EXISTS version_lease (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    high_water INTEGER NOT NULL
+);
+";
 
 const INSERT_LOG_CHUNK_SQL: &str = "INSERT OR IGNORE INTO run_logs \
     (run_id, seq, chunk_id, attempt_id, execution_json, source_revision, node_id, stream, cursor, bytes, blake3, truncated) \
@@ -224,6 +236,8 @@ pub struct Store {
     deferred_state_since: Option<std::time::Instant>,
     log_batch_commits: u64,
     log_chunks_batched: u64,
+    /// Highest version already durably reserved; no version above it has been exposed.
+    version_high_water: u64,
 }
 
 impl Store {
@@ -285,6 +299,7 @@ impl Store {
                 deferred_state_since: None,
                 log_batch_commits: 0,
                 log_chunks_batched: 0,
+                version_high_water: 0,
             },
             state,
         ))
@@ -317,8 +332,23 @@ impl Store {
             profile_id.as_str(),
             is_initialize,
         )?;
-        let state = load_and_verify_state(&connection, profile, profile_id.as_str())?;
+        connection
+            .execute_batch(VERSION_LEASE_DDL)
+            .map_err(|_| "version lease schema unavailable")?;
+        let mut state = load_and_verify_state(&connection, profile, profile_id.as_str())?;
         let synced = encode_state(&state)?.to_synced(&state);
+        // Any version announced before a hard crash is at most the durable
+        // high-water mark, so resuming from it never reuses an exposed version.
+        let version_high_water = rusqlite::OptionalExtension::optional(connection.query_row(
+            "SELECT high_water FROM version_lease WHERE id=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        ))
+        .map_err(|_| "version lease unavailable")?
+        .map(|value| i64_to_u64(value, "version high water"))
+        .transpose()?
+        .unwrap_or(0);
+        state.version = state.version.max(version_high_water);
         Ok((
             Self {
                 connection,
@@ -331,6 +361,7 @@ impl Store {
                 deferred_state_since: None,
                 log_batch_commits: 0,
                 log_chunks_batched: 0,
+                version_high_water,
             },
             state,
             lock,
@@ -353,6 +384,49 @@ impl Store {
                 .pragma_update(None, "synchronous", "NORMAL")
                 .map_err(|_| "database NORMAL durability admission failed")?;
             self.sync_mode_full = false;
+        }
+        Ok(())
+    }
+
+    /// Make `version` safe to announce: persist a version lease under
+    /// `synchronous = FULL` unless the durable high-water mark already covers
+    /// it. After a hard crash the store resumes from at least this mark, so no
+    /// exposed version is ever reused. Amortised over [`VERSION_LEASE`] versions.
+    pub(crate) fn reserve_version(&mut self, version: u64) -> Result<(), String> {
+        if version <= self.version_high_water {
+            return Ok(());
+        }
+        self.write_version_high_water(version.saturating_add(VERSION_LEASE))
+    }
+
+    /// Clean shutdown: every state delta is committed, so the unused part of
+    /// the lease is returned and a restart resumes at exactly `version`.
+    pub(crate) fn settle_version_high_water(&mut self, version: u64) -> Result<(), String> {
+        if version >= self.version_high_water {
+            return Ok(());
+        }
+        self.write_version_high_water(version)
+    }
+
+    fn write_version_high_water(&mut self, high_water: u64) -> Result<(), String> {
+        let encoded = u64_to_i64(high_water, "version high water")?;
+        let restore_normal = !self.sync_mode_full;
+        self.ensure_synchronous_full()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|_| "version lease transaction unavailable")?;
+        tx.execute(
+            "INSERT INTO version_lease (id, high_water) VALUES (1, ?1) \
+             ON CONFLICT(id) DO UPDATE SET high_water=excluded.high_water",
+            rusqlite::params![encoded],
+        )
+        .map_err(|_| "version lease write failed")?;
+        tx.commit()
+            .map_err(|_| "version lease commit failed".to_owned())?;
+        self.version_high_water = high_water;
+        if restore_normal {
+            self.ensure_synchronous_normal()?;
         }
         Ok(())
     }
@@ -4688,6 +4762,78 @@ mod tests {
         assert_eq!(cold.misses, warm.misses + 2);
         let heartbeat = engine.api("GET", &format!("/api/live?after={version_b}"), b"", viewer)?;
         assert_eq!(heartbeat.body, b": heartbeat\n\n");
+        Ok(())
+    }
+
+    // r[verify kiln.storage.web_batched_log_ingest]
+    #[test]
+    fn hard_crash_never_reuses_a_group_committed_version_exposed_to_clients() -> Result<(), String>
+    {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (profile, mut engine) = open_engine_fixture(root.path(), None)?;
+        let run = start_enrolled_run(&mut engine, "crash-version")?;
+        let run_id = run
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("run id missing")?
+            .to_owned();
+        let viewer = crate::engine::Role::Viewer;
+        let live_version = |engine: &mut crate::engine::Engine| -> Result<u64, String> {
+            let resp = engine.api("GET", "/api/live?after=0", b"", viewer)?;
+            assert_eq!(resp.status, 200);
+            let text = String::from_utf8(resp.body).map_err(|e| e.to_string())?;
+            let data = text
+                .strip_prefix("event: snapshot\ndata: ")
+                .and_then(|rest| rest.strip_suffix("\n\n"))
+                .ok_or("live frame malformed")?;
+            let value: serde_json::Value =
+                serde_json::from_str(data).map_err(|e| e.to_string())?;
+            value
+                .get("version")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| "live version missing".to_owned())
+        };
+
+        let target = format!("/api/runs/{run_id}/logs");
+        let mut cursor = 0_u64;
+        for index in 0_usize..3 {
+            let line = format!("line-{index}\n");
+            let body = log_upload_bytes(&run, "stdout", cursor, line.as_bytes())?;
+            let resp = engine.api("POST", &target, &body, crate::engine::Role::Worker)?;
+            assert_eq!(resp.status, 201);
+            cursor = cursor.saturating_add(u64::try_from(line.len()).map_err(|e| e.to_string())?);
+        }
+        // The exposed version is ahead of anything committed: the delta is only queued.
+        assert!(engine.store.has_deferred_state());
+        let exposed = live_version(&mut engine)?;
+        let conn = rusqlite::Connection::open(profile.state_directory.join("service.sqlite"))
+            .map_err(|e| e.to_string())?;
+        let saved: i64 = count_rows(&conn, "SELECT version FROM service_meta WHERE id=1")?;
+        assert!(
+            u64::try_from(saved).map_err(|e| e.to_string())? < exposed,
+            "saved version must lag the exposed one for this test to exercise a crash window"
+        );
+
+        // SIGKILL / OOM / power loss: no Drop, so the queued group is never flushed.
+        engine._lock.release_as_if_process_died()?;
+        std::mem::forget(engine);
+
+        let (_profile, mut reopened) = open_engine_fixture(root.path(), Some(profile))?;
+        let resumed = live_version(&mut reopened)?;
+        assert!(
+            resumed >= exposed,
+            "reopened version {resumed} fell behind exposed {exposed}"
+        );
+        // Clients holding `after=exposed` must see the next mutation as newer.
+        let body = log_upload_bytes(&run, "stdout", 0, b"after-crash\n")?;
+        assert_eq!(
+            reopened
+                .api("POST", &target, &body, crate::engine::Role::Worker)?
+                .status,
+            201
+        );
+        let next = live_version(&mut reopened)?;
+        assert!(next > exposed, "next version {next} reuses exposed {exposed}");
         Ok(())
     }
 }

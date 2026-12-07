@@ -177,6 +177,11 @@ impl crate::engine::Engine {
             .version
             .checked_add(1)
             .ok_or("live version exhausted")?;
+        // The lease must be durable before `next` is visible to any client.
+        if let Err(error) = self.store.reserve_version(next) {
+            self.storage_failed = true;
+            return Err(error);
+        }
         self.state.version = next;
         self.read_cache.announce(next);
         Ok(next)
