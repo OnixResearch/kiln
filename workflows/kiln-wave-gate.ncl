@@ -3,6 +3,8 @@
 # -> Astra 6.2 Gatekeeper via OMP (`omp --model underclass/gpt-6.2-astra --no-session -p ...`)
 # -> Fail-Closed Verdict Parser (`WAVE_GATE_VERDICT=PASS` vs non-zero `FAIL`).
 #
+# r[impl kiln.orch.lattice_aspen_loops]
+#
 # Validate with:
 #   lattice import workflows/kiln-wave-gate.ncl
 #   lattice authority inspect kiln-wave-gate

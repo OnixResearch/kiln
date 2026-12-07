@@ -40,6 +40,10 @@ kiln-http-shell.workspace = true
 kiln-microvm = { path = "../kiln-microvm" }
 kiln-provider-api.workspace = true
 kiln-web-service = { path = "../kiln-web-service" }
+molten-coordination-core.workspace = true
+molten-core.workspace = true
+molten-preserves-core.workspace = true
+molten-raft-core.workspace = true
 libc = "0.2"
 rusqlite.workspace = true
 serde.workspace = true

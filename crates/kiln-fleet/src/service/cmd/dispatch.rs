@@ -35,9 +35,17 @@ fn route_command(command: &str, rest: &[String]) -> Result<i32, super::args::Usa
             })
         }
         "tokens" | "approvals" | "id-token" | "token-create" | "token-revoke" | "approve"
-        | "remediate-plan" | "remediate-apply" | "config-reload" | "scale-plan" | "scale-apply" => {
+        | "remediate-plan" | "remediate-apply" | "config-reload" | "scale-apply" => {
             route_parsed_request(command, rest)
         }
+        "scale-plan" => {
+            if rest.iter().any(|arg| arg == "--local") {
+                super::decode::local_plan::run_scale_plan_local(rest)
+            } else {
+                route_parsed_request(command, rest)
+            }
+        }
+        "placement-plan" => super::decode::local_plan::run_placement_plan_local(rest),
         "drift" | "budgets" | "reconcile-plan" | "events" | "pause" | "resume" => {
             super::actions::handle_queries_and_machines(command, rest)
         }

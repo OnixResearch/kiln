@@ -50,8 +50,9 @@ pub const USAGE: &str = "usage:
   kiln-fleet remediate-plan --repo OWNER/REPO --branch BRANCH --rev REV --candidate ID --summary TEXT [--attr NIX_ATTR] [--drv DRV_PATH] [--host HOST --failed-check NAME] [--gate NAME] [--log-tail TEXT] [--server URL]
   kiln-fleet remediate-apply --repo OWNER/REPO --branch BRANCH --rev REV --candidate ID --summary TEXT [--attr NIX_ATTR] [--drv DRV_PATH] [--host HOST --failed-check NAME] [--gate NAME] [--log-tail TEXT] [--server URL]
   kiln-fleet config-reload [--from-disk] [--slot MACHINE=MAX_SLOTS]... [--autonomous-reconcile true|false] [--auto-remediate true|false] [--tick-ms MS] [--audience AUD]... [--server URL]
-  kiln-fleet scale-plan --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|slurm|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--server URL]
+  kiln-fleet scale-plan [--local] --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|slurm|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--now-ms MS] [--server URL]
   kiln-fleet scale-apply --pool ID --provider micro_vm_pool|cloud_api|bare_metal_wake|slurm|dry_run --min N --max N --queue N --active N --idle N [--draining N] [--pressure 0..1000] [--target-queue N] [--max-step N] [--up-cooldown-ms MS] [--down-cooldown-ms MS] [--unit-cost-cents N] [--budget-cents N] [--last-scale-ms MS] [--server URL]
+  kiln-fleet placement-plan --local --input PATH
   kiln-fleet status [--format json|waybar|tmux] [--server URL]
   kiln-fleet watch [--interval SECONDS] [--iterations N] [--server URL]
   kiln-fleet events [--since RV] [--wait-ms MS] [--server URL]

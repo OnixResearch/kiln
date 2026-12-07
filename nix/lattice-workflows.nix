@@ -8,6 +8,7 @@ let
   waveGateWorkflow = root + "/workflows/kiln-wave-gate.ncl";
   factoryLoopWorkflow = root + "/workflows/kiln-factory-loop.ncl";
   verify100xWorkflow = root + "/workflows/kiln-100x-verify.ncl";
+  distributedAspenWorkflow = root + "/workflows/kiln-distributed-aspen.ncl";
   workflowScriptsDir = root + "/workflows/scripts";
 
   # Pure Nushell verifier for Lattice Nickel workflows and their Nushell scripts
@@ -42,6 +43,7 @@ let
         verify-workflow "${waveGateWorkflow}" "kiln-wave-gate" ($out_dir | path join "kiln-wave-gate.json")
         verify-workflow "${factoryLoopWorkflow}" "kiln-factory-loop" ($out_dir | path join "kiln-factory-loop.json")
         verify-workflow "${verify100xWorkflow}" "kiln-100x-verify" ($out_dir | path join "kiln-100x-verify.json")
+        verify-workflow "${distributedAspenWorkflow}" "kiln-distributed-aspen" ($out_dir | path join "kiln-distributed-aspen.json")
 
         let required_scripts = [
           "wave-gate-bundle.nu"
@@ -54,6 +56,10 @@ let
           "verify-100x-chaoscontrol.nu"
           "verify-100x-benchmarks.nu"
           "verify-100x-verdict.nu"
+          "distributed-aspen-discover.nu"
+          "distributed-aspen-plan.nu"
+          "distributed-aspen-realize.nu"
+          "distributed-aspen-verdict.nu"
         ]
         for script_name in $required_scripts {
           let script_path = ("${workflowScriptsDir}" | path join $script_name)
@@ -161,6 +167,15 @@ let
       storeWorkflow = verify100xWorkflow;
       description = "Run or validate the Lattice 7-node kiln-100x-verify parallel verification and benchmark workflow";
     };
+
+  distributedAspenPackageFor =
+    system:
+    mkWorkflowRunnerFor system {
+      name = "kiln-distributed-aspen";
+      workflowFile = "kiln-distributed-aspen.ncl";
+      storeWorkflow = distributedAspenWorkflow;
+      description = "Run or validate the Lattice 4-node kiln-distributed-aspen elastic autoscaling and multi-host placement workflow";
+    };
 in
 {
   inherit
@@ -168,5 +183,6 @@ in
     waveGatePackageFor
     factoryLoopPackageFor
     verify100xPackageFor
+    distributedAspenPackageFor
     ;
 }

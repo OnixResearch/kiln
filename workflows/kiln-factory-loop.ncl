@@ -2,7 +2,10 @@
 # orchestration primitive:
 #   Preflight & Doctor -> Parallel Discovery (Affected-Slice Build-Graph + Cairn Readiness)
 #   -> Parallel CI Step Realization -> Conditional Failure Triage + Mneme Recall
-#   -> Merge-Train Contract Gate -> Aspen/Molten Adapter Contract Gate (distributed host dispatch lands in Wave 3).
+#   -> Merge-Train Contract Gate -> Aspen/Molten Adapter Contract Gate
+#   (multi-host Aspen/Molten elastic autoscaling & placement orchestration in workflows/kiln-distributed-aspen.ncl).
+#
+# r[impl kiln.orch.lattice_aspen_loops]
 #
 # Validate with:
 #   lattice import workflows/kiln-factory-loop.ncl

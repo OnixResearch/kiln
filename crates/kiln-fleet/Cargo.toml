@@ -44,6 +44,11 @@ kiln-impl-core.workspace = true
 kiln-implementer.workspace = true
 kiln-review-core.workspace = true
 kiln-types.workspace = true
+molten-coordination-core.workspace = true
+molten-core.workspace = true
+molten-dataspace-core.workspace = true
+molten-preserves-core.workspace = true
+molten-raft-core.workspace = true
 n0-watcher.workspace = true
 nix = { version = "=0.30.1", features = ["process", "signal"] }
 rcan.workspace = true

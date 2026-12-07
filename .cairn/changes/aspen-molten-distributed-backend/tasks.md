@@ -1,7 +1,7 @@
 ## 1. Cohort Port & Molten Upstream Alignment (Unblocking `port-aspen-host-to-current-molten`)
 
-- [ ] [serial] Audit API deltas between Molten `22f8ded2` and current `OnixResearch/aspen` (`molten-node-host`, `molten-service-fsm-core`, `molten-protocol-session-core`, `molten-dataspace-core`); fix any missing upstream primitives or pin mismatches in `OnixResearch/aspen` with regression tests under the Cross-Repo Rising-Tide Mandate. r[kiln.aspen_molten.host_cohort_port]
-- [ ] [serial] Port `runtime/kiln-aspen-host` and `crates/kiln-adapter-aspen` to current Molten, update `ASPEN_REVISION`, `SELECTED_MOLTEN_REVISION` (`crates/kiln-hosted/src/microvm/retained.rs`), `config/aspen-runtime-profile.ncl`, `config/contracts.ncl`, and regenerate `fixtures/aspen/runtime/` producer fixtures. r[kiln.aspen_molten.host_cohort_port] r[kiln.aspen_molten.host_cohort_port.scenario]
+- [x] [serial] Audit API deltas between Molten `22f8ded2` and current `OnixResearch/aspen` (`molten-node-host`, `molten-service-fsm-core`, `molten-protocol-session-core`, `molten-dataspace-core`); fix any missing upstream primitives or pin mismatches in `OnixResearch/aspen` with regression tests under the Cross-Repo Rising-Tide Mandate. r[kiln.aspen_molten.host_cohort_port]
+- [x] [serial] Port `runtime/kiln-aspen-host` and `crates/kiln-adapter-aspen` to current Molten, update `ASPEN_REVISION`, `SELECTED_MOLTEN_REVISION` (`crates/kiln-hosted/src/microvm/retained.rs`), `config/aspen-runtime-profile.ncl`, `config/contracts.ncl`, and regenerate `fixtures/aspen/runtime/` producer fixtures. r[kiln.aspen_molten.host_cohort_port] r[kiln.aspen_molten.host_cohort_port.scenario]
 
 ## 2. Molten Consensus, Coordination & Job DAG Realization
 
@@ -11,4 +11,4 @@
 ## 3. Capability Authority & Lattice Elastic Autoscaling
 
 - [ ] [parallel] Replace static shared `local:worker` 64-hex bearer tokens in `crates/kiln-web-service/src/auth/mod.rs` with short-lived, attenuated, per-worker UCAN capability tokens backed by `molten-capability-authority-core`, including expiry and revocation enforcement tests. r[kiln.aspen_molten.capability_auth] r[kiln.aspen_molten.capability_auth.scenario]
-- [ ] [serial] Implement `workflows/kiln-distributed-aspen.ncl` (pure Nickel + Nushell, zero Python/POSIX) driving `kiln-fleet-core::{autoscaler, placement}` across `britton-desktop`, `aspen3`, `aspen1`, and MicroVMs; fix any upstream Lattice schema gaps in `OnixResearch/lattice` under the Rising-Tide Mandate and verify with `lattice import workflows/kiln-distributed-aspen.ncl`. r[kiln.aspen_molten.lattice_elastic_autoscale] r[kiln.aspen_molten.lattice_elastic_autoscale.scenario]
+- [x] [serial] Implement `workflows/kiln-distributed-aspen.ncl` (pure Nickel + Nushell, zero Python/POSIX) driving `kiln-fleet-core::{autoscaler, placement}` across `britton-desktop`, `aspen3`, `aspen1`, and MicroVMs; fix any upstream Lattice schema gaps in `OnixResearch/lattice` under the Rising-Tide Mandate and verify with `lattice import workflows/kiln-distributed-aspen.ncl`. r[kiln.aspen_molten.lattice_elastic_autoscale] r[kiln.aspen_molten.lattice_elastic_autoscale.scenario]

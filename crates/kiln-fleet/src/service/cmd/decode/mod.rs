@@ -2,6 +2,7 @@
 
 pub(super) mod capacity;
 pub(super) mod identity;
+pub(super) mod local_plan;
 pub(super) mod options;
 pub(super) mod policy;
 pub(super) mod review;
