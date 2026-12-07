@@ -1,11 +1,12 @@
 //! CLI entrypoint, flag parsing, and top-level command dispatch.
 
 const CLI_HELP: &str = "Usage: kiln-web-service ci --profile PATH --identity BLAKE3 COMMAND [OPTIONS]\n\nCommands:\n  submit --project ID --request-id ID --reference REF --revision COMMIT\n         [--dirty-repository PATH --include FILE ... --delete FILE ...]\n  review-submit --request-id ID --source-ref REF --title TITLE\n         [--description TEXT] [--expected-commit COMMIT] [--wip]\n         [--authorship undeclared|human|agent|mixed]\n         [--agent-harness TEXT [--agent-model TEXT]]\n  preview --runbook ID [--target REPO@REF | --target SPEC ... --target-glob GLOB ...]\n          [--param KEY=VALUE ...] [--max-concurrency N] [--budget-cap N]\n          [--claim-policy refuse|skip|serialize] [--scope-path PATH] [--output json|text]\n  dispatch --runbook ID --target REPO@REF [--request-id ID] [--dry-run]\n           [--param KEY=VALUE ...] [--output json|text]\n  dispatch-list [--runbook ID] [--outcome OUTCOME] [--limit N] [--cursor TOKEN] [--order asc|desc]\n  dispatch-rollup --run ID [--status STATUS] [--limit N] [--cursor TOKEN] [--order asc|desc] [--output json|text]\n  fanout --runbook ID [--request-id ID] [--dry-run] [--target SPEC ...] [--target-glob GLOB ...]\n         [--param KEY=VALUE ...] [--max-concurrency N] [--budget-cap N]\n         [--claim-policy refuse|skip|serialize] [--scope-path PATH] [--output json|text]\n  fanout-list [--runbook ID] [--admission open|paused|cancelled] [--limit N] [--cursor TOKEN] [--order asc|desc]\n  fanout-status --fanout ID [--output json|text]\n  fanout-rollup --fanout ID [--status STATUS] [--limit N] [--cursor TOKEN] [--order asc|desc] [--output json|text]\n  fanout-watch --fanout ID\n  fanout-pause --fanout ID --request-id ID\n  fanout-continue --fanout ID --request-id ID\n  fanout-cancel --fanout ID --request-id ID\n  watch --run ID\n  logs --run ID [--follow]\n  cancel --run ID --request-id ID\n  retry --run ID --request-id ID\n\nProfile: config/web-developer.ncl exported to JSON; --identity pins its original bytes.\nOnly explicit dirty selections are uploaded; ignored paths and links are denied.\nReview submission resolves an admitted branch in the service's configured local repository.\nDeclared authorship is self-declared and unverified; it grants no authority.\nWatch/follow exits: success 0, failed 1, unknown 3, cancelled 130.\nMutations are sent once; reuse the exact request ID and arguments to reconcile a review submission.";
+const SHADOW_STATUS_HELP: &str = "Shadow status:\n  shadow-status --project ID --repo OWNER/NAME --revision SHA [--dry-run | --execute [--token-file PATH]]\n         Maps the live /api/v1/ci/matrix to a kiln/ci-shadow GitHub commit status under the\n         shadow isolation policy (never kiln/ci). --dry-run (default) prints the verified payload;\n         --execute publishes once using GITHUB_TOKEN or an absolute, owner-only --token-file.\n         A missing matrix or a project/repository/revision mismatch fails closed.";
 
 /// Dispatch after `kiln-web-service ci`. Profile pin is over original JSON bytes.
 pub fn cli_main(args: &[String]) -> Result<i32, String> {
     if args == ["--help"] || args == ["-h"] {
-        println!("{CLI_HELP}");
+        println!("{CLI_HELP}\n\n{SHADOW_STATUS_HELP}");
         return Ok(0);
     }
     let (profile_path, identity, command, arguments) = match args {
@@ -21,7 +22,7 @@ pub fn cli_main(args: &[String]) -> Result<i32, String> {
         }
         _ => {
             return Err(
-                "usage: ci --profile PATH --identity BLAKE3 submit|review-submit|preview|dispatch|dispatch-list|dispatch-rollup|fanout|fanout-list|fanout-status|fanout-rollup|fanout-watch|fanout-pause|fanout-continue|fanout-cancel|watch|logs|cancel|retry [options]"
+                "usage: ci --profile PATH --identity BLAKE3 submit|review-submit|preview|dispatch|dispatch-list|dispatch-rollup|fanout|fanout-list|fanout-status|fanout-rollup|fanout-watch|fanout-pause|fanout-continue|fanout-cancel|watch|logs|cancel|retry|shadow-status [options]"
                     .into(),
             );
         }
@@ -62,7 +63,7 @@ fn parse_options<'a>(
         }
         let value = if matches!(
             key,
-            "--follow" | "--wip" | "--stack" | "--change-id-header" | "--dry-run"
+            "--follow" | "--wip" | "--stack" | "--change-id-header" | "--dry-run" | "--execute"
         ) {
             "true".to_owned()
         } else {
@@ -139,6 +140,15 @@ fn is_allowed_option(command: &str, key: &str) -> bool {
             matches!(key, "--fanout" | "--request-id")
         }
         "watch" => key == "--run",
+        "shadow-status" => matches!(
+            key,
+            "--project"
+                | "--repo"
+                | "--revision"
+                | "--dry-run"
+                | "--execute"
+                | "--token-file"
+        ),
         "logs" => matches!(key, "--run" | "--follow"),
         "cancel" | "retry" => matches!(key, "--run" | "--request-id"),
         _ => false,
@@ -175,6 +185,7 @@ fn dispatch_command(
         "fanout-status" | "fanout-rollup" | "fanout-watch" | "fanout-pause" | "fanout-continue"
         | "fanout-cancel" => super::ops::handlers::run_fanout_action(client, command, options),
         "review-submit" => super::actions::run_review_submit(client, options),
+        "shadow-status" => super::shadow_status::run_shadow_status(client, options),
         "submit" => super::actions::run_submit(client, options),
         _ => super::actions::run_run_control(client, command, options),
     }

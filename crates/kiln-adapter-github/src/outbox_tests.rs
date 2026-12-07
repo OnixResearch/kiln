@@ -509,3 +509,90 @@ fn real_status_client_429_is_retried_after_backoff_and_converges() {
     )));
     assert!(requests.last().is_some_and(|request| request.contains("\"state\":\"success\"")));
 }
+
+fn shadow_policy() -> kiln_ci_core::parity_cutover::ShadowIsolationPolicy {
+    kiln_ci_core::parity_cutover::ShadowIsolationPolicy::reviewed_default()
+}
+
+fn shadow_sink(port: ScriptedPort) -> GithubOutboxSink<ScriptedPort> {
+    GithubOutboxSink::new_shadow(port, "octocat", "hello-world", &shadow_policy())
+        .unwrap_or_else(|_| unreachable!())
+}
+
+#[test]
+fn shadow_sink_publishes_only_the_isolated_commit_status() {
+    let candidates = [admitted('a', ProjectedRevisionKind::DefaultBranch, 1)];
+    let binding = bind_event(&verified('a', "refs/heads/main", 1), &candidates)
+        .unwrap_or_else(|_| unreachable!());
+    let mut outbox = outbox();
+    assert_eq!(
+        outbox.enqueue(status_update(&binding, "kiln/ci-shadow", 1, CommitState::Success)),
+        EnqueueOutcome::Accepted
+    );
+    let mut sink = shadow_sink(ScriptedPort::default());
+    let report = drain(&mut outbox, &mut sink, 0, 8);
+    assert_eq!((report.attempted, report.delivered), (1, 1));
+    assert!(sink.port().check_runs.is_empty());
+    let plan = sink.port().statuses.first().cloned().unwrap_or_else(|| unreachable!());
+    assert_eq!(plan.context, "kiln/ci-shadow");
+    assert_eq!(plan.state, StatusState::Success);
+    assert_eq!(plan.revision, "a".repeat(40));
+}
+
+#[test]
+fn shadow_sink_refuses_production_and_attribute_contexts() {
+    let candidates = [admitted('a', ProjectedRevisionKind::DefaultBranch, 1)];
+    let binding = bind_event(&verified('a', "refs/heads/main", 1), &candidates)
+        .unwrap_or_else(|_| unreachable!());
+    let mut outbox = outbox();
+    let _production = outbox.enqueue(status_update(&binding, "kiln/ci", 1, CommitState::Success));
+    let _attribute = outbox.enqueue(status_update(
+        &binding,
+        "kiln/ci/checks.x86_64-linux.test",
+        1,
+        CommitState::Success,
+    ));
+    let mut sink = shadow_sink(ScriptedPort::default());
+    let report = drain(&mut outbox, &mut sink, 0, 8);
+    // Permanent refusals: nothing reaches the port and nothing is retried.
+    assert_eq!(report.attempted, 2);
+    assert_eq!(report.delivered, 0);
+    assert_eq!(report.retrying, 0);
+    assert!(sink.port().statuses.is_empty());
+    assert!(sink.port().check_runs.is_empty());
+}
+
+#[test]
+fn production_sink_refuses_the_shadow_context_without_isolation_proof() {
+    let candidates = [admitted('a', ProjectedRevisionKind::DefaultBranch, 1)];
+    let binding = bind_event(&verified('a', "refs/heads/main", 1), &candidates)
+        .unwrap_or_else(|_| unreachable!());
+    let mut outbox = outbox();
+    let _queued = outbox.enqueue(status_update(&binding, "kiln/ci-shadow", 1, CommitState::Success));
+    let mut sink = sink(ScriptedPort::default());
+    let report = drain(&mut outbox, &mut sink, 0, 8);
+    assert_eq!((report.attempted, report.delivered, report.abandoned), (1, 0, 1));
+    assert!(sink.port().statuses.is_empty());
+}
+
+#[test]
+fn shadow_sink_construction_fails_closed_on_unisolated_policies() {
+    let mut collides = shadow_policy();
+    collides.shadow_context = "kiln/ci".into();
+    let mut empty = shadow_policy();
+    empty.shadow_context = String::new();
+    let mut writable = shadow_policy();
+    writable.cache_access = kiln_ci_core::parity_cutover::ShadowCacheAccess::ReadWrite;
+    let mut effects = shadow_policy();
+    effects.production_effects = kiln_ci_core::parity_cutover::ShadowEffectsPolicy::Enabled;
+    for policy in [collides, empty, writable, effects] {
+        assert!(
+            GithubOutboxSink::new_shadow(ScriptedPort::default(), "octocat", "hello-world", &policy)
+                .is_err()
+        );
+    }
+    assert!(
+        GithubOutboxSink::new_shadow(ScriptedPort::default(), "octocat", "", &shadow_policy())
+            .is_err()
+    );
+}

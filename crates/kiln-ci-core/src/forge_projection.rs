@@ -27,6 +27,8 @@ use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
 
+use crate::parity_cutover::{DEFAULT_SHADOW_CONTEXT, ShadowIsolationPolicy};
+
 /// The one stable required aggregate context published for branch protection.
 pub const AGGREGATE_CONTEXT: &str = "kiln/ci";
 /// Prefix of every per-attribute context.
@@ -102,6 +104,7 @@ pub enum ProjectionError {
     InvalidCursor,
     InvalidLimits,
     InvalidSnapshot,
+    InvalidShadowPolicy,
 }
 
 impl ProjectionError {
@@ -121,6 +124,7 @@ impl ProjectionError {
             Self::InvalidCursor => "forge_projection_cursor",
             Self::InvalidLimits => "forge_projection_limits",
             Self::InvalidSnapshot => "forge_projection_snapshot",
+            Self::InvalidShadowPolicy => "forge_projection_shadow_policy",
         }
     }
 }
@@ -315,6 +319,25 @@ impl StatusContext {
         Self(AGGREGATE_CONTEXT.to_owned())
     }
 
+    /// The isolated shadow aggregate context, admitted only under a policy
+    /// that passes [`ShadowIsolationPolicy::validate`] and names exactly
+    /// [`DEFAULT_SHADOW_CONTEXT`] (never the production or legacy context).
+    ///
+    /// # Errors
+    /// [`ProjectionError::InvalidShadowPolicy`] for any unisolated policy,
+    /// [`ProjectionError::InvalidContext`] for an empty or malformed context.
+    pub fn shadow_aggregate(policy: &ShadowIsolationPolicy) -> Result<Self, ProjectionError> {
+        let context = Self::parse(&policy.shadow_context)?;
+        if policy.validate().is_err()
+            || context.0 != DEFAULT_SHADOW_CONTEXT
+            || context.0 == AGGREGATE_CONTEXT
+            || policy.production_context != AGGREGATE_CONTEXT
+        {
+            return Err(ProjectionError::InvalidShadowPolicy);
+        }
+        Ok(context)
+    }
+
     /// Deterministic per-attribute context `kiln/ci/<attribute>`. Attributes
     /// that would exceed [`MAX_CONTEXT_BYTES`] are shortened and suffixed with
     /// a BLAKE3 digest of the full attribute so distinct rows never collide.
@@ -338,14 +361,22 @@ impl StatusContext {
         Self::parse(&format!("{ATTRIBUTE_CONTEXT_PREFIX}{head}~{suffix}"))
     }
 
-    /// Whether this is the aggregate or an attribute context.
+    /// Whether this is an aggregate or an attribute context. Both the
+    /// production aggregate and the isolated shadow aggregate are single
+    /// commit statuses, never check runs.
     #[must_use]
     pub fn kind(&self) -> ContextKind {
-        if self.0 == AGGREGATE_CONTEXT {
+        if self.0 == AGGREGATE_CONTEXT || self.0 == DEFAULT_SHADOW_CONTEXT {
             ContextKind::Aggregate
         } else {
             ContextKind::Attribute
         }
+    }
+
+    /// Whether this is the isolated `kiln/ci-shadow` aggregate context.
+    #[must_use]
+    pub fn is_shadow(&self) -> bool {
+        self.0 == DEFAULT_SHADOW_CONTEXT
     }
 
     #[must_use]
@@ -935,10 +966,58 @@ pub fn aggregate_update(
     sequence: u64,
     external_id: &str,
 ) -> Result<StatusUpdate, ProjectionError> {
+    aggregate_update_in_mode(
+        binding,
+        rows,
+        evaluation_complete,
+        sequence,
+        external_id,
+        AggregateMode::Production,
+    )
+}
+
+/// Which aggregate context a status plan targets.
+///
+/// `Production` is the authoritative `kiln/ci` context. `Shadow` is the
+/// isolated `kiln/ci-shadow` context, selectable only under a policy that
+/// passes [`ShadowIsolationPolicy::validate`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AggregateMode<'a> {
+    Production,
+    Shadow(&'a ShadowIsolationPolicy),
+}
+
+impl AggregateMode<'_> {
+    /// Resolve the aggregate context, failing closed for an unisolated shadow.
+    ///
+    /// # Errors
+    /// See [`StatusContext::shadow_aggregate`].
+    pub fn context(self) -> Result<StatusContext, ProjectionError> {
+        match self {
+            Self::Production => Ok(StatusContext::aggregate()),
+            Self::Shadow(policy) => StatusContext::shadow_aggregate(policy),
+        }
+    }
+}
+
+/// Build the aggregate update for a bound candidate in an explicit mode.
+///
+/// # Errors
+/// Rejects an invalid or unisolated shadow policy, plus the errors of
+/// [`StatusUpdate::for_binding`].
+pub fn aggregate_update_in_mode(
+    binding: &CandidateBinding,
+    rows: &[AttributeRow],
+    evaluation_complete: bool,
+    sequence: u64,
+    external_id: &str,
+    mode: AggregateMode<'_>,
+) -> Result<StatusUpdate, ProjectionError> {
+    let context = mode.context()?;
     let decision = reduce_aggregate(rows, evaluation_complete);
     StatusUpdate::for_binding(
         binding,
-        StatusContext::aggregate(),
+        context,
         sequence,
         decision.state,
         &decision.description,
@@ -2368,5 +2447,138 @@ mod tests {
             BadgeStatus::from_aggregate(CommitState::Error, &queued),
             BadgeStatus::Failing
         );
+    }
+}
+
+#[cfg(test)]
+mod shadow_mode_tests {
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    use super::*;
+    use crate::parity_cutover::{ShadowCacheAccess, ShadowEffectsPolicy};
+
+    const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn binding() -> CandidateBinding {
+        let hint = SourceHint::new(
+            ForgeKind::GitHub,
+            "onixresearch/kiln",
+            SHA,
+            Some("refs/heads/main"),
+            None,
+            "d-1",
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let admitted = AdmittedCandidate {
+            forge: ForgeKind::GitHub,
+            repository: RepositoryKey::parse("onixresearch/kiln").unwrap_or_else(|_| unreachable!()),
+            revision: RevisionSha::parse(SHA).unwrap_or_else(|_| unreachable!()),
+            candidate_id: "candidate-a".to_owned(),
+            kind: ProjectedRevisionKind::DefaultBranch,
+            generation: 1,
+        };
+        bind_hint(&hint, &[admitted]).unwrap_or_else(|_| unreachable!())
+    }
+
+    fn passing() -> Vec<AttributeRow> {
+        vec![AttributeRow {
+            attribute: "checks.x86_64-linux.test".to_owned(),
+            status: AttributeStatus::Succeeded,
+        }]
+    }
+
+    #[test]
+    fn production_mode_is_the_backward_compatible_default() {
+        let default = aggregate_update(&binding(), &passing(), true, 1, "run-1")
+            .unwrap_or_else(|_| unreachable!());
+        let explicit = aggregate_update_in_mode(
+            &binding(),
+            &passing(),
+            true,
+            1,
+            "run-1",
+            AggregateMode::Production,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(default, explicit);
+        assert_eq!(default.key.context.as_str(), "kiln/ci");
+    }
+
+    #[test]
+    fn shadow_mode_selects_the_isolated_commit_status_context() {
+        let policy = ShadowIsolationPolicy::reviewed_default();
+        let update = aggregate_update_in_mode(
+            &binding(),
+            &passing(),
+            true,
+            1,
+            "run-1",
+            AggregateMode::Shadow(&policy),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(update.key.context.as_str(), "kiln/ci-shadow");
+        assert!(update.key.context.is_shadow());
+        assert_eq!(update.state, CommitState::Success);
+        // One stable commit status, never a per-attribute check run.
+        assert_eq!(update.channel(), DeliveryChannel::CommitStatus);
+        let production = aggregate_update(&binding(), &passing(), true, 1, "run-1")
+            .unwrap_or_else(|_| unreachable!());
+        assert_ne!(update.key.identity(), production.key.identity());
+    }
+
+    #[test]
+    fn shadow_mode_rejects_unisolated_or_malformed_contexts() {
+        let mut cases: Vec<(&str, ShadowIsolationPolicy)> = Vec::new();
+        let mut collides_production = ShadowIsolationPolicy::reviewed_default();
+        collides_production.shadow_context = "kiln/ci".to_owned();
+        cases.push(("production collision", collides_production));
+        let mut collides_legacy = ShadowIsolationPolicy::reviewed_default();
+        collides_legacy.shadow_context = collides_legacy.legacy_context.clone();
+        cases.push(("legacy collision", collides_legacy));
+        let mut empty = ShadowIsolationPolicy::reviewed_default();
+        empty.shadow_context = String::new();
+        cases.push(("empty", empty));
+        let mut padded = ShadowIsolationPolicy::reviewed_default();
+        padded.shadow_context = " kiln/ci-shadow".to_owned();
+        cases.push(("padded", padded));
+        let mut renamed = ShadowIsolationPolicy::reviewed_default();
+        renamed.shadow_context = "kiln/other-shadow".to_owned();
+        cases.push(("non-reviewed name", renamed));
+        let mut writable_cache = ShadowIsolationPolicy::reviewed_default();
+        writable_cache.cache_access = ShadowCacheAccess::ReadWrite;
+        cases.push(("cache write", writable_cache));
+        let mut effects = ShadowIsolationPolicy::reviewed_default();
+        effects.production_effects = ShadowEffectsPolicy::Enabled;
+        cases.push(("production effects", effects));
+        let mut overlapping_gc = ShadowIsolationPolicy::reviewed_default();
+        overlapping_gc.shadow_gc_root_prefix = "/nix/var/nix/gcroots/kiln".to_string();
+        cases.push(("gc overlap", overlapping_gc));
+        let mut other_production = ShadowIsolationPolicy::reviewed_default();
+        other_production.production_context = "kiln/prod".to_owned();
+        cases.push(("non-aggregate production context", other_production));
+        for (name, policy) in cases {
+            let result = aggregate_update_in_mode(
+                &binding(),
+                &passing(),
+                true,
+                1,
+                "run-1",
+                AggregateMode::Shadow(&policy),
+            );
+            assert!(result.is_err(), "{name} must fail closed");
+        }
+        assert_eq!(
+            StatusContext::shadow_aggregate(&ShadowIsolationPolicy::reviewed_default())
+                .map(|context| context.as_str().to_owned()),
+            Ok("kiln/ci-shadow".to_owned())
+        );
+    }
+
+    #[test]
+    fn shadow_context_never_aliases_the_production_aggregate() {
+        let shadow = StatusContext::parse("kiln/ci-shadow").unwrap_or_else(|_| unreachable!());
+        assert_ne!(shadow, StatusContext::aggregate());
+        assert!(!StatusContext::aggregate().is_shadow());
     }
 }

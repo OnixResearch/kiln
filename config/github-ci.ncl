@@ -39,6 +39,9 @@ fun input =>
           | optional,
         webhook_secret | c.SecretReference,
         status_secret | c.SecretReference,
+        # Optional shadow mode: "kiln/ci-shadow" publishes the isolated shadow
+        # aggregate; omitted keeps the authoritative "kiln/ci" default.
+        status_context | c.StatusContext | optional,
         workflow | c.Workflow,
       }
   in
@@ -69,7 +72,11 @@ fun input =>
     status = {
       owner = settings.owner,
       repository = settings.repository,
-      context = "kiln/ci",
+      context =
+        if std.record.has_field "status_context" settings then
+          settings.status_context
+        else
+          "kiln/ci",
       maximum_response_bytes = StatusResponseBytes,
       maximum_pages = StatusPages,
       timeout_ms = StatusMilliseconds,

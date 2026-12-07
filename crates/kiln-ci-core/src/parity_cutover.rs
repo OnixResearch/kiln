@@ -725,6 +725,26 @@ pub struct ShadowSideEffectAttempt {
 }
 
 impl ShadowIsolationPolicy {
+    /// Reviewed isolated policy: `kiln/ci-shadow` beside the production
+    /// `kiln/ci` and legacy `buildbot/nix-build` contexts, read-only cache,
+    /// production effects disabled, and shadow GC roots disjoint from both.
+    #[must_use]
+    pub fn reviewed_default() -> Self {
+        Self {
+            shadow_context: DEFAULT_SHADOW_CONTEXT.to_string(),
+            legacy_context: DEFAULT_LEGACY_CONTEXT.to_string(),
+            production_context: DEFAULT_CUTOVER_CONTEXT.to_string(),
+            shadow_gc_root_prefix: "/nix/var/nix/gcroots/kiln-shadow".to_string(),
+            legacy_gc_root_prefixes: alloc::vec![
+                "/var/www/buildbot/nix-outputs".to_string(),
+                "/nix/var/nix/gcroots/per-user/buildbot".to_string(),
+            ],
+            production_gc_root_prefix: "/nix/var/nix/gcroots/kiln".to_string(),
+            cache_access: ShadowCacheAccess::ReadOnly,
+            production_effects: ShadowEffectsPolicy::Disabled,
+        }
+    }
+
     /// Validates strict shadow isolation:
     /// - isolated status context distinct from both legacy and production contexts;
     /// - isolated GC-root prefix non-overlapping with all legacy and production prefixes;

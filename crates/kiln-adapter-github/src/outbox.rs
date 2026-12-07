@@ -28,6 +28,7 @@ use kiln_ci_core::forge_projection::{
     DeliveryRequest, DeliveryResult, ForgeKind, OutboxLimits, OutboxSnapshot, ProjectionError,
     SourceHint, StatusContext, StatusOutbox, StatusUpdate, bind_hint,
 };
+use kiln_ci_core::parity_cutover::ShadowIsolationPolicy;
 use kiln_types::ContentId;
 use kiln_provider_api::{PortFailure, PortResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -242,10 +243,13 @@ pub struct GithubOutboxSink<P> {
     repository: kiln_ci_core::forge_projection::RepositoryKey,
     owner: String,
     name: String,
+    /// `Some` pins this sink to the isolated shadow aggregate context.
+    shadow_context: Option<StatusContext>,
 }
 
 impl<P> GithubOutboxSink<P> {
-    /// Bind a sink to one repository.
+    /// Bind a production sink to one repository. It publishes `kiln/ci` and
+    /// attribute rows, and refuses the shadow context (no isolation proof).
     ///
     /// # Errors
     /// Rejects malformed owner or repository names.
@@ -257,7 +261,59 @@ impl<P> GithubOutboxSink<P> {
             repository,
             owner: owner.to_owned(),
             name: name.to_owned(),
+            shadow_context: None,
         })
+    }
+
+    /// Bind a shadow sink to one repository under a validated
+    /// [`ShadowIsolationPolicy`]. It publishes only the isolated
+    /// `kiln/ci-shadow` commit status: never `kiln/ci`, never an attribute
+    /// check run, so shadow runs hold no production write authority.
+    ///
+    /// # Errors
+    /// Rejects malformed owner or repository names and any invalid,
+    /// empty or unisolated shadow policy.
+    pub fn new_shadow(
+        port: P,
+        owner: &str,
+        name: &str,
+        policy: &ShadowIsolationPolicy,
+    ) -> PortResult<Self> {
+        let context = StatusContext::shadow_aggregate(policy).map_err(projection_failure)?;
+        let mut sink = Self::new(port, owner, name)?;
+        sink.shadow_context = Some(context);
+        Ok(sink)
+    }
+
+    fn admit_isolation(&self, request: &DeliveryRequest) -> PortResult<()> {
+        match &self.shadow_context {
+            Some(shadow) => {
+                if &request.key.context != shadow
+                    || request.channel != DeliveryChannel::CommitStatus
+                {
+                    return Err(domain(
+                        "github_outbox_shadow_isolation",
+                        "outbox.context",
+                        "A shadow sink publishes only the isolated shadow commit status",
+                    ));
+                }
+            }
+            None => {
+                if request.key.context.is_shadow() {
+                    return Err(domain(
+                        "github_outbox_shadow_unisolated",
+                        "outbox.context",
+                        "The shadow context requires a sink pinned by a shadow isolation policy",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The isolated shadow context this sink is pinned to, if any.
+    pub fn shadow_context(&self) -> Option<&StatusContext> {
+        self.shadow_context.as_ref()
     }
 
     pub fn port(&self) -> &P {
@@ -271,6 +327,7 @@ impl<P> GithubOutboxSink<P> {
 
 impl<P: StatusPort + CheckRunPort> ForgeStatusSink for GithubOutboxSink<P> {
     fn deliver(&mut self, request: &DeliveryRequest) -> PortResult<()> {
+        self.admit_isolation(request)?;
         if request.key.forge != FORGE || request.key.repository != self.repository {
             return Err(domain(
                 "github_outbox_binding",

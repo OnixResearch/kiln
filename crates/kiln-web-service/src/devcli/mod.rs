@@ -5,6 +5,7 @@ mod actions;
 mod config;
 mod entry;
 mod ops;
+mod shadow_status;
 mod tail;
 mod transport;
 

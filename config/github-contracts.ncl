@@ -41,6 +41,14 @@ let OwnerContract =
     && std.string.is_match "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" value
   )
 in
+# Aggregate status context: authoritative `kiln/ci` (default) or the isolated
+# `kiln/ci-shadow` used only under the shadow isolation policy. Anything else,
+# including attribute contexts, is rejected.
+let StatusContextContract =
+  std.contract.from_predicate (fun value =>
+    value == "kiln/ci" || value == "kiln/ci-shadow"
+  )
+in
 let SecretName =
   std.contract.from_predicate (fun value =>
     std.is_string value
@@ -155,7 +163,7 @@ let ServiceProfileContract = {
     | {
       owner | OwnerContract,
       repository | ComponentContract,
-      context | std.contract.from_predicate (fun value => value == "kiln/ci"),
+      context | StatusContextContract,
       maximum_response_bytes | BoundedIntegerContract 1 4194304,
       maximum_pages | BoundedIntegerContract 1 100,
       timeout_ms | BoundedIntegerContract 1 120000,
@@ -193,6 +201,7 @@ in
   AbsolutePath = AbsolutePathContract,
   Blake3 = Blake3Contract,
   Owner = OwnerContract,
+  StatusContext = StatusContextContract,
   Component = ComponentContract,
   SecretReference = SecretReferenceContract,
   Nullable = NullableContract,
