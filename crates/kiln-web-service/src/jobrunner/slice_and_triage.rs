@@ -10,20 +10,24 @@
 //!   and [`kiln_core::failure_triage::RepairAction`] to a typed
 //!   [`JobTriageAction`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use kiln_build_graph::{FullRebuildReason, SliceError, compute_affected_slice};
+use kiln_core::ci_scheduler::{
+    AdmittedStepPlan, CapabilityTier, StepEffectKind, StepExecutionTracker, StepNode, StepPlan,
+    admit_step_plan,
+};
 use kiln_core::failure_triage::{
-    FailureClass, GateFailureReceipt, MAX_STDERR_EXCERPT_BYTES, RepairAction, RepairWorkSpec,
-    RetryHistory, TriageError, classify_gate_failure,
+    FailureClass, GateFailureReceipt, MAX_AUTO_RETRIES, MAX_STDERR_EXCERPT_BYTES, RepairAction,
+    RepairWorkSpec, RetryHistory, TriageError, classify_gate_failure,
 };
 use kiln_core::mneme_recall::{
     EnrichedRepairDispatch, MAX_RECALL_RESULTS, MnemeRecallError, MnemeRepairMemoryEntry,
     build_recall_query, enrich_repair_dispatch, rank_repair_memories,
 };
-use kiln_core::monorepo::{BuildGraph, blake3_framed_identity};
-use kiln_core::types::{CandidateId, ContentId};
+use kiln_core::monorepo::{BuildGraph, ChangedFiles, GraphResult, blake3_framed_identity};
+use kiln_core::types::{Alias, CandidateId, ContentId};
 
 /// Domain separation tag for job-runner synthetic stack identities when no
 /// explicit speculative stack identity was supplied by the binding.
@@ -123,6 +127,306 @@ pub(crate) fn step_selected_for_execution<'a>(
         Some(plan) => plan.allows_target(step_node_id),
         None => true,
     }
+}
+
+/// Decide whether a configured worker [`Step`] should execute given the active
+/// run binding's node identifiers and an optional affected-slice plan, matching
+/// against `step.target_id` (or `step.node_id` when unset).
+#[must_use]
+pub(crate) fn step_selected_for_execution_with_target<'a>(
+    step: &crate::jobrunner::exec::cfg::Step,
+    binding_node_ids: impl IntoIterator<Item = &'a str>,
+    slice_plan: Option<&JobSlicePlan>,
+) -> bool {
+    if !binding_node_ids.into_iter().any(|id| id == step.node_id) {
+        return false;
+    }
+    let target = step.target_id.as_deref().unwrap_or(&step.node_id);
+    step_selected_for_execution(target, [target], slice_plan)
+}
+
+/// Resolve an exact [`JobSlicePlan`] from explicit changed paths, CLI/env
+/// changed paths (`KILN_CHANGED_PATHS`), or a base Git revision
+/// (`KILN_BASE_REVISION`).
+///
+/// Preserves exact full-run fallback (`Ok(None)`) when neither changed paths nor
+/// a base revision are supplied, when changed-file diffing falls back, or when
+/// no `BuildGraph` is configured or discoverable. Fails closed on escaping
+/// paths, invalid revisions, or cyclic build graphs.
+pub(crate) fn resolve_job_slice_plan(
+    profile: &crate::jobrunner::exec::cfg::WorkerProfile,
+    context: &crate::jobrunner::exec::cfg::SourceContext,
+    cli_changed_paths: &[String],
+    cli_base_revision: Option<&str>,
+) -> Result<Option<JobSlicePlan>, String> {
+    let changed = resolve_changed_paths(profile, context, cli_changed_paths, cli_base_revision)?;
+    let Some(changed_paths) = changed else {
+        return Ok(None);
+    };
+    if let Some(graph) = &profile.build_graph {
+        return plan_job_affected_slice(graph, &changed_paths)
+            .map(Some)
+            .map_err(|err| format!("affected slice planning failed: {err}"));
+    }
+    // Always validate repository-relative changed paths (failing closed on
+    // parent escapes, absolute paths, or over-bound inputs) even when no
+    // manifest graph is discovered.
+    let root_check = plan_job_affected_slice(&BuildGraph::default(), &changed_paths)
+        .map_err(|err| format!("affected slice planning failed: {err}"))?;
+    if matches!(root_check, JobSlicePlan::FullRebuild { .. }) {
+        return Ok(Some(root_check));
+    }
+    let Some(discovered) = discover_repo_build_graph(&profile.repository_path, &context.revision)
+    else {
+        return Ok(None);
+    };
+    plan_job_affected_slice(&discovered, &changed_paths)
+        .map(Some)
+        .map_err(|err| format!("affected slice planning failed: {err}"))
+}
+
+fn resolve_changed_paths(
+    profile: &crate::jobrunner::exec::cfg::WorkerProfile,
+    context: &crate::jobrunner::exec::cfg::SourceContext,
+    cli_changed_paths: &[String],
+    cli_base_revision: Option<&str>,
+) -> Result<Option<Vec<String>>, String> {
+    if !cli_changed_paths.is_empty() {
+        return Ok(Some(cli_changed_paths.to_vec()));
+    }
+    if !profile.changed_paths.is_empty() {
+        return Ok(Some(profile.changed_paths.clone()));
+    }
+    if let Some(raw) = crate::host::env_var("KILN_CHANGED_PATHS") {
+        let parsed: Vec<String> = raw
+            .split([',', '\n'])
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !parsed.is_empty() {
+            return Ok(Some(parsed));
+        }
+    }
+    let base_revision = cli_base_revision
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            profile
+                .base_revision
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            crate::host::env_var("KILN_BASE_REVISION")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    let Some(base_rev) = base_revision else {
+        return Ok(None);
+    };
+    if !crate::jobrunner::exec::cfg::hex(&base_rev, 20) || base_rev.bytes().all(|b| b == b'0') {
+        return Err("worker base revision invalid".into());
+    }
+    match kiln_review_service::monorepo::changed_files_at(
+        &profile.repository_path,
+        Some(&base_rev),
+        &context.revision,
+    ) {
+        ChangedFiles::Exact(paths) => Ok(Some(paths.into_iter().collect())),
+        ChangedFiles::Fallback(_) => Ok(None),
+    }
+}
+
+fn discover_repo_build_graph(repository_path: &std::path::Path, revision: &str) -> Option<BuildGraph> {
+    let repository = git2::Repository::open(repository_path).ok()?;
+    let tree = kiln_review_service::monorepo::manifest_tree(&repository, revision).ok()?;
+    for facts in [
+        kiln_build_graph::cargo_graph(&tree),
+        kiln_build_graph::nix_graph(&tree),
+    ] {
+        if let GraphResult::Available(graph) = facts.result
+            && !graph.packages.is_empty()
+        {
+            return Some(graph);
+        }
+    }
+    None
+}
+
+/// Effective retry limit for a step, bounded by [`MAX_AUTO_RETRIES`].
+#[must_use]
+pub(crate) fn effective_step_retry_limit(step: &crate::jobrunner::exec::cfg::Step) -> u8 {
+    if step.retry_limit > 0 {
+        step.retry_limit.min(MAX_AUTO_RETRIES)
+    } else {
+        MAX_AUTO_RETRIES
+    }
+}
+
+/// Admitted step schedule projected onto the selected slice and run binding.
+#[derive(Debug)]
+pub(crate) struct AdmittedStepSchedule {
+    pub(crate) tracker: StepExecutionTracker,
+    pub(crate) step_indices: BTreeMap<String, usize>,
+    pub(crate) execution_order: Vec<String>,
+    pub(crate) effective_deps: BTreeMap<String, Vec<String>>,
+    pub(crate) skipped_steps: Vec<String>,
+}
+
+/// Admit the full step DAG via `kiln_core::ci_scheduler::admit_step_plan`
+/// (enforcing acyclicity, valid dependencies, and capability isolation), then
+/// project the selected steps into an executable [`AdmittedStepSchedule`].
+///
+/// Returns `Ok(None)` when all steps were cleanly skipped by `slice_plan`.
+pub(crate) fn build_admitted_step_tracker(
+    profile: &crate::jobrunner::exec::cfg::WorkerProfile,
+    binding: &crate::jobrunner::rpc::http::RunBinding,
+    slice_plan: Option<&JobSlicePlan>,
+) -> Result<Option<AdmittedStepSchedule>, String> {
+    let candidate_raw = if binding.id.trim().is_empty() {
+        "job-run"
+    } else {
+        binding.id.as_str()
+    };
+    let candidate_id = CandidateId::new(candidate_raw)
+        .or_else(|_| CandidateId::new("job-run"))
+        .map_err(|err| format!("step plan candidate invalid: {}", err.message))?;
+    let capability_tier = if binding.is_untrusted() {
+        CapabilityTier::UntrustedTryOrFork
+    } else {
+        CapabilityTier::TrustedCanonical
+    };
+
+    let mut all_nodes = Vec::with_capacity(profile.steps.len());
+    let mut step_indices = BTreeMap::new();
+    for (idx, step) in profile.steps.iter().enumerate() {
+        let id = Alias::new(step.node_id.clone())
+            .map_err(|err| format!("step node id invalid: {}", err.message))?;
+        let kind = Alias::new("jobrunner-step")
+            .map_err(|err| format!("step kind invalid: {}", err.message))?;
+        let mut deps = Vec::with_capacity(step.depends_on.len());
+        for dep in &step.depends_on {
+            let dep_alias = Alias::new(dep.clone())
+                .map_err(|err| format!("step dependency id invalid: {}", err.message))?;
+            deps.push(dep_alias);
+        }
+        all_nodes.push(StepNode {
+            id,
+            kind,
+            effect: step.effect.unwrap_or(StepEffectKind::Build),
+            depends_on: deps,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            retry_limit: effective_step_retry_limit(step),
+        });
+        step_indices.insert(step.node_id.clone(), idx);
+    }
+
+    let full_plan = StepPlan {
+        candidate_id: candidate_id.clone(),
+        capability_tier,
+        steps: all_nodes,
+    };
+    let full_admitted: AdmittedStepPlan = admit_step_plan(&full_plan, None)
+        .map_err(|err| format!("step plan admission failed ({}): {}", err.code, err.message))?;
+
+    let binding_ids: Vec<&str> = binding.nodes.iter().map(|node| node.id.as_str()).collect();
+    let selected_ids: BTreeSet<String> = profile
+        .steps
+        .iter()
+        .filter(|step| {
+            step_selected_for_execution_with_target(step, binding_ids.iter().copied(), slice_plan)
+        })
+        .map(|step| step.node_id.clone())
+        .collect();
+    let skipped_steps: Vec<String> = profile
+        .steps
+        .iter()
+        .filter(|step| !selected_ids.contains(&step.node_id))
+        .map(|step| step.node_id.clone())
+        .collect();
+
+    if selected_ids.is_empty() {
+        return Ok(None);
+    }
+
+    // Propagate selected transitive ancestors so skipping an unaffected intermediate
+    // dependency never strands a downstream selected step or loses ordering.
+    let mut selected_ancestors: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for alias in full_admitted.topological_order() {
+        let id = alias.as_str();
+        let mut effective = BTreeSet::new();
+        if let Some(node) = full_admitted.step(alias) {
+            for dep in &node.depends_on {
+                let dep_str = dep.as_str();
+                if selected_ids.contains(dep_str) {
+                    effective.insert(dep_str.to_owned());
+                } else if let Some(inherited) = selected_ancestors.get(dep_str) {
+                    effective.extend(inherited.iter().cloned());
+                }
+            }
+        }
+        selected_ancestors.insert(id.to_owned(), effective);
+    }
+
+    let mut selected_nodes = Vec::with_capacity(selected_ids.len());
+    let mut effective_deps = BTreeMap::new();
+    for step in &profile.steps {
+        if !selected_ids.contains(&step.node_id) {
+            continue;
+        }
+        let id = Alias::new(step.node_id.clone())
+            .map_err(|err| format!("selected step id invalid: {}", err.message))?;
+        let kind = Alias::new("jobrunner-step")
+            .map_err(|err| format!("selected step kind invalid: {}", err.message))?;
+        let dep_names: Vec<String> = selected_ancestors
+            .get(&step.node_id)
+            .into_iter()
+            .flat_map(|set| set.iter())
+            .cloned()
+            .collect();
+        let deps = dep_names
+            .iter()
+            .map(|dep| {
+                Alias::new(dep.clone())
+                    .map_err(|err| format!("selected step dep invalid: {}", err.message))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        effective_deps.insert(step.node_id.clone(), dep_names);
+        selected_nodes.push(StepNode {
+            id,
+            kind,
+            effect: step.effect.unwrap_or(StepEffectKind::Build),
+            depends_on: deps,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            retry_limit: effective_step_retry_limit(step),
+        });
+    }
+
+    let selected_plan = StepPlan {
+        candidate_id,
+        capability_tier,
+        steps: selected_nodes,
+    };
+    let admitted_selected = admit_step_plan(&selected_plan, None)
+        .map_err(|err| format!("selected step plan admission failed ({}): {}", err.code, err.message))?;
+    let execution_order = admitted_selected
+        .topological_order()
+        .iter()
+        .map(|alias| alias.as_str().to_owned())
+        .collect();
+    Ok(Some(AdmittedStepSchedule {
+        tracker: StepExecutionTracker::from_plan(admitted_selected),
+        step_indices,
+        execution_order,
+        effective_deps,
+        skipped_steps,
+    }))
 }
 
 /// Exhaustive autonomous action selected when a job step fails.
@@ -340,16 +644,38 @@ impl BoundedStderrExcerpt {
     }
 }
 
+/// Derive the deterministic BLAKE3 stack identity for a job step.
+#[must_use]
+pub(crate) fn job_step_stack_identity(
+    binding: &crate::jobrunner::rpc::http::RunBinding,
+    step_node_id: &str,
+    slice_plan: Option<&JobSlicePlan>,
+) -> ContentId {
+    match slice_plan {
+        Some(plan) => plan.slice_identity().clone(),
+        None => blake3_framed_identity(
+            JOB_STACK_IDENTITY_DOMAIN,
+            &[
+                ("run_id", binding.id.as_bytes()),
+                ("source_revision", binding.source_revision.as_bytes()),
+                ("canonical_tree", binding.canonical_tree.as_bytes()),
+                ("node_id", step_node_id.as_bytes()),
+            ],
+        ),
+    }
+}
+
 /// Construct a [`GateFailureReceipt`] from live job-runner step execution facts
-/// and classify it through [`triage_failed_job`].
-pub(crate) fn record_step_failure_triage(
+/// and classify it through [`triage_failed_job_with_mneme`].
+pub(crate) fn triage_step_failure_with_mneme(
     binding: &crate::jobrunner::rpc::http::RunBinding,
     step: &crate::worker::Step,
     exit_code: i32,
     stderr_excerpt: &BoundedStderrExcerpt,
-    slice_plan: Option<&JobSlicePlan>,
+    stack_identity: &ContentId,
     retry_history: &RetryHistory,
-) -> Option<JobTriageAction> {
+    memories: &[MnemeRepairMemoryEntry],
+) -> Result<EnrichedJobTriageAction, EnrichedTriageError> {
     let candidate_raw = if binding.id.trim().is_empty() {
         "job-run"
     } else {
@@ -357,24 +683,19 @@ pub(crate) fn record_step_failure_triage(
     };
     let candidate_id = CandidateId::new(candidate_raw)
         .or_else(|_| CandidateId::new("job-run"))
-        .ok()?;
-    let stack_identity = match slice_plan {
-        Some(plan) => plan.slice_identity().clone(),
-        None => blake3_framed_identity(
-            JOB_STACK_IDENTITY_DOMAIN,
-            &[
-                ("run_id", binding.id.as_bytes()),
-                ("attempt_id", binding.attempt_id.as_bytes()),
-                ("source_revision", binding.source_revision.as_bytes()),
-                ("node_id", step.node_id.as_bytes()),
-            ],
-        ),
-    };
-    let target_unit = binding
-        .project_root
+        .map_err(|_| EnrichedTriageError::Triage(TriageError::EmptyGateId))?;
+    let target_unit = step
+        .target_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            binding
+                .project_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or(step.node_id.as_str())
         .to_owned();
     let program = step.program.to_string_lossy();
@@ -385,7 +706,7 @@ pub(crate) fn record_step_failure_triage(
     };
     let receipt = GateFailureReceipt {
         candidate_id,
-        stack_identity,
+        stack_identity: stack_identity.clone(),
         gate_id: step.node_id.clone(),
         target_unit,
         exit_code: Some(exit_code),
@@ -395,7 +716,7 @@ pub(crate) fn record_step_failure_triage(
         command,
     };
     let stderr_text = stderr_excerpt.to_lossy_bounded_string();
-    triage_failed_job(&receipt, &stderr_text, retry_history).ok()
+    triage_failed_job_with_mneme(&receipt, &stderr_text, retry_history, memories)
 }
 
 #[cfg(test)]

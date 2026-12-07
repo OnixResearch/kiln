@@ -3,8 +3,15 @@
 pub(crate) mod converge;
 mod init;
 pub(crate) mod occupancy;
+pub(crate) mod reconcile_driver;
 pub(crate) mod sessions;
+pub(crate) mod swarm;
 pub(crate) mod sweep;
+
+pub use self::reconcile_driver::ReconcileDriverMode;
+
+/// Default cadence (milliseconds) between automatic merge-train driver steps in `tick()`.
+const DEFAULT_MERGE_TRAIN_STEP_INTERVAL_MS: u64 = 5_000;
 
 /// What one tick did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,7 +51,24 @@ pub struct Dispatcher {
     pub(crate) pressure_sampler: crate::telemetry::PressureSampler,
     pub(crate) last_deferred: Vec<(String, String)>,
     pub(crate) reconciler: crate::reconcile_exec::ReconcileExecutor,
+    pub(crate) reconcile_dry_run: bool,
+    pub(crate) reconcile_driver_mode: ReconcileDriverMode,
+    pub(crate) reconcile_driver_overridden: bool,
+    pub(crate) deploy_binary: std::path::PathBuf,
+    pub(crate) deploy_working_dir: std::path::PathBuf,
     pub(crate) last_cairn_import_ms: Option<u64>,
+    pub(crate) foreign_cache: Option<sweep::CachedForeignClaims>,
+    pub(crate) foreign_stale_ttl_ms: u64,
+    pub(crate) allow_local_fence_on_cold_outage: bool,
+    pub(crate) foreign_degraded_count: u64,
+    pub(crate) tenant_quotas: Vec<kiln_fleet_core::fairness::TenantQuota>,
+    pub(crate) last_swarm_watchdog_ms: Option<u64>,
+    pub(crate) swarm_watchdog_interval_ms: u64,
+    pub(crate) failover_models: Vec<String>,
+    pub(crate) swarm_failover_count: u64,
+    pub(crate) merge_train_driver: Option<crate::merge_train::MergeTrainDriver>,
+    pub(crate) last_merge_train_step_ms: Option<u64>,
+    pub(crate) merge_train_step_interval_ms: u64,
 }
 
 impl Dispatcher {
@@ -63,7 +87,27 @@ impl Dispatcher {
         if let Some(client) = &herdr {
             service.set_herdr(client.clone());
         }
-        let reconciler = crate::reconcile_exec::ReconcileExecutor::new_dry_run(&config.machine);
+        let deploy_binary = reconcile_driver::resolve_deploy_binary();
+        let deploy_working_dir = reconcile_driver::resolve_deploy_working_dir(&service);
+        let reconcile_dry_run = reconcile_driver::default_reconcile_dry_run();
+        let is_autonomous = service.live_policy_snapshot().autonomous_reconcile;
+        let (reconciler, reconcile_driver_mode) = reconcile_driver::build_reconcile_executor(
+            &config.machine,
+            &deploy_binary,
+            &deploy_working_dir,
+            is_autonomous,
+            reconcile_dry_run,
+        );
+        let total_slots = super::helpers::fairness::compute_total_attempt_slots(&service)
+            .unwrap_or(kiln_fleet_core::fairness::DEFAULT_MAX_ACTIVE_ATTEMPTS);
+        let tenant_quotas = super::helpers::fairness::build_tenant_quotas(
+            &service,
+            &[],
+            &[],
+            &[],
+            total_slots,
+        );
+        let merge_train_driver = init_merge_train_driver(&config, &deploy_working_dir);
         Ok(Self {
             store,
             service,
@@ -72,16 +116,55 @@ impl Dispatcher {
             pressure_sampler: crate::telemetry::PressureSampler::default(),
             last_deferred: Vec::new(),
             reconciler,
+            reconcile_dry_run,
+            reconcile_driver_mode,
+            reconcile_driver_overridden: false,
+            deploy_binary,
+            deploy_working_dir,
             last_cairn_import_ms: None,
+            foreign_cache: None,
+            foreign_stale_ttl_ms: sweep::DEFAULT_FOREIGN_CLAIM_STALE_TTL_MS,
+            allow_local_fence_on_cold_outage: true,
+            foreign_degraded_count: 0,
+            tenant_quotas,
+            last_swarm_watchdog_ms: None,
+            swarm_watchdog_interval_ms: swarm::DEFAULT_SWARM_WATCHDOG_INTERVAL_MS,
+            failover_models: swarm::DEFAULT_FAILOVER_MODELS
+                .iter()
+                .map(|m| (*m).to_owned())
+                .collect(),
+            swarm_failover_count: 0,
+            merge_train_driver,
+            last_merge_train_step_ms: None,
+            merge_train_step_interval_ms: DEFAULT_MERGE_TRAIN_STEP_INTERVAL_MS,
         })
     }
 
-    /// Replace the reconciliation [`crate::reconcile_exec::DeployDriver`] (defaults to dry-run).
+    /// Replace the reconciliation [`crate::reconcile_exec::DeployDriver`].
     pub fn set_reconcile_driver(
         &mut self,
         driver: std::sync::Arc<dyn crate::reconcile_exec::DeployDriver>,
     ) {
+        self.reconcile_driver_overridden = true;
+        self.reconcile_driver_mode = ReconcileDriverMode::Custom;
         self.reconciler.set_driver(driver);
+    }
+
+    /// Configure explicit per-tenant DRF fair-share quotas used during dispatch
+    /// candidate ranking.
+    pub fn set_tenant_quotas(&mut self, quotas: Vec<kiln_fleet_core::fairness::TenantQuota>) {
+        self.tenant_quotas = quotas;
+    }
+
+    /// Replace the active speculative merge-train driver (e.g., for testing or
+    /// custom `jj` + `branchfs` ports).
+    pub fn set_merge_train_driver(&mut self, driver: Option<crate::merge_train::MergeTrainDriver>) {
+        self.merge_train_driver = driver;
+    }
+
+    /// Override the bounded interval (milliseconds) between merge-train driver steps.
+    pub fn set_merge_train_step_interval_ms(&mut self, interval_ms: u64) {
+        self.merge_train_step_interval_ms = interval_ms;
     }
 
     /// Enable or disable live host `/proc` and SSH resource pressure sampling.
@@ -133,18 +216,18 @@ impl Dispatcher {
             self.recover_expired(now_ms)?;
         }
         let (window, foreign) = self.read_swarm_foreign(now_ms);
-        self.claim_expiry_pass(
-            now_ms,
-            &config.machine,
-            foreign.as_deref().unwrap_or_default(),
-        )?;
+        let effective_foreign = self.effective_foreign_claims(foreign.as_deref(), now_ms);
+        self.claim_expiry_pass(now_ms, &config.machine, &effective_foreign)?;
         self.mirror_swarm_claims(window.as_deref())?;
+        self.autonomous_swarm_watchdog_step(now_ms);
         if config.dispatch.cairn_auto_import {
             self.cairn_auto_import_step(now_ms);
         }
+        self.sync_reconcile_driver(live_policy.autonomous_reconcile);
         if live_policy.autonomous_reconcile {
-            self.autonomous_reconcile_step(now_ms, foreign.as_deref().unwrap_or_default());
+            self.autonomous_reconcile_step(now_ms, &effective_foreign);
         }
+        self.merge_train_driver_step(now_ms);
         let Some(herdr) = self.herdr.clone() else {
             self.service
                 .record_tick_summary(crate::controls::summarize_tick(
@@ -157,6 +240,44 @@ impl Dispatcher {
             return Ok(TickReport::default());
         };
         self.dispatch_herdr_tick(&herdr, &config, &live_policy, foreign.as_deref(), now_ms)
+    }
+
+    fn merge_train_driver_step(&mut self, now_ms: u64) {
+        if let Some(last_ms) = self.last_merge_train_step_ms
+            && now_ms.saturating_sub(last_ms) < self.merge_train_step_interval_ms
+        {
+            return;
+        }
+        let Some(driver) = self.merge_train_driver.as_mut() else {
+            return;
+        };
+        self.last_merge_train_step_ms = Some(now_ms);
+        match driver.step(now_ms) {
+            Ok(report)
+                if !report.landed_prefixes.is_empty()
+                    || !report.evicted_candidates.is_empty()
+                    || !report.bisect_probes_scheduled.is_empty() =>
+            {
+                self.service.notify_watch();
+                crate::log::info(
+                    "dispatch.merge_train_step",
+                    serde_json::json!({
+                        "observed_ms": now_ms,
+                        "synced": report.speculative_synced,
+                        "landed_batches": report.landed_prefixes.len(),
+                        "evicted": report.evicted_candidates.len(),
+                        "bisect_probes": report.bisect_probes_scheduled.len(),
+                    }),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                crate::log::warn(
+                    "dispatch.merge_train_step_failed",
+                    serde_json::json!({ "observed_ms": now_ms, "error": error }),
+                );
+            }
+        }
     }
 
     fn dispatch_herdr_tick(
@@ -238,6 +359,42 @@ impl Dispatcher {
         }
         performed
     }
+}
+
+fn init_merge_train_driver(
+    config: &crate::config::FleetConfig,
+    working_dir: &std::path::Path,
+) -> Option<crate::merge_train::MergeTrainDriver> {
+    let store = match crate::merge_train::MergeTrainStore::open(&config.implementer.database) {
+        Ok(store) => std::sync::Arc::new(store),
+        Err(error) => {
+            crate::log::warn(
+                "dispatch.merge_train_init_failed",
+                serde_json::json!({ "error": error }),
+            );
+            return None;
+        }
+    };
+    let state_root = config
+        .implementer
+        .database
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(
+            || std::path::PathBuf::from("kiln-speculative-train"),
+            |parent| parent.join("speculative-train"),
+        );
+    let port = std::sync::Arc::new(crate::merge_train::SubprocessSpeculativePort::new(
+        std::path::PathBuf::from("jj"),
+        std::path::PathBuf::from(super::helpers::constants::BRANCHFS_FUSE_PROGRAM),
+        working_dir.to_path_buf(),
+        state_root,
+    ));
+    Some(crate::merge_train::MergeTrainDriver::new(
+        store,
+        port,
+        config.merge_train_hooks.clone(),
+    ))
 }
 
 fn record_global_deferral(

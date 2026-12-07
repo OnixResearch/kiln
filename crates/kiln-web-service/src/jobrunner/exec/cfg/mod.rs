@@ -2,6 +2,7 @@ mod check;
 mod model;
 mod stage;
 
+pub(crate) use self::model::DEFAULT_STEP_CONCURRENCY;
 pub use self::model::{Step, WorkerProfile};
 pub use self::stage::SourceContext;
 

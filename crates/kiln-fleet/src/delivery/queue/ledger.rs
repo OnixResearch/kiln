@@ -1,4 +1,5 @@
-//! Durable SQLite-backed persistence shell for the merge train state machine.
+//! Durable SQLite-backed persistence shell for the merge train state machine
+//! and speculative bisecting train state machine.
 
 /// Hard SQLite page ceiling (4096 * 4 KiB = 16 MiB) preventing unbounded DB growth.
 const MAX_MERGE_TRAIN_DB_PAGES: u32 = 4_096;
@@ -15,6 +16,24 @@ pub enum MergeTrainStoreError {
 }
 
 impl std::fmt::Display for MergeTrainStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Domain(err) => write!(f, "{err}"),
+            Self::Storage(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Error returned by [`MergeTrainStore`] speculative train mutations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SpeculativeStoreError {
+    /// Domain validation or transition refusal from `kiln_ci_core::speculative_train`.
+    Domain(kiln_ci_core::speculative_train::TrainError),
+    /// SQLite I/O, locking, encoding, or corruption failure.
+    Storage(String),
+}
+
+impl std::fmt::Display for SpeculativeStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Domain(err) => write!(f, "{err}"),
@@ -88,11 +107,18 @@ impl MergeTrainStore {
                      schema TEXT NOT NULL,
                      document BLOB NOT NULL,
                      updated_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS speculative_train_state (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     schema TEXT NOT NULL,
+                     document BLOB NOT NULL,
+                     updated_ms INTEGER NOT NULL
                  );",
             )
             .map_err(|error| format!("cannot initialize merge train schema: {error}"))?;
 
         let _initial_state = super::codec::load_state_from_conn(&connection)?;
+        let _initial_spec = super::codec::load_speculative_state_from_conn(&connection)?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -116,6 +142,20 @@ impl MergeTrainStore {
             .lock()
             .map_err(|_| "merge train store lock is poisoned".to_owned())?;
         super::codec::load_state_from_conn(&guard)
+    }
+
+    /// Load the latest persisted [`kiln_ci_core::speculative_train::SpeculativeTrainState`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic if the lock is poisoned or SQLite read/decode fails.
+    pub fn load_speculative_state(
+        &self,
+    ) -> Result<kiln_ci_core::speculative_train::SpeculativeTrainState, String> {
+        let guard = self
+            .connection
+            .lock()
+            .map_err(|_| "merge train store lock is poisoned".to_owned())?;
+        super::codec::load_speculative_state_from_conn(&guard)
     }
 
     /// Return the read-only [`kiln_review_core::merge_train::MergeTrainStatus`] summary from persisted state.
@@ -221,5 +261,78 @@ impl MergeTrainStore {
             MergeTrainStoreError::Storage(format!("cannot commit merge train state: {error}"))
         })?;
         Ok((state.status_at(updated_ms), outcomes))
+    }
+
+    /// Atomically apply one [`kiln_ci_core::speculative_train::TrainEvent`] to
+    /// the persisted [`kiln_ci_core::speculative_train::SpeculativeTrainState`]
+    /// inside an `IMMEDIATE` SQLite transaction.
+    ///
+    /// # Errors
+    /// Returns [`SpeculativeStoreError::Domain`] on state-machine refusal or
+    /// [`SpeculativeStoreError::Storage`] on persistence errors.
+    pub fn apply_speculative_event(
+        &self,
+        event: kiln_ci_core::speculative_train::TrainEvent,
+        updated_ms: u64,
+    ) -> Result<
+        (
+            kiln_ci_core::speculative_train::SpeculativeTrainState,
+            Vec<kiln_ci_core::speculative_train::TrainEffect>,
+        ),
+        SpeculativeStoreError,
+    > {
+        let mut guard = self.connection.lock().map_err(|_| {
+            SpeculativeStoreError::Storage("merge train store lock is poisoned".to_owned())
+        })?;
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| {
+                SpeculativeStoreError::Storage(format!(
+                    "cannot start speculative train transaction: {error}"
+                ))
+            })?;
+        let current = super::codec::load_speculative_state_from_conn(&tx)
+            .map_err(SpeculativeStoreError::Storage)?;
+        let (next, effects) = current.apply(event).map_err(SpeculativeStoreError::Domain)?;
+        super::codec::persist_speculative_state_tx(&tx, &next, updated_ms)?;
+        tx.commit().map_err(|error| {
+            SpeculativeStoreError::Storage(format!(
+                "cannot commit speculative train state: {error}"
+            ))
+        })?;
+        Ok((next, effects))
+    }
+
+    /// Initialize or reconfigure the persisted speculative train `base_revision`
+    /// and `max_depth` when the train is idle (no active slots).
+    ///
+    /// # Errors
+    /// Returns a diagnostic if the train is currently active, `max_depth` is
+    /// out of bounds, or SQLite persistence fails.
+    pub fn configure_speculative_train_when_idle(
+        &self,
+        base_revision: kiln_types::ContentId,
+        max_depth: usize,
+        updated_ms: u64,
+    ) -> Result<kiln_ci_core::speculative_train::SpeculativeTrainState, String> {
+        let mut guard = self
+            .connection
+            .lock()
+            .map_err(|_| "merge train store lock is poisoned".to_owned())?;
+        let tx = guard
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("cannot start speculative train transaction: {error}"))?;
+        let current = super::codec::load_speculative_state_from_conn(&tx)?;
+        if !current.slots.is_empty() {
+            return Err("cannot reconfigure speculative train while slots are active".to_owned());
+        }
+        let next =
+            kiln_ci_core::speculative_train::SpeculativeTrainState::new(base_revision, max_depth)
+                .map_err(|error| error.to_string())?;
+        super::codec::persist_speculative_state_tx(&tx, &next, updated_ms)
+            .map_err(|error| error.to_string())?;
+        tx.commit()
+            .map_err(|error| format!("cannot commit speculative train state: {error}"))?;
+        Ok(next)
     }
 }

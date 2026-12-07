@@ -56,87 +56,39 @@ impl crate::gateway::core::Service {
         let snap = crate::gateway::core::checked_out_mut(&mut pool)?
             .fleet_snapshot(now_ms)
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
+        let total_attempt_slots =
+            crate::orchestrate::runner::helpers::fairness::compute_total_attempt_slots(self)
+                .map_err(|msg| {
+                    crate::gateway::core::err_reply(500, "fleet_fairness_slots", msg)
+                })?;
         let capacity = kiln_fleet_core::fairness::FleetCapacity {
-            total_attempt_slots: self.compute_total_attempt_slots()?,
+            total_attempt_slots,
             total_gpu_slots: 0,
         };
         let usage = self.collect_tenant_usage(&snap);
         let candidates = self.collect_fair_candidates(&snap.work);
+        let quotas = crate::orchestrate::runner::helpers::fairness::build_tenant_quotas(
+            self,
+            &[],
+            &candidates,
+            &usage,
+            total_attempt_slots,
+        );
         let plan =
-            kiln_fleet_core::fairness::rank_work_fair_share(&candidates, &[], &usage, capacity);
+            kiln_fleet_core::fairness::rank_work_fair_share(&candidates, &quotas, &usage, capacity);
         Ok(crate::http::Response::new(
             200,
             serde_json::json!(plan.status),
         ))
     }
 
-    fn compute_total_attempt_slots(&self) -> Result<usize, crate::gateway::core::ReplyErr> {
-        let configured_slots =
-            self.config
-                .machines()
-                .into_iter()
-                .try_fold(0_usize, |acc, host| {
-                    let slots =
-                        usize::try_from(self.effective_machine_slots(host)).map_err(|_| {
-                            crate::gateway::core::err_reply(
-                                500,
-                                "fleet_fairness_slots",
-                                format!(
-                                    "configured slots for machine {host} exceed platform capacity"
-                                ),
-                            )
-                        })?;
-                    Ok::<usize, crate::gateway::core::ReplyErr>(acc.saturating_add(slots))
-                })?;
-        if configured_slots > 0 {
-            Ok(configured_slots)
-        } else {
-            Ok(self
-                .config
-                .machines()
-                .len()
-                .max(1)
-                .saturating_mul(kiln_fleet_core::fairness::DEFAULT_MAX_ACTIVE_ATTEMPTS))
-        }
-    }
-
     fn collect_tenant_usage(
         &self,
         snap: &kiln_implementer::FleetSnapshot,
     ) -> Vec<kiln_fleet_core::fairness::TenantUsage> {
-        let mut active_by_tenant: std::collections::BTreeMap<String, usize> =
-            std::collections::BTreeMap::new();
-        for view in &snap.attempt_views {
-            if !view.held_by_fleet {
-                continue;
-            }
-            let tenant = snap
-                .attempts
-                .get(&view.attempt)
-                .and_then(|attempt| {
-                    let meta = self.work_meta_for(attempt.work_identity.as_str());
-                    if let Some(tenant) = meta.and_then(|entry| entry.tenant) {
-                        return Some(tenant);
-                    }
-                    snap.work
-                        .current()
-                        .chain(snap.work.superseded())
-                        .find(|work| work.identity().is_ok_and(|id| id == attempt.work_identity))
-                        .map(|work| work.repository.to_ascii_lowercase())
-                })
-                .unwrap_or_else(|| "default".to_owned());
-            *active_by_tenant.entry(tenant).or_insert(0) += 1;
-        }
-        active_by_tenant
-            .into_iter()
-            .map(
-                |(tenant, active_attempts)| kiln_fleet_core::fairness::TenantUsage {
-                    tenant,
-                    active_attempts,
-                    active_gpu_slots: 0,
-                },
-            )
-            .collect()
+        crate::orchestrate::runner::helpers::fairness::collect_tenant_usage(snap, &|work_id| {
+            self.work_meta_for(work_id).and_then(|entry| entry.tenant)
+        })
     }
 
     fn collect_fair_candidates(
@@ -156,10 +108,70 @@ impl crate::gateway::core::Service {
                     work_id: row.identity.as_str().to_owned(),
                     tenant,
                     repository: work.repository.clone(),
-                    priority: row.priority,
+                    priority:
+                        crate::orchestrate::runner::helpers::fairness::work_priority_to_fair_priority(
+                            row.priority,
+                        ),
                     needs_gpu: false,
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fairness_status_builds_non_empty_configured_quotas_for_enrolled_repos() -> Result<(), String>
+    {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let enrollment = kiln_impl_core::Enrollment {
+            repositories: std::collections::BTreeSet::from(["onixresearch/kiln".to_owned()]),
+            actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+        };
+        let enrollment_path = dir.path().join("enrollment.json");
+        std::fs::write(
+            &enrollment_path,
+            serde_json::to_vec(&enrollment).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let doc = serde_json::json!({
+            "schema": "kiln.fleet.v1",
+            "machine": "britton-desktop",
+            "listen": ["127.0.0.1:8095"],
+            "peers": {},
+            "operators": ["britton-desktop"],
+            "tailscale": dir.path().join("tailscale"),
+            "implementer": {
+                "database": dir.path().join("implementer.sqlite"),
+                "enrollment": enrollment_path,
+            },
+            "inventory": dir.path().join("inventory.json"),
+            "swarm": null,
+            "capture": null,
+            "policy": {},
+            "dispatch": { "enabled": false, "kinds": [] },
+            "authority_operator": "britton-desktop",
+        });
+        let config = crate::config::FleetConfig::from_json(
+            &serde_json::to_vec(&doc).map_err(|error| error.to_string())?,
+        )?;
+        let service = crate::gateway::core::Service::new(config)?;
+        let resp = service
+            .fairness_status(10_000)
+            .map_err(|err| err.into_response().body.to_string())?;
+        assert_eq!(resp.status, 200);
+        let tenants = resp
+            .body
+            .get("tenants")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("missing tenants array")?;
+        assert!(
+            tenants
+                .iter()
+                .any(|entry| entry.get("tenant") == Some(&serde_json::json!("onixresearch/kiln"))),
+            "expected enrolled repo quota in fairness status: {tenants:?}"
+        );
+        Ok(())
     }
 }

@@ -1970,11 +1970,7 @@
                     if $is_owned {
                       if ($path | str ends-with ".rs") {
                         $violations = ($violations | append { kind: "own_rs", path: $path, line: $line_no, lint: $lint, message: $msg })
-                      } else if not (
-                        ($path | str starts-with "crates/kiln-web-service/src/")
-                        and (($path | str ends-with ".js") or ($path | str ends-with ".css"))
-                        and ($lint == "excessive_file_length")
-                      ) {
+                      } else {
                         $violations = ($violations | append { kind: "own_non_rs", path: $path, line: $line_no, lint: $lint, message: $msg })
                       }
                     } else {

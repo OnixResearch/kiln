@@ -11,13 +11,13 @@ pub mod placement {
     pub use crate::orchestrate::capacity::scheduler::*;
 }
 
-mod cycle;
-mod effects;
-mod helpers;
+pub(crate) mod cycle;
+pub(crate) mod effects;
+pub(crate) mod helpers;
 #[cfg(test)]
 mod tests;
 
-pub use self::cycle::{Dispatcher, TickReport};
+pub use self::cycle::{Dispatcher, ReconcileDriverMode, TickReport};
 pub use self::helpers::{
     BRANCHFS_CARGO_TARGET_CACHE_KIND, BRANCHFS_FUSE_PROGRAM, BRANCHFS_STATE_SUBDIR,
     BranchFsAttemptWorkspaceInput, BranchFsAttemptWorkspaceSpec, CARGO_INCREMENTAL_DISABLED,

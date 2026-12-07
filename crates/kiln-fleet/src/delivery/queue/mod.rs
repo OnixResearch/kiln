@@ -1,7 +1,11 @@
 //! Persistent SQLite-backed shell around [`kiln_review_core::merge_train::MergeTrainState`]
-//! and bounded background command hook delivery.
+//! and [`kiln_ci_core::speculative_train::SpeculativeTrainState`] with an active
+//! speculative bisecting merge-train driver and bounded hook delivery.
 
 mod codec;
+mod driver;
+#[cfg(test)]
+mod drivertests;
 mod events;
 #[cfg(test)]
 mod hooktests;
@@ -10,5 +14,6 @@ mod ledger;
 mod storetests;
 
 pub use self::codec::*;
+pub use self::driver::*;
 pub use self::events::*;
 pub use self::ledger::*;

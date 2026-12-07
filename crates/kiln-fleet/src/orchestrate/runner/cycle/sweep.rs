@@ -1,6 +1,60 @@
-//! Attempt recovery, claim expiry sweeps, and periodic Cairn auto-import.
+//! Attempt recovery, claim expiry sweeps, foreign-claim snapshot caching, and periodic Cairn auto-import.
+
+/// Default bounded staleness TTL for cached foreign swarm claims during a
+/// transient `swarm-news` outage (10 minutes).
+pub(crate) const DEFAULT_FOREIGN_CLAIM_STALE_TTL_MS: u64 = crate::swarm::WINDOW_MAX_AGE_MS;
+
+/// Last-known-good snapshot of foreign swarm claims with its fetch timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedForeignClaims {
+    pub(crate) claims: Vec<kiln_fleet_core::ForeignClaim>,
+    pub(crate) fetched_at_ms: u64,
+}
+
+impl CachedForeignClaims {
+    pub(crate) fn active_claims(&self, now_ms: u64) -> Vec<kiln_fleet_core::ForeignClaim> {
+        self.claims
+            .iter()
+            .filter(|claim| {
+                now_ms.saturating_sub(claim.date_unix_ms) <= kiln_fleet_core::FOREIGN_CLAIM_STALE_MS
+            })
+            .cloned()
+            .collect()
+    }
+}
 
 impl super::Dispatcher {
+    /// Override the bounded staleness TTL (milliseconds) for cached foreign
+    /// swarm claims when `swarm-news` is unreachable.
+    pub fn set_foreign_stale_ttl_ms(&mut self, ttl_ms: u64) {
+        self.foreign_stale_ttl_ms = ttl_ms;
+    }
+
+    /// Control whether cold outages (no cached foreign snapshot since startup)
+    /// allow locally-fenced dispatch with degraded telemetry (`true` by default).
+    pub fn set_allow_local_fence_on_cold_outage(&mut self, allow: bool) {
+        self.allow_local_fence_on_cold_outage = allow;
+    }
+
+    /// Seed or update the cached foreign claim snapshot directly.
+    pub fn seed_foreign_cache(
+        &mut self,
+        claims: Vec<kiln_fleet_core::ForeignClaim>,
+        fetched_at_ms: u64,
+    ) {
+        self.foreign_cache = Some(CachedForeignClaims {
+            claims,
+            fetched_at_ms,
+        });
+    }
+
+    /// Count of dispatch evaluations that proceeded or degraded due to
+    /// foreign-swarm mirror unavailability.
+    #[must_use]
+    pub const fn foreign_degraded_count(&self) -> u64 {
+        self.foreign_degraded_count
+    }
+
     pub(super) fn recover_expired(&mut self, now_ms: u64) -> Result<(), String> {
         let recovery = self.store.recover(now_ms)?;
         if !recovery.expired.is_empty() {
@@ -18,7 +72,7 @@ impl super::Dispatcher {
     }
 
     pub(super) fn read_swarm_foreign(
-        &self,
+        &mut self,
         now_ms: u64,
     ) -> (
         Option<std::sync::Arc<[kiln_adapter_swarm::Article]>>,
@@ -35,11 +89,34 @@ impl super::Dispatcher {
             None => None,
         };
         let foreign = match (&self.service.swarm, &window) {
-            (Some(swarm), Some(articles)) => Some(swarm.foreign_in(articles, now_ms)),
+            (Some(swarm), Some(articles)) => {
+                let claims = swarm.foreign_in(articles, now_ms);
+                self.foreign_cache = Some(CachedForeignClaims {
+                    claims: claims.clone(),
+                    fetched_at_ms: now_ms,
+                });
+                Some(claims)
+            }
             (Some(_), None) => None,
             (None, _) => Some(Vec::new()),
         };
         (window, foreign)
+    }
+
+    pub(super) fn effective_foreign_claims(
+        &self,
+        live: Option<&[kiln_fleet_core::ForeignClaim]>,
+        now_ms: u64,
+    ) -> Vec<kiln_fleet_core::ForeignClaim> {
+        if let Some(claims) = live {
+            return claims.to_vec();
+        }
+        if let Some(cached) = &self.foreign_cache
+            && now_ms.saturating_sub(cached.fetched_at_ms) <= self.foreign_stale_ttl_ms
+        {
+            return cached.active_claims(now_ms);
+        }
+        Vec::new()
     }
 
     pub(super) fn claim_expiry_pass(

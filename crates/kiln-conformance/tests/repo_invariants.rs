@@ -489,31 +489,186 @@ fn workspace_adapter_tiers_and_lints_floor() -> Result<(), String> {
     Ok(())
 }
 
+fn scan_dir_for_forbidden_web_ui_assets(dir: &Path, member: &str) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| format!("failed to read {}: {err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("dir entry error: {err}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            scan_dir_for_forbidden_web_ui_assets(&path, member)?;
+            continue;
+        }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && FORBIDDEN_WEB_UI_EXTENSIONS.contains(&ext)
+        {
+            return Err(format!(
+                "headless workspace invariant violated: unexpected UI asset `{}` under {member}/src/",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_members_have_no_web_ui_assets(root: &Path, members: &[String]) -> Result<(), String> {
+    for member in members {
+        let src_dir = root.join(member).join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        scan_dir_for_forbidden_web_ui_assets(&src_dir, member)?;
+    }
+    Ok(())
+}
+
+fn check_workspace_members_cover_crate_dirs(
+    root: &Path,
+    members: &[String],
+) -> Result<(), String> {
+    let crates_dir = root.join("crates");
+    let entries = fs::read_dir(&crates_dir)
+        .map_err(|err| format!("failed to read {}: {err}", crates_dir.display()))?;
+    let mut crate_dirs = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("dir entry error in crates/: {err}"))?;
+        let path = entry.path();
+        if path.is_dir() && path.join("Cargo.toml").is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            crate_dirs.insert(format!("crates/{name}"));
+        }
+    }
+
+    let member_set: BTreeSet<String> = members.iter().cloned().collect();
+    for crate_dir in &crate_dirs {
+        if !member_set.contains(crate_dir) {
+            return Err(format!(
+                "orphan crate directory `{crate_dir}` is not registered in [workspace].members"
+            ));
+        }
+    }
+    for member in &member_set {
+        let member_dir = root.join(member);
+        if !member_dir.is_dir() || !member_dir.join("Cargo.toml").is_file() {
+            return Err(format!(
+                "[workspace].members entry `{member}` does not exist as a crate directory"
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct TempFixtureDir(PathBuf);
+
+impl TempFixtureDir {
+    fn new(tag: &str) -> Result<Self, String> {
+        static NEXT_FIXTURE: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(1);
+        let id = NEXT_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "kiln-repo-inv-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path)
+            .map_err(|err| format!("failed to create temp fixture {}: {err}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempFixtureDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// r[verify kiln.invariants.recursive_ui_ratchet]
 #[test]
 fn zero_embedded_web_ui_assets_ratchet() -> Result<(), String> {
     let root = workspace_root()?;
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
         .map_err(|err| format!("failed to read root Cargo.toml: {err}"))?;
     let members = parse_toml_string_array(&cargo_toml, "workspace", "members")?;
-    for member in members {
-        let src_dir = root.join(&member).join("src");
-        if !src_dir.is_dir() {
-            continue;
+    check_members_have_no_web_ui_assets(&root, &members)
+}
+
+// r[verify kiln.invariants.recursive_ui_ratchet.scenario]
+#[test]
+fn negative_embedded_web_ui_assets_ratchet_rejects_nested_assets() -> Result<(), String> {
+    for asset in ["app.js", "style.css", "index.html"] {
+        let fixture = TempFixtureDir::new("ui-asset")?;
+        let nested = fixture.0.join("crates/example/src/nested/sub");
+        fs::create_dir_all(&nested)
+            .map_err(|err| format!("mkdir {}: {err}", nested.display()))?;
+        fs::write(nested.join(asset), "/* nested asset */")
+            .map_err(|err| format!("write {asset}: {err}"))?;
+        let err =
+            check_members_have_no_web_ui_assets(&fixture.0, &[String::from("crates/example")])
+                .err()
+                .ok_or_else(|| format!("expected nested {asset} to violate UI asset ratchet"))?;
+        if !err.contains(asset) {
+            return Err(format!(
+                "expected diagnostic mentioning `{asset}`, got `{err}`"
+            ));
         }
-        let entries = fs::read_dir(&src_dir)
-            .map_err(|err| format!("failed to read {}: {err}", src_dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| format!("dir entry error: {err}"))?;
-            let path = entry.path();
-            if let Some(ext) = path.extension().and_then(|e| e.to_str())
-                && FORBIDDEN_WEB_UI_EXTENSIONS.contains(&ext)
-            {
-                return Err(format!(
-                    "headless workspace invariant violated: unexpected UI asset `{}` under {member}/src/",
-                    path.display()
-                ));
-            }
-        }
+    }
+    Ok(())
+}
+
+// r[verify kiln.invariants.orphan_crate_guard]
+#[test]
+fn workspace_members_cover_all_crate_dirs() -> Result<(), String> {
+    let root = workspace_root()?;
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|err| format!("failed to read root Cargo.toml: {err}"))?;
+    let members = parse_toml_string_array(&cargo_toml, "workspace", "members")?;
+    check_workspace_members_cover_crate_dirs(&root, &members)
+}
+
+// r[verify kiln.invariants.orphan_crate_guard.scenario]
+#[test]
+fn negative_orphan_crate_guard_rejects_unlisted_crate_dir() -> Result<(), String> {
+    let fixture = TempFixtureDir::new("orphan-crate")?;
+    let listed = fixture.0.join("crates/listed-crate");
+    let orphan = fixture.0.join("crates/kiln-rio-terminal");
+    fs::create_dir_all(&listed).map_err(|err| format!("mkdir listed: {err}"))?;
+    fs::create_dir_all(&orphan).map_err(|err| format!("mkdir orphan: {err}"))?;
+    fs::write(
+        listed.join("Cargo.toml"),
+        "[package]\nname = \"listed-crate\"\n",
+    )
+    .map_err(|err| format!("write listed Cargo.toml: {err}"))?;
+    fs::write(
+        orphan.join("Cargo.toml"),
+        "[package]\nname = \"kiln-rio-terminal\"\n",
+    )
+    .map_err(|err| format!("write orphan Cargo.toml: {err}"))?;
+
+    let err = check_workspace_members_cover_crate_dirs(
+        &fixture.0,
+        &[String::from("crates/listed-crate")],
+    )
+    .err()
+    .ok_or_else(|| String::from("expected unlisted orphan crate dir to fail guard"))?;
+    if !err.contains("crates/kiln-rio-terminal") {
+        return Err(format!(
+            "expected diagnostic naming `crates/kiln-rio-terminal`, got `{err}`"
+        ));
+    }
+
+    let missing_err = check_workspace_members_cover_crate_dirs(
+        &fixture.0,
+        &[
+            String::from("crates/listed-crate"),
+            String::from("crates/kiln-rio-terminal"),
+            String::from("crates/ghost-member"),
+        ],
+    )
+    .err()
+    .ok_or_else(|| String::from("expected missing workspace member dir to fail guard"))?;
+    if !missing_err.contains("crates/ghost-member") {
+        return Err(format!(
+            "expected diagnostic naming `crates/ghost-member`, got `{missing_err}`"
+        ));
     }
     Ok(())
 }

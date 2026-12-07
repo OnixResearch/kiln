@@ -37,6 +37,7 @@ impl super::model::WorkerProfile {
     pub fn admit(&self) -> Result<(), String> {
         self.validate_origin_and_paths()?;
         self.validate_limits()?;
+        self.validate_slice_and_fleet_config()?;
         if let Some(policy) = &self.execution {
             policy.admit()?;
         }
@@ -44,6 +45,51 @@ impl super::model::WorkerProfile {
             heartbeat.admit()?;
         }
         self.validate_steps()
+    }
+
+    fn validate_slice_and_fleet_config(&self) -> Result<(), String> {
+        if let Some(concurrency) = self.max_step_concurrency
+            && (concurrency == 0 || concurrency > super::model::MAX_STEP_CONCURRENCY)
+        {
+            return Err("worker step concurrency outside admitted bounds".into());
+        }
+        if let Some(base_rev) = &self.base_revision
+            && (!super::hex(base_rev, 20) || base_rev.bytes().all(|b| b == b'0'))
+        {
+            return Err("worker base revision invalid".into());
+        }
+        if self.changed_paths.len() > kiln_build_graph::MAX_SLICE_CHANGED_PATHS {
+            return Err("worker changed paths exceed bound".into());
+        }
+        if self.changed_paths.iter().map(String::len).sum::<usize>()
+            > kiln_build_graph::MAX_SLICE_CHANGED_PATH_BYTES
+        {
+            return Err("worker changed path bytes exceed bound".into());
+        }
+        if let Some(state_dir) = &self.state_dir
+            && (!has_clean_absolute_path(state_dir) || state_dir.starts_with(&self.repository_path))
+        {
+            return Err("worker state directory outside admitted bounds".into());
+        }
+        if let Some(fleet_origin) = &self.fleet_origin {
+            let url = reqwest::Url::parse(fleet_origin)
+                .map_err(|_| "worker fleet origin invalid".to_owned())?;
+            let is_https = url.scheme() == "https";
+            let is_loopback_http = url.scheme() == "http"
+                && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
+            if (!is_https && !is_loopback_http)
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || fleet_origin.ends_with('/')
+            {
+                return Err("worker fleet origin outside admitted bounds".into());
+            }
+        }
+        Ok(())
     }
 
     fn validate_origin_and_paths(&self) -> Result<(), String> {
@@ -192,6 +238,12 @@ impl super::model::WorkerProfile {
                 .artifacts
                 .iter()
                 .any(|path| !super::relative_file(path))
+            || step.depends_on.len() > super::model::MAX_STEPS
+            || step.depends_on.iter().any(|dep| !super::component(dep))
+            || step
+                .target_id
+                .as_deref()
+                .is_some_and(|target| target.trim().is_empty() || target.len() > 256)
         {
             return Err("worker step declaration invalid".into());
         }

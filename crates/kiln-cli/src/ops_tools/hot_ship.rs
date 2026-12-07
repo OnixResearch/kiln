@@ -1,4 +1,4 @@
-//! Atomic Mantle hot-ship helper for Kiln services and Cockpit WASM (`kiln-hot-ship`).
+//! Atomic Mantle hot-ship helper for headless Kiln services (`kiln-hot-ship`).
 
 use std::collections::BTreeMap;
 use std::env;
@@ -11,10 +11,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::common::{
-    expand_tilde, is_effective_root, is_executable_file, now_utc_ms, sha256_hex, shell_join,
-    which_on_path,
-};
+use super::common::{expand_tilde, is_executable_file, now_utc_ms, shell_join, which_on_path};
 
 pub const MANTLE_STORE_DIR: &str = "/var/lib/kiln-mantle/store";
 pub const MANTLE_BUNDLES_DIR: &str = "/var/lib/kiln-mantle/bundles";
@@ -22,7 +19,6 @@ pub const RUST_CACHE_SOCK: &str = "/run/mantle-rust-cache/daemon.sock";
 pub const DEFAULT_CAS_ENDPOINT: &str = "http://100.110.43.11:7780";
 pub const DEFAULT_HOST: &str = "britton-desktop";
 pub const DEFAULT_KILN_DIR: &str = "/home/brittonr/git/OnixResearch/kiln";
-pub const DEFAULT_COCKPIT_DIR: &str = "/home/brittonr/git/OnixResearch/kiln-cockpit-gui";
 pub const HOT_SHIP_SCHEMA: &str = "kiln.hot-ship.v1";
 
 /// Static specification of a hot-shippable component.
@@ -59,11 +55,9 @@ pub struct HotShipVerdict {
     pub schema: String,
     pub verdict: String,
     pub components: Vec<ComponentShipResult>,
-    pub audit: Option<Value>,
     pub build_s: f64,
     pub stage_s: f64,
     pub ship_s: f64,
-    pub audit_s: f64,
     pub total_s: f64,
 }
 
@@ -71,11 +65,8 @@ pub struct HotShipVerdict {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotShipArgs {
     pub targets: Vec<String>,
-    pub optimize: bool,
-    pub no_audit: bool,
     pub no_cas: bool,
     pub kiln_dir: PathBuf,
-    pub cockpit_dir: PathBuf,
     pub json: bool,
     pub dry_run: bool,
 }
@@ -141,13 +132,6 @@ pub fn component_spec(name: &str) -> Option<ComponentSpec> {
             restart_unit: Some("kiln-fleet.service"),
             slo_url: "http://127.0.0.1:8095/v1/health",
         }),
-        "cockpit-wasm" => Some(ComponentSpec {
-            name: "cockpit-wasm",
-            service: "kiln-cockpit-wasm",
-            active_link: bundles.join("kiln-cockpit-wasm").join("current"),
-            restart_unit: None,
-            slo_url: "https://kiln.blr.dev/",
-        }),
         _ => None,
     }
 }
@@ -158,7 +142,6 @@ pub fn normalize_component_name(raw: &str) -> Option<&'static str> {
     match raw {
         "web-service" | "kiln-web-service" => Some("web-service"),
         "fleet" | "kiln-fleet" => Some("fleet"),
-        "cockpit-wasm" | "kiln-cockpit-wasm" => Some("cockpit-wasm"),
         _ => None,
     }
 }
@@ -260,11 +243,9 @@ fn run_in_dev_env(
     tool_args: &[String],
     repo_dir: &Path,
     env_map: &BTreeMap<String, String>,
-    dev_shell: Option<&str>,
     runner: &mut dyn HotShipRunner,
 ) -> Result<(), String> {
-    let has_dev_toolchain = dev_shell.is_none()
-        && which_on_path("cargo").is_some()
+    let has_dev_toolchain = which_on_path("cargo").is_some()
         && which_on_path("pkg-config").is_some()
         && env_map
             .get("PKG_CONFIG_PATH")
@@ -279,11 +260,8 @@ fn run_in_dev_env(
             String::from("--option"),
             String::from("builders"),
             String::new(),
+            String::from("--command"),
         ];
-        if let Some(ds) = dev_shell {
-            cmd.push(ds.to_owned());
-        }
-        cmd.push(String::from("--command"));
         cmd.extend(tool_args.iter().cloned());
         runner.run_status(&cmd, repo_dir, Some(env_map))
     }
@@ -324,21 +302,23 @@ pub fn find_kiln_bin(kiln_dir: &Path, runner: &mut dyn HotShipRunner) -> Result<
         String::from("--bin"),
         String::from("kiln"),
     ];
-    run_in_dev_env(&build_args, kiln_dir, &cli_env, None, runner)?;
+    run_in_dev_env(&build_args, kiln_dir, &cli_env, runner)?;
     let target_dir = cli_env
         .get("CARGO_TARGET_DIR")
         .ok_or_else(|| String::from("CARGO_TARGET_DIR missing"))?;
     let built = PathBuf::from(target_dir).join("release").join("kiln");
     if !built.is_file() {
-        return Err(format!("built kiln binary not found at {}", built.display()));
+        return Err(format!(
+            "built kiln binary not found at {}",
+            built.display()
+        ));
     }
     Ok(built)
 }
 
 /// Portable readability verification across all files in a staged directory.
 pub fn ensure_staged_readable(root: &Path) -> Result<(), String> {
-    let meta = fs::metadata(root)
-        .map_err(|e| format!("failed to stat {}: {e}", root.display()))?;
+    let meta = fs::metadata(root).map_err(|e| format!("failed to stat {}: {e}", root.display()))?;
     if meta.is_dir() {
         let entries = fs::read_dir(root)
             .map_err(|e| format!("failed to read dir {}: {e}", root.display()))?;
@@ -406,85 +386,6 @@ fn publish_to_cas(digest: &str, service: &str, store_path: &Path) -> String {
     }
 }
 
-/// Fail-closed pre-swap gate proving JS/WASM import parity, `?v=` pinning, and `.gz` sidecar parity.
-pub fn verify_wasm_bundle_integrity(staging_dir: &Path, asset_ver: &str) -> Result<(), String> {
-    let index_path = staging_dir.join("index.html");
-    let js_path = staging_dir.join("kiln_cockpit_gui.js");
-    let wasm_path = staging_dir.join("kiln_cockpit_gui_bg.wasm");
-
-    let index_html = fs::read_to_string(&index_path).map_err(|e| {
-        format!(
-            "PRE-SWAP GATE FAILED: cannot read {}: {e}",
-            index_path.display()
-        )
-    })?;
-    let expected_js_ref = format!("\"./kiln_cockpit_gui.js?v={asset_ver}\"");
-    let expected_wasm_ref = format!("\"./kiln_cockpit_gui_bg.wasm?v={asset_ver}\"");
-    if !index_html.contains(&expected_js_ref) || !index_html.contains(&expected_wasm_ref) {
-        return Err(format!(
-            "PRE-SWAP GATE FAILED: index.html missing stamped version {asset_ver}"
-        ));
-    }
-    if index_html.contains("\"./kiln_cockpit_gui.js\"")
-        || index_html.contains("\"./kiln_cockpit_gui_bg.wasm\"")
-    {
-        return Err(String::from(
-            "PRE-SWAP GATE FAILED: unversioned ./kiln_cockpit_gui.{js,wasm} URL remains in index.html",
-        ));
-    }
-
-    for asset in [&js_path, &wasm_path] {
-        let raw = fs::read(asset).map_err(|e| {
-            format!("PRE-SWAP GATE FAILED: cannot read {}: {e}", asset.display())
-        })?;
-        let gz_path = PathBuf::from(format!("{}.gz", asset.display()));
-        if gz_path.is_file() {
-            let out = Command::new("gzip")
-                .args(["-dc"])
-                .arg(&gz_path)
-                .output()
-                .map_err(|e| format!("PRE-SWAP GATE FAILED: failed to run gzip -dc: {e}"))?;
-            if !out.status.success() || out.stdout != raw {
-                let fname = asset
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("asset");
-                return Err(format!(
-                    "PRE-SWAP GATE FAILED: gzip sidecar mismatch for {fname}"
-                ));
-            }
-        }
-    }
-
-    let Some(node_bin) = which_on_path("node") else {
-        return Err(String::from(
-            "PRE-SWAP GATE FAILED: node binary required for WASM/JS import parity check",
-        ));
-    };
-    let check_js = "\
-const fs = require('fs');\
-const wasm = fs.readFileSync(process.argv[1]);\
-const js = fs.readFileSync(process.argv[2], 'utf8');\
-const mod = new WebAssembly.Module(wasm);\
-const missing = [];\
-for (const imp of WebAssembly.Module.imports(mod)) {\
-  if (!js.includes(imp.name)) missing.push(imp.module + ':' + imp.name);\
-}\
-if (missing.length > 0) {\
-  console.error('MISSING_WASM_IMPORTS=' + missing.slice(0, 10).join(', '));\
-  process.exit(2);\
-}";
-    let cmd = vec![
-        node_bin.to_string_lossy().into_owned(),
-        String::from("-e"),
-        String::from(check_js),
-        wasm_path.to_string_lossy().into_owned(),
-        js_path.to_string_lossy().into_owned(),
-    ];
-    let _ = run_cmd(&cmd, staging_dir, None, true)?;
-    Ok(())
-}
-
 fn stage_binary_component(
     spec: &ComponentSpec,
     kiln_dir: &Path,
@@ -505,14 +406,15 @@ fn stage_binary_component(
         binary_name.to_owned(),
     ];
     if !dry_run {
-        run_in_dev_env(&build_args, kiln_dir, &env_map, None, runner)?;
+        run_in_dev_env(&build_args, kiln_dir, &env_map, runner)?;
     }
     let build_s = t0.elapsed().as_secs_f64();
 
     let t1 = Instant::now();
     if dry_run {
         let fake_digest = "0".repeat(64);
-        let store_path = Path::new(MANTLE_STORE_DIR).join(format!("{fake_digest}-{}", spec.service));
+        let store_path =
+            Path::new(MANTLE_STORE_DIR).join(format!("{fake_digest}-{}", spec.service));
         return Ok((store_path, fake_digest, build_s, 0.0));
     }
 
@@ -575,192 +477,9 @@ fn stage_binary_component(
     Ok((final_store_path, digest, build_s, stage_s))
 }
 
-fn stage_cockpit_wasm(
-    spec: &ComponentSpec,
-    cockpit_dir: &Path,
-    kiln_bin: &Path,
-    optimize: bool,
-    dry_run: bool,
-    runner: &mut dyn HotShipRunner,
-) -> Result<(PathBuf, String, f64, f64), String> {
-    let t0 = Instant::now();
-    let env_map = build_cargo_env(spec.name)?;
-    let build_args = vec![
-        String::from("cargo"),
-        String::from("build"),
-        String::from("--profile"),
-        String::from("wasm-release"),
-        String::from("--target"),
-        String::from("wasm32-unknown-unknown"),
-        String::from("--lib"),
-    ];
-    if !dry_run {
-        run_in_dev_env(&build_args, cockpit_dir, &env_map, Some(".#web"), runner)?;
-    }
-    let build_s = t0.elapsed().as_secs_f64();
-
-    let t1 = Instant::now();
-    if dry_run {
-        let fake_digest = "0".repeat(64);
-        let store_path = Path::new(MANTLE_STORE_DIR).join(format!("{fake_digest}-{}", spec.service));
-        return Ok((store_path, fake_digest, build_s, 0.0));
-    }
-
-    let target_dir = env_map
-        .get("CARGO_TARGET_DIR")
-        .ok_or_else(|| String::from("CARGO_TARGET_DIR missing"))?;
-    let wasm_path = PathBuf::from(target_dir)
-        .join("wasm32-unknown-unknown")
-        .join("wasm-release")
-        .join("kiln_cockpit_gui.wasm");
-    if !wasm_path.is_file() {
-        return Err(format!(
-            "expected compiled wasm artifact at {}",
-            wasm_path.display()
-        ));
-    }
-
-    let store_dir = Path::new(MANTLE_STORE_DIR);
-    fs::create_dir_all(store_dir)
-        .map_err(|e| format!("failed to create {}: {e}", store_dir.display()))?;
-    let staging_dir = store_dir.join(format!(
-        ".staging-{}-{}-{}",
-        spec.service,
-        std::process::id(),
-        now_utc_ms()
-    ));
-
-    let res = (|| -> Result<(PathBuf, String), String> {
-        fs::create_dir_all(&staging_dir)
-            .map_err(|e| format!("failed to create staging dir: {e}"))?;
-        let bindgen_args = vec![
-            String::from("wasm-bindgen"),
-            String::from("--target"),
-            String::from("web"),
-            String::from("--out-dir"),
-            staging_dir.to_string_lossy().into_owned(),
-            String::from("--no-typescript"),
-            wasm_path.to_string_lossy().into_owned(),
-        ];
-        run_in_dev_env(&bindgen_args, cockpit_dir, &env_map, Some(".#web"), runner)?;
-
-        let bg_wasm = staging_dir.join("kiln_cockpit_gui_bg.wasm");
-        if optimize {
-            let opt_wasm = staging_dir.join("kiln_cockpit_gui_bg.opt.wasm");
-            let opt_args = vec![
-                String::from("wasm-opt"),
-                String::from("-Oz"),
-                String::from("--enable-bulk-memory"),
-                String::from("--enable-mutable-globals"),
-                String::from("--enable-nontrapping-float-to-int"),
-                String::from("--enable-sign-ext"),
-                String::from("--enable-reference-types"),
-                String::from("--enable-multivalue"),
-                String::from("--strip-debug"),
-                String::from("--strip-producers"),
-                String::from("-o"),
-                opt_wasm.to_string_lossy().into_owned(),
-                bg_wasm.to_string_lossy().into_owned(),
-            ];
-            run_in_dev_env(&opt_args, cockpit_dir, &env_map, Some(".#web"), runner)?;
-            fs::rename(&opt_wasm, &bg_wasm)
-                .map_err(|e| format!("failed to move optimized wasm into place: {e}"))?;
-        }
-
-        let js_glue = staging_dir.join("kiln_cockpit_gui.js");
-        let index_src = cockpit_dir.join("web").join("index.html");
-        if !index_src.is_file() {
-            return Err(format!(
-                "expected cockpit index.html at {}",
-                index_src.display()
-            ));
-        }
-
-        let js_bytes =
-            fs::read(&js_glue).map_err(|e| format!("failed to read {}: {e}", js_glue.display()))?;
-        let wasm_bytes =
-            fs::read(&bg_wasm).map_err(|e| format!("failed to read {}: {e}", bg_wasm.display()))?;
-        let mut combined = Vec::with_capacity(js_bytes.len().saturating_add(wasm_bytes.len()));
-        combined.extend_from_slice(&js_bytes);
-        combined.extend_from_slice(&wasm_bytes);
-        let pair_hex = sha256_hex(&combined);
-        let asset_ver = pair_hex.get(..16).unwrap_or(&pair_hex);
-
-        let index_raw = fs::read_to_string(&index_src)
-            .map_err(|e| format!("failed to read {}: {e}", index_src.display()))?;
-        let index_html = index_raw
-            .replace(
-                "\"./kiln_cockpit_gui.js\"",
-                &format!("\"./kiln_cockpit_gui.js?v={asset_ver}\""),
-            )
-            .replace(
-                "\"./kiln_cockpit_gui_bg.wasm\"",
-                &format!("\"./kiln_cockpit_gui_bg.wasm?v={asset_ver}\""),
-            );
-        fs::write(staging_dir.join("index.html"), index_html)
-            .map_err(|e| format!("failed to write staged index.html: {e}"))?;
-
-        for asset in [&bg_wasm, &js_glue] {
-            let asset_str = asset.to_string_lossy().into_owned();
-            if optimize {
-                if let Some(brotli) = which_on_path("brotli") {
-                    let cmd = vec![
-                        brotli.to_string_lossy().into_owned(),
-                        String::from("--best"),
-                        String::from("--keep"),
-                        String::from("--force"),
-                        asset_str.clone(),
-                    ];
-                    runner.run_status(&cmd, &staging_dir, None)?;
-                }
-                let cmd = vec![
-                    String::from("gzip"),
-                    String::from("--best"),
-                    String::from("--keep"),
-                    String::from("--force"),
-                    asset_str,
-                ];
-                runner.run_status(&cmd, &staging_dir, None)?;
-            } else {
-                let cmd = vec![
-                    String::from("gzip"),
-                    String::from("-1"),
-                    String::from("--keep"),
-                    String::from("--force"),
-                    asset_str,
-                ];
-                runner.run_status(&cmd, &staging_dir, None)?;
-            }
-        }
-
-        verify_wasm_bundle_integrity(&staging_dir, asset_ver)?;
-        ensure_staged_readable(&staging_dir)?;
-
-        let digest = compute_bundle_digest(kiln_bin, &staging_dir, runner)?;
-        let final_store_path = store_dir.join(format!("{digest}-{}", spec.service));
-        if final_store_path.exists() {
-            fs::remove_dir_all(&staging_dir)
-                .map_err(|e| format!("failed to remove duplicate staging dir: {e}"))?;
-        } else {
-            fs::rename(&staging_dir, &final_store_path)
-                .map_err(|e| format!("failed to rename staging dir: {e}"))?;
-        }
-        Ok((final_store_path, digest))
-    })();
-
-    if res.is_err() {
-        let _ = fs::remove_dir_all(&staging_dir);
-    }
-    let (final_store_path, digest) = res?;
-    let stage_s = t1.elapsed().as_secs_f64();
-    Ok((final_store_path, digest, build_s, stage_s))
-}
-
 struct ShipComponentCtx<'a> {
     kiln_dir: &'a Path,
-    cockpit_dir: &'a Path,
     kiln_bin: &'a Path,
-    optimize: bool,
     enable_cas: bool,
     dry_run: bool,
 }
@@ -770,8 +489,8 @@ fn ship_component(
     ctx: &ShipComponentCtx<'_>,
     runner: &mut dyn HotShipRunner,
 ) -> Result<ComponentShipResult, String> {
-    let spec = component_spec(component)
-        .ok_or_else(|| format!("unsupported component: {component}"))?;
+    let spec =
+        component_spec(component).ok_or_else(|| format!("unsupported component: {component}"))?;
     let t_total = Instant::now();
 
     let (store_path, digest, build_s, stage_s) = match spec.name {
@@ -788,14 +507,6 @@ fn ship_component(
             ctx.kiln_dir,
             ctx.kiln_bin,
             "kiln-fleet",
-            ctx.dry_run,
-            runner,
-        )?,
-        "cockpit-wasm" => stage_cockpit_wasm(
-            &spec,
-            ctx.cockpit_dir,
-            ctx.kiln_bin,
-            ctx.optimize,
             ctx.dry_run,
             runner,
         )?,
@@ -842,8 +553,8 @@ fn ship_component(
     let stdout = runner.run_capture(&ship_cmd, ctx.kiln_dir, None)?;
     let ship_s = t_ship.elapsed().as_secs_f64();
     let total_s = t_total.elapsed().as_secs_f64();
-    let ship_payload: Value = serde_json::from_str(&stdout)
-        .map_err(|e| format!("invalid JSON from kiln ship: {e}"))?;
+    let ship_payload: Value =
+        serde_json::from_str(&stdout).map_err(|e| format!("invalid JSON from kiln ship: {e}"))?;
 
     Ok(ComponentShipResult {
         component: spec.name.to_owned(),
@@ -863,16 +574,13 @@ fn ship_component(
 }
 
 const HELP_TEXT: &str = "\
-usage: kiln-hot-ship <web-service|fleet|cockpit-wasm|all> [OPTIONS]
+usage: kiln-hot-ship <web-service|fleet|all> [OPTIONS]
 
-Atomic Mantle hot-ship helper for Kiln services and Cockpit WASM.
+Atomic Mantle hot-ship helper for headless Kiln services.
 
 Options:
-  --opt                Enable full wasm-opt -Oz + brotli --best for cockpit-wasm
-  --no-audit           Skip post-ship cockpit-visual-audit run
   --no-cas             Skip best-effort local Mantle CAS (:7780) publish
   --kiln-dir PATH      Path to OnixResearch/kiln checkout
-  --cockpit-dir PATH   Path to OnixResearch/kiln-cockpit-gui checkout
   --json               Emit structured JSON verdict output
   --dry-run            Plan and validate without building or mutating live symlinks
 ";
@@ -885,11 +593,8 @@ enum ParseResult {
 
 fn parse_args(argv: &[String]) -> Result<ParseResult, String> {
     let mut raw_targets: Vec<String> = Vec::new();
-    let mut optimize = false;
-    let mut no_audit = false;
     let mut no_cas = false;
     let mut kiln_dir = PathBuf::from(DEFAULT_KILN_DIR);
-    let mut cockpit_dir = PathBuf::from(DEFAULT_COCKPIT_DIR);
     let mut json = false;
     let mut dry_run = false;
 
@@ -898,14 +603,6 @@ fn parse_args(argv: &[String]) -> Result<ParseResult, String> {
         let arg = raw.as_str();
         match arg {
             "-h" | "--help" => return Ok(ParseResult::Help(String::from(HELP_TEXT))),
-            "--opt" => {
-                optimize = true;
-                idx = idx.saturating_add(1);
-            }
-            "--no-audit" => {
-                no_audit = true;
-                idx = idx.saturating_add(1);
-            }
             "--no-cas" => {
                 no_cas = true;
                 idx = idx.saturating_add(1);
@@ -925,19 +622,9 @@ fn parse_args(argv: &[String]) -> Result<ParseResult, String> {
                 kiln_dir = PathBuf::from(val);
                 idx = idx.saturating_add(2);
             }
-            "--cockpit-dir" => {
-                let Some(val) = argv.get(idx.saturating_add(1)) else {
-                    return Err(String::from("--cockpit-dir requires a path"));
-                };
-                cockpit_dir = PathBuf::from(val);
-                idx = idx.saturating_add(2);
-            }
             other => {
                 if let Some(val) = other.strip_prefix("--kiln-dir=") {
                     kiln_dir = PathBuf::from(val);
-                    idx = idx.saturating_add(1);
-                } else if let Some(val) = other.strip_prefix("--cockpit-dir=") {
-                    cockpit_dir = PathBuf::from(val);
                     idx = idx.saturating_add(1);
                 } else if other.starts_with('-') {
                     return Err(format!("unrecognized argument: {other}"));
@@ -951,14 +638,14 @@ fn parse_args(argv: &[String]) -> Result<ParseResult, String> {
 
     if raw_targets.is_empty() {
         return Err(String::from(
-            "missing target component (expected web-service, fleet, cockpit-wasm, or all)",
+            "missing target component (expected web-service, fleet, or all)",
         ));
     }
 
     let mut targets = Vec::new();
     for t in raw_targets {
         if t == "all" {
-            for canon in ["web-service", "fleet", "cockpit-wasm"] {
+            for canon in ["web-service", "fleet"] {
                 if !targets.iter().any(|x| x == canon) {
                     targets.push(canon.to_owned());
                 }
@@ -969,69 +656,18 @@ fn parse_args(argv: &[String]) -> Result<ParseResult, String> {
             }
         } else {
             return Err(format!(
-                "invalid component {t:?} (expected web-service, fleet, cockpit-wasm, or all)"
+                "invalid component {t:?} (expected web-service, fleet, or all)"
             ));
         }
     }
 
     Ok(ParseResult::Args(HotShipArgs {
         targets,
-        optimize,
-        no_audit,
         no_cas,
         kiln_dir,
-        cockpit_dir,
         json,
         dry_run,
     }))
-}
-
-fn rollback_via_kiln(
-    kiln_bin: &Path,
-    kiln_dir: &Path,
-    previous_targets: &BTreeMap<String, PathBuf>,
-    runner: &mut dyn HotShipRunner,
-) {
-    for (target, prev) in previous_targets {
-        let Some(spec) = component_spec(target) else {
-            continue;
-        };
-        if let Ok(digest) = compute_bundle_digest(kiln_bin, prev, runner) {
-            let mut ship_cmd = vec![
-                kiln_bin.to_string_lossy().into_owned(),
-                String::from("ship"),
-                spec.service.to_owned(),
-                String::from("--store-path"),
-                prev.to_string_lossy().into_owned(),
-                String::from("--binary-blake3"),
-                digest,
-                String::from("--host"),
-                String::from(DEFAULT_HOST),
-                String::from("--active-link"),
-                spec.active_link.to_string_lossy().into_owned(),
-                String::from("--slo-url"),
-                spec.slo_url.to_owned(),
-                String::from("--execute"),
-                String::from("--json"),
-            ];
-            if let Some(unit) = spec.restart_unit {
-                ship_cmd.push(String::from("--restart-unit"));
-                ship_cmd.push(unit.to_owned());
-            }
-            let _ = runner.run_capture(&ship_cmd, kiln_dir, None);
-        } else if let Some(unit) = spec.restart_unit {
-            let mut cmd = if is_effective_root() {
-                let mut c = Command::new("systemctl");
-                c.args(["restart", unit]);
-                c
-            } else {
-                let mut c = Command::new("sudo");
-                c.args(["-n", "systemctl", "restart", unit]);
-                c
-            };
-            let _ = cmd.status();
-        }
-    }
 }
 
 /// Testable entrypoint with injectable `kiln` binary override, runner, and IO writers.
@@ -1072,77 +708,15 @@ fn run_inner(
         None => find_kiln_bin(&args.kiln_dir, runner)?,
     };
 
-    let mut previous_targets: BTreeMap<String, PathBuf> = BTreeMap::new();
-    if !args.dry_run {
-        for target in &args.targets {
-            if let Some(spec) = component_spec(target)
-                && let Ok(meta) = fs::symlink_metadata(&spec.active_link)
-                && meta.file_type().is_symlink()
-                && let Ok(dest) = fs::read_link(&spec.active_link)
-            {
-                previous_targets.insert(target.clone(), dest);
-            }
-        }
-    }
-
     let ship_ctx = ShipComponentCtx {
         kiln_dir: &args.kiln_dir,
-        cockpit_dir: &args.cockpit_dir,
         kiln_bin: &kiln_bin,
-        optimize: args.optimize,
         enable_cas: !args.no_cas,
         dry_run: args.dry_run,
     };
     let mut results = Vec::new();
     for target in &args.targets {
         results.push(ship_component(target, &ship_ctx, runner)?);
-    }
-
-    let mut audit_result: Option<Value> = None;
-    let mut audit_s = 0.0f64;
-    let wants_audit = !args.no_audit
-        && !args.dry_run
-        && args
-            .targets
-            .iter()
-            .any(|t| t == "cockpit-wasm" || t == "web-service");
-
-    if wants_audit {
-        let audit_script = args.kiln_dir.join("tools").join("cockpit-visual-audit");
-        if is_executable_file(&audit_script) {
-            let t_audit = Instant::now();
-            let proc = Command::new(&audit_script)
-                .arg("--json")
-                .current_dir(&args.kiln_dir)
-                .output()
-                .map_err(|e| format!("failed to execute cockpit-visual-audit: {e}"))?;
-            audit_s = round3(t_audit.elapsed().as_secs_f64());
-            let stdout = String::from_utf8_lossy(&proc.stdout);
-            let stderr = String::from_utf8_lossy(&proc.stderr);
-            if !stdout.trim().is_empty() {
-                audit_result = serde_json::from_str(&stdout).ok();
-            }
-            let audit_passed = proc.status.success()
-                && audit_result
-                    .as_ref()
-                    .and_then(|v| v.get("verdict"))
-                    .and_then(Value::as_str)
-                    == Some("PASS");
-            if !audit_passed {
-                rollback_via_kiln(&kiln_bin, &args.kiln_dir, &previous_targets, runner);
-                let detail = if !stderr.trim().is_empty() {
-                    stderr.trim()
-                } else if !stdout.trim().is_empty() {
-                    stdout.trim()
-                } else {
-                    "visual audit failed"
-                };
-                let rolled_keys: Vec<&String> = previous_targets.keys().collect();
-                return Err(format!(
-                    "POST-SWAP VISUAL AUDIT FAILED (rolled back {rolled_keys:?}):\n{detail}"
-                ));
-            }
-        }
     }
 
     let build_s_sum: f64 = round3(results.iter().map(|r| r.build_s).sum());
@@ -1154,11 +728,9 @@ fn run_inner(
         schema: String::from(HOT_SHIP_SCHEMA),
         verdict: String::from("PASS"),
         components: results,
-        audit: audit_result,
         build_s: build_s_sum,
         stage_s: stage_s_sum,
         ship_s: ship_s_sum,
-        audit_s,
         total_s,
     };
 
@@ -1173,29 +745,6 @@ fn run_inner(
                 out,
                 "HOT-SHIP OK  {:<20} blake3={short_hash}.. build={:.2}s stage={:.2}s ship={:.2}s total={:.2}s cas={}",
                 r.service, r.build_s, r.stage_s, r.ship_s, r.total_s, r.cas_status
-            );
-        }
-        if let Some(ref audit) = summary.audit {
-            let verdict = audit
-                .get("verdict")
-                .and_then(Value::as_str)
-                .unwrap_or("UNKNOWN");
-            let pages = audit
-                .get("captured_count")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let console_errs = audit
-                .get("console_errors")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            let http_errs = audit
-                .get("http_errors")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
-            let _ = writeln!(
-                out,
-                "VISUAL-AUDIT {verdict}  pages={pages} console_errors={console_errs} http_errors={http_errs} elapsed={:.2}s",
-                summary.audit_s
             );
         }
         let _ = writeln!(
@@ -1277,28 +826,35 @@ mod tests {
     fn parse_args_supports_all_targets_and_service_aliases() -> Result<(), String> {
         let parsed = parse_args(&[
             String::from("all"),
-            String::from("--no-audit"),
+            String::from("--no-cas"),
             String::from("--json"),
             String::from("--dry-run"),
         ])?;
         let ParseResult::Args(args) = parsed else {
             return Err(String::from("expected Args"));
         };
-        assert_eq!(args.targets, vec!["web-service", "fleet", "cockpit-wasm"]);
-        assert!(args.no_audit);
+        assert_eq!(args.targets, vec!["web-service", "fleet"]);
+        assert!(args.no_cas);
         assert!(args.json);
         assert!(args.dry_run);
 
-        let parsed2 = parse_args(&[
-            String::from("kiln-web-service"),
-            String::from("kiln-fleet"),
-        ])?;
+        let parsed2 = parse_args(&[String::from("kiln-web-service"), String::from("kiln-fleet")])?;
         let ParseResult::Args(args2) = parsed2 else {
             return Err(String::from("expected Args"));
         };
         assert_eq!(args2.targets, vec!["web-service", "fleet"]);
 
         assert!(parse_args(&[String::from("bogus")]).is_err());
+        assert!(parse_args(&[String::from("cockpit-wasm")]).is_err());
+        assert!(parse_args(&[String::from("all"), String::from("--no-audit")]).is_err());
+        assert!(
+            parse_args(&[
+                String::from("all"),
+                String::from("--cockpit-dir"),
+                String::from("/tmp/none"),
+            ])
+            .is_err()
+        );
         Ok(())
     }
 
@@ -1316,7 +872,6 @@ mod tests {
             &[
                 String::from("all"),
                 String::from("--dry-run"),
-                String::from("--no-audit"),
                 String::from("--json"),
                 String::from("--kiln-dir"),
                 td.0.to_string_lossy().into_owned(),
@@ -1331,38 +886,9 @@ mod tests {
             serde_json::from_slice(&out).map_err(|e| format!("parse json verdict: {e}"))?;
         assert_eq!(verdict.schema, HOT_SHIP_SCHEMA);
         assert_eq!(verdict.verdict, "PASS");
-        assert_eq!(verdict.components.len(), 3);
+        assert_eq!(verdict.components.len(), 2);
         assert!(verdict.components.iter().all(|c| c.dry_run));
-        assert_eq!(runner.captured_cmds.len(), 3);
-        Ok(())
-    }
-
-    #[test]
-    fn wasm_bundle_gate_rejects_unversioned_and_mismatched_assets() -> Result<(), String> {
-        let td = TempDir::new("wasm-gate")?;
-        fs::write(td.0.join("kiln_cockpit_gui.js"), "export function init() {}\n")
-            .map_err(|e| format!("write js: {e}"))?;
-        fs::write(
-            td.0.join("kiln_cockpit_gui_bg.wasm"),
-            b"\x00asm\x01\x00\x00\x00",
-        )
-        .map_err(|e| format!("write wasm: {e}"))?;
-
-        fs::write(
-            td.0.join("index.html"),
-            "<script src=\"./kiln_cockpit_gui.js\"></script>",
-        )
-        .map_err(|e| format!("write index: {e}"))?;
-        let res = verify_wasm_bundle_integrity(&td.0, "0123456789abcdef");
-        assert!(res.is_err());
-
-        fs::write(
-            td.0.join("index.html"),
-            "\"./kiln_cockpit_gui.js?v=0123456789abcdef\" \"./kiln_cockpit_gui_bg.wasm?v=0123456789abcdef\" \"./kiln_cockpit_gui.js\"",
-        )
-        .map_err(|e| format!("write index2: {e}"))?;
-        let res2 = verify_wasm_bundle_integrity(&td.0, "0123456789abcdef");
-        assert!(res2.is_err());
+        assert_eq!(runner.captured_cmds.len(), 2);
         Ok(())
     }
 }

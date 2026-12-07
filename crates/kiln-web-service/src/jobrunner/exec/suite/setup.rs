@@ -60,6 +60,13 @@ fn base_profile(
         execution: None,
         heartbeat: None,
         untrusted_capable: false,
+        build_graph: None,
+        changed_paths: Vec::new(),
+        base_revision: None,
+        max_step_concurrency: None,
+        state_dir: None,
+        fleet_origin: None,
+        mneme_memories: Vec::new(),
         steps: vec![crate::jobrunner::exec::cfg::Step {
             node_id: "build".into(),
             program: "/bin/sh".into(),
@@ -68,6 +75,10 @@ fn base_profile(
             artifacts: vec!["product.txt".into()],
             reports: Vec::new(),
             cache: None,
+            depends_on: Vec::new(),
+            target_id: None,
+            effect: None,
+            retry_limit: 0,
         }],
     }
 }

@@ -3,7 +3,7 @@
 //! Verifies:
 //! - Acyclicity across workspace normal/build dependencies.
 //! - Zero provider/adapter/storage dependencies reachable from pure core crates
-//!   (`onix-kiln-core`, `kiln-types`, `kiln-ui-core`, and future split domain crates).
+//!   (`onix-kiln-core`, `kiln-types`, and split domain crates).
 //! - Zero async runtime dependencies (`tokio`, `hyper`, `hyper-util`) reachable
 //!   from synchronous core crates.
 //! - Zero forbidden cross-domain edges across the planned `kiln-core` domain split.

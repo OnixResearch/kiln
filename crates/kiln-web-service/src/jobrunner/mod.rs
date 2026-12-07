@@ -10,18 +10,22 @@ pub(crate) mod exec;
 pub mod materialize;
 pub(crate) mod rpc;
 mod runner;
+#[cfg(test)]
+mod runner_tests;
 pub mod slice_and_triage;
+pub mod triage_store;
 pub mod writeback;
 
 pub use exec::cfg::{SourceContext, Step, WorkerProfile};
 pub use kiln_cairn_service::source_auth;
 pub use kiln_review_service::files;
 pub use rpc::{ExecutionBinding, ExecutionLogUpload, LogBounds, ServiceClient, ServiceConnection};
-pub use runner::{run_job, run_job_with_slice};
+pub use runner::{JobExecutionReport, run_job, run_job_with_launch, run_job_with_slice};
 pub use slice_and_triage::{
     EnrichedJobTriageAction, EnrichedTriageError, JobSlicePlan, JobTriageAction,
     plan_job_affected_slice, triage_failed_job, triage_failed_job_with_mneme,
 };
+pub use triage_store::{FleetSubmissionStatus, JobFailureHandoffRecord};
 
 /// Entry point for the worker heartbeat CLI subcommand.
 pub fn heartbeat_cli_main(arguments: impl Iterator<Item = String>) -> i32 {
@@ -57,24 +61,71 @@ pub fn load_profile(path: &std::path::Path, identity: &str) -> Result<WorkerProf
     Ok(profile)
 }
 
+struct CliJobArgs {
+    profile_path: String,
+    identity: String,
+    changed_paths: Vec<String>,
+    base_revision: Option<String>,
+}
+
+fn parse_cli_args(mut arguments: impl Iterator<Item = String>) -> Result<CliJobArgs, ()> {
+    let mut profile_path = None;
+    let mut identity = None;
+    let mut changed_paths = Vec::new();
+    let mut base_revision = None;
+
+    while let Some(flag) = arguments.next() {
+        match flag.as_str() {
+            "--profile" => {
+                if profile_path.is_some() {
+                    return Err(());
+                }
+                profile_path = Some(arguments.next().ok_or(())?);
+            }
+            "--identity" => {
+                if identity.is_some() {
+                    return Err(());
+                }
+                identity = Some(arguments.next().ok_or(())?);
+            }
+            "--changed-paths" => {
+                let raw = arguments.next().ok_or(())?;
+                for item in raw
+                    .split([',', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    changed_paths.push(item.to_owned());
+                }
+            }
+            "--base-revision" => {
+                if base_revision.is_some() {
+                    return Err(());
+                }
+                base_revision = Some(arguments.next().ok_or(())?);
+            }
+            _ => return Err(()),
+        }
+    }
+
+    match (profile_path, identity) {
+        (Some(profile_path), Some(identity)) => Ok(CliJobArgs {
+            profile_path,
+            identity,
+            changed_paths,
+            base_revision,
+        }),
+        _ => Err(()),
+    }
+}
+
 /// Parse arguments after the parent's `job` selector.
-pub fn cli_main(mut arguments: impl Iterator<Item = String>) -> i32 {
-    let (path, identity) = match (
-        arguments.next().as_deref(),
-        arguments.next(),
-        arguments.next().as_deref(),
-        arguments.next(),
-        arguments.next(),
-    ) {
-        (Some("--profile"), Some(path), Some("--identity"), Some(identity), None) => {
-            (path, identity)
-        }
-        _ => {
-            eprintln!(
-                "usage: kiln-web-service job --profile <JSON path> --identity <original-profile BLAKE3>"
-            );
-            return 2;
-        }
+pub fn cli_main(arguments: impl Iterator<Item = String>) -> i32 {
+    let Ok(parsed) = parse_cli_args(arguments) else {
+        eprintln!(
+            "usage: kiln-web-service job --profile <JSON path> --identity <original-profile BLAKE3> [--changed-paths <csv>] [--base-revision <sha>]"
+        );
+        return 2;
     };
     let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut registrations = Vec::with_capacity(2);
@@ -91,9 +142,15 @@ pub fn cli_main(mut arguments: impl Iterator<Item = String>) -> i32 {
         }
     }
     let result = (|| {
-        let profile = load_profile(std::path::Path::new(&path), &identity)?;
+        let profile = load_profile(std::path::Path::new(&parsed.profile_path), &parsed.identity)?;
         let context = SourceContext::from_environment()?;
-        run_job(&profile, &context, &cancellation)
+        run_job_with_launch(
+            &profile,
+            &context,
+            &cancellation,
+            &parsed.changed_paths,
+            parsed.base_revision.as_deref(),
+        )
     })();
     for id in registrations {
         signal_hook::low_level::unregister(id);

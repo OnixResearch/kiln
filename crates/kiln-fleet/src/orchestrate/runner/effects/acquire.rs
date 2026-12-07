@@ -1,5 +1,8 @@
-//! Claiming the next eligible work item, reserving its dispatch plan, and
-//! securing its Kiln claim scope.
+//! Claiming the next eligible work item, reserving its dispatch plan,
+//! securing its Kiln claim scope, applying DRF fair-share ranking, and
+//! decoupling transient foreign-swarm mirror outages.
+
+use std::collections::BTreeMap;
 
 struct ClaimEnv<'a> {
     inventory: &'a kiln_adapter_herdr::HerdrInventory,
@@ -17,33 +20,141 @@ struct CandidateContext<'a> {
 
 impl super::super::cycle::Dispatcher {
     // r[impl kiln.fleet.dispatch]
-    pub(super) fn claim_next(
+    // r[impl kiln.fleet.dispatch.foreign_decouple]
+    // r[impl kiln.fleet.cycle.autonomous_control]
+    pub(crate) fn claim_next(
         &mut self,
         herdr: &kiln_adapter_herdr::HerdrClient,
         context: &super::EffectContext<'_>,
         deferred: &mut super::super::cycle::DeferredQueue,
     ) -> Result<bool, String> {
-        let Some(foreign) = context.foreign else {
-            // Foreign claims could not be read: take no new work blind.
-            deferred.push(crate::controls::DeferredItem {
-                work: None,
-                reason: "foreign swarm claims unavailable".to_owned(),
-            });
+        let Some(foreign) = self.resolve_foreign_claims(context, deferred) else {
             return Ok(false);
         };
         let config = std::sync::Arc::clone(&self.service.config);
-        let held = self.collect_held_scopes(context.now_ms, foreign)?;
+        let snap = self.store.fleet_snapshot(context.now_ms)?;
+        let held = collect_held_scopes_from_state(&snap.fleet, context.now_ms, &foreign);
         let inventory = herdr.inventory();
-        let chosen: std::cell::RefCell<Option<(kiln_types::ContentId, String)>> =
-            std::cell::RefCell::new(None);
         let candidate_ctx = CandidateContext {
             held: &held,
             inventory,
             config: &config,
             effect: context,
         };
+
+        let mut fair_candidates = Vec::new();
+        let mut eligible_machines: BTreeMap<kiln_types::ContentId, String> = BTreeMap::new();
+        for row in snap.work.ranked() {
+            let Some(work) = snap.work.get(&row.canonical_key) else {
+                continue;
+            };
+            if !is_work_claimable(&snap.attempts, work, context.now_ms) {
+                continue;
+            }
+            if let Ok(machine) = evaluate_candidate_outcome(work, &candidate_ctx)
+                && let Ok(identity) = work.identity()
+            {
+                eligible_machines.insert(identity.clone(), machine);
+                fair_candidates.push(kiln_fleet_core::fairness::FairWorkCandidate {
+                    work_id: identity.as_str().to_owned(),
+                    tenant: work.repository.to_ascii_lowercase(),
+                    repository: work.repository.clone(),
+                    priority: super::super::helpers::fairness::work_priority_to_fair_priority(
+                        work.priority,
+                    ),
+                    needs_gpu: false,
+                });
+            }
+        }
+
+        if fair_candidates.is_empty() {
+            let chosen: std::cell::RefCell<Option<(kiln_types::ContentId, String)>> =
+                std::cell::RefCell::new(None);
+            let defer = |work: &kiln_impl_core::ImplementationWork| -> Option<String> {
+                evaluate_candidate(work, &candidate_ctx, &chosen)
+            };
+            let selection = self.store.claim_next_deferred(
+                context.now_ms,
+                config.policy.attempt_lease_ms,
+                &defer,
+            )?;
+            self.record_selection_deferrals(&selection.deferred, deferred);
+            return Ok(false);
+        }
+
+        let usage = super::super::helpers::fairness::collect_tenant_usage(&snap, &|_| None);
+        let total_attempt_slots =
+            super::super::helpers::fairness::compute_total_attempt_slots(&self.service)
+                .unwrap_or(kiln_fleet_core::fairness::DEFAULT_MAX_ACTIVE_ATTEMPTS);
+        let quotas = super::super::helpers::fairness::build_tenant_quotas(
+            &self.service,
+            &self.tenant_quotas,
+            &fair_candidates,
+            &usage,
+            total_attempt_slots,
+        );
+        let plan = kiln_fleet_core::fairness::rank_work_fair_share(
+            &fair_candidates,
+            &quotas,
+            &usage,
+            kiln_fleet_core::fairness::FleetCapacity {
+                total_attempt_slots,
+                total_gpu_slots: 0,
+            },
+        );
+
+        let mut quota_deferrals: BTreeMap<String, String> = BTreeMap::new();
+        let mut selected_id: Option<kiln_types::ContentId> = None;
+        for entry in &plan.entries {
+            match &entry.decision {
+                kiln_fleet_core::fairness::FairWorkDecision::Admit
+                | kiln_fleet_core::fairness::FairWorkDecision::BorrowIdle => {
+                    if selected_id.is_none()
+                        && let Ok(cid) = kiln_types::ContentId::from_blake3_hex(&entry.work_id)
+                    {
+                        selected_id = Some(cid);
+                    }
+                }
+                kiln_fleet_core::fairness::FairWorkDecision::DeferQuota { reason } => {
+                    quota_deferrals.insert(entry.work_id.clone(), reason.clone());
+                }
+                kiln_fleet_core::fairness::FairWorkDecision::DeferCapacity => {
+                    quota_deferrals.insert(
+                        entry.work_id.clone(),
+                        "deferred by fleet fair-share capacity".to_owned(),
+                    );
+                }
+            }
+        }
+
+        let Some(target_work_id) = selected_id else {
+            let pairs: Vec<(String, String)> = quota_deferrals.into_iter().collect();
+            self.record_selection_deferrals(&pairs, deferred);
+            return Ok(false);
+        };
+
+        let chosen: std::cell::RefCell<Option<(kiln_types::ContentId, String)>> =
+            std::cell::RefCell::new(None);
         let defer = |work: &kiln_impl_core::ImplementationWork| -> Option<String> {
-            evaluate_candidate(work, &candidate_ctx, &chosen)
+            let Ok(identity) = work.identity() else {
+                return Some("work has invalid identity".to_owned());
+            };
+            if identity == target_work_id
+                && let Some(machine) = eligible_machines.get(&identity).cloned()
+            {
+                chosen.replace(Some((identity, machine)));
+                return None;
+            }
+            if let Some(reason) = quota_deferrals.get(identity.as_str()) {
+                return Some(reason.clone());
+            }
+            if let Err(reason) = evaluate_candidate_outcome(work, &candidate_ctx) {
+                return Some(reason);
+            }
+            Some(format!(
+                "deferred by DRF fair-share ranking in favor of {}",
+                target_work_id.as_str()
+            ))
         };
         let selection = self.store.claim_next_deferred(
             context.now_ms,
@@ -60,24 +171,69 @@ impl super::super::cycle::Dispatcher {
         let env = ClaimEnv {
             inventory,
             config: &config,
-            foreign,
+            foreign: &foreign,
             now_ms: context.now_ms,
         };
         self.finalize_claimed_attempt(&attempt, &work_identity, &machine_label, &env)
     }
 
-    fn collect_held_scopes(
+    fn resolve_foreign_claims(
         &mut self,
-        now_ms: u64,
-        foreign: &[kiln_fleet_core::ForeignClaim],
-    ) -> Result<Vec<kiln_fleet_core::FleetScope>, String> {
-        let state = self.store.fleet_state()?;
-        Ok(state
-            .claims
-            .live(now_ms)
-            .map(|claim| claim.scope.clone())
-            .chain(foreign.iter().map(|claim| claim.scope.clone()))
-            .collect())
+        context: &super::EffectContext<'_>,
+        deferred: &mut super::super::cycle::DeferredQueue,
+    ) -> Option<Vec<kiln_fleet_core::ForeignClaim>> {
+        if let Some(live) = context.foreign {
+            return Some(live.to_vec());
+        }
+        if let Some(cached) = &self.foreign_cache {
+            let age_ms = context.now_ms.saturating_sub(cached.fetched_at_ms);
+            if age_ms <= self.foreign_stale_ttl_ms {
+                let active = cached.active_claims(context.now_ms);
+                self.foreign_degraded_count = self.foreign_degraded_count.saturating_add(1);
+                crate::log::warn(
+                    "dispatch.foreign_mirror_degraded",
+                    serde_json::json!({
+                        "mode": "stale_cache",
+                        "age_ms": age_ms,
+                        "ttl_ms": self.foreign_stale_ttl_ms,
+                        "cached_claims": active.len(),
+                    }),
+                );
+                return Some(active);
+            }
+            self.foreign_degraded_count = self.foreign_degraded_count.saturating_add(1);
+            crate::log::warn(
+                "dispatch.foreign_mirror_stale_expired",
+                serde_json::json!({
+                    "age_ms": age_ms,
+                    "ttl_ms": self.foreign_stale_ttl_ms,
+                }),
+            );
+            deferred.push(crate::controls::DeferredItem {
+                work: None,
+                reason: format!(
+                    "foreign swarm claims stale beyond grace TTL ({age_ms}ms > {}ms)",
+                    self.foreign_stale_ttl_ms
+                ),
+            });
+            return None;
+        }
+        if self.allow_local_fence_on_cold_outage {
+            self.foreign_degraded_count = self.foreign_degraded_count.saturating_add(1);
+            crate::log::warn(
+                "dispatch.foreign_mirror_degraded",
+                serde_json::json!({
+                    "mode": "local_fence_only",
+                    "ttl_ms": self.foreign_stale_ttl_ms,
+                }),
+            );
+            return Some(Vec::new());
+        }
+        deferred.push(crate::controls::DeferredItem {
+            work: None,
+            reason: "foreign swarm claims unavailable".to_owned(),
+        });
+        None
     }
 
     fn record_selection_deferrals(
@@ -243,19 +399,64 @@ impl super::super::cycle::Dispatcher {
     }
 }
 
-fn evaluate_candidate(
+fn collect_held_scopes_from_state(
+    fleet: &kiln_implementer::FleetState,
+    now_ms: u64,
+    foreign: &[kiln_fleet_core::ForeignClaim],
+) -> Vec<kiln_fleet_core::FleetScope> {
+    fleet
+        .claims
+        .live(now_ms)
+        .map(|claim| claim.scope.clone())
+        .chain(foreign.iter().map(|claim| claim.scope.clone()))
+        .collect()
+}
+
+fn is_work_claimable(
+    attempts: &kiln_impl_core::AttemptLedger,
+    work: &kiln_impl_core::ImplementationWork,
+    now_ms: u64,
+) -> bool {
+    let Ok(canonical_key) = work.canonical_key() else {
+        return false;
+    };
+    let Ok(work_identity) = work.identity() else {
+        return false;
+    };
+    if attempts
+        .unresolved()
+        .any(|attempt| attempt.canonical_key == canonical_key)
+    {
+        return false;
+    }
+    if let Some(active) = attempts.current(&canonical_key)
+        && active.phase.is_active()
+        && active.lease_until_ms > now_ms
+    {
+        return false;
+    }
+    if attempts.attempts().any(|attempt| {
+        attempt.canonical_key == canonical_key
+            && attempt.work_identity == work_identity
+            && attempt.phase == kiln_impl_core::AttemptPhase::Verified
+    }) {
+        return false;
+    }
+    attempts.consumed_attempts(&canonical_key) < work.budget.attempts
+}
+
+fn evaluate_candidate_outcome(
     work: &kiln_impl_core::ImplementationWork,
     candidate_ctx: &CandidateContext<'_>,
-    chosen: &std::cell::RefCell<Option<(kiln_types::ContentId, String)>>,
-) -> Option<String> {
+) -> Result<String, String> {
     if !work
         .permitted_effects
         .contains(kiln_impl_core::INTERACTIVE_AGENT_EFFECT)
     {
-        return Some("work does not permit interactive_agent; left for Lattice".to_owned());
+        return Err("work does not permit interactive_agent; left for Lattice".to_owned());
     }
     if super::super::helpers::blueprint::git_base(work).is_none() {
-        return Some("work has no exact git base commit".to_owned());
+        return Err("work has no exact git base commit".to_owned());
     }
     let scopes = super::super::helpers::blueprint::work_scopes(work);
     if let Some(scope) = candidate_ctx.held.iter().find(|claim| {
@@ -263,10 +464,10 @@ fn evaluate_candidate(
             .iter()
             .any(|scope| kiln_fleet_core::overlaps(scope, claim))
     }) {
-        return Some(format!("overlaps the live claim on {}", scope.text()));
+        return Err(format!("overlaps the live claim on {}", scope.text()));
     }
     let policy = super::super::helpers::constants::default_pressure_policy();
-    let Some(machine) = super::super::helpers::routing::choose_machine_with_policy(
+    super::super::helpers::routing::choose_machine_with_policy(
         &super::super::helpers::routing::MachineChoiceInput {
             inventory: candidate_ctx.inventory,
             occupancy: candidate_ctx.effect.occupancy,
@@ -275,11 +476,23 @@ fn evaluate_candidate(
             now_ms: candidate_ctx.effect.now_ms,
             policy: &policy,
         },
-    ) else {
-        return Some(format!(
+    )
+    .ok_or_else(|| {
+        format!(
             "no free slot within resource ceilings on a machine with a checkout of {}",
             work.repository
-        ));
+        )
+    })
+}
+
+fn evaluate_candidate(
+    work: &kiln_impl_core::ImplementationWork,
+    candidate_ctx: &CandidateContext<'_>,
+    chosen: &std::cell::RefCell<Option<(kiln_types::ContentId, String)>>,
+) -> Option<String> {
+    let machine = match evaluate_candidate_outcome(work, candidate_ctx) {
+        Ok(machine) => machine,
+        Err(reason) => return Some(reason),
     };
     let identity = work.identity().ok()?;
     chosen.replace(Some((identity, machine)));

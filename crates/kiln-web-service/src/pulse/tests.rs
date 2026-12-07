@@ -1767,7 +1767,7 @@ fn lattice_run_node_stages_workflow_title_parsing_and_active_stage() -> Result<(
       { id = 0, label = "Affected-Slice & Workspace Check (kiln doctor --json)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }] },
       { id = 1, label = "Mantle Unit Build & Cache-Hit Check", x = 360, y = 0, input_ports = [{ id = 4, label = "stdin", type_tag = "string" }] },
       { id = 2, label = "Dual-Host Reproducibility & Verification", x = 360, y = 100, input_ports = [{ id = 8, label = "stdin", type_tag = "string" }] },
-      { id = 3, label = "visual-audit-10-pages (tools/cockpit-visual-audit)", x = 360, y = 200 },
+      { id = 3, label = "review-conformance-audit", x = 360, y = 200 },
       { id = 4, label = "Gate Hot-Ship Verdict (HOT_SHIP_VERDICT=PASS vs FAIL)", x = 720, y = 0 },
       { id = 5, label = "hot-ship-services (tools/kiln-hot-ship)", x = 1080, y = 0 },
     ],
@@ -1800,7 +1800,7 @@ fn lattice_run_node_stages_workflow_title_parsing_and_active_stage() -> Result<(
         "test"
     );
     assert_eq!(
-        classify_lattice_node_phase("visual-audit-10-pages"),
+        classify_lattice_node_phase("review-conformance-audit"),
         "review"
     );
     assert_eq!(
@@ -1846,7 +1846,7 @@ node 3 status=failed cached=false
     let failed_nodes = parse_lattice_run_show_nodes(show_failed, &titles);
     assert_eq!(
         compute_active_stage(&failed_nodes),
-        "failed: visual-audit-10-pages (tools/cockpit-visual-audit)"
+        "failed: review-conformance-audit"
     );
 
     // 6. All completed without workflow titles -> fallback to `node-<idx>` & "complete".

@@ -1,5 +1,6 @@
 //! Unit tests for the dispatch runner helpers.
 
+mod autonomous;
 mod boot_env;
 mod routing;
 

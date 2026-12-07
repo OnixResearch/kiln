@@ -2,6 +2,7 @@
 
 pub(crate) mod blueprint;
 pub(crate) mod constants;
+pub(crate) mod fairness;
 pub(crate) mod format;
 pub(crate) mod routing;
 

@@ -1,5 +1,5 @@
-# Typed Lattice 4-node DAG for the fast atomic Mantle hot-ship + 10-page
-# Cockpit visual audit loop (~15-20s end-to-end).
+# Typed Lattice 3-node DAG for the fast atomic Mantle hot-ship loop
+# over headless Aspen/Molten-managed services (`web-service`, `fleet`).
 #
 # Validate with:
 #   lattice import workflows/kiln-hot-ship.ncl
@@ -8,10 +8,9 @@
 #   lattice run --allow-local-effects kiln-hot-ship
 #
 # Stages:
-#   Node 0 : hot-ship-services     (`tools/kiln-hot-ship all --no-audit --json`)
-#   Node 1 : visual-audit-10-pages (`tools/cockpit-visual-audit --json`)
-#   Node 2 : doctor-check          (`kiln doctor --json`)
-#   Node 3 : Gate Hot-Ship Verdict (`HOT_SHIP_VERDICT=PASS` vs `FAIL`)
+#   Node 0 : hot-ship-services     (`tools/kiln-hot-ship all --json`)
+#   Node 1 : doctor-check          (`kiln doctor --json`)
+#   Node 2 : Gate Hot-Ship Verdict (`HOT_SHIP_VERDICT=PASS` vs `FAIL`)
 let Port = { id | Number, label | String, type_tag | String } in
 let Node = { id | Number, label | String, x | Number, y | Number, input_ports | Array Port, output_ports | Array Port } in
 let Edge = { source | Number, target | Number } in
@@ -65,10 +64,7 @@ let make_condition = fun id => {
   timeout_secs = 0, pipe_stdin = false,
 } in
 let hot_ship_cmd =
-  "nu -c 'mkdir \"%{out_root}\"; let out = (^nu \"%{kiln_dir}/tools/kiln-hot-ship\" all --no-audit --json); $out | save -f \"%{out_root}/hot-ship.json\"; print $out; if (($out | from json).verdict != \"PASS\") { error make { msg: \"kiln-hot-ship failed\" } }; print \"HOT_SHIP_SERVICES=PASS\"'"
-in
-let visual_audit_cmd =
-  "nu -c 'mkdir \"%{out_root}/screenshots\"; let out = (^\"%{kiln_dir}/tools/cockpit-visual-audit\" --out-dir \"%{out_root}/screenshots\" --json); $out | save -f \"%{out_root}/visual-audit.json\"; print $out; if (($out | from json).verdict != \"PASS\") { error make { msg: \"visual-audit failed\" } }; print \"VISUAL_AUDIT_10_PAGES=PASS\"'"
+  "nu -c 'mkdir \"%{out_root}\"; let out = (^nu \"%{kiln_dir}/tools/kiln-hot-ship\" all --json); $out | save -f \"%{out_root}/hot-ship.json\"; print $out; if (($out | from json).verdict != \"PASS\") { error make { msg: \"kiln-hot-ship failed\" } }; print \"HOT_SHIP_SERVICES=PASS\"'"
 in
 let doctor_check_cmd =
   "nu -c 'let kiln_bin = (which kiln | get -o 0.path | default \"%{kiln_dir}/target/release/kiln\"); let out = (^$kiln_bin doctor --json); $out | save -f \"%{out_root}/doctor.json\"; print $out; print \"HOT_SHIP_VERDICT=PASS\"'"
@@ -77,26 +73,23 @@ in
   {
     meta = {
       name = "kiln-hot-ship",
-      description = "Fast atomic Mantle hot-ship + 10-page Cockpit visual audit + doctor check DAG: hot-ship-services -> visual-audit-10-pages -> doctor-check -> PASS/FAIL condition gate.",
+      description = "Fast atomic Mantle hot-ship + doctor check DAG over headless Aspen/Molten services: hot-ship-services -> doctor-check -> PASS/FAIL condition gate.",
       created = "2026-12-06T02:06:00+00:00",
-      modified = "2026-12-06T02:06:00+00:00",
+      modified = "2026-12-07T00:00:00+00:00",
     },
     nodes = [
       { id = 0, label = "hot-ship-services (tools/kiln-hot-ship)", x = 0, y = 0, input_ports = [{ id = 0, label = "stdin", type_tag = "string" }], output_ports = [{ id = 1, label = "stdout", type_tag = "string" }, { id = 2, label = "stderr", type_tag = "string" }, { id = 3, label = "exit", type_tag = "exitcode" }] },
-      { id = 1, label = "visual-audit-10-pages (tools/cockpit-visual-audit)", x = 360, y = 0, input_ports = [{ id = 4, label = "stdin", type_tag = "string" }], output_ports = [{ id = 5, label = "stdout", type_tag = "string" }, { id = 6, label = "stderr", type_tag = "string" }, { id = 7, label = "exit", type_tag = "exitcode" }] },
-      { id = 2, label = "doctor-check (kiln doctor --json)", x = 720, y = 0, input_ports = [{ id = 8, label = "stdin", type_tag = "string" }], output_ports = [{ id = 9, label = "stdout", type_tag = "string" }, { id = 10, label = "stderr", type_tag = "string" }, { id = 11, label = "exit", type_tag = "exitcode" }] },
-      { id = 3, label = "Gate Hot-Ship Verdict (HOT_SHIP_VERDICT=PASS vs FAIL)", x = 1080, y = 0, input_ports = [{ id = 12, label = "value", type_tag = "any" }], output_ports = [{ id = 13, label = "pass", type_tag = "any" }, { id = 14, label = "fail", type_tag = "any" }] },
+      { id = 1, label = "doctor-check (kiln doctor --json)", x = 360, y = 0, input_ports = [{ id = 4, label = "stdin", type_tag = "string" }], output_ports = [{ id = 5, label = "stdout", type_tag = "string" }, { id = 6, label = "stderr", type_tag = "string" }, { id = 7, label = "exit", type_tag = "exitcode" }] },
+      { id = 2, label = "Gate Hot-Ship Verdict (HOT_SHIP_VERDICT=PASS vs FAIL)", x = 720, y = 0, input_ports = [{ id = 8, label = "value", type_tag = "any" }], output_ports = [{ id = 9, label = "pass", type_tag = "any" }, { id = 10, label = "fail", type_tag = "any" }] },
     ],
     edges = [
       { source = 1, target = 4 },
       { source = 5, target = 8 },
-      { source = 9, target = 12 },
     ],
     configs = [
       make_shell 0 kiln_dir hot_ship_cmd 300,
-      make_shell 1 kiln_dir visual_audit_cmd 60,
-      make_shell 2 kiln_dir doctor_check_cmd 60,
-      make_condition 3,
+      make_shell 1 kiln_dir doctor_check_cmd 60,
+      make_condition 2,
     ],
     triggers = [],
   }

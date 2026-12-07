@@ -13,6 +13,8 @@ pub const ENV_MERGE_TRAIN_REPO: &str = "KILN_MERGE_TRAIN_REPO";
 pub const ENV_MERGE_TRAIN_TARGET: &str = "KILN_MERGE_TRAIN_TARGET";
 /// Upper bound on concurrent background merge-train hook execution threads.
 pub const MAX_CONCURRENT_HOOK_DISPATCHES: usize = 32;
+/// Upper bound on queued pending hook deliveries waiting for an execution slot.
+pub const MAX_PENDING_HOOK_EVENTS: usize = 256;
 /// Maximum stderr bytes retained from a failing hook command for diagnostics.
 const MAX_HOOK_STDERR_BYTES: usize = 4_096;
 /// Chunk size used while draining hook stderr.
@@ -25,6 +27,15 @@ const HOOK_POLL_INTERVAL_MS: u64 = 10;
 static IN_FLIGHT_HOOK_DISPATCHES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+static PENDING_HOOK_QUEUE: std::sync::Mutex<std::collections::VecDeque<PendingHookDelivery>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+struct PendingHookDelivery {
+    hook: crate::config::MergeTrainHookConfig,
+    event: kiln_review_core::merge_train::MergeTrainEvent,
+    payload: std::sync::Arc<Vec<u8>>,
+}
+
 /// Pure filter returning enabled merge-train hooks subscribed to `kind`.
 #[must_use]
 pub fn matching_merge_train_hooks(
@@ -32,6 +43,15 @@ pub fn matching_merge_train_hooks(
     kind: kiln_review_core::merge_train::MergeTrainEventKind,
 ) -> Vec<&crate::config::MergeTrainHookConfig> {
     hooks.iter().filter(|hook| hook.matches(kind)).collect()
+}
+
+/// Current number of pending queued hook deliveries awaiting a worker slot.
+#[must_use]
+pub fn pending_hook_queue_len() -> usize {
+    PENDING_HOOK_QUEUE
+        .lock()
+        .map(|queue| queue.len())
+        .unwrap_or(0)
 }
 
 struct InFlightHookGuard;
@@ -57,6 +77,10 @@ impl Drop for InFlightHookGuard {
 
 /// Best-effort, non-blocking dispatch of one provider-neutral [`kiln_review_core::merge_train::MergeTrainEvent`]
 /// to every enabled hook in `hooks` matching `event.kind`.
+///
+/// When all [`MAX_CONCURRENT_HOOK_DISPATCHES`] worker slots are busy, hooks are
+/// buffered in a bounded FIFO queue (up to [`MAX_PENDING_HOOK_EVENTS`]) and
+/// drained automatically by active workers rather than immediately dropped.
 pub fn dispatch_merge_train_event(
     hooks: &[crate::config::MergeTrainHookConfig],
     event: &kiln_review_core::merge_train::MergeTrainEvent,
@@ -86,45 +110,89 @@ pub fn dispatch_merge_train_event(
     }
 }
 
+fn enqueue_pending_hook(
+    hook: &crate::config::MergeTrainHookConfig,
+    event: &kiln_review_core::merge_train::MergeTrainEvent,
+    payload: &std::sync::Arc<Vec<u8>>,
+) {
+    let Ok(mut queue) = PENDING_HOOK_QUEUE.lock() else {
+        return;
+    };
+    if queue.len() >= MAX_PENDING_HOOK_EVENTS {
+        crate::log::warn(
+            "merge_train.hook_queue_full",
+            serde_json::json!({
+                "hook_id": hook.id,
+                "event_kind": event.kind.as_str(),
+                "repository": event.repository,
+                "target_branch": event.target_branch,
+                "queue_cap": MAX_PENDING_HOOK_EVENTS,
+            }),
+        );
+        return;
+    }
+    queue.push_back(PendingHookDelivery {
+        hook: hook.clone(),
+        event: event.clone(),
+        payload: std::sync::Arc::clone(payload),
+    });
+}
+
+fn pop_pending_hook() -> Option<PendingHookDelivery> {
+    PENDING_HOOK_QUEUE
+        .lock()
+        .ok()
+        .and_then(|mut queue| queue.pop_front())
+}
+
 fn spawn_hook_thread(
     hook: &crate::config::MergeTrainHookConfig,
     event: &kiln_review_core::merge_train::MergeTrainEvent,
     payload: &std::sync::Arc<Vec<u8>>,
 ) {
     let Some(guard) = InFlightHookGuard::try_acquire() else {
-        crate::log::warn(
-            "merge_train.hook_dropped",
-            serde_json::json!({
-                "hook_id": hook.id,
-                "event_kind": event.kind.as_str(),
-                "repository": event.repository,
-                "target_branch": event.target_branch,
-                "reason": "concurrency_limit_reached",
-            }),
-        );
+        enqueue_pending_hook(hook, event, payload);
+        // Re-check once after enqueue in case all in-flight workers exited
+        // concurrently while we pushed into the pending queue.
+        if let Some(drain_guard) = InFlightHookGuard::try_acquire()
+            && let Some(next) = pop_pending_hook()
+        {
+            launch_worker_with_guard(drain_guard, next);
+        }
         return;
     };
-    let hook_owned = hook.clone();
-    let event_owned = event.clone();
-    let payload_ref = std::sync::Arc::clone(payload);
-    let thread_name = format!("kiln-mt-hook-{}", hook.id);
+    launch_worker_with_guard(
+        guard,
+        PendingHookDelivery {
+            hook: hook.clone(),
+            event: event.clone(),
+            payload: std::sync::Arc::clone(payload),
+        },
+    );
+}
+
+fn launch_worker_with_guard(guard: InFlightHookGuard, initial: PendingHookDelivery) {
+    let thread_name = format!("kiln-mt-hook-{}", initial.hook.id);
     let spawn_result = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
             let _guard = guard;
-            let started_ms = crate::runtime::now_monotonic_ms();
-            let outcome = execute_merge_train_hook(&hook_owned, &event_owned, &payload_ref);
-            let duration_ms = crate::runtime::now_monotonic_ms().saturating_sub(started_ms);
-            log_hook_outcome(&hook_owned, &event_owned, duration_ms, outcome);
+            let mut current = Some(initial);
+            for _ in 0..=MAX_PENDING_HOOK_EVENTS {
+                let Some(item) = current else {
+                    break;
+                };
+                let started_ms = crate::runtime::now_monotonic_ms();
+                let outcome = execute_merge_train_hook(&item.hook, &item.event, &item.payload);
+                let duration_ms = crate::runtime::now_monotonic_ms().saturating_sub(started_ms);
+                log_hook_outcome(&item.hook, &item.event, duration_ms, outcome);
+                current = pop_pending_hook();
+            }
         });
     if let Err(error) = spawn_result {
         crate::log::warn(
             "merge_train.hook_spawn_failed",
             serde_json::json!({
-                "hook_id": hook.id,
-                "event_kind": event.kind.as_str(),
-                "repository": event.repository,
-                "target_branch": event.target_branch,
                 "error": error.to_string(),
             }),
         );
