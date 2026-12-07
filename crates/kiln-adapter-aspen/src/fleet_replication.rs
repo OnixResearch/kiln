@@ -326,7 +326,7 @@ pub struct ClusterReplicationReceipt {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct FleetReplRaftIdentity;
+pub(crate) struct FleetReplRaftIdentity;
 
 impl FleetReplRaftIdentity {
     fn entry_value(entry: &ReplicatedEntry) -> molten_preserves_core::model::PackedValue {
@@ -342,7 +342,7 @@ impl FleetReplRaftIdentity {
         )
     }
 
-    fn labeled_ref(domain: &str, label: &str) -> String {
+    pub(crate) fn labeled_ref(domain: &str, label: &str) -> String {
         canonical_hash(&record(
             "kiln-fleet-repl-ref-v1",
             vec![string(domain), string(label)],
@@ -487,6 +487,53 @@ impl FleetReplicationReplica {
         &self.applied_receipts
     }
 
+    /// Node-independent canonical digest of the replicated dataspace state: the
+    /// causal `head_rv` watermark, hash-chain tip, applied fencing watermark, the
+    /// content refs of every committed `molten-dataspace-core` assertion, and the
+    /// materialized normalized rows. Replicas that committed the same Raft log
+    /// prefix report the same digest regardless of their local actor identity.
+    #[must_use]
+    pub fn state_digest(&self) -> String {
+        let assertion_refs: BTreeSet<&str> = self
+            .dataspace
+            .live_assertions()
+            .iter()
+            .map(|assertion| assertion.value.value_ref())
+            .collect();
+        let rows = self
+            .rows
+            .iter()
+            .map(|((table, primary_key), payload)| {
+                record(
+                    "row",
+                    vec![
+                        string(table.table_name()),
+                        string(primary_key),
+                        string(payload),
+                    ],
+                )
+            })
+            .collect();
+        canonical_hash(&record(
+            "kiln-fleet-dataspace-digest-v1",
+            vec![
+                u64_value(self.head_rv),
+                string(&self.last_batch_ref),
+                u64_value(self.last_fencing_token),
+                sequence(assertion_refs.into_iter().map(string).collect()),
+                sequence(rows),
+            ],
+        ))
+    }
+
+    pub(crate) fn raft_state(&self) -> &ReplicaState {
+        &self.raft_state
+    }
+
+    pub(crate) fn replace_raft_state(&mut self, next: ReplicaState) {
+        self.raft_state = next;
+    }
+
     /// Validate a candidate [`FleetDeltaBatch`] against this replica's causal
     /// `head_rv`, hash chain, fencing watermark, and normalized-row bounds
     /// without mutating state.
@@ -620,77 +667,7 @@ impl AspenFleetReplicationCluster {
     /// Construct a validated static voter group (3 or 5 voters) initialized at
     /// `initial_head_rv` with matching genesis causal chain refs.
     pub fn new(voters: Vec<String>, initial_head_rv: u64) -> Result<Self, FleetReplicationError> {
-        let voter_count_u32 = u32::try_from(voters.len())
-            .map_err(|_| FleetReplicationError::InvalidCluster("voter count overflow".to_owned()))?;
-        let voter_count = StaticVoterCount::from_voters(voter_count_u32).ok_or_else(|| {
-            FleetReplicationError::InvalidCluster(format!(
-                "molten-raft-core requires 3 or 5 static voters, got {}",
-                voters.len()
-            ))
-        })?;
-        let profile = ReplicaProfile {
-            profile_ref: FleetReplRaftIdentity::labeled_ref("profile", FLEET_REPL_GROUP),
-            group_binding_ref: FleetReplRaftIdentity::labeled_ref("group", FLEET_REPL_GROUP),
-            service_generation: 1,
-            protocol_ref: FleetReplRaftIdentity::labeled_ref("protocol", "molten-raft-core-v1"),
-            durable_log_ref: FleetReplRaftIdentity::labeled_ref("log", FLEET_REPL_GROUP),
-            snapshot_store_ref: FleetReplRaftIdentity::labeled_ref("snapshot", FLEET_REPL_GROUP),
-            timer_profile_ref: FleetReplRaftIdentity::labeled_ref("timer", FLEET_REPL_GROUP),
-            entropy_profile_ref: FleetReplRaftIdentity::labeled_ref("entropy", FLEET_REPL_GROUP),
-            placement_ref: FleetReplRaftIdentity::labeled_ref("placement", FLEET_REPL_GROUP),
-            fencing_ref: FleetReplRaftIdentity::labeled_ref("fencing", FLEET_REPL_GROUP),
-            fencing_epoch: FLEET_REPL_FENCING_EPOCH,
-            supervision_ref: FleetReplRaftIdentity::labeled_ref("supervision", FLEET_REPL_GROUP),
-            resource_profile_ref: FleetReplRaftIdentity::labeled_ref("resources", FLEET_REPL_GROUP),
-            heartbeat_ticks: 2,
-            election_min_ticks: 4,
-            election_max_ticks: 8,
-            max_log_entries: MAX_REPLICA_LOG_ENTRIES,
-            snapshot_threshold_entries: MAX_REPLICA_LOG_ENTRIES / 2,
-            request_retention_entries: 2_048,
-            max_message_entries: MAX_REPLICA_MESSAGE_ENTRIES,
-            max_effects_per_step: FLEET_REPL_EFFECT_LIMIT,
-        };
-        validate_profile(&profile, voter_count)
-            .map_err(|err| FleetReplicationError::RaftFailure(err.to_string()))?;
-
-        let membership_ref = FleetReplRaftIdentity::labeled_ref("membership", FLEET_REPL_GROUP);
-        let binding = MembershipBinding {
-            membership_ref: &membership_ref,
-            config_epoch: FLEET_REPL_CONFIG_EPOCH,
-            voter_count,
-        };
-        let genesis_ref = genesis_batch_ref(initial_head_rv);
-        let mut replicas = BTreeMap::new();
-        for (idx, voter) in voters.iter().enumerate() {
-            let membership = StaticMembership {
-                membership_ref: membership_ref.clone(),
-                config_epoch: FLEET_REPL_CONFIG_EPOCH,
-                voters: voters.clone(),
-            };
-            let admitted = validate_membership(voter, membership, &binding)
-                .map_err(|err| FleetReplicationError::RaftFailure(err.to_string()))?;
-            let raft_state =
-                initial_state(voter.clone(), admitted, profile.clone(), &FleetReplRaftIdentity)
-                    .map_err(|err| FleetReplicationError::RaftFailure(err.to_string()))?;
-            let seed = u64::try_from(idx).unwrap_or(0).saturating_add(1);
-            replicas.insert(
-                voter.clone(),
-                FleetReplicationReplica {
-                    node_id: voter.clone(),
-                    raft_state,
-                    dataspace: RuntimeState::new(seed),
-                    head_rv: initial_head_rv,
-                    last_batch_ref: genesis_ref.clone(),
-                    last_fencing_token: 0,
-                    rows: BTreeMap::new(),
-                    applied_receipts: Vec::new(),
-                },
-            );
-        }
-        let quorum_size = usize::try_from(voter_count.quorum()).map_err(|_| {
-            FleetReplicationError::InvalidCluster("quorum size conversion failed".to_owned())
-        })?;
+        let (replicas, quorum_size) = bootstrap_static_voters(&voters, initial_head_rv)?;
         Ok(Self {
             replicas,
             quorum_size,
@@ -991,6 +968,92 @@ impl AspenFleetReplicationCluster {
         }
         Ok(())
     }
+}
+
+/// Admit a static `molten-raft-core` voter group (3 or 5 voters) and build one
+/// genesis replica per voter, returning the replicas and the majority quorum
+/// size. Every voter must receive the same `voters` order so all replicas bind
+/// identical membership.
+pub(crate) fn bootstrap_static_voters(
+    voters: &[String],
+    initial_head_rv: u64,
+) -> Result<(BTreeMap<String, FleetReplicationReplica>, usize), FleetReplicationError> {
+    let voter_count_u32 = u32::try_from(voters.len())
+        .map_err(|_| FleetReplicationError::InvalidCluster("voter count overflow".to_owned()))?;
+    let voter_count = StaticVoterCount::from_voters(voter_count_u32).ok_or_else(|| {
+        FleetReplicationError::InvalidCluster(format!(
+            "molten-raft-core requires 3 or 5 static voters, got {}",
+            voters.len()
+        ))
+    })?;
+    let profile = ReplicaProfile {
+        profile_ref: FleetReplRaftIdentity::labeled_ref("profile", FLEET_REPL_GROUP),
+        group_binding_ref: FleetReplRaftIdentity::labeled_ref("group", FLEET_REPL_GROUP),
+        service_generation: 1,
+        protocol_ref: FleetReplRaftIdentity::labeled_ref("protocol", "molten-raft-core-v1"),
+        durable_log_ref: FleetReplRaftIdentity::labeled_ref("log", FLEET_REPL_GROUP),
+        snapshot_store_ref: FleetReplRaftIdentity::labeled_ref("snapshot", FLEET_REPL_GROUP),
+        timer_profile_ref: FleetReplRaftIdentity::labeled_ref("timer", FLEET_REPL_GROUP),
+        entropy_profile_ref: FleetReplRaftIdentity::labeled_ref("entropy", FLEET_REPL_GROUP),
+        placement_ref: FleetReplRaftIdentity::labeled_ref("placement", FLEET_REPL_GROUP),
+        fencing_ref: FleetReplRaftIdentity::labeled_ref("fencing", FLEET_REPL_GROUP),
+        fencing_epoch: FLEET_REPL_FENCING_EPOCH,
+        supervision_ref: FleetReplRaftIdentity::labeled_ref("supervision", FLEET_REPL_GROUP),
+        resource_profile_ref: FleetReplRaftIdentity::labeled_ref("resources", FLEET_REPL_GROUP),
+        heartbeat_ticks: 2,
+        election_min_ticks: 4,
+        election_max_ticks: 8,
+        max_log_entries: MAX_REPLICA_LOG_ENTRIES,
+        snapshot_threshold_entries: MAX_REPLICA_LOG_ENTRIES / 2,
+        request_retention_entries: 2_048,
+        max_message_entries: MAX_REPLICA_MESSAGE_ENTRIES,
+        max_effects_per_step: FLEET_REPL_EFFECT_LIMIT,
+    };
+    validate_profile(&profile, voter_count)
+        .map_err(|err| FleetReplicationError::RaftFailure(err.to_string()))?;
+
+    let membership_ref = FleetReplRaftIdentity::labeled_ref("membership", FLEET_REPL_GROUP);
+    let binding = MembershipBinding {
+        membership_ref: &membership_ref,
+        config_epoch: FLEET_REPL_CONFIG_EPOCH,
+        voter_count,
+    };
+    let genesis_ref = genesis_batch_ref(initial_head_rv);
+    let mut replicas = BTreeMap::new();
+    for (idx, voter) in voters.iter().enumerate() {
+        let membership = StaticMembership {
+            membership_ref: membership_ref.clone(),
+            config_epoch: FLEET_REPL_CONFIG_EPOCH,
+            voters: voters.to_vec(),
+        };
+        let admitted = validate_membership(voter, membership, &binding)
+            .map_err(|err| FleetReplicationError::RaftFailure(err.to_string()))?;
+        let raft_state = initial_state(
+            voter.clone(),
+            admitted,
+            profile.clone(),
+            &FleetReplRaftIdentity,
+        )
+        .map_err(|err| FleetReplicationError::RaftFailure(err.to_string()))?;
+        let seed = u64::try_from(idx).unwrap_or(0).saturating_add(1);
+        replicas.insert(
+            voter.clone(),
+            FleetReplicationReplica {
+                node_id: voter.clone(),
+                raft_state,
+                dataspace: RuntimeState::new(seed),
+                head_rv: initial_head_rv,
+                last_batch_ref: genesis_ref.clone(),
+                last_fencing_token: 0,
+                rows: BTreeMap::new(),
+                applied_receipts: Vec::new(),
+            },
+        );
+    }
+    let quorum_size = usize::try_from(voter_count.quorum()).map_err(|_| {
+        FleetReplicationError::InvalidCluster("quorum size conversion failed".to_owned())
+    })?;
+    Ok((replicas, quorum_size))
 }
 
 fn validate_batch_shape(batch: &FleetDeltaBatch) -> Result<(), FleetReplicationError> {

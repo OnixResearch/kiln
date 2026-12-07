@@ -281,7 +281,7 @@ fn vendored_molten_core_cohort_links_and_executes_under_stable_rust() -> Result<
     // 4. molten-raft-core: consensus vocabulary and static bounds link cleanly.
     assert_eq!(molten_raft_core::model::ReadMode::Linearizable.as_str(), "linearizable");
     assert_eq!(molten_raft_core::model::ReplicaRole::Follower.as_str(), "follower");
-    assert!(molten_raft_core::model::MAX_REPLICA_LOG_ENTRIES > 0);
+    const { assert!(molten_raft_core::model::MAX_REPLICA_LOG_ENTRIES > 0) };
 
     // 5. molten-coordination-core: monotonic fencing token encodes and parses canonically.
     let token_val = molten_coordination_core::tokens::fencing_token_value(

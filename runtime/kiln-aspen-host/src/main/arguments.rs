@@ -1,3 +1,4 @@
+use kiln_aspen_host::cluster::PeerClusterArguments;
 use kiln_aspen_host::error::{HostBridgeError, Result};
 
 const PROFILE_ARGUMENT: &str = "--aspen-profile";
@@ -8,7 +9,13 @@ const STATE_ROOT_ARGUMENT: &str = "--state-root";
 const MAXIMUM_REQUESTS_ARGUMENT: &str = "--max-requests";
 const TIMEOUT_MILLISECONDS_ARGUMENT: &str = "--timeout-ms";
 const POLL_INTERVAL_MILLISECONDS_ARGUMENT: &str = "--poll-interval-ms";
-const MAXIMUM_ARGUMENT_PAIRS: usize = 8;
+const CLUSTER_NODE_ID_ARGUMENT: &str = "--cluster-node-id";
+const CLUSTER_LISTEN_ARGUMENT: &str = "--cluster-listen";
+const CLUSTER_PEER_ARGUMENT: &str = "--cluster-peer";
+const CLUSTER_TICK_MILLISECONDS_ARGUMENT: &str = "--cluster-tick-ms";
+/// A five-voter cluster names four peers.
+const MAXIMUM_CLUSTER_PEERS: usize = 4;
+const MAXIMUM_ARGUMENT_PAIRS: usize = 8 + 3 + MAXIMUM_CLUSTER_PEERS;
 
 #[derive(Debug, Default)]
 struct ArgumentFields {
@@ -20,6 +27,10 @@ struct ArgumentFields {
     maximum_requests: Option<usize>,
     timeout_milliseconds: Option<u64>,
     poll_interval_milliseconds: Option<u64>,
+    cluster_node_id: Option<String>,
+    cluster_listen: Option<String>,
+    cluster_peers: Vec<String>,
+    cluster_tick_milliseconds: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -32,6 +43,7 @@ pub(super) struct Arguments {
     pub(super) maximum_requests: usize,
     pub(super) timeout_milliseconds: u64,
     pub(super) poll_interval_milliseconds: u64,
+    pub(super) peer_cluster: Option<PeerClusterArguments>,
 }
 
 pub(super) fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Arguments> {
@@ -70,6 +82,25 @@ pub(super) fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Re
                 &value,
                 POLL_INTERVAL_MILLISECONDS_ARGUMENT,
             )?,
+            CLUSTER_NODE_ID_ARGUMENT => {
+                set_string(&mut fields.cluster_node_id, value, CLUSTER_NODE_ID_ARGUMENT)?;
+            }
+            CLUSTER_LISTEN_ARGUMENT => {
+                set_string(&mut fields.cluster_listen, value, CLUSTER_LISTEN_ARGUMENT)?;
+            }
+            CLUSTER_PEER_ARGUMENT => {
+                if fields.cluster_peers.len() >= MAXIMUM_CLUSTER_PEERS {
+                    return Err(HostBridgeError::Protocol(format!(
+                        "{CLUSTER_PEER_ARGUMENT} exceeds {MAXIMUM_CLUSTER_PEERS} peers",
+                    )));
+                }
+                fields.cluster_peers.push(value);
+            }
+            CLUSTER_TICK_MILLISECONDS_ARGUMENT => set_u64(
+                &mut fields.cluster_tick_milliseconds,
+                &value,
+                CLUSTER_TICK_MILLISECONDS_ARGUMENT,
+            )?,
             _ => {
                 return Err(HostBridgeError::Protocol(format!(
                     "unknown argument {argument}",
@@ -86,6 +117,12 @@ pub(super) fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Re
 }
 
 fn finish_arguments(fields: ArgumentFields) -> Result<Arguments> {
+    let peer_cluster = finish_peer_cluster(
+        fields.cluster_node_id,
+        fields.cluster_listen,
+        fields.cluster_peers,
+        fields.cluster_tick_milliseconds,
+    )?;
     Ok(Arguments {
         aspen_profile: required(fields.aspen_profile, PROFILE_ARGUMENT)?,
         radicle_profile: required(fields.radicle_profile, RADICLE_PROFILE_ARGUMENT)?,
@@ -98,7 +135,40 @@ fn finish_arguments(fields: ArgumentFields) -> Result<Arguments> {
             fields.poll_interval_milliseconds,
             POLL_INTERVAL_MILLISECONDS_ARGUMENT,
         )?,
+        peer_cluster,
     })
+}
+
+/// Peer-cluster flags are all-or-nothing: a node id and listen address plus at
+/// least one peer start a voter; no cluster flag keeps the single-node host.
+fn finish_peer_cluster(
+    node_id: Option<String>,
+    listen: Option<String>,
+    peers: Vec<String>,
+    tick_milliseconds: Option<u64>,
+) -> Result<Option<PeerClusterArguments>> {
+    if node_id.is_none() && listen.is_none() && peers.is_empty() && tick_milliseconds.is_none() {
+        return Ok(None);
+    }
+    if peers.is_empty() {
+        return Err(HostBridgeError::Protocol(format!(
+            "{CLUSTER_PEER_ARGUMENT} is required with peer-cluster flags",
+        )));
+    }
+    Ok(Some(PeerClusterArguments {
+        node_id: required(node_id, CLUSTER_NODE_ID_ARGUMENT)?,
+        listen: required(listen, CLUSTER_LISTEN_ARGUMENT)?,
+        peers,
+        tick_milliseconds,
+    }))
+}
+
+fn set_string(field: &mut Option<String>, value: String, label: &'static str) -> Result<()> {
+    if field.is_some() {
+        return Err(HostBridgeError::Protocol(format!("{label} is duplicated",)));
+    }
+    *field = Some(value);
+    Ok(())
 }
 
 fn set_path(

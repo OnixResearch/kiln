@@ -19,6 +19,7 @@ pub mod profile;
 pub mod projected_manifests;
 pub mod protocol;
 pub mod provider;
+pub mod raft_cluster;
 pub mod service;
 pub mod transport;
 
