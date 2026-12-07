@@ -1,16 +1,20 @@
-//! Deterministic chaos simulation engine for `kiln-core` fleet state machines.
+//! Deterministic chaos simulation engine for `kiln-fleet-core` fleet state machines.
 //!
-//! Executes seed-reproducible multi-actor schedules over [`kiln_core::fleet`]
+//! Executes seed-reproducible multi-actor schedules over [`kiln_fleet_core`]
 //! pure state machines (`claims`, `drift`, `scheduling`, `finalizers`, `watch`,
 //! and `admission`) and validates global safety invariants after every step.
 
 pub mod diff;
+mod diff_sqlite;
 pub mod rng;
 pub mod runner;
 pub mod workflow_lifecycle;
 pub mod world;
 
-pub use diff::{DifferentialParityReport, detect_synthetic_divergence, run_differential_parity};
+pub use diff::{
+    DifferentialParityReport, SqliteFaultInjection, detect_sqlite_state_divergence,
+    detect_synthetic_divergence, run_differential_parity,
+};
 pub use rng::{DEFAULT_FALLBACK_SEED, SimRng};
 pub use runner::{run_simulation, run_simulation_with_faults};
 pub use workflow_lifecycle::{
@@ -37,16 +41,16 @@ pub use world::{
 
 #[cfg(test)]
 mod tests {
-    use kiln_core::fleet::claims::{
+    use kiln_fleet_core::claims::{
         ClaimState, FleetAgent, FleetClaim, MirrorStatus, claim_identity, default_lease_for,
     };
-    use kiln_core::fleet::drift::{
+    use kiln_fleet_core::drift::{
         ConditionStatus, MachineCondition, MachineConditionKind, MachineObservedStatus, MachineSpec,
     };
-    use kiln_core::fleet::finalizers::{AttemptLifecyclePhase, FinalizerKey, TargetOutcome};
-    use kiln_core::fleet::scheduling::PauseState;
-    use kiln_core::fleet::scope::parse_scope;
-    use kiln_core::fleet::watch::{WatchEventKind, WatchResourceKind};
+    use kiln_fleet_core::finalizers::{AttemptLifecyclePhase, FinalizerKey, TargetOutcome};
+    use kiln_fleet_core::scheduling::PauseState;
+    use kiln_fleet_core::scope::parse_scope;
+    use kiln_fleet_core::watch::{WatchEventKind, WatchResourceKind};
 
     use super::*;
 
@@ -220,7 +224,7 @@ mod tests {
 
         // 2. Terminal finalizer with pending keys and force_cleared == false.
         let mut world = SimWorld::new(&config);
-        let mut bad_finalizer = kiln_core::fleet::finalizers::FinalizerState::new();
+        let mut bad_finalizer = kiln_fleet_core::finalizers::FinalizerState::new();
         bad_finalizer.pending.insert(FinalizerKey::ClaimReleased);
         bad_finalizer.phase = AttemptLifecyclePhase::Terminal {
             outcome: TargetOutcome::Succeeded,
@@ -365,7 +369,7 @@ mod tests {
 
     #[test]
     fn self_healing_remediation_never_exceeds_attempt_budget_under_chaos() -> Result<(), String> {
-        use kiln_core::fleet::remediation::{
+        use kiln_fleet_core::remediation::{
             FailureSource, RemediationAttemptRecord, RemediationDecision, RemediationFailureReport,
             RemediationPolicy, compute_failure_fingerprint, plan_remediation,
         };
@@ -444,7 +448,7 @@ mod tests {
     #[test]
     fn live_policy_multi_seed_chaos_preserves_monotonic_generation_and_bounds() -> Result<(), String>
     {
-        use kiln_core::fleet::live_policy::{
+        use kiln_fleet_core::live_policy::{
             LiveMachineSlotOverride, LivePolicyPatch, LivePolicyState, MAX_LIVE_POLICY_OVERRIDES,
             MAX_MACHINE_SLOT_CAP, MAX_TICK_MS, MAX_WORKLOAD_AUDIENCES, MIN_TICK_MS,
             apply_live_policy_patch,
@@ -673,7 +677,7 @@ mod tests {
     #[test]
     fn autoscaler_multi_seed_chaos_preserves_scaling_cooldown_and_budget_invariants()
     -> Result<(), String> {
-        use kiln_core::fleet::autoscaler::{
+        use kiln_fleet_core::autoscaler::{
             AutoscaleDecision, AutoscaleObservation, AutoscalePoolSpec, ComputeProviderKind,
             MAX_HOURLY_BUDGET_CENTS, MAX_POOL_WORKERS, MAX_PRESSURE_PERMILLE, MAX_SCALE_STEP,
             MIN_COOLDOWN_MS, plan_compute_scale,

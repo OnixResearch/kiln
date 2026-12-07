@@ -8,7 +8,7 @@
 //! 1. **Intake & Planning** (`IntakePlanned`): Cairn `Proposal -> Design ->
 //!    SpecRequirements -> Tasks -> ImplementationReady`.
 //! 2. **Admission & Claim Acquisition** (`Admitted`): fair tenant admission +
-//!    path-scoped claim acquisition via [`kiln_core::fleet::claims`] with
+//!    path-scoped claim acquisition via [`kiln_fleet_core::claims`] with
 //!    monotonic fence and lease deadline.
 //! 3. **Execution Dispatch** (`Dispatched`): bounded execution attempt on
 //!    Herdr, Slurm, or Lattice with heartbeat/lease renewal, target-drift
@@ -25,22 +25,22 @@
 //!    bisection, and CAS fast-forward landing.
 //! 6. **Finalization & Terminal Immutability** (`Finalizing` -> `Landed` /
 //!    `Abandoned` / `Ejected`): finalizer drain via
-//!    [`kiln_core::fleet::finalizers`] for claim release, worktree/runtime
+//!    [`kiln_fleet_core::finalizers`] for claim release, worktree/runtime
 //!    cleanup, and audit emission before resource reaping.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use kiln_core::fleet::claims::{
+use kiln_fleet_core::claims::{
     ClaimCommand, ClaimContext, ClaimOutcome, FleetAgent, FleetClaim, FleetClaimRegistry,
     MIN_CLAIM_LEASE_MS, decide as decide_claim, default_lease_for, max_lease_for,
 };
-use kiln_core::fleet::finalizers::{
+use kiln_fleet_core::finalizers::{
     AttemptLifecyclePhase, FinalizerCommand, FinalizerKey, FinalizerState, TargetOutcome,
     step_finalizers,
 };
-use kiln_core::fleet::scope::{overlaps, parse_scope};
-use kiln_core::types::ContentId;
+use kiln_fleet_core::scope::{overlaps, parse_scope};
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 use crate::rng::SimRng;
@@ -3745,7 +3745,7 @@ fn hash_json<T: Serialize>(hasher: &mut blake3::Hasher, value: &T) {
 
 #[cfg(test)]
 mod tests {
-    use kiln_core::fleet::claims::{ClaimState, MirrorStatus, claim_identity};
+    use kiln_fleet_core::claims::{ClaimState, MirrorStatus, claim_identity};
 
     use super::*;
 

@@ -3,15 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use kiln_core::fleet::claims::{FleetClaim, FleetClaimRegistry};
-use kiln_core::fleet::drift::{
+use kiln_fleet_core::claims::{FleetClaim, FleetClaimRegistry};
+use kiln_fleet_core::drift::{
     ConditionStatus, DEFAULT_STATUS_STALE_AFTER_MS, MachineConditionKind, MachineDriftState,
     MachineObservedStatus, MachineSpec, classify_machine_drift,
 };
-use kiln_core::fleet::finalizers::{AttemptLifecyclePhase, FinalizerState};
-use kiln_core::fleet::scheduling::{FleetDisruptionBudget, MachineTaint, PauseState};
-use kiln_core::fleet::scope::overlaps;
-use kiln_core::fleet::watch::WatchRing;
+use kiln_fleet_core::finalizers::{AttemptLifecyclePhase, FinalizerState};
+use kiln_fleet_core::scheduling::{FleetDisruptionBudget, MachineTaint, PauseState};
+use kiln_fleet_core::scope::overlaps;
+use kiln_fleet_core::watch::WatchRing;
 use serde::{Deserialize, Serialize};
 
 /// Fixed deterministic virtual epoch (`2027-01-15T00:00:00Z` in milliseconds).

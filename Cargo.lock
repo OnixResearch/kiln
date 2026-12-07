@@ -4491,11 +4491,20 @@ dependencies = [
 name = "kiln-sim"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "differential-execution-core",
+ "git2",
  "iroh",
- "onix-kiln-core",
+ "kiln-ci-core",
+ "kiln-fleet-core",
+ "kiln-impl-core",
+ "kiln-implementer",
+ "kiln-provider-api",
+ "kiln-types",
+ "kiln-web-service",
  "patchbay",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

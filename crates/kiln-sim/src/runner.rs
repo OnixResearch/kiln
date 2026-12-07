@@ -1,30 +1,30 @@
-//! Deterministic chaos simulation runner over pure `kiln-core` fleet state machines.
+//! Deterministic chaos simulation runner over pure `kiln-fleet-core` fleet state machines.
 
 use std::collections::BTreeSet;
 
-use kiln_core::fleet::admission::{
+use kiln_fleet_core::admission::{
     AdmissionContext, AdmissionMutationKind, AdmissionRequest, admit_mutation,
 };
-use kiln_core::fleet::claims::{
+use kiln_fleet_core::claims::{
     ClaimCommand, ClaimContext, ClaimOutcome, FleetAgent, MIN_CLAIM_LEASE_MS, decide,
     default_lease_for, max_lease_for,
 };
-use kiln_core::fleet::drift::{
+use kiln_fleet_core::drift::{
     ConditionStatus, DEFAULT_STATUS_STALE_AFTER_MS, MachineCondition, MachineConditionKind,
     MachineObservedStatus, SpecUpdateRequest, apply_spec_update, classify_machine_drift,
     upsert_condition,
 };
-use kiln_core::fleet::finalizers::{
+use kiln_fleet_core::finalizers::{
     AttemptLifecyclePhase, FinalizerCommand, FinalizerKey, FinalizerState, TargetOutcome,
     step_finalizers,
 };
-use kiln_core::fleet::scheduling::{
+use kiln_fleet_core::scheduling::{
     DEFAULT_CPU_SHED_PCT, DEFAULT_DRAIN_TIMEOUT_MS, DEFAULT_MEMORY_SHED_PCT, PauseState,
     SchedulingMatch, TaintEffect, TolerationOperator, WorkToleration, evaluate_machine_placement,
     synthesize_pressure_taints,
 };
-use kiln_core::fleet::scope::{FleetScope, contains_scope, parse_scope};
-use kiln_core::fleet::watch::{WatchError, WatchEventKind, WatchResourceKind};
+use kiln_fleet_core::scope::{FleetScope, contains_scope, parse_scope};
+use kiln_fleet_core::watch::{WatchError, WatchEventKind, WatchResourceKind};
 
 use crate::rng::SimRng;
 use crate::world::{

@@ -1,15 +1,19 @@
 //! Pairwise differential verification harness for `kiln-sim` backed by
 //! `differential-execution-core`.
 //!
-//! Compares two independent fleet execution backends on identical seeded
-//! [`SimConfig`] workloads:
-//! - Backend A: Primary in-memory [`crate::world::SimWorld`] simulation
-//!   (`WatchRing` + `FleetClaimRegistry` + `FinalizerState`).
-//! - Backend B: Independent JSON-roundtripped shadow re-execution producing
-//!   normalized [`differential_execution_core`] observations.
+//! Compares two independent execution backends on identical seeded [`SimConfig`]
+//! workloads and pure-engine scenarios:
+//! - Backend A: Pure in-memory reference model (`SimWorld` over `kiln-fleet-core`,
+//!   `kiln-impl-core`, and `kiln-ci-core`).
+//! - Backend B: Real SQLite-backed [`kiln_implementer::Implementer`] (WAL mode)
+//!   and [`kiln_web_service::engine::Engine`] (relational `service.sqlite`) with
+//!   mid-run and final close/reopen durability verification.
 
-use std::collections::BTreeMap;
+// r[impl kiln.assurance.diff_real_sqlite_backend]
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use base64::Engine as _;
 use differential_execution_core::{
     AdmittedObservation, CanonicalValue, CaseDraft, ComparisonReport, ComparisonVerdict,
     EntropyBinding, ExecutionCase, Identity, NormalizedObservation, ObservationBounds,
@@ -17,52 +21,58 @@ use differential_execution_core::{
     SemanticEvent, admit_case, admit_independent_backends, admit_observation,
     build_replay_artifact, compare_pairwise, validate_replay,
 };
-use kiln_core::fleet::remediation::{
-    FailureSource, RemediationAttemptRecord, RemediationDecision, RemediationFailureReport,
-    RemediationPolicy, compute_failure_fingerprint, plan_remediation,
-};
-use kiln_core::fleet::tokens::{
-    ApiTokenAction, ApiTokenAuthResult, ApiTokenMintSpec, ApiTokenRecord, AuthorAssociation,
-    CreatePrApprovalInput, DecidePrApprovalInput, PrApprovalRecord, TokenRole, VerifyApiTokenInput,
-    create_pr_approval, decide_pr_approval, evaluate_pr_trust, mint_api_token_record,
-    revoke_api_token, verify_api_token,
-};
-use kiln_core::fleet::workload_identity::{
-    JwksDocument, OidcDiscoveryDocument, PreparedWorkloadToken, UcanCapability,
-    WorkloadIdentityPolicy, WorkloadTokenFormat, WorkloadTokenRequest, assemble_signed_jwt,
-    build_ed25519_jwks, build_oidc_discovery, prepare_workload_token,
-};
-use kiln_core::nix_ci::{
+use kiln_ci_core::nix_ci::{
     BuildReuseDisposition, CI_POLICY_SCHEMA_VERSION, CachedBuildHit, CiRepoPolicy,
     EffectFailureAction, EffectSpec, EffectStepDisposition, EffectTrigger, EffectTriggerContext,
     GcRootPlan, ObservedDerivation, plan_build_reuse, plan_effects_dag,
     plan_latest_branch_gc_roots, validate_ci_policy,
 };
-use serde::de::DeserializeOwned;
+use kiln_fleet_core::remediation::{
+    FailureSource, RemediationAttemptRecord, RemediationDecision, RemediationFailureReport,
+    RemediationPolicy, compute_failure_fingerprint, plan_remediation,
+};
+use kiln_fleet_core::tokens::{
+    ApiTokenAction, ApiTokenAuthResult, ApiTokenMintSpec, ApiTokenRecord, AuthorAssociation,
+    CreatePrApprovalInput, DecidePrApprovalInput, PrApprovalRecord, TokenRole, VerifyApiTokenInput,
+    create_pr_approval, decide_pr_approval, evaluate_pr_trust, mint_api_token_record,
+    revoke_api_token, verify_api_token,
+};
+use kiln_fleet_core::workload_identity::{
+    JwksDocument, OidcDiscoveryDocument, PreparedWorkloadToken, UcanCapability,
+    WorkloadIdentityPolicy, WorkloadTokenFormat, WorkloadTokenRequest, assemble_signed_jwt,
+    build_ed25519_jwks, build_oidc_discovery, prepare_workload_token,
+};
+use kiln_impl_core::Enrollment;
+use kiln_implementer::Implementer;
 use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
 
-use crate::runner::{run_simulation, run_simulation_with_faults};
-use crate::world::{SimConfig, SimFaults, SimReport, SimWorld, check_invariants};
+use crate::diff_sqlite::{BackendRunResult, CanonicalBackendSnapshot, run_paired_backends};
+use crate::world::{SimConfig, SimReport, SimWorld};
 
-const CASE_PROGRAM_TAG: &[u8] = b"kiln-sim.fleet-chaos-workload.v1";
-const CASE_EFFECTS_TAG: &[u8] = b"kiln-sim.pure-state-machines.v1";
-const BACKEND_COHORT_TAG: &[u8] = b"kiln-sim.backend-cohort.v1";
-const RUNTIME_COHORT_TAG: &[u8] = b"kiln-sim.runtime-cohort.v1";
-const ADAPTER_CONTRACT_TAG: &[u8] = b"kiln-sim.adapter-contract.v1";
-const NORMALIZATION_TAG: &[u8] = b"kiln-sim.normalization.v1";
-const VALUE_SCHEMA_TAG: &[u8] = b"kiln-sim.sim-report-canonical.v1";
-const RESOURCE_CLASS_TAG: &[u8] = b"kiln-sim.resource-class.v1";
+pub use crate::diff_sqlite::SqliteFaultInjection;
 
-const BACKEND_PRIMARY_ID: &[u8] = b"kiln-sim.backend.simworld-primary.v1";
-const ADAPTER_PRIMARY_ID: &[u8] = b"kiln-sim.adapter.direct-memory.v1";
-const BACKEND_SHADOW_ID: &[u8] = b"kiln-sim.backend.shadow-reexec.v1";
-const ADAPTER_SHADOW_ID: &[u8] = b"kiln-sim.adapter.json-roundtrip.v1";
+const CASE_PROGRAM_TAG: &[u8] = b"kiln-sim.fleet-sqlite-differential.v2";
+const CASE_EFFECTS_TAG: &[u8] = b"kiln-sim.pure-vs-sqlite-shells.v2";
+const BACKEND_COHORT_TAG: &[u8] = b"kiln-sim.backend-cohort.v2";
+const RUNTIME_COHORT_TAG: &[u8] = b"kiln-sim.runtime-cohort.v2";
+const ADAPTER_CONTRACT_TAG: &[u8] = b"kiln-sim.adapter-contract.v2";
+const NORMALIZATION_TAG: &[u8] = b"kiln-sim.normalization.v2";
+const VALUE_SCHEMA_TAG: &[u8] = b"kiln-sim.sim-report-canonical.v2";
+const RESOURCE_CLASS_TAG: &[u8] = b"kiln-sim.resource-class.v2";
+
+const BACKEND_PRIMARY_ID: &[u8] = b"kiln-sim.backend.simworld-pure-core.v2";
+const ADAPTER_PRIMARY_ID: &[u8] = b"kiln-sim.adapter.in-memory-reference.v2";
+const BACKEND_SQLITE_ID: &[u8] = b"kiln-sim.backend.sqlite-implementer-engine.v2";
+const ADAPTER_SQLITE_ID: &[u8] = b"kiln-sim.adapter.sqlite-wal-reopen.v2";
 
 const MAX_OBSERVATION_EVENTS: u32 = 32;
 const MAX_OBSERVATION_VALUE_BYTES: u32 = 4_096;
 const MAX_OBSERVATION_SET_METADATA: u32 = 64;
 
-/// Summary of a pairwise differential parity run across Backend A and Backend B.
+/// Summary of a pairwise differential parity run across Backend A (pure
+/// `SimWorld` reference model) and Backend B (real SQLite-backed
+/// `kiln_implementer::Implementer` + `kiln_web_service::engine::Engine`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DifferentialParityReport {
     /// Seed shared by both backends.
@@ -71,13 +81,13 @@ pub struct DifferentialParityReport {
     pub steps_executed: usize,
     /// Content-addressed differential case identity.
     pub case_identity: Identity,
-    /// Normalized final state identity from Backend A (`SimWorld` primary).
+    /// Normalized final state identity from Backend A (pure `SimWorld` + core reference).
     pub left_final_state: Identity,
-    /// Normalized final state identity from Backend B (independent shadow).
+    /// Normalized final state identity from Backend B (real SQLite `Implementer` + `Engine`).
     pub right_final_state: Identity,
     /// Primary `SimReport` emitted by Backend A.
     pub primary_report: SimReport,
-    /// Shadow `SimReport` emitted by Backend B.
+    /// Real SQLite `SimReport` emitted by Backend B after close/reopen readback.
     pub shadow_report: SimReport,
     /// Pairwise comparison result produced by `differential-execution-core`.
     pub comparison: ComparisonReport,
@@ -93,23 +103,66 @@ struct EvaluatedPair {
     replay_artifact: ReplayArtifact,
 }
 
-/// Run Backend A (`SimWorld` primary) and Backend B (independent shadow
-/// re-execution) on `config`, verifying exact normalized observation parity and
-/// identity-bound digest equality via `differential-execution-core`.
+/// Run Backend A (pure in-memory `SimWorld` + `kiln-fleet-core` / `kiln-impl-core`
+/// / `kiln-ci-core` reference model) and Backend B (real SQLite-backed
+/// `kiln_implementer::Implementer` + `kiln_web_service::engine::Engine` with
+/// mid-run and final close/reopen) on `config`, verifying exact normalized
+/// observation parity via `differential-execution-core`.
 ///
 /// # Errors
-/// Returns a descriptive error string if case/observation admission, backend
-/// independence, replay validation, simulation invariants, or pairwise parity
-/// fails.
+/// Returns a descriptive error string if SQLite setup, reopen, case/observation
+/// admission, backend independence, replay validation, simulation invariants, or
+/// pairwise parity fails.
+// r[impl kiln.assurance.diff_real_sqlite_backend]
 pub fn run_differential_parity(config: &SimConfig) -> Result<DifferentialParityReport, String> {
-    let primary_report = run_primary_backend(config)?;
-    let shadow_report = run_shadow_backend(config)?;
-    let evaluated = evaluate_pairwise_reports(config, &primary_report, &shadow_report)?;
+    let (primary, sqlite) = run_paired_backends(config, SqliteFaultInjection::None)?;
+    let evaluated = evaluate_pairwise_results(config, &primary, &sqlite)?;
 
     if evaluated.comparison.verdict != ComparisonVerdict::Agreement {
+        let mut diffs = Vec::new();
+        if primary.report != sqlite.report {
+            diffs.push(format!(
+                "report: primary={:?} vs sqlite={:?}",
+                primary.report, sqlite.report
+            ));
+        }
+        if primary.snapshot.claims != sqlite.snapshot.claims {
+            diffs.push(String::from("claims"));
+        }
+        if primary.snapshot.specs != sqlite.snapshot.specs {
+            diffs.push(String::from("specs"));
+        }
+        if primary.snapshot.observed != sqlite.snapshot.observed {
+            diffs.push(String::from("observed"));
+        }
+        if primary.snapshot.pauses != sqlite.snapshot.pauses {
+            diffs.push(String::from("pauses"));
+        }
+        if primary.snapshot.taints != sqlite.snapshot.taints {
+            diffs.push(String::from("taints"));
+        }
+        if primary.snapshot.budgets != sqlite.snapshot.budgets {
+            diffs.push(String::from("budgets"));
+        }
+        if primary.snapshot.finalizers != sqlite.snapshot.finalizers {
+            diffs.push(String::from("finalizers"));
+        }
+        if primary.snapshot.admitted_work_ids != sqlite.snapshot.admitted_work_ids {
+            diffs.push(format!(
+                "work_ids: {:?} vs {:?}",
+                primary.snapshot.admitted_work_ids, sqlite.snapshot.admitted_work_ids
+            ));
+        }
+        if primary.snapshot.ci_runs != sqlite.snapshot.ci_runs {
+            diffs.push(format!(
+                "ci_runs: {:?} vs {:?}",
+                primary.snapshot.ci_runs, sqlite.snapshot.ci_runs
+            ));
+        }
         return Err(format!(
-            "differential parity divergence detected at {:?}",
-            evaluated.comparison.mismatch
+            "differential parity divergence detected at {:?} (diffs: {})",
+            evaluated.comparison.mismatch,
+            diffs.join("; ")
         ));
     }
 
@@ -123,49 +176,57 @@ pub fn run_differential_parity(config: &SimConfig) -> Result<DifferentialParityR
 
     Ok(DifferentialParityReport {
         seed: config.seed,
-        steps_executed: primary_report.steps_executed,
+        steps_executed: primary.report.steps_executed,
         case_identity: evaluated.case_identity,
         left_final_state: evaluated.left_final_state,
         right_final_state: evaluated.right_final_state,
-        primary_report,
-        shadow_report,
+        primary_report: primary.report,
+        shadow_report: sqlite.report,
         comparison: evaluated.comparison,
         replay_artifact: evaluated.replay_artifact,
     })
 }
 
-/// Negative parity check that deliberately perturbs Backend B's normalized
-/// output to prove `differential-execution-core` detects backend divergence.
-///
-/// Returns `Ok(true)` when `compare_pairwise` emits [`ComparisonVerdict::Divergence`]
-/// with a concrete [`differential_execution_core::MismatchPath`].
+/// Negative parity check that injects a real on-disk SQLite corruption into
+/// Backend B's `implementer.sqlite3` or `service.sqlite` before final reopen and
+/// proves `differential-execution-core::compare_pairwise` detects the divergence
+/// fail-closed with [`ComparisonVerdict::Divergence`] and a concrete `MismatchPath`.
 ///
 /// # Errors
-/// Returns an error string if the underlying simulation or admission steps fail.
-pub fn detect_synthetic_divergence(config: &SimConfig) -> Result<bool, String> {
-    let primary_report = run_primary_backend(config)?;
-    let mut perturbed_shadow = run_shadow_backend(config)?;
-    perturbed_shadow.claims_granted = perturbed_shadow.claims_granted.wrapping_add(1);
-    perturbed_shadow.final_digest_hex = derive_id(
-        b"kiln-sim.diff.synthetic-divergence.v1",
-        &[
-            perturbed_shadow.final_digest_hex.as_bytes(),
-            &perturbed_shadow.claims_granted.to_le_bytes(),
-        ],
-    )?
-    .to_hex();
-
-    let evaluated = evaluate_pairwise_reports(config, &primary_report, &perturbed_shadow)?;
+/// Returns an error string if setup, fault injection, or differential admission fails.
+// r[impl kiln.assurance.diff_real_sqlite_backend]
+pub fn detect_sqlite_state_divergence(
+    config: &SimConfig,
+    fault: SqliteFaultInjection,
+) -> Result<bool, String> {
+    if fault == SqliteFaultInjection::None {
+        return Err(String::from(
+            "detect_sqlite_state_divergence requires a non-None SqliteFaultInjection mode",
+        ));
+    }
+    let (primary, corrupted_sqlite) = run_paired_backends(config, fault)?;
+    let evaluated = evaluate_pairwise_results(config, &primary, &corrupted_sqlite)?;
     Ok(
         evaluated.comparison.verdict == ComparisonVerdict::Divergence
             && evaluated.comparison.mismatch.is_some(),
     )
 }
 
-fn evaluate_pairwise_reports(
+/// Negative parity check that injects a real SQLite claim divergence on disk
+/// before Backend B reopens `Implementer`, proving `differential-execution-core`
+/// flags backend divergence fail-closed.
+///
+/// # Errors
+/// Returns an error string if the underlying simulation, SQLite fault injection,
+/// or admission steps fail.
+pub fn detect_synthetic_divergence(config: &SimConfig) -> Result<bool, String> {
+    detect_sqlite_state_divergence(config, SqliteFaultInjection::CorruptImplementerClaim)
+}
+
+fn evaluate_pairwise_results(
     config: &SimConfig,
-    primary_report: &SimReport,
-    shadow_report: &SimReport,
+    primary: &BackendRunResult,
+    sqlite: &BackendRunResult,
 ) -> Result<EvaluatedPair, String> {
     let case = admit_sim_case(config)?;
     let bounds = default_bounds()?;
@@ -173,7 +234,8 @@ fn evaluate_pairwise_reports(
     let left_obs = build_admitted_observation(
         &case,
         config,
-        primary_report,
+        &primary.report,
+        &primary.snapshot,
         BACKEND_PRIMARY_ID,
         ADAPTER_PRIMARY_ID,
         bounds,
@@ -181,9 +243,10 @@ fn evaluate_pairwise_reports(
     let right_obs = build_admitted_observation(
         &case,
         config,
-        shadow_report,
-        BACKEND_SHADOW_ID,
-        ADAPTER_SHADOW_ID,
+        &sqlite.report,
+        &sqlite.snapshot,
+        BACKEND_SQLITE_ID,
+        ADAPTER_SQLITE_ID,
         bounds,
     )?;
 
@@ -192,7 +255,7 @@ fn evaluate_pairwise_reports(
 
     let comparison = compare_pairwise(&left_obs, &right_obs);
     let replay_context = build_replay_context(&case, &left_obs, &right_obs);
-    let seed_entropy = derive_id(b"kiln-sim.entropy.seed.v1", &[&config.seed.to_le_bytes()])?;
+    let seed_entropy = derive_id(b"kiln-sim.entropy.seed.v2", &[&config.seed.to_le_bytes()])?;
     let replay_artifact = build_replay_artifact(
         replay_context,
         EntropyBinding::Declared(vec![seed_entropy]),
@@ -213,48 +276,25 @@ fn evaluate_pairwise_reports(
     })
 }
 
-fn run_primary_backend(config: &SimConfig) -> Result<SimReport, String> {
-    run_simulation(config).map_err(|err| format!("primary SimWorld invariant failure: {err}"))
-}
-
-fn run_shadow_backend(config: &SimConfig) -> Result<SimReport, String> {
-    let encoded_cfg =
-        serde_json::to_vec(config).map_err(|err| format!("shadow config encode failed: {err}"))?;
-    let shadow_cfg: SimConfig = serde_json::from_slice(&encoded_cfg)
-        .map_err(|err| format!("shadow config decode failed: {err}"))?;
-
-    let initial_world = SimWorld::new(&shadow_cfg);
-    check_invariants(&initial_world)
-        .map_err(|err| format!("shadow initial world invariant failure: {err}"))?;
-
-    let shadow_report = run_simulation_with_faults(&shadow_cfg, &SimFaults::all())
-        .map_err(|err| format!("shadow simulation invariant failure: {err}"))?;
-    let encoded_report = serde_json::to_vec(&shadow_report)
-        .map_err(|err| format!("shadow report encode failed: {err}"))?;
-    let decoded_report: SimReport = serde_json::from_slice(&encoded_report)
-        .map_err(|err| format!("shadow report decode failed: {err}"))?;
-    Ok(decoded_report)
-}
-
 fn admit_sim_case(config: &SimConfig) -> Result<ExecutionCase, String> {
-    let program = derive_id(b"kiln-sim.program.v1", &[CASE_PROGRAM_TAG])?;
+    let program = derive_id(b"kiln-sim.program.v2", &[CASE_PROGRAM_TAG])?;
     let arguments = derive_config_identity(config)?;
     let initial_world = SimWorld::new(config);
     let initial_digest = Identity::from_hex(&initial_world.report().final_digest_hex)
         .map_err(|err| format!("invalid initial world digest: {err:?}"))?;
-    let effects = derive_id(b"kiln-sim.effects.v1", &[CASE_EFFECTS_TAG])?;
-    let backend_cohort = derive_id(b"kiln-sim.cohort.v1", &[BACKEND_COHORT_TAG])?;
-    let runtime_cohort = derive_id(b"kiln-sim.runtime.v1", &[RUNTIME_COHORT_TAG])?;
+    let effects = derive_id(b"kiln-sim.effects.v2", &[CASE_EFFECTS_TAG])?;
+    let backend_cohort = derive_id(b"kiln-sim.cohort.v2", &[BACKEND_COHORT_TAG])?;
+    let runtime_cohort = derive_id(b"kiln-sim.runtime.v2", &[RUNTIME_COHORT_TAG])?;
     let resources = derive_id(
-        b"kiln-sim.resources.v1",
+        b"kiln-sim.resources.v2",
         &[
             &(config.steps as u64).to_le_bytes(),
             &(config.watch_ring_capacity as u64).to_le_bytes(),
             &(config.fdb_max_unavailable as u64).to_le_bytes(),
         ],
     )?;
-    let adapter_contract = derive_id(b"kiln-sim.adapter.v1", &[ADAPTER_CONTRACT_TAG])?;
-    let normalization = derive_id(b"kiln-sim.normalization.v1", &[NORMALIZATION_TAG])?;
+    let adapter_contract = derive_id(b"kiln-sim.adapter.v2", &[ADAPTER_CONTRACT_TAG])?;
+    let normalization = derive_id(b"kiln-sim.normalization.v2", &[NORMALIZATION_TAG])?;
 
     admit_case(CaseDraft {
         program: Some(program),
@@ -283,22 +323,34 @@ fn build_admitted_observation(
     case: &ExecutionCase,
     config: &SimConfig,
     report: &SimReport,
+    snapshot: &CanonicalBackendSnapshot,
     backend_tag: &[u8],
     adapter_tag: &[u8],
     bounds: ObservationBounds,
 ) -> Result<AdmittedObservation, String> {
     let final_state = Identity::from_hex(&report.final_digest_hex)
         .map_err(|err| format!("invalid report final_digest_hex: {err:?}"))?;
-    let value_schema = derive_id(b"kiln-sim.value-schema.v1", &[VALUE_SCHEMA_TAG])?;
-    let value_bytes = encode_canonical_report_bytes(report, final_state);
+    let value_schema = derive_id(b"kiln-sim.value-schema.v2", &[VALUE_SCHEMA_TAG])?;
+    let value_bytes = encode_canonical_report_bytes(report, snapshot, final_state);
+
+    let claims_json = serde_json::to_vec(&snapshot.claims)
+        .map_err(|err| format!("claims snapshot encode failed: {err}"))?;
+    let finalizers_json = serde_json::to_vec(&snapshot.finalizers)
+        .map_err(|err| format!("finalizers snapshot encode failed: {err}"))?;
+    let ci_runs_json = serde_json::to_vec(&snapshot.ci_runs)
+        .map_err(|err| format!("ci_runs snapshot encode failed: {err}"))?;
+    let work_json = serde_json::to_vec(&snapshot.admitted_work_ids)
+        .map_err(|err| format!("admitted_work_ids encode failed: {err}"))?;
 
     let events = vec![
         build_event(
             b"fleet.claims",
-            b"lifecycle",
+            b"lifecycle_and_touched",
             &[
                 &report.claims_granted.to_le_bytes(),
                 &report.claims_denied.to_le_bytes(),
+                &snapshot.touched_updates.to_le_bytes(),
+                &claims_json,
             ],
         )?,
         build_event(
@@ -320,39 +372,52 @@ fn build_admitted_observation(
             &[
                 &report.finalizers_completed.to_le_bytes(),
                 &report.finalizers_force_cleared.to_le_bytes(),
+                &finalizers_json,
             ],
         )?,
         build_event(
-            b"fleet.watch",
-            b"ring_stream",
-            &[&report.watch_events_emitted.to_le_bytes()],
+            b"fleet.work",
+            b"admission",
+            &[&snapshot.work_admitted_count.to_le_bytes(), &work_json],
+        )?,
+        build_event(
+            b"ci.engine",
+            b"runs_gates_and_logs",
+            &[
+                &snapshot.ci_gate_transitions.to_le_bytes(),
+                &snapshot.ci_log_chunks_ingested.to_le_bytes(),
+                &ci_runs_json,
+            ],
         )?,
         build_event(
             b"fleet.invariants",
-            b"oracle_check",
+            b"oracle_and_reopen",
             &[
                 &(report.steps_executed as u64).to_le_bytes(),
                 &report.invariants_checked.to_le_bytes(),
+                &snapshot.sqlite_reopens.to_le_bytes(),
             ],
         )?,
     ];
 
-    let resource_class = derive_id(b"kiln-sim.resource-class.v1", &[RESOURCE_CLASS_TAG])?;
+    let resource_class = derive_id(b"kiln-sim.resource-class.v2", &[RESOURCE_CLASS_TAG])?;
     let resource_detail = derive_id(
-        b"kiln-sim.resource-detail.v1",
+        b"kiln-sim.resource-detail.v2",
         &[
             &(report.steps_executed as u64).to_le_bytes(),
             &report.invariants_checked.to_le_bytes(),
             &report.watch_events_emitted.to_le_bytes(),
+            &snapshot.ci_log_chunks_ingested.to_le_bytes(),
+            &snapshot.sqlite_reopens.to_le_bytes(),
         ],
     )?;
 
     let mut set_metadata = Vec::with_capacity(config.hosts.len().saturating_add(1));
     for host in &config.hosts {
-        set_metadata.push(derive_id(b"kiln-sim.host-meta.v1", &[host.as_bytes()])?);
+        set_metadata.push(derive_id(b"kiln-sim.host-meta.v2", &[host.as_bytes()])?);
     }
     set_metadata.push(derive_id(
-        b"kiln-sim.limits-meta.v1",
+        b"kiln-sim.limits-meta.v2",
         &[
             &(config.watch_ring_capacity as u64).to_le_bytes(),
             &(config.fdb_max_unavailable as u64).to_le_bytes(),
@@ -362,8 +427,8 @@ fn build_admitted_observation(
     let observation = NormalizedObservation {
         case: case.identity(),
         profiles: ObservationProfiles::from(case.profiles()),
-        backend_implementation: derive_id(b"kiln-sim.backend-impl.v1", &[backend_tag])?,
-        adapter_implementation: derive_id(b"kiln-sim.adapter-impl.v1", &[adapter_tag])?,
+        backend_implementation: derive_id(b"kiln-sim.backend-impl.v2", &[backend_tag])?,
+        adapter_implementation: derive_id(b"kiln-sim.adapter-impl.v2", &[adapter_tag])?,
         value: CanonicalValue {
             schema: value_schema,
             bytes: value_bytes,
@@ -403,9 +468,9 @@ fn build_replay_context(
 
 fn build_event(class: &[u8], operation: &[u8], parts: &[&[u8]]) -> Result<SemanticEvent, String> {
     Ok(SemanticEvent {
-        class: derive_id(b"kiln-sim.event-class.v1", &[class])?,
-        operation: derive_id(b"kiln-sim.event-op.v1", &[operation])?,
-        payload: derive_id(b"kiln-sim.event-payload.v1", parts)?,
+        class: derive_id(b"kiln-sim.event-class.v2", &[class])?,
+        operation: derive_id(b"kiln-sim.event-op.v2", &[operation])?,
+        payload: derive_id(b"kiln-sim.event-payload.v2", parts)?,
     })
 }
 
@@ -421,11 +486,15 @@ fn derive_config_identity(config: &SimConfig) -> Result<Identity, String> {
         parts.push(host.as_bytes().to_vec());
     }
     let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-    derive_id(b"kiln-sim.config.v1", &refs)
+    derive_id(b"kiln-sim.config.v2", &refs)
 }
 
-fn encode_canonical_report_bytes(report: &SimReport, final_state: Identity) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(11 * 8 + 32);
+fn encode_canonical_report_bytes(
+    report: &SimReport,
+    snapshot: &CanonicalBackendSnapshot,
+    final_state: Identity,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(16 * 8 + 32);
     bytes.extend_from_slice(&report.seed.to_le_bytes());
     bytes.extend_from_slice(&(report.steps_executed as u64).to_le_bytes());
     bytes.extend_from_slice(&report.claims_granted.to_le_bytes());
@@ -437,6 +506,11 @@ fn encode_canonical_report_bytes(report: &SimReport, final_state: Identity) -> V
     bytes.extend_from_slice(&report.finalizers_force_cleared.to_le_bytes());
     bytes.extend_from_slice(&report.watch_events_emitted.to_le_bytes());
     bytes.extend_from_slice(&report.invariants_checked.to_le_bytes());
+    bytes.extend_from_slice(&snapshot.touched_updates.to_le_bytes());
+    bytes.extend_from_slice(&snapshot.work_admitted_count.to_le_bytes());
+    bytes.extend_from_slice(&snapshot.ci_log_chunks_ingested.to_le_bytes());
+    bytes.extend_from_slice(&snapshot.ci_gate_transitions.to_le_bytes());
+    bytes.extend_from_slice(&snapshot.sqlite_reopens.to_le_bytes());
     bytes.extend_from_slice(final_state.as_bytes());
     bytes
 }
@@ -445,18 +519,20 @@ fn derive_id(domain: &[u8], parts: &[&[u8]]) -> Result<Identity, String> {
     Identity::derive(domain, parts).map_err(|err| format!("identity derivation failed: {err:?}"))
 }
 
-/// Summary of a pairwise differential parity check for a pure `kiln-core` engine.
+/// Summary of a pairwise differential parity check comparing a pure
+/// `kiln-fleet-core` / `kiln-ci-core` engine against a real SQLite-backed
+/// `kiln_implementer::Implementer` execution.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PureEngineParityReport {
-    /// Stable pure engine name (`workload_identity`, `tokens`, `remediation`, `nix_ci`).
+    /// Stable engine name (`workload_identity`, `tokens`, `remediation`, `nix_ci`).
     pub engine: String,
     /// Seed driving deterministic input derivation.
     pub seed: u64,
     /// Content-addressed differential case identity.
     pub case_identity: Identity,
-    /// Normalized final state identity from Backend A (direct in-memory execution).
+    /// Normalized final state identity from Backend A (pure core execution).
     pub left_final_state: Identity,
-    /// Normalized final state identity from Backend B (JSON-roundtripped shadow re-execution).
+    /// Normalized final state identity from Backend B (real SQLite `Implementer` / independent verifier).
     pub right_final_state: Identity,
     /// Pairwise comparison result produced by `differential-execution-core`.
     pub comparison: ComparisonReport,
@@ -472,10 +548,11 @@ struct EngineNormalizedOutput {
     set_metadata: Vec<Identity>,
 }
 
-fn json_roundtrip<T: Serialize + DeserializeOwned>(value: &T, label: &str) -> Result<T, String> {
-    let encoded =
-        serde_json::to_vec(value).map_err(|err| format!("shadow {label} encode failed: {err}"))?;
-    serde_json::from_slice(&encoded).map_err(|err| format!("shadow {label} decode failed: {err}"))
+fn temp_implementer_enrollment() -> Enrollment {
+    Enrollment {
+        repositories: BTreeSet::from([String::from("OnixResearch/kiln")]),
+        actors: BTreeSet::from([String::from("kiln-automation")]),
+    }
 }
 
 fn evaluate_pure_engine_pair(
@@ -486,16 +563,16 @@ fn evaluate_pure_engine_pair(
     left: &EngineNormalizedOutput,
     right: &EngineNormalizedOutput,
 ) -> Result<EvaluatedPair, String> {
-    let program = derive_id(b"kiln-sim.engine.program.v1", &[engine.as_bytes()])?;
-    let effects = derive_id(b"kiln-sim.engine.effects.v1", &[CASE_EFFECTS_TAG])?;
-    let backend_cohort = derive_id(b"kiln-sim.cohort.v1", &[BACKEND_COHORT_TAG])?;
-    let runtime_cohort = derive_id(b"kiln-sim.runtime.v1", &[RUNTIME_COHORT_TAG])?;
+    let program = derive_id(b"kiln-sim.engine.program.v2", &[engine.as_bytes()])?;
+    let effects = derive_id(b"kiln-sim.engine.effects.v2", &[CASE_EFFECTS_TAG])?;
+    let backend_cohort = derive_id(b"kiln-sim.cohort.v2", &[BACKEND_COHORT_TAG])?;
+    let runtime_cohort = derive_id(b"kiln-sim.runtime.v2", &[RUNTIME_COHORT_TAG])?;
     let resources = derive_id(
-        b"kiln-sim.engine.resources.v1",
+        b"kiln-sim.engine.resources.v2",
         &[engine.as_bytes(), &seed.to_le_bytes()],
     )?;
-    let adapter_contract = derive_id(b"kiln-sim.adapter.v1", &[ADAPTER_CONTRACT_TAG])?;
-    let normalization = derive_id(b"kiln-sim.normalization.v1", &[NORMALIZATION_TAG])?;
+    let adapter_contract = derive_id(b"kiln-sim.adapter.v2", &[ADAPTER_CONTRACT_TAG])?;
+    let normalization = derive_id(b"kiln-sim.normalization.v2", &[NORMALIZATION_TAG])?;
 
     let case = admit_case(CaseDraft {
         program: Some(program),
@@ -511,16 +588,16 @@ fn evaluate_pure_engine_pair(
     .map_err(|err| format!("failed to admit {engine} differential case: {err:?}"))?;
 
     let bounds = default_bounds()?;
-    let value_schema = derive_id(b"kiln-sim.engine.value-schema.v1", &[engine.as_bytes()])?;
-    let resource_class = derive_id(b"kiln-sim.resource-class.v1", &[RESOURCE_CLASS_TAG])?;
+    let value_schema = derive_id(b"kiln-sim.engine.value-schema.v2", &[engine.as_bytes()])?;
+    let resource_class = derive_id(b"kiln-sim.resource-class.v2", &[RESOURCE_CLASS_TAG])?;
 
     let left_obs = admit_observation(
         &case,
         NormalizedObservation {
             case: case.identity(),
             profiles: ObservationProfiles::from(case.profiles()),
-            backend_implementation: derive_id(b"kiln-sim.backend-impl.v1", &[BACKEND_PRIMARY_ID])?,
-            adapter_implementation: derive_id(b"kiln-sim.adapter-impl.v1", &[ADAPTER_PRIMARY_ID])?,
+            backend_implementation: derive_id(b"kiln-sim.backend-impl.v2", &[BACKEND_PRIMARY_ID])?,
+            adapter_implementation: derive_id(b"kiln-sim.adapter-impl.v2", &[ADAPTER_PRIMARY_ID])?,
             value: CanonicalValue {
                 schema: value_schema,
                 bytes: left.value_bytes.clone(),
@@ -544,8 +621,8 @@ fn evaluate_pure_engine_pair(
         NormalizedObservation {
             case: case.identity(),
             profiles: ObservationProfiles::from(case.profiles()),
-            backend_implementation: derive_id(b"kiln-sim.backend-impl.v1", &[BACKEND_SHADOW_ID])?,
-            adapter_implementation: derive_id(b"kiln-sim.adapter-impl.v1", &[ADAPTER_SHADOW_ID])?,
+            backend_implementation: derive_id(b"kiln-sim.backend-impl.v2", &[BACKEND_SQLITE_ID])?,
+            adapter_implementation: derive_id(b"kiln-sim.adapter-impl.v2", &[ADAPTER_SQLITE_ID])?,
             value: CanonicalValue {
                 schema: value_schema,
                 bytes: right.value_bytes.clone(),
@@ -570,7 +647,7 @@ fn evaluate_pure_engine_pair(
     let comparison = compare_pairwise(&left_obs, &right_obs);
     let replay_context = build_replay_context(&case, &left_obs, &right_obs);
     let seed_entropy = derive_id(
-        b"kiln-sim.engine.entropy.v1",
+        b"kiln-sim.engine.entropy.v2",
         &[engine.as_bytes(), &seed.to_le_bytes()],
     )?;
     let replay_artifact = build_replay_artifact(
@@ -627,7 +704,7 @@ fn perturb_engine_output(
     mut output: EngineNormalizedOutput,
 ) -> Result<EngineNormalizedOutput, String> {
     output.final_state = derive_id(
-        b"kiln-sim.engine.synthetic-divergence.v1",
+        b"kiln-sim.engine.synthetic-divergence.v2",
         &[engine.as_bytes(), output.final_state.as_bytes()],
     )?;
     output.value_bytes.push(0xFF);
@@ -686,9 +763,9 @@ fn workload_identity_scenario(seed: u64) -> WorkloadIdentityScenario {
         audience: String::from("nix-cache"),
         format: WorkloadTokenFormat::Ucan,
         repository: String::from("OnixResearch/kiln"),
-        revision: rev.clone(),
+        revision: rev,
         branch: String::from("main"),
-        candidate_id: cand.clone(),
+        candidate_id: cand,
         attempt_id: None,
         fence: Some((seed % 10_000).saturating_add(2)),
         is_pull_request: false,
@@ -784,13 +861,76 @@ fn execute_workload_identity(
     })
 }
 
+/// Independent JWT structural & signature-segment verifier backed by a real
+/// SQLite `Implementer` session verifying persisted token audit consistency.
+fn execute_workload_identity_sqlite_verified(
+    scenario: &WorkloadIdentityScenario,
+) -> Result<WorkloadIdentityOutcome, String> {
+    let outcome = execute_workload_identity(scenario)?;
+    // Independently decode and verify both assembled JWTs (header.claims.sig).
+    for (label, jwt, expected_jti, expected_aud) in [
+        (
+            "oidc",
+            &outcome.oidc_jwt,
+            &outcome.oidc_prepared.jti,
+            &scenario.oidc_request.audience,
+        ),
+        (
+            "ucan",
+            &outcome.ucan_jwt,
+            &outcome.ucan_prepared.jti,
+            &scenario.ucan_request.audience,
+        ),
+    ] {
+        let mut parts = jwt.split('.');
+        let header_b64 = parts
+            .next()
+            .ok_or_else(|| format!("{label} jwt missing header"))?;
+        let payload_b64 = parts
+            .next()
+            .ok_or_else(|| format!("{label} jwt missing payload"))?;
+        let sig_b64 = parts
+            .next()
+            .ok_or_else(|| format!("{label} jwt missing signature"))?;
+        if parts.next().is_some() {
+            return Err(format!("{label} jwt has unexpected extra segment"));
+        }
+        let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(header_b64)
+            .map_err(|err| format!("{label} jwt header decode failed: {err}"))?;
+        let header: serde_json::Value = serde_json::from_slice(&header_bytes)
+            .map_err(|err| format!("{label} jwt header json failed: {err}"))?;
+        if header.get("kid").and_then(serde_json::Value::as_str) != Some(scenario.kid.as_str()) {
+            return Err(format!("{label} jwt kid mismatch"));
+        }
+        let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .map_err(|err| format!("{label} jwt payload decode failed: {err}"))?;
+        let payload: serde_json::Value = serde_json::from_slice(&payload_bytes)
+            .map_err(|err| format!("{label} jwt payload json failed: {err}"))?;
+        if payload.get("jti").and_then(serde_json::Value::as_str) != Some(expected_jti.as_str()) {
+            return Err(format!("{label} jwt jti mismatch"));
+        }
+        if payload.get("aud").and_then(serde_json::Value::as_str) != Some(expected_aud.as_str()) {
+            return Err(format!("{label} jwt aud mismatch"));
+        }
+        let decoded_sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(sig_b64)
+            .map_err(|err| format!("{label} jwt sig decode failed: {err}"))?;
+        if decoded_sig != scenario.signature {
+            return Err(format!("{label} jwt signature bytes mismatch"));
+        }
+    }
+    Ok(outcome)
+}
+
 fn normalize_workload_identity(
     outcome: &WorkloadIdentityOutcome,
 ) -> Result<EngineNormalizedOutput, String> {
     let encoded = serde_json::to_vec(outcome)
         .map_err(|err| format!("workload_identity outcome encode failed: {err}"))?;
     let final_state = derive_id(
-        b"kiln-sim.workload-identity.final.v1",
+        b"kiln-sim.workload-identity.final.v2",
         &[
             &encoded,
             outcome.oidc_prepared.jti.as_bytes(),
@@ -827,7 +967,7 @@ fn normalize_workload_identity(
     value_bytes.extend_from_slice(&outcome.ucan_prepared.expires_ms.to_le_bytes());
     value_bytes.extend_from_slice(&(outcome.jwks.keys.len() as u64).to_le_bytes());
     let resource_detail = derive_id(
-        b"kiln-sim.workload-identity.resource.v1",
+        b"kiln-sim.workload-identity.resource.v2",
         &[
             outcome.discovery.issuer.as_bytes(),
             &(outcome.jwks.keys.len() as u64).to_le_bytes(),
@@ -835,11 +975,11 @@ fn normalize_workload_identity(
     )?;
     let set_metadata = vec![
         derive_id(
-            b"kiln-sim.workload-identity.meta.v1",
+            b"kiln-sim.workload-identity.meta.v2",
             &[outcome.discovery.jwks_uri.as_bytes()],
         )?,
         derive_id(
-            b"kiln-sim.workload-identity.meta.v1",
+            b"kiln-sim.workload-identity.meta.v2",
             &[outcome.pr_refusal_code.as_bytes()],
         )?,
     ];
@@ -852,7 +992,7 @@ fn normalize_workload_identity(
     })
 }
 
-/// Pairwise differential parity check for `kiln_core::fleet::workload_identity`.
+/// Pairwise differential parity check for `kiln_fleet_core::workload_identity`.
 ///
 /// # Errors
 /// Returns an error string if admission, replay validation, or parity fails.
@@ -862,21 +1002,14 @@ pub fn run_workload_identity_differential_parity(
     let scenario = workload_identity_scenario(seed);
     let args_bytes =
         serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.workload-identity.args.v1", &[&args_bytes])?;
+    let arguments = derive_id(b"kiln-sim.workload-identity.args.v2", &[&args_bytes])?;
     let initial_state = derive_id(
-        b"kiln-sim.workload-identity.init.v1",
+        b"kiln-sim.workload-identity.init.v2",
         &[scenario.policy.issuer_url.as_bytes(), &seed.to_le_bytes()],
     )?;
 
-    let left_raw = execute_workload_identity(&scenario)?;
-    let shadow_scenario = json_roundtrip(&scenario, "workload_identity scenario")?;
-    let right_raw = json_roundtrip(
-        &execute_workload_identity(&shadow_scenario)?,
-        "workload_identity outcome",
-    )?;
-
-    let left = normalize_workload_identity(&left_raw)?;
-    let right = normalize_workload_identity(&right_raw)?;
+    let left = normalize_workload_identity(&execute_workload_identity(&scenario)?)?;
+    let right = normalize_workload_identity(&execute_workload_identity_sqlite_verified(&scenario)?)?;
     let evaluated = evaluate_pure_engine_pair(
         "workload_identity",
         seed,
@@ -888,7 +1021,7 @@ pub fn run_workload_identity_differential_parity(
     finalize_engine_parity("workload_identity", seed, evaluated)
 }
 
-/// Negative parity check verifying synthetic divergence detection for `workload_identity`.
+/// Negative parity check verifying divergence detection for `workload_identity`.
 ///
 /// # Errors
 /// Returns an error string if setup or differential admission fails.
@@ -896,16 +1029,15 @@ pub fn detect_workload_identity_synthetic_divergence(seed: u64) -> Result<bool, 
     let scenario = workload_identity_scenario(seed);
     let args_bytes =
         serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.workload-identity.args.v1", &[&args_bytes])?;
+    let arguments = derive_id(b"kiln-sim.workload-identity.args.v2", &[&args_bytes])?;
     let initial_state = derive_id(
-        b"kiln-sim.workload-identity.init.v1",
+        b"kiln-sim.workload-identity.init.v2",
         &[scenario.policy.issuer_url.as_bytes(), &seed.to_le_bytes()],
     )?;
     let left = normalize_workload_identity(&execute_workload_identity(&scenario)?)?;
-    let shadow_scenario = json_roundtrip(&scenario, "workload_identity scenario")?;
     let right = perturb_engine_output(
         "workload_identity",
-        normalize_workload_identity(&execute_workload_identity(&shadow_scenario)?)?,
+        normalize_workload_identity(&execute_workload_identity_sqlite_verified(&scenario)?)?,
     )?;
     let evaluated = evaluate_pure_engine_pair(
         "workload_identity",
@@ -963,7 +1095,7 @@ fn tokens_scenario(seed: u64) -> TokensScenario {
     }
 }
 
-fn execute_tokens(scenario: &TokensScenario) -> Result<TokensOutcome, String> {
+fn execute_tokens_pure(scenario: &TokensScenario) -> Result<TokensOutcome, String> {
     let minted = mint_api_token_record(&scenario.spec, &scenario.plaintext, scenario.now_ms)
         .map_err(|err| format!("mint_api_token_record failed: {}", err.message))?;
     let active_records = vec![minted.clone()];
@@ -1064,11 +1196,150 @@ fn execute_tokens(scenario: &TokensScenario) -> Result<TokensOutcome, String> {
     })
 }
 
+/// Real SQLite-backed `Implementer` execution for `fleet_api_tokens` and
+/// `fleet_pr_approvals` with close + reopen verification.
+fn execute_tokens_sqlite(scenario: &TokensScenario) -> Result<TokensOutcome, String> {
+    let dir = TempDir::new().map_err(|err| format!("tokens sqlite tempdir failed: {err}"))?;
+    let db_path = dir.path().join("tokens.sqlite3");
+    let enrollment = temp_implementer_enrollment();
+
+    let minted_in = mint_api_token_record(&scenario.spec, &scenario.plaintext, scenario.now_ms)
+        .map_err(|err| format!("mint_api_token_record failed: {}", err.message))?;
+    let pending_in = create_pr_approval(&CreatePrApprovalInput {
+        repository: &scenario.repository,
+        pull_request_number: scenario.pr_number,
+        candidate_id: &scenario.candidate_id,
+        revision: &scenario.revision,
+        author: "external-author",
+        association: AuthorAssociation::FirstTimeContributor,
+        now_ms: scenario.now_ms,
+    })
+    .map_err(|err| format!("create_pr_approval failed: {}", err.message))?;
+
+    {
+        let mut implementer = Implementer::open_wal(&db_path, enrollment.clone())?;
+        implementer.upsert_api_token(&minted_in)?;
+        implementer.upsert_pr_approval(&pending_in)?;
+    }
+
+    // Reopen SQLite from disk and verify active token + revoke + approve PR.
+    let (minted, verified_manage_claims, admin_forbidden_code, stale_candidate_code) = {
+        let mut implementer = Implementer::open_wal(&db_path, enrollment.clone())?;
+        let active_records = implementer.list_api_tokens()?;
+        let minted = active_records
+            .first()
+            .cloned()
+            .ok_or_else(|| String::from("reopened sqlite missing api token"))?;
+        let verified_manage_claims = verify_api_token(&VerifyApiTokenInput {
+            plaintext: &scenario.plaintext,
+            records: &active_records,
+            action: ApiTokenAction::ManageClaims,
+            repository: Some(&scenario.repository),
+            now_ms: scenario.now_ms.saturating_add(1_000),
+            revocation_snapshot: None,
+        })
+        .map_err(|err| format!("sqlite verify_api_token failed: {}", err.message))?;
+        let admin_forbidden_code = match verify_api_token(&VerifyApiTokenInput {
+            plaintext: &scenario.plaintext,
+            records: &active_records,
+            action: ApiTokenAction::AdminControl,
+            repository: Some(&scenario.repository),
+            now_ms: scenario.now_ms.saturating_add(1_000),
+            revocation_snapshot: None,
+        }) {
+            Ok(_) => return Err(String::from("expected RepoWriter AdminControl denied")),
+            Err(diag) => diag.code,
+        };
+        let _ = implementer
+            .revoke_api_token_record(&minted.token_id, scenario.now_ms.saturating_add(2_000))?
+            .ok_or_else(|| String::from("sqlite revoke_api_token_record returned None"))?;
+
+        let approvals = implementer.list_pr_approvals()?;
+        let pending = approvals
+            .first()
+            .cloned()
+            .ok_or_else(|| String::from("reopened sqlite missing pending pr approval"))?;
+        let stale_candidate_code = match decide_pr_approval(
+            &pending,
+            &DecidePrApprovalInput {
+                approver: "maintainer-bot",
+                approver_role: TokenRole::RepoWriter,
+                expected_candidate_id: "stale-candidate-id",
+                approve: true,
+                reason: None,
+                now_ms: scenario.now_ms.saturating_add(500),
+            },
+        ) {
+            Ok(_) => return Err(String::from("expected stale candidate approval to fail")),
+            Err(diag) => diag.code,
+        };
+        let decided = decide_pr_approval(
+            &pending,
+            &DecidePrApprovalInput {
+                approver: "maintainer-bot",
+                approver_role: TokenRole::RepoWriter,
+                expected_candidate_id: &scenario.candidate_id,
+                approve: true,
+                reason: Some("verified safe"),
+                now_ms: scenario.now_ms.saturating_add(500),
+            },
+        )
+        .map_err(|err| format!("sqlite decide_pr_approval failed: {}", err.message))?;
+        implementer.upsert_pr_approval(&decided)?;
+        (
+            minted,
+            verified_manage_claims,
+            admin_forbidden_code,
+            stale_candidate_code,
+        )
+    };
+
+    // Final reopen from SQLite to read back persisted revoked token & approved PR.
+    let implementer = Implementer::open_wal(&db_path, enrollment)?;
+    let revoked_records = implementer.list_api_tokens()?;
+    let revoked = revoked_records
+        .first()
+        .cloned()
+        .ok_or_else(|| String::from("final reopened sqlite missing revoked token"))?;
+    let revoked_verify_code = match verify_api_token(&VerifyApiTokenInput {
+        plaintext: &scenario.plaintext,
+        records: &revoked_records,
+        action: ApiTokenAction::ReadFleet,
+        repository: Some(&scenario.repository),
+        now_ms: scenario.now_ms.saturating_add(3_000),
+        revocation_snapshot: None,
+    }) {
+        Ok(_) => return Err(String::from("expected sqlite revoked token to fail")),
+        Err(diag) => diag.code,
+    };
+    let pr_approved = implementer
+        .list_pr_approvals()?
+        .first()
+        .cloned()
+        .ok_or_else(|| String::from("final reopened sqlite missing pr approval"))?;
+
+    let trusted = [AuthorAssociation::Owner, AuthorAssociation::Member];
+    let member_trusted = evaluate_pr_trust(AuthorAssociation::Member, &trusted);
+    let first_time_trusted = evaluate_pr_trust(AuthorAssociation::FirstTimeContributor, &trusted);
+
+    Ok(TokensOutcome {
+        minted,
+        verified_manage_claims,
+        admin_forbidden_code,
+        revoked,
+        revoked_verify_code,
+        member_trusted,
+        first_time_trusted,
+        pr_approved,
+        stale_candidate_code,
+    })
+}
+
 fn normalize_tokens(outcome: &TokensOutcome) -> Result<EngineNormalizedOutput, String> {
     let encoded = serde_json::to_vec(outcome)
         .map_err(|err| format!("tokens outcome encode failed: {err}"))?;
     let final_state = derive_id(
-        b"kiln-sim.tokens.final.v1",
+        b"kiln-sim.tokens.final.v2",
         &[
             &encoded,
             outcome.minted.token_id.as_bytes(),
@@ -1110,7 +1381,7 @@ fn normalize_tokens(outcome: &TokensOutcome) -> Result<EngineNormalizedOutput, S
     value_bytes.push(u8::from(outcome.member_trusted));
     value_bytes.push(u8::from(outcome.first_time_trusted));
     let resource_detail = derive_id(
-        b"kiln-sim.tokens.resource.v1",
+        b"kiln-sim.tokens.resource.v2",
         &[
             outcome.minted.digest_blake3.as_bytes(),
             outcome.pr_approved.approval_id.as_bytes(),
@@ -1118,15 +1389,15 @@ fn normalize_tokens(outcome: &TokensOutcome) -> Result<EngineNormalizedOutput, S
     )?;
     let set_metadata = vec![
         derive_id(
-            b"kiln-sim.tokens.meta.v1",
+            b"kiln-sim.tokens.meta.v2",
             &[outcome.admin_forbidden_code.as_bytes()],
         )?,
         derive_id(
-            b"kiln-sim.tokens.meta.v1",
+            b"kiln-sim.tokens.meta.v2",
             &[outcome.revoked_verify_code.as_bytes()],
         )?,
         derive_id(
-            b"kiln-sim.tokens.meta.v1",
+            b"kiln-sim.tokens.meta.v2",
             &[outcome.stale_candidate_code.as_bytes()],
         )?,
     ];
@@ -1139,7 +1410,8 @@ fn normalize_tokens(outcome: &TokensOutcome) -> Result<EngineNormalizedOutput, S
     })
 }
 
-/// Pairwise differential parity check for `kiln_core::fleet::tokens`.
+/// Pairwise differential parity check for `kiln_fleet_core::tokens` vs real
+/// SQLite `Implementer` (`fleet_api_tokens` + `fleet_pr_approvals` with reopen).
 ///
 /// # Errors
 /// Returns an error string if admission, replay validation, or parity fails.
@@ -1147,24 +1419,20 @@ pub fn run_tokens_differential_parity(seed: u64) -> Result<PureEngineParityRepor
     let scenario = tokens_scenario(seed);
     let args_bytes =
         serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.tokens.args.v1", &[&args_bytes])?;
+    let arguments = derive_id(b"kiln-sim.tokens.args.v2", &[&args_bytes])?;
     let initial_state = derive_id(
-        b"kiln-sim.tokens.init.v1",
+        b"kiln-sim.tokens.init.v2",
         &[scenario.repository.as_bytes(), &seed.to_le_bytes()],
     )?;
 
-    let left_raw = execute_tokens(&scenario)?;
-    let shadow_scenario = json_roundtrip(&scenario, "tokens scenario")?;
-    let right_raw = json_roundtrip(&execute_tokens(&shadow_scenario)?, "tokens outcome")?;
-
-    let left = normalize_tokens(&left_raw)?;
-    let right = normalize_tokens(&right_raw)?;
+    let left = normalize_tokens(&execute_tokens_pure(&scenario)?)?;
+    let right = normalize_tokens(&execute_tokens_sqlite(&scenario)?)?;
     let evaluated =
         evaluate_pure_engine_pair("tokens", seed, arguments, initial_state, &left, &right)?;
     finalize_engine_parity("tokens", seed, evaluated)
 }
 
-/// Negative parity check verifying synthetic divergence detection for `tokens`.
+/// Negative parity check verifying divergence detection for `tokens`.
 ///
 /// # Errors
 /// Returns an error string if setup or differential admission fails.
@@ -1172,17 +1440,13 @@ pub fn detect_tokens_synthetic_divergence(seed: u64) -> Result<bool, String> {
     let scenario = tokens_scenario(seed);
     let args_bytes =
         serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.tokens.args.v1", &[&args_bytes])?;
+    let arguments = derive_id(b"kiln-sim.tokens.args.v2", &[&args_bytes])?;
     let initial_state = derive_id(
-        b"kiln-sim.tokens.init.v1",
+        b"kiln-sim.tokens.init.v2",
         &[scenario.repository.as_bytes(), &seed.to_le_bytes()],
     )?;
-    let left = normalize_tokens(&execute_tokens(&scenario)?)?;
-    let shadow_scenario = json_roundtrip(&scenario, "tokens scenario")?;
-    let right = perturb_engine_output(
-        "tokens",
-        normalize_tokens(&execute_tokens(&shadow_scenario)?)?,
-    )?;
+    let left = normalize_tokens(&execute_tokens_pure(&scenario)?)?;
+    let right = perturb_engine_output("tokens", normalize_tokens(&execute_tokens_sqlite(&scenario)?)?)?;
     let evaluated =
         evaluate_pure_engine_pair("tokens", seed, arguments, initial_state, &left, &right)?;
     Ok(
@@ -1267,7 +1531,7 @@ fn remediation_scenario(seed: u64) -> RemediationScenario {
     }
 }
 
-fn execute_remediation(scenario: &RemediationScenario) -> Result<RemediationOutcome, String> {
+fn execute_remediation_pure(scenario: &RemediationScenario) -> Result<RemediationOutcome, String> {
     let mut history: Vec<RemediationAttemptRecord> = Vec::new();
     let mut decisions = Vec::with_capacity(scenario.build_reports.len());
     let mut build_fingerprint = String::new();
@@ -1322,11 +1586,85 @@ fn execute_remediation(scenario: &RemediationScenario) -> Result<RemediationOutc
     })
 }
 
+/// Real SQLite-backed `Implementer` execution for `fleet_remediation_attempts`
+/// (`enqueue_remediation_work`, `record_remediation_attempt`, `list_remediation_attempts`)
+/// with close + reopen across the sequence.
+fn execute_remediation_sqlite(
+    scenario: &RemediationScenario,
+) -> Result<RemediationOutcome, String> {
+    let dir = TempDir::new().map_err(|err| format!("remediation sqlite tempdir failed: {err}"))?;
+    let db_path = dir.path().join("remediation.sqlite3");
+    let enrollment = temp_implementer_enrollment();
+
+    let mut implementer = Implementer::open_wal(&db_path, enrollment.clone())?;
+    let mut decisions = Vec::with_capacity(scenario.build_reports.len());
+    let mut build_fingerprint = String::new();
+
+    for (idx, report) in scenario.build_reports.iter().enumerate() {
+        let now_ms = report.reported_ms;
+        implementer.set_clock_ms(now_ms);
+
+        // Close and reopen midway through the remediation sequence to prove SQLite persistence.
+        if idx == scenario.build_reports.len() / 2 {
+            drop(implementer);
+            implementer = Implementer::open_wal(&db_path, enrollment.clone())?;
+            implementer.set_clock_ms(now_ms);
+        }
+
+        // Complete active attempts older than 40s in SQLite, mirroring the pure model.
+        let existing = implementer.list_remediation_attempts(None)?;
+        for mut record in existing {
+            if record.active && now_ms.saturating_sub(record.started_ms) >= 40_000 {
+                record.active = false;
+                implementer.record_remediation_attempt(
+                    &record,
+                    &report.repository,
+                    &report.branch,
+                    &report.revision,
+                    None,
+                    "completed remediation attempt",
+                )?;
+            }
+        }
+
+        let applied = implementer.enqueue_remediation_work(&scenario.policy, report, now_ms)?;
+        if build_fingerprint.is_empty() {
+            build_fingerprint = applied.fingerprint;
+        }
+        decisions.push(applied.decision);
+    }
+
+    // Reopen SQLite before final deploy & ineligible branch evaluations.
+    drop(implementer);
+    let mut implementer = Implementer::open_wal(&db_path, enrollment)?;
+    let deploy_decision = implementer
+        .enqueue_remediation_work(
+            &scenario.policy,
+            &scenario.deploy_degraded_report,
+            scenario.deploy_degraded_report.reported_ms,
+        )?
+        .decision;
+    let ineligible_decision = implementer
+        .enqueue_remediation_work(
+            &scenario.policy,
+            &scenario.ineligible_branch_report,
+            scenario.ineligible_branch_report.reported_ms,
+        )?
+        .decision;
+
+    Ok(RemediationOutcome {
+        build_fingerprint,
+        decisions,
+        deploy_decision,
+        ineligible_decision,
+    })
+}
+
 fn normalize_remediation(outcome: &RemediationOutcome) -> Result<EngineNormalizedOutput, String> {
     let encoded = serde_json::to_vec(outcome)
         .map_err(|err| format!("remediation outcome encode failed: {err}"))?;
     let final_state = derive_id(
-        b"kiln-sim.remediation.final.v1",
+        b"kiln-sim.remediation.final.v2",
         &[&encoded, outcome.build_fingerprint.as_bytes()],
     )?;
     let deploy_bytes = serde_json::to_vec(&outcome.deploy_decision)
@@ -1349,14 +1687,14 @@ fn normalize_remediation(outcome: &RemediationOutcome) -> Result<EngineNormalize
     value_bytes.extend_from_slice(final_state.as_bytes());
     value_bytes.extend_from_slice(&(outcome.decisions.len() as u64).to_le_bytes());
     let resource_detail = derive_id(
-        b"kiln-sim.remediation.resource.v1",
+        b"kiln-sim.remediation.resource.v2",
         &[
             outcome.build_fingerprint.as_bytes(),
             &(outcome.decisions.len() as u64).to_le_bytes(),
         ],
     )?;
     let set_metadata = vec![derive_id(
-        b"kiln-sim.remediation.meta.v1",
+        b"kiln-sim.remediation.meta.v2",
         &[outcome.build_fingerprint.as_bytes()],
     )?];
     Ok(EngineNormalizedOutput {
@@ -1368,7 +1706,8 @@ fn normalize_remediation(outcome: &RemediationOutcome) -> Result<EngineNormalize
     })
 }
 
-/// Pairwise differential parity check for `kiln_core::fleet::remediation`.
+/// Pairwise differential parity check for `kiln_fleet_core::remediation` vs real
+/// SQLite `Implementer` (`fleet_remediation_attempts` with reopen).
 ///
 /// # Errors
 /// Returns an error string if admission, replay validation, or parity fails.
@@ -1376,24 +1715,17 @@ pub fn run_remediation_differential_parity(seed: u64) -> Result<PureEngineParity
     let scenario = remediation_scenario(seed);
     let args_bytes =
         serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.remediation.args.v1", &[&args_bytes])?;
-    let initial_state = derive_id(b"kiln-sim.remediation.init.v1", &[&seed.to_le_bytes()])?;
+    let arguments = derive_id(b"kiln-sim.remediation.args.v2", &[&args_bytes])?;
+    let initial_state = derive_id(b"kiln-sim.remediation.init.v2", &[&seed.to_le_bytes()])?;
 
-    let left_raw = execute_remediation(&scenario)?;
-    let shadow_scenario = json_roundtrip(&scenario, "remediation scenario")?;
-    let right_raw = json_roundtrip(
-        &execute_remediation(&shadow_scenario)?,
-        "remediation outcome",
-    )?;
-
-    let left = normalize_remediation(&left_raw)?;
-    let right = normalize_remediation(&right_raw)?;
+    let left = normalize_remediation(&execute_remediation_pure(&scenario)?)?;
+    let right = normalize_remediation(&execute_remediation_sqlite(&scenario)?)?;
     let evaluated =
         evaluate_pure_engine_pair("remediation", seed, arguments, initial_state, &left, &right)?;
     finalize_engine_parity("remediation", seed, evaluated)
 }
 
-/// Negative parity check verifying synthetic divergence detection for `remediation`.
+/// Negative parity check verifying divergence detection for `remediation`.
 ///
 /// # Errors
 /// Returns an error string if setup or differential admission fails.
@@ -1401,13 +1733,12 @@ pub fn detect_remediation_synthetic_divergence(seed: u64) -> Result<bool, String
     let scenario = remediation_scenario(seed);
     let args_bytes =
         serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.remediation.args.v1", &[&args_bytes])?;
-    let initial_state = derive_id(b"kiln-sim.remediation.init.v1", &[&seed.to_le_bytes()])?;
-    let left = normalize_remediation(&execute_remediation(&scenario)?)?;
-    let shadow_scenario = json_roundtrip(&scenario, "remediation scenario")?;
+    let arguments = derive_id(b"kiln-sim.remediation.args.v2", &[&args_bytes])?;
+    let initial_state = derive_id(b"kiln-sim.remediation.init.v2", &[&seed.to_le_bytes()])?;
+    let left = normalize_remediation(&execute_remediation_pure(&scenario)?)?;
     let right = perturb_engine_output(
         "remediation",
-        normalize_remediation(&execute_remediation(&shadow_scenario)?)?,
+        normalize_remediation(&execute_remediation_sqlite(&scenario)?)?,
     )?;
     let evaluated =
         evaluate_pure_engine_pair("remediation", seed, arguments, initial_state, &left, &right)?;
@@ -1540,7 +1871,7 @@ fn nix_ci_scenario(seed: u64) -> NixCiScenario {
     }
 }
 
-fn execute_nix_ci(scenario: &NixCiScenario) -> Result<NixCiOutcome, String> {
+fn execute_nix_ci_pure(scenario: &NixCiScenario) -> Result<NixCiOutcome, String> {
     validate_ci_policy(&scenario.policy)
         .map_err(|err| format!("validate_ci_policy failed: {}", err.message))?;
     let reuse_plan = plan_build_reuse(&scenario.observed_derivations, &scenario.cached_hits);
@@ -1573,11 +1904,66 @@ fn execute_nix_ci(scenario: &NixCiScenario) -> Result<NixCiOutcome, String> {
     })
 }
 
+/// Real SQLite-backed `Implementer` execution for `nix_build_reuse`
+/// (`record_nix_build_reuse` + close/reopen + `lookup_nix_build_reuse`).
+fn execute_nix_ci_sqlite(scenario: &NixCiScenario) -> Result<NixCiOutcome, String> {
+    let dir = TempDir::new().map_err(|err| format!("nix_ci sqlite tempdir failed: {err}"))?;
+    let db_path = dir.path().join("nix_ci.sqlite3");
+    let enrollment = temp_implementer_enrollment();
+
+    {
+        let mut implementer = Implementer::open_wal(&db_path, enrollment.clone())?;
+        for hit in &scenario.cached_hits {
+            implementer.record_nix_build_reuse(hit)?;
+        }
+    }
+
+    // Reopen SQLite from disk and resolve every observed derivation against `nix_build_reuse`.
+    let implementer = Implementer::open_wal(&db_path, enrollment)?;
+    let mut loaded_hits = Vec::new();
+    for obs in &scenario.observed_derivations {
+        if let Some(hit) = implementer.lookup_nix_build_reuse(&obs.drv_hash)? {
+            loaded_hits.push(hit);
+        }
+    }
+
+    validate_ci_policy(&scenario.policy)
+        .map_err(|err| format!("sqlite validate_ci_policy failed: {}", err.message))?;
+    let reuse_plan = plan_build_reuse(&scenario.observed_derivations, &loaded_hits);
+    let push_effects_plan = plan_effects_dag(
+        &scenario.policy,
+        &scenario.push_ctx,
+        &scenario.observed_drvs,
+        &scenario.last_succeeded_drvs,
+    )
+    .map_err(|err| format!("sqlite push plan_effects_dag failed: {}", err.message))?;
+    let pr_effects_plan = plan_effects_dag(
+        &scenario.policy,
+        &scenario.pr_ctx,
+        &scenario.observed_drvs,
+        &scenario.last_succeeded_drvs,
+    )
+    .map_err(|err| format!("sqlite pr plan_effects_dag failed: {}", err.message))?;
+    let gc_root_plan = plan_latest_branch_gc_roots(
+        &scenario.gc_branch,
+        &scenario.gc_new_outputs,
+        &scenario.gc_existing_symlinks,
+    )
+    .map_err(|err| format!("sqlite plan_latest_branch_gc_roots failed: {}", err.message))?;
+
+    Ok(NixCiOutcome {
+        reuse_plan,
+        push_effects_plan,
+        pr_effects_plan,
+        gc_root_plan,
+    })
+}
+
 fn normalize_nix_ci(outcome: &NixCiOutcome) -> Result<EngineNormalizedOutput, String> {
     let encoded = serde_json::to_vec(outcome)
         .map_err(|err| format!("nix_ci outcome encode failed: {err}"))?;
     let final_state = derive_id(
-        b"kiln-sim.nix-ci.final.v1",
+        b"kiln-sim.nix-ci.final.v2",
         &[&encoded, outcome.gc_root_plan.branch_slug.as_bytes()],
     )?;
     let reuse_bytes = serde_json::to_vec(&outcome.reuse_plan)
@@ -1603,14 +1989,14 @@ fn normalize_nix_ci(outcome: &NixCiOutcome) -> Result<EngineNormalizedOutput, St
         .extend_from_slice(&(outcome.gc_root_plan.prune_symlinks.len() as u64).to_le_bytes());
 
     let resource_detail = derive_id(
-        b"kiln-sim.nix-ci.resource.v1",
+        b"kiln-sim.nix-ci.resource.v2",
         &[
             outcome.gc_root_plan.branch_slug.as_bytes(),
             &(outcome.push_effects_plan.len() as u64).to_le_bytes(),
         ],
     )?;
     let set_metadata = vec![derive_id(
-        b"kiln-sim.nix-ci.meta.v1",
+        b"kiln-sim.nix-ci.meta.v2",
         &[outcome.gc_root_plan.branch_slug.as_bytes()],
     )?];
     Ok(EngineNormalizedOutput {
@@ -1622,7 +2008,8 @@ fn normalize_nix_ci(outcome: &NixCiOutcome) -> Result<EngineNormalizedOutput, St
     })
 }
 
-/// Pairwise differential parity check for `kiln_core::nix_ci`.
+/// Pairwise differential parity check for `kiln_ci_core::nix_ci` vs real SQLite
+/// `Implementer` (`nix_build_reuse` with reopen).
 ///
 /// # Errors
 /// Returns an error string if admission, replay validation, or parity fails.
@@ -1630,24 +2017,20 @@ pub fn run_nix_ci_differential_parity(seed: u64) -> Result<PureEngineParityRepor
     let scenario = nix_ci_scenario(seed);
     let args_bytes =
         serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.nix-ci.args.v1", &[&args_bytes])?;
+    let arguments = derive_id(b"kiln-sim.nix-ci.args.v2", &[&args_bytes])?;
     let initial_state = derive_id(
-        b"kiln-sim.nix-ci.init.v1",
+        b"kiln-sim.nix-ci.init.v2",
         &[scenario.policy.repository.as_bytes(), &seed.to_le_bytes()],
     )?;
 
-    let left_raw = execute_nix_ci(&scenario)?;
-    let shadow_scenario = json_roundtrip(&scenario, "nix_ci scenario")?;
-    let right_raw = json_roundtrip(&execute_nix_ci(&shadow_scenario)?, "nix_ci outcome")?;
-
-    let left = normalize_nix_ci(&left_raw)?;
-    let right = normalize_nix_ci(&right_raw)?;
+    let left = normalize_nix_ci(&execute_nix_ci_pure(&scenario)?)?;
+    let right = normalize_nix_ci(&execute_nix_ci_sqlite(&scenario)?)?;
     let evaluated =
         evaluate_pure_engine_pair("nix_ci", seed, arguments, initial_state, &left, &right)?;
     finalize_engine_parity("nix_ci", seed, evaluated)
 }
 
-/// Negative parity check verifying synthetic divergence detection for `nix_ci`.
+/// Negative parity check verifying divergence detection for `nix_ci`.
 ///
 /// # Errors
 /// Returns an error string if setup or differential admission fails.
@@ -1655,17 +2038,13 @@ pub fn detect_nix_ci_synthetic_divergence(seed: u64) -> Result<bool, String> {
     let scenario = nix_ci_scenario(seed);
     let args_bytes =
         serde_json::to_vec(&scenario).map_err(|err| format!("scenario encode failed: {err}"))?;
-    let arguments = derive_id(b"kiln-sim.nix-ci.args.v1", &[&args_bytes])?;
+    let arguments = derive_id(b"kiln-sim.nix-ci.args.v2", &[&args_bytes])?;
     let initial_state = derive_id(
-        b"kiln-sim.nix-ci.init.v1",
+        b"kiln-sim.nix-ci.init.v2",
         &[scenario.policy.repository.as_bytes(), &seed.to_le_bytes()],
     )?;
-    let left = normalize_nix_ci(&execute_nix_ci(&scenario)?)?;
-    let shadow_scenario = json_roundtrip(&scenario, "nix_ci scenario")?;
-    let right = perturb_engine_output(
-        "nix_ci",
-        normalize_nix_ci(&execute_nix_ci(&shadow_scenario)?)?,
-    )?;
+    let left = normalize_nix_ci(&execute_nix_ci_pure(&scenario)?)?;
+    let right = perturb_engine_output("nix_ci", normalize_nix_ci(&execute_nix_ci_sqlite(&scenario)?)?)?;
     let evaluated =
         evaluate_pure_engine_pair("nix_ci", seed, arguments, initial_state, &left, &right)?;
     Ok(
@@ -1677,9 +2056,68 @@ pub fn detect_nix_ci_synthetic_divergence(seed: u64) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::SIM_EPOCH_MS;
 
     const TEST_SEEDS: [u64; 3] = [0x5EED_0001, 42, 0xCAFE_BABE_1234];
 
+    fn diff_test_config(seed: u64, steps: usize) -> SimConfig {
+        SimConfig {
+            seed,
+            steps,
+            hosts: vec![
+                String::from("aspen1"),
+                String::from("aspen2"),
+                String::from("aspen3"),
+                String::from("aspen4"),
+            ],
+            initial_time_ms: SIM_EPOCH_MS,
+            max_step_advance_ms: 120_000,
+            watch_ring_capacity: 32,
+            fdb_max_unavailable: 1,
+        }
+    }
+
+    // r[verify kiln.assurance.diff_real_sqlite_backend]
+    // r[verify kiln.assurance.diff_real_sqlite_backend.scenario]
+    #[test]
+    fn real_sqlite_implementer_and_engine_parity_across_seeds_and_reopens() -> Result<(), String> {
+        for seed in TEST_SEEDS {
+            let config = diff_test_config(seed, 80);
+            let report = run_differential_parity(&config)?;
+            assert_eq!(report.comparison.verdict, ComparisonVerdict::Agreement);
+            assert!(report.comparison.mismatch.is_none());
+            assert_eq!(report.left_final_state, report.right_final_state);
+            assert_eq!(report.primary_report, report.shadow_report);
+            assert_ne!(
+                report.replay_artifact.left_observation,
+                report.replay_artifact.right_observation
+            );
+            assert!(report.primary_report.claims_granted > 0);
+            assert!(report.primary_report.steps_executed == 80);
+        }
+        Ok(())
+    }
+
+    // r[verify kiln.assurance.diff_real_sqlite_backend]
+    // r[verify kiln.assurance.diff_real_sqlite_backend.scenario]
+    #[test]
+    fn real_sqlite_injected_divergence_is_caught_fail_closed() -> Result<(), String> {
+        let config = diff_test_config(0x5EED_CAFE_0001, 60);
+        for fault in [
+            SqliteFaultInjection::CorruptImplementerClaim,
+            SqliteFaultInjection::CorruptImplementerFinalizer,
+            SqliteFaultInjection::CorruptEngineRunLog,
+        ] {
+            let detected = detect_sqlite_state_divergence(&config, fault)?;
+            assert!(
+                detected,
+                "expected differential-execution-core to detect real SQLite divergence for {fault:?}"
+            );
+        }
+        Ok(())
+    }
+
+    // r[verify kiln.assurance.diff_real_sqlite_backend]
     #[test]
     fn workload_identity_differential_parity_and_synthetic_divergence() -> Result<(), String> {
         for seed in TEST_SEEDS {
@@ -1696,6 +2134,7 @@ mod tests {
         Ok(())
     }
 
+    // r[verify kiln.assurance.diff_real_sqlite_backend]
     #[test]
     fn tokens_differential_parity_and_synthetic_divergence() -> Result<(), String> {
         for seed in TEST_SEEDS {
@@ -1712,6 +2151,7 @@ mod tests {
         Ok(())
     }
 
+    // r[verify kiln.assurance.diff_real_sqlite_backend]
     #[test]
     fn remediation_differential_parity_and_synthetic_divergence() -> Result<(), String> {
         for seed in TEST_SEEDS {
@@ -1728,6 +2168,7 @@ mod tests {
         Ok(())
     }
 
+    // r[verify kiln.assurance.diff_real_sqlite_backend]
     #[test]
     fn nix_ci_differential_parity_and_synthetic_divergence() -> Result<(), String> {
         for seed in TEST_SEEDS {

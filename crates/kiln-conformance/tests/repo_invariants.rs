@@ -1746,3 +1746,165 @@ fn negative_vendor_amputation_ratchet_rejects_resurrected_vendor_or_patch() {
     let bad_ucan = "verified-logic = { path = \"vendor/verified-logic\" }\n";
     assert!(validate_vendor_amputation_manifests(clean_root, clean_cairn, bad_ucan).is_err());
 }
+
+fn validate_no_workspace_crate_depends_on_kiln_core_facade(
+    crate_manifests: &[(&str, &str)],
+) -> Result<(), String> {
+    let mut violations = Vec::new();
+    for &(crate_dir, cargo_toml) in crate_manifests {
+        if crate_dir == "kiln-core" {
+            continue;
+        }
+        for line in cargo_toml.lines() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            let is_kiln_core_dep = trimmed.starts_with("kiln-core ")
+                || trimmed.starts_with("kiln-core=")
+                || trimmed.starts_with("kiln-core.")
+                || trimmed.starts_with("onix-kiln-core ")
+                || trimmed.starts_with("onix-kiln-core=")
+                || trimmed.starts_with("onix-kiln-core.");
+            if is_kiln_core_dep {
+                violations.push(format!(
+                    "crates/{crate_dir}/Cargo.toml must depend on narrow split cores, not kiln-core facade: {trimmed}"
+                ));
+            }
+        }
+    }
+    if !violations.is_empty() {
+        return Err(violations.join("\n"));
+    }
+    Ok(())
+}
+
+// r[verify kiln.arch.split_core_migration]
+// r[verify kiln.arch.split_core_migration.scenario]
+#[test]
+fn zero_workspace_crates_depend_on_onix_kiln_core_facade() -> Result<(), String> {
+    let root = workspace_root()?;
+    let crates_dir = root.join("crates");
+    let mut owned_manifests = Vec::new();
+    let entries = fs::read_dir(&crates_dir)
+        .map_err(|err| format!("failed to read crates/: {err}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("failed to read crates/ entry: {err}"))?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let manifest_path = path.join("Cargo.toml");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let body = fs::read_to_string(&manifest_path)
+            .map_err(|err| format!("failed to read {}: {err}", manifest_path.display()))?;
+        owned_manifests.push((name, body));
+    }
+    let borrowed: Vec<(&str, &str)> = owned_manifests
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_str()))
+        .collect();
+    validate_no_workspace_crate_depends_on_kiln_core_facade(&borrowed)
+}
+
+#[test]
+fn negative_split_core_ratchet_rejects_onix_kiln_core_dependency() {
+    let clean = &[
+        ("kiln-core", "name = \"onix-kiln-core\"\n"),
+        (
+            "kiln-adapter-herdr",
+            "[dependencies]\nkiln-types = { workspace = true }\n",
+        ),
+    ];
+    assert!(validate_no_workspace_crate_depends_on_kiln_core_facade(clean).is_ok());
+
+    let bad = &[(
+        "kiln-adapter-herdr",
+        "[dependencies]\nkiln-core = { workspace = true }\n",
+    )];
+    assert!(validate_no_workspace_crate_depends_on_kiln_core_facade(bad).is_err());
+}
+
+// r[verify kiln.build.modular_flake_cache]
+// r[verify kiln.build.modular_flake_cache.scenario]
+#[test]
+fn modular_flake_uses_nix_modules_and_shared_cargo_artifacts() -> Result<(), String> {
+    let root = workspace_root()?;
+    let flake = fs::read_to_string(root.join("flake.nix"))
+        .map_err(|err| format!("failed to read flake.nix: {err}"))?;
+    let rust_artifacts = fs::read_to_string(root.join("nix/rust-artifacts.nix"))
+        .map_err(|err| format!("failed to read nix/rust-artifacts.nix: {err}"))?;
+    let packages_nix = fs::read_to_string(root.join("nix/packages.nix"))
+        .map_err(|err| format!("failed to read nix/packages.nix: {err}"))?;
+    let checks_nix = fs::read_to_string(root.join("nix/checks.nix"))
+        .map_err(|err| format!("failed to read nix/checks.nix: {err}"))?;
+    let flake_lines = flake.lines().count();
+    if flake_lines > 400 {
+        return Err(format!(
+            "flake.nix must stay modularized (<= 400 lines), found {flake_lines}"
+        ));
+    }
+    for required_module in [
+        "nix/rust-artifacts.nix",
+        "nix/packages.nix",
+        "nix/checks.nix",
+        "nix/lattice-workflows.nix",
+    ] {
+        if !root.join(required_module).is_file() {
+            return Err(format!("missing required modular Nix file: {required_module}"));
+        }
+        if !flake.contains(required_module) {
+            return Err(format!(
+                "flake.nix must import modular Nix file: {required_module}"
+            ));
+        }
+    }
+    if !rust_artifacts.contains("kiln-cargo-artifacts") {
+        return Err(String::from(
+            "nix/rust-artifacts.nix must define shared kiln-cargo-artifacts derivation",
+        ));
+    }
+    if !packages_nix.contains("cargoArtifacts") || !checks_nix.contains("buildWorkspacePackage") {
+        return Err(String::from(
+            "nix/packages.nix and nix/checks.nix must both wire builds through shared cargoArtifacts",
+        ));
+    }
+    // Live Nix evaluation proof when running outside a stripped Nix build sandbox.
+    if let Ok(probe) = std::process::Command::new("nix")
+        .arg("--version")
+        .output()
+        && probe.status.success()
+    {
+        let eval_drv = |attr: &str| -> Result<String, String> {
+            let out = std::process::Command::new("nix")
+                .current_dir(&root)
+                .args(["eval", "--option", "builders", "", "--raw", attr])
+                .output()
+                .map_err(|err| format!("nix eval {attr} failed to start: {err}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "nix eval {attr} exited non-zero: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let base_drv = eval_drv(".#packages.x86_64-linux.cargo-artifacts.drvPath")?;
+        if !base_drv.ends_with("-kiln-cargo-artifacts-0.1.0.drv") {
+            return Err(format!("unexpected cargo-artifacts drvPath: {base_drv}"));
+        }
+        for attr in [
+            ".#packages.x86_64-linux.kiln-fleet.cargoArtifacts.drvPath",
+            ".#packages.x86_64-linux.web-service.cargoArtifacts.drvPath",
+            ".#checks.x86_64-linux.tests.cargoArtifacts.drvPath",
+        ] {
+            let shared_drv = eval_drv(attr)?;
+            if shared_drv != base_drv {
+                return Err(format!(
+                    "{attr} resolved to {shared_drv} instead of shared {base_drv}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
