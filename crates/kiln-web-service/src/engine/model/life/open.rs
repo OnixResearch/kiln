@@ -62,6 +62,7 @@ impl crate::engine::Engine {
                 )
             })
             .collect();
+        let read_cache = crate::engine::snapshot::ReadCache::new(state.version);
         let mut engine = Self {
             profile,
             store,
@@ -86,6 +87,7 @@ impl crate::engine::Engine {
             pending_supersede_cancels: Vec::new(),
             in_flight_dispatches: std::collections::BTreeSet::new(),
             in_flight_controls: std::collections::BTreeSet::new(),
+            read_cache,
             _lock: lock,
         };
         engine.recover_stale_summary_notifications()?;

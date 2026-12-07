@@ -162,37 +162,50 @@ fn fetch_fleet_once(client: &crate::fleet::Client, last_version: Option<&str>) -
     fetch_fleet_snapshot_legacy(client, version)
 }
 
+/// CI-derived inputs of the attention summary, valid for one engine state version.
+#[derive(Default)]
+struct CiInputs {
+    version: Option<u64>,
+    runs: Vec<crate::engine::model::RunView>,
+    repos: Vec<String>,
+}
+
+/// Publish the engine's immutable live snapshot when its version moved.
+///
+/// `announced` is the engine's latest committed version read from the commit
+/// channel without the engine mutex: when it equals the version already
+/// published and cached in `inputs`, nothing changed and the engine is not
+/// locked at all. Otherwise one lock takes the shared snapshot `Arc` (built at
+/// most once per version) and refreshes the attention inputs.
 fn sync_ci_channel(
     hub: &super::fanout::EventHub,
     engine: &std::sync::Mutex<crate::engine::Engine>,
-) -> (bool, Vec<crate::engine::model::RunView>, Vec<String>) {
-    let last_ci = match hub.state.lock() {
-        Ok(state) => Some((state.ci_version, state.ci_snapshot.is_some())),
-        Err(_) => None,
+    inputs: &mut CiInputs,
+    announced: Option<u64>,
+) -> bool {
+    let published = hub
+        .state
+        .lock()
+        .ok()
+        .map(|state| (state.ci_version, state.ci_snapshot.is_some()));
+    if let (Some(announced), Some(cached), Some((published_version, true))) =
+        (announced, inputs.version, published)
+        && announced == cached
+        && published_version == cached
+    {
+        return false;
+    }
+    let Ok(guard) = engine.lock() else {
+        return false;
     };
-    let (ci_version, ci_runs, ci_repos, ci_json) = if let Ok(guard) = engine.lock() {
-        let ver = guard.state_version();
-        let is_snapshot_stale =
-            last_ci.is_none_or(|(last_ver, has_snap)| !has_snap || ver != last_ver);
-        let snapshot_json = if is_snapshot_stale {
-            guard.live_snapshot_json().ok().map(|(_, bytes)| bytes)
-        } else {
-            None
-        };
-        (
-            Some(ver),
-            guard.attention_runs(),
-            guard.project_repositories(),
-            snapshot_json,
-        )
-    } else {
-        (None, Vec::new(), Vec::new(), None)
-    };
-    let is_changed = match (ci_version, ci_json) {
-        (Some(ver), Some(bytes)) => hub.publish_ci(ver, bytes),
-        _ => false,
-    };
-    (is_changed, ci_runs, ci_repos)
+    let snapshot = guard.live_snapshot().ok();
+    inputs.version = Some(guard.state_version());
+    inputs.runs = guard.attention_runs();
+    inputs.repos = guard.project_repositories();
+    drop(guard);
+    snapshot.is_some_and(|snapshot| {
+        hub.publish_ci_shared(snapshot.version, std::sync::Arc::clone(&snapshot.json))
+    })
 }
 
 fn sync_fleet_channel(hub: &super::fanout::EventHub, fleet: Option<&crate::fleet::Client>) -> bool {
@@ -220,7 +233,8 @@ pub(crate) fn watcher_step(
     fleet: Option<&crate::fleet::Client>,
     implementation_work: Option<&std::path::Path>,
 ) {
-    let (mut has_changed, ci_runs, ci_repos) = sync_ci_channel(hub, engine);
+    let mut inputs = CiInputs::default();
+    let mut has_changed = sync_ci_channel(hub, engine, &mut inputs, None);
     if sync_fleet_channel(hub, fleet) {
         has_changed = true;
     }
@@ -246,8 +260,8 @@ pub(crate) fn watcher_step(
         let fleet_cached = hub.cached_fleet_attention();
         if let Some((digest, payload)) = crate::server::inv::attention_summary_for_event(
             now_ms,
-            ci_runs,
-            ci_repos,
+            inputs.runs,
+            inputs.repos,
             implementation_work,
             fleet_cached.as_ref(),
         ) {
@@ -267,7 +281,6 @@ pub(crate) struct WatcherParams<'a> {
 
 const WATCH_RECONNECT_INITIAL_BACKOFF_MS: u64 = 100;
 const WATCH_RECONNECT_MAX_BACKOFF_MS: u64 = 5_000;
-const WATCH_BACKOFF_SLICE_MS: u64 = 25;
 
 pub(crate) struct HydratedFleetState {
     pub(crate) snapshot: serde_json::Value,
@@ -579,12 +592,23 @@ fn hydrate_fleet_snapshot(client: &crate::fleet::Client) -> SnapshotHydration {
     SnapshotHydration::Modern(HydratedFleetState { snapshot, head_rv })
 }
 
-fn sleep_interruptible(stop: &std::sync::atomic::AtomicBool, duration_ms: u64) {
-    let mut remaining = duration_ms;
-    while remaining > 0 && !stop.load(std::sync::atomic::Ordering::Acquire) {
-        let step = remaining.min(WATCH_BACKOFF_SLICE_MS);
-        std::thread::sleep(std::time::Duration::from_millis(step));
-        remaining = remaining.saturating_sub(step);
+/// Reconnect backoff that ends the moment shutdown wakes the hub instead of
+/// polling the stop flag on a fixed slice.
+fn sleep_interruptible(
+    hub: &super::fanout::EventHub,
+    stop: &std::sync::atomic::AtomicBool,
+    duration_ms: u64,
+) {
+    let mut wake = hub.subscribe_wake();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(duration_ms);
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        let Some(remaining) = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+        else {
+            break;
+        };
+        super::wake::wait_for_hub(&mut wake, remaining);
     }
 }
 
@@ -635,7 +659,7 @@ fn run_fleet_watch_stream_with_initial(
 
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
         if is_legacy_mode {
-            sleep_interruptible(stop, WATCH_RECONNECT_INITIAL_BACKOFF_MS);
+            sleep_interruptible(hub, stop, WATCH_RECONNECT_INITIAL_BACKOFF_MS);
             if stop.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
@@ -664,7 +688,7 @@ fn run_fleet_watch_stream_with_initial(
                 SnapshotHydration::Unavailable => {
                     let _ = hub.publish_fleet_unavailable();
                     hub.wake_watcher();
-                    sleep_interruptible(stop, backoff_ms);
+                    sleep_interruptible(hub, stop, backoff_ms);
                     backoff_ms = backoff_ms
                         .saturating_mul(2)
                         .min(WATCH_RECONNECT_MAX_BACKOFF_MS);
@@ -712,7 +736,7 @@ fn run_fleet_watch_stream_with_initial(
                 if needs_resync {
                     state = None;
                 } else if !stop.load(std::sync::atomic::Ordering::Acquire) {
-                    sleep_interruptible(stop, backoff_ms);
+                    sleep_interruptible(hub, stop, backoff_ms);
                     backoff_ms = backoff_ms
                         .saturating_mul(2)
                         .min(WATCH_RECONNECT_MAX_BACKOFF_MS);
@@ -723,7 +747,7 @@ fn run_fleet_watch_stream_with_initial(
                 backoff_ms = WATCH_RECONNECT_INITIAL_BACKOFF_MS;
             }
             Err(crate::fleet::WatchOpenError::Unavailable) => {
-                sleep_interruptible(stop, backoff_ms);
+                sleep_interruptible(hub, stop, backoff_ms);
                 backoff_ms = backoff_ms
                     .saturating_mul(2)
                     .min(WATCH_RECONNECT_MAX_BACKOFF_MS);
@@ -732,14 +756,22 @@ fn run_fleet_watch_stream_with_initial(
     }
 }
 
+/// Minimum spacing between watcher passes. Commits arrive at request rate, so
+/// bursts coalesce into one pass per interval instead of one pass per commit.
+const WATCH_PASS_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
 fn watcher_step_local(
     hub: &super::fanout::EventHub,
     engine: &std::sync::Mutex<crate::engine::Engine>,
     implementation_work: Option<&std::path::Path>,
     last_fleet_key: &mut Option<(bool, Option<String>, Option<u64>)>,
+    inputs: &mut CiInputs,
+    announced: Option<u64>,
+    check_cairn: bool,
 ) {
-    let (mut has_changed, ci_runs, ci_repos) = sync_ci_channel(hub, engine);
-    if let Some(db) = implementation_work
+    let mut has_changed = sync_ci_channel(hub, engine, inputs, announced);
+    if check_cairn
+        && let Some(db) = implementation_work
         && let Some(cairn_ver) = read_cairn_version(db)
     {
         let payload = serde_json::json!({
@@ -765,22 +797,31 @@ fn watcher_step_local(
             .state
             .lock()
             .is_ok_and(|state| state.attention_event.is_none());
-    if needs_attention
-        && let Ok(now_ms) = crate::engine::host_time_ms()
-        && let Some((digest, payload)) = crate::server::inv::attention_summary_for_event(
+    if needs_attention && let Ok(now_ms) = crate::engine::host_time_ms() {
+        // The inputs are consumed; the next pass re-reads them from the engine.
+        inputs.version = None;
+        if let Some((digest, payload)) = crate::server::inv::attention_summary_for_event(
             now_ms,
-            ci_runs,
-            ci_repos,
+            std::mem::take(&mut inputs.runs),
+            std::mem::take(&mut inputs.repos),
             implementation_work,
             fleet_cached.as_ref(),
-        )
-    {
-        hub.publish_attention(digest, payload);
+        ) {
+            hub.publish_attention(digest, payload);
+        }
     }
 }
 
 // r[impl kiln.transport.web_watch_streaming]
+/// Coordinator watcher: blocks on engine commit announcements and hub wake
+/// requests (`tokio::sync::watch`), runs one coalesced pass per change, and
+/// falls back to `params.tick` only as an idle heartbeat for external state
+/// (the Cairn database) that has no in-process change signal.
 pub(crate) fn run_coordinator_watcher(params: WatcherParams<'_>) {
+    let Ok(mut commits) = params.engine.lock().map(|guard| guard.subscribe_versions()) else {
+        return;
+    };
+    let mut hub_wake = params.hub.subscribe_wake();
     let initial_fleet = params
         .fleet
         .map(|client| initial_fleet_hydrate(params.hub, client));
@@ -793,28 +834,32 @@ pub(crate) fn run_coordinator_watcher(params: WatcherParams<'_>) {
             })
         });
         let mut last_fleet_key = None;
+        let mut inputs = CiInputs::default();
+        let mut reason = super::wake::WakeReason::Heartbeat;
         while !params.stop.load(std::sync::atomic::Ordering::Acquire) {
+            let pass_started = std::time::Instant::now();
+            let announced = *commits.borrow();
             watcher_step_local(
                 params.hub,
                 params.engine,
                 params.implementation_work,
                 &mut last_fleet_key,
+                &mut inputs,
+                Some(announced),
+                reason != super::wake::WakeReason::Commit,
             );
             if params.stop.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
-            let Ok(mut state) = params.hub.state.lock() else {
-                break;
-            };
-            if !state.watcher_wakeup {
-                let (guard, _) = params
-                    .hub
-                    .watcher_cv
-                    .wait_timeout(state, params.tick)
-                    .unwrap_or_else(|e| e.into_inner());
-                state = guard;
+            if let Some(gap) = WATCH_PASS_MIN_INTERVAL.checked_sub(pass_started.elapsed()) {
+                std::thread::sleep(gap);
             }
-            state.watcher_wakeup = false;
+            reason = super::wake::wait_for_change(
+                &mut commits,
+                &mut hub_wake,
+                params.stop,
+                params.tick,
+            );
         }
     });
 }

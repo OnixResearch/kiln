@@ -3,6 +3,7 @@ pub mod fanouts;
 pub(crate) mod model;
 mod queue;
 mod runbooks;
+pub(crate) mod snapshot;
 mod verify;
 
 pub(crate) mod untrusted {
@@ -13,6 +14,7 @@ pub use fanouts::FleetClaimsSnapshot;
 pub use kiln_review_service::support::{ApiResponse, PreviewBuildEvidence, Role};
 pub use model::life::poll::poll_engine_lock_free;
 pub use queue::admit::extend_projects;
+pub use snapshot::ReadCacheStats;
 pub use queue::nodes::WorkerStatusProfile;
 pub use runbooks::auto::{NotificationCompletion, NotificationWork};
 pub use verify::PreviewServerSpec;
@@ -151,7 +153,21 @@ pub struct Engine {
     in_flight_dispatches: std::collections::BTreeSet<String>,
     /// Runs currently executing `port.control` outside `Mutex<Engine>`.
     in_flight_controls: std::collections::BTreeSet<String>,
+    /// Version-keyed immutable read snapshots and the commit announcement channel.
+    read_cache: snapshot::ReadCache,
     _lock: model::store::StateLock,
+}
+
+impl Drop for Engine {
+    /// Group-committed state (audit records of worker log uploads) is durable
+    /// within a bounded window; settle it when the engine is released.
+    fn drop(&mut self) {
+        if !self.storage_failed
+            && let Err(error) = self.commit_group()
+        {
+            eprintln!("kiln engine group commit on shutdown failed: {error}");
+        }
+    }
 }
 
 impl std::fmt::Debug for Engine {
@@ -213,22 +229,6 @@ impl Engine {
     #[must_use]
     pub(crate) fn state_version(&self) -> u64 {
         self.state.version
-    }
-
-    /// Bounded live CI snapshot JSON matching `/api/live` and `/api/events` (`ci` frame).
-    pub(crate) fn live_snapshot_json(&self) -> Result<(u64, Vec<u8>), String> {
-        let runs: Vec<model::RunView> = self
-            .state
-            .runs
-            .values()
-            .map(model::RunRecord::view)
-            .collect();
-        let bytes = serde_json::to_vec(&serde_json::json!({
-            "version": self.state.version,
-            "runs": runs,
-        }))
-        .map_err(|_| "snapshot encoding failed".to_owned())?;
-        Ok((self.state.version, bytes))
     }
 
     /// Runs currently requiring human attention (untrusted awaiting approval or Unknown outcome).

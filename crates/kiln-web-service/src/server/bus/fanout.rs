@@ -10,12 +10,11 @@ pub(crate) struct EventHubState {
     next_sub_id: u64,
     #[cfg(test)]
     pub(crate) subscribers: Vec<super::model::SubscriberHandle>,
-    pub(crate) watcher_wakeup: bool,
 }
 
 pub(crate) struct EventHub {
     pub(crate) state: std::sync::Mutex<EventHubState>,
-    pub(crate) watcher_cv: std::sync::Condvar,
+    watcher_wake: tokio::sync::watch::Sender<u64>,
     async_hub: kiln_http_shell::watch_hub::WatchHub<super::model::BroadcastEvent>,
 }
 
@@ -102,9 +101,8 @@ impl EventHub {
                 next_sub_id: 1,
                 #[cfg(test)]
                 subscribers: Vec::new(),
-                watcher_wakeup: false,
             }),
-            watcher_cv: std::sync::Condvar::new(),
+            watcher_wake: tokio::sync::watch::channel(0_u64).0,
             async_hub: kiln_http_shell::watch_hub::WatchHub::new(),
         }
     }
@@ -141,15 +139,21 @@ impl EventHub {
         })
     }
 
+    /// Request one coordinator watcher pass. Lock-free for the caller: it bumps a
+    /// `watch` generation that unparks the blocked watcher thread.
     pub(crate) fn wake_watcher(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.watcher_wakeup = true;
-            #[cfg(test)]
+        self.watcher_wake
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+        #[cfg(test)]
+        if let Ok(state) = self.state.lock() {
             for sub in &state.subscribers {
                 sub.queue.1.notify_all();
             }
-            self.watcher_cv.notify_all();
         }
+    }
+
+    pub(crate) fn subscribe_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watcher_wake.subscribe()
     }
 
     pub(crate) fn cached_fleet_attention(&self) -> Option<super::model::CachedFleetData> {
@@ -217,15 +221,24 @@ impl EventHub {
         let _notified = self.async_hub.publish(event);
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_ci(&self, version: u64, data: Vec<u8>) -> bool {
+        self.publish_ci_shared(version, std::sync::Arc::new(data))
+    }
+
+    /// Publish an already shared CI snapshot without copying its bytes.
+    pub(crate) fn publish_ci_shared(
+        &self,
+        version: u64,
+        data: std::sync::Arc<Vec<u8>>,
+    ) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.ci_snapshot.is_some() && state.ci_version == version {
             return false;
         }
-        let arc = std::sync::Arc::new(data);
         state.ci_version = version;
-        state.ci_snapshot = Some(std::sync::Arc::clone(&arc));
-        self.dispatch_locked(&mut state, super::model::BroadcastEvent::Ci { data: arc });
+        state.ci_snapshot = Some(std::sync::Arc::clone(&data));
+        self.dispatch_locked(&mut state, super::model::BroadcastEvent::Ci { data });
         true
     }
 

@@ -234,20 +234,19 @@ impl crate::engine::Engine {
             Err(_) => return crate::engine::api::error(400, "cursor_invalid"),
         };
         let frame = if after >= self.state.version {
-            ": heartbeat\n\n".to_string()
+            b": heartbeat\n\n".to_vec()
         } else {
-            let payload = serde_json::json!({
-                "version": self.state.version,
-                "runs": self.state.runs.values().map(|r| r.view()).collect::<Vec<_>>(),
-            });
-            let encoded =
-                serde_json::to_string(&payload).map_err(|_| "snapshot encoding failed")?;
-            format!("event: snapshot\ndata: {encoded}\n\n")
+            let snapshot = self.live_snapshot()?;
+            let mut frame = Vec::with_capacity(snapshot.json.len().saturating_add(32));
+            frame.extend_from_slice(b"event: snapshot\ndata: ");
+            frame.extend_from_slice(&snapshot.json);
+            frame.extend_from_slice(b"\n\n");
+            frame
         };
         Ok(crate::engine::ApiResponse {
             status: 200,
             content_type: "text/event-stream",
-            body: frame.into_bytes(),
+            body: frame,
             download_name: None,
             headers: Vec::new(),
         })

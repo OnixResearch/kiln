@@ -140,7 +140,7 @@ impl crate::engine::Engine {
             }
         }
         if ctx.method == "GET" && ctx.path == "/api/runs" {
-            return self.run_list(ctx.params, ctx.principal.role);
+            return self.cached_run_list(ctx.params, ctx.principal.role);
         }
         if ctx.method == "GET" && ctx.path == "/api/live" {
             return self.route_live(ctx.params);

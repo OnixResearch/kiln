@@ -147,22 +147,56 @@ pub fn poll_engine_lock_free(
         let mut guard = engine
             .lock()
             .map_err(|_| "engine mutex poisoned".to_owned())?;
-        if let Err(error) = guard.store.flush_expired_log_chunks() {
-            guard.storage_failed = true;
-            return Err(error);
-        }
+        guard.commit_group_if_expired()?;
     }
     Ok(notifications)
 }
 
 impl crate::engine::Engine {
     pub(crate) fn persist(&mut self) -> Result<(), String> {
-        self.state.version = self
-            .state
-            .version
-            .checked_add(1)
-            .ok_or("live version exhausted")?;
+        self.bump_version()?;
         if let Err(error) = self.store.save(&self.state, &self.profile.bounds) {
+            self.storage_failed = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Advance the live version and queue the state delta into the bounded
+    /// group commit window instead of committing it immediately. Used only for
+    /// high-frequency worker log uploads, whose chunk rows already ride the
+    /// same window; every other mutation still commits with `synchronous = FULL`.
+    pub(crate) fn persist_group_committed(&mut self) -> Result<(), String> {
+        self.bump_version()?;
+        self.store.note_deferred_state();
+        if self.store.deferred_state_due() {
+            return self.commit_group();
+        }
+        Ok(())
+    }
+
+    /// Commit every group-queued log chunk and state delta in one WAL
+    /// `IMMEDIATE` transaction pair under `synchronous = NORMAL`.
+    pub(crate) fn commit_group(&mut self) -> Result<(), String> {
+        if !self.store.has_deferred_state() {
+            return Ok(());
+        }
+        if let Err(error) = self
+            .store
+            .save_group_commit(&self.state, &self.profile.bounds)
+        {
+            self.storage_failed = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Commit the group window if its flush interval has elapsed.
+    pub(crate) fn commit_group_if_expired(&mut self) -> Result<(), String> {
+        if self.store.deferred_state_expired() {
+            return self.commit_group();
+        }
+        if let Err(error) = self.store.flush_expired_log_chunks() {
             self.storage_failed = true;
             return Err(error);
         }
@@ -206,10 +240,7 @@ impl crate::engine::Engine {
         }
         let mut notifications = self.tick_automation()?;
         notifications.extend(self.tick_runbook_summary_notifications()?);
-        if let Err(error) = self.store.flush_expired_log_chunks() {
-            self.storage_failed = true;
-            return Err(error);
-        }
+        self.commit_group_if_expired()?;
         Ok(notifications)
     }
 

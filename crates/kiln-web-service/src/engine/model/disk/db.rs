@@ -1,5 +1,8 @@
 const BUSY_TIMEOUT_MS: u64 = 500;
-pub(crate) const LOG_BATCH_COMMIT_CHUNKS: usize = 16;
+pub(crate) const LOG_BATCH_COMMIT_CHUNKS: usize = 64;
+/// Group-queued state deltas per commit. Each worker log upload queues two audit
+/// records, so a full chunk batch and its audit records commit together.
+pub(crate) const GROUP_COMMIT_STATE_OPS: usize = LOG_BATCH_COMMIT_CHUNKS * 2;
 pub(crate) const LOG_BATCH_FLUSH_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(250);
 
@@ -214,6 +217,11 @@ pub struct Store {
     synced: SyncedState,
     pending_log_chunks: Vec<PendingLogChunk>,
     pending_log_since: Option<std::time::Instant>,
+    /// Retained-blob directories holding published but not yet synced log blobs.
+    pending_blob_dirs: Vec<std::path::PathBuf>,
+    /// State deltas (audit records of worker log uploads) queued for group commit.
+    deferred_state_ops: usize,
+    deferred_state_since: Option<std::time::Instant>,
     log_batch_commits: u64,
     log_chunks_batched: u64,
 }
@@ -272,6 +280,9 @@ impl Store {
                 synced,
                 pending_log_chunks: Vec::new(),
                 pending_log_since: None,
+                pending_blob_dirs: Vec::new(),
+                deferred_state_ops: 0,
+                deferred_state_since: None,
                 log_batch_commits: 0,
                 log_chunks_batched: 0,
             },
@@ -315,6 +326,9 @@ impl Store {
                 synced,
                 pending_log_chunks: Vec::new(),
                 pending_log_since: None,
+                pending_blob_dirs: Vec::new(),
+                deferred_state_ops: 0,
+                deferred_state_since: None,
                 log_batch_commits: 0,
                 log_chunks_batched: 0,
             },
@@ -396,6 +410,7 @@ impl Store {
         if self.pending_log_chunks.is_empty() {
             return Ok(());
         }
+        self.sync_pending_blobs()?;
         self.ensure_synchronous_normal()?;
         let tx = self
             .connection
@@ -447,6 +462,49 @@ impl Store {
             self.flush_pending_log_chunks()?;
         }
         Ok(())
+    }
+
+    /// Record a directory that now holds published-but-unsynced log blobs.
+    pub(crate) fn note_unsynced_blob_dir(&mut self, directory: &std::path::Path) {
+        if !self
+            .pending_blob_dirs
+            .iter()
+            .any(|pending| pending == directory)
+        {
+            self.pending_blob_dirs.push(directory.to_path_buf());
+        }
+    }
+
+    /// Queue one state delta (an audit record) into the group commit window.
+    pub(crate) fn note_deferred_state(&mut self) {
+        if self.deferred_state_since.is_none() {
+            self.deferred_state_since = Some(std::time::Instant::now());
+        }
+        self.deferred_state_ops = self.deferred_state_ops.saturating_add(1);
+    }
+
+    pub(crate) const fn has_deferred_state(&self) -> bool {
+        self.deferred_state_ops != 0
+    }
+
+    pub(crate) fn deferred_state_due(&self) -> bool {
+        self.deferred_state_ops >= GROUP_COMMIT_STATE_OPS || self.deferred_state_expired()
+    }
+
+    pub(crate) fn deferred_state_expired(&self) -> bool {
+        self.deferred_state_since
+            .is_some_and(|since| since.elapsed() >= LOG_BATCH_FLUSH_INTERVAL)
+    }
+
+    /// Commit queued log chunks and queued state deltas together under WAL
+    /// `synchronous = NORMAL`: blob durability first, then `run_logs`, then the
+    /// state delta, so no committed row ever references an unsynced blob.
+    pub(crate) fn save_group_commit(
+        &mut self,
+        state: &crate::engine::model::DurableState,
+        bounds: &crate::profile::ServiceBounds,
+    ) -> Result<(), String> {
+        self.save_with(state, bounds, false)
     }
 
     #[cfg(test)]
@@ -502,13 +560,36 @@ impl Store {
         state: &crate::engine::model::DurableState,
         bounds: &crate::profile::ServiceBounds,
     ) -> Result<(), String> {
+        self.save_with(state, bounds, true)
+    }
+
+    /// Make every blob published since the last sync durable before any row
+    /// that references it is committed.
+    fn sync_pending_blobs(&mut self) -> Result<(), String> {
+        for directory in &self.pending_blob_dirs {
+            super::fs::sync_retained_directory(directory)?;
+        }
+        self.pending_blob_dirs.clear();
+        Ok(())
+    }
+
+    fn save_with(
+        &mut self,
+        state: &crate::engine::model::DurableState,
+        bounds: &crate::profile::ServiceBounds,
+        full_sync: bool,
+    ) -> Result<(), String> {
         super::audit::bounds::validate(state, bounds)?;
         let encoded = encode_state(state)?;
         if encoded.total_bytes > bounds.max_state_bytes {
             return Err("durable state retention exhausted".into());
         }
         self.flush_pending_log_chunks()?;
-        self.ensure_synchronous_full()?;
+        if full_sync {
+            self.ensure_synchronous_full()?;
+        } else {
+            self.ensure_synchronous_normal()?;
+        }
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -517,6 +598,8 @@ impl Store {
         tx.commit()
             .map_err(|_| "durable state commit failed".to_owned())?;
         self.synced = encoded.to_synced(state);
+        self.deferred_state_ops = 0;
+        self.deferred_state_since = None;
         Ok(())
     }
 }
@@ -536,6 +619,7 @@ impl crate::engine::Engine {
         if self.storage_failed {
             return Err("durable state is unavailable; restart requires recovery".into());
         }
+        self.commit_group()?;
         if let Err(error) = self.store.flush_pending_log_chunks() {
             self.storage_failed = true;
             return Err(error);
@@ -4162,7 +4246,7 @@ mod tests {
     // r[verify kiln.storage.web_batched_log_ingest]
     // r[verify kiln.storage.web_batched_log_ingest.scenario]
     #[test]
-    fn batched_log_ingest_streams_64_chunks_with_prior_logs_group_commit_and_validation()
+    fn batched_log_ingest_streams_four_batches_with_prior_logs_group_commit_and_validation()
     -> Result<(), String> {
         let root = tempfile::tempdir().map_err(|e| e.to_string())?;
         let (mut base_profile, initial_engine) = open_engine_fixture(root.path(), None)?;
@@ -4234,10 +4318,10 @@ mod tests {
         assert_eq!(engine.store.pending_log_chunk_count(), 0);
         assert_eq!(engine.store.log_batch_commits(), 0);
 
-        // WHEN a worker streams 64 consecutive upload_log chunks.
+        // WHEN a worker streams four full batches of consecutive upload_log chunks.
         let mut expected_stdout = String::new();
         let mut expected_stderr = String::new();
-        for index in 0_usize..64 {
+        for index in 0_usize..4 * super::LOG_BATCH_COMMIT_CHUNKS {
             let (stream, cursor_ref, expected_buf) = if index % 2 == 0 {
                 ("stdout", &mut stdout_cursor, &mut expected_stdout)
             } else {
@@ -4265,13 +4349,19 @@ mod tests {
                     )
                     .map_err(|e| e.to_string())?;
                 assert_eq!(db_rows, 1_000);
-            } else if count_so_far == 15 {
-                assert_eq!(engine.store.pending_log_chunk_count(), 15);
+            } else if count_so_far == super::LOG_BATCH_COMMIT_CHUNKS - 1 {
+                assert_eq!(
+                    engine.store.pending_log_chunk_count(),
+                    super::LOG_BATCH_COMMIT_CHUNKS - 1
+                );
                 assert_eq!(engine.store.log_batch_commits(), 0);
-            } else if count_so_far == 16 {
+            } else if count_so_far == super::LOG_BATCH_COMMIT_CHUNKS {
                 assert_eq!(engine.store.pending_log_chunk_count(), 0);
                 assert_eq!(engine.store.log_batch_commits(), 1);
-                assert_eq!(engine.store.log_chunks_batched(), 16);
+                assert_eq!(
+                    engine.store.log_chunks_batched(),
+                    u64::try_from(super::LOG_BATCH_COMMIT_CHUNKS).map_err(|e| e.to_string())?
+                );
                 assert!(!engine.store.is_synchronous_full());
                 let sync_mode: i64 = engine
                     .store
@@ -4286,7 +4376,10 @@ mod tests {
                         |r| r.get(0),
                     )
                     .map_err(|e| e.to_string())?;
-                assert_eq!(db_rows, 1_016);
+                assert_eq!(
+                    db_rows,
+                    i64::try_from(1_000 + super::LOG_BATCH_COMMIT_CHUNKS).map_err(|e| e.to_string())?
+                );
 
                 // Mid-stream negative check: bad cursor must reject without changing batch counters.
                 let mid_bad = log_upload_bytes(
@@ -4301,9 +4394,12 @@ mod tests {
             }
         }
 
-        // THEN 64 chunks produced exactly 4 group-commit batches (< 64), under NORMAL, zero service_meta/runs rewrites.
+        // THEN four full batches produced exactly 4 group-commit batches, under NORMAL, zero service_meta/runs rewrites.
         assert_eq!(engine.store.log_batch_commits(), 4);
-        assert_eq!(engine.store.log_chunks_batched(), 64);
+        assert_eq!(
+            engine.store.log_chunks_batched(),
+            u64::try_from(4 * super::LOG_BATCH_COMMIT_CHUNKS).map_err(|e| e.to_string())?
+        );
         assert_eq!(engine.store.pending_log_chunk_count(), 0);
         let sync_mode_after_64: i64 = engine
             .store
@@ -4318,7 +4414,10 @@ mod tests {
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        assert_eq!(db_rows_after_64, 1_064);
+        assert_eq!(
+            db_rows_after_64,
+            i64::try_from(1_000 + 4 * super::LOG_BATCH_COMMIT_CHUNKS).map_err(|e| e.to_string())?
+        );
         let version_after: i64 = conn
             .query_row("SELECT version FROM service_meta WHERE id=1", [], |r| {
                 r.get(0)
@@ -4346,7 +4445,7 @@ mod tests {
         // Verify full persistence across read-only reopen AND mutable Engine reopen with BLAKE3 verification.
         let (_ro_store, ro_state) = super::Store::open_read_only(&profile)?;
         let ro_run = ro_state.runs.get(&run_id).ok_or("ro run missing")?;
-        assert_eq!(ro_run.logs.len(), 1_067);
+        assert_eq!(ro_run.logs.len(), 1_003 + 4 * super::LOG_BATCH_COMMIT_CHUNKS);
 
         let (_reopened_profile, mut reopened) = open_engine_fixture(root.path(), Some(profile))?;
         reopened.verify_retained_blobs()?;
@@ -4471,6 +4570,124 @@ mod tests {
             )
             .map_err(|e| e.to_string())?;
         assert_eq!(count, 2);
+        Ok(())
+    }
+
+    fn count_rows(conn: &rusqlite::Connection, sql: &str) -> Result<i64, String> {
+        conn.query_row(sql, [], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    // r[verify kiln.storage.web_batched_log_ingest]
+    #[test]
+    fn worker_log_uploads_group_commit_audit_with_chunks_and_survive_reload() -> Result<(), String>
+    {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (profile, mut engine) = open_engine_fixture(root.path(), None)?;
+        let run = start_enrolled_run(&mut engine, "group-commit-audit")?;
+        let run_id = run
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("run id missing")?
+            .to_owned();
+        let conn = rusqlite::Connection::open(profile.state_directory.join("service.sqlite"))
+            .map_err(|e| e.to_string())?;
+        let log_audits = "SELECT COUNT(*) FROM audit_events WHERE target LIKE '%/logs'";
+        assert_eq!(count_rows(&conn, log_audits)?, 0);
+        assert!(!engine.store.has_deferred_state());
+
+        let target = format!("/api/runs/{run_id}/logs");
+        let mut cursor = 0_u64;
+        for index in 0_usize..5 {
+            let line = format!("line-{index}\n");
+            let body = log_upload_bytes(&run, "stdout", cursor, line.as_bytes())?;
+            let resp = engine.api("POST", &target, &body, crate::engine::Role::Worker)?;
+            assert_eq!(resp.status, 201);
+            cursor = cursor.saturating_add(u64::try_from(line.len()).map_err(|e| e.to_string())?);
+        }
+        // Both audit records of every upload and the chunks are queued, not yet committed.
+        assert!(engine.store.has_deferred_state());
+        assert_eq!(engine.store.pending_log_chunk_count(), 5);
+        assert_eq!(count_rows(&conn, log_audits)?, 0);
+        assert_eq!(count_rows(&conn, "SELECT COUNT(*) FROM run_logs")?, 0);
+
+        engine.flush_pending_log_chunks()?;
+        assert!(!engine.store.has_deferred_state());
+        assert_eq!(engine.store.pending_log_chunk_count(), 0);
+        assert_eq!(count_rows(&conn, log_audits)?, 10);
+        assert_eq!(count_rows(&conn, "SELECT COUNT(*) FROM run_logs")?, 5);
+
+        // Further uploads stay queued and are settled when the engine is released.
+        let body = log_upload_bytes(&run, "stdout", cursor, b"tail\n")?;
+        assert_eq!(
+            engine
+                .api("POST", &target, &body, crate::engine::Role::Worker)?
+                .status,
+            201
+        );
+        assert!(engine.store.has_deferred_state());
+        drop(engine);
+        assert_eq!(count_rows(&conn, log_audits)?, 12);
+        assert_eq!(count_rows(&conn, "SELECT COUNT(*) FROM run_logs")?, 6);
+
+        let (_profile, reopened) = open_engine_fixture(root.path(), Some(profile))?;
+        reopened.verify_retained_blobs()?;
+        Ok(())
+    }
+
+    #[test]
+    fn read_snapshots_are_version_keyed_shared_and_invalidated_by_commit() -> Result<(), String> {
+        let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (_profile, mut engine) = open_engine_fixture(root.path(), None)?;
+        let run = start_enrolled_run(&mut engine, "read-snapshots")?;
+        let run_id = run
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("run id missing")?
+            .to_owned();
+        let viewer = crate::engine::Role::Viewer;
+        let live_version = |engine: &mut crate::engine::Engine| -> Result<u64, String> {
+            let resp = engine.api("GET", "/api/live?after=0", b"", viewer)?;
+            assert_eq!(resp.status, 200);
+            let text = String::from_utf8(resp.body).map_err(|e| e.to_string())?;
+            let data = text
+                .strip_prefix("event: snapshot\ndata: ")
+                .and_then(|rest| rest.strip_suffix("\n\n"))
+                .ok_or("live frame malformed")?;
+            let value: serde_json::Value =
+                serde_json::from_str(data).map_err(|e| e.to_string())?;
+            value
+                .get("version")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| "live version missing".to_owned())
+        };
+
+        let first = engine.api("GET", "/api/runs", b"", viewer)?;
+        let version_a = live_version(&mut engine)?;
+        let baseline = engine.read_cache_stats();
+        let second = engine.api("GET", "/api/runs", b"", viewer)?;
+        assert_eq!(live_version(&mut engine)?, version_a);
+        let warm = engine.read_cache_stats();
+        assert_eq!(first.body, second.body);
+        assert_eq!(warm.misses, baseline.misses, "unchanged version must not rebuild");
+        assert_eq!(warm.hits, baseline.hits + 2);
+
+        // A committed write advances the version and invalidates both snapshots exactly once.
+        let body = log_upload_bytes(&run, "stdout", 0, b"fresh\n")?;
+        let target = format!("/api/runs/{run_id}/logs");
+        assert_eq!(
+            engine
+                .api("POST", &target, &body, crate::engine::Role::Worker)?
+                .status,
+            201
+        );
+        let version_b = live_version(&mut engine)?;
+        assert!(version_b > version_a);
+        engine.api("GET", "/api/runs", b"", viewer)?;
+        let cold = engine.read_cache_stats();
+        assert_eq!(cold.misses, warm.misses + 2);
+        let heartbeat = engine.api("GET", &format!("/api/live?after={version_b}"), b"", viewer)?;
+        assert_eq!(heartbeat.body, b": heartbeat\n\n");
         Ok(())
     }
 }

@@ -21,3 +21,11 @@ pub(crate) fn read_retained(
 ) -> Result<Vec<u8>, String> {
     super::disk::fs::read_retained(directory, id, length, digest)
 }
+
+pub(crate) fn publish_retained_unsynced(
+    directory: &std::path::Path,
+    id: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    super::disk::fs::publish_retained_unsynced(directory, id, bytes)
+}

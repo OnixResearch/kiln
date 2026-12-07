@@ -231,15 +231,14 @@ impl crate::engine::Engine {
         if self.storage_failed {
             return Err("durable state is unavailable; restart requires recovery".into());
         }
-        if crate::engine::model::store::publish_retained(&directory, &chunk.id, &bytes).is_err() {
+        if crate::engine::model::store::publish_retained_unsynced(&directory, &chunk.id, &bytes)
+            .is_err()
+        {
             self.storage_failed = true;
             return crate::engine::api::error(503, "log_storage_unavailable");
         }
-        self.state.version = self
-            .state
-            .version
-            .checked_add(1)
-            .ok_or("live version exhausted")?;
+        self.store.note_unsynced_blob_dir(&directory);
+        self.bump_version()?;
         if let Err(error) = self.store.append_log_chunk(id, &chunk) {
             self.storage_failed = true;
             return Err(error);

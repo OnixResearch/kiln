@@ -171,11 +171,7 @@ impl crate::engine::Engine {
             blake3: upload.blake3,
             download_path: format!("/api/runs/{id}/artifacts/{artifact_id}"),
         };
-        self.state.version = self
-            .state
-            .version
-            .checked_add(1)
-            .ok_or("live version exhausted")?;
+        self.bump_version()?;
         if let Err(error) = self.store.record_artifact(id, &view) {
             self.storage_failed = true;
             return Err(error);

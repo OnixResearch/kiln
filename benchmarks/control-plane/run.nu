@@ -16,7 +16,9 @@ def main [
     --out: string = ""
     --cohort: string = ""
     --json
+    --release  # build and run the optimized profile (release floors apply)
 ] {
+    let profile_args = if $release { ["--release"] } else { [] }
     let repo_root = ($env.KILN_REPO_ROOT? | default (pwd) | str trim)
     cd $repo_root
 
@@ -61,9 +63,9 @@ def main [
     } else {
         let cargo_direct = (which cargo | get -o 0.path | default "")
         if not ($cargo_direct | is-empty) {
-            ^$cargo_direct run --locked -p kiln-sim --bin kiln-control-plane-bench -- --cohort $cohort_json --out $report_json --json | complete
+            ^$cargo_direct run ...$profile_args --locked -p kiln-sim --bin kiln-control-plane-bench -- --cohort $cohort_json --out $report_json --json | complete
         } else {
-            ^nix develop --option builders "" -c cargo run --locked -p kiln-sim --bin kiln-control-plane-bench -- --cohort $cohort_json --out $report_json --json | complete
+            ^nix develop --option builders "" -c cargo run ...$profile_args --locked -p kiln-sim --bin kiln-control-plane-bench -- --cohort $cohort_json --out $report_json --json | complete
         }
     }
     if $bench_res.exit_code != 0 {
@@ -95,9 +97,9 @@ def main [
     } else {
         let cargo_direct = (which cargo | get -o 0.path | default "")
         if not ($cargo_direct | is-empty) {
-            ^$cargo_direct run --locked -p kiln-sim --bin kiln-control-plane-bench -- --verify-report $report_json | complete
+            ^$cargo_direct run ...$profile_args --locked -p kiln-sim --bin kiln-control-plane-bench -- --verify-report $report_json | complete
         } else {
-            ^nix develop --option builders "" -c cargo run --locked -p kiln-sim --bin kiln-control-plane-bench -- --verify-report $report_json | complete
+            ^nix develop --option builders "" -c cargo run ...$profile_args --locked -p kiln-sim --bin kiln-control-plane-bench -- --verify-report $report_json | complete
         }
     }
     if $seal_res.exit_code != 0 {
@@ -119,8 +121,10 @@ def main [
         let tier64 = ($report.sse_fanout.tiers | where subscribers == 64 | get -o 0)
         print $"CONTROL_PLANE_BENCH_VERDICT=($report.verdict)"
         print $"report_digest=($report.report_digest)"
-        print $"claims: ($report.claims.ops_per_sec) ops/s | row_delta=($report.claims.row_delta_writes_per_touch) writes/touch | ratio=($report.claims.row_delta_ratio_vs_full_rewrite) | legacy_blobs=($report.claims.legacy_blob_rows_written)"
-        print $"log_ingest: ($report.log_ingest.chunks_per_sec) chunks/s \(($report.log_ingest.mib_per_sec) MiB/s\) | rows=($report.log_ingest.persisted_run_log_rows) | batch=($report.log_ingest.batch_commit_chunks)"
+        print $"profile=($report.build_profile)"
+        print $"claims: ($report.claims.ops_per_sec) ops/s p50=($report.claims.p50_us)us p99=($report.claims.p99_us)us | row_delta=($report.claims.row_delta_writes_per_touch) writes/touch | ratio=($report.claims.row_delta_ratio_vs_full_rewrite) | legacy_blobs=($report.claims.legacy_blob_rows_written)"
+        print $"log_ingest: ($report.log_ingest.chunks_per_sec) chunks/s \(($report.log_ingest.mib_per_sec) MiB/s\) p50=($report.log_ingest.p50_us)us p99=($report.log_ingest.p99_us)us | rows=($report.log_ingest.persisted_run_log_rows) | batch=($report.log_ingest.batch_commit_chunks)"
+        print $"snapshot_reads: ($report.snapshot_reads.read_ops_per_sec) reads/s p50=($report.snapshot_reads.p50_us)us p99=($report.snapshot_reads.p99_us)us | hit_ratio=($report.snapshot_reads.cache_hit_ratio) | invalidation_ok=($report.snapshot_reads.invalidation_ok)"
         if $tier16 != null {
             print $"sse_fanout[16]: p50=($tier16.p50_us)us p95=($tier16.p95_us)us p99=($tier16.p99_us)us | ($tier16.deliveries_per_sec) deliveries/s"
         }

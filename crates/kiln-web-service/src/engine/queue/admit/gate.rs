@@ -5,6 +5,22 @@ const MAX_METHOD_LEN: usize = 16;
 const MAX_TARGET_LEN: usize = 512;
 const MAX_DECISION_LEN: usize = 128;
 
+/// Worker log uploads arrive at chunk rate and already ride the bounded log
+/// group-commit window, so their audit records join it instead of forcing a
+/// full-durability commit per request.
+fn is_worker_log_upload(
+    method: &str,
+    path: &str,
+    principal: Option<&crate::access::Principal>,
+) -> bool {
+    method == "POST"
+        && principal.is_some_and(|principal| principal.role == crate::engine::Role::Worker)
+        && path
+            .strip_prefix("/api/runs/")
+            .and_then(|rest| rest.strip_suffix("/logs"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
 impl crate::engine::Engine {
     pub fn record_denial(
         &mut self,
@@ -86,7 +102,11 @@ impl crate::engine::Engine {
             run_id,
             agent: principal.and_then(|principal| principal.agent.clone()),
         });
-        self.persist()
+        if is_worker_log_upload(method, path, principal) {
+            self.persist_group_committed()
+        } else {
+            self.persist()
+        }
     }
 
     pub fn api_as(

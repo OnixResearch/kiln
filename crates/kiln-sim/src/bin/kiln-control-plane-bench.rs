@@ -61,7 +61,7 @@ const BENCH_COORDINATOR: &str = "bench-coordinator";
 const BENCH_REPO: &str = "onixresearch/kiln";
 const BENCH_PROJECT_ID: &str = "bench";
 const BASE_TIME_MS: u64 = 1_800_000_000_000;
-const LOG_BATCH_COMMIT_CHUNKS: usize = 16;
+const LOG_BATCH_COMMIT_CHUNKS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +79,7 @@ struct BenchWorkloads {
     log_ingest: LogIngestWorkload,
     sse_fanout: SseFanoutWorkload,
     affected_slice: AffectedSliceWorkload,
+    snapshot_reads: SnapshotReadsWorkload,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -116,11 +117,59 @@ struct AffectedSliceWorkload {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SnapshotReadsWorkload {
+    seed_chunks: usize,
+    read_iterations: usize,
+}
+
+/// Throughput floors. The unprefixed floors gate unoptimized (`debug`) builds, which is
+/// what `workflows/kiln-100x-verify.ncl` runs; the `release_` floors gate optimized builds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BenchThresholds {
     min_claim_ops_per_sec: f64,
     max_claim_row_delta_writes_per_touch: usize,
     min_log_chunks_per_sec: f64,
+    min_snapshot_reads_per_sec: f64,
     min_affected_slice_plans_per_sec: f64,
+    release_min_claim_ops_per_sec: f64,
+    release_min_log_chunks_per_sec: f64,
+    release_min_snapshot_reads_per_sec: f64,
+    release_min_affected_slice_plans_per_sec: f64,
+}
+
+impl BenchThresholds {
+    fn active_min_claim_ops_per_sec(&self) -> f64 {
+        if cfg!(debug_assertions) {
+            self.min_claim_ops_per_sec
+        } else {
+            self.release_min_claim_ops_per_sec
+        }
+    }
+
+    fn active_min_log_chunks_per_sec(&self) -> f64 {
+        if cfg!(debug_assertions) {
+            self.min_log_chunks_per_sec
+        } else {
+            self.release_min_log_chunks_per_sec
+        }
+    }
+
+    fn active_min_snapshot_reads_per_sec(&self) -> f64 {
+        if cfg!(debug_assertions) {
+            self.min_snapshot_reads_per_sec
+        } else {
+            self.release_min_snapshot_reads_per_sec
+        }
+    }
+
+    fn active_min_affected_slice_plans_per_sec(&self) -> f64 {
+        if cfg!(debug_assertions) {
+            self.min_affected_slice_plans_per_sec
+        } else {
+            self.release_min_affected_slice_plans_per_sec
+        }
+    }
 }
 
 impl Default for BenchCohort {
@@ -131,12 +180,12 @@ impl Default for BenchCohort {
             workloads: BenchWorkloads {
                 claims: ClaimsWorkload {
                     existing_claims: 64,
-                    operation_cycles: 32,
+                    operation_cycles: 128,
                     touched_paths_per_cycle: 3,
                     max_row_delta_ratio: 0.25,
                 },
                 log_ingest: LogIngestWorkload {
-                    chunk_count: 96,
+                    chunk_count: 512,
                     chunk_bytes: 512,
                     batch_commit_chunks: LOG_BATCH_COMMIT_CHUNKS,
                 },
@@ -150,12 +199,21 @@ impl Default for BenchCohort {
                     changed_paths_per_iteration: 3,
                     iterations: 64,
                 },
+                snapshot_reads: SnapshotReadsWorkload {
+                    seed_chunks: 32,
+                    read_iterations: 4096,
+                },
             },
             thresholds: BenchThresholds {
-                min_claim_ops_per_sec: 1.0,
+                min_claim_ops_per_sec: 150.0,
                 max_claim_row_delta_writes_per_touch: 4,
-                min_log_chunks_per_sec: 1.0,
-                min_affected_slice_plans_per_sec: 1.0,
+                min_log_chunks_per_sec: 1_000.0,
+                min_snapshot_reads_per_sec: 100_000.0,
+                min_affected_slice_plans_per_sec: 100.0,
+                release_min_claim_ops_per_sec: 600.0,
+                release_min_log_chunks_per_sec: 8_000.0,
+                release_min_snapshot_reads_per_sec: 1_000_000.0,
+                release_min_affected_slice_plans_per_sec: 2_000.0,
             },
         }
     }
@@ -249,6 +307,17 @@ impl BenchCohort {
         if !(8..=512).contains(&a.iterations) {
             return Err(format!("affected_slice.iterations out of range: {}", a.iterations));
         }
+
+        let r = &self.workloads.snapshot_reads;
+        if !(8..=128).contains(&r.seed_chunks) {
+            return Err(format!("snapshot_reads.seed_chunks out of range: {}", r.seed_chunks));
+        }
+        if !(64..=100_000).contains(&r.read_iterations) {
+            return Err(format!(
+                "snapshot_reads.read_iterations out of range: {}",
+                r.read_iterations
+            ));
+        }
         Ok(())
     }
 
@@ -271,12 +340,31 @@ struct ClaimsBenchReport {
     total_ops: usize,
     elapsed_us: u64,
     ops_per_sec: f64,
+    p50_us: f64,
+    p99_us: f64,
     sqlite_journal_mode: String,
     row_delta_writes_per_touch: f64,
     row_delta_ratio_vs_full_rewrite: f64,
     legacy_blob_rows_written: u64,
     reopen_claims_verified: usize,
     normalized_reopen_ok: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotReadsBenchReport {
+    seed_chunks: usize,
+    read_iterations: usize,
+    elapsed_us: u64,
+    read_ops_per_sec: f64,
+    p50_us: f64,
+    p99_us: f64,
+    cache_hits: u64,
+    cache_misses: u64,
+    cold_read_p50_us: f64,
+    cached_speedup_vs_cold: f64,
+    cache_hit_ratio: f64,
+    invalidation_ok: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -293,6 +381,8 @@ struct LogIngestBenchReport {
     elapsed_us: u64,
     chunks_per_sec: f64,
     mib_per_sec: f64,
+    p50_us: f64,
+    p99_us: f64,
     reopen_readback_ok: bool,
     retained_blobs_verified: bool,
 }
@@ -350,8 +440,10 @@ struct BenchmarkReport {
     seed: u32,
     workload_digest: String,
     report_digest: String,
+    build_profile: String,
     claims: ClaimsBenchReport,
     log_ingest: LogIngestBenchReport,
+    snapshot_reads: SnapshotReadsBenchReport,
     sse_fanout: SseFanoutBenchReport,
     affected_slice: AffectedSliceBenchReport,
     storage_negative_checks: StorageNegativeChecksReport,
@@ -364,8 +456,10 @@ struct SealedReportPayload<'a> {
     cohort_schema: &'a str,
     seed: u32,
     workload_digest: &'a str,
+    build_profile: &'a str,
     claims: &'a ClaimsBenchReport,
     log_ingest: &'a LogIngestBenchReport,
+    snapshot_reads: &'a SnapshotReadsBenchReport,
     sse_fanout: &'a SseFanoutBenchReport,
     affected_slice: &'a AffectedSliceBenchReport,
     storage_negative_checks: &'a StorageNegativeChecksReport,
@@ -378,8 +472,10 @@ fn compute_report_digest(report: &BenchmarkReport) -> Result<String, String> {
         cohort_schema: &report.cohort_schema,
         seed: report.seed,
         workload_digest: &report.workload_digest,
+        build_profile: &report.build_profile,
         claims: &report.claims,
         log_ingest: &report.log_ingest,
+        snapshot_reads: &report.snapshot_reads,
         sse_fanout: &report.sse_fanout,
         affected_slice: &report.affected_slice,
         storage_negative_checks: &report.storage_negative_checks,
@@ -392,6 +488,22 @@ fn compute_report_digest(report: &BenchmarkReport) -> Result<String, String> {
     hasher.update(&[0u8]);
     hasher.update(&encoded);
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+const MIN_SNAPSHOT_HIT_RATIO: f64 = 0.9;
+/// A cached read must beat the median cold (rebuild) read by at least this factor.
+const MIN_CACHED_SPEEDUP_VS_COLD: f64 = 5.0;
+
+fn build_profile() -> &'static str {
+    if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    }
+}
+
+fn elapsed_ns(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn is_hex64(value: &str) -> bool {
@@ -482,6 +594,24 @@ fn verify_report_json(raw_json: &str) -> Result<BenchmarkReport, String> {
     {
         return Err(String::from("affected_slice benchmark invariants failed"));
     }
+    let reads = &report.snapshot_reads;
+    if reads.read_iterations == 0
+        || reads.read_ops_per_sec <= 0.0
+        || !reads.read_ops_per_sec.is_finite()
+        || !reads.invalidation_ok
+        || reads.cache_hits.saturating_add(reads.cache_misses) == 0
+        || reads.cache_hit_ratio < MIN_SNAPSHOT_HIT_RATIO
+        || reads.cached_speedup_vs_cold < MIN_CACHED_SPEEDUP_VS_COLD
+        || reads.p50_us > reads.p99_us
+    {
+        return Err(String::from("snapshot_reads benchmark invariants failed"));
+    }
+    if !matches!(report.build_profile.as_str(), "debug" | "release")
+        || report.claims.p50_us > report.claims.p99_us
+        || report.log_ingest.p50_us > report.log_ingest.p99_us
+    {
+        return Err(String::from("build_profile or latency percentile invariants failed"));
+    }
     let neg = &report.storage_negative_checks;
     if !(neg.legacy_migration_backfill_ok
         && neg.corrupt_claim_parity_detected
@@ -568,6 +698,7 @@ fn bench_claims(
     }
 
     // Timed benchmark loop: `operation_cycles` full 4-op lifecycles (Acquire, ReportTouched, Renew, Release).
+    let mut op_latencies_ns: Vec<u64> = Vec::with_capacity(cfg.operation_cycles.saturating_mul(4));
     let start = Instant::now();
     for cycle in 0..cfg.operation_cycles {
         let scope = parse_scope(BENCH_REPO, &format!("crates/bench-cycle-{cycle:04}"))
@@ -575,6 +706,7 @@ fn bench_claims(
         let lease_ms = default_lease_for(&scope);
         let holder = bench_agent(1000_usize.saturating_add(cycle));
 
+        let op_start = Instant::now();
         let (acq_outcome, _) = implementer.fleet_claim(
             ClaimCommand::Acquire {
                 scope: scope.clone(),
@@ -587,6 +719,7 @@ fn bench_claims(
             BENCH_COORDINATOR,
             &[],
         )?;
+        op_latencies_ns.push(elapsed_ns(op_start));
         let (identity, fence) = match acq_outcome {
             ClaimOutcome::Granted(claim) => (claim.identity, claim.fence),
             other => {
@@ -598,6 +731,7 @@ fn bench_claims(
         let touched_files: Vec<String> = (0..cfg.touched_paths_per_cycle)
             .map(|k| format!("crates/bench-cycle-{cycle:04}/src/file_{k}.rs"))
             .collect();
+        let op_start = Instant::now();
         let (touch_outcome, _) = implementer.fleet_claim(
             ClaimCommand::ReportTouched {
                 identity: identity.clone(),
@@ -609,11 +743,13 @@ fn bench_claims(
             BENCH_COORDINATOR,
             &[],
         )?;
+        op_latencies_ns.push(elapsed_ns(op_start));
         if !matches!(touch_outcome, ClaimOutcome::Touched(_)) {
             return Err(format!("expected Touched in cycle {cycle}, got {touch_outcome:?}"));
         }
         now_ms = now_ms.saturating_add(5);
 
+        let op_start = Instant::now();
         let (renew_outcome, _) = implementer.fleet_claim(
             ClaimCommand::Renew {
                 identity: identity.clone(),
@@ -624,11 +760,13 @@ fn bench_claims(
             BENCH_COORDINATOR,
             &[],
         )?;
+        op_latencies_ns.push(elapsed_ns(op_start));
         if !matches!(renew_outcome, ClaimOutcome::Renewed(_)) {
             return Err(format!("expected Renewed in cycle {cycle}, got {renew_outcome:?}"));
         }
         now_ms = now_ms.saturating_add(5);
 
+        let op_start = Instant::now();
         let (release_outcome, _) = implementer.fleet_claim(
             ClaimCommand::Release {
                 identity,
@@ -639,6 +777,7 @@ fn bench_claims(
             BENCH_COORDINATOR,
             &[],
         )?;
+        op_latencies_ns.push(elapsed_ns(op_start));
         if !matches!(release_outcome, ClaimOutcome::Released(_)) {
             return Err(format!("expected Released in cycle {cycle}, got {release_outcome:?}"));
         }
@@ -785,12 +924,14 @@ fn bench_claims(
             cfg.existing_claims
         ));
     }
-    if ops_per_sec < thresholds.min_claim_ops_per_sec {
+    let claim_floor = thresholds.active_min_claim_ops_per_sec();
+    if ops_per_sec < claim_floor {
         return Err(format!(
-            "claim ops_per_sec ({ops_per_sec}) below minimum threshold ({})",
-            thresholds.min_claim_ops_per_sec
+            "claim ops_per_sec ({ops_per_sec}) below {} minimum threshold ({claim_floor})",
+            build_profile()
         ));
     }
+    op_latencies_ns.sort_unstable();
 
     Ok(ClaimsBenchReport {
         existing_claims: cfg.existing_claims,
@@ -798,6 +939,8 @@ fn bench_claims(
         total_ops,
         elapsed_us,
         ops_per_sec,
+        p50_us: percentile_us(&op_latencies_ns, 50, 100),
+        p99_us: percentile_us(&op_latencies_ns, 99, 100),
         sqlite_journal_mode: journal_mode,
         row_delta_writes_per_touch,
         row_delta_ratio_vs_full_rewrite,
@@ -1146,6 +1289,38 @@ fn deterministic_payload(seed: u32, idx: usize, len: usize) -> Vec<u8> {
     out
 }
 
+fn build_log_payloads(
+    seed: u32,
+    active: &ActiveBenchRun,
+    chunk_count: usize,
+    chunk_bytes: usize,
+) -> Result<(Vec<Vec<u8>>, Vec<u8>), String> {
+    let mut payloads = Vec::with_capacity(chunk_count);
+    let mut first_chunk_raw = Vec::new();
+    let mut cursor = 0_u64;
+    for i in 0..chunk_count {
+        let raw = deterministic_payload(seed, i, chunk_bytes);
+        if i == 0 {
+            first_chunk_raw = raw.clone();
+        }
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "attempt_id": active.attempt_id,
+            "execution": active.execution,
+            "source_revision": active.source_revision,
+            "node_id": "job",
+            "stream": "stdout",
+            "cursor": cursor,
+            "body_base64": base64::engine::general_purpose::STANDARD.encode(&raw),
+            "blake3": blake3::hash(&raw).to_hex().to_string(),
+            "truncated": false,
+        }))
+        .map_err(|err| format!("log payload encode {i} failed: {err}"))?;
+        payloads.push(payload);
+        cursor = cursor.saturating_add(u64::try_from(chunk_bytes).unwrap_or(0));
+    }
+    Ok((payloads, first_chunk_raw))
+}
+
 fn bench_log_ingest(
     seed: u32,
     cfg: &LogIngestWorkload,
@@ -1165,34 +1340,16 @@ fn bench_log_ingest(
 
     // Pre-build deterministic upload payloads outside the timed region so we benchmark
     // real Engine ingestion, retained file publication, and batched SQLite run_logs commits.
-    let mut payloads = Vec::with_capacity(cfg.chunk_count);
-    let mut first_chunk_raw = Vec::new();
-    let mut cursor = 0_u64;
-    for i in 0..cfg.chunk_count {
-        let raw = deterministic_payload(seed, i, cfg.chunk_bytes);
-        if i == 0 {
-            first_chunk_raw = raw.clone();
-        }
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "attempt_id": active.attempt_id,
-            "execution": active.execution,
-            "source_revision": active.source_revision,
-            "node_id": "job",
-            "stream": "stdout",
-            "cursor": cursor,
-            "body_base64": base64::engine::general_purpose::STANDARD.encode(&raw),
-            "blake3": blake3::hash(&raw).to_hex().to_string(),
-            "truncated": false,
-        }))
-        .map_err(|err| format!("log payload encode {i} failed: {err}"))?;
-        payloads.push(payload);
-        cursor = cursor.saturating_add(u64::try_from(cfg.chunk_bytes).unwrap_or(0));
-    }
+    let (payloads, first_chunk_raw) =
+        build_log_payloads(seed, &active, cfg.chunk_count, cfg.chunk_bytes)?;
 
     let target = format!("/api/runs/{}/logs", active.run_id);
+    let mut chunk_latencies_ns = Vec::with_capacity(payloads.len());
     let start = Instant::now();
     for (idx, payload) in payloads.iter().enumerate() {
+        let chunk_start = Instant::now();
         let resp = engine.api("POST", &target, payload, Role::Worker)?;
+        chunk_latencies_ns.push(u64::try_from(chunk_start.elapsed().as_nanos()).unwrap_or(u64::MAX));
         if resp.status != 201 {
             return Err(format!(
                 "upload_log chunk {idx} failed with {}: {}",
@@ -1265,12 +1422,14 @@ fn bench_log_ingest(
     let elapsed_secs = (elapsed_us as f64) / 1_000_000.0;
     let chunks_per_sec = round3((cfg.chunk_count as f64) / elapsed_secs);
     let mib_per_sec = round3(((total_bytes as f64) / (1024.0 * 1024.0)) / elapsed_secs);
-    if chunks_per_sec < thresholds.min_log_chunks_per_sec {
+    let floor = thresholds.active_min_log_chunks_per_sec();
+    if chunks_per_sec < floor {
         return Err(format!(
-            "log_ingest chunks_per_sec ({chunks_per_sec}) below threshold ({})",
-            thresholds.min_log_chunks_per_sec
+            "log_ingest chunks_per_sec ({chunks_per_sec}) below {} threshold ({floor})",
+            build_profile()
         ));
     }
+    chunk_latencies_ns.sort_unstable();
 
     Ok(LogIngestBenchReport {
         chunks_ingested: cfg.chunk_count,
@@ -1284,8 +1443,165 @@ fn bench_log_ingest(
         elapsed_us,
         chunks_per_sec,
         mib_per_sec,
+        p50_us: percentile_us(&chunk_latencies_ns, 50, 100),
+        p99_us: percentile_us(&chunk_latencies_ns, 99, 100),
         reopen_readback_ok,
         retained_blobs_verified: true,
+    })
+}
+
+/// Cached MVCC snapshot reads: repeated `GET /api/live` and `GET /api/runs`
+/// against a populated engine are served from version-keyed immutable
+/// snapshots, and a committed write invalidates them exactly once.
+fn bench_snapshot_reads(
+    seed: u32,
+    cfg: &SnapshotReadsWorkload,
+    thresholds: &BenchThresholds,
+) -> Result<SnapshotReadsBenchReport, String> {
+    let dir = TempDir::new().map_err(|err| format!("snapshot reads tempdir failed: {err}"))?;
+    let chunk_bytes = 256_usize;
+    let total_bytes = cfg.seed_chunks.saturating_mul(chunk_bytes);
+    let (profile, git_revision) = init_bench_engine_fixture(
+        dir.path(),
+        cfg.seed_chunks.saturating_add(32),
+        chunk_bytes.max(4096),
+        total_bytes.saturating_add(65_536),
+    )?;
+    let shared = Arc::new(Mutex::new(BenchPortState::default()));
+    let mut engine = open_bench_engine(&profile, Arc::clone(&shared))?;
+    let active = start_bench_run(&mut engine, &git_revision, "bench-snapshot-run")?;
+    let (payloads, _first_raw) = build_log_payloads(seed, &active, cfg.seed_chunks, chunk_bytes)?;
+    let target = format!("/api/runs/{}/logs", active.run_id);
+    for (idx, payload) in payloads.iter().enumerate() {
+        let resp = engine.api("POST", &target, payload, Role::Worker)?;
+        if resp.status != 201 {
+            return Err(format!("snapshot seed chunk {idx} failed with {}", resp.status));
+        }
+    }
+    engine.flush_pending_log_chunks()?;
+
+    let live_version = |engine: &mut Engine| -> Result<(u64, usize), String> {
+        let resp = engine.api("GET", "/api/live?after=0", &[], Role::Viewer)?;
+        if resp.status != 200 {
+            return Err(format!("live snapshot read failed with {}", resp.status));
+        }
+        let text = String::from_utf8_lossy(&resp.body);
+        let data = text
+            .strip_prefix("event: snapshot\ndata: ")
+            .and_then(|rest| rest.strip_suffix("\n\n"))
+            .ok_or_else(|| String::from("live snapshot frame malformed"))?;
+        let value: serde_json::Value = serde_json::from_str(data)
+            .map_err(|err| format!("live snapshot decode failed: {err}"))?;
+        let version = value
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| String::from("live snapshot missing version"))?;
+        let runs = value
+            .get("runs")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        Ok((version, runs))
+    };
+
+    // Warm the snapshot caches, then prove a committed write invalidates them.
+    let (version_before, runs_before) = live_version(&mut engine)?;
+    let list = engine.api("GET", "/api/runs", &[], Role::Viewer)?;
+    if list.status != 200 {
+        return Err(format!("run list read failed with {}", list.status));
+    }
+    let enroll_body = serde_json::to_vec(&serde_json::json!({
+        "project_id": BENCH_PROJECT_ID,
+        "request_id": "bench-snapshot-invalidate",
+    }))
+    .map_err(|err| format!("invalidate encode failed: {err}"))?;
+    let enroll = engine.api("POST", "/api/projects", &enroll_body, Role::Operator)?;
+    if enroll.status != 200 {
+        return Err(format!("invalidating write failed with {}", enroll.status));
+    }
+    let (version_after, runs_after) = live_version(&mut engine)?;
+    let invalidation_ok = version_after > version_before && runs_after == runs_before;
+    if !invalidation_ok {
+        return Err(format!(
+            "snapshot invalidation failed: version {version_before} -> {version_after}, runs {runs_before} -> {runs_after}"
+        ));
+    }
+
+    // Uncached baseline: each distinct list query is a miss that pays the full rebuild.
+    let mut cold_ns = Vec::with_capacity(16);
+    for limit in 1..=8_usize {
+        for order in ["asc", "desc"] {
+            let target = format!("/api/runs?limit={limit}&order={order}");
+            let cold_start = Instant::now();
+            let resp = engine.api("GET", &target, &[], Role::Viewer)?;
+            cold_ns.push(elapsed_ns(cold_start));
+            if resp.status != 200 {
+                return Err(format!("cold list read {target} failed with {}", resp.status));
+            }
+        }
+    }
+    cold_ns.sort_unstable();
+
+    let stats_before = engine.read_cache_stats();
+    let mut latencies_ns = Vec::with_capacity(cfg.read_iterations);
+    let start = Instant::now();
+    for iteration in 0..cfg.read_iterations {
+        let target = if iteration % 2 == 0 {
+            "/api/live?after=0"
+        } else {
+            "/api/runs"
+        };
+        let read_start = Instant::now();
+        let resp = engine.api("GET", target, &[], Role::Viewer)?;
+        let ns = u64::try_from(read_start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if resp.status != 200 || resp.body.is_empty() {
+            return Err(format!("snapshot read {iteration} failed with {}", resp.status));
+        }
+        latencies_ns.push(ns);
+    }
+    let elapsed_us = elapsed_us_nonzero(start.elapsed());
+    let stats_after = engine.read_cache_stats();
+    let cache_hits = stats_after.hits.saturating_sub(stats_before.hits);
+    let cache_misses = stats_after.misses.saturating_sub(stats_before.misses);
+    let lookups = cache_hits.saturating_add(cache_misses);
+    let cache_hit_ratio = if lookups == 0 {
+        0.0
+    } else {
+        round3((cache_hits as f64) / (lookups as f64))
+    };
+    // `/api/runs` is cached from its pre-invalidation fill only after one fresh miss, so
+    // at most the two distinct read keys miss once after the invalidating write.
+    if cache_misses > 2 {
+        return Err(format!(
+            "snapshot reads rebuilt state {cache_misses} times for an unchanged version"
+        ));
+    }
+    let read_ops_per_sec = round3((cfg.read_iterations as f64) / ((elapsed_us as f64) / 1_000_000.0));
+    let floor = thresholds.active_min_snapshot_reads_per_sec();
+    if read_ops_per_sec < floor {
+        return Err(format!(
+            "snapshot read_ops_per_sec ({read_ops_per_sec}) below {} threshold ({floor})",
+            build_profile()
+        ));
+    }
+    latencies_ns.sort_unstable();
+
+    let hot_p50_us = percentile_us(&latencies_ns, 50, 100);
+    let cold_p50_us = percentile_us(&cold_ns, 50, 100);
+    let cached_speedup_vs_cold = round3(cold_p50_us / hot_p50_us.max(0.001));
+
+    Ok(SnapshotReadsBenchReport {
+        seed_chunks: cfg.seed_chunks,
+        read_iterations: cfg.read_iterations,
+        elapsed_us,
+        read_ops_per_sec,
+        p50_us: hot_p50_us,
+        p99_us: percentile_us(&latencies_ns, 99, 100),
+        cold_read_p50_us: cold_p50_us,
+        cached_speedup_vs_cold,
+        cache_hits,
+        cache_misses,
+        cache_hit_ratio,
+        invalidation_ok,
     })
 }
 
@@ -1604,10 +1920,11 @@ fn bench_affected_slice(
             "affected-slice / step-plan digests diverged across identical iterations",
         ));
     }
-    if plans_per_sec < thresholds.min_affected_slice_plans_per_sec {
+    let plan_floor = thresholds.active_min_affected_slice_plans_per_sec();
+    if plans_per_sec < plan_floor {
         return Err(format!(
-            "affected_slice plans_per_sec ({plans_per_sec}) below threshold ({})",
-            thresholds.min_affected_slice_plans_per_sec
+            "affected_slice plans_per_sec ({plans_per_sec}) below {} threshold ({plan_floor})",
+            build_profile()
         ));
     }
 
@@ -1838,6 +2155,11 @@ fn run_benchmarks(cohort: &BenchCohort) -> Result<BenchmarkReport, String> {
     let workload_digest = cohort.workload_digest()?;
     let claims = bench_claims(&cohort.workloads.claims, &cohort.thresholds)?;
     let log_ingest = bench_log_ingest(cohort.seed, &cohort.workloads.log_ingest, &cohort.thresholds)?;
+    let snapshot_reads = bench_snapshot_reads(
+        cohort.seed,
+        &cohort.workloads.snapshot_reads,
+        &cohort.thresholds,
+    )?;
     let sse_fanout = bench_sse_fanout(cohort.seed, &cohort.workloads.sse_fanout)?;
     let affected_slice =
         bench_affected_slice(&cohort.workloads.affected_slice, &cohort.thresholds)?;
@@ -1849,8 +2171,10 @@ fn run_benchmarks(cohort: &BenchCohort) -> Result<BenchmarkReport, String> {
         seed: cohort.seed,
         workload_digest,
         report_digest: String::new(),
+        build_profile: String::from(build_profile()),
         claims,
         log_ingest,
+        snapshot_reads,
         sse_fanout,
         affected_slice,
         storage_negative_checks,
@@ -1955,12 +2279,21 @@ fn run_cli() -> Result<(), String> {
         println!("{encoded}");
     } else {
         println!(
-            "CONTROL_PLANE_BENCH=PASS claims={:.1} ops/s (row_delta={:.1} writes/touch, ratio={:.4}) logs={:.1} chunks/s ({:.2} MiB/s) affected_slice={:.1} plans/s report_digest={}",
+            "CONTROL_PLANE_BENCH=PASS profile={} claims={:.1} ops/s (p50={:.0}us p99={:.0}us, row_delta={:.1} writes/touch, ratio={:.4}) logs={:.1} chunks/s ({:.2} MiB/s, p50={:.0}us p99={:.0}us) snapshot_reads={:.1} reads/s (p50={:.1}us p99={:.1}us, hit_ratio={:.4}) affected_slice={:.1} plans/s report_digest={}",
+            report.build_profile,
             report.claims.ops_per_sec,
+            report.claims.p50_us,
+            report.claims.p99_us,
             report.claims.row_delta_writes_per_touch,
             report.claims.row_delta_ratio_vs_full_rewrite,
             report.log_ingest.chunks_per_sec,
             report.log_ingest.mib_per_sec,
+            report.log_ingest.p50_us,
+            report.log_ingest.p99_us,
+            report.snapshot_reads.read_ops_per_sec,
+            report.snapshot_reads.p50_us,
+            report.snapshot_reads.p99_us,
+            report.snapshot_reads.cache_hit_ratio,
             report.affected_slice.plans_per_sec,
             report.report_digest,
         );
@@ -2008,12 +2341,21 @@ mod tests {
                     changed_paths_per_iteration: 2,
                     iterations: 16,
                 },
+                snapshot_reads: SnapshotReadsWorkload {
+                    seed_chunks: 8,
+                    read_iterations: 64,
+                },
             },
             thresholds: BenchThresholds {
                 min_claim_ops_per_sec: 1.0,
                 max_claim_row_delta_writes_per_touch: 4,
                 min_log_chunks_per_sec: 1.0,
+                min_snapshot_reads_per_sec: 1.0,
                 min_affected_slice_plans_per_sec: 1.0,
+                release_min_claim_ops_per_sec: 1.0,
+                release_min_log_chunks_per_sec: 1.0,
+                release_min_snapshot_reads_per_sec: 1.0,
+                release_min_affected_slice_plans_per_sec: 1.0,
             },
         }
     }
@@ -2044,6 +2386,12 @@ mod tests {
         assert_eq!(report_a.claims.legacy_blob_rows_written, 0);
         assert_eq!(report_a.log_ingest.persisted_run_log_rows, 64);
         assert!(report_a.log_ingest.chunks_per_sec > 0.0);
+        assert_eq!(report_a.build_profile, build_profile());
+        assert!(report_a.snapshot_reads.invalidation_ok);
+        assert!(report_a.snapshot_reads.cache_hit_ratio >= MIN_SNAPSHOT_HIT_RATIO);
+        assert!(report_a.snapshot_reads.cached_speedup_vs_cold >= MIN_CACHED_SPEEDUP_VS_COLD);
+        assert!(report_a.claims.p99_us >= report_a.claims.p50_us);
+        assert!(report_a.log_ingest.p99_us >= report_a.log_ingest.p50_us);
         assert_eq!(report_a.sse_fanout.tiers.len(), 2);
         assert!(report_a.storage_negative_checks.legacy_migration_backfill_ok);
         assert!(report_a.storage_negative_checks.corrupt_claim_parity_detected);

@@ -115,6 +115,50 @@ pub(crate) fn publish_retained(
     Ok(())
 }
 
+/// Publish one immutable owned blob exactly like [`publish_retained`] but defer
+/// durability: the blob is visible and complete for readers immediately, and
+/// the caller owns issuing [`sync_retained_directory`] before any database row
+/// that references the blob is committed (group commit).
+pub(crate) fn publish_retained_unsynced(
+    directory: &std::path::Path,
+    id: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if !hex_identity(id) {
+        return Err("retained identity invalid".into());
+    }
+    private_directory(directory)?;
+    let temporary = directory.join(format!("{id}.tmp"));
+    let path = directory.join(id);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temporary)
+        .map_err(|_| "retained publication reserved or unavailable")?;
+    let result = (|| -> Result<(), std::io::Error> {
+        file.write_all(bytes)?;
+        // Linking is atomic and, unlike rename, cannot replace an admitted blob.
+        std::fs::hard_link(&temporary, &path)?;
+        std::fs::remove_file(&temporary)
+    })();
+    if result.is_err() {
+        if let Err(cleanup_err) = std::fs::remove_file(&temporary) {
+            eprintln!("kiln retained temp cleanup failed: {cleanup_err}");
+        }
+        return Err("retained publication failed; restart requires recovery".into());
+    }
+    Ok(())
+}
+
+/// Make every blob and directory entry published into `directory`'s filesystem
+/// durable with a single `syncfs(2)` instead of two `fsync(2)` calls per blob.
+pub(crate) fn sync_retained_directory(directory: &std::path::Path) -> Result<(), String> {
+    let handle = std::fs::File::open(directory).map_err(|_| "retained directory unavailable")?;
+    nix::unistd::syncfs(&handle).map_err(|_| "retained directory sync failed".to_owned())
+}
+
 /// Verify retained blob existence, ownership, permissions, link count, and exact
 /// byte length without reading or BLAKE3-hashing the retained contents.
 pub(crate) fn verify_retained_metadata(
