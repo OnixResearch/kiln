@@ -209,5 +209,5 @@ impl RevisionSessionTraces {
 }
 
 #[cfg(test)]
-#[path = "change_review_session_traces_tests.rs"]
+#[path = "session_traces_tests.rs"]
 mod tests;

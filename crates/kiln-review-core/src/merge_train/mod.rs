@@ -1,0 +1,81 @@
+//! Pure `#![no_std]` + `alloc` Merge Train domain state machine.
+//!
+//! Owns provider-neutral `dev`-only merge train semantics: admission policy,
+//! deterministic FIFO queueing, authenticated operator controls, target-drift
+//! invalidation, deterministic mechanical-vs-logic conflict triage, speculative
+//! batching, and binary-split culprit bisection (including interacting-pair
+//! detection).
+//!
+//! Imperative shells own forge API calls, `jj` workspace operations, regenerator
+//! command execution, clocks, and durable storage. Core never performs I/O,
+//! never reads wall clocks, and never stores or executes shell commands.
+
+mod batch_id;
+mod batching;
+mod bisect;
+mod commands;
+mod conflict;
+mod error;
+mod events;
+mod policy;
+mod state;
+mod types;
+mod validation;
+
+#[cfg(test)]
+mod tests;
+
+pub use batch_id::{BatchId, compute_batch_id};
+pub use conflict::{
+    AllowlistRule, ConflictLocation, ConflictTriage, MechanicalAllowlist, PathMatchRule,
+    classify_conflicts,
+};
+pub use error::MergeTrainError;
+pub use events::{MergeTrainEvent, MergeTrainEventKind, MergeTrainMetrics};
+pub use policy::{BatchGroupingMode, MergeTrainPolicy, MergeTrainPolicySummary};
+pub use state::{
+    MergeTrainState, MergeTrainStatus, NextBatchPreview, QueuedEntryView, SkippedPrPreview,
+};
+pub use types::{
+    BatchCiResult, BisectPhase, BisectState, CommandOutcome, EjectionReason, MergeTrainBatch,
+    MergeTrainCommand, MergeTrainEffect, MergeTrainEntry,
+};
+
+/// Schema version for serialized [`MergeTrainState`].
+pub const MERGE_TRAIN_STATE_VERSION: u16 = 1;
+/// Hard ceiling on total active entries allowed in one merge train.
+pub const MAX_TRAIN_ENTRIES: usize = 128;
+/// Default maximum number of PRs combined into one speculative CI batch.
+pub const MAX_BATCH_SIZE: usize = 5;
+/// Absolute upper bound on [`MergeTrainPolicy::max_batch_size`].
+pub const MAX_BATCH_SIZE_CEILING: usize = 32;
+/// Default wait window before flushing a partial batch (30 minutes).
+pub const DEFAULT_BATCH_WAIT_MS: u64 = 30 * 60 * 1_000;
+/// Default freshness window for a PR's last green CI run (8 hours).
+pub const DEFAULT_GREEN_WINDOW_MS: u64 = 8 * 60 * 60 * 1_000;
+/// Maximum number of rules permitted in a [`MechanicalAllowlist`].
+pub const MAX_ALLOWLIST_RULES: usize = 128;
+/// Maximum number of conflict locations accepted by [`classify_conflicts`].
+pub const MAX_CONFLICT_LOCATIONS: usize = 1_024;
+/// Maximum UTF-8 byte length for human-authored reasons.
+pub const MAX_REASON_BYTES: usize = 512;
+/// Maximum UTF-8 byte length for identifiers (actors, branches, SHAs, repos, regenerators).
+pub const MAX_IDENT_BYTES: usize = 256;
+/// Maximum UTF-8 byte length for repository-relative paths in allowlists or conflicts.
+pub const MAX_PATH_BYTES: usize = 1_024;
+/// Default maximum mechanical conflict regeneration attempts per batch before kickback.
+pub const DEFAULT_MAX_CONFLICT_ITERATIONS: u32 = 3;
+/// Default target branch for the `dev`-only merge train.
+pub const DEFAULT_TARGET_BRANCH: &str = "dev";
+/// Protected primary branch names refused whenever `forbid_main_target` is enabled.
+pub const FORBIDDEN_MAIN_BRANCHES: [&str; 2] = ["main", "master"];
+/// Maximum number of repository-relative touched paths tracked per queued PR entry.
+pub const MAX_TOUCHED_PATHS_PER_ENTRY: usize = 512;
+/// Default maximum number of times a queued PR may be skipped by conflict-aware grouping.
+pub const DEFAULT_MAX_FIFO_SKIPS: u32 = 3;
+/// Absolute upper bound on [`MergeTrainPolicy::max_fifo_skips`].
+pub const MAX_FIFO_SKIPS_CEILING: u32 = 32;
+/// Schema version for provider-neutral [`MergeTrainEvent`] payloads.
+pub const MERGE_TRAIN_EVENT_SCHEMA_VERSION: u16 = 1;
+/// Maximum number of recent [`MergeTrainEvent`] entries retained in [`MergeTrainState`].
+pub const MAX_RECENT_MERGE_TRAIN_EVENTS: usize = 64;
