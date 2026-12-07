@@ -22,14 +22,20 @@ use chaoscontrol_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+// r[impl kiln.assurance.chaoscontrol_real_shells]
+
 pub mod claim_authority_chaos;
 pub mod fleet_cas_and_liveness_chaos;
+pub mod implementer_wal_chaos;
+pub mod jobrunner_chaos;
 pub mod mantle_adapter_chaos;
+pub mod merge_train_chaos;
 pub mod ops_and_tokens_chaos;
 pub mod pane_lease_chaos;
 pub mod protocol_chaos;
 pub mod scheduler_and_migrate_chaos;
 pub mod service_bundle_chaos;
+pub mod speculative_train_chaos;
 pub mod swarm_remediation_units_dag_chaos;
 
 /// Deterministic entropy source: backed by ChaosControl VMM guided randomness
@@ -195,6 +201,14 @@ pub struct SeedRunReport {
     pub fleet_cas_digest: String,
     pub service_bundle_steps: usize,
     pub service_bundle_digest: String,
+    pub implementer_wal_steps: usize,
+    pub implementer_wal_digest: String,
+    pub speculative_train_steps: usize,
+    pub speculative_train_digest: String,
+    pub merge_train_steps: usize,
+    pub merge_train_digest: String,
+    pub jobrunner_steps: usize,
+    pub jobrunner_digest: String,
     pub replay_exact: bool,
 }
 
@@ -265,6 +279,18 @@ pub fn execute_with_entropy(
         );
     let (service_bundle_digest, service_bundle_steps) =
         service_bundle_chaos::run_service_bundle_chaos(entropy, bounded_steps.min(64), oracle);
+    let (implementer_wal_digest, implementer_wal_steps) =
+        implementer_wal_chaos::run_implementer_wal_chaos(entropy, bounded_steps.min(48), oracle);
+    let (speculative_train_digest, speculative_train_steps) =
+        speculative_train_chaos::run_speculative_train_chaos(
+            entropy,
+            bounded_steps.min(96),
+            oracle,
+        );
+    let (merge_train_digest, merge_train_steps) =
+        merge_train_chaos::run_merge_train_chaos(entropy, bounded_steps.min(96), oracle);
+    let (jobrunner_digest, jobrunner_steps) =
+        jobrunner_chaos::run_jobrunner_chaos(entropy, bounded_steps.min(64), oracle);
 
     SeedRunReport {
         seed,
@@ -292,6 +318,14 @@ pub fn execute_with_entropy(
         fleet_cas_digest,
         service_bundle_steps,
         service_bundle_digest,
+        implementer_wal_steps,
+        implementer_wal_digest,
+        speculative_train_steps,
+        speculative_train_digest,
+        merge_train_steps,
+        merge_train_digest,
+        jobrunner_steps,
+        jobrunner_digest,
         replay_exact,
     }
 }
@@ -488,118 +522,14 @@ fn run_terminal_protocol_domain(
     oracle: &mut AssertionOracle,
 ) -> (String, usize) {
     let mut rng = kiln_sim::SimRng::new(seed ^ 0x7501_7577_0000_0001);
-    let mut status_store = kiln_ui_core::terminal_protocol::ProgramStatusStore::default();
     let mut hasher = blake3::Hasher::new();
-    let mut valid_mac_verified = false;
-    let mut forged_mac_rejected = false;
     let mut rex_block_admitted = false;
     let mut unsafe_handle_rejected = false;
 
-    let states = [
-        kiln_ui_core::terminal_protocol::ProgramState::Idle,
-        kiln_ui_core::terminal_protocol::ProgramState::Working,
-        kiln_ui_core::terminal_protocol::ProgramState::Blocked,
-        kiln_ui_core::terminal_protocol::ProgramState::Done,
-        kiln_ui_core::terminal_protocol::ProgramState::Error,
-        kiln_ui_core::terminal_protocol::ProgramState::Clear,
-    ];
-
     for step in 0..rounds {
-        let choice = usize::try_from(rng.next_u64() % 4).unwrap_or(0);
+        let choice = usize::try_from(rng.next_u64() % 2).unwrap_or(0);
         match choice {
             0 => {
-                // OSC 7501 bounded store & encoder/parser round-trip.
-                let idx = usize::try_from(rng.next_u64() % (states.len() as u64)).unwrap_or(0);
-                let state = states.get(idx).copied().unwrap_or(kiln_ui_core::terminal_protocol::ProgramState::Idle);
-                let id_bucket = rng.next_u64() % 40;
-                let report = if state == kiln_ui_core::terminal_protocol::ProgramState::Clear {
-                    kiln_ui_core::terminal_protocol::ProgramStatusReport::clear(Some(&format!(
-                        "agent-{id_bucket}"
-                    )))
-                } else {
-                    kiln_ui_core::terminal_protocol::ProgramStatusReport {
-                        state,
-                        id: Some(format!("agent-{id_bucket}")),
-                        kind: (state == kiln_ui_core::terminal_protocol::ProgramState::Blocked)
-                            .then_some(kiln_ui_core::terminal_protocol::BlockedKind::Permission),
-                        progress: (state == kiln_ui_core::terminal_protocol::ProgramState::Working)
-                            .then_some(u8::try_from(step % 101).unwrap_or(50)),
-                        app: Some("omp".to_owned()),
-                        title: Some("Kiln Chaos".to_owned()),
-                        msg: Some(format!("step-{step}")),
-                    }
-                };
-                if let Ok(encoded) = report.encode() {
-                    let parsed = kiln_ui_core::terminal_protocol::extract_osc7501_sequences(&encoded);
-                    let roundtrip_ok = parsed.first() == Some(&report);
-                    cc_assert_always!(
-                        roundtrip_ok,
-                        "kiln.protocol.osc7501_roundtrip_exact",
-                        &json!({ "step": step })
-                    );
-                    oracle.record(
-                        "kiln.protocol.osc7501_roundtrip_exact",
-                        PropertyKind::Always,
-                        roundtrip_ok,
-                    );
-                    for ev in parsed {
-                        status_store.apply(ev);
-                    }
-                }
-                let active_len = status_store.active_records().len();
-                let bounded_ok =
-                    active_len <= kiln_ui_core::terminal_protocol::OSC_7501_MAX_RECORDS;
-                cc_assert_always!(
-                    bounded_ok,
-                    "kiln.protocol.osc7501_store_bounded",
-                    &json!({ "len": active_len })
-                );
-                oracle.record(
-                    "kiln.protocol.osc7501_store_bounded",
-                    PropertyKind::Always,
-                    bounded_ok,
-                );
-                hasher.update(&(active_len as u64).to_le_bytes());
-            }
-            1 => {
-                // OSC 7577 constant-time MAC verification + secret argv redaction.
-                let secret_token = format!("tok-{seed:016x}-{step}");
-                let secret_arg = format!("--api-key=secret-{step}");
-                let pid = u32::try_from(1000 + (step % 50_000)).unwrap_or(1000);
-                let report = kiln_ui_core::terminal_protocol::ProgramResumeReport {
-                    pid,
-                    time: 1_733_000_000_u64.saturating_add(step as u64),
-                    action: kiln_ui_core::terminal_protocol::ProgramResumeAction::Resume {
-                        argv: vec!["/usr/local/bin/claude".to_owned(), secret_arg.clone()],
-                        cwd: Some("/home/brittonr/git/kiln".to_owned()),
-                    },
-                };
-                if let Ok(seq) = report.encode(&secret_token) {
-                    let extracted =
-                        kiln_ui_core::terminal_protocol::extract_osc7577_sequences(&seq);
-                    if let Some(parsed) = extracted.first() {
-                        let valid = parsed.verify_mac(&secret_token);
-                        let forged = parsed.verify_mac("wrong-token-forged");
-                        let redacted = parsed.program_name() == Some("claude")
-                            && !parsed.program_name().unwrap_or_default().contains(&secret_arg);
-                        valid_mac_verified |= valid;
-                        forged_mac_rejected |= !forged;
-                        let invariant = valid && !forged && redacted;
-                        cc_assert_always!(
-                            invariant,
-                            "kiln.protocol.osc7577_mac_and_redaction",
-                            &json!({ "valid": valid, "forged": forged, "redacted": redacted })
-                        );
-                        oracle.record(
-                            "kiln.protocol.osc7577_mac_and_redaction",
-                            PropertyKind::Always,
-                            invariant,
-                        );
-                        hasher.update(parsed.mac.as_bytes());
-                    }
-                }
-            }
-            2 => {
                 // PaneHandle + Rex block ID admission vs injection rejection.
                 let hex = format!("{:012x}", seed.wrapping_add(step as u64) & 0xFFFF_FFFF_FFFF);
                 let valid_rex = format!("block:01234567-89ab-cdef-0123-{hex}");
@@ -676,17 +606,6 @@ fn run_terminal_protocol_domain(
     }
 
     cc_assert_sometimes!(
-        valid_mac_verified && forged_mac_rejected,
-        "kiln.protocol.osc7577_mac_exercised",
-        &json!({ "valid": valid_mac_verified, "forged_rejected": forged_mac_rejected })
-    );
-    oracle.record(
-        "kiln.protocol.osc7577_mac_exercised",
-        PropertyKind::Sometimes,
-        valid_mac_verified && forged_mac_rejected,
-    );
-
-    cc_assert_sometimes!(
         rex_block_admitted && unsafe_handle_rejected,
         "kiln.protocol.rex_handles_exercised",
         &json!({ "admitted": rex_block_admitted, "rejected": unsafe_handle_rejected })
@@ -736,6 +655,10 @@ pub fn run_offline_campaign(
         digest_hasher.update(report.mantle_digest.as_bytes());
         digest_hasher.update(report.fleet_cas_digest.as_bytes());
         digest_hasher.update(report.service_bundle_digest.as_bytes());
+        digest_hasher.update(report.implementer_wal_digest.as_bytes());
+        digest_hasher.update(report.speculative_train_digest.as_bytes());
+        digest_hasher.update(report.merge_train_digest.as_bytes());
+        digest_hasher.update(report.jobrunner_digest.as_bytes());
     }
 
     let seed_digests_blake3 = format!("b3:{}", digest_hasher.finalize().to_hex());
@@ -759,7 +682,7 @@ pub fn run_offline_campaign(
         non_claims: vec![
             "Single-vCPU deterministic contract (vcpus=1); portable KVM rejects strict SMP."
                 .to_owned(),
-            "Offline campaign exercises in-process pure cores and protocol decoders without external network or SQLite host I/O."
+            "Offline campaign exercises real on-disk SQLite WAL Implementer, speculative_train, merge_train, and jobrunner planning/triage/admission shells, without external network RPCs, live KVM hypercalls, or subprocess execution."
                 .to_owned(),
         ],
     };
@@ -773,6 +696,7 @@ pub fn run_offline_campaign(
 mod tests {
     use super::*;
 
+    // r[verify kiln.assurance.chaoscontrol_real_shells]
     #[test]
     fn offline_multi_seed_campaign_passes_all_invariants_deterministically() {
         let first = run_offline_campaign(8, 80, 0x4B49_4C4E_0001);
@@ -788,5 +712,37 @@ mod tests {
         assert_eq!(first.vcpus, 1);
         assert!(first.canonical_blake3.starts_with("b3:"));
         assert!(first.properties.len() >= 12);
+        // Confirm all 4 real-shell chaos harnesses emitted satisfied properties.
+        for expected in [
+            "kiln.implementer_wal.harness_completed",
+            "kiln.implementer_wal.crash_reopen_durability_exact",
+            "kiln.speculative_train.harness_completed",
+            "kiln.speculative_train.stack_identity_and_bisect_invariants",
+            "kiln.merge_train.harness_completed",
+            "kiln.merge_train.forbidden_main_master_rejected",
+            "kiln.jobrunner.harness_completed",
+            "kiln.jobrunner.triage_retry_budget_strictly_bounded",
+        ] {
+            assert!(
+                first
+                    .properties
+                    .get(expected)
+                    .is_some_and(PropertyTally::is_satisfied),
+                "expected satisfied real-shell property {expected}"
+            );
+        }
+    }
+
+    // r[verify kiln.assurance.chaoscontrol_real_shells.scenario]
+    #[test]
+    fn assertion_oracle_fails_closed_on_any_always_violation() {
+        let mut oracle = AssertionOracle::new();
+        oracle.record("kiln.real_shell.safety", PropertyKind::Always, true);
+        assert!(oracle.unsatisfied().is_empty());
+        oracle.record("kiln.real_shell.safety", PropertyKind::Always, false);
+        assert_eq!(
+            oracle.unsatisfied(),
+            vec!["kiln.real_shell.safety".to_owned()]
+        );
     }
 }

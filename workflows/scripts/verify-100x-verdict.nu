@@ -70,7 +70,7 @@ def main [] {
             let reason = if not $bound {
                 "receipt run_id/candidate_commit/arm binding mismatch"
             } else if not $passed {
-                $"arm exited non-zero \(exit_code=($rec.exit_code? | default -1)\)"
+                $"arm exited non-zero \(exit_code=($rec.exit_code? | default (-1))\)"
             } else {
                 "ok"
             }

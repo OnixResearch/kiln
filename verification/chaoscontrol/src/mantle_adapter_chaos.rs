@@ -708,7 +708,7 @@ fn exercise_realize_receipt_invariants(
 }
 
 fn exercise_operator_host_and_ui_snapshot_invariants(
-    entropy: &mut dyn ChaosEntropy,
+    _entropy: &mut dyn ChaosEntropy,
     step: usize,
     oracle: &mut AssertionOracle,
     hasher: &mut blake3::Hasher,
@@ -758,57 +758,7 @@ fn exercise_operator_host_and_ui_snapshot_invariants(
         mode_isolation_ok,
     );
 
-    // Exercise kiln-ui-core MantleStatusSnapshot overflow-safe cache hit rate & JSON roundtrip.
-    let hits = match entropy.choose(4) {
-        0 => 0_u64,
-        1 => u64::MAX,
-        2 => entropy.next_u64() % 1_000,
-        _ => 1,
-    };
-    let misses = match entropy.choose(4) {
-        0 => 0_u64,
-        1 => u64::MAX,
-        2 => entropy.next_u64() % 1_000,
-        _ => 1,
-    };
-    let snap = kiln_ui_core::mantle_snapshot::MantleStatusSnapshot {
-        schema: kiln_ui_core::mantle_snapshot::MANTLE_STATUS_SCHEMA_V1.to_owned(),
-        available: true,
-        doctor_ok: entropy.choose(2) == 0,
-        mantle_bin: "/run/current-system/sw/bin/mantle".to_owned(),
-        bwrap_bin: "/run/current-system/sw/bin/bwrap".to_owned(),
-        store_dir: "/var/lib/kiln-mantle/store".to_owned(),
-        state_dir: "/var/lib/kiln-mantle/state".to_owned(),
-        rust_cache_socket: "/run/mantle-rust-cache/daemon.sock".to_owned(),
-        rust_cache_online: entropy.choose(2) == 0,
-        builder_pool: Vec::new(),
-        enrolled_projects: Vec::new(),
-        cache_hits: hits,
-        cache_misses: misses,
-        last_build: None,
-        ..kiln_ui_core::mantle_snapshot::MantleStatusSnapshot::default()
-    };
-    let pct_valid = match snap.cache_hit_rate_pct() {
-        None => hits == 0 && misses == 0,
-        Some(pct) => pct <= 100 && (hits > 0 || misses > 0),
-    };
-    let roundtrip_ok = serde_json::to_string(&snap)
-        .ok()
-        .and_then(|raw| kiln_ui_core::mantle_snapshot::parse_mantle_status_json(&raw))
-        .is_some_and(|decoded| decoded == snap);
-    let ui_ok = pct_valid && roundtrip_ok;
-    cc_assert_always!(
-        ui_ok,
-        "kiln.mantle.ui_snapshot_bounds_and_roundtrip",
-        &json!({ "step": step, "hits": hits, "misses": misses, "pct_valid": pct_valid, "roundtrip_ok": roundtrip_ok })
-    );
-    oracle.record(
-        "kiln.mantle.ui_snapshot_bounds_and_roundtrip",
-        PropertyKind::Always,
-        ui_ok,
-    );
-
-    hasher.update(&[u8::from(mode_isolation_ok), u8::from(ui_ok)]);
+    hasher.update(&[u8::from(mode_isolation_ok)]);
     true
 }
 

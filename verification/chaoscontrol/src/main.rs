@@ -24,7 +24,15 @@ fn run_kvm_pid1_guest() -> ! {
     setup_complete(&json!({
         "program": "kiln-chaos-guest",
         "vcpus": kiln_chaos_guest::REQUIRED_VCPUS,
-        "domains": ["fleet", "workflow", "terminal_protocols"],
+        "domains": [
+            "fleet",
+            "workflow",
+            "terminal_protocols",
+            "implementer_wal",
+            "speculative_train",
+            "merge_train",
+            "jobrunner"
+        ],
     }));
 
     let mut oracle = kiln_chaos_guest::AssertionOracle::new();
@@ -50,6 +58,10 @@ fn run_kvm_pid1_guest() -> ! {
                 "fleet_steps": report.fleet_steps,
                 "workflow_steps": report.workflow_steps,
                 "protocol_rounds": report.protocol_rounds,
+                "implementer_wal_steps": report.implementer_wal_steps,
+                "speculative_train_steps": report.speculative_train_steps,
+                "merge_train_steps": report.merge_train_steps,
+                "jobrunner_steps": report.jobrunner_steps,
                 "replay_exact": report.replay_exact,
             }),
         );

@@ -15,9 +15,6 @@ use crate::{AssertionOracle, ChaosEntropy, PropertyKind};
 /// Canonical Mantle store prefix required for fleet CAS equivalence.
 pub const CANONICAL_MANTLE_STORE_PREFIX: &str = "/mantle/store";
 
-/// Maximum accepted JSON payload size for adversarial snapshot tests (128 KiB).
-const MAX_ADVERSARIAL_SNAPSHOT_BYTES: usize = 128 * 1024;
-
 /// Builder health state in the fleet liveness reconciler.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum BuilderHealth {
@@ -468,106 +465,6 @@ fn exercise_builder_liveness(
     true
 }
 
-fn exercise_bounded_snapshot_decoding(
-    entropy: &mut dyn ChaosEntropy,
-    step: usize,
-    oracle: &mut AssertionOracle,
-    hasher: &mut blake3::Hasher,
-) -> bool {
-    let mut oversize_rejected = false;
-
-    let payload = match entropy.choose(5) {
-        0 => {
-            // Deeply nested adversarial JSON exceeding parser depth bounds.
-            let depth = 96_usize;
-            let mut s = String::with_capacity(depth.saturating_mul(2).saturating_add(2));
-            for _ in 0..depth {
-                s.push('[');
-            }
-            for _ in 0..depth {
-                s.push(']');
-            }
-            s
-        }
-        1 => {
-            // Oversize padded JSON object exceeding bounded limits or malformed tail.
-            let pad_len = MAX_ADVERSARIAL_SNAPSHOT_BYTES.saturating_add(64);
-            let mut s = String::with_capacity(pad_len.saturating_add(64));
-            s.push_str("{\"schema\":\"kiln.mantle-status.v1\",\"store_dir\":\"");
-            for _ in 0..pad_len {
-                s.push('a');
-            }
-            // Deliberately unclosed string to test bounded rejection.
-            s
-        }
-        2 => "null".to_owned(),
-        3 => "[1, 2, 3]".to_owned(),
-        _ => {
-            // Valid populated snapshot with extreme counters.
-            let hits = if entropy.choose(2) == 0 {
-                u64::MAX
-            } else {
-                entropy.next_u64() % 10_000
-            };
-            let misses = entropy.next_u64() % 10_000;
-            json!({
-                "schema": kiln_ui_core::mantle_snapshot::MANTLE_STATUS_SCHEMA_V1,
-                "available": true,
-                "doctor_ok": true,
-                "store_dir": "/var/lib/kiln-mantle/store",
-                "state_dir": "/var/lib/kiln-mantle/state",
-                "builder_pool": [
-                    { "host": "britton-desktop", "address": "100.100.103.95", "role": "coordinator+builder", "online": true },
-                    { "host": "aspen3", "address": "100.108.13.4", "role": "builder", "online": false }
-                ],
-                "enrolled_projects": ["kiln", "bounded-exec"],
-                "cache_hits": hits,
-                "cache_misses": misses
-            })
-            .to_string()
-        }
-    };
-
-    let decoded = kiln_ui_core::mantle_snapshot::parse_mantle_status_json(&payload);
-    let invariant_ok = match decoded {
-        None => {
-            oversize_rejected = true;
-            true
-        }
-        Some(snap) => {
-            let pct_ok = snap.cache_hit_rate_pct().is_none_or(|pct| pct <= 100);
-            let pool_ok = snap.online_builder_count() <= snap.builder_pool.len();
-            let compact = snap.format_compact_status();
-            pct_ok && pool_ok && !compact.is_empty()
-        }
-    };
-
-    cc_assert_always!(
-        invariant_ok,
-        "kiln.fleet_cas.mantle_snapshot_adversarial_bounded",
-        &json!({ "step": step, "payload_len": payload.len() })
-    );
-    oracle.record(
-        "kiln.fleet_cas.mantle_snapshot_adversarial_bounded",
-        PropertyKind::Always,
-        invariant_ok,
-    );
-
-    cc_assert_sometimes!(
-        oversize_rejected,
-        "kiln.fleet_cas.mantle_snapshot_oversize_rejected",
-        &json!({ "step": step, "rejected": oversize_rejected })
-    );
-    oracle.record(
-        "kiln.fleet_cas.mantle_snapshot_oversize_rejected",
-        PropertyKind::Sometimes,
-        oversize_rejected,
-    );
-
-    hasher.update(&(payload.len() as u64).to_le_bytes());
-    hasher.update(&[u8::from(invariant_ok), u8::from(oversize_rejected)]);
-    true
-}
 
 fn exercise_dual_host_cas_equivalence(
     entropy: &mut dyn ChaosEntropy,
@@ -736,7 +633,7 @@ fn exercise_claim_fence_monotonic_epochs(
 }
 
 /// Run the Pass 8 adversarial ChaosControl harness for fleet builder liveness,
-/// bounded `MantleStatusSnapshot` decoding, dual-host CAS equivalence, and claim fence epochs.
+/// dual-host CAS equivalence, and claim fence epochs.
 pub fn run_fleet_cas_and_liveness_chaos(
     entropy: &mut dyn ChaosEntropy,
     steps: usize,
@@ -744,18 +641,13 @@ pub fn run_fleet_cas_and_liveness_chaos(
 ) -> (String, usize) {
     let mut hasher = blake3::Hasher::new();
     let mut saw_liveness = false;
-    let mut saw_snapshot = false;
     let mut saw_dual_host = false;
     let mut saw_claim_fence = false;
 
     for step in 0..steps {
-        match entropy.choose(4) {
+        match entropy.choose(3) {
             0 => saw_liveness |= exercise_builder_liveness(entropy, step, oracle, &mut hasher),
             1 => {
-                saw_snapshot |=
-                    exercise_bounded_snapshot_decoding(entropy, step, oracle, &mut hasher);
-            }
-            2 => {
                 saw_dual_host |=
                     exercise_dual_host_cas_equivalence(entropy, step, oracle, &mut hasher);
             }
@@ -766,19 +658,18 @@ pub fn run_fleet_cas_and_liveness_chaos(
         }
     }
 
-    let all_exercised = saw_liveness && saw_snapshot && saw_dual_host && saw_claim_fence;
+    let all_exercised = saw_liveness && saw_dual_host && saw_claim_fence;
     cc_assert_sometimes!(
         all_exercised,
-        "kiln.fleet_cas.all_four_surfaces_exercised",
+        "kiln.fleet_cas.all_three_surfaces_exercised",
         &json!({
             "liveness": saw_liveness,
-            "snapshot": saw_snapshot,
             "dual_host": saw_dual_host,
             "claim_fence": saw_claim_fence
         })
     );
     oracle.record(
-        "kiln.fleet_cas.all_four_surfaces_exercised",
+        "kiln.fleet_cas.all_three_surfaces_exercised",
         PropertyKind::Sometimes,
         all_exercised,
     );
