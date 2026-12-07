@@ -1,26 +1,52 @@
 #!/usr/bin/env nu
 
 def --wrapped main [...args: string] {
+  let bin_name = "onix-worktree-gc"
+  let self_path = ($env.CURRENT_FILE | path expand)
+  let seen = (($env.KILN_TOOL_SHIM_SEEN? | default "") | split row ":" | where {|entry| not ($entry | is-empty) })
+  if ($self_path in $seen) {
+    print -e $"($bin_name): refusing recursive shim dispatch; build with cargo build -p onix-kiln-cli --bin ($bin_name)"
+    exit 127
+  }
+  let next_seen = ($seen | append $self_path | str join ":")
+
   let repo_root = if (($env.KILN_REPO_ROOT? | default "") != "") {
     $env.KILN_REPO_ROOT
   } else {
-    ($env.FILE_PWD | path dirname)
+    ($self_path | path dirname | path dirname)
   }
   let candidates = [
-    ($repo_root | path join "target" "release" "onix-worktree-gc")
-    ($repo_root | path join "target" "debug" "onix-worktree-gc")
+    ($repo_root | path join "target" "release" $bin_name)
+    ($repo_root | path join "target" "debug" $bin_name)
   ]
   for cand in $candidates {
-    if ($cand | path exists) and (($cand | path type) == "file") {
-      ^$cand ...$args
-      exit $env.LAST_EXIT_CODE
+    if ($cand | path exists) {
+      let resolved = ($cand | path expand)
+      if (($resolved | path type) == "file") and ($resolved != $self_path) and (not ($resolved in $seen)) {
+        with-env { KILN_TOOL_SHIM_SEEN: $next_seen } {
+          exec $resolved ...$args
+        }
+      }
     }
   }
-  let found = (which "onix-worktree-gc" | get -o 0.path)
-  if ($found != null) {
-    ^$found ...$args
-    exit $env.LAST_EXIT_CODE
+  let found = (
+    which -a $bin_name
+    | where type == "external"
+    | where {|row|
+        if not ($row.path | path exists) {
+          false
+        } else {
+          let resolved = ($row.path | path expand)
+          ($resolved != $self_path) and (not ($resolved in $seen))
+        }
+      }
+  )
+  if not ($found | is-empty) {
+    let target = ($found | first | get path)
+    with-env { KILN_TOOL_SHIM_SEEN: $next_seen } {
+      exec $target ...$args
+    }
   }
-  print -e "onix-worktree-gc: binary not found; build with cargo build -p onix-kiln-cli --bin onix-worktree-gc"
+  print -e $"($bin_name): binary not found; build with cargo build -p onix-kiln-cli --bin ($bin_name)"
   exit 127
 }

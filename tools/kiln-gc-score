@@ -1,20 +1,52 @@
 #!/usr/bin/env nu
 
 def --wrapped main [...args: string] {
-  let repo_root = ($env.KILN_REPO_ROOT? | default ($env.FILE_PWD | path dirname))
+  let bin_name = "kiln-gc-score"
+  let self_path = ($env.CURRENT_FILE | path expand)
+  let seen = (($env.KILN_TOOL_SHIM_SEEN? | default "") | split row ":" | where {|entry| not ($entry | is-empty) })
+  if ($self_path in $seen) {
+    print -e $"($bin_name): refusing recursive shim dispatch; build with cargo build -p onix-kiln-cli --bin ($bin_name)"
+    exit 127
+  }
+  let next_seen = ($seen | append $self_path | str join ":")
+
+  let repo_root = if (($env.KILN_REPO_ROOT? | default "") != "") {
+    $env.KILN_REPO_ROOT
+  } else {
+    ($self_path | path dirname | path dirname)
+  }
   let candidates = [
-    ($repo_root | path join "target" "release" "kiln-gc-score")
-    ($repo_root | path join "target" "debug" "kiln-gc-score")
+    ($repo_root | path join "target" "release" $bin_name)
+    ($repo_root | path join "target" "debug" $bin_name)
   ]
   for cand in $candidates {
-    if ($cand | path exists) and (($cand | path type) == "file") {
-      exec $cand ...$args
+    if ($cand | path exists) {
+      let resolved = ($cand | path expand)
+      if (($resolved | path type) == "file") and ($resolved != $self_path) and (not ($resolved in $seen)) {
+        with-env { KILN_TOOL_SHIM_SEEN: $next_seen } {
+          exec $resolved ...$args
+        }
+      }
     }
   }
-  let found = (which "kiln-gc-score" | where type == "external")
+  let found = (
+    which -a $bin_name
+    | where type == "external"
+    | where {|row|
+        if not ($row.path | path exists) {
+          false
+        } else {
+          let resolved = ($row.path | path expand)
+          ($resolved != $self_path) and (not ($resolved in $seen))
+        }
+      }
+  )
   if not ($found | is-empty) {
-    exec ($found | first | get path) ...$args
+    let target = ($found | first | get path)
+    with-env { KILN_TOOL_SHIM_SEEN: $next_seen } {
+      exec $target ...$args
+    }
   }
-  print --stderr "kiln-gc-score: binary not found; build with cargo build -p onix-kiln-cli --bin kiln-gc-score"
+  print -e $"($bin_name): binary not found; build with cargo build -p onix-kiln-cli --bin ($bin_name)"
   exit 127
 }
