@@ -474,7 +474,7 @@ mod tests {
 
         let peak = peak_concurrency.load(std::sync::atomic::Ordering::SeqCst);
         assert!(
-            peak >= 2 && peak <= super::MAX_CONCURRENT_SESSION_PROBES,
+            (2..=super::MAX_CONCURRENT_SESSION_PROBES).contains(&peak),
             "expected bounded concurrent probes in 2..={}, got {peak}",
             super::MAX_CONCURRENT_SESSION_PROBES
         );

@@ -192,7 +192,7 @@ impl crate::gateway::core::Service {
     fn collect_tick_deferrals(&self) -> std::collections::BTreeMap<String, String> {
         let mut deferrals: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
-        if let Ok(guard) = self.last_tick.lock()
+        if let Ok(guard) = self.last_tick.read()
             && let Some(tick) = guard.as_ref()
         {
             for item in &tick.deferred {

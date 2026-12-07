@@ -5,7 +5,7 @@ impl crate::gateway::core::Service {
         &self,
         controls: &crate::controls::FleetControls,
     ) -> serde_json::Value {
-        let last_tick = self.last_tick.lock().ok().and_then(|guard| guard.clone());
+        let last_tick = self.last_tick.read().ok().and_then(|guard| guard.clone());
         serde_json::json!({
             "enabled": self.config.dispatch.enabled,
             "state": if controls.dispatch_pause.paused { "paused" } else { "running" },

@@ -5,7 +5,7 @@
 
   manifest = {
     name = "kiln";
-    description = "Turnkey Kiln Factory OS control plane, egress-isolated builder, and deploy-guarded host roles";
+    description = "Turnkey Kiln Factory OS control plane, egress-isolated builder, deploy-guarded host, and Aspen CI host roles";
     categories = [
       "System"
       "Development"
@@ -61,6 +61,17 @@
               default = "http://127.0.0.1:8095";
               description = "Fleet URL used by controller deploy-guard status reporting.";
             };
+
+            unifiedControlPlane = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Run `kiln-fleet run --unified`: fleet authority, push-based watch
+                fanout and CI trigger scheduling in one supervised runtime with
+                graceful shutdown and `/v1/health` readiness, and disable the
+                standalone polling units it consolidates.
+              '';
+            };
           };
         };
 
@@ -74,6 +85,7 @@
           webPackage = settings.webPackage or null;
           enableDeployGuard = settings.enableDeployGuard or true;
           fleetServerUrl = settings.fleetServerUrl or "http://127.0.0.1:8095";
+          unifiedControlPlane = settings.unifiedControlPlane or false;
         in
         {
           nixosModule =
@@ -86,14 +98,26 @@
               ) " --console-url ${lib.escapeShellArg consoleUrl}";
             in
             {
-              imports = [ ../../modules/deploy-guard.nix ];
+              imports = [
+                ../../modules/deploy-guard.nix
+                ../../modules/unified-control-plane.nix
+              ];
 
               services.kiln.deployGuard = lib.mkIf enableDeployGuard {
                 enable = lib.mkDefault true;
                 fleetServerUrl = lib.mkDefault fleetServerUrl;
               };
 
-              systemd.services.kiln-fleet = {
+              services.kiln.unifiedControlPlane = lib.mkIf unifiedControlPlane {
+                enable = true;
+                package = resolvedFleetPkg;
+                configPath = fleetConfigPath;
+                inherit consoleUrl;
+              };
+
+              # Unified mode replaces this unit (and the standalone polling
+              # units it consolidates) with `kiln-fleet run --unified`.
+              systemd.services.kiln-fleet = lib.mkIf (!unifiedControlPlane) {
                 description = "Kiln Fleet Coordinator and Claim Authority";
                 after = [ "network-online.target" ];
                 wants = [ "network-online.target" ];
@@ -282,6 +306,67 @@
                   fleetServerUrl
                   healthChecks
                   ;
+              };
+            };
+        };
+    };
+
+    ci-host = {
+      description = "Kiln Aspen CI host (kiln-aspen-ci-host) with a restart policy that survives its request-bounded clean exits";
+
+      interface =
+        { lib, ... }:
+        {
+          options = {
+            aspenProfile = lib.mkOption {
+              type = lib.types.str;
+              description = "Absolute path to the Aspen runtime profile JSON.";
+            };
+
+            radicleProfile = lib.mkOption {
+              type = lib.types.str;
+              description = "Absolute path to the Radicle profile JSON.";
+            };
+
+            extension = lib.mkOption {
+              type = lib.types.path;
+              description = "Exact pinned kiln-aspen-extension executable.";
+            };
+
+            package = lib.mkOption {
+              type = lib.types.nullOr lib.types.package;
+              default = null;
+              description = "Optional package providing bin/kiln-aspen-host (defaults to pkgs.kiln-aspen-host).";
+            };
+
+            maxRequests = lib.mkOption {
+              type = lib.types.ints.positive;
+              default = 64;
+              description = "Requests served per process before the host exits cleanly and is restarted.";
+            };
+
+            after = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              description = "Units the host is ordered after and wants (for example the Radicle node).";
+            };
+          };
+        };
+
+      perInstance =
+        { settings, ... }:
+        {
+          nixosModule =
+            { pkgs, ... }:
+            {
+              imports = [ ../../modules/aspen-ci-host.nix ];
+
+              services.kiln.aspenCiHost = {
+                enable = true;
+                package = if (settings.package or null) != null then settings.package else pkgs.kiln-aspen-host;
+                inherit (settings) aspenProfile radicleProfile extension;
+                maxRequests = settings.maxRequests or 64;
+                after = settings.after or [ ];
               };
             };
         };

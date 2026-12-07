@@ -27,5 +27,21 @@ pub use asyncrt::{
     AsyncFleetServer, serve_async, serve_async_many_with_config, serve_async_with_config,
     spawn_async_listeners, spawn_async_runtime,
 };
+pub(crate) use asyncrt::{default_pool_config, default_watch_config};
 pub use sync::{bind, spawn};
 pub use tasks::AsyncRuntimeHandle;
+
+// Unified control-plane supervisor and CI trigger shell, public through
+// `kiln_fleet::server` so embedding programs and integration tests can drive
+// webhook, poller, force and dependent deliveries in-process.
+pub use crate::orchestrate::plane::{
+    ComponentState, ControlPlaneStatus, PlaneComponent, PlanePhase, TriggerCounter, UnifiedPlan,
+    run as run_unified,
+};
+pub use crate::orchestrate::triggers::{
+    BlockReason, CONFIG_FILE_NAME as CI_TRIGGER_CONFIG_FILE, ForceAdmission, ForceRequest,
+    GitRefObserver, ParentOutcome, ParentStatus, PollTarget, RefChange, RefObserver,
+    STATE_FILE_NAME as CI_TRIGGER_STATE_FILE, StartDecision, StateFile, TickAdmission, TickReport,
+    TriggerActor, TriggerCoordinator, TriggerError, TriggerHandle, TriggerRuntimeConfig,
+    TriggerState, run_poller, spawn_actor,
+};

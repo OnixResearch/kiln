@@ -233,11 +233,18 @@ pub struct Service {
         std::sync::Mutex<std::collections::BTreeMap<String, MachineObservation>>,
     pub(in crate::gateway) core_observations: std::sync::Mutex<HostObservations>,
     pub(in crate::gateway) controls: crate::controls::ControlStore,
-    pub(in crate::gateway) herdr: std::sync::Mutex<Option<kiln_adapter_herdr::HerdrClient>>,
-    pub(in crate::gateway) rex: std::sync::Mutex<Option<kiln_adapter_rex::RexClient>>,
-    pub(in crate::gateway) last_tick: std::sync::Mutex<Option<crate::controls::TickSummary>>,
+    pub(in crate::gateway) herdr: std::sync::RwLock<Option<kiln_adapter_herdr::HerdrClient>>,
+    pub(in crate::gateway) rex: std::sync::RwLock<Option<kiln_adapter_rex::RexClient>>,
+    pub(in crate::gateway) last_tick: std::sync::RwLock<Option<crate::controls::TickSummary>>,
+    /// Condvar for synchronous long-poll waiters; the epoch is always bumped
+    /// under this mutex together with `watch_epoch_tx`.
     pub(in crate::gateway) watch_notifier:
         std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    /// Lock-free epoch view for readers and push-based async subscribers.
+    pub(in crate::gateway) watch_epoch_tx: tokio::sync::watch::Sender<u64>,
+    /// Unified control-plane readiness; absent outside unified mode.
+    pub(in crate::gateway) control_plane:
+        std::sync::OnceLock<std::sync::Arc<crate::orchestrate::plane::ControlPlaneStatus>>,
     pub(in crate::gateway) watch_hub:
         std::sync::RwLock<kiln_http_shell::watch_hub::WatchHub<String>>,
     pub(in crate::gateway) watch_publish_rv: std::sync::Mutex<u64>,

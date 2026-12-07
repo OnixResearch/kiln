@@ -5,6 +5,7 @@ pub(in crate::service::cmd) fn parse_run(
 ) -> Result<super::super::args::RunOptions, super::super::args::Usage> {
     let mut parsed = super::super::args::Flags::new();
     let mut is_legacy_sync = false;
+    let mut is_unified = false;
     let mut is_wal_allowed = true;
     let mut iterator = arguments.iter();
     while let Some(arg) = iterator.next() {
@@ -16,6 +17,12 @@ pub(in crate::service::cmd) fn parse_run(
                     ));
                 }
                 is_legacy_sync = true;
+            }
+            "--unified" => {
+                if is_unified {
+                    return Err(super::super::args::Usage("--unified is repeated".into()));
+                }
+                is_unified = true;
             }
             "--no-wal" => {
                 if !is_wal_allowed {
@@ -38,11 +45,17 @@ pub(in crate::service::cmd) fn parse_run(
             }
         }
     }
+    if is_unified && is_legacy_sync {
+        return Err(super::super::args::Usage(
+            "--unified and --legacy-sync are mutually exclusive".into(),
+        ));
+    }
     let config = std::path::PathBuf::from(super::super::args::required(&parsed, "--config")?);
     Ok(super::super::args::RunOptions {
         config,
         console_url: parsed.get("--console-url").cloned(),
         is_legacy_sync,
+        is_unified,
         is_wal_allowed,
     })
 }

@@ -1,0 +1,478 @@
+//! The unified supervisor: one process, one Tokio runtime, one shutdown path.
+//!
+//! Compared with running the fleet authority, the watch fanout and the CI
+//! trigger poller as independent loops, the unified plane
+//! - hosts the API listeners, watch fanout observer and CI pollers as tasks of
+//!   one multi-threaded runtime sharing one blocking pool and one `WatchHub`,
+//! - reacts to the in-process watch epoch (a `tokio::sync::watch`) instead of
+//!   polling `/v1/watch` over localhost,
+//! - owns scheduled CI windows through a sleeping actor rather than a ticker,
+//! - and drains everything in dependency order on SIGTERM/SIGINT or when any
+//!   required component dies.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::status::{ComponentState, ControlPlaneStatus, PlaneComponent};
+use crate::orchestrate::triggers::{
+    CONFIG_FILE_NAME, GitRefObserver, RefObserver, STATE_FILE_NAME, StateFile, TriggerActor,
+    TriggerCoordinator, TriggerRuntimeConfig, run_poller, spawn_actor,
+};
+
+const DISPATCH_READY_CHANNEL_CAPACITY: usize = 1;
+
+/// Everything the unified supervisor needs from the composition root.
+pub struct UnifiedPlan {
+    pub service: Arc<crate::api::Service>,
+    pub addresses: Vec<std::net::SocketAddr>,
+    pub limits: kiln_http_shell::async_server::AsyncHttpLimits,
+    pub has_wal: bool,
+}
+
+impl std::fmt::Debug for UnifiedPlan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UnifiedPlan")
+            .field("addresses", &self.addresses)
+            .field("has_wal", &self.has_wal)
+            .finish_non_exhaustive()
+    }
+}
+
+struct DispatchRun {
+    thread: std::thread::JoinHandle<()>,
+    done: tokio::sync::oneshot::Receiver<()>,
+}
+
+struct TriggerSetup {
+    actor: TriggerActor,
+    config: TriggerRuntimeConfig,
+    observer: Option<Arc<dyn RefObserver>>,
+}
+
+/// Run the unified control plane until a signal arrives or a component fails.
+///
+/// # Errors
+/// Returns a diagnostic for start-up failures and for an unexpected component
+/// exit (after an orderly drain).
+pub fn run(plan: UnifiedPlan) -> Result<(), String> {
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let signal_guard = spawn_signal_listener(shutdown_tx)?;
+    let outcome = run_with_shutdown(plan, shutdown_rx);
+    signal_guard.close();
+    outcome
+}
+
+/// Run the unified control plane until `shutdown_rx` flips to `true` (or its
+/// sender is dropped) or a required component fails.
+///
+/// # Errors
+/// Same as [`run`].
+pub(crate) fn run_with_shutdown(
+    plan: UnifiedPlan,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), String> {
+    let UnifiedPlan {
+        service,
+        addresses,
+        limits,
+        has_wal,
+    } = plan;
+    let clock = service.clock;
+    let status = Arc::new(ControlPlaneStatus::new(clock()));
+    service.attach_control_plane(Arc::clone(&status));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let dispatch = spawn_dispatch(&service, &stop)?;
+    status.set_component(PlaneComponent::Dispatcher, ComponentState::Running, clock());
+
+    let triggers = match prepare_triggers(&service, &status) {
+        Ok(triggers) => triggers,
+        Err(error) => {
+            stop_dispatch(&stop, dispatch);
+            return Err(error);
+        }
+    };
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("kiln-fleet-plane")
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            stop_dispatch(&stop, dispatch);
+            return Err(format!("cannot start tokio runtime: {error}"));
+        }
+    };
+
+    let DispatchRun { thread, done } = dispatch;
+    let outcome = runtime.block_on(supervise(Supervision {
+        service: Arc::clone(&service),
+        addresses,
+        limits,
+        has_wal,
+        status: Arc::clone(&status),
+        stop: Arc::clone(&stop),
+        shutdown: shutdown_rx,
+        dispatch_done: done,
+        triggers,
+    }));
+
+    stop.store(true, Ordering::Release);
+    if thread.join().is_err() {
+        crate::log::warn("dispatch.thread_panicked", serde_json::json!({}));
+    }
+    status.set_component(PlaneComponent::Dispatcher, ComponentState::Stopped, clock());
+    status.mark_stopped();
+    crate::log::info("service.stopped", serde_json::json!({ "mode": "unified" }));
+    outcome
+}
+
+struct Supervision {
+    service: Arc<crate::api::Service>,
+    addresses: Vec<std::net::SocketAddr>,
+    limits: kiln_http_shell::async_server::AsyncHttpLimits,
+    has_wal: bool,
+    status: Arc<ControlPlaneStatus>,
+    stop: Arc<AtomicBool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    dispatch_done: tokio::sync::oneshot::Receiver<()>,
+    triggers: Option<TriggerSetup>,
+}
+
+async fn supervise(supervision: Supervision) -> Result<(), String> {
+    let Supervision {
+        service,
+        addresses,
+        limits,
+        has_wal,
+        status,
+        stop,
+        mut shutdown,
+        mut dispatch_done,
+        triggers,
+    } = supervision;
+    let clock = service.clock;
+
+    let server = match crate::service::net::serve_async_many_with_config(
+        &addresses,
+        Arc::clone(&service),
+        limits,
+        crate::service::net::default_pool_config(),
+        crate::service::net::default_watch_config(),
+    )
+    .await
+    {
+        Ok(server) => server,
+        Err(error) => {
+            status.set_component(PlaneComponent::Api, ComponentState::Failed, clock());
+            stop.store(true, Ordering::Release);
+            if let Some(setup) = triggers {
+                stop_actor(setup.actor).await;
+            }
+            return Err(error);
+        }
+    };
+    status.record_bound(
+        server
+            .local_addrs()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    );
+    status.set_component(PlaneComponent::Api, ComponentState::Running, clock());
+
+    let (task_stop_tx, task_stop_rx) = tokio::sync::watch::channel(false);
+    let fanout = tokio::spawn(watch_fanout(
+        Arc::clone(&service),
+        server.watch_hub().clone(),
+        Arc::clone(&status),
+        task_stop_rx.clone(),
+    ));
+    status.set_component(
+        PlaneComponent::WatchFanout,
+        ComponentState::Running,
+        clock(),
+    );
+
+    let mut pollers = Vec::new();
+    let mut trigger_actor = None;
+    let mut trigger_done = None;
+    match triggers {
+        Some(mut setup) => {
+            trigger_done = setup.actor.take_done();
+            let handle = setup.actor.handle();
+            if let Some(observer) = &setup.observer {
+                for target in setup.config.pollers.iter().cloned() {
+                    pollers.push(tokio::spawn(run_poller(
+                        target,
+                        Arc::clone(observer),
+                        handle.clone(),
+                        task_stop_rx.clone(),
+                        Arc::clone(&status),
+                        clock,
+                    )));
+                }
+            }
+            status.set_component(PlaneComponent::CiTriggers, ComponentState::Running, clock());
+            trigger_actor = Some(setup.actor);
+        }
+        None => {
+            status.set_component(
+                PlaneComponent::CiTriggers,
+                ComponentState::Disabled,
+                clock(),
+            );
+        }
+    }
+
+    let is_ready = status.mark_ready_if_servable(clock());
+    crate::log::info(
+        "service.started",
+        serde_json::json!({
+            "mode": "unified",
+            "machine": service.config.machine,
+            "listen": service.config.listen,
+            "bound": server.local_addrs().iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "dispatch": service.config.dispatch.enabled,
+            "transport": "async",
+            "wal": has_wal,
+            "ready": is_ready,
+            "ci_pollers": pollers.len(),
+        }),
+    );
+
+    let trigger_exit = async move {
+        match trigger_done {
+            Some(done) => {
+                if done.await.is_err() {
+                    // The actor dropped its signal while exiting.
+                }
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(trigger_exit);
+    let failure: Option<String> = tokio::select! {
+        changed = shutdown.wait_for(|requested| *requested) => {
+            if changed.is_err() {
+                // Signal listener ended; treat as an orderly stop request.
+            }
+            None
+        }
+        _ = &mut dispatch_done => {
+            status.set_component(PlaneComponent::Dispatcher, ComponentState::Failed, clock());
+            Some("the dispatch thread stopped".to_owned())
+        }
+        () = &mut trigger_exit => {
+            status.set_component(PlaneComponent::CiTriggers, ComponentState::Failed, clock());
+            Some("the CI trigger actor stopped".to_owned())
+        }
+    };
+
+    status.mark_draining();
+    crate::log::info(
+        "service.draining",
+        serde_json::json!({ "mode": "unified", "failure": failure }),
+    );
+    stop.store(true, Ordering::Release);
+    if task_stop_tx.send(true).is_err() {
+        // No task is listening any more.
+    }
+    for poller in pollers {
+        poller.abort();
+        if poller.await.is_err() {
+            // Aborted while a blocking probe was in flight.
+        }
+    }
+    if fanout.await.is_err() {
+        crate::log::warn("watch.fanout_task_failed", serde_json::json!({}));
+    }
+    status.set_component(
+        PlaneComponent::WatchFanout,
+        ComponentState::Stopped,
+        clock(),
+    );
+    if let Some(actor) = trigger_actor {
+        stop_actor(actor).await;
+        if failure.is_none() {
+            status.set_component(PlaneComponent::CiTriggers, ComponentState::Stopped, clock());
+        }
+    }
+    let shutdown_result = server.shutdown().await;
+    status.set_component(PlaneComponent::Api, ComponentState::Stopped, clock());
+    match (failure, shutdown_result) {
+        (Some(failure), _) => Err(failure),
+        (None, Err(error)) => Err(error),
+        (None, Ok(())) => Ok(()),
+    }
+}
+
+async fn stop_actor(actor: TriggerActor) {
+    match tokio::task::spawn_blocking(move || actor.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            crate::log::warn(
+                "ci_trigger.actor_stop_failed",
+                serde_json::json!({ "error": error }),
+            );
+        }
+        Err(error) => {
+            crate::log::warn(
+                "ci_trigger.actor_stop_failed",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
+    }
+}
+
+/// Push-based watch observer: wakes only when the in-process watch epoch
+/// advances (a committed mutation), never on a timer.
+async fn watch_fanout(
+    service: Arc<crate::api::Service>,
+    hub: kiln_http_shell::watch_hub::WatchHub<String>,
+    status: Arc<ControlPlaneStatus>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut epochs = service.subscribe_watch_epoch();
+    loop {
+        status.record_watch(*epochs.borrow_and_update(), hub.active_subscribers());
+        status.beat(PlaneComponent::WatchFanout, (service.clock)());
+        tokio::select! {
+            changed = epochs.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            _ = stop.changed() => break,
+        }
+    }
+}
+
+fn spawn_dispatch(
+    service: &Arc<crate::api::Service>,
+    stop: &Arc<AtomicBool>,
+) -> Result<DispatchRun, String> {
+    // The dispatcher owns a non-Send store connection, so it is built on its
+    // own thread and reports start-up through a bounded channel.
+    let (ready, started) =
+        std::sync::mpsc::sync_channel::<Result<(), String>>(DISPATCH_READY_CHANNEL_CAPACITY);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let dispatch_service = Arc::clone(service);
+    let dispatch_stop = Arc::clone(stop);
+    let thread = std::thread::Builder::new()
+        .name("kiln-fleet-dispatch".into())
+        .spawn(move || {
+            match crate::dispatch::Dispatcher::new(dispatch_service) {
+                Ok(dispatcher) => {
+                    if ready.send(Ok(())).is_err() {
+                        crate::log::warn("dispatch.startup_signal_dropped", serde_json::json!({}));
+                    }
+                    dispatcher.run_until(dispatch_stop);
+                }
+                Err(error) => {
+                    if ready.send(Err(error)).is_err() {
+                        crate::log::warn("dispatch.startup_error_dropped", serde_json::json!({}));
+                    }
+                }
+            }
+            if done_tx.send(()).is_err() {
+                // Supervisor already left its wait.
+            }
+        })
+        .map_err(|error| format!("cannot start the dispatch thread: {error}"))?;
+    started
+        .recv()
+        .map_err(|_| "the dispatch thread stopped during start-up".to_owned())??;
+    Ok(DispatchRun {
+        thread,
+        done: done_rx,
+    })
+}
+
+fn stop_dispatch(stop: &AtomicBool, dispatch: DispatchRun) {
+    stop.store(true, Ordering::Release);
+    if dispatch.thread.join().is_err() {
+        crate::log::warn("dispatch.thread_panicked", serde_json::json!({}));
+    }
+}
+
+fn prepare_triggers(
+    service: &crate::api::Service,
+    status: &Arc<ControlPlaneStatus>,
+) -> Result<Option<TriggerSetup>, String> {
+    let directory = match service.config.implementer.database.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let Some(config) = TriggerRuntimeConfig::load(&directory.join(CONFIG_FILE_NAME))? else {
+        return Ok(None);
+    };
+    let observer: Option<Arc<dyn RefObserver>> =
+        service.config.capture.as_ref().map(|capture| {
+            Arc::new(GitRefObserver::new(capture.git.clone())) as Arc<dyn RefObserver>
+        });
+    if !config.pollers.is_empty() && observer.is_none() {
+        return Err(format!(
+            "{CONFIG_FILE_NAME} declares pollers but the fleet configuration has no `capture.git`"
+        ));
+    }
+    let coordinator = TriggerCoordinator::open(
+        config.schedulers.clone(),
+        Some(StateFile::new(directory.join(STATE_FILE_NAME))),
+    )
+    .map_err(|error| error.to_string())?;
+    let actor = spawn_actor(coordinator, service.clock, Some(Arc::clone(status)))?;
+    Ok(Some(TriggerSetup {
+        actor,
+        config,
+        observer,
+    }))
+}
+
+struct SignalGuard {
+    handle: signal_hook::iterator::Handle,
+}
+
+impl SignalGuard {
+    fn close(self) {
+        self.handle.close();
+    }
+}
+
+/// SIGTERM/SIGINT request a graceful drain; a second signal forces exit.
+fn spawn_signal_listener(
+    shutdown: tokio::sync::watch::Sender<bool>,
+) -> Result<SignalGuard, String> {
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+    ])
+    .map_err(|error| format!("cannot install shutdown signal handlers: {error}"))?;
+    let handle = signals.handle();
+    std::thread::Builder::new()
+        .name("kiln-fleet-signals".into())
+        .spawn(move || {
+            let mut requested = false;
+            for signal in signals.forever() {
+                if requested {
+                    crate::log::warn(
+                        "service.forced_exit",
+                        serde_json::json!({ "signal": signal }),
+                    );
+                    std::process::exit(crate::cli::EXIT_REFUSED);
+                }
+                requested = true;
+                crate::log::info(
+                    "service.shutdown_requested",
+                    serde_json::json!({ "signal": signal }),
+                );
+                if shutdown.send(true).is_err() {
+                    // The supervisor already left; nothing to drain.
+                }
+            }
+        })
+        .map_err(|error| format!("cannot start the signal listener: {error}"))?;
+    Ok(SignalGuard { handle })
+}

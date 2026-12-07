@@ -29,10 +29,17 @@ pub(super) fn check_config(options: &super::args::CheckConfigOptions) -> i32 {
 }
 
 pub(super) fn run(options: &super::args::RunOptions) -> i32 {
+    let mode = if options.is_unified {
+        ServeMode::Unified
+    } else if options.is_legacy_sync {
+        ServeMode::LegacySync
+    } else {
+        ServeMode::Async
+    };
     match serve_with_console_url(
         &options.config,
         options.console_url.as_deref(),
-        !options.is_legacy_sync,
+        mode,
         options.is_wal_allowed,
     ) {
         Ok(()) => super::EXIT_OK,
@@ -48,7 +55,7 @@ pub(super) fn run(options: &super::args::RunOptions) -> i32 {
 /// # Errors
 /// Returns a start-up diagnostic.
 pub fn serve(path: &std::path::Path) -> Result<(), String> {
-    serve_with_console_url(path, None, true, true)
+    serve_with_console_url(path, None, ServeMode::Async, true)
 }
 
 fn load_config(
@@ -91,10 +98,21 @@ fn collect_rex_environment() -> Vec<(String, String)> {
     env
 }
 
+/// Transport/supervision composition selected by `kiln-fleet run`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ServeMode {
+    /// Async listeners plus a separately joined dispatch thread (default).
+    Async,
+    /// Synchronous accept threads plus the dispatch thread (`--legacy-sync`).
+    LegacySync,
+    /// One supervised runtime for authority, watch fanout and CI triggers (`--unified`).
+    Unified,
+}
+
 fn serve_with_console_url(
     path: &std::path::Path,
     cli_console_url: Option<&str>,
-    is_async: bool,
+    mode: ServeMode,
     is_wal_allowed: bool,
 ) -> Result<(), String> {
     let config = load_config(path, cli_console_url)?;
@@ -114,10 +132,21 @@ fn serve_with_console_url(
         service.set_rex(rex);
     }
 
-    let legacy_listeners = if is_async {
-        None
-    } else {
+    if mode == ServeMode::Unified {
+        servers::spawn_observer_thread(&service);
+        servers::spawn_sighup_reloader(std::sync::Arc::clone(&service));
+        return crate::server::run_unified(crate::server::UnifiedPlan {
+            service,
+            addresses,
+            limits: servers::default_async_limits(),
+            has_wal,
+        });
+    }
+
+    let legacy_listeners = if mode == ServeMode::LegacySync {
         Some(crate::server::bind(&addresses)?)
+    } else {
+        None
     };
 
     let dispatch = servers::spawn_dispatch_thread(&service)?;

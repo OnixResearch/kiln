@@ -11,6 +11,7 @@ pub(super) struct RunOptions {
     pub(super) config: std::path::PathBuf,
     pub(super) console_url: Option<String>,
     pub(super) is_legacy_sync: bool,
+    pub(super) is_unified: bool,
     pub(super) is_wal_allowed: bool,
 }
 

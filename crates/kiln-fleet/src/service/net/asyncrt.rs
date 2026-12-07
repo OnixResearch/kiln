@@ -98,7 +98,7 @@ impl Drop for AsyncFleetServer {
     }
 }
 
-fn default_pool_config() -> kiln_http_shell::blocking_pool::BlockingPoolConfig {
+pub(crate) fn default_pool_config() -> kiln_http_shell::blocking_pool::BlockingPoolConfig {
     kiln_http_shell::blocking_pool::BlockingPoolConfig {
         reader_permits: kiln_http_shell::blocking_pool::DEFAULT_READER_PERMITS,
         writer_permits: kiln_http_shell::blocking_pool::MAX_WRITERS,
@@ -106,7 +106,7 @@ fn default_pool_config() -> kiln_http_shell::blocking_pool::BlockingPoolConfig {
     }
 }
 
-fn default_watch_config() -> kiln_http_shell::watch_hub::WatchHubConfig {
+pub(crate) fn default_watch_config() -> kiln_http_shell::watch_hub::WatchHubConfig {
     kiln_http_shell::watch_hub::WatchHubConfig {
         max_subscribers: kiln_http_shell::watch_hub::MAX_CONCURRENT_WATCH_STREAMS,
         broadcast_capacity: kiln_http_shell::watch_hub::WATCH_BROADCAST_CAPACITY,

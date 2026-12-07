@@ -10,15 +10,20 @@ impl crate::gateway::core::Service {
         let query = c.request.query.as_deref();
         let now_ms = c.now_ms;
         match segments.first().copied() {
-            Some("health") => Ok(crate::http::Response::new(
-                200,
-                serde_json::json!({
+            Some("health") => {
+                let mut body = serde_json::json!({
                     "machine": self.config.machine,
                     "version": env!("CARGO_PKG_VERSION"),
                     "api": crate::gateway::core::API_VERSION,
                     "peer": machine,
-                }),
-            )),
+                });
+                if let (Some(plane), Some(object)) =
+                    (self.control_plane_snapshot(), body.as_object_mut())
+                {
+                    object.insert("control_plane".to_owned(), plane);
+                }
+                Ok(crate::http::Response::new(200, body))
+            }
             Some("whoami") => Ok(crate::http::Response::new(
                 200,
                 serde_json::json!(c.principal.to_whoami_dto()),

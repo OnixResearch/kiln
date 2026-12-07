@@ -278,13 +278,16 @@ impl crate::gateway::core::Service {
         let (lock, cvar) = &*self.watch_notifier;
         if let Ok(mut epoch) = lock.lock() {
             *epoch = epoch.wrapping_add(1);
+            // Bumped under the same mutex as the condvar epoch so the two
+            // views never disagree on order; async subscribers wake here.
+            self.watch_epoch_tx.send_replace(*epoch);
             cvar.notify_all();
         }
     }
 
+    /// Current watch epoch, read without taking the notifier mutex.
     pub(in crate::gateway) fn watch_epoch(&self) -> u64 {
-        let (lock, _) = &*self.watch_notifier;
-        lock.lock().map_or(0, |guard| *guard)
+        *self.watch_epoch_tx.borrow()
     }
 
     /// Wait on the in-process notifier until the epoch advances past `seen` or

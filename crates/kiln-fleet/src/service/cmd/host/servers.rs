@@ -90,7 +90,7 @@ pub(super) fn spawn_observer_thread(service: &std::sync::Arc<crate::api::Service
     }
 }
 
-fn default_async_limits() -> kiln_http_shell::async_server::AsyncHttpLimits {
+pub(super) fn default_async_limits() -> kiln_http_shell::async_server::AsyncHttpLimits {
     kiln_http_shell::async_server::AsyncHttpLimits {
         max_header_bytes: kiln_http_shell::DEFAULT_MAX_HEADER_BYTES,
         max_headers: kiln_http_shell::DEFAULT_MAX_HEADERS,

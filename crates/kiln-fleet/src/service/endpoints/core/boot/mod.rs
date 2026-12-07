@@ -68,13 +68,15 @@ impl crate::gateway::core::Service {
                 crate::gateway::core::HostObservations::empty(),
             ),
             controls,
-            herdr: std::sync::Mutex::new(None),
-            rex: std::sync::Mutex::new(None),
-            last_tick: std::sync::Mutex::new(None),
+            herdr: std::sync::RwLock::new(None),
+            rex: std::sync::RwLock::new(None),
+            last_tick: std::sync::RwLock::new(None),
             watch_notifier: std::sync::Arc::new((
                 std::sync::Mutex::new(0),
                 std::sync::Condvar::new(),
             )),
+            watch_epoch_tx: tokio::sync::watch::channel(0).0,
+            control_plane: std::sync::OnceLock::new(),
             watch_hub: std::sync::RwLock::new(kiln_http_shell::watch_hub::WatchHub::new()),
             watch_publish_rv: std::sync::Mutex::new(initial_watch_rv),
             workload_issuer: std::sync::Mutex::new(workload_issuer),
@@ -139,24 +141,24 @@ impl crate::gateway::core::Service {
         self.configure_machine_observations(client.inventory());
         self.projects
             .refresh_from_inventory(client.inventory(), &self.config.machine);
-        if let Ok(mut guard) = self.herdr.lock() {
+        if let Ok(mut guard) = self.herdr.write() {
             *guard = Some(client);
         }
     }
 
     pub(crate) fn herdr_client(&self) -> Option<kiln_adapter_herdr::HerdrClient> {
-        self.herdr.lock().ok().and_then(|guard| guard.clone())
+        self.herdr.read().ok().and_then(|guard| guard.clone())
     }
 
     /// Attach an independent live `RexClient` (by Superlogical) running side-by-side with Herdr.
     pub fn set_rex(&self, client: kiln_adapter_rex::RexClient) {
-        if let Ok(mut guard) = self.rex.lock() {
+        if let Ok(mut guard) = self.rex.write() {
             *guard = Some(client);
         }
     }
 
     pub(crate) fn rex_client(&self) -> Option<kiln_adapter_rex::RexClient> {
-        self.rex.lock().ok().and_then(|guard| guard.clone())
+        self.rex.read().ok().and_then(|guard| guard.clone())
     }
 
     #[must_use]
@@ -170,9 +172,35 @@ impl crate::gateway::core::Service {
     }
 
     pub(crate) fn record_tick_summary(&self, summary: crate::controls::TickSummary) {
-        if let Ok(mut guard) = self.last_tick.lock() {
+        if let Ok(mut guard) = self.last_tick.write() {
             *guard = Some(summary);
         }
+    }
+
+    /// Attach the unified control-plane status published through `/v1/health`.
+    /// A second attach is ignored: the first supervisor owns the status.
+    pub fn attach_control_plane(
+        &self,
+        status: std::sync::Arc<crate::orchestrate::plane::ControlPlaneStatus>,
+    ) {
+        if self.control_plane.set(status).is_err() {
+            crate::log::warn("service.control_plane_already_attached", serde_json::json!({}));
+        }
+    }
+
+    /// Structured control-plane readiness, present only in unified mode.
+    #[must_use]
+    pub fn control_plane_snapshot(&self) -> Option<serde_json::Value> {
+        self.control_plane
+            .get()
+            .map(|status| status.snapshot((self.clock)()))
+    }
+
+    /// Subscribe to the watch epoch: the receiver wakes once per committed
+    /// mutation, so async consumers never poll `/v1/watch` over localhost.
+    #[must_use]
+    pub fn subscribe_watch_epoch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watch_epoch_tx.subscribe()
     }
 
     /// Open only the holder seeds admitted for this route, merging active dynamic

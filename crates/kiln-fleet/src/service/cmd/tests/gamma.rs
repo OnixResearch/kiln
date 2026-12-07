@@ -104,6 +104,7 @@ fn parses_run_options_and_wal_precedence() {
             config: std::path::PathBuf::from("/etc/kiln/fleet.json"),
             console_url: None,
             is_legacy_sync: false,
+            is_unified: false,
             is_wal_allowed: true,
         })
     );
@@ -120,6 +121,7 @@ fn parses_run_options_and_wal_precedence() {
             config: std::path::PathBuf::from("/etc/kiln/fleet.json"),
             console_url: Some("https://kiln.example".to_owned()),
             is_legacy_sync: true,
+            is_unified: false,
             is_wal_allowed: false,
         })
     );
@@ -142,9 +144,30 @@ fn rejects_invalid_run_options() {
         ][..],
         &["--config", "/etc/kiln/fleet.json", "--no-wal", "--no-wal"],
         &["--config", "/etc/kiln/fleet.json", "--bogus"],
+        &["--config", "/etc/kiln/fleet.json", "--unified", "--unified"],
+        &["--config", "/etc/kiln/fleet.json", "--unified", "--legacy-sync"],
     ] {
         assert!(super::super::decode::options::parse_run(&super::args(bad)).is_err());
     }
+}
+
+#[test]
+fn parses_unified_run_option() {
+    assert_eq!(
+        super::super::decode::options::parse_run(&super::args(&[
+            "--config",
+            "/etc/kiln/fleet.json",
+            "--unified",
+            "--no-wal",
+        ])),
+        Ok(super::super::args::RunOptions {
+            config: std::path::PathBuf::from("/etc/kiln/fleet.json"),
+            console_url: None,
+            is_legacy_sync: false,
+            is_unified: true,
+            is_wal_allowed: false,
+        })
+    );
 }
 
 #[test]
