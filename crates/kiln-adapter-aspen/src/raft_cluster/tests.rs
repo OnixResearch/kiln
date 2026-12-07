@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, TcpListener};
+use std::io::{ErrorKind, Read};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use molten_raft_core::model::{Message, ReplicaMessageEnvelope, ReplicatedEntry};
 
-use super::wire::WireEnvelope;
+use super::wire::{PeerFrame, WireEnvelope, WireMessage, write_frame};
 use super::*;
-use crate::fleet_replication::{FleetEntityTable, FleetRowDelta};
+use crate::fleet_replication::{FleetEntityTable, FleetReplRaftIdentity, FleetRowDelta};
 
 const NODE_IDS: [&str; 3] = ["aspen-a", "aspen-b", "aspen-c"];
 const TEST_TICK: Duration = Duration::from_millis(25);
@@ -14,6 +15,9 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(20);
 const INITIAL_HEAD_RV: u64 = 100;
+const TEST_KEY: ClusterKey = ClusterKey::from_bytes([0x5a; 32]);
+const WRONG_KEY: ClusterKey = ClusterKey::from_bytes([0xa5; 32]);
+const RAW_QUIET: Duration = Duration::from_secs(2);
 
 type TestResult = Result<(), String>;
 
@@ -30,7 +34,7 @@ fn start_cluster(write_timeout: Duration) -> Result<Vec<RaftClusterNode>, String
     for (node_id, address, listener) in listeners {
         let mut peers = addresses.clone();
         peers.remove(node_id);
-        let mut config = RaftPeerConfig::new(node_id, address, peers);
+        let mut config = RaftPeerConfig::new(node_id, address, peers, TEST_KEY);
         config.initial_head_rv = INITIAL_HEAD_RV;
         config.tick = TEST_TICK;
         config.write_timeout = write_timeout;
@@ -57,7 +61,7 @@ fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> Result<T, 
 fn tcp_statuses(nodes: &[&RaftClusterNode]) -> Vec<ClusterNodeStatus> {
     nodes
         .iter()
-        .filter_map(|node| query_status_over_tcp(node.local_addr(), CLIENT_TIMEOUT).ok())
+        .filter_map(|node| query_status_over_tcp(node.local_addr(), &TEST_KEY, CLIENT_TIMEOUT).ok())
         .collect()
 }
 
@@ -115,7 +119,7 @@ fn write_via_leader(
             observed_ms,
             deltas: deltas.to_vec(),
         };
-        match submit_write_over_tcp(listen_addr(&leader)?, &request, CLIENT_TIMEOUT) {
+        match submit_write_over_tcp(listen_addr(&leader)?, &TEST_KEY, &request, CLIENT_TIMEOUT) {
             Ok(receipt) => return Ok(receipt),
             Err(
                 ClusterWriteRejection::NotLeader { .. }
@@ -296,6 +300,7 @@ fn leader_failover_fences_the_deposed_leader_and_rejoins_without_losing_rows() -
     assert!(matches!(
         submit_write_over_tcp(
             deposed.local_addr(),
+            &TEST_KEY,
             &ClusterWriteRequest {
                 fencing_token: first_fence.token,
                 observed_ms: 12,
@@ -333,7 +338,7 @@ fn leader_failover_fences_the_deposed_leader_and_rejoins_without_losing_rows() -
         deltas: vec![claim("claim-stale", "deposed-leader", 0)],
     };
     assert_eq!(
-        submit_write_over_tcp(second_addr, &stale_request, CLIENT_TIMEOUT),
+        submit_write_over_tcp(second_addr, &TEST_KEY, &stale_request, CLIENT_TIMEOUT),
         Err(ClusterWriteRejection::StaleFencingToken {
             presented: first_fence.token,
             current: second_fence.token,
@@ -344,7 +349,7 @@ fn leader_failover_fences_the_deposed_leader_and_rejoins_without_losing_rows() -
         ..stale_request.clone()
     };
     assert!(matches!(
-        submit_write_over_tcp(second_addr, &forged_request, CLIENT_TIMEOUT),
+        submit_write_over_tcp(second_addr, &TEST_KEY, &forged_request, CLIENT_TIMEOUT),
         Err(ClusterWriteRejection::UnknownFencingToken { .. })
     ));
     let follower = survivors
@@ -352,7 +357,12 @@ fn leader_failover_fences_the_deposed_leader_and_rejoins_without_losing_rows() -
         .find(|node| node.node_id() != second_leader.node_id)
         .ok_or("surviving follower missing")?;
     assert!(matches!(
-        submit_write_over_tcp(follower.local_addr(), &stale_request, CLIENT_TIMEOUT),
+        submit_write_over_tcp(
+            follower.local_addr(),
+            &TEST_KEY,
+            &stale_request,
+            CLIENT_TIMEOUT
+        ),
         Err(ClusterWriteRejection::NotLeader { .. })
     ));
 
@@ -394,7 +404,12 @@ fn leader_failover_fences_the_deposed_leader_and_rejoins_without_losing_rows() -
     // AND the rejoined node refuses its old fence as a follower, while the
     // three-node cluster keeps committing and replicating to it.
     assert!(matches!(
-        submit_write_over_tcp(deposed.local_addr(), &stale_request, CLIENT_TIMEOUT),
+        submit_write_over_tcp(
+            deposed.local_addr(),
+            &TEST_KEY,
+            &stale_request,
+            CLIENT_TIMEOUT
+        ),
         Err(ClusterWriteRejection::NotLeader { .. })
     ));
     let after_e = write_via_leader(&peers, 16, &[claim("claim-e", "omp@aspen3", 4)])?;
@@ -403,43 +418,184 @@ fn leader_failover_fences_the_deposed_leader_and_rejoins_without_losing_rows() -
     shutdown_all(nodes)
 }
 
+/// What a node did with one raw frame: the bytes it sent back, and whether it
+/// closed the connection rather than going quiet.
+fn raw_send(
+    address: SocketAddr,
+    key: &ClusterKey,
+    frame: &PeerFrame,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut stream =
+        TcpStream::connect_timeout(&address, CLIENT_TIMEOUT).map_err(|err| err.to_string())?;
+    stream
+        .set_read_timeout(Some(RAW_QUIET))
+        .map_err(|err| err.to_string())?;
+    write_frame(&mut stream, key, frame).map_err(|err| err.to_string())?;
+    let mut received = Vec::new();
+    let mut chunk = [0_u8; 4_096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok((received, true)),
+            Ok(read) => received.extend_from_slice(chunk.get(..read).ok_or("read past chunk")?),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Ok((received, false));
+            }
+            Err(err) if err.kind() == ErrorKind::ConnectionReset => return Ok((received, true)),
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+}
+
+/// A `RequestVote` from `from` to `to` that, once admitted, forces `to` into
+/// `term`.
+fn forged_vote_request(from: &str, to: &str, term: u64) -> PeerFrame {
+    PeerFrame::Raft {
+        envelope: WireEnvelope {
+            group_binding_ref: FleetReplRaftIdentity::labeled_ref(
+                "group",
+                "kiln-fleet-storage-replication",
+            ),
+            service_generation: 1,
+            from: from.to_owned(),
+            to: to.to_owned(),
+            message: WireMessage::RequestVote {
+                term,
+                candidate_id: from.to_owned(),
+                last_log_index: 0,
+                last_log_term: 0,
+                config_epoch: 1,
+                fencing_epoch: 1,
+            },
+        },
+        batches: Vec::new(),
+    }
+}
+
+#[test]
+fn wrong_key_peer_and_client_frames_are_refused_over_tcp() -> TestResult {
+    // GIVEN a converged three-node cluster holding one committed claim.
+    let nodes = start_cluster(Duration::from_secs(5))?;
+    let peers: Vec<&RaftClusterNode> = nodes.iter().collect();
+    let committed = write_via_leader(&peers, 1, &[claim("claim-real", "omp@aspen3", 1)])?;
+    await_convergence(&peers, committed.committed.head_rv)?;
+    let leader = await_ready_leader(&peers, 1)?;
+    let leader_addr = listen_addr(&leader)?;
+    let fence = leader_fence(&leader)?;
+
+    // WHEN a client holding the wrong key asks for status.
+    let status_error = query_status_over_tcp(leader_addr, &WRONG_KEY, CLIENT_TIMEOUT);
+    // THEN it learns nothing: the node closes the connection without a byte.
+    assert!(
+        status_error.is_err(),
+        "wrong key read status: {status_error:?}"
+    );
+    let (status_bytes, status_closed) =
+        raw_send(leader_addr, &WRONG_KEY, &PeerFrame::StatusRequest)?;
+    assert!(status_bytes.is_empty() && status_closed);
+    // (control: the cluster key receives a status response on a live connection)
+    let (control_bytes, control_closed) =
+        raw_send(leader_addr, &TEST_KEY, &PeerFrame::StatusRequest)?;
+    assert!(!control_bytes.is_empty() && !control_closed);
+
+    // WHEN it submits a write under the live leader fence.
+    let forged_write = ClusterWriteRequest {
+        fencing_token: fence.token,
+        observed_ms: 2,
+        deltas: vec![claim("claim-forged", "attacker", 1)],
+    };
+    let write_error = submit_write_over_tcp(leader_addr, &WRONG_KEY, &forged_write, CLIENT_TIMEOUT);
+    // THEN the write is refused at the transport.
+    assert!(
+        matches!(write_error, Err(ClusterWriteRejection::Transport { .. })),
+        "wrong key write: {write_error:?}"
+    );
+
+    // WHEN a forged peer RequestVote with a far higher term arrives under the wrong key.
+    let voter = peers
+        .iter()
+        .find(|node| node.node_id() != leader.node_id)
+        .ok_or("follower missing")?;
+    let forged_term = leader.term + 1_000;
+    let forged_vote = forged_vote_request(voter.node_id(), &leader.node_id, forged_term);
+    let (vote_bytes, vote_closed) = raw_send(leader_addr, &WRONG_KEY, &forged_vote)?;
+    // THEN the leader closes the connection, and no node adopts the forged term
+    // or commits the forged write.
+    assert!(vote_bytes.is_empty() && vote_closed);
+    let statuses = tcp_statuses(&peers);
+    assert_eq!(statuses.len(), peers.len());
+    for status in &statuses {
+        assert!(
+            status.term < forged_term,
+            "{} adopted forged term",
+            status.node_id
+        );
+        assert_eq!(status.head_rv, committed.committed.head_rv);
+        assert_eq!(status.last_batch_ref, committed.committed.batch_ref);
+    }
+    let refused = statuses
+        .iter()
+        .find(|status| status.node_id == leader.node_id)
+        .ok_or("leader status missing")?;
+    assert_eq!(refused.frames_unauthenticated, 4);
+    for node in &peers {
+        assert!(!has_row(node, FleetEntityTable::Claim, "claim-forged")?);
+        assert!(has_row(node, FleetEntityTable::Claim, "claim-real")?);
+    }
+
+    // AND the same RequestVote under the cluster key is admitted (control), so
+    // only authentication refused the wrong-key frame.
+    let (_, admitted_closed) = raw_send(leader_addr, &TEST_KEY, &forged_vote)?;
+    assert!(!admitted_closed);
+    wait_until("the keyed RequestVote to raise the leader's term", || {
+        let node = peers.iter().find(|node| node.node_id() == leader.node_id)?;
+        (node.status().ok()?.term >= forged_term).then_some(())
+    })?;
+    shutdown_all(nodes)
+}
+
 #[test]
 fn peer_flags_parse_into_a_validated_static_voter_config() -> TestResult {
+    let secret = b"kiln-aspen-raft-cluster-test-secret-0001";
+    let parse = |peers: &[String], tick: Option<u64>, secret: &[u8]| {
+        RaftPeerConfig::from_flag_values("aspen-a", "127.0.0.1:7101", peers, tick, secret)
+    };
     let peers = vec![
         "aspen-b=127.0.0.1:7102".to_owned(),
         "aspen-c=127.0.0.1:7103".to_owned(),
     ];
-    let config = RaftPeerConfig::from_flag_values("aspen-a", "127.0.0.1:7101", &peers, Some(30))
-        .map_err(|err| err.to_string())?;
+    let config = parse(&peers, Some(30), secret).map_err(|err| err.to_string())?;
     assert_eq!(config.voters(), vec!["aspen-a", "aspen-b", "aspen-c"]);
     assert_eq!(config.tick, Duration::from_millis(30));
+    assert_eq!(
+        config.cluster_key,
+        ClusterKey::derive(secret).map_err(|err| err.to_string())?
+    );
+    assert_ne!(
+        config.cluster_key,
+        ClusterKey::derive(b"kiln-aspen-raft-cluster-test-secret-0002")
+            .map_err(|err| err.to_string())?
+    );
+    assert!(format!("{config:?}").contains("ClusterKey(<redacted>)"));
+    assert!(parse(&peers, None, b"too-short-cluster-secret").is_err());
 
     let too_few = vec!["aspen-b=127.0.0.1:7102".to_owned()];
-    assert!(RaftPeerConfig::from_flag_values("aspen-a", "127.0.0.1:7101", &too_few, None).is_err());
+    assert!(parse(&too_few, None, secret).is_err());
     let with_self = vec![
         "aspen-a=127.0.0.1:7102".to_owned(),
         "aspen-c=127.0.0.1:7103".to_owned(),
     ];
-    assert!(
-        RaftPeerConfig::from_flag_values("aspen-a", "127.0.0.1:7101", &with_self, None).is_err()
-    );
+    assert!(parse(&with_self, None, secret).is_err());
     let malformed = vec![
         "aspen-b@127.0.0.1:7102".to_owned(),
         "aspen-c=127.0.0.1:7103".to_owned(),
     ];
-    assert!(
-        RaftPeerConfig::from_flag_values("aspen-a", "127.0.0.1:7101", &malformed, None).is_err()
-    );
+    assert!(parse(&malformed, None, secret).is_err());
     let duplicated = vec![
         "aspen-b=127.0.0.1:7102".to_owned(),
         "aspen-b=127.0.0.1:7103".to_owned(),
     ];
-    assert!(
-        RaftPeerConfig::from_flag_values("aspen-a", "127.0.0.1:7101", &duplicated, None).is_err()
-    );
-    assert!(
-        RaftPeerConfig::from_flag_values("aspen-a", "127.0.0.1:7101", &peers, Some(0)).is_err()
-    );
+    assert!(parse(&duplicated, None, secret).is_err());
+    assert!(parse(&peers, Some(0), secret).is_err());
     Ok(())
 }
 

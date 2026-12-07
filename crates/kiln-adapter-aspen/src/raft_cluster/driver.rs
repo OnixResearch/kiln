@@ -353,7 +353,12 @@ impl NodeCore {
         self.step(ReplicaEvent::Stop, senders).map(|_| ())
     }
 
-    pub(super) fn status(&self, listen_addr: String, isolated: bool) -> ClusterNodeStatus {
+    pub(super) fn status(
+        &self,
+        listen_addr: String,
+        isolated: bool,
+        frames_unauthenticated: u64,
+    ) -> ClusterNodeStatus {
         let state = self.replica.raft_state();
         let has_quorum = match state.role {
             ReplicaRole::Leader => !is_cut_off_leader(state),
@@ -385,6 +390,7 @@ impl NodeCore {
             peer_frames_received: self.frames_received,
             peer_frames_rejected: self.frames_rejected,
             peer_frames_dropped: self.frames_dropped,
+            frames_unauthenticated,
         }
     }
 

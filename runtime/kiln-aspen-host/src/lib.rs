@@ -9,7 +9,6 @@
     reason = "published Kiln Aspen host names preserve their protocol ownership"
 )]
 
-pub mod cluster;
 pub mod cohort;
 pub mod content;
 pub mod docs;

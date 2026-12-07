@@ -16,7 +16,6 @@ use kiln_adapter_aspen::profile::{
 };
 use kiln_adapter_lattice::{LatticeAdapter, UnixWorkflowExchange};
 use kiln_adapter_radicle::{RadicleShellConfig, admit_config};
-use kiln_aspen_host::cluster::{HostPeerCluster, describe_quorum};
 use kiln_aspen_host::cohort::{HostCohort, HostPaths};
 use kiln_aspen_host::content::MoltenContentPort;
 use kiln_aspen_host::effect::{
@@ -107,21 +106,13 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<()> {
         observation_pacer: std::sync::Arc::new(ThreadObservationPacer),
         content: Some(content),
     })?;
-    let peer_cluster = arguments
-        .peer_cluster
-        .as_ref()
-        .map(HostPeerCluster::start)
-        .transpose()?;
-    if let Some(cluster) = &peer_cluster {
-        eprintln!("{}", describe_quorum(&cluster.quorum_status()?));
-    }
     let mut runtime = KilnAspenHostRuntime::start(cohort, effects)?;
     let maximum_frame_bytes = profile
         .profile
         .bounds
         .max_callback_input_bytes
         .max(profile.profile.bounds.max_callback_output_bytes);
-    let service_result = serve(
+    serve(
         &profile,
         &mut runtime,
         &ServerConfig {
@@ -130,13 +121,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<()> {
             maximum_requests: arguments.maximum_requests,
             timeout: std::time::Duration::from_millis(arguments.timeout_milliseconds),
         },
-    );
-    let cluster_result = peer_cluster.map_or(Ok(()), |cluster| {
-        cluster
-            .shutdown()
-            .map(|status| eprintln!("{}", describe_quorum(&status)))
-    });
-    service_result.and(cluster_result)
+    )
 }
 
 /// Opens the content store beside the state root, at `<state-name>-content`.

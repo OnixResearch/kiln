@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 pub use client::{query_status_over_tcp, submit_write_over_tcp};
 pub use fencing::{LeaderFence, fencing_token_term, leader_fencing_token};
 pub use node::RaftClusterNode;
+pub use wire::{ClusterKey, MIN_CLUSTER_SECRET_BYTES};
 
 use crate::fleet_replication::{CommittedDeltaReceipt, FleetReplicationError, FleetRowDelta};
 
@@ -55,6 +56,8 @@ pub struct RaftPeerConfig {
     pub initial_head_rv: u64,
     pub tick: Duration,
     pub write_timeout: Duration,
+    /// Frame authentication key every peer and client of the cluster shares.
+    pub cluster_key: ClusterKey,
 }
 
 impl RaftPeerConfig {
@@ -63,6 +66,7 @@ impl RaftPeerConfig {
         node_id: impl Into<String>,
         listen: SocketAddr,
         peers: BTreeMap<String, SocketAddr>,
+        cluster_key: ClusterKey,
     ) -> Self {
         Self {
             node_id: node_id.into(),
@@ -71,18 +75,22 @@ impl RaftPeerConfig {
             initial_head_rv: 0,
             tick: DEFAULT_TICK,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            cluster_key,
         }
     }
 
     /// Build a validated configuration from host flag values: the local node
     /// id, the `host:port` listen address, `<node-id>=<host:port>` peer specs,
-    /// and an optional tick in milliseconds.
+    /// an optional tick in milliseconds, and the shared cluster secret the
+    /// frame authentication key derives from.
     pub fn from_flag_values(
         node_id: &str,
         listen: &str,
         peer_specs: &[String],
         tick_milliseconds: Option<u64>,
+        cluster_secret: &[u8],
     ) -> Result<Self, RaftClusterError> {
+        let cluster_key = ClusterKey::derive(cluster_secret)?;
         let listen = resolve_address(listen)?;
         let mut peers = BTreeMap::new();
         for spec in peer_specs {
@@ -100,7 +108,7 @@ impl RaftPeerConfig {
                 )));
             }
         }
-        let mut config = Self::new(node_id, listen, peers);
+        let mut config = Self::new(node_id, listen, peers, cluster_key);
         if let Some(milliseconds) = tick_milliseconds {
             config.tick = Duration::from_millis(milliseconds);
         }
@@ -171,6 +179,8 @@ pub enum RaftClusterError {
     Codec(String),
     Raft(String),
     Fence(String),
+    /// A frame failed cluster-key authentication; its connection is closed.
+    Unauthenticated(String),
     Replication(FleetReplicationError),
     Poisoned(&'static str),
 }
@@ -183,6 +193,7 @@ impl fmt::Display for RaftClusterError {
             Self::Codec(msg) => write!(f, "peer frame codec: {msg}"),
             Self::Raft(msg) => write!(f, "molten-raft-core: {msg}"),
             Self::Fence(msg) => write!(f, "fencing: {msg}"),
+            Self::Unauthenticated(msg) => write!(f, "frame authentication failed: {msg}"),
             Self::Replication(err) => write!(f, "replication: {err}"),
             Self::Poisoned(what) => write!(f, "{what} lock poisoned"),
         }
@@ -366,6 +377,8 @@ pub struct ClusterNodeStatus {
     pub peer_frames_received: u64,
     pub peer_frames_rejected: u64,
     pub peer_frames_dropped: u64,
+    /// Peer and client frames refused for failing cluster-key authentication.
+    pub frames_unauthenticated: u64,
 }
 
 impl ClusterNodeStatus {

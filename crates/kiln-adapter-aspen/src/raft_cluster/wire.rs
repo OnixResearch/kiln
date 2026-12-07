@@ -1,10 +1,16 @@
 //! Peer wire vocabulary: serde mirrors of `molten-raft-core` envelopes and the
-//! length-prefixed frames exchanged between cluster peers over TCP.
+//! authenticated, length-prefixed frames exchanged between cluster peers and
+//! clients over TCP.
 //!
 //! `molten-raft-core` is `no_std` and carries no serialization, so the peer
 //! transport owns this lossless mirror. Every decoded envelope is re-admitted
 //! through [`molten_raft_core::transition::wire::validate_envelope`] before it
 //! reaches the replica.
+//!
+//! Frame layout: `tag[32] | length[4, big-endian] | body[length]`, where
+//! `tag = blake3::keyed_hash(cluster_key, length || body)`. A frame whose tag
+//! does not verify under the local [`ClusterKey`] is refused before its body is
+//! decoded, and the connection that carried it is closed.
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
@@ -22,8 +28,48 @@ use crate::fleet_replication::FleetDeltaBatch;
 /// Upper bound on one encoded peer frame. An `AppendEntries` frame carries at
 /// most `MAX_REPLICA_MESSAGE_ENTRIES` entries plus their row-delta batches.
 pub const MAX_PEER_FRAME_BYTES: usize = 64 * 1024 * 1024;
-const FRAME_HEADER_BYTES: usize = 4;
+/// Minimum length of the shared cluster secret a [`ClusterKey`] derives from.
+pub const MIN_CLUSTER_SECRET_BYTES: usize = 32;
+const CLUSTER_KEY_CONTEXT: &str =
+    "kiln-adapter-aspen 2026-12-07 raft-cluster tcp frame authentication v1";
+const FRAME_TAG_BYTES: usize = blake3::OUT_LEN;
+const FRAME_LENGTH_BYTES: usize = 4;
+const FRAME_PREFIX_BYTES: usize = FRAME_TAG_BYTES + FRAME_LENGTH_BYTES;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// 32-byte cluster-wide frame authentication key shared by every voter and
+/// client of one cluster.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ClusterKey([u8; blake3::KEY_LEN]);
+
+impl ClusterKey {
+    /// Use an already-derived 32-byte cluster key.
+    #[must_use]
+    pub const fn from_bytes(key: [u8; blake3::KEY_LEN]) -> Self {
+        Self(key)
+    }
+
+    /// Derive the frame key from the cluster's shared secret.
+    pub fn derive(secret: &[u8]) -> Result<Self, RaftClusterError> {
+        if secret.len() < MIN_CLUSTER_SECRET_BYTES {
+            return Err(RaftClusterError::InvalidConfig(format!(
+                "cluster secret must be at least {MIN_CLUSTER_SECRET_BYTES} bytes, got {}",
+                secret.len()
+            )));
+        }
+        Ok(Self(blake3::derive_key(CLUSTER_KEY_CONTEXT, secret)))
+    }
+
+    fn tag(&self, authenticated: &[u8]) -> blake3::Hash {
+        blake3::keyed_hash(&self.0, authenticated)
+    }
+}
+
+impl std::fmt::Debug for ClusterKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ClusterKey(<redacted>)")
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WireEntry {
@@ -605,21 +651,31 @@ pub enum PeerFrame {
     },
 }
 
-/// Encode and write one length-prefixed frame.
-pub fn write_frame(stream: &mut TcpStream, frame: &PeerFrame) -> Result<(), RaftClusterError> {
-    let body = serde_json::to_vec(frame)
+/// Encode, authenticate under `key`, and write one frame.
+pub fn write_frame(
+    stream: &mut TcpStream,
+    key: &ClusterKey,
+    frame: &PeerFrame,
+) -> Result<(), RaftClusterError> {
+    let mut bytes = vec![0_u8; FRAME_PREFIX_BYTES];
+    serde_json::to_writer(&mut bytes, frame)
         .map_err(|err| RaftClusterError::Codec(format!("encode peer frame: {err}")))?;
-    if body.len() > MAX_PEER_FRAME_BYTES {
+    let body_len = bytes.len().saturating_sub(FRAME_PREFIX_BYTES);
+    if body_len > MAX_PEER_FRAME_BYTES {
         return Err(RaftClusterError::Codec(format!(
-            "peer frame {} bytes exceeds bound {MAX_PEER_FRAME_BYTES}",
-            body.len()
+            "peer frame {body_len} bytes exceeds bound {MAX_PEER_FRAME_BYTES}"
         )));
     }
-    let length = u32::try_from(body.len())
+    let length = u32::try_from(body_len)
         .map_err(|_| RaftClusterError::Codec("peer frame length exceeds u32".to_owned()))?;
-    let mut bytes = Vec::with_capacity(FRAME_HEADER_BYTES.saturating_add(body.len()));
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(&body);
+    let (tag_slot, authenticated) = bytes
+        .split_first_chunk_mut::<FRAME_TAG_BYTES>()
+        .ok_or_else(|| RaftClusterError::Codec("peer frame prefix missing".to_owned()))?;
+    let length_slot = authenticated
+        .first_chunk_mut::<FRAME_LENGTH_BYTES>()
+        .ok_or_else(|| RaftClusterError::Codec("peer frame prefix missing".to_owned()))?;
+    *length_slot = length.to_be_bytes();
+    *tag_slot = *key.tag(authenticated).as_bytes();
     stream
         .write_all(&bytes)
         .map_err(|err| RaftClusterError::Io(format!("write peer frame: {err}")))
@@ -633,16 +689,37 @@ pub enum FrameRead {
     Closed,
 }
 
-/// Incremental length-prefixed frame decoder tolerant of read timeouts in the
-/// middle of a frame.
-#[derive(Debug, Default)]
-pub struct FrameReader {
+/// Incremental authenticated frame decoder tolerant of read timeouts in the
+/// middle of a frame. Owns one reusable read chunk for the connection.
+pub struct FrameReader<'key> {
+    key: &'key ClusterKey,
     buffer: Vec<u8>,
+    chunk: Box<[u8]>,
 }
 
-impl FrameReader {
+impl std::fmt::Debug for FrameReader<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameReader")
+            .field("buffered", &self.buffer.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'key> FrameReader<'key> {
+    #[must_use]
+    pub fn new(key: &'key ClusterKey) -> Self {
+        Self {
+            key,
+            buffer: Vec::new(),
+            chunk: vec![0_u8; READ_CHUNK_BYTES].into_boxed_slice(),
+        }
+    }
+
     fn take_frame(&mut self) -> Result<Option<PeerFrame>, RaftClusterError> {
-        let Some(header) = self.buffer.first_chunk::<FRAME_HEADER_BYTES>() else {
+        let Some((tag, authenticated)) = self.buffer.split_first_chunk::<FRAME_TAG_BYTES>() else {
+            return Ok(None);
+        };
+        let Some(header) = authenticated.first_chunk::<FRAME_LENGTH_BYTES>() else {
             return Ok(None);
         };
         let length = usize::try_from(u32::from_be_bytes(*header))
@@ -652,13 +729,23 @@ impl FrameReader {
                 "peer frame {length} bytes exceeds bound {MAX_PEER_FRAME_BYTES}"
             )));
         }
-        let total = FRAME_HEADER_BYTES.saturating_add(length);
-        let Some(body) = self.buffer.get(FRAME_HEADER_BYTES..total) else {
+        let Some(authenticated) = authenticated.get(..FRAME_LENGTH_BYTES.saturating_add(length))
+        else {
             return Ok(None);
         };
+        // `blake3::Hash` equality is constant-time.
+        if self.key.tag(authenticated) != blake3::Hash::from_bytes(*tag) {
+            return Err(RaftClusterError::Unauthenticated(
+                "frame tag does not verify under the cluster key".to_owned(),
+            ));
+        }
+        let body = authenticated
+            .get(FRAME_LENGTH_BYTES..)
+            .ok_or_else(|| RaftClusterError::Codec("peer frame body missing".to_owned()))?;
         let frame = serde_json::from_slice(body)
             .map_err(|err| RaftClusterError::Codec(format!("decode peer frame: {err}")))?;
-        self.buffer.drain(..total);
+        self.buffer
+            .drain(..FRAME_PREFIX_BYTES.saturating_add(length));
         Ok(Some(frame))
     }
 
@@ -668,11 +755,11 @@ impl FrameReader {
         if let Some(frame) = self.take_frame()? {
             return Ok(FrameRead::Frame(Box::new(frame)));
         }
-        let mut chunk = vec![0_u8; READ_CHUNK_BYTES];
-        match stream.read(&mut chunk) {
+        match stream.read(&mut self.chunk) {
             Ok(0) => Ok(FrameRead::Closed),
             Ok(read) => {
-                let fresh = chunk
+                let fresh = self
+                    .chunk
                     .get(..read)
                     .ok_or_else(|| RaftClusterError::Io("read past chunk bound".to_owned()))?;
                 self.buffer.extend_from_slice(fresh);

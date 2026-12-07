@@ -3,14 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::driver::{NodeCore, PeerSenders, WritePoll};
-use super::wire::{FrameRead, FrameReader, PeerFrame, write_frame};
+use super::wire::{ClusterKey, FrameRead, FrameReader, PeerFrame, write_frame};
 use super::{
     ClusterNodeStatus, ClusterWriteReceipt, ClusterWriteRejection, ClusterWriteRequest,
     RaftClusterError, RaftPeerConfig,
@@ -30,6 +30,8 @@ struct NodeShared {
     local_addr: SocketAddr,
     write_timeout: Duration,
     tick: Duration,
+    cluster_key: ClusterKey,
+    frames_unauthenticated: AtomicU64,
     core: Mutex<NodeCore>,
     changed: Condvar,
     write_gate: Mutex<()>,
@@ -56,7 +58,11 @@ impl NodeShared {
 
     fn status(&self) -> Result<ClusterNodeStatus, RaftClusterError> {
         let core = self.lock_core()?;
-        Ok(core.status(self.local_addr.to_string(), self.is_isolated()))
+        Ok(core.status(
+            self.local_addr.to_string(),
+            self.is_isolated(),
+            self.frames_unauthenticated.load(Ordering::Acquire),
+        ))
     }
 
     fn submit_write(
@@ -160,6 +166,8 @@ impl RaftClusterNode {
             local_addr,
             write_timeout: config.write_timeout,
             tick: config.tick,
+            cluster_key: config.cluster_key.clone(),
+            frames_unauthenticated: AtomicU64::new(0),
             core: Mutex::new(core),
             changed: Condvar::new(),
             write_gate: Mutex::new(()),
@@ -314,22 +322,28 @@ fn connection_loop(shared: &NodeShared, mut stream: TcpStream) {
     if configured.is_err() {
         return;
     }
-    let mut reader = FrameReader::default();
+    let mut reader = FrameReader::new(&shared.cluster_key);
     while !shared.is_shutdown() && !shared.is_isolated() {
         let frame = match reader.read(&mut stream) {
             Ok(FrameRead::Frame(frame)) => *frame,
             Ok(FrameRead::Idle) => continue,
+            Err(RaftClusterError::Unauthenticated(_)) => {
+                shared.frames_unauthenticated.fetch_add(1, Ordering::AcqRel);
+                break;
+            }
             Ok(FrameRead::Closed) | Err(_) => break,
         };
+        let key = &shared.cluster_key;
         let handled = match frame {
             frame @ PeerFrame::Raft { .. } => shared.on_raft_frame(frame),
             PeerFrame::ClientWrite { request } => {
                 let result = shared.submit_write(&request);
-                write_frame(&mut stream, &PeerFrame::ClientWriteResult { result })
+                write_frame(&mut stream, key, &PeerFrame::ClientWriteResult { result })
             }
             PeerFrame::StatusRequest => shared.status().and_then(|status| {
                 write_frame(
                     &mut stream,
+                    key,
                     &PeerFrame::StatusResponse {
                         status: Box::new(status),
                     },
@@ -379,9 +393,9 @@ fn sender_loop(shared: &NodeShared, address: SocketAddr, receiver: &Receiver<Pee
                 if stream.is_none() {
                     stream = connect_peer(address);
                 }
-                let failed = stream
-                    .as_mut()
-                    .is_some_and(|connection| write_frame(connection, &frame).is_err());
+                let failed = stream.as_mut().is_some_and(|connection| {
+                    write_frame(connection, &shared.cluster_key, &frame).is_err()
+                });
                 if failed {
                     stream = None;
                 }
