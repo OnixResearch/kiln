@@ -27,7 +27,9 @@ use crate::outbox::{
 };
 use crate::profile::{AdmittedGithubConfig, GithubConfig, MAXIMUM_PROFILE_BYTES, WorkflowConfig};
 use crate::replay::SqliteStore;
-use crate::status::{Publication, StatusPlan, StatusPort, StatusState, plan_status};
+use crate::status::{
+    Publication, StatusPlan, StatusPort, StatusState, admit_plan_for_config, plan_status,
+};
 
 pub const RUN_SCHEMA: &str = "kiln.github-run.v1";
 const MAXIMUM_CI_EVENTS: usize = 3;
@@ -691,6 +693,9 @@ impl<W: WorkflowPort, P: StatusPort> GithubService<W, P> {
                 .ok_or_else(status_missing)?
                 .plan
                 .clone();
+            // Fail closed before anything is queued or written: the shadow
+            // context is published only under an admitted isolation policy.
+            admit_plan_for_config(&self.config.status, &plan)?;
             let sequence = u64::try_from(index.saturating_add(1)).unwrap_or(u64::MAX);
             let binding = binding_for_plan(&plan, lane, generation)?;
             let update = update_from_status_plan(&binding, &plan, sequence)?;

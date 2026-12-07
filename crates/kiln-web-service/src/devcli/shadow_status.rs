@@ -1,30 +1,52 @@
 //! `ci shadow-status`: project the live CI matrix onto the isolated
 //! `kiln/ci-shadow` GitHub commit status.
 //!
-//! The context is always resolved through `ShadowIsolationPolicy`
-//! (`StatusContext::shadow_aggregate`), so this command can never name the
-//! authoritative `kiln/ci` context. Planning is pure and fail-closed: a matrix
-//! that is missing, malformed or bound to a different project, repository or
+//! Every status is built by `forge_projection::aggregate_update_in_mode` in
+//! `AggregateMode::Shadow(policy)`, so the context is resolved through
+//! `ShadowIsolationPolicy` and this command can never name the authoritative
+//! `kiln/ci` context. Publication (`--execute`) goes through the adapter's own
+//! `GithubOutboxSink::new_shadow` over `GithubStatusClient`: one GitHub status
+//! client, one isolation proof, no second HTTP implementation here.
+//!
+//! Planning is pure and fail-closed: a matrix that is missing, malformed,
+//! changes between pages, or is bound to a different project, repository or
 //! revision is refused. Publication happens only with `--execute`.
+//!
+//! `GithubStatusClient` resolves `api.github.com` by re-running the current
+//! executable as a DNS helper, so the `kiln-web-service` binary must call
+//! `kiln_adapter_github::status::run_internal_resolver_if_requested()` first in
+//! `main` for `--execute` to succeed. Without it the client refuses to build
+//! (`github_status_dns_unserved`) and nothing is sent.
 // r[impl kiln.ci.forge.outbox]
 
 use std::collections::BTreeMap;
 
+use kiln_adapter_github::outbox::{CheckRunPort, ForgeStatusSink, GithubOutboxSink};
+use kiln_adapter_github::secret::ResolvedSecret;
+use kiln_adapter_github::status::{
+    GithubStatusClient, StatusConfig, StatusPort, StatusState, admit_status_config, plan_status,
+};
 use kiln_ci_core::forge_projection::{
-    AttributeSummary, CommitState, MAX_DESCRIPTION_CHARS, RepositoryKey, RevisionSha,
-    StatusContext,
+    AggregateMode, AttributeRow, CandidateBinding, CommitState, EnqueueOutcome, ForgeKind,
+    Lane, MAX_MATRIX_PAGE_SIZE, OutboxLimits, ProjectedRevisionKind, RepositoryKey, RevisionSha,
+    StatusOutbox, StatusUpdate,
 };
 use kiln_ci_core::parity_cutover::ShadowIsolationPolicy;
+use kiln_provider_api::{PortFailure, PortResult};
+use kiln_types::ContentId;
 use zeroize::Zeroizing;
 
 use super::transport::Client;
 
-/// The only GitHub origin production publication talks to.
-pub(in crate::devcli) const GITHUB_API_ORIGIN: &str = "https://api.github.com";
 /// Schema identity of the command's JSON output.
-pub(in crate::devcli) const OUTPUT_SCHEMA: &str = "kiln.ci-shadow-status.v1";
+pub(in crate::devcli) const OUTPUT_SCHEMA: &str = "kiln.ci-shadow-status.v2";
 const MAX_TOKEN_BYTES: usize = 4_096;
 const MAX_IDENTIFIER_BYTES: usize = 128;
+/// Most matrix pages read for one status (`MAX_MATRIX_PAGE_SIZE` rows each).
+const MAX_MATRIX_PAGES: usize = 64;
+/// Bounds of the GitHub status client built for `--execute`.
+const STATUS_RESPONSE_BYTES: usize = 1_048_576;
+const STATUS_PAGES: usize = 10;
 
 type Options<'a> = BTreeMap<&'a str, Vec<String>>;
 
@@ -50,13 +72,25 @@ pub(in crate::devcli) struct ShadowStatusRequest {
     pub(in crate::devcli) revision: RevisionSha,
 }
 
-/// Exact GitHub `POST /repos/{owner}/{repo}/statuses/{sha}` body.
+/// The CI facts one shadow status is derived from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::devcli) struct MatrixSnapshot {
+    pub(in crate::devcli) run_id: String,
+    pub(in crate::devcli) terminal: bool,
+    pub(in crate::devcli) gate_success: bool,
+    pub(in crate::devcli) rows: Vec<AttributeRow>,
+}
+
+/// What `--dry-run` prints and `--execute` sends.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub(in crate::devcli) struct ShadowStatusPayload {
     pub(in crate::devcli) context: String,
     pub(in crate::devcli) state: CommitState,
+    /// Description GitHub receives (the adapter's run-bound description).
     pub(in crate::devcli) description: String,
-    pub(in crate::devcli) target_url: String,
+    /// Aggregate counts from the projection.
+    pub(in crate::devcli) summary: String,
+    pub(in crate::devcli) external_id: String,
 }
 
 /// Result of one command run.
@@ -105,13 +139,30 @@ pub(in crate::devcli) fn parse_request(options: &Options<'_>) -> Result<ShadowSt
     })
 }
 
-fn matrix_path(request: &ShadowStatusRequest) -> String {
-    format!(
-        "{}?repo={}&revision={}&limit=1",
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn matrix_path(request: &ShadowStatusRequest, after: Option<&str>) -> String {
+    let mut path = format!(
+        "{}?repo={}&revision={}&limit={MAX_MATRIX_PAGE_SIZE}",
         crate::ciproj::MATRIX_ROUTE,
         request.repository.as_str(),
         request.revision.as_str(),
-    )
+    );
+    if let Some(cursor) = after {
+        path.push_str("&after=");
+        path.push_str(&percent_encode(cursor));
+    }
+    path
 }
 
 fn field<'a>(matrix: &'a serde_json::Value, key: &str) -> Result<&'a serde_json::Value, String> {
@@ -132,19 +183,11 @@ fn flag(matrix: &serde_json::Value, key: &str) -> Result<bool, String> {
         .ok_or_else(|| format!("shadow-status matrix field {key} invalid"))
 }
 
-/// Map a verified matrix response to the `kiln/ci-shadow` payload.
-///
-/// # Errors
-/// Fails closed on an unisolated policy, a malformed matrix, or a matrix that
-/// is not bound to exactly the requested project, repository and revision.
-pub(in crate::devcli) fn plan_payload(
-    origin: &str,
+/// Admit the identity header of one matrix page and return its facts.
+fn admit_page(
     request: &ShadowStatusRequest,
     matrix: &serde_json::Value,
-    policy: &ShadowIsolationPolicy,
-) -> Result<ShadowStatusPayload, String> {
-    let context = StatusContext::shadow_aggregate(policy)
-        .map_err(|error| format!("shadow-status isolation refused ({})", error.code()))?;
+) -> Result<(String, bool, bool), String> {
     if text_field(matrix, "schema")? != crate::ciproj::MATRIX_SCHEMA {
         return Err("shadow-status matrix schema mismatch".into());
     }
@@ -163,36 +206,187 @@ pub(in crate::devcli) fn plan_payload(
     }
     let run_id = text_field(matrix, "run_id")?;
     identifier(run_id, "matrix run id")?;
-    let terminal = flag(matrix, "terminal")?;
-    let gate_success = flag(matrix, "gate_success")?;
-    let aggregate: CommitState = serde_json::from_value(field(matrix, "aggregate")?.clone())
-        .map_err(|_| "shadow-status matrix aggregate invalid")?;
-    let summary: AttributeSummary = serde_json::from_value(field(matrix, "summary")?.clone())
-        .map_err(|_| "shadow-status matrix summary invalid")?;
-    // Success is never projected for an unfinished run or a failed gate.
-    let state = match aggregate {
-        CommitState::Success if !terminal => CommitState::Pending,
-        CommitState::Success if !gate_success => CommitState::Failure,
-        CommitState::Success | CommitState::Pending | CommitState::Failure | CommitState::Error => {
-            aggregate
+    Ok((
+        run_id.to_owned(),
+        flag(matrix, "terminal")?,
+        flag(matrix, "gate_success")?,
+    ))
+}
+
+/// Read every matrix page for the request. The run, its terminal flag and its
+/// gate must stay identical across pages, and the rows read must account for
+/// exactly the advertised total.
+///
+/// # Errors
+/// Fails closed on an unavailable, malformed, mismatched, inconsistent or
+/// unbounded matrix.
+pub(in crate::devcli) fn read_matrix(
+    source: &dyn MatrixSource,
+    request: &ShadowStatusRequest,
+) -> Result<MatrixSnapshot, String> {
+    let mut snapshot: Option<MatrixSnapshot> = None;
+    let mut total: Option<usize> = None;
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_MATRIX_PAGES {
+        let matrix = source
+            .fetch_matrix(&matrix_path(request, cursor.as_deref()))
+            .map_err(|error| format!("shadow-status CI matrix unavailable: {error}"))?;
+        let (run_id, terminal, gate_success) = admit_page(request, &matrix)?;
+        let page_total = field(&matrix, "total_rows")?
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or("shadow-status matrix field total_rows invalid")?;
+        let rows: Vec<AttributeRow> = serde_json::from_value(field(&matrix, "rows")?.clone())
+            .map_err(|_| "shadow-status matrix rows invalid")?;
+        let next = match field(&matrix, "next_cursor")? {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(value) => Some(value.clone()),
+            _ => return Err("shadow-status matrix field next_cursor invalid".into()),
+        };
+        let current = snapshot.get_or_insert_with(|| MatrixSnapshot {
+            run_id: run_id.clone(),
+            terminal,
+            gate_success,
+            rows: Vec::new(),
+        });
+        if current.run_id != run_id
+            || current.terminal != terminal
+            || current.gate_success != gate_success
+            || total.is_some_and(|total| total != page_total)
+        {
+            return Err("shadow-status matrix changed while it was being read".into());
         }
-    };
-    let description = format!(
-        "Kiln shadow: {} of {} succeeded, {} failed, {} pending",
-        summary.succeeded,
-        summary.total,
-        summary.failed.saturating_add(summary.dependency_failed),
-        summary.queued.saturating_add(summary.running),
-    );
-    if description.chars().count() > MAX_DESCRIPTION_CHARS {
-        return Err("shadow-status description exceeds bound".into());
+        total = Some(page_total);
+        current.rows.extend(rows);
+        if current.rows.len() > page_total {
+            return Err("shadow-status matrix returned more rows than advertised".into());
+        }
+        match next {
+            None => {
+                if current.rows.len() != page_total {
+                    return Err("shadow-status matrix rows are incomplete".into());
+                }
+                return Ok(snapshot.unwrap_or_else(|| unreachable!("snapshot was just filled")));
+            }
+            Some(next) => cursor = Some(next),
+        }
     }
+    Err("shadow-status matrix exceeds the page bound".into())
+}
+
+/// Build the shadow update for one matrix snapshot through the shared
+/// projection (`aggregate_update_in_mode`, `AggregateMode::Shadow`).
+///
+/// An unfinished run is never green (`evaluation_complete` is the run's
+/// terminal flag) and a terminal run that failed its canonical gate (provenance
+/// or storage checks) is never green even if every row succeeded.
+///
+/// # Errors
+/// Fails closed on an unisolated policy or an unprojectable snapshot.
+pub(in crate::devcli) fn plan_update(
+    request: &ShadowStatusRequest,
+    snapshot: &MatrixSnapshot,
+    policy: &ShadowIsolationPolicy,
+) -> Result<StatusUpdate, String> {
+    // One-shot operator publication has no webhook lane: the in-memory outbox
+    // is single-use, so lane and generation carry no meaning beyond keying it.
+    let binding = CandidateBinding {
+        forge: ForgeKind::GitHub,
+        repository: RepositoryKey::from_parts(&request.owner, &request.name)
+            .map_err(|_| "shadow-status repository invalid")?,
+        revision: request.revision.clone(),
+        candidate_id: snapshot.run_id.clone(),
+        kind: ProjectedRevisionKind::DefaultBranch,
+        lane: Lane::DefaultBranch,
+        generation: 1,
+    };
+    let mut update = kiln_ci_core::forge_projection::aggregate_update_in_mode(
+        &binding,
+        &snapshot.rows,
+        snapshot.terminal,
+        1,
+        &external_id(request, snapshot),
+        AggregateMode::Shadow(policy),
+    )
+    .map_err(|error| format!("shadow-status isolation refused ({})", error.code()))?;
+    if snapshot.terminal && !snapshot.gate_success && update.state == CommitState::Success {
+        update.state = CommitState::Failure;
+    }
+    Ok(update)
+}
+
+/// Deterministic run-bound idempotency key (64 lowercase hex characters, the
+/// shape `GithubStatusClient` requires of a run identity).
+fn external_id(request: &ShadowStatusRequest, snapshot: &MatrixSnapshot) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for field in [
+        "kiln.ci-shadow-status.external-id.v1",
+        request.project.as_str(),
+        request.repository.as_str(),
+        request.revision.as_str(),
+        snapshot.run_id.as_str(),
+    ] {
+        let length = u64::try_from(field.len()).unwrap_or(u64::MAX);
+        hasher.update(&length.to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// The admitted status client configuration for one request. The policy is the
+/// adapter's isolation proof: `admit_status_config` refuses the shadow context
+/// without it.
+fn status_config(request: &ShadowStatusRequest, policy: &ShadowIsolationPolicy, timeout_ms: u64) -> StatusConfig {
+    StatusConfig {
+        owner: request.owner.clone(),
+        repository: request.name.clone(),
+        context: kiln_ci_core::parity_cutover::DEFAULT_SHADOW_CONTEXT.to_owned(),
+        shadow_isolation: Some(policy.clone()),
+        maximum_response_bytes: STATUS_RESPONSE_BYTES,
+        maximum_pages: STATUS_PAGES,
+        timeout_ms,
+    }
+}
+
+fn commit_status_state(state: CommitState) -> StatusState {
+    match state {
+        CommitState::Pending => StatusState::Pending,
+        CommitState::Success => StatusState::Success,
+        CommitState::Failure => StatusState::Failure,
+        CommitState::Error => StatusState::Error,
+    }
+}
+
+/// Map an admitted update to the payload that is printed and published.
+fn payload_of(config: &StatusConfig, update: &StatusUpdate) -> Result<ShadowStatusPayload, String> {
+    let run_identity = ContentId::from_blake3_hex(update.external_id.clone())
+        .map_err(|_| "shadow-status run identity invalid")?;
+    let plan = plan_status(
+        config,
+        update.key.revision_sha.as_str(),
+        run_identity,
+        commit_status_state(update.state),
+    )
+    .map_err(describe)?;
     Ok(ShadowStatusPayload {
-        context: context.as_str().to_owned(),
-        state,
-        description,
-        target_url: format!("{origin}/api/runs/{run_id}"),
+        context: update.key.context.as_str().to_owned(),
+        state: update.state,
+        description: plan.description(),
+        summary: update.description.clone(),
+        external_id: update.external_id.clone(),
     })
+}
+
+fn describe(failure: PortFailure) -> String {
+    let code = match &failure {
+        PortFailure::Domain(diagnostic) => diagnostic.code.as_str(),
+        PortFailure::Infrastructure(detail)
+        | PortFailure::Retryable(detail)
+        | PortFailure::TimedOut(detail)
+        | PortFailure::Cancelled(detail)
+        | PortFailure::Unknown(detail) => detail.code.as_str(),
+    };
+    format!("shadow-status GitHub publication refused ({code})")
 }
 
 fn token_from(value: &str) -> Result<Zeroizing<String>, String> {
@@ -229,87 +423,70 @@ fn load_token(
     token_from(&value)
 }
 
-/// Publish one `kiln/ci-shadow` commit status. Sent once; never retried.
+/// Publish one `kiln/ci-shadow` commit status, sent once and never retried,
+/// through `GithubOutboxSink::new_shadow`. The sink refuses every context other
+/// than the policy's isolated shadow context and every check-run channel.
 ///
 /// # Errors
-/// Refuses any payload whose context is not the isolated shadow context before
-/// a connection is made. The token never appears in an error.
-pub(in crate::devcli) fn publish_status(
-    base: &str,
-    token: &str,
+/// Fails closed on an unisolated policy, an outbox refusal or a failed write
+/// (an ambiguous write is reported as such and must not be blindly retried).
+pub(in crate::devcli) fn publish_update<P: StatusPort + CheckRunPort>(
+    port: P,
     request: &ShadowStatusRequest,
-    payload: &ShadowStatusPayload,
-    timeout_ms: u64,
+    policy: &ShadowIsolationPolicy,
+    update: &StatusUpdate,
 ) -> Result<(), String> {
-    let shadow = StatusContext::parse(&payload.context)
-        .map_err(|_| "shadow-status publish context invalid")?;
-    if !shadow.is_shadow() {
-        return Err("shadow-status publish refused: only kiln/ci-shadow may be written".into());
+    let mut sink =
+        GithubOutboxSink::new_shadow(port, &request.owner, &request.name, policy).map_err(describe)?;
+    let mut outbox =
+        StatusOutbox::new(OutboxLimits::reviewed()).map_err(|_| "shadow-status outbox unavailable")?;
+    if outbox.enqueue(update.clone()) != EnqueueOutcome::Accepted {
+        return Err("shadow-status outbox refused the update".into());
     }
-    let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-        .map_err(|_| "shadow-status GitHub credential invalid")?;
-    authorization.set_sensitive(true);
-    let http = reqwest::blocking::Client::builder()
-        .https_only(base == GITHUB_API_ORIGIN)
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(std::time::Duration::from_millis(timeout_ms))
-        .build()
-        .map_err(|_| "shadow-status HTTP client unavailable")?;
-    let url = format!(
-        "{base}/repos/{}/{}/statuses/{}",
-        request.owner,
-        request.name,
-        request.revision.as_str()
-    );
-    let response = http
-        .post(url)
-        .header(reqwest::header::AUTHORIZATION, authorization)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .header(reqwest::header::USER_AGENT, "kiln-web-service-shadow-status")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .json(payload)
-        .send()
-        .map_err(|_| "shadow-status GitHub request failed; outcome unknown; do not blindly retry")?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!(
-            "shadow-status GitHub rejected the status (HTTP {})",
-            status.as_u16()
-        ));
-    }
-    Ok(())
+    let due = outbox.due(0, 1);
+    let [delivery] = due.as_slice() else {
+        return Err("shadow-status outbox produced no delivery".into());
+    };
+    sink.deliver(delivery).map_err(describe)
 }
 
-/// Plan, and with `--execute` publish, one shadow status.
+/// Plan, and with `--execute` publish, one shadow status. `connect` builds the
+/// GitHub port from the admitted, isolation-proven configuration and the
+/// credential; production passes `GithubStatusClient::new`.
 ///
 /// # Errors
-/// See [`plan_payload`] and [`publish_status`]. `--dry-run` (the default)
-/// never contacts GitHub; combining it with `--execute` is refused.
-pub(in crate::devcli) fn execute_shadow_status(
+/// See [`read_matrix`], [`plan_update`] and [`publish_update`]. `--dry-run`
+/// (the default) never contacts GitHub or reads a credential; combining it with
+/// `--execute` is refused.
+pub(in crate::devcli) fn execute_shadow_status<P, C>(
     source: &dyn MatrixSource,
-    origin: &str,
     options: &Options<'_>,
     env: &crate::host::ProcessEnv,
     policy: &ShadowIsolationPolicy,
-    github_base: &str,
     timeout_ms: u64,
-) -> Result<ShadowStatusOutcome, String> {
+    connect: C,
+) -> Result<ShadowStatusOutcome, String>
+where
+    P: StatusPort + CheckRunPort,
+    C: FnOnce(StatusConfig, ResolvedSecret) -> PortResult<P>,
+{
     let execute = options.contains_key("--execute");
     if execute && options.contains_key("--dry-run") {
         return Err("shadow-status --dry-run and --execute are mutually exclusive".into());
     }
     let request = parse_request(options)?;
     // Isolation is checked before any network or credential access.
-    StatusContext::shadow_aggregate(policy)
-        .map_err(|error| format!("shadow-status isolation refused ({})", error.code()))?;
-    let matrix = source
-        .fetch_matrix(&matrix_path(&request))
-        .map_err(|error| format!("shadow-status CI matrix unavailable: {error}"))?;
-    let payload = plan_payload(origin, &request, &matrix, policy)?;
+    let config = status_config(&request, policy, timeout_ms);
+    admit_status_config(&config).map_err(describe)?;
+    let snapshot = read_matrix(source, &request)?;
+    let update = plan_update(&request, &snapshot, policy)?;
+    let payload = payload_of(&config, &update)?;
     let published = if execute {
         let token = load_token(options, env)?;
-        publish_status(github_base, &token, &request, &payload, timeout_ms)?;
+        let secret = ResolvedSecret::from_bytes(token.as_bytes().to_vec())
+            .map_err(|_| "shadow-status GitHub credential invalid")?;
+        let port = connect(config, secret).map_err(describe)?;
+        publish_update(port, &request, policy, &update)?;
         true
     } else {
         false
@@ -321,6 +498,7 @@ pub(in crate::devcli) fn execute_shadow_status(
         "repository": request.repository.as_str(),
         "revision": request.revision.as_str(),
         "project": request.project,
+        "run_id": snapshot.run_id,
         "payload": payload,
     });
     Ok(ShadowStatusOutcome { output, published })
@@ -332,12 +510,11 @@ pub(in crate::devcli) fn run_shadow_status(
 ) -> Result<i32, String> {
     let outcome = execute_shadow_status(
         client,
-        &client.profile.service_origin,
         options,
         &client.env,
         &ShadowIsolationPolicy::reviewed_default(),
-        GITHUB_API_ORIGIN,
         client.profile.http_timeout_ms,
+        GithubStatusClient::new,
     )?;
     super::transport::print_json(&outcome.output)?;
     Ok(0)

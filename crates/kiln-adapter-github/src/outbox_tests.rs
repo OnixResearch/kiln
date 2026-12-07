@@ -480,6 +480,7 @@ fn real_status_client_429_is_retried_after_backoff_and_converges() {
             owner: "octocat".into(),
             repository: "hello-world".into(),
             context: "kiln/ci".into(),
+            shadow_isolation: None,
             maximum_response_bytes: 65_536,
             maximum_pages: 2,
             timeout_ms: 5_000,

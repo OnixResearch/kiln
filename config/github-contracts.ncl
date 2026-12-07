@@ -49,6 +49,85 @@ let StatusContextContract =
     value == "kiln/ci" || value == "kiln/ci-shadow"
   )
 in
+# Shadow isolation policy: field-for-field `kiln_ci_core::parity_cutover::
+# ShadowIsolationPolicy` (serde snake_case). Mirrors `validate`; Rust admission
+# (`admit_status_config`) remains authoritative.
+let TrimSlashes = fun path => std.string.replace_regex "/+$" "" path in
+let GcRootPrefixContract =
+  std.contract.from_predicate (fun value =>
+    std.is_string value
+    && std.string.length value <= 256
+    && std.string.is_match "^/[^\\x00-\\x1f\\x7f\\\\]+$" value
+    && TrimSlashes value != ""
+    && !(std.string.is_match "(^|/)\\.\\.?(/|$)" (TrimSlashes value))
+    && !(std.string.is_match "//" (TrimSlashes value))
+  )
+in
+let ContextNameContract =
+  std.contract.from_predicate (fun value =>
+    std.is_string value
+    && std.string.length value > 0
+    && std.string.length value <= 256
+    && std.string.trim value == value
+    && std.string.is_match "^[^\\x00-\\x1f\\x7f]+$" value
+  )
+in
+let WithinPrefix = fun path prefix =>
+  let p = TrimSlashes path in
+  let q = TrimSlashes prefix in
+  p == q
+  || (
+    std.string.length p > std.string.length q
+    && std.string.substring 0 (std.string.length q + 1) p == q
+    ++ "/"
+  )
+in
+let PrefixesOverlap = fun left right => WithinPrefix left right || WithinPrefix right left in
+let ShadowIsolationShape = {
+  shadow_context | std.contract.from_predicate (fun value => value == "kiln/ci-shadow"),
+  legacy_context | ContextNameContract,
+  production_context | std.contract.from_predicate (fun value => value == "kiln/ci"),
+  shadow_gc_root_prefix | GcRootPrefixContract,
+  legacy_gc_root_prefixes
+    | std.contract.from_predicate (fun value =>
+      std.is_array value && std.array.length value >= 1 && std.array.length value <= 64
+    )
+    | Array GcRootPrefixContract,
+  production_gc_root_prefix | GcRootPrefixContract,
+  # Strictly read-only binary cache and disabled production effects.
+  cache_access | std.contract.from_predicate (fun value => value == "read_only"),
+  production_effects | std.contract.from_predicate (fun value => value == "disabled"),
+}
+in
+let ShadowIsolationDisjointness =
+  std.contract.custom (fun label value =>
+    if value.legacy_context == value.shadow_context
+    || value.legacy_context == value.production_context then
+      'Error { message = "shadow isolation contexts must be pairwise distinct" }
+    else if PrefixesOverlap value.shadow_gc_root_prefix value.production_gc_root_prefix then
+      'Error { message = "shadow GC-root prefix overlaps the production GC-root prefix" }
+    else if std.array.any (fun legacy => PrefixesOverlap value.shadow_gc_root_prefix legacy) value.legacy_gc_root_prefixes then
+      'Error { message = "shadow GC-root prefix overlaps a legacy GC-root prefix" }
+    else
+      'Ok value
+  )
+in
+let ShadowIsolationContract = std.contract.Sequence [ShadowIsolationShape, ShadowIsolationDisjointness] in
+# The shadow aggregate is published only under isolation, and the isolation
+# record is admitted only with the shadow context: `kiln/ci-shadow` requires
+# `shadow_isolation`; `kiln/ci` forbids it.
+let StatusIsolationBinding =
+  std.contract.custom (fun label value =>
+    let shadow = value.context == "kiln/ci-shadow" in
+    let isolated = std.record.has_field "shadow_isolation" value in
+    if shadow && !isolated then
+      'Error { message = "status context kiln/ci-shadow requires shadow_isolation" }
+    else if !shadow && isolated then
+      'Error { message = "shadow_isolation is admitted only with status context kiln/ci-shadow" }
+    else
+      'Ok value
+  )
+in
 let SecretName =
   std.contract.from_predicate (fun value =>
     std.is_string value
@@ -164,10 +243,12 @@ let ServiceProfileContract = {
       owner | OwnerContract,
       repository | ComponentContract,
       context | StatusContextContract,
+      shadow_isolation | ShadowIsolationContract | optional,
       maximum_response_bytes | BoundedIntegerContract 1 4194304,
       maximum_pages | BoundedIntegerContract 1 100,
       timeout_ms | BoundedIntegerContract 1 120000,
-    },
+    }
+    | StatusIsolationBinding,
   workflow | WorkflowContract,
   non_claims | std.contract.from_predicate (fun value => value == RequiredNonClaims),
 }
@@ -202,6 +283,7 @@ in
   Blake3 = Blake3Contract,
   Owner = OwnerContract,
   StatusContext = StatusContextContract,
+  ShadowIsolation = ShadowIsolationContract,
   Component = ComponentContract,
   SecretReference = SecretReferenceContract,
   Nullable = NullableContract,

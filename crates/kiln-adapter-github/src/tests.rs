@@ -1,4 +1,5 @@
 mod export;
+mod shadow_profile;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -168,6 +169,7 @@ fn config(root: &TempDir) -> GithubConfig {
             owner: "octocat".into(),
             repository: "hello-world".into(),
             context: "kiln/ci".into(),
+            shadow_isolation: None,
             maximum_response_bytes: 65536,
             maximum_pages: 2,
             timeout_ms: 500,

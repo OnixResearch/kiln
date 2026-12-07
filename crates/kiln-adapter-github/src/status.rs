@@ -10,6 +10,8 @@ use bounded_exec::{
     TerminationScope, run,
 };
 
+use kiln_ci_core::forge_projection::StatusContext;
+use kiln_ci_core::parity_cutover::ShadowIsolationPolicy;
 use kiln_types::ContentId;
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
@@ -214,6 +216,12 @@ pub struct StatusConfig {
     pub owner: String,
     pub repository: String,
     pub context: String,
+    /// Isolation proof for the shadow aggregate. Required exactly when
+    /// `context` is `kiln/ci-shadow` and forbidden for every other context, so a
+    /// profile can never publish the shadow context unisolated nor attach a
+    /// shadow policy to the authoritative `kiln/ci` context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow_isolation: Option<ShadowIsolationPolicy>,
     pub maximum_response_bytes: usize,
     pub maximum_pages: usize,
     pub timeout_ms: u64,
@@ -284,6 +292,7 @@ pub trait StatusPort {
 // r[impl kiln.github.status]
 pub fn admit_status_config(config: &StatusConfig) -> PortResult<()> {
     admit_binding(&config.owner, &config.repository, &config.context)?;
+    admit_shadow_isolation(&config.context, config.shadow_isolation.as_ref())?;
     if !(1..=4_194_304).contains(&config.maximum_response_bytes)
         || !(1..=100).contains(&config.maximum_pages)
         || !(1..=120_000).contains(&config.timeout_ms)
@@ -295,6 +304,73 @@ pub fn admit_status_config(config: &StatusConfig) -> PortResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Shadow context if and only if isolated. Fails closed when the shadow
+/// context lacks a policy that [`StatusContext::shadow_aggregate`] accepts
+/// (collision, writable cache, enabled production effects, GC-root overlap),
+/// and when any other context carries a shadow policy.
+fn admit_shadow_isolation(
+    context: &str,
+    isolation: Option<&ShadowIsolationPolicy>,
+) -> PortResult<()> {
+    let shadow = StatusContext::parse(context)
+        .map_err(|_| {
+            domain(
+                "github_status_config",
+                "status",
+                "GitHub status binding is invalid",
+            )
+        })?
+        .is_shadow();
+    match (shadow, isolation) {
+        (true, Some(policy)) => {
+            let admitted = StatusContext::shadow_aggregate(policy).map_err(|_| {
+                domain(
+                    "github_status_shadow_isolation",
+                    "status.shadow_isolation",
+                    "The shadow status context requires a valid shadow isolation policy",
+                )
+            })?;
+            if admitted.as_str() != context {
+                return Err(domain(
+                    "github_status_shadow_isolation",
+                    "status.shadow_isolation",
+                    "The shadow isolation policy names a different shadow context",
+                ));
+            }
+            Ok(())
+        }
+        (true, None) => Err(domain(
+            "github_status_shadow_unisolated",
+            "status.shadow_isolation",
+            "The shadow status context requires a shadow isolation policy",
+        )),
+        (false, Some(_)) => Err(domain(
+            "github_status_shadow_mixed",
+            "status.shadow_isolation",
+            "A shadow isolation policy is admitted only with the shadow status context",
+        )),
+        (false, None) => Ok(()),
+    }
+}
+
+/// Admit publication of `plan` under `config`: the plan must belong to the
+/// admitted binding, and the configuration itself must be admissible (so the
+/// shadow context is published only under a valid isolation policy).
+pub fn admit_plan_for_config(config: &StatusConfig, plan: &StatusPlan) -> PortResult<()> {
+    admit_status_config(config)?;
+    if plan.owner != config.owner
+        || plan.repository != config.repository
+        || plan.context != config.context
+    {
+        return Err(domain(
+            "github_status_plan",
+            "status",
+            "Status plan does not match the admitted configuration",
+        ));
+    }
+    admit_plan(plan)
 }
 
 fn admit_binding(owner: &str, repository: &str, context: &str) -> PortResult<()> {
@@ -494,18 +570,7 @@ impl GithubStatusClient {
     }
 
     fn admit(&self, plan: &StatusPlan) -> PortResult<()> {
-        admit_plan(plan)?;
-        if plan.owner != self.config.owner
-            || plan.repository != self.config.repository
-            || plan.context != self.config.context
-        {
-            return Err(domain(
-                "github_status_plan",
-                "status",
-                "Status plan does not match the admitted client",
-            ));
-        }
-        Ok(())
+        admit_plan_for_config(&self.config, plan)
     }
 
     fn request(&self, method: &str, path: &str) -> PortResult<ureq::Request> {
@@ -897,6 +962,7 @@ mod tests {
             owner: "example".into(),
             repository: "project".into(),
             context: "kiln/ci".into(),
+            shadow_isolation: None,
             maximum_response_bytes: 65_536,
             maximum_pages: 3,
             timeout_ms: 500,
@@ -1675,6 +1741,7 @@ mod dns_tests {
             owner: "octocat".to_string(),
             repository: "hello-world".to_string(),
             context: "kiln".to_string(),
+            shadow_isolation: None,
             maximum_response_bytes: 65_536,
             maximum_pages: 1,
             timeout_ms: 1000,

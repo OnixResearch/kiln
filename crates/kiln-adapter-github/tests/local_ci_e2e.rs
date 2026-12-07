@@ -600,6 +600,7 @@ impl Fixture {
                 owner: OWNER.to_string(),
                 repository: REPOSITORY.to_string(),
                 context: "kiln/ci".to_string(),
+                shadow_isolation: None,
                 maximum_response_bytes: 65_536,
                 maximum_pages: 2,
                 timeout_ms: 5_000,

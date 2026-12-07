@@ -40,8 +40,10 @@ fun input =>
         webhook_secret | c.SecretReference,
         status_secret | c.SecretReference,
         # Optional shadow mode: "kiln/ci-shadow" publishes the isolated shadow
-        # aggregate; omitted keeps the authoritative "kiln/ci" default.
+        # aggregate and REQUIRES `shadow_isolation`; omitted keeps the
+        # authoritative "kiln/ci" default, which FORBIDS `shadow_isolation`.
         status_context | c.StatusContext | optional,
+        shadow_isolation | c.ShadowIsolation | optional,
         workflow | c.Workflow,
       }
   in
@@ -69,18 +71,25 @@ fun input =>
     maximum_active_runs = ActiveRuns,
     webhook_secret = settings.webhook_secret,
     status_secret = settings.status_secret,
-    status = {
-      owner = settings.owner,
-      repository = settings.repository,
-      context =
-        if std.record.has_field "status_context" settings then
-          settings.status_context
+    status =
+      {
+        owner = settings.owner,
+        repository = settings.repository,
+        context =
+          if std.record.has_field "status_context" settings then
+            settings.status_context
+          else
+            "kiln/ci",
+        maximum_response_bytes = StatusResponseBytes,
+        maximum_pages = StatusPages,
+        timeout_ms = StatusMilliseconds,
+      }
+      & (
+        if std.record.has_field "shadow_isolation" settings then
+          { shadow_isolation = settings.shadow_isolation }
         else
-          "kiln/ci",
-      maximum_response_bytes = StatusResponseBytes,
-      maximum_pages = StatusPages,
-      timeout_ms = StatusMilliseconds,
-    },
+          {}
+      ),
     workflow = settings.workflow,
     non_claims = c.NonClaims,
   }
