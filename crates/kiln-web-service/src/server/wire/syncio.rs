@@ -34,14 +34,18 @@ impl std::io::Write for DeadlineStream {
 }
 
 // r[impl kiln.web.authentication]
+// r[impl kiln.aspen_molten.capability_auth]
 pub(crate) fn authenticate_http(
     request: &super::framing::Request,
     context: &crate::server::boot::runtime::Context<'_>,
 ) -> Result<Option<crate::access::Principal>, crate::engine::ApiResponse> {
-    let principal = context.credentials.authenticate_request(
+    let decision = context.credentials.authenticate_http_target(
         super::framing::header(request, "authorization"),
         super::framing::header(request, "x-kiln-proxy-key"),
         super::framing::header(request, "x-kiln-principal"),
+        &request.method,
+        &request.target,
+        crate::host::wall_ms(),
     );
     let host = context
         .profile
@@ -55,7 +59,7 @@ pub(crate) fn authenticate_http(
         return Err(crate::server::dispatch::bridge::denied(
             request,
             context,
-            principal.as_ref(),
+            decision.audit_principal(),
             403,
             "origin_denied",
         ));
@@ -69,7 +73,7 @@ pub(crate) fn authenticate_http(
             "identity_header_denied",
         ));
     }
-    if principal.is_none()
+    if matches!(decision, crate::auth::HttpAuthDecision::Unauthenticated)
         && (super::framing::header(request, "x-kiln-proxy-key").is_some()
             || super::framing::header(request, "x-kiln-principal").is_some())
     {
@@ -81,5 +85,25 @@ pub(crate) fn authenticate_http(
             "proxy_identity_denied",
         ));
     }
-    Ok(principal)
+    match decision {
+        crate::auth::HttpAuthDecision::Admitted(principal) => Ok(Some(principal)),
+        crate::auth::HttpAuthDecision::Unauthenticated => Ok(None),
+        crate::auth::HttpAuthDecision::Forbidden {
+            status,
+            principal,
+            code,
+        } => {
+            let mut response = crate::server::dispatch::bridge::denied(
+                request,
+                context,
+                principal.as_ref(),
+                status,
+                code,
+            );
+            response
+                .headers
+                .push(("Cache-Control", "no-store".to_owned()));
+            Err(response)
+        }
+    }
 }

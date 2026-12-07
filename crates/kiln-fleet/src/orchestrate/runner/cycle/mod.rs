@@ -3,6 +3,7 @@
 pub(crate) mod concurrent;
 pub(crate) mod converge;
 mod init;
+pub(crate) mod molten_coord;
 pub(crate) mod occupancy;
 pub(crate) mod reconcile_driver;
 pub(crate) mod sessions;
@@ -72,6 +73,7 @@ pub struct Dispatcher {
     pub(crate) merge_train_step_interval_ms: u64,
     pub(crate) shutdown_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) coordination_gate: std::sync::Arc<dyn concurrent::CoordinatorLeaseGate>,
+    pub(crate) molten_driver: Option<std::sync::Arc<molten_coord::MoltenCoordinationDriver>>,
     pub(crate) fast_lane_interval_override_ms: Option<u64>,
 }
 
@@ -145,6 +147,7 @@ impl Dispatcher {
             merge_train_step_interval_ms: DEFAULT_MERGE_TRAIN_STEP_INTERVAL_MS,
             shutdown_flag: None,
             coordination_gate,
+            molten_driver: None,
             fast_lane_interval_override_ms: None,
         })
     }
@@ -197,10 +200,156 @@ impl Dispatcher {
     where
         F: Fn(&str, u64) -> Option<u64> + Send + Sync + 'static,
     {
+        self.molten_driver = None;
         self.coordination_gate = std::sync::Arc::new(concurrent::ClosureCoordinatorLease::new(
             &self.service.config.machine,
             std::sync::Arc::new(check),
         ));
+    }
+
+    // r[impl kiln.aspen_molten.consensus_coordination]
+    // r[impl kiln.fleet.dispatcher_concurrent_tasks]
+    /// Attach a real `molten-raft-core` + `molten-coordination-core` consensus
+    /// driver covering `voters` (3 or 5 static voters), elect `initial_leader`
+    /// through Raft quorum replication, and bind the issued monotonic
+    /// `FencingToken` into [`Self::coordination_gate`].
+    ///
+    /// # Errors
+    /// Returns a diagnostic if voter admission, Raft election, or coordination
+    /// fencing token binding fails.
+    pub fn enable_molten_coordination(
+        &mut self,
+        voters: Vec<String>,
+        initial_leader: &str,
+        lease_ttl_ms: u64,
+        now_ms: u64,
+    ) -> Result<u64, String> {
+        let driver = std::sync::Arc::new(molten_coord::MoltenCoordinationDriver::new_cluster(
+            &self.service.config.machine,
+            voters,
+            lease_ttl_ms,
+        )?);
+        let token = driver.elect_leader(initial_leader, now_ms)?;
+        self.coordination_gate = std::sync::Arc::clone(&driver)
+            as std::sync::Arc<dyn concurrent::CoordinatorLeaseGate>;
+        self.molten_driver = Some(driver);
+        Ok(token.token)
+    }
+
+    /// Trigger a real Raft term-bumping failover election to `new_leader` on the
+    /// attached Molten coordination driver, returning the new strictly higher
+    /// `molten-coordination-core` fencing token.
+    ///
+    /// # Errors
+    /// Returns an error if Molten coordination is not enabled or quorum election fails.
+    pub fn molten_failover_leader(&self, new_leader: &str, now_ms: u64) -> Result<u64, String> {
+        let driver = self
+            .molten_driver
+            .as_ref()
+            .ok_or_else(|| "molten coordination driver is not enabled".to_owned())?;
+        let token = driver.elect_leader(new_leader, now_ms)?;
+        Ok(token.token)
+    }
+
+    /// Mark a Raft voter partitioned or healed on the attached Molten driver.
+    ///
+    /// # Errors
+    /// Returns an error if Molten coordination is not enabled.
+    pub fn molten_set_node_partitioned(
+        &self,
+        node_id: &str,
+        partitioned: bool,
+    ) -> Result<(), String> {
+        let driver = self
+            .molten_driver
+            .as_ref()
+            .ok_or_else(|| "molten coordination driver is not enabled".to_owned())?;
+        driver.set_node_partitioned(node_id, partitioned);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn molten_raft_term(&self) -> u64 {
+        self.molten_driver
+            .as_ref()
+            .map_or(0, |driver| driver.current_raft_term())
+    }
+
+    #[must_use]
+    pub fn molten_commit_index(&self) -> u64 {
+        self.molten_driver
+            .as_ref()
+            .map_or(0, |driver| driver.current_commit_index())
+    }
+
+    #[must_use]
+    pub fn molten_active_leader(&self) -> Option<String> {
+        self.molten_driver
+            .as_ref()
+            .and_then(|driver| driver.active_leader())
+    }
+
+    #[must_use]
+    pub fn molten_active_fencing_token(&self) -> Option<u64> {
+        self.molten_driver
+            .as_ref()
+            .and_then(|driver| driver.active_fencing_token().map(|tok| tok.token))
+    }
+
+    #[must_use]
+    pub fn molten_last_committed_fence(&self) -> u64 {
+        self.molten_driver
+            .as_ref()
+            .map_or(0, |driver| driver.last_committed_fence())
+    }
+
+    // r[impl kiln.fleet.dispatcher_concurrent_tasks]
+    /// Execute a single fast-control sweep + dispatch pass bound to an explicit
+    /// `(leader, epoch, fencing_token)` lease. Rejects stale-leader or
+    /// stale-fencing-token mutations fail-closed before mutating SQLite.
+    ///
+    /// # Errors
+    /// Returns a fence rejection or store diagnostic without committing stale mutations.
+    pub fn fenced_fast_control_tick(
+        &mut self,
+        leader: &str,
+        epoch: u64,
+        fencing_token: u64,
+        now_ms: u64,
+    ) -> Result<TickReport, String> {
+        let lease = concurrent::LeadershipLease {
+            leader: leader.to_owned(),
+            epoch,
+            fencing_token,
+            expires_at_ms: None,
+        };
+        let foreign_state = concurrent::SharedForeignClaimState::new(
+            self.service.swarm.is_some(),
+            self.foreign_stale_ttl_ms,
+            self.foreign_cache.clone(),
+        );
+        self.fast_control_tick(now_ms, &foreign_state, &lease)
+    }
+
+    // r[impl kiln.aspen_molten.consensus_coordination]
+    /// Evaluate the fenced Lattice workflow dispatch hook referencing
+    /// `workflows/kiln-distributed-aspen.ncl` and `workflows/kiln-factory-loop.ncl`.
+    ///
+    /// # Errors
+    /// Fails closed when Molten coordination is unavailable or this coordinator
+    /// does not currently hold a valid Raft + coordination fencing lease.
+    pub fn plan_lattice_workflow_dispatch(
+        &self,
+        backlog_depth: usize,
+        active_workers: usize,
+        now_ms: u64,
+    ) -> Result<serde_json::Value, String> {
+        let driver = self
+            .molten_driver
+            .as_ref()
+            .ok_or_else(|| "molten coordination driver is not enabled".to_owned())?;
+        let plan = driver.plan_lattice_dispatch(backlog_depth, active_workers, now_ms)?;
+        serde_json::to_value(plan).map_err(|err| err.to_string())
     }
 
     /// Override the fast-control lane cadence in milliseconds (clamped to `>= 1` ms)
@@ -210,7 +359,7 @@ impl Dispatcher {
         self.fast_lane_interval_override_ms = Some(interval_ms.max(1));
     }
 
-    // Local concurrent fast/slow lane split foundation; Aspen/Molten fencing & Lattice routing remain in Wave 4.
+    // r[impl kiln.fleet.dispatcher_concurrent_tasks]
     /// Run the dispatcher across bounded concurrent fast-control and
     /// slow-maintenance lanes up to [`super::helpers::constants::MAX_DISPATCH_TICKS`].
     pub fn run(self) {
@@ -218,7 +367,7 @@ impl Dispatcher {
         self.run_concurrent(shutdown);
     }
 
-    // Local concurrent fast/slow lane split foundation; Aspen/Molten fencing & Lattice routing remain in Wave 4.
+    // r[impl kiln.fleet.dispatcher_concurrent_tasks]
     /// Run the concurrent dispatcher lanes until `stop` transitions to `true`
     /// or [`super::helpers::constants::MAX_DISPATCH_TICKS`] elapses.
     pub fn run_until(mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {

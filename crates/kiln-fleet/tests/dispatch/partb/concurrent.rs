@@ -187,7 +187,8 @@ fn drain_watch_events(
 }
 
 #[test]
-// Local concurrent fast/slow lane isolation test (pre-Aspen/Molten coordination foundation).
+// r[verify kiln.fleet.dispatcher_concurrent_tasks]
+// r[verify kiln.fleet.dispatcher_concurrent_tasks.scenario]
 fn slow_reconcile_does_not_stall_claim_expiry_or_work_dispatch_or_watch_deltas()
 -> crate::fixture::TestResult {
     let base_fleet = crate::setup::fleet(false)?;
@@ -361,7 +362,6 @@ fn slow_reconcile_does_not_stall_claim_expiry_or_work_dispatch_or_watch_deltas()
 }
 
 #[test]
-// Local coordinator leadership gate test (pre-Aspen/Molten fencing token wiring).
 fn leadership_coordination_gate_blocks_standby_mutations_until_granted()
 -> crate::fixture::TestResult {
     let base_fleet = crate::setup::fleet(false)?;
@@ -462,5 +462,189 @@ fn leadership_coordination_gate_blocks_standby_mutations_until_granted()
     runner
         .join()
         .map_err(|_| "dispatcher thread panicked during shutdown")?;
+    Ok(())
+}
+
+#[test]
+// r[verify kiln.fleet.dispatcher_concurrent_tasks]
+// r[verify kiln.aspen_molten.consensus_coordination]
+// r[verify kiln.aspen_molten.consensus_coordination.scenario]
+fn molten_raft_fencing_binds_mutations_and_rejects_stale_leader_fail_closed()
+-> crate::fixture::TestResult {
+    let base_fleet = crate::setup::fleet(false)?;
+    let service = build_concurrent_service(&base_fleet, "concurrent-molten-fence.sqlite", false)?;
+    let now_ms = (service.clock)();
+
+    let mut dispatcher = kiln_fleet::dispatch::Dispatcher::new(Arc::clone(&service))?;
+    dispatcher.set_pressure_sampling_enabled(false);
+
+    // 1. Elect local coordinator over a real 3-voter molten-raft-core consensus group.
+    let voters = vec![
+        crate::fixture::COORDINATOR.to_owned(),
+        crate::fixture::PEER.to_owned(),
+        "aspen1".to_owned(),
+    ];
+    let token_1 = dispatcher.enable_molten_coordination(
+        voters,
+        crate::fixture::COORDINATOR,
+        60_000,
+        now_ms,
+    )?;
+    assert_eq!(token_1, 1);
+    assert_eq!(dispatcher.molten_raft_term(), 1);
+    assert!(dispatcher.molten_commit_index() >= 2);
+    assert_eq!(
+        dispatcher.molten_active_leader().as_deref(),
+        Some(crate::fixture::COORDINATOR)
+    );
+
+    // Lattice workflow dispatch hook binds the active Raft term + fencing token.
+    let scale_plan = dispatcher.plan_lattice_workflow_dispatch(10, 2, now_ms + 100)?;
+    assert_eq!(
+        scale_plan.get("workflow_path").and_then(|v| v.as_str()),
+        Some("workflows/kiln-distributed-aspen.ncl")
+    );
+    assert_eq!(
+        scale_plan.get("fencing_token").and_then(|v| v.as_u64()),
+        Some(token_1)
+    );
+    let factory_plan = dispatcher.plan_lattice_workflow_dispatch(1, 4, now_ms + 100)?;
+    assert_eq!(
+        factory_plan.get("workflow_path").and_then(|v| v.as_str()),
+        Some("workflows/kiln-factory-loop.ncl")
+    );
+
+    // 2. Seed an expired claim and execute a fenced fast-control tick with token_1 -> succeeds.
+    let first_claim_id = {
+        let mut store = service.store.open_coordinator()?;
+        let scope = kiln_fleet_core::parse_scope(crate::fixture::REPOSITORY, "crates/molten-a")
+            .map_err(|error| error.message)?;
+        let (outcome, _) = store.fleet_claim(
+            kiln_fleet_core::ClaimCommand::Acquire {
+                scope,
+                holder: kiln_fleet_core::FleetAgent {
+                    tool: "omp".to_owned(),
+                    host: crate::fixture::COORDINATOR.to_owned(),
+                    session: "molten-stale-a".to_owned(),
+                },
+                purpose: "fenced sweep pass 1".to_owned(),
+                lease_ms: 60_000,
+                attempt: None,
+            },
+            now_ms.saturating_sub(120_000),
+            crate::fixture::COORDINATOR,
+            &[],
+        )?;
+        match outcome {
+            kiln_fleet_core::ClaimOutcome::Granted(claim) => claim.identity,
+            other => return Err(format!("expected Granted claim, got {other:?}").into()),
+        }
+    };
+    dispatcher.fenced_fast_control_tick(crate::fixture::COORDINATOR, 1, token_1, now_ms + 200)?;
+    {
+        let mut store = service.store.open_coordinator()?;
+        let state = store.fleet_state()?;
+        assert!(
+            !state
+                .claims
+                .claims
+                .get(&first_claim_id)
+                .is_some_and(|c| c.state == kiln_fleet_core::ClaimState::Open),
+            "expired claim must be swept under valid Molten fencing token"
+        );
+    }
+
+    // 3. Higher-term Raft failover to PEER -> issues strictly higher token_2 > token_1.
+    let token_2 = dispatcher.molten_failover_leader(crate::fixture::PEER, now_ms + 500)?;
+    assert!(token_2 > token_1);
+    assert!(dispatcher.molten_raft_term() >= 2);
+    assert_eq!(
+        dispatcher.molten_active_leader().as_deref(),
+        Some(crate::fixture::PEER)
+    );
+    assert!(
+        dispatcher
+            .plan_lattice_workflow_dispatch(10, 2, now_ms + 600)
+            .is_err(),
+        "deposed leader must not dispatch Lattice workflows"
+    );
+
+    // 4. Seed a second expired claim and attempt mutation with former leader's stale token_1 -> REJECTED fail-closed!
+    let second_claim_id = {
+        let mut store = service.store.open_coordinator()?;
+        let scope = kiln_fleet_core::parse_scope(crate::fixture::REPOSITORY, "crates/molten-b")
+            .map_err(|error| error.message)?;
+        let (outcome, _) = store.fleet_claim(
+            kiln_fleet_core::ClaimCommand::Acquire {
+                scope,
+                holder: kiln_fleet_core::FleetAgent {
+                    tool: "omp".to_owned(),
+                    host: crate::fixture::COORDINATOR.to_owned(),
+                    session: "molten-stale-b".to_owned(),
+                },
+                purpose: "must not be swept by stale leader".to_owned(),
+                lease_ms: 60_000,
+                attempt: None,
+            },
+            now_ms.saturating_sub(120_000),
+            crate::fixture::COORDINATOR,
+            &[],
+        )?;
+        match outcome {
+            kiln_fleet_core::ClaimOutcome::Granted(claim) => claim.identity,
+            other => return Err(format!("expected Granted claim, got {other:?}").into()),
+        }
+    };
+    let stale_err = dispatcher
+        .fenced_fast_control_tick(crate::fixture::COORDINATOR, 1, token_1, now_ms + 700)
+        .err()
+        .ok_or("stale-leader mutation must be rejected fail-closed")?;
+    assert!(
+        stale_err.starts_with("stale_fencing_token:")
+            || stale_err.starts_with("stale_leader_fence:"),
+        "unexpected stale-leader error: {stale_err}"
+    );
+    {
+        let mut store = service.store.open_coordinator()?;
+        let state = store.fleet_state()?;
+        assert!(
+            state
+                .claims
+                .claims
+                .get(&second_claim_id)
+                .is_some_and(|c| c.state == kiln_fleet_core::ClaimState::Open),
+            "rejected stale-leader mutation must NOT have mutated SQLite"
+        );
+    }
+
+    // 5. Re-elect local coordinator in a higher term -> token_3 > token_2 commits cleanly,
+    //    while token_2 remains rejected as stale.
+    let token_3 = dispatcher.molten_failover_leader(crate::fixture::COORDINATOR, now_ms + 1_000)?;
+    assert!(token_3 > token_2);
+    let term_3 = dispatcher.molten_raft_term();
+    assert!(
+        dispatcher
+            .fenced_fast_control_tick(crate::fixture::COORDINATOR, term_3, token_2, now_ms + 1_100)
+            .is_err(),
+        "superseded fencing token must still be rejected fail-closed"
+    );
+    dispatcher.fenced_fast_control_tick(
+        crate::fixture::COORDINATOR,
+        term_3,
+        token_3,
+        now_ms + 1_200,
+    )?;
+    {
+        let mut store = service.store.open_coordinator()?;
+        let state = store.fleet_state()?;
+        assert!(
+            !state
+                .claims
+                .claims
+                .get(&second_claim_id)
+                .is_some_and(|c| c.state == kiln_fleet_core::ClaimState::Open),
+            "re-elected leader with fresh fencing token must sweep claim"
+        );
+    }
     Ok(())
 }

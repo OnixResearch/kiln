@@ -6,6 +6,9 @@ use kiln_ci_core::ci_scheduler::{CancelReason, StepExecutionState};
 use kiln_types::{Alias, AttemptId, DEFAULT_MAX_ID_BYTES};
 
 use crate::jobrunner::exec::cfg::DEFAULT_STEP_CONCURRENCY;
+use crate::jobrunner::molten_dag::{
+    MoltenDagExecutionSummary, MoltenDagHostPool, MoltenJobDagSession, canonical_step_output_value,
+};
 use crate::jobrunner::slice_and_triage::{
     AdmittedStepSchedule, BoundedStderrExcerpt, EnrichedJobTriageAction, JobSlicePlan,
     build_admitted_step_tracker, effective_step_retry_limit, job_step_stack_identity,
@@ -26,6 +29,7 @@ pub struct JobExecutionReport {
     pub skipped_steps: Vec<String>,
     pub auto_retries: u32,
     pub handoffs: Vec<JobFailureHandoffRecord>,
+    pub molten_summary: Option<MoltenDagExecutionSummary>,
 }
 
 struct StepContext<'a> {
@@ -123,6 +127,7 @@ pub(crate) fn run_job_detailed(
             skipped_steps: Vec::new(),
             auto_retries: 0,
             handoffs: Vec::new(),
+            molten_summary: None,
         });
     }
     let _slot = crate::jobrunner::rpc::beat::acquire_slot(profile)?;
@@ -151,6 +156,7 @@ pub(crate) fn run_job_detailed(
             skipped_steps,
             auto_retries: 0,
             handoffs: Vec::new(),
+            molten_summary: None,
         });
     };
 
@@ -171,12 +177,20 @@ pub(crate) fn run_job_detailed(
     execute_dag_schedule(&step_ctx, &mut schedule, &state_dir, slice_plan)
 }
 
+// r[impl kiln.aspen_molten.job_dag_dataspace]
 fn execute_dag_schedule(
     ctx: &StepContext<'_>,
     schedule: &mut AdmittedStepSchedule,
     state_dir: &std::path::Path,
     slice_plan: Option<&JobSlicePlan>,
 ) -> Result<JobExecutionReport, String> {
+    let mut molten_session = MoltenJobDagSession::from_admitted_schedule(
+        &ctx.binding.id,
+        ctx.profile,
+        schedule,
+        slice_plan,
+        &MoltenDagHostPool::local_default(),
+    )?;
     let max_concurrency = ctx
         .profile
         .max_step_concurrency
@@ -202,7 +216,7 @@ fn execute_dag_schedule(
             }
 
             if !stop_dispatch {
-                let ready = collect_ready_pending_steps(schedule);
+                let ready = collect_ready_pending_steps(schedule, &molten_session, &in_flight);
                 for node_id in ready {
                     if in_flight.len() >= max_concurrency {
                         break;
@@ -222,6 +236,7 @@ fn execute_dag_schedule(
                         .map_err(|err| {
                             format!("step tracker start failed ({}): {}", err.code, err.message)
                         })?;
+                    molten_session.offload_step(&node_id, attempt_id.as_str())?;
                     in_flight.insert(node_id.clone());
                     spawn_step_attempt(
                         scope,
@@ -257,6 +272,13 @@ fn execute_dag_schedule(
                     let _ignored = schedule
                         .tracker
                         .complete_step(&alias, &message.attempt_id, false);
+                    let _ignored = molten_session.record_step_failed(
+                        &message.node_id,
+                        message.attempt_id.as_str(),
+                        1,
+                        "fatal_step_error",
+                        true,
+                    );
                     schedule.tracker.cancel_downstream_pending(&alias);
                     stop_dispatch = true;
                     if fatal_error.is_none() {
@@ -270,6 +292,13 @@ fn execute_dag_schedule(
                     let _ignored = schedule
                         .tracker
                         .acknowledge_cancel(&alias, &message.attempt_id);
+                    molten_session.record_step_failed(
+                        &message.node_id,
+                        message.attempt_id.as_str(),
+                        130,
+                        "cancelled",
+                        true,
+                    )?;
                     schedule.tracker.cancel_downstream_pending(&alias);
                     stop_dispatch = true;
                     cancelled_exit = true;
@@ -284,6 +313,11 @@ fn execute_dag_schedule(
                                 err.code, err.message
                             )
                         })?;
+                    molten_session.record_step_completed(
+                        &message.node_id,
+                        message.attempt_id.as_str(),
+                        canonical_step_output_value(&message.node_id, message.attempt_id.as_str(), 0),
+                    )?;
                     executed_steps.push(message.node_id.clone());
                     let stack_identity =
                         job_step_stack_identity(ctx.binding, &message.node_id, slice_plan);
@@ -333,6 +367,13 @@ fn execute_dag_schedule(
                             attempt_number,
                             spec,
                         } if !stop_dispatch && !ctx.cancellation.load(Ordering::SeqCst) => {
+                            molten_session.record_step_failed(
+                                &message.node_id,
+                                message.attempt_id.as_str(),
+                                code,
+                                spec.failure_class.as_str(),
+                                false,
+                            )?;
                             history.prior_attempts = *attempt_number;
                             persist_retry_history(
                                 state_dir,
@@ -353,6 +394,8 @@ fn execute_dag_schedule(
                                         err.code, err.message
                                     )
                                 })?;
+                            molten_session
+                                .offload_step(&message.node_id, next_attempt_id.as_str())?;
                             auto_retries = auto_retries.saturating_add(1);
                             in_flight.insert(message.node_id.clone());
                             spawn_step_attempt(
@@ -366,6 +409,13 @@ fn execute_dag_schedule(
                             );
                         }
                         EnrichedJobTriageAction::AutoRetry { spec, .. } => {
+                            molten_session.record_step_failed(
+                                &message.node_id,
+                                message.attempt_id.as_str(),
+                                code,
+                                spec.failure_class.as_str(),
+                                true,
+                            )?;
                             persist_retry_history(
                                 state_dir,
                                 &retry_key,
@@ -383,6 +433,13 @@ fn execute_dag_schedule(
                         | EnrichedJobTriageAction::DispatchEnrichedRepair(_)
                         | EnrichedJobTriageAction::Escalate { .. } => {
                             let spec_ref = action.spec();
+                            molten_session.record_step_failed(
+                                &message.node_id,
+                                message.attempt_id.as_str(),
+                                code,
+                                spec_ref.failure_class.as_str(),
+                                true,
+                            )?;
                             persist_retry_history(
                                 state_dir,
                                 &retry_key,
@@ -423,11 +480,13 @@ fn execute_dag_schedule(
         return Err(err);
     }
 
-    let exit_code = if cancelled_exit || ctx.cancellation.load(Ordering::SeqCst) {
+    let is_cancelled = cancelled_exit || ctx.cancellation.load(Ordering::SeqCst);
+    let exit_code = if is_cancelled {
         130
     } else {
         failure_exit_code.unwrap_or(0)
     };
+    molten_session.record_dag_terminal(exit_code, is_cancelled)?;
 
     Ok(JobExecutionReport {
         exit_code,
@@ -436,12 +495,17 @@ fn execute_dag_schedule(
         skipped_steps: schedule.skipped_steps.clone(),
         auto_retries,
         handoffs,
+        molten_summary: Some(molten_session.summary()),
     })
 }
 
-fn collect_ready_pending_steps(schedule: &AdmittedStepSchedule) -> Vec<String> {
+fn collect_ready_pending_steps(
+    schedule: &AdmittedStepSchedule,
+    molten_session: &MoltenJobDagSession,
+    in_flight: &BTreeSet<String>,
+) -> Vec<String> {
     let mut ready = Vec::new();
-    for node_id in &schedule.execution_order {
+    for node_id in molten_session.ready_steps(in_flight) {
         let Ok(alias) = Alias::new(node_id.clone()) else {
             continue;
         };
@@ -453,7 +517,7 @@ fn collect_ready_pending_steps(schedule: &AdmittedStepSchedule) -> Vec<String> {
         }
         let deps_succeeded = schedule
             .effective_deps
-            .get(node_id)
+            .get(&node_id)
             .into_iter()
             .flat_map(|deps| deps.iter())
             .all(|dep_id| {
@@ -465,7 +529,7 @@ fn collect_ready_pending_steps(schedule: &AdmittedStepSchedule) -> Vec<String> {
                 })
             });
         if deps_succeeded {
-            ready.push(node_id.clone());
+            ready.push(node_id);
         }
     }
     ready

@@ -8,6 +8,7 @@
 pub mod cache;
 pub(crate) mod exec;
 pub mod materialize;
+pub mod molten_dag;
 pub(crate) mod rpc;
 mod runner;
 #[cfg(test)]
@@ -19,6 +20,9 @@ pub mod writeback;
 pub use exec::cfg::{SourceContext, Step, WorkerProfile};
 pub use kiln_cairn_service::source_auth;
 pub use kiln_review_service::files;
+pub use molten_dag::{
+    MoltenDagExecutionSummary, MoltenDagHostPool, MoltenJobDagSession, MoltenStepSpec,
+};
 pub use rpc::{ExecutionBinding, ExecutionLogUpload, LogBounds, ServiceClient, ServiceConnection};
 pub use runner::{JobExecutionReport, run_job, run_job_with_launch, run_job_with_slice};
 pub use slice_and_triage::{

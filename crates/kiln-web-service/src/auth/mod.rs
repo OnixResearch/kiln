@@ -1,9 +1,13 @@
 use hmac::Mac as _;
 
+pub(crate) mod capability;
+
 #[cfg(test)]
 mod tests;
 
 type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+
+const WORKER_AUTHORITY_KEY_CONTEXT: &str = "kiln.web.worker-capability-authority.ed25519.v1";
 
 // HMAC verification avoids data-dependent byte comparison of bearer secrets.
 pub(crate) struct TokenVerifier {
@@ -94,10 +98,33 @@ fn file_fingerprint(path: &std::path::Path) -> Option<(std::time::SystemTime, u6
     Some((modified, metadata.len(), *blake3::hash(&bytes).as_bytes()))
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum HttpAuthDecision {
+    Admitted(crate::access::Principal),
+    Unauthenticated,
+    Forbidden {
+        status: u16,
+        principal: Option<crate::access::Principal>,
+        code: &'static str,
+    },
+}
+
+impl HttpAuthDecision {
+    pub(crate) fn audit_principal(&self) -> Option<&crate::access::Principal> {
+        match self {
+            Self::Admitted(principal) => Some(principal),
+            Self::Forbidden { principal, .. } => principal.as_ref(),
+            Self::Unauthenticated => None,
+        }
+    }
+}
+
 // r[impl kiln.web.authentication]
+// r[impl kiln.aspen_molten.capability_auth]
 pub(crate) struct Credentials {
     operator: TokenVerifier,
-    worker: TokenVerifier,
+    legacy_worker_seed: TokenVerifier,
+    worker_authority: capability::WorkerCapabilityAuthority,
     viewers: Vec<(crate::access::Principal, TokenVerifier)>,
     proxy: Option<TokenVerifier>,
     feed: Option<FeedToken>,
@@ -114,6 +141,12 @@ impl Credentials {
             zeroize::Zeroizing::new(crate::cfgmodel::read_token(&profile.operator_token_file)?);
         let worker =
             zeroize::Zeroizing::new(crate::cfgmodel::read_token(&profile.worker_token_file)?);
+        let worker_authority_seed =
+            zeroize::Zeroizing::new(blake3::derive_key(WORKER_AUTHORITY_KEY_CONTEXT, &worker));
+        let worker_authority = capability::WorkerCapabilityAuthority::from_seed(
+            *worker_authority_seed,
+            &profile.origin,
+        )?;
         let feed = profile
             .feeds
             .as_ref()
@@ -143,17 +176,18 @@ impl Credentials {
             }
             verifiers.push(TokenVerifier::new(secret)?);
         }
-        Self::assemble(profile, access, verifiers)
+        Self::assemble(profile, access, verifiers, worker_authority)
     }
 
     fn assemble(
         profile: &crate::profile::ServiceProfile,
         access: crate::access::AccessProfile,
         verifiers: Vec<TokenVerifier>,
+        worker_authority: capability::WorkerCapabilityAuthority,
     ) -> Result<Self, String> {
         let mut verifiers = verifiers.into_iter();
         let operator = verifiers.next().ok_or("operator credential unavailable")?;
-        let worker = verifiers.next().ok_or("worker credential unavailable")?;
+        let legacy_worker_seed = verifiers.next().ok_or("worker credential unavailable")?;
         let feed_path = profile.feeds.as_ref().map(|feeds| feeds.token_file.clone());
         let feed = match feed_path {
             Some(path) => Some(FeedToken::new(
@@ -181,7 +215,8 @@ impl Credentials {
         let proxy = verifiers.next();
         Ok(Self {
             operator,
-            worker,
+            legacy_worker_seed,
+            worker_authority,
             viewers,
             proxy,
             feed,
@@ -189,16 +224,33 @@ impl Credentials {
         })
     }
 
+    // r[impl kiln.aspen_molten.capability_auth]
     pub(crate) fn authenticate(
         &self,
         authorization: Option<&str>,
     ) -> Option<crate::access::Principal> {
+        self.authenticate_at(authorization, crate::host::wall_ms())
+    }
+
+    // r[impl kiln.aspen_molten.capability_auth]
+    pub(crate) fn authenticate_at(
+        &self,
+        authorization: Option<&str>,
+        now_ms: u64,
+    ) -> Option<crate::access::Principal> {
         let candidate = authorization?.strip_prefix("Bearer ")?;
+        if candidate.starts_with(capability::WORKER_UCAN_PREFIX) {
+            return self
+                .worker_authority
+                .verify_liveness(candidate, now_ms)
+                .ok()
+                .map(|grant| grant.principal);
+        }
         if !token(candidate) {
             return None;
         }
         let is_operator = self.operator.matches(candidate.as_bytes());
-        let is_worker = self.worker.matches(candidate.as_bytes());
+        let is_legacy_worker = self.legacy_worker_seed.matches(candidate.as_bytes());
         if is_operator {
             Some(crate::access::Principal {
                 id: "local:operator".into(),
@@ -206,13 +258,9 @@ impl Credentials {
                 role: crate::engine::Role::Operator,
                 agent: None,
             })
-        } else if is_worker {
-            Some(crate::access::Principal {
-                id: "local:worker".into(),
-                label: "Registered worker".into(),
-                role: crate::engine::Role::Worker,
-                agent: None,
-            })
+        } else if is_legacy_worker {
+            // Static shared worker secrets are never admitted as worker principals.
+            None
         } else {
             self.viewers
                 .iter()
@@ -244,12 +292,150 @@ impl Credentials {
         }
     }
 
+    // r[impl kiln.aspen_molten.capability_auth]
+    pub(crate) fn authenticate_http_target(
+        &self,
+        authorization: Option<&str>,
+        proxy_key: Option<&str>,
+        principal: Option<&str>,
+        method: &str,
+        target: &str,
+        now_ms: u64,
+    ) -> HttpAuthDecision {
+        if proxy_key.is_some() || principal.is_some() {
+            return match self.authenticate_request(authorization, proxy_key, principal) {
+                Some(admitted) => HttpAuthDecision::Admitted(admitted),
+                None => HttpAuthDecision::Unauthenticated,
+            };
+        }
+        let Some(candidate) = authorization.and_then(|value| value.strip_prefix("Bearer ")) else {
+            return HttpAuthDecision::Unauthenticated;
+        };
+        let path = target
+            .split_once('?')
+            .map_or(target, |(prefix, _)| prefix);
+        if candidate.starts_with(capability::WORKER_UCAN_PREFIX) {
+            return self.authenticate_worker_ucan_http(candidate, method, target, path, now_ms);
+        }
+        if !token(candidate) {
+            return HttpAuthDecision::Unauthenticated;
+        }
+        if self.operator.matches(candidate.as_bytes()) {
+            return HttpAuthDecision::Admitted(crate::access::Principal {
+                id: "local:operator".into(),
+                label: "Local operator".into(),
+                role: crate::engine::Role::Operator,
+                agent: None,
+            });
+        }
+        if self.legacy_worker_seed.matches(candidate.as_bytes()) {
+            // Reject static shared 64-hex worker secrets fail-closed on every route:
+            // worker action routes fail with 401 unauthorized; non-worker `/api/` routes
+            // fail with 403 scope denial without ever admitting a worker principal.
+            if path.starts_with("/api/")
+                && !path.starts_with("/api/triggers/")
+                && capability::WorkerRouteScope::from_http(method, target).is_none()
+            {
+                let (status, code) = non_worker_route_denial(path);
+                return HttpAuthDecision::Forbidden {
+                    status,
+                    principal: None,
+                    code,
+                };
+            }
+            return HttpAuthDecision::Unauthenticated;
+        }
+        match self
+            .viewers
+            .iter()
+            .find(|(_, verifier)| verifier.matches(candidate.as_bytes()))
+            .map(|(viewer, _)| viewer.clone())
+        {
+            Some(viewer) => HttpAuthDecision::Admitted(viewer),
+            None => HttpAuthDecision::Unauthenticated,
+        }
+    }
+
+    fn authenticate_worker_ucan_http(
+        &self,
+        candidate: &str,
+        method: &str,
+        target: &str,
+        path: &str,
+        now_ms: u64,
+    ) -> HttpAuthDecision {
+        let Some(required_scope) = capability::WorkerRouteScope::from_http(method, target) else {
+            return match self.worker_authority.verify_liveness(candidate, now_ms) {
+                Ok(grant) => {
+                    let (status, code) = non_worker_route_denial(path);
+                    HttpAuthDecision::Forbidden {
+                        status,
+                        principal: Some(grant.principal),
+                        code,
+                    }
+                }
+                Err(_) => HttpAuthDecision::Unauthenticated,
+            };
+        };
+        match self
+            .worker_authority
+            .verify_for_scope(candidate, &required_scope, now_ms)
+        {
+            Ok(grant) => HttpAuthDecision::Admitted(grant.principal),
+            Err(capability::CapabilityAuthError::ScopeDenied) => {
+                let audit_principal = self
+                    .worker_authority
+                    .verify_liveness(candidate, now_ms)
+                    .ok()
+                    .map(|grant| grant.principal);
+                HttpAuthDecision::Forbidden {
+                    status: 403,
+                    principal: audit_principal,
+                    code: "capability_scope_denied",
+                }
+            }
+            Err(_) => HttpAuthDecision::Unauthenticated,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn authenticate_worker_capability(
+        &self,
+        authorization: Option<&str>,
+        scope: &capability::WorkerRouteScope,
+        now_ms: u64,
+    ) -> Result<capability::VerifiedWorkerGrant, capability::CapabilityAuthError> {
+        let candidate = authorization
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .ok_or(capability::CapabilityAuthError::Malformed)?;
+        if token(candidate) && self.legacy_worker_seed.matches(candidate.as_bytes()) {
+            return Err(capability::CapabilityAuthError::StaticWorkerSecretRejected);
+        }
+        self.worker_authority
+            .verify_for_scope(candidate, scope, now_ms)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_authority(&self) -> &capability::WorkerCapabilityAuthority {
+        &self.worker_authority
+    }
+
     pub(crate) fn proxy_matches(&self, candidate: &str) -> bool {
         token(candidate)
             && self
                 .proxy
                 .as_ref()
                 .is_some_and(|verifier| verifier.matches(candidate.as_bytes()))
+    }
+}
+
+fn non_worker_route_denial(path: &str) -> (u16, &'static str) {
+    if path.starts_with(crate::badges::CANONICAL_BADGE_PREFIX) {
+        (404, "not_found")
+    } else if path == "/api/events" {
+        (403, "events_forbidden")
+    } else {
+        (403, "worker_scope")
     }
 }
 

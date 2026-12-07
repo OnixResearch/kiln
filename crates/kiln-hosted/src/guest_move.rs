@@ -6,6 +6,8 @@
 //! By default, missing Aspen or Lattice prerequisites fail closed before any
 //! durable write or external effect.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use kiln_fleet_core::guest_move::{
     DestinationAdmission, DestinationPlacementGrant, GuestCompatibilityProfile, GuestMoveEffect,
     GuestMoveOutcome, GuestMovePlan, GuestMoveReconcileObservation, GuestMoveRequest,
@@ -13,6 +15,22 @@ use kiln_fleet_core::guest_move::{
     GuestMoveStepStatus, ReconnectConfirmation, plan_guest_move,
 };
 use kiln_types::ContentId;
+use molten_coordination_core::state::{CoordinationState, CoordinationTokenClaim, LockState};
+use molten_coordination_core::time::{CoordinationTimeSample, admit_time_sample, lease_expiry};
+use molten_coordination_core::tokens::{FencingToken, bind_token_claim};
+use molten_coordination_core::vocab::SERVICE_LOCK;
+use molten_preserves_core::build::{canonical_hash, record, sequence, string, u64_value};
+use molten_raft_core::admission::{
+    MembershipBinding, initial_state, validate_membership, validate_profile,
+};
+use molten_raft_core::denial::IdentityError;
+use molten_raft_core::identity::{ElectionTimer, RecoveryCorpus, ReplicaIdentity};
+use molten_raft_core::model::{
+    MAX_REPLICA_LOG_ENTRIES, MAX_REPLICA_MESSAGE_ENTRIES, ReplicaEffect, ReplicaEvent,
+    ReplicaMessageEnvelope, ReplicaProfile, ReplicaRole, ReplicaSnapshot, ReplicaState,
+    ReplicatedEntry, StaticMembership, StaticVoterCount,
+};
+use molten_raft_core::transition::apply_replica_event;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -223,6 +241,710 @@ impl LatticeGuestReconnectPort for UnavailableLatticeGuestReconnect {
     ) -> Result<NativeReconnectObservation, String> {
         self.check_available()?;
         unreachable!("check_available always fails closed")
+    }
+}
+
+const GUEST_MOVE_RAFT_GROUP: &str = "kiln-guest-move-placement-raft";
+const GUEST_MOVE_LEASE_TTL_TICKS: u64 = 60_000;
+const GUEST_MOVE_RAFT_CONFIG_EPOCH: u64 = 1;
+const GUEST_MOVE_RAFT_FENCING_EPOCH: u64 = 1;
+const GUEST_MOVE_RAFT_EFFECT_LIMIT: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct GuestMoveRaftIdentity;
+
+impl GuestMoveRaftIdentity {
+    fn entry_value(entry: &ReplicatedEntry) -> molten_preserves_core::model::PackedValue {
+        record(
+            "kiln-guest-move-raft-entry-v1",
+            vec![
+                u64_value(entry.index),
+                u64_value(entry.term),
+                string(&entry.request_ref),
+                string(&entry.command_ref),
+                string(&entry.command_schema_ref),
+            ],
+        )
+    }
+
+    fn labeled_ref(domain: &str, label: &str) -> String {
+        canonical_hash(&record(
+            "kiln-guest-move-ref-v1",
+            vec![string(domain), string(label)],
+        ))
+    }
+}
+
+impl ReplicaIdentity for GuestMoveRaftIdentity {
+    fn election_timer_ref(&self, timer: &ElectionTimer<'_>) -> Result<String, IdentityError> {
+        Ok(canonical_hash(&record(
+            "kiln-guest-move-timer-v1",
+            vec![
+                string(timer.group_binding_ref),
+                string(timer.node_id),
+                u64_value(timer.service_generation),
+                u64_value(timer.term),
+                u64_value(timer.sequence),
+            ],
+        )))
+    }
+
+    fn snapshot_ref(&self, snapshot: &ReplicaSnapshot) -> Result<String, IdentityError> {
+        let completed = snapshot
+            .completed_requests
+            .iter()
+            .map(|(req, idx)| record("completed", vec![string(req), u64_value(*idx)]))
+            .collect();
+        Ok(canonical_hash(&record(
+            "kiln-guest-move-snapshot-v1",
+            vec![
+                string(&snapshot.group_binding_ref),
+                string(&snapshot.membership_ref),
+                u64_value(snapshot.config_epoch),
+                u64_value(snapshot.fencing_epoch),
+                u64_value(snapshot.last_included_index),
+                u64_value(snapshot.last_included_term),
+                string(&snapshot.application_state_ref),
+                sequence(completed),
+            ],
+        )))
+    }
+
+    fn recovery_barrier_ref(&self, timer_ref: &str, term: u64) -> Result<String, IdentityError> {
+        Ok(canonical_hash(&record(
+            "kiln-guest-move-barrier-v1",
+            vec![string(timer_ref), u64_value(term)],
+        )))
+    }
+
+    fn entry_ref(&self, entry: &ReplicatedEntry) -> Result<String, IdentityError> {
+        Ok(canonical_hash(&Self::entry_value(entry)))
+    }
+
+    fn recovery_corpus_ref(&self, corpus: &RecoveryCorpus<'_>) -> Result<String, IdentityError> {
+        let snapshot_ref = corpus
+            .snapshot
+            .map_or_else(|| string("none"), |snap| string(&snap.snapshot_ref));
+        let entries = corpus.log.iter().map(Self::entry_value).collect();
+        Ok(canonical_hash(&record(
+            "kiln-guest-move-corpus-v1",
+            vec![
+                u64_value(corpus.term),
+                u64_value(corpus.commit_index),
+                snapshot_ref,
+                sequence(entries),
+            ],
+        )))
+    }
+}
+
+fn guest_placement_lock_key(attempt: &ContentId, session: &ContentId) -> String {
+    format!("guest-placement:{}:{}", attempt.as_str(), session.as_str())
+}
+
+fn content_id_from_blake3_ref(reference: &str) -> Result<ContentId, String> {
+    let hex = reference
+        .strip_prefix("blake3:")
+        .ok_or_else(|| format!("expected blake3: content ref, got {reference}"))?;
+    ContentId::from_blake3_hex(hex.to_owned()).map_err(|err| format!("{err:?}"))
+}
+
+// r[impl kiln.aspen_molten.consensus_coordination]
+/// Real Aspen/Molten implementation of [`AspenPlacementFencePort`] backed by a
+/// static `molten-raft-core` voter quorum and `molten-coordination-core`
+/// [`CoordinationState`] / [`LockState`] / [`FencingToken`] placement locks.
+///
+/// Rejects split-brain (quorum loss) and stale-fence guest move admission
+/// fail-closed before restoring destination guests or retiring source guests.
+#[derive(Clone, Debug)]
+pub struct MoltenAspenPlacementFence {
+    replicas: BTreeMap<String, ReplicaState>,
+    quorum_size: usize,
+    partitioned_nodes: BTreeSet<String>,
+    active_leader: Option<String>,
+    coordination: CoordinationState,
+    grants: BTreeMap<String, DestinationPlacementGrant>,
+    admitted_hosts: BTreeSet<String>,
+    proposal_seq: u64,
+    clock_ticks: u64,
+    min_admitted_fence: u64,
+}
+
+impl MoltenAspenPlacementFence {
+    /// Initialize a validated static voter group (3 or 5 voters) and elect
+    /// `initial_leader` through `molten-raft-core` consensus.
+    pub fn new(
+        voters: Vec<String>,
+        initial_leader: &str,
+        admitted_hosts: Vec<String>,
+    ) -> Result<Self, String> {
+        let voter_count_u32 = u32::try_from(voters.len())
+            .map_err(|_| "molten guest-move voter count overflow".to_owned())?;
+        let voter_count = StaticVoterCount::from_voters(voter_count_u32).ok_or_else(|| {
+            format!(
+                "molten-raft-core requires 3 or 5 static voters, got {}",
+                voters.len()
+            )
+        })?;
+        let profile = ReplicaProfile {
+            profile_ref: GuestMoveRaftIdentity::labeled_ref("profile", GUEST_MOVE_RAFT_GROUP),
+            group_binding_ref: GuestMoveRaftIdentity::labeled_ref("group", GUEST_MOVE_RAFT_GROUP),
+            service_generation: 1,
+            protocol_ref: GuestMoveRaftIdentity::labeled_ref("protocol", "molten-raft-core-v1"),
+            durable_log_ref: GuestMoveRaftIdentity::labeled_ref("log", GUEST_MOVE_RAFT_GROUP),
+            snapshot_store_ref: GuestMoveRaftIdentity::labeled_ref(
+                "snapshot",
+                GUEST_MOVE_RAFT_GROUP,
+            ),
+            timer_profile_ref: GuestMoveRaftIdentity::labeled_ref("timer", GUEST_MOVE_RAFT_GROUP),
+            entropy_profile_ref: GuestMoveRaftIdentity::labeled_ref(
+                "entropy",
+                GUEST_MOVE_RAFT_GROUP,
+            ),
+            placement_ref: GuestMoveRaftIdentity::labeled_ref("placement", GUEST_MOVE_RAFT_GROUP),
+            fencing_ref: GuestMoveRaftIdentity::labeled_ref("fencing", GUEST_MOVE_RAFT_GROUP),
+            fencing_epoch: GUEST_MOVE_RAFT_FENCING_EPOCH,
+            supervision_ref: GuestMoveRaftIdentity::labeled_ref(
+                "supervision",
+                GUEST_MOVE_RAFT_GROUP,
+            ),
+            resource_profile_ref: GuestMoveRaftIdentity::labeled_ref(
+                "resources",
+                GUEST_MOVE_RAFT_GROUP,
+            ),
+            heartbeat_ticks: 2,
+            election_min_ticks: 4,
+            election_max_ticks: 8,
+            max_log_entries: MAX_REPLICA_LOG_ENTRIES,
+            snapshot_threshold_entries: MAX_REPLICA_LOG_ENTRIES / 2,
+            request_retention_entries: 2_048,
+            max_message_entries: MAX_REPLICA_MESSAGE_ENTRIES,
+            max_effects_per_step: GUEST_MOVE_RAFT_EFFECT_LIMIT,
+        };
+        validate_profile(&profile, voter_count)
+            .map_err(|err| format!("molten-raft-core profile validation failed: {err}"))?;
+
+        let membership_ref =
+            GuestMoveRaftIdentity::labeled_ref("membership", GUEST_MOVE_RAFT_GROUP);
+        let binding = MembershipBinding {
+            membership_ref: &membership_ref,
+            config_epoch: GUEST_MOVE_RAFT_CONFIG_EPOCH,
+            voter_count,
+        };
+        let mut replicas = BTreeMap::new();
+        for voter in &voters {
+            let membership = StaticMembership {
+                membership_ref: membership_ref.clone(),
+                config_epoch: GUEST_MOVE_RAFT_CONFIG_EPOCH,
+                voters: voters.clone(),
+            };
+            let admitted = validate_membership(voter, membership, &binding)
+                .map_err(|err| format!("molten-raft-core membership admission failed: {err}"))?;
+            let state = initial_state(
+                voter.clone(),
+                admitted,
+                profile.clone(),
+                &GuestMoveRaftIdentity,
+            )
+            .map_err(|err| format!("molten-raft-core initial_state failed: {err}"))?;
+            replicas.insert(voter.clone(), state);
+        }
+        let quorum_size = usize::try_from(voter_count.quorum())
+            .map_err(|_| "molten quorum size conversion failed".to_owned())?;
+        let coordination = CoordinationState {
+            next_fencing_token: 1,
+            time_basis_ref: GuestMoveRaftIdentity::labeled_ref(
+                "time-basis",
+                "kiln-guest-move-monotonic",
+            ),
+            time_ticks: 0,
+            ..CoordinationState::default()
+        };
+        let mut host_set: BTreeSet<String> = voters.into_iter().collect();
+        host_set.extend(admitted_hosts);
+        let mut fence = Self {
+            replicas,
+            quorum_size,
+            partitioned_nodes: BTreeSet::new(),
+            active_leader: None,
+            coordination,
+            grants: BTreeMap::new(),
+            admitted_hosts: host_set,
+            proposal_seq: 0,
+            clock_ticks: 1_000,
+            min_admitted_fence: 1,
+        };
+        fence.elect_leader(initial_leader)?;
+        Ok(fence)
+    }
+
+    /// Elect `candidate_id` via real `molten-raft-core` transitions and confirm
+    /// quorum with a committed leader no-op heartbeat round.
+    pub fn elect_leader(&mut self, candidate_id: &str) -> Result<u64, String> {
+        if self.partitioned_nodes.contains(candidate_id) {
+            return Err(format!(
+                "guest_move_quorum_unavailable: candidate {candidate_id} is partitioned"
+            ));
+        }
+        let reachable = self
+            .replicas
+            .keys()
+            .filter(|id| !self.partitioned_nodes.contains(id.as_str()))
+            .count();
+        if reachable < self.quorum_size {
+            return Err(format!(
+                "guest_move_quorum_unavailable: {reachable} reachable voters < quorum {}",
+                self.quorum_size
+            ));
+        }
+        let candidate = self
+            .replicas
+            .get(candidate_id)
+            .ok_or_else(|| format!("candidate {candidate_id} not in Raft voter group"))?
+            .clone();
+        let election = apply_replica_event(
+            &candidate,
+            ReplicaEvent::ElectionTimeout {
+                timer_ref: candidate.active_election_timer_ref.clone(),
+            },
+            &GuestMoveRaftIdentity,
+        )
+        .map_err(|err| format!("molten-raft-core election failed: {err}"))?;
+        self.replicas.insert(candidate_id.to_owned(), election.next);
+        self.deliver_envelopes(&election.effects)?;
+
+        let leader_after_vote = self
+            .replicas
+            .get(candidate_id)
+            .ok_or_else(|| format!("missing replica {candidate_id}"))?
+            .clone();
+        if leader_after_vote.role != ReplicaRole::Leader {
+            return Err(format!(
+                "guest_move_quorum_unavailable: {candidate_id} did not win Raft election"
+            ));
+        }
+        let hb = apply_replica_event(
+            &leader_after_vote,
+            ReplicaEvent::HeartbeatTimeout,
+            &GuestMoveRaftIdentity,
+        )
+        .map_err(|err| format!("molten-raft-core heartbeat failed: {err}"))?;
+        self.replicas.insert(candidate_id.to_owned(), hb.next);
+        self.deliver_envelopes(&hb.effects)?;
+
+        let confirmed = self
+            .replicas
+            .get(candidate_id)
+            .ok_or_else(|| format!("missing replica {candidate_id}"))?;
+        if confirmed.quorum_confirmed_term != Some(confirmed.current_term) {
+            return Err(format!(
+                "guest_move_quorum_unavailable: leader {candidate_id} failed to confirm quorum"
+            ));
+        }
+        self.active_leader = Some(candidate_id.to_owned());
+        Ok(confirmed.current_term)
+    }
+
+    /// Partition or heal a Raft voter to verify fail-closed split-brain rejection.
+    pub fn set_node_partitioned(&mut self, node_id: &str, partitioned: bool) {
+        if partitioned {
+            self.partitioned_nodes.insert(node_id.to_owned());
+        } else {
+            self.partitioned_nodes.remove(node_id);
+        }
+    }
+
+    /// Commit a contending placement lock at a strictly higher fencing token
+    /// through Raft + `molten-coordination-core` `bind_token_claim` (modeling a
+    /// concurrent host claiming ownership and invalidating any older fence).
+    pub fn commit_contending_placement_lock(
+        &mut self,
+        attempt: &ContentId,
+        session: &ContentId,
+        owner: &str,
+        fence_token: u64,
+    ) -> Result<FencingToken, String> {
+        self.check_available()?;
+        let lock_key = guest_placement_lock_key(attempt, session);
+        let commit_receipt_ref = self.commit_raft_command(
+            "contending-placement",
+            &format!("{lock_key}:{owner}:{fence_token}"),
+        )?;
+        self.clock_ticks = self.clock_ticks.saturating_add(10);
+        let sample = CoordinationTimeSample {
+            time_basis_ref: self.coordination.time_basis_ref.clone(),
+            ticks: self.clock_ticks,
+        };
+        let admitted_now = admit_time_sample(&self.coordination, &sample)
+            .map_err(|err| format!("molten-coordination-core clock admission failed: {err}"))?;
+        let expires_at = lease_expiry(Some(GUEST_MOVE_LEASE_TTL_TICKS), admitted_now)
+            .map_err(|err| format!("molten-coordination-core lease expiry failed: {err}"))?;
+
+        let issued_token = fence_token
+            .max(self.coordination.next_fencing_token)
+            .max(self.min_admitted_fence.saturating_add(1));
+        self.coordination.next_fencing_token = issued_token
+            .checked_add(1)
+            .ok_or_else(|| "molten fencing token overflow".to_owned())?;
+        self.coordination.time_ticks = admitted_now;
+        self.coordination.locks.remove(&lock_key);
+        let term = self.current_raft_term();
+        let claim = CoordinationTokenClaim {
+            service: SERVICE_LOCK.to_owned(),
+            key: lock_key,
+            owner: owner.to_owned(),
+            token: issued_token,
+            lease_epoch: term,
+            lease_expires_at: expires_at,
+        };
+        let token = bind_token_claim(&mut self.coordination, &claim, &commit_receipt_ref)
+            .map_err(|err| format!("molten-coordination-core bind_token_claim failed: {err}"))?;
+        self.min_admitted_fence = self.min_admitted_fence.max(token.token);
+        Ok(token)
+    }
+
+    #[must_use]
+    pub fn current_raft_term(&self) -> u64 {
+        self.active_leader
+            .as_ref()
+            .and_then(|id| self.replicas.get(id))
+            .map_or(0, |replica| replica.current_term)
+    }
+
+    #[must_use]
+    pub fn current_commit_index(&self) -> u64 {
+        self.active_leader
+            .as_ref()
+            .and_then(|id| self.replicas.get(id))
+            .map_or(0, |replica| replica.commit_index)
+    }
+
+    #[must_use]
+    pub fn active_lock(&self, attempt: &ContentId, session: &ContentId) -> Option<&LockState> {
+        let key = guest_placement_lock_key(attempt, session);
+        self.coordination.locks.get(&key)
+    }
+
+    fn commit_raft_command(&mut self, domain: &str, payload: &str) -> Result<String, String> {
+        let leader_id = self
+            .active_leader
+            .clone()
+            .ok_or_else(|| "guest_move_quorum_unavailable: no active Raft leader".to_owned())?;
+        self.proposal_seq = self.proposal_seq.saturating_add(1);
+        let seq = self.proposal_seq;
+        let request_ref = GuestMoveRaftIdentity::labeled_ref("req", &format!("{domain}:{seq}"));
+        let command_ref =
+            GuestMoveRaftIdentity::labeled_ref("cmd", &format!("{domain}:{seq}:{payload}"));
+        let schema_ref =
+            GuestMoveRaftIdentity::labeled_ref("schema", "kiln.hosted.guest_move.placement.v1");
+
+        let leader = self
+            .replicas
+            .get(&leader_id)
+            .ok_or_else(|| format!("missing Raft leader {leader_id}"))?
+            .clone();
+        let before_commit = leader.commit_index;
+        let step = apply_replica_event(
+            &leader,
+            ReplicaEvent::Propose {
+                request_ref: request_ref.clone(),
+                command_ref: command_ref.clone(),
+                command_schema_ref: schema_ref,
+            },
+            &GuestMoveRaftIdentity,
+        )
+        .map_err(|err| format!("molten-raft-core propose failed: {err}"))?;
+        self.replicas.insert(leader_id.clone(), step.next);
+        self.deliver_envelopes(&step.effects)?;
+
+        let hb_leader = self
+            .replicas
+            .get(&leader_id)
+            .ok_or_else(|| format!("missing Raft leader {leader_id}"))?
+            .clone();
+        let hb = apply_replica_event(
+            &hb_leader,
+            ReplicaEvent::HeartbeatTimeout,
+            &GuestMoveRaftIdentity,
+        )
+        .map_err(|err| format!("molten-raft-core commit heartbeat failed: {err}"))?;
+        self.replicas.insert(leader_id.clone(), hb.next);
+        self.deliver_envelopes(&hb.effects)?;
+
+        let committed = self
+            .replicas
+            .get(&leader_id)
+            .ok_or_else(|| format!("missing Raft leader {leader_id}"))?;
+        if committed.commit_index <= before_commit {
+            return Err(
+                "guest_move_quorum_unavailable: Raft proposal did not reach majority commit"
+                    .to_owned(),
+            );
+        }
+        Ok(GuestMoveRaftIdentity::labeled_ref(
+            "raft-commit-receipt",
+            &format!(
+                "{leader_id}:{}:{}:{request_ref}:{command_ref}",
+                committed.current_term, committed.commit_index
+            ),
+        ))
+    }
+
+    fn deliver_envelopes(&mut self, initial_effects: &[ReplicaEffect]) -> Result<(), String> {
+        let mut queue: Vec<ReplicaMessageEnvelope> = initial_effects
+            .iter()
+            .filter_map(|effect| match effect {
+                ReplicaEffect::Send { envelope } => Some(envelope.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut delivered = 0usize;
+        while let Some(envelope) = queue.first().cloned() {
+            queue.remove(0);
+            delivered = delivered.saturating_add(1);
+            if delivered > 256 {
+                return Err("molten-raft-core delivery exceeded safety bound".to_owned());
+            }
+            if self.partitioned_nodes.contains(&envelope.from)
+                || self.partitioned_nodes.contains(&envelope.to)
+            {
+                continue;
+            }
+            let Some(recipient) = self.replicas.get(&envelope.to).cloned() else {
+                continue;
+            };
+            let step = apply_replica_event(
+                &recipient,
+                ReplicaEvent::Message {
+                    envelope: envelope.clone(),
+                },
+                &GuestMoveRaftIdentity,
+            )
+            .map_err(|err| format!("molten-raft-core message delivery failed: {err}"))?;
+            self.replicas.insert(envelope.to, step.next);
+            for effect in step.effects {
+                if let ReplicaEffect::Send { envelope: next_env } = effect {
+                    queue.push(next_env);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AspenPlacementFencePort for MoltenAspenPlacementFence {
+    fn check_available(&self) -> Result<(), String> {
+        let leader_id = self.active_leader.as_deref().ok_or_else(|| {
+            "guest_move_quorum_unavailable: no active Molten Raft leader elected".to_owned()
+        })?;
+        if self.partitioned_nodes.contains(leader_id) {
+            return Err(format!(
+                "guest_move_quorum_unavailable: Raft leader {leader_id} is partitioned (split-brain protection)"
+            ));
+        }
+        let reachable = self
+            .replicas
+            .keys()
+            .filter(|id| !self.partitioned_nodes.contains(id.as_str()))
+            .count();
+        if reachable < self.quorum_size {
+            return Err(format!(
+                "guest_move_quorum_unavailable: reachable voters {reachable} below Raft quorum {} (split-brain protection)",
+                self.quorum_size
+            ));
+        }
+        let replica = self.replicas.get(leader_id).ok_or_else(|| {
+            format!("guest_move_quorum_unavailable: leader {leader_id} missing from voter group")
+        })?;
+        if replica.role != ReplicaRole::Leader
+            || replica.quorum_confirmed_term != Some(replica.current_term)
+        {
+            return Err(format!(
+                "guest_move_quorum_unavailable: {leader_id} lacks quorum-confirmed Raft leadership"
+            ));
+        }
+        Ok(())
+    }
+
+    fn admit_destination(
+        &self,
+        destination: &str,
+        profile: &GuestCompatibilityProfile,
+    ) -> Result<DestinationAdmission, String> {
+        self.check_available()?;
+        if !self.admitted_hosts.contains(destination) {
+            return Err(format!(
+                "guest_move_unknown_destination: {destination} is not in the admitted Molten cluster"
+            ));
+        }
+        if self.partitioned_nodes.contains(destination) {
+            return Err(format!(
+                "guest_move_destination_partitioned: {destination} is partitioned from the Molten cluster"
+            ));
+        }
+        Ok(DestinationAdmission {
+            host: destination.to_owned(),
+            profile: profile.clone(),
+            disk_ready: true,
+            has_free_capacity: true,
+            draining: false,
+        })
+    }
+
+    fn grant_destination_placement(
+        &mut self,
+        plan: &GuestMovePlan,
+    ) -> Result<StepReply<DestinationPlacementGrant>, String> {
+        if let Err(cause) = self.check_available() {
+            return Ok(StepReply::Failed { cause });
+        }
+        let lock_key = guest_placement_lock_key(&plan.request.attempt, &plan.request.session);
+        if plan.request.fence < self.min_admitted_fence {
+            return Ok(StepReply::Failed {
+                cause: format!(
+                    "guest_move_stale_fence: request fence {} is below committed Molten fence {}",
+                    plan.request.fence, self.min_admitted_fence
+                ),
+            });
+        }
+        if let Some(existing) = self.coordination.locks.get(&lock_key)
+            && (plan.request.fence < existing.token
+                || (existing.owner != plan.source_host
+                    && existing.owner != plan.request.destination))
+        {
+            return Ok(StepReply::Failed {
+                cause: format!(
+                    "guest_move_stale_fence: placement lock {lock_key} already held by {} at token {} (request fence {})",
+                    existing.owner, existing.token, plan.request.fence
+                ),
+            });
+        }
+        let commit_receipt_ref = match self.commit_raft_command(
+            "grant-destination-placement",
+            &format!(
+                "{}:{}:{}:{}",
+                plan.identity.as_str(),
+                plan.source_host,
+                plan.request.destination,
+                plan.request.fence
+            ),
+        ) {
+            Ok(receipt) => receipt,
+            Err(cause) => return Ok(StepReply::Failed { cause }),
+        };
+
+        self.clock_ticks = self.clock_ticks.saturating_add(10);
+        let sample = CoordinationTimeSample {
+            time_basis_ref: self.coordination.time_basis_ref.clone(),
+            ticks: self.clock_ticks,
+        };
+        let admitted_now = admit_time_sample(&self.coordination, &sample)
+            .map_err(|err| format!("molten-coordination-core clock admission failed: {err}"))?;
+        let expires_at = lease_expiry(Some(GUEST_MOVE_LEASE_TTL_TICKS), admitted_now)
+            .map_err(|err| format!("molten-coordination-core lease expiry failed: {err}"))?;
+
+        let issued_token = plan
+            .request
+            .fence
+            .max(self.coordination.next_fencing_token);
+        self.coordination.next_fencing_token = issued_token
+            .checked_add(1)
+            .ok_or_else(|| "molten fencing token overflow".to_owned())?;
+        self.coordination.time_ticks = admitted_now;
+        self.coordination.locks.remove(&lock_key);
+
+        let term = self.current_raft_term();
+        let claim = CoordinationTokenClaim {
+            service: SERVICE_LOCK.to_owned(),
+            key: lock_key.clone(),
+            owner: plan.request.destination.clone(),
+            token: issued_token,
+            lease_epoch: term,
+            lease_expires_at: expires_at,
+        };
+        let fencing_token = bind_token_claim(&mut self.coordination, &claim, &commit_receipt_ref)
+            .map_err(|err| format!("molten-coordination-core bind_token_claim failed: {err}"))?;
+        self.min_admitted_fence = self.min_admitted_fence.max(fencing_token.token);
+
+        let grant_id = content_id_from_blake3_ref(&fencing_token.token_ref)?;
+        let source_fence_ref = GuestMoveRaftIdentity::labeled_ref(
+            "source-resources-fenced",
+            &format!(
+                "{}:{}:{}",
+                commit_receipt_ref, fencing_token.token_ref, plan.source_host
+            ),
+        );
+        let source_resources_fenced = content_id_from_blake3_ref(&source_fence_ref)?;
+        let grant = DestinationPlacementGrant {
+            plan: plan.identity.clone(),
+            attempt: plan.request.attempt.clone(),
+            session: plan.request.session.clone(),
+            fence: plan.request.fence,
+            source_host: plan.source_host.clone(),
+            source_placement_version: plan.request.placement_version,
+            destination_host: plan.request.destination.clone(),
+            destination_placement_version: plan.target_placement_version,
+            grant_id,
+            source_resources_fenced,
+        };
+        self.grants.insert(lock_key, grant.clone());
+        Ok(StepReply::Confirmed(grant))
+    }
+
+    fn fence_source_resources(
+        &mut self,
+        plan: &GuestMovePlan,
+        grant: &DestinationPlacementGrant,
+    ) -> Result<StepReply<ContentId>, String> {
+        if let Err(cause) = self.check_available() {
+            return Ok(StepReply::Failed { cause });
+        }
+        let lock_key = guest_placement_lock_key(&plan.request.attempt, &plan.request.session);
+        let expected_token_ref = format!("blake3:{}", grant.grant_id.as_str());
+        let Some(active_lock) = self.coordination.locks.get(&lock_key) else {
+            return Ok(StepReply::Failed {
+                cause: format!("guest_move_stale_fence: missing coordination lock {lock_key}"),
+            });
+        };
+        if active_lock.owner != grant.destination_host
+            || active_lock.token_ref != expected_token_ref
+            || active_lock.token < self.min_admitted_fence
+        {
+            return Ok(StepReply::Failed {
+                cause: format!(
+                    "guest_move_stale_fence: coordination lock {lock_key} superseded (owner={}, token={})",
+                    active_lock.owner, active_lock.token
+                ),
+            });
+        }
+        if let Err(cause) = self.commit_raft_command(
+            "fence-source-resources",
+            &format!(
+                "{}:{}:{}",
+                plan.identity.as_str(),
+                plan.source_host,
+                grant.grant_id.as_str()
+            ),
+        ) {
+            return Ok(StepReply::Failed { cause });
+        }
+        Ok(StepReply::Confirmed(grant.source_resources_fenced.clone()))
+    }
+
+    fn read_native_placement(
+        &self,
+        plan: &GuestMovePlan,
+    ) -> Result<NativePlacementObservation, String> {
+        self.check_available()?;
+        let lock_key = guest_placement_lock_key(&plan.request.attempt, &plan.request.session);
+        if let (Some(lock), Some(grant)) =
+            (self.coordination.locks.get(&lock_key), self.grants.get(&lock_key))
+            && lock.owner == plan.request.destination
+            && lock.token_ref == format!("blake3:{}", grant.grant_id.as_str())
+        {
+            return Ok(NativePlacementObservation::DestinationOwned(grant.clone()));
+        }
+        Ok(NativePlacementObservation::SourceOwned)
     }
 }
 
@@ -1210,6 +1932,158 @@ mod tests {
                 .iter()
                 .any(|call| call == "retire_source")
         );
+        Ok(())
+    }
+
+    // r[verify kiln.aspen_molten.consensus_coordination]
+    // r[verify kiln.aspen_molten.consensus_coordination.scenario]
+    #[test]
+    fn molten_raft_and_coordination_fencing_admits_move_and_rejects_stale_and_split_brain()
+    -> Result<(), String> {
+        let voters = vec![
+            "britton-desktop".to_owned(),
+            "aspen3".to_owned(),
+            "aspen1".to_owned(),
+        ];
+
+        // 1. Happy path: 3-voter Raft quorum + molten-coordination-core FencingToken admits full move.
+        {
+            let (_dir, mut db) = durable_db()?;
+            let mut aspen = MoltenAspenPlacementFence::new(
+                voters.clone(),
+                "britton-desktop",
+                vec!["host-a".to_owned(), "host-b".to_owned()],
+            )?;
+            assert_eq!(aspen.current_raft_term(), 1);
+            let commit_before = aspen.current_commit_index();
+            let mut runtime = MockPorts::default();
+            let mut lattice = runtime.clone();
+            let mut src = source();
+            src.source_host = "britton-desktop".to_owned();
+            let mut req = request(&src);
+            req.destination = "aspen3".to_owned();
+
+            let state = execute_move(
+                &mut db,
+                &mut aspen,
+                &mut lattice,
+                &mut runtime,
+                &src,
+                &req,
+                5_000,
+            )?;
+            assert_eq!(state.outcome, GuestMoveOutcome::Completed);
+            assert!(state.source_retired());
+            assert!(aspen.current_commit_index() > commit_before);
+
+            let lock = aspen
+                .active_lock(&src.attempt, &src.session)
+                .ok_or("expected committed molten-coordination-core LockState")?;
+            assert_eq!(lock.owner, "aspen3");
+            assert_eq!(lock.token, req.fence);
+            let grant = state
+                .aspen_grant
+                .as_ref()
+                .ok_or("expected recorded DestinationPlacementGrant")?;
+            assert_eq!(lock.token_ref, format!("blake3:{}", grant.grant_id.as_str()));
+            assert_eq!(
+                aspen.read_native_placement(&state.plan)?,
+                NativePlacementObservation::DestinationOwned(grant.clone())
+            );
+        }
+
+        // 2. Stale-fence rejection: a contending host commits a higher FencingToken -> stale move aborts fail-closed!
+        {
+            let (_dir, mut db) = durable_db()?;
+            let mut aspen = MoltenAspenPlacementFence::new(
+                voters.clone(),
+                "britton-desktop",
+                vec!["aspen3".to_owned(), "aspen1".to_owned()],
+            )?;
+            let mut runtime = MockPorts::default();
+            let mut lattice = runtime.clone();
+            let mut src = source();
+            src.source_host = "britton-desktop".to_owned();
+            src.fence = 5;
+            let mut req = request(&src);
+            req.destination = "aspen3".to_owned();
+
+            let higher_tok = aspen.commit_contending_placement_lock(
+                &src.attempt,
+                &src.session,
+                "aspen1",
+                9,
+            )?;
+            assert_eq!(higher_tok.token, 9);
+
+            let state = execute_move(
+                &mut db,
+                &mut aspen,
+                &mut lattice,
+                &mut runtime,
+                &src,
+                &req,
+                6_000,
+            )?;
+            assert_eq!(state.outcome, GuestMoveOutcome::Aborted);
+            assert!(!state.source_retired());
+            assert!(
+                !runtime
+                    .calls
+                    .borrow()
+                    .iter()
+                    .any(|c| c == "restore" || c == "retire_source"),
+                "stale-fence move must never restore destination or retire source"
+            );
+            let diag = state
+                .step(GuestMoveStepKind::Restore)
+                .and_then(|s| s.diagnostic.as_deref())
+                .unwrap_or("");
+            assert!(
+                diag.starts_with("guest_move_stale_fence:"),
+                "expected guest_move_stale_fence diagnostic, got: {diag}"
+            );
+        }
+
+        // 3. Split-brain / quorum loss: partitioning 2 of 3 Raft voters fails closed before any write or effect!
+        {
+            let (_dir, mut db) = durable_db()?;
+            let mut aspen = MoltenAspenPlacementFence::new(
+                voters,
+                "britton-desktop",
+                vec!["aspen3".to_owned()],
+            )?;
+            aspen.set_node_partitioned("aspen3", true);
+            aspen.set_node_partitioned("aspen1", true);
+
+            let mut runtime = MockPorts::default();
+            let mut lattice = runtime.clone();
+            let mut src = source();
+            src.source_host = "britton-desktop".to_owned();
+            let mut req = request(&src);
+            req.destination = "aspen3".to_owned();
+
+            let err = execute_move(
+                &mut db,
+                &mut aspen,
+                &mut lattice,
+                &mut runtime,
+                &src,
+                &req,
+                7_000,
+            )
+            .err()
+            .ok_or("quorum loss must fail closed")?;
+            assert!(
+                err.starts_with("guest_move_quorum_unavailable:"),
+                "expected quorum_unavailable error, got: {err}"
+            );
+            assert!(runtime.calls.borrow().is_empty());
+            let rows: i64 = db
+                .query_row("SELECT COUNT(*) FROM hosted_guest_move", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            assert_eq!(rows, 0, "split-brain refusal must write zero journal rows");
+        }
         Ok(())
     }
 }
