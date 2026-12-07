@@ -21,9 +21,9 @@ mod runtime;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bounded_exec::Disposition;
-use kiln_core::provider::{CapabilityProfile, Operation};
-use kiln_core::review::{ReviewEffectPlan, ReviewEvaluationObservation};
-use kiln_core::types::Diagnostic;
+use kiln_ci_core::provider::{CapabilityProfile, Operation};
+use kiln_review_core::review::{ReviewEffectPlan, ReviewEvaluationObservation};
+use kiln_types::Diagnostic;
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult, ReviewPort};
 
 pub use profile::{
@@ -87,7 +87,7 @@ impl PatchgateAdapter {
         report: &[u8],
     ) -> PortResult<ReviewEvaluationObservation> {
         mapping::validate_plan(&self.profile, plan, Operation::Reconcile)?;
-        kiln_core::review::admit_review_observation(
+        kiln_review_core::review::admit_review_observation(
             plan,
             prior,
             self.profile.limits.max_changes,

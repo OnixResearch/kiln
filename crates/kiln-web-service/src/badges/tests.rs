@@ -119,8 +119,8 @@ fn fact(
     is_terminal: bool,
     is_success: bool,
     check_outcome: &str,
-) -> kiln_core::change_review::CiFact {
-    kiln_core::change_review::CiFact {
+) -> kiln_review_core::change_review::CiFact {
+    kiln_review_core::change_review::CiFact {
         project: "kiln".to_owned(),
         repository: repo.to_owned(),
         revision: "abc123".to_owned(),
@@ -132,7 +132,7 @@ fn fact(
         scope_identity: None,
         terminal: is_terminal,
         untrusted: None,
-        checks: vec![kiln_core::change_review::CiCheck {
+        checks: vec![kiln_review_core::change_review::CiCheck {
             name: "test".to_owned(),
             kind: "test".to_owned(),
             outcome: check_outcome.to_owned(),
@@ -183,7 +183,7 @@ fn status_from_ci_facts_picks_latest_matching_repository() {
 }
 
 fn projects(
-    visibility: kiln_core::forge_projection::RepoVisibility,
+    visibility: kiln_ci_core::forge_projection::RepoVisibility,
 ) -> Vec<super::ProjectVisibility> {
     vec![super::ProjectVisibility {
         project_id: "kiln".to_owned(),
@@ -193,9 +193,9 @@ fn projects(
 }
 
 fn request<'a>(
-    viewer: kiln_core::forge_projection::ViewerAccess,
+    viewer: kiln_ci_core::forge_projection::ViewerAccess,
     projects: &'a [super::ProjectVisibility],
-    facts: &'a [kiln_core::change_review::CiFact],
+    facts: &'a [kiln_review_core::change_review::CiFact],
     repo: &'a str,
 ) -> super::BadgeRequest<'a> {
     super::BadgeRequest {
@@ -242,7 +242,7 @@ fn parses_canonical_badge_targets_only_under_the_api_prefix() {
 // r[verify kiln.ci.forge.badges.scenario]
 #[test]
 fn canonical_badge_denies_unauthenticated_private_repository_without_leaking_status() {
-    use kiln_core::forge_projection::{RepoVisibility, ViewerAccess};
+    use kiln_ci_core::forge_projection::{RepoVisibility, ViewerAccess};
     let facts = vec![fact("OnixResearch/kiln", 7, true, false, "fail")];
     let private = projects(RepoVisibility::Private);
     for viewer in [ViewerAccess::Anonymous, ViewerAccess::InvalidCredentials] {
@@ -310,7 +310,7 @@ fn canonical_badge_denies_unauthenticated_private_repository_without_leaking_sta
 
 #[test]
 fn legacy_badge_route_never_reveals_non_public_status() {
-    use kiln_core::forge_projection::{RepoVisibility, ViewerAccess};
+    use kiln_ci_core::forge_projection::{RepoVisibility, ViewerAccess};
     let facts = vec![fact("OnixResearch/kiln", 7, true, true, "pass")];
     let private = projects(RepoVisibility::Private);
     for viewer in [ViewerAccess::Anonymous, ViewerAccess::InvalidCredentials] {
@@ -339,7 +339,7 @@ fn legacy_badge_route_never_reveals_non_public_status() {
 
 #[test]
 fn repository_visibility_fails_closed_for_orphan_facts_and_mixed_projects() {
-    use kiln_core::forge_projection::RepoVisibility;
+    use kiln_ci_core::forge_projection::RepoVisibility;
     let facts = vec![fact("OnixResearch/kiln", 1, true, true, "pass")];
     let public = projects(RepoVisibility::Public);
     assert_eq!(
@@ -378,18 +378,18 @@ fn repository_visibility_fails_closed_for_orphan_facts_and_mixed_projects() {
     };
     assert_eq!(
         super::viewer_access(Some(&operator), true),
-        kiln_core::forge_projection::ViewerAccess::Authorized
+        kiln_ci_core::forge_projection::ViewerAccess::Authorized
     );
     assert_eq!(
         super::viewer_access(Some(&worker), true),
-        kiln_core::forge_projection::ViewerAccess::Anonymous
+        kiln_ci_core::forge_projection::ViewerAccess::Anonymous
     );
     assert_eq!(
         super::viewer_access(None, true),
-        kiln_core::forge_projection::ViewerAccess::InvalidCredentials
+        kiln_ci_core::forge_projection::ViewerAccess::InvalidCredentials
     );
     assert_eq!(
         super::viewer_access(None, false),
-        kiln_core::forge_projection::ViewerAccess::Anonymous
+        kiln_ci_core::forge_projection::ViewerAccess::Anonymous
     );
 }

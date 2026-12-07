@@ -46,11 +46,11 @@ fn exact_operator_only_read_admission() {
 
 #[test]
 fn started_transport_without_seal_is_never_reported_recoverable() -> TestResult {
-    let identity = kiln_core::types::ContentId::from_blake3_hex("ab".repeat(32))
+    let identity = kiln_types::ContentId::from_blake3_hex("ab".repeat(32))
         .map_err(|e| format!("{e:?}"))?;
-    let work = kiln_core::types::ContentId::from_blake3_hex("cd".repeat(32))
+    let work = kiln_types::ContentId::from_blake3_hex("cd".repeat(32))
         .map_err(|e| format!("{e:?}"))?;
-    let attempt: kiln_core::implementation::ImplementationAttempt =
+    let attempt: kiln_impl_core::ImplementationAttempt =
         serde_json::from_value(serde_json::json!({
             "schema": "kiln.implementation-attempt.v2",
             "identity": identity,
@@ -67,7 +67,7 @@ fn started_transport_without_seal_is_never_reported_recoverable() -> TestResult 
             "cause": null,
             "superseded_by": null
         }))?;
-    let mut stored = serde_json::to_value(kiln_core::implementation::AttemptLedger::default())?;
+    let mut stored = serde_json::to_value(kiln_impl_core::AttemptLedger::default())?;
     stored
         .get_mut("attempts")
         .and_then(serde_json::Value::as_object_mut)
@@ -80,7 +80,7 @@ fn started_transport_without_seal_is_never_reported_recoverable() -> TestResult 
         .as_object_mut()
         .ok_or("ledger object")?
         .insert("dispatch_started".to_owned(), serde_json::json!([identity]));
-    let ledger: kiln_core::implementation::AttemptLedger = serde_json::from_value(stored)?;
+    let ledger: kiln_impl_core::AttemptLedger = serde_json::from_value(stored)?;
     let result = super::observe::observation(None, &ledger, &attempt)?;
     assert_eq!(
         result.get("transport_state"),
@@ -100,9 +100,9 @@ fn started_transport_without_seal_is_never_reported_recoverable() -> TestResult 
 
 #[test]
 fn unknown_never_claims_a_missing_execution_or_termination() -> TestResult {
-    let attempt = kiln_core::types::ContentId::from_blake3_hex("ab".repeat(32))
+    let attempt = kiln_types::ContentId::from_blake3_hex("ab".repeat(32))
         .map_err(|e| format!("{e:?}"))?;
-    let work = kiln_core::types::ContentId::from_blake3_hex("cd".repeat(32))
+    let work = kiln_types::ContentId::from_blake3_hex("cd".repeat(32))
         .map_err(|e| format!("{e:?}"))?;
     let reply = super::replay::unknown(&attempt, 2, &work);
     assert_eq!(reply.status, 503);

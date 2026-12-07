@@ -1,6 +1,6 @@
-use kiln_core::domain::{Command, CommandEnvelope, Outcome, State, decide, evolve};
-use kiln_core::operations::{JournalRecord, replay};
-use kiln_core::types::{CONTRACT_VERSION_V1, CommandId, ContentId, Limits};
+use kiln_ci_core::domain::{Command, CommandEnvelope, Outcome, State, decide, evolve};
+use kiln_ci_core::operations::{JournalRecord, replay};
+use kiln_types::{CONTRACT_VERSION_V1, CommandId, ContentId, Limits};
 use rusqlite::Connection;
 use tempfile::TempDir;
 

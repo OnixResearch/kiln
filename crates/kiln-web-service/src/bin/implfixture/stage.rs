@@ -69,7 +69,7 @@ pub(super) fn prepare_intake(
     flags: &std::collections::BTreeMap<String, String>,
 ) -> Result<serde_json::Value, String> {
     super::exact_flags(flags, &["--database", "--enrollment"])?;
-    let enrollment: kiln_core::implementation::Enrollment =
+    let enrollment: kiln_impl_core::Enrollment =
         super::read_json(&super::required(flags, "--enrollment")?)?;
     let mut owner = kiln_implementer::Implementer::open(
         &super::required(flags, "--database")?,
@@ -119,9 +119,9 @@ pub(super) fn prepare_intake(
 
 fn verify_intake_selection(
     owner: &mut kiln_implementer::Implementer,
-    current: &kiln_core::implementation::ImplementationWork,
-    winner: &kiln_core::types::ContentId,
-    ledger: &kiln_core::fair_admission::AdmissionLedger,
+    current: &kiln_impl_core::ImplementationWork,
+    winner: &kiln_types::ContentId,
+    ledger: &kiln_ci_core::fair_admission::AdmissionLedger,
     now: u64,
 ) -> Result<(), String> {
     if ledger.policy.as_ref() != Some(&super::admit::local_policy(current)?) {
@@ -132,7 +132,7 @@ fn verify_intake_selection(
             "admission policy is configured without the current fixture work queue row".into(),
         );
     }
-    let fresh: Vec<kiln_core::fair_admission::EligibilityInput> = ledger
+    let fresh: Vec<kiln_ci_core::fair_admission::EligibilityInput> = ledger
         .eligibility
         .values()
         .filter(|i| i.valid_until_ms >= now)
@@ -157,8 +157,8 @@ fn verify_intake_selection(
         .ok_or("native admission policy lost the fixture queue row")?;
     let provider = super::admit::local_provider()?;
     if after.items.len() != 1
-        || item.phase != kiln_core::fair_admission::AdmissionPhase::PreClaim
-        || item.reason != kiln_core::fair_admission::AdmissionReason::Eligible
+        || item.phase != kiln_ci_core::fair_admission::AdmissionPhase::PreClaim
+        || item.reason != kiln_ci_core::fair_admission::AdmissionReason::Eligible
         || item.claim.is_some()
         || item.account != *winner
         || item.campaign.as_str() != "scripted_local"
@@ -167,7 +167,7 @@ fn verify_intake_selection(
         || item.required_owners
             != std::collections::BTreeMap::from([(
                 provider.clone(),
-                kiln_core::fair_admission::ChargeKind::WorkerRequest,
+                kiln_ci_core::fair_admission::ChargeKind::WorkerRequest,
             )])
         || item.budget != super::admit::local_amounts()?
     {
@@ -177,7 +177,7 @@ fn verify_intake_selection(
     }
     if !after.eligibility.get(winner).is_some_and(|input| {
         input.provider == provider
-            && input.reason == kiln_core::fair_admission::AdmissionReason::Eligible
+            && input.reason == kiln_ci_core::fair_admission::AdmissionReason::Eligible
             && input.valid_until_ms > now
     }) {
         return Err("fixture work lacks current local eligibility observation".into());

@@ -1,13 +1,13 @@
 //! Attention item builders for Fleet session decisions and claims.
 
 fn build_fleet_decision_item(
-    decision: &kiln_core::fleet::Decision,
+    decision: &kiln_fleet_core::Decision,
     attempt_hints: &std::collections::BTreeMap<String, super::data::FleetAttemptHint>,
     now_ms: u64,
 ) -> super::data::UnifiedAttentionItem {
     let attempt_str = decision.attempt.as_str().to_owned();
     let hint = attempt_hints.get(&attempt_str);
-    let is_stale_observation = kiln_core::fleet::is_stale_observation_decision(decision);
+    let is_stale_observation = kiln_fleet_core::is_stale_observation_decision(decision);
     let short_attempt = attempt_str.get(..12).unwrap_or(&attempt_str);
     let title = if is_stale_observation {
         format!("Stale agent observation on attempt {short_attempt}")
@@ -46,7 +46,7 @@ fn build_fleet_decision_item(
 }
 
 fn build_expiring_claim_item(
-    claim: &kiln_core::fleet::FleetClaim,
+    claim: &kiln_fleet_core::FleetClaim,
     now_ms: u64,
 ) -> super::data::UnifiedAttentionItem {
     let remaining = claim.expires_ms.saturating_sub(now_ms);
@@ -162,7 +162,7 @@ pub(super) fn append_fleet_items(
             ));
         }
     }
-    let live_claims: Vec<&kiln_core::fleet::FleetClaim> = fleet
+    let live_claims: Vec<&kiln_fleet_core::FleetClaim> = fleet
         .claims
         .iter()
         .filter(|claim| claim.is_live(now_ms))
@@ -182,7 +182,7 @@ pub(super) fn append_fleet_items(
         }
         let has_live_overlap = live_claims
             .iter()
-            .any(|claim| kiln_core::fleet::overlaps(&foreign.scope, &claim.scope));
+            .any(|claim| kiln_fleet_core::overlaps(&foreign.scope, &claim.scope));
         let has_repo_overlap = known_repositories.iter().any(|repo| {
             super::merge::repository_matches_scope_target(repo, foreign.scope.target_text())
         });

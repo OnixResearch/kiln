@@ -3,7 +3,7 @@
 //! provider-neutral inventory wait reasons. A reason is an explanation, never
 //! a reservation or dispatch decision, and it carries no free text.
 // r[impl kiln.inventory.producers.scenario.wait]
-use kiln_core::inventory::{WaitReason, WaitSubject};
+use kiln_ci_core::inventory::{WaitReason, WaitSubject};
 use serde::Deserialize;
 
 /// Lattice bounds each profile's and instance's reasons (`MAX_WAIT_REASONS`).

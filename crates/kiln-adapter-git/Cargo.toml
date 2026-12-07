@@ -9,7 +9,9 @@ publish = false
 [dependencies]
 git2.workspace = true
 kiln-codec.workspace = true
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-review-core.workspace = true
+kiln-types.workspace = true
 kiln-provider-api.workspace = true
 serde.workspace = true
 url.workspace = true

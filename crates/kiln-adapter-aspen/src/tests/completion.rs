@@ -1,8 +1,8 @@
-use kiln_core::domain::Outcome;
-use kiln_core::types::{
+use kiln_ci_core::domain::Outcome;
+use kiln_types::{
     AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, PolicyId, ProviderProfileId,
 };
-use kiln_core::workflow::{WorkflowObservation, WorkflowState};
+use kiln_ci_core::workflow::{WorkflowObservation, WorkflowState};
 
 use super::super::*;
 use super::support::{TEST_MAXIMUM_BYTES, reference};

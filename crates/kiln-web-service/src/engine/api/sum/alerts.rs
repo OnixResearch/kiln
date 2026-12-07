@@ -9,7 +9,7 @@ pub(super) struct FanoutClassification {
     pub(super) is_success: bool,
     pub(super) is_failure: bool,
     pub(super) is_unknown: bool,
-    pub(super) request_outcome: kiln_core::domain::Outcome,
+    pub(super) request_outcome: kiln_ci_core::domain::Outcome,
 }
 
 fn rejected_delivery_record(
@@ -63,9 +63,9 @@ pub(super) fn build_delivery(
     let body_identity = kiln_codec::identity_from_bytes(&body)
         .map_err(|_| "summary notification body identity failed".to_owned())?;
     let request = kiln_provider_api::NotificationRequest {
-        effect_id: kiln_core::types::EffectId::new(delivery_id.clone())
+        effect_id: kiln_types::EffectId::new(delivery_id.clone())
             .map_err(|_| "summary notification effect identity invalid")?,
-        run_id: kiln_core::types::RunId::new(subject.id)
+        run_id: kiln_types::RunId::new(subject.id)
             .map_err(|_| "summary notification subject identity invalid")?,
         outcome: subject.request_outcome,
         notification_policy: crate::automod::external("runbook-notification-policy", &reg.id)?,
@@ -94,20 +94,20 @@ pub(super) fn build_delivery(
 }
 
 pub(super) fn classify_fanout_notification(
-    counts: kiln_core::implementation::FanoutCounts,
-    phase: kiln_core::implementation::FanoutPhase,
+    counts: kiln_impl_core::FanoutCounts,
+    phase: kiln_impl_core::FanoutPhase,
 ) -> FanoutClassification {
     let is_unknown = counts.unknown > 0;
     let is_failure = counts.failure > 0
         || counts.skipped > 0
-        || phase == kiln_core::implementation::FanoutPhase::Cancelled;
+        || phase == kiln_impl_core::FanoutPhase::Cancelled;
     let is_success = !is_failure && !is_unknown && counts.pending == 0 && counts.active == 0;
     let request_outcome = if is_unknown {
-        kiln_core::domain::Outcome::Unknown
+        kiln_ci_core::domain::Outcome::Unknown
     } else if is_failure {
-        kiln_core::domain::Outcome::DomainFailure
+        kiln_ci_core::domain::Outcome::DomainFailure
     } else {
-        kiln_core::domain::Outcome::Success
+        kiln_ci_core::domain::Outcome::Success
     };
     FanoutClassification {
         is_success,
@@ -174,8 +174,8 @@ mod tests {
         failure: usize,
         unknown: usize,
         skipped: usize,
-    ) -> kiln_core::implementation::FanoutCounts {
-        kiln_core::implementation::FanoutCounts {
+    ) -> kiln_impl_core::FanoutCounts {
+        kiln_impl_core::FanoutCounts {
             total: success + failure + unknown + skipped,
             pending: 0,
             active: 0,
@@ -187,9 +187,9 @@ mod tests {
     }
 
     fn assert_case(
-        counts: kiln_core::implementation::FanoutCounts,
-        phase: kiln_core::implementation::FanoutPhase,
-        expected: (bool, bool, bool, kiln_core::domain::Outcome),
+        counts: kiln_impl_core::FanoutCounts,
+        phase: kiln_impl_core::FanoutPhase,
+        expected: (bool, bool, bool, kiln_ci_core::domain::Outcome),
     ) {
         let actual = super::classify_fanout_notification(counts, phase);
         assert_eq!(actual.is_success, expected.0);
@@ -200,12 +200,12 @@ mod tests {
 
     #[test]
     fn fanout_notification_classification_handles_skipped_and_preserves_unknown() {
-        let completed = kiln_core::implementation::FanoutPhase::Completed;
-        let cancelled = kiln_core::implementation::FanoutPhase::Cancelled;
+        let completed = kiln_impl_core::FanoutPhase::Completed;
+        let cancelled = kiln_impl_core::FanoutPhase::Cancelled;
         assert_case(
             sample_counts(2, 0, 0, 0),
             completed,
-            (true, false, false, kiln_core::domain::Outcome::Success),
+            (true, false, false, kiln_ci_core::domain::Outcome::Success),
         );
         // Completed fan-out with skipped child (e.g., budget exhausted or claim conflict)
         assert_case(
@@ -215,20 +215,20 @@ mod tests {
                 false,
                 true,
                 false,
-                kiln_core::domain::Outcome::DomainFailure,
+                kiln_ci_core::domain::Outcome::DomainFailure,
             ),
         );
         // Pure Unknown fan-out must NOT be coerced to failure
         assert_case(
             sample_counts(1, 0, 1, 0),
             completed,
-            (false, false, true, kiln_core::domain::Outcome::Unknown),
+            (false, false, true, kiln_ci_core::domain::Outcome::Unknown),
         );
         // Mixed Unknown + Skipped triggers both unknown and failure, preserving Outcome::Unknown
         assert_case(
             sample_counts(0, 0, 1, 1),
             completed,
-            (false, true, true, kiln_core::domain::Outcome::Unknown),
+            (false, true, true, kiln_ci_core::domain::Outcome::Unknown),
         );
         // Cancelled fan-out
         assert_case(
@@ -238,7 +238,7 @@ mod tests {
                 false,
                 true,
                 false,
-                kiln_core::domain::Outcome::DomainFailure,
+                kiln_ci_core::domain::Outcome::DomainFailure,
             ),
         );
     }

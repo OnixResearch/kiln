@@ -10,8 +10,8 @@ use kiln_adapter_mantle::{
     MantleRealizeProfile, MantleRealizeRuntimeBinding, PINNED_REALIZE_MANTLE_EXECUTABLE_BLAKE3,
     PINNED_REALIZE_MANTLE_EXECUTABLE_PATH, PINNED_REALIZE_STORE_PREFIX, realization_receipt_digest,
 };
-use kiln_core::build::{BuildEffectPlan, BuildEvaluationOutcome};
-use kiln_core::types::{
+use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationOutcome};
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
 use kiln_provider_api::BuildPort;

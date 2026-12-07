@@ -6,15 +6,15 @@ const MAX_CANDIDATE_TEXT_BYTES: usize = 256;
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 pub(super) enum CandidateIdentityInput {
-    External(kiln_core::types::ExternalRef),
+    External(kiln_types::ExternalRef),
     Text(String),
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LifecycleActionBody {
-    pub(super) work_id: kiln_core::types::ContentId,
-    pub(super) attempt_id: kiln_core::types::ContentId,
+    pub(super) work_id: kiln_types::ContentId,
+    pub(super) attempt_id: kiln_types::ContentId,
     pub(super) fence: u64,
     pub(super) candidate_identity: CandidateIdentityInput,
     pub(super) reason: String,
@@ -30,14 +30,14 @@ pub(super) struct LifecycleActionBody {
 }
 
 pub(super) struct ResolvedLifecycleContext {
-    pub(super) work: kiln_core::implementation::ImplementationWork,
-    pub(super) attempt: kiln_core::implementation::ImplementationAttempt,
-    pub(super) candidate: kiln_core::types::ExternalRef,
+    pub(super) work: kiln_impl_core::ImplementationWork,
+    pub(super) attempt: kiln_impl_core::ImplementationAttempt,
+    pub(super) candidate: kiln_types::ExternalRef,
 }
 
 fn candidate_matches(
     input: &CandidateIdentityInput,
-    expected: &kiln_core::types::ExternalRef,
+    expected: &kiln_types::ExternalRef,
 ) -> bool {
     match input {
         CandidateIdentityInput::External(ext) => ext == expected,
@@ -120,9 +120,9 @@ fn validate_lifecycle_request<'a>(
 }
 
 fn resolve_current_work(
-    work_ledger: Option<&kiln_core::implementation::WorkLedger>,
-    work_id: &kiln_core::types::ContentId,
-) -> Result<kiln_core::implementation::ImplementationWork, crate::engine::ApiResponse> {
+    work_ledger: Option<&kiln_impl_core::WorkLedger>,
+    work_id: &kiln_types::ContentId,
+) -> Result<kiln_impl_core::ImplementationWork, crate::engine::ApiResponse> {
     let Some(ledger) = work_ledger else {
         return Err(crate::server::error_response(404, "lifecycle_work_missing"));
     };
@@ -143,9 +143,9 @@ fn resolve_current_work(
 }
 
 fn verify_attempt_candidate(
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     body: &LifecycleActionBody,
-) -> Result<kiln_core::types::ExternalRef, crate::engine::ApiResponse> {
+) -> Result<kiln_types::ExternalRef, crate::engine::ApiResponse> {
     if attempt.work_identity != body.work_id {
         return Err(crate::server::error_response(
             409,
@@ -159,7 +159,7 @@ fn verify_attempt_candidate(
         ));
     }
     if attempt.superseded_by.is_some()
-        || attempt.phase == kiln_core::implementation::AttemptPhase::Superseded
+        || attempt.phase == kiln_impl_core::AttemptPhase::Superseded
     {
         return Err(crate::server::error_response(
             409,
@@ -246,7 +246,7 @@ pub(crate) fn lifecycle_action_response(
         Ok(resolved) => resolved,
         Err(response) => return response,
     };
-    let enrollment = kiln_core::implementation::Enrollment {
+    let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from([resolved.work.repository.clone()]),
         actors: std::collections::BTreeSet::from([
             resolved.work.actor.clone(),

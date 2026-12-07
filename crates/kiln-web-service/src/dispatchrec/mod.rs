@@ -37,7 +37,7 @@ pub(super) struct RecoveryProfile {
     pub(super) principal: String,
     pub(super) local_operator: String,
     pub(super) database: std::path::PathBuf,
-    pub(super) enrollment: kiln_core::implementation::Enrollment,
+    pub(super) enrollment: kiln_impl_core::Enrollment,
     pub(super) request: std::path::PathBuf,
     pub(super) profile: lattice_workflow_contract::CapabilityProfile,
     pub(super) transport_profile: lattice_workflow_transport::TransportProfile,
@@ -51,13 +51,13 @@ pub struct RecoveryConfig {
     pub(super) profile: RecoveryProfile,
     pub(super) request: lattice_workflow_contract::WorkflowRequest,
     pub(super) request_bytes: Vec<u8>,
-    pub(super) request_digest: kiln_core::types::ContentId,
+    pub(super) request_digest: kiln_types::ContentId,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecoveryCommand {
-    pub(super) request_digest: kiln_core::types::ContentId,
+    pub(super) request_digest: kiln_types::ContentId,
 }
 
 impl RecoveryConfig {
@@ -77,7 +77,7 @@ impl RecoveryConfig {
         }
         let request =
             serde_json::from_slice(&request_bytes).map_err(|_| "recovery request is malformed")?;
-        let request_digest = kiln_core::types::ContentId::from_blake3_hex(
+        let request_digest = kiln_types::ContentId::from_blake3_hex(
             blake3::hash(&request_bytes).to_hex().to_string(),
         )
         .map_err(|_| "recovery request digest is invalid")?;
@@ -104,7 +104,7 @@ fn validate_profile(profile: &RecoveryProfile) -> Result<(), String> {
     if profile.transport_profile.limits.maximum_frame_bytes < 4 * 1024 * 1024 {
         return Err("recovery transport cannot carry the adapter response bound".into());
     }
-    kiln_core::implementation::authority::LocalOperatorAuthority::new(
+    kiln_impl_core::authority::LocalOperatorAuthority::new(
         profile.local_operator.clone(),
         false,
     )

@@ -93,7 +93,7 @@ impl crate::engine::Engine {
         if run.phase != "active"
             || run.error_code.is_some()
             || run.observation.as_ref().is_none_or(|obs| {
-                obs.terminal || obs.state == kiln_core::workflow::WorkflowState::Unknown
+                obs.terminal || obs.state == kiln_ci_core::workflow::WorkflowState::Unknown
             })
         {
             return crate::engine::api::error(409, "telemetry_stale_identity");

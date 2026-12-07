@@ -54,7 +54,7 @@ fn read_continuation_times(
         let Some(bytes) = bytes else {
             return Err("campaign_projection_record_invalid");
         };
-        let record: kiln_core::implementation::continuation::ContinuationRecord =
+        let record: kiln_impl_core::continuation::ContinuationRecord =
             serde_json::from_slice(&bytes).map_err(|_| "campaign_projection_record_invalid")?;
         if record.campaign_id != campaign_id {
             return Err("campaign_projection_record_invalid");
@@ -76,7 +76,7 @@ fn decode_campaign_row(
         return Err("campaign_projection_record_invalid");
     };
     let store_version = u64::try_from(version).map_err(|_| "campaign_projection_record_invalid")?;
-    let state: kiln_core::implementation::campaign::CampaignState =
+    let state: kiln_impl_core::campaign::CampaignState =
         serde_json::from_slice(&bytes).map_err(|_| "campaign_projection_record_invalid")?;
     if state.contract.campaign_id != campaign_id {
         return Err("campaign_projection_record_invalid");

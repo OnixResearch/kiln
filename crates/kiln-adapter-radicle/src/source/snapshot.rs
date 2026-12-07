@@ -6,10 +6,10 @@ use std::path::{Component, Path, PathBuf};
 use blake3::Hash;
 
 use git2::{ObjectType, Oid, Repository, Tree};
-use kiln_core::source::{
+use kiln_ci_core::source::{
     GitEntryKind, GitSnapshotEntry, GitSnapshotLimits, build_git_snapshot_manifest,
 };
-use kiln_core::types::ExternalRef;
+use kiln_types::ExternalRef;
 use kiln_provider_api::{PortFailure, PortResult};
 
 use super::error::{domain, git_failure, platform_bound_failure};

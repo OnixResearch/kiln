@@ -12,14 +12,14 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use kiln_core::implementation::ImplementationDispatchPlan;
-use kiln_core::implementation::authority::{AuthorityDenialReason, AuthorityProfile};
-use kiln_core::projection::EntryOrigin;
-use kiln_core::projection::authority::{
+use kiln_impl_core::ImplementationDispatchPlan;
+use kiln_impl_core::authority::{AuthorityDenialReason, AuthorityProfile};
+use kiln_review_core::projection::EntryOrigin;
+use kiln_review_core::projection::authority::{
     AttemptFence, OriginScope, PathScope, SnapshotRule, SourceAuthority, SourceAuthorityRequest,
     SourceCurrentness, SourceViewOperation, check_request,
 };
-use kiln_core::projection::materialization::{
+use kiln_review_core::projection::materialization::{
     ProjectedWorkspaceRoute, RUNTIME_MOUNTED_ROOTS, store_outside_runtime_mounts,
 };
 use kiln_implementer::authority_config::{ImplementationAuthorityConfig, ProfileConfig};

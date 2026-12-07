@@ -41,7 +41,7 @@ fn base_profile(
         token_file: root.join("worker.token"),
         tls_ca_path: root.join("ca.pem"),
         work_root,
-        snapshot_limits: kiln_core::source::GitSnapshotLimits {
+        snapshot_limits: kiln_ci_core::source::GitSnapshotLimits {
             max_entries: 128,
             max_path_bytes: 1024,
             max_file_bytes: 8192,
@@ -95,7 +95,7 @@ pub(super) fn fixture() -> TestResult<(
     std::fs::create_dir(&work_root)?;
     std::fs::set_permissions(&work_root, std::fs::Permissions::from_mode(0o700))?;
     let mut profile = base_profile(root.path(), repository_path, work_root);
-    let id = kiln_core::types::ProviderProfileId::new("fixture-git")
+    let id = kiln_types::ProviderProfileId::new("fixture-git")
         .map_err(|error| format!("{error:?}"))?;
     let adapter = kiln_adapter_git::LocalGitAdapter::new(
         profile.repository_path.clone(),
@@ -135,12 +135,12 @@ pub(super) fn independent_clone_fixture() -> TestResult<(
 
 pub(super) fn binding_fixture(
     profile: &crate::jobrunner::exec::cfg::WorkerProfile,
-    source: &kiln_core::source::SourceResolution,
+    source: &kiln_ci_core::source::SourceResolution,
 ) -> TestResult<crate::jobrunner::rpc::http::RunBinding> {
     let repository =
-        kiln_core::types::ExternalRef::new("git", "repository", &profile.source_repository)
+        kiln_types::ExternalRef::new("git", "repository", &profile.source_repository)
             .map_err(|error| format!("{error:?}"))?;
-    let execution = kiln_core::types::ExternalRef::new("lattice", "execution", "native-1")
+    let execution = kiln_types::ExternalRef::new("lattice", "execution", "native-1")
         .map_err(|error| format!("{error:?}"))?;
     Ok(crate::jobrunner::rpc::http::RunBinding {
         id: "run-fixture".into(),

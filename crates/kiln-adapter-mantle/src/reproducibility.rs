@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of host attestations evaluated in one reproducibility proof.

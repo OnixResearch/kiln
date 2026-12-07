@@ -1,7 +1,7 @@
 use radicle_crypto::{Seed, SigningKey};
 use std::fmt;
 
-use kiln_core::types::{CoreResult, Diagnostic};
+use kiln_types::{CoreResult, Diagnostic};
 
 /// Resolved signer material from SecretSpec.
 ///

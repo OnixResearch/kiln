@@ -10,9 +10,9 @@ use kiln_adapter_celld::{
     HttpCelldRuntime, OperationObservation, STORE_SCHEMA_VERSION, WORKER_PROTOCOL_VERSION,
     protocol,
 };
-use kiln_core::domain::Event;
-use kiln_core::operations::{JournalRecord, LeaseState, OutboxRecord};
-use kiln_core::types::{
+use kiln_ci_core::domain::Event;
+use kiln_ci_core::operations::{JournalRecord, LeaseState, OutboxRecord};
+use kiln_types::{
     AttemptId, CONTRACT_VERSION_V1, CommandId, EffectId, ExternalRef, ProviderProfileId, RunId,
 };
 use kiln_provider_api::{EventAppendRequest, EventStorePort, EventStoreSnapshot, PortFailure};

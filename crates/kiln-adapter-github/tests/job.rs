@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 
 use git2::{Repository, Signature};
 use kiln_adapter_github::job::{JOB_SCHEMA_VERSION, JobProfile};
-use kiln_core::source::GitSnapshotLimits;
+use kiln_ci_core::source::GitSnapshotLimits;
 
 fn profile() -> JobProfile {
     JobProfile {

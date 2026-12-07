@@ -38,7 +38,7 @@ pub(crate) fn project_directory(
     let Some(root) = root.filter(|root| !root.is_empty()) else {
         return Ok(checkout.to_path_buf());
     };
-    if !kiln_core::paths::canonical(root) {
+    if !kiln_ci_core::paths::canonical(root) {
         return Err(super::PROJECT_ROOT_ESCAPES_CHECKOUT.into());
     }
     let checkout = std::fs::canonicalize(checkout).map_err(|_| "worker checkout unavailable")?;

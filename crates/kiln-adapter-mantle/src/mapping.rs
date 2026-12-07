@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use kiln_core::build::{
+use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
     BuildMetricObservation, BuildProductObservation, admit_build_evaluation,
     validate_build_effect_plan,
 };
-use kiln_core::types::{Alias, ContentId, Diagnostic};
+use kiln_types::{Alias, ContentId, Diagnostic};
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::Deserialize;
 

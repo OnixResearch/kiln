@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of builder candidates considered in a single placement call.

@@ -71,7 +71,7 @@ impl crate::engine::Engine {
         fanout_id: &str,
         action: &'static str,
         request_id: &str,
-        fingerprint: kiln_core::types::ContentId,
+        fingerprint: kiln_types::ContentId,
     ) -> Result<crate::engine::ApiResponse, String> {
         let now_ms = crate::engine::host_time_ms()?;
         let outcome = {
@@ -168,7 +168,7 @@ impl crate::engine::Engine {
 fn verify_continue_preconditions(
     engine: &crate::engine::Engine,
     runbook: &crate::runbooks::RunbookDefinition,
-    existing: &kiln_core::implementation::FanOutRun,
+    existing: &kiln_impl_core::FanOutRun,
 ) -> Result<Option<crate::engine::ApiResponse>, String> {
     if let Err(response) = engine.verify_configured_runbook_bundle(runbook)? {
         return Ok(Some(response));
@@ -179,13 +179,13 @@ fn verify_continue_preconditions(
     for child in existing
         .children
         .iter()
-        .filter(|child| child.status == kiln_core::implementation::FanoutChildStatus::Pending)
+        .filter(|child| child.status == kiln_impl_core::FanoutChildStatus::Pending)
     {
         if let Some(response) = verify_pending_child_allowed(engine, runbook, existing, child)? {
             return Ok(Some(response));
         }
     }
-    if existing.mode == kiln_core::implementation::FanoutMode::Mutating
+    if existing.mode == kiln_impl_core::FanoutMode::Mutating
         && matches!(engine.fleet_claims, super::FleetClaimsSnapshot::Unavailable)
     {
         return crate::engine::api::error(503, "fleet_unavailable").map(Some);
@@ -195,7 +195,7 @@ fn verify_continue_preconditions(
 
 fn verify_runbook_definition_matches(
     runbook: &crate::runbooks::RunbookDefinition,
-    existing: &kiln_core::implementation::FanOutRun,
+    existing: &kiln_impl_core::FanOutRun,
 ) -> Result<Option<crate::engine::ApiResponse>, String> {
     if runbook
         .fanout
@@ -228,8 +228,8 @@ fn verify_runbook_definition_matches(
 fn verify_pending_child_allowed(
     engine: &crate::engine::Engine,
     runbook: &crate::runbooks::RunbookDefinition,
-    existing: &kiln_core::implementation::FanOutRun,
-    child: &kiln_core::implementation::FanoutChild,
+    existing: &kiln_impl_core::FanOutRun,
+    child: &kiln_impl_core::FanoutChild,
 ) -> Result<Option<crate::engine::ApiResponse>, String> {
     let Some(target_rule) = runbook.allowed_targets.iter().find(|rule| {
         rule.project_id == child.project_id
@@ -246,7 +246,7 @@ fn verify_pending_child_allowed(
 fn verify_child_reference(
     engine: &crate::engine::Engine,
     target_rule: &crate::runbooks::RunbookTarget,
-    child: &kiln_core::implementation::FanoutChild,
+    child: &kiln_impl_core::FanoutChild,
 ) -> Result<Option<crate::engine::ApiResponse>, String> {
     if !crate::runbooks::is_hex40(&child.resolved_reference) {
         if crate::engine::runbooks::target_allows_reference(target_rule, &child.resolved_reference)
@@ -275,10 +275,10 @@ fn verify_child_reference(
 
 fn verify_child_write_scope(
     runbook: &crate::runbooks::RunbookDefinition,
-    existing: &kiln_core::implementation::FanOutRun,
-    child: &kiln_core::implementation::FanoutChild,
+    existing: &kiln_impl_core::FanOutRun,
+    child: &kiln_impl_core::FanoutChild,
 ) -> Result<Option<crate::engine::ApiResponse>, String> {
-    if existing.mode != kiln_core::implementation::FanoutMode::Mutating {
+    if existing.mode != kiln_impl_core::FanoutMode::Mutating {
         return Ok(None);
     }
     let Some(cfg) = &runbook.fanout else {
@@ -291,8 +291,8 @@ fn verify_child_write_scope(
         return crate::engine::api::error(409, "runbook_definition_changed").map(Some);
     };
     let is_still_allowed = cfg.write_scopes.iter().any(|declared| {
-        kiln_core::fleet::parse_scope(&child.repository, declared)
-            .is_ok_and(|declared_scope| kiln_core::fleet::contains_scope(&declared_scope, scope))
+        kiln_fleet_core::parse_scope(&child.repository, declared)
+            .is_ok_and(|declared_scope| kiln_fleet_core::contains_scope(&declared_scope, scope))
     });
     if !is_still_allowed {
         return crate::engine::api::error(409, "runbook_definition_changed").map(Some);

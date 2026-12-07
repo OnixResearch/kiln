@@ -1,23 +1,23 @@
 struct Context<'a> {
-    admitted: &'a kiln_core::projection::AdmittedRepository,
-    facts: &'a kiln_core::projection::ProjectionFacts,
-    layout: &'a kiln_core::projection::build_inputs::CargoLayoutResult,
-    nix_facts: &'a kiln_core::monorepo::GraphFacts,
-    profile: &'a kiln_core::projection::materialization::MaterializerProfile,
+    admitted: &'a kiln_review_core::projection::AdmittedRepository,
+    facts: &'a kiln_review_core::projection::ProjectionFacts,
+    layout: &'a kiln_review_core::projection::build_inputs::CargoLayoutResult,
+    nix_facts: &'a kiln_ci_core::monorepo::GraphFacts,
+    profile: &'a kiln_review_core::projection::materialization::MaterializerProfile,
     repository: &'a git2::Repository,
     store: &'a std::path::Path,
     runner: Option<&'a super::runner::Executor>,
 }
 
-fn default_profile() -> kiln_core::projection::materialization::MaterializerProfile {
-    kiln_core::projection::materialization::MaterializerProfile {
-        schema: kiln_core::projection::materialization::MATERIALIZER_PROFILE_SCHEMA.into(),
-        kind: kiln_core::projection::materialization::MaterializerKind::EagerLocalDirectory,
-        materializer: kiln_core::projection::ComponentVersion {
+fn default_profile() -> kiln_review_core::projection::materialization::MaterializerProfile {
+    kiln_review_core::projection::materialization::MaterializerProfile {
+        schema: kiln_review_core::projection::materialization::MATERIALIZER_PROFILE_SCHEMA.into(),
+        kind: kiln_review_core::projection::materialization::MaterializerKind::EagerLocalDirectory,
+        materializer: kiln_review_core::projection::ComponentVersion {
             name: "kiln-eager-local".into(),
             version: "1".into(),
         },
-        platform: kiln_core::projection::TargetProfile::POSIX,
+        platform: kiln_review_core::projection::TargetProfile::POSIX,
     }
 }
 
@@ -31,7 +31,7 @@ pub(super) fn execute_all(
     let repository = git2::Repository::init(&checkout)?;
     let (revision, tree, objects) = super::corpus::commit(&repository, &checkout, corpus)?;
     let admitted =
-        kiln_core::projection::admit_repositories(&[super::corpus::enrollment(&checkout)?], &[])
+        kiln_review_core::projection::admit_repositories(&[super::corpus::enrollment(&checkout)?], &[])
             .map_err(super::fsops::diagnostics)?
             .pop()
             .ok_or("the corpus repository was not admitted")?;
@@ -99,16 +99,16 @@ fn run_case(
     let started_ms = kiln_web_service::host::mono_ms();
     let planned = plan_case(case, ctx.admitted, ctx.facts, |complete| {
         match case.request.profile {
-            kiln_core::projection::build_inputs::BuildProfile::CargoCompatibilityV1 => {
-                kiln_core::projection::build_inputs::plan_cargo(
+            kiln_review_core::projection::build_inputs::BuildProfile::CargoCompatibilityV1 => {
+                kiln_review_core::projection::build_inputs::plan_cargo(
                     complete,
                     ctx.facts,
                     ctx.layout,
                     &case.request,
                 )
             }
-            kiln_core::projection::build_inputs::BuildProfile::NixCompatibilityV1 => {
-                kiln_core::projection::build_inputs::plan_nix(
+            kiln_review_core::projection::build_inputs::BuildProfile::NixCompatibilityV1 => {
+                kiln_review_core::projection::build_inputs::plan_nix(
                     complete,
                     ctx.facts,
                     ctx.nix_facts,
@@ -176,7 +176,7 @@ fn refused_case_result(
 
 fn planned_case_record(
     case_id: &str,
-    build_plan: &kiln_core::projection::build_inputs::BuildInputPlan,
+    build_plan: &kiln_review_core::projection::build_inputs::BuildInputPlan,
     view: &super::types::View,
     execution: super::types::Execution,
 ) -> super::types::CaseRecord {
@@ -203,35 +203,35 @@ fn planned_case_record(
 
 fn materialize_case(
     case: &super::types::Case,
-    complete: kiln_core::projection::CompleteProjection,
+    complete: kiln_review_core::projection::CompleteProjection,
     ctx: &Context<'_>,
 ) -> super::types::Result<(super::types::View, u64)> {
     let started_ms = kiln_web_service::host::mono_ms();
-    let materialized = kiln_core::projection::materialization::plan(&complete, ctx.profile)
+    let materialized = kiln_review_core::projection::materialization::plan(&complete, ctx.profile)
         .map_err(super::fsops::diagnostics)?;
-    let mut local_auth = kiln_core::projection::authority::LocalSourceAuthority::new(
+    let mut local_auth = kiln_review_core::projection::authority::LocalSourceAuthority::new(
         "build-inputs-harness",
-        kiln_core::projection::authority::LocalSourceGrant {
+        kiln_review_core::projection::authority::LocalSourceGrant {
             repositories: std::collections::BTreeSet::from([materialized.repository().clone()]),
             operations: std::collections::BTreeSet::from([
-                kiln_core::projection::authority::SourceViewOperation::PrepareWorkspace,
+                kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace,
             ]),
         },
     )
     .map_err(super::fsops::diagnostic)?;
-    let local_profile = kiln_core::implementation::authority::AuthorityProfile::LocalOperator {
+    let local_profile = kiln_impl_core::authority::AuthorityProfile::LocalOperator {
         operator: "build-inputs-harness".into(),
     };
-    let current = kiln_core::projection::authority::SourceCurrentness {
+    let current = kiln_review_core::projection::authority::SourceCurrentness {
         generation: 0,
         revocation_generation: 0,
-        snapshot: kiln_core::projection::authority::SnapshotObservation {
+        snapshot: kiln_review_core::projection::authority::SnapshotObservation {
             revision: materialized.source().clone(),
             ref_name: None,
             previous: None,
             fast_forward: false,
         },
-        attempt: kiln_core::implementation::authority::AttemptCurrentness::Current,
+        attempt: kiln_impl_core::authority::AttemptCurrentness::Current,
     };
     let mut auth = kiln_web_service::worker::source_auth::SourceAuthorization {
         authority: &mut local_auth,
@@ -274,23 +274,23 @@ fn materialize_case(
 /// Resolve, complete and plan one case, naming the stage that refused it.
 fn plan_case(
     case: &super::types::Case,
-    admitted: &kiln_core::projection::AdmittedRepository,
-    facts: &kiln_core::projection::ProjectionFacts,
-    planner: impl FnOnce(&kiln_core::projection::CompleteProjection) -> super::types::Planned,
+    admitted: &kiln_review_core::projection::AdmittedRepository,
+    facts: &kiln_review_core::projection::ProjectionFacts,
+    planner: impl FnOnce(&kiln_review_core::projection::CompleteProjection) -> super::types::Planned,
 ) -> std::result::Result<
     (
-        kiln_core::projection::CompleteProjection,
-        kiln_core::projection::build_inputs::BuildInputPlan,
+        kiln_review_core::projection::CompleteProjection,
+        kiln_review_core::projection::build_inputs::BuildInputPlan,
     ),
     super::types::PlanRecord,
 > {
     let refused = |stage, diagnostics| super::types::PlanRecord::Refused { stage, diagnostics };
-    let definition = kiln_core::projection::admit_definition(&case.definition)
+    let definition = kiln_review_core::projection::admit_definition(&case.definition)
         .map_err(|d| refused("definition", d))?;
-    let view = kiln_core::projection::resolve(&definition, admitted, facts)
+    let view = kiln_review_core::projection::resolve(&definition, admitted, facts)
         .map_err(|d| refused("resolution", d))?;
     let complete = view
-        .require_complete(kiln_core::projection::ProjectionOperation::Build)
+        .require_complete(kiln_review_core::projection::ProjectionOperation::Build)
         .map_err(|incomplete| refused("completeness", incomplete.diagnostics))?;
     let build_plan = planner(&complete).map_err(|d| refused("planning", d))?;
     Ok((complete, build_plan))

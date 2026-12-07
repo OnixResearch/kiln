@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use kiln_adapter_jj::cli::{self, Observation};
 use kiln_adapter_jj::fixtures::Fixture;
-use kiln_core::types::CoreResult;
+use kiln_types::CoreResult;
 
 fn scratch(name: &str) -> PathBuf {
     let base = std::env::var_os("CARGO_TARGET_TMPDIR")

@@ -6,7 +6,7 @@ use kiln_adapter_valence::{
     SubjectIdentity, SubjectKind, VALENCE_CORE_LICENSE, VALENCE_SOURCE_REVISION, ValenceProfile,
     project_evidence,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use valence_core::evidence_ir::{EVIDENCE_IR_SCHEMA, REQUIRED_NON_CLAIM};
 use valence_core::evidence_model::RECEIPT_TRANSCRIPT_SCHEMA;
 use valence_core::stack_provenance_adapter::STACK_PROVENANCE_SIDECAR_SCHEMA;
@@ -45,7 +45,7 @@ fn main() -> Result<(), String> {
         kind: SubjectKind::Attempt,
         kiln_id: "fixture-attempt".to_string(),
         content_identity: Some(
-            ContentId::from_blake3_hex("a".repeat(kiln_core::types::BLAKE3_HEX_BYTES))
+            ContentId::from_blake3_hex("a".repeat(kiln_types::BLAKE3_HEX_BYTES))
                 .map_err(|error| error.message)?,
         ),
     };

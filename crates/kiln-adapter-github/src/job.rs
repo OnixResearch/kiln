@@ -16,8 +16,8 @@ use bounded_exec::{
 };
 use git2::{Cred, FetchOptions, Oid, RemoteCallbacks, Repository};
 use kiln_adapter_git::{GitSourceProfile, LocalGitAdapter, resolve_and_acquire};
-use kiln_core::source::GitSnapshotLimits;
-use kiln_core::types::{ContentId, ProviderProfileId};
+use kiln_ci_core::source::GitSnapshotLimits;
+use kiln_types::{ContentId, ProviderProfileId};
 use kiln_provider_api::PortResult;
 use serde::{Deserialize, Serialize};
 

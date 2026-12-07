@@ -1,8 +1,8 @@
 use kiln_codec::encode_and_identify;
-use kiln_core::types::{
+use kiln_types::{
     Alias, AttemptId, CandidateId, EffectId, PipelineRevisionId, PolicyId, RunId,
 };
-use kiln_core::workflow::{
+use kiln_ci_core::workflow::{
     WorkflowEffectPlan, WorkflowObservation, WorkflowSourceContext, WorkflowState,
     validate_workflow_plan,
 };
@@ -202,7 +202,7 @@ pub fn plan_trigger(
         candidate_id: CandidateId::new(format!("{CANDIDATE_ID_PREFIX}{identity}"))?,
         pipeline_revision_id: PipelineRevisionId::new(format!("{PIPELINE_ID_PREFIX}{identity}"))?,
         workflow_policy_id: PolicyId::new(config.workflow.policy_id.clone())?,
-        provider_profile: kiln_core::types::ProviderProfileId::new(
+        provider_profile: kiln_types::ProviderProfileId::new(
             config.workflow.provider_profile_id.clone(),
         )?,
         idempotency_key: event_identity,
@@ -249,18 +249,18 @@ fn trigger_run(observation: &WorkflowObservation, run_id: RunId) -> TriggerRun {
 }
 
 fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(kiln_core::types::Diagnostic::new(code, field, message))
+    PortFailure::Domain(kiln_types::Diagnostic::new(code, field, message))
 }
 
 #[cfg(test)]
 pub(crate) fn fixture_record(character: char) -> ReplayRecord {
-    use kiln_core::types::{ContentId, ExternalRef, ProviderProfileId};
-    use kiln_core::workflow::{WorkflowBounds, WorkflowControls};
+    use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
+    use kiln_ci_core::workflow::{WorkflowBounds, WorkflowControls};
     use kiln_provider_api::TriggerEventKind;
 
     let hex = character
         .to_string()
-        .repeat(kiln_core::types::BLAKE3_HEX_BYTES);
+        .repeat(kiln_types::BLAKE3_HEX_BYTES);
     let trigger = TriggerRequest {
         repository: ExternalRef::new("radicle", "repository", "rad:zrepo")
             .unwrap_or_else(|_| unreachable!()),
@@ -317,10 +317,10 @@ pub(crate) fn fixture_record(character: char) -> ReplayRecord {
 #[cfg(test)]
 mod tests {
     use kiln_adapter_lattice::{LatticeAdapterLimits, LatticeProfile};
-    use kiln_core::domain::Outcome;
-    use kiln_core::provider::CapabilityProfile;
-    use kiln_core::types::{ExternalRef, ProviderProfileId};
-    use kiln_core::workflow::{
+    use kiln_ci_core::domain::Outcome;
+    use kiln_ci_core::provider::CapabilityProfile;
+    use kiln_types::{ExternalRef, ProviderProfileId};
+    use kiln_ci_core::workflow::{
         WorkflowBounds, WorkflowControlRequest, WorkflowControls, WorkflowLogChunk,
         WorkflowLogReadRequest, WorkflowNodeObservation, WorkflowNodeState,
     };

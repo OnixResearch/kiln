@@ -1,15 +1,15 @@
 pub(super) fn fanout_mode_and_phase(
-    fanout: &kiln_core::implementation::FanOutRun,
+    fanout: &kiln_impl_core::FanOutRun,
 ) -> (crate::runbooks::RunbookMode, &'static str) {
     let mode = match fanout.mode {
-        kiln_core::implementation::FanoutMode::ReadOnly => crate::runbooks::RunbookMode::ReadOnly,
-        kiln_core::implementation::FanoutMode::Mutating => crate::runbooks::RunbookMode::Mutating,
+        kiln_impl_core::FanoutMode::ReadOnly => crate::runbooks::RunbookMode::ReadOnly,
+        kiln_impl_core::FanoutMode::Mutating => crate::runbooks::RunbookMode::Mutating,
     };
     let phase = match fanout.phase {
-        kiln_core::implementation::FanoutPhase::Active => "active",
-        kiln_core::implementation::FanoutPhase::Paused => "paused",
-        kiln_core::implementation::FanoutPhase::Completed => "completed",
-        kiln_core::implementation::FanoutPhase::Cancelled => "cancelled",
+        kiln_impl_core::FanoutPhase::Active => "active",
+        kiln_impl_core::FanoutPhase::Paused => "paused",
+        kiln_impl_core::FanoutPhase::Completed => "completed",
+        kiln_impl_core::FanoutPhase::Cancelled => "cancelled",
     };
     (mode, phase)
 }
@@ -49,7 +49,7 @@ impl crate::engine::Engine {
             registry.as_ref(),
         );
         let outcome = run.outcome();
-        let has_unknown = outcome == kiln_core::domain::Outcome::Unknown;
+        let has_unknown = outcome == kiln_ci_core::domain::Outcome::Unknown;
         crate::engine::api::json_response(
             200,
             crate::rollups::RunbookRollupPage {

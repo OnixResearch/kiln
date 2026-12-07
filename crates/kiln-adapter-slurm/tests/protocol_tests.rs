@@ -8,9 +8,9 @@ use kiln_adapter_slurm::{
     classify_slurm_state, parse_sacct_output, parse_sbatch_output, parse_sinfo_output,
     parse_squeue_output, validate_slurm_operation_ref,
 };
-use kiln_core::domain::Outcome;
-use kiln_core::remote::{RemoteAction, RemoteCapability};
-use kiln_core::types::{
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::remote::{RemoteAction, RemoteCapability};
+use kiln_types::{
     AttemptId, BLAKE3_HEX_BYTES, ContentId, EffectId, ExternalRef, PipelineRevisionId,
     ProviderProfileId,
 };

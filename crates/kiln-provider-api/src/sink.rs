@@ -8,12 +8,12 @@ pub enum TriggerEventKind {
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TriggerRequest {
-    pub repository: kiln_core::types::ExternalRef,
-    pub actor: kiln_core::types::ExternalRef,
-    pub before: Option<kiln_core::types::ExternalRef>,
-    pub after: kiln_core::types::ExternalRef,
-    pub branch: Option<kiln_core::types::Alias>,
-    pub patch: Option<kiln_core::types::ExternalRef>,
+    pub repository: kiln_types::ExternalRef,
+    pub actor: kiln_types::ExternalRef,
+    pub before: Option<kiln_types::ExternalRef>,
+    pub after: kiln_types::ExternalRef,
+    pub branch: Option<kiln_types::Alias>,
+    pub patch: Option<kiln_types::ExternalRef>,
     pub event: TriggerEventKind,
 }
 
@@ -31,7 +31,7 @@ pub enum TriggerTerminal {
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TriggerRun {
-    pub run_id: kiln_core::types::RunId,
+    pub run_id: kiln_types::RunId,
     pub terminal: TriggerTerminal,
     pub log_url: Option<String>,
 }
@@ -60,16 +60,16 @@ pub trait TriggerIntakePort {
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EventAppendRequest {
-    pub stream: kiln_core::types::ExternalRef,
+    pub stream: kiln_types::ExternalRef,
     pub expected_revision: u64,
-    pub records: Vec<kiln_core::operations::JournalRecord>,
-    pub outbox: Vec<kiln_core::operations::OutboxRecord>,
+    pub records: Vec<kiln_ci_core::operations::JournalRecord>,
+    pub outbox: Vec<kiln_ci_core::operations::OutboxRecord>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EventStoreSnapshot {
-    pub records: Vec<kiln_core::operations::JournalRecord>,
-    pub outbox: Vec<kiln_core::operations::OutboxRecord>,
+    pub records: Vec<kiln_ci_core::operations::JournalRecord>,
+    pub outbox: Vec<kiln_ci_core::operations::OutboxRecord>,
 }
 
 pub trait EventStorePort {
@@ -77,20 +77,20 @@ pub trait EventStorePort {
 
     fn load(
         &self,
-        stream: &kiln_core::types::ExternalRef,
+        stream: &kiln_types::ExternalRef,
         max_records: usize,
     ) -> Result<EventStoreSnapshot, PortFailure>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NotificationRequest {
-    pub effect_id: kiln_core::types::EffectId,
-    pub run_id: kiln_core::types::RunId,
-    pub outcome: kiln_core::domain::Outcome,
-    pub notification_policy: kiln_core::types::ExternalRef,
-    pub endpoint_profile: kiln_core::types::ExternalRef,
-    pub body_identity: kiln_core::types::ContentId,
-    pub idempotency_key: kiln_core::types::ExternalRef,
+    pub effect_id: kiln_types::EffectId,
+    pub run_id: kiln_types::RunId,
+    pub outcome: kiln_ci_core::domain::Outcome,
+    pub notification_policy: kiln_types::ExternalRef,
+    pub endpoint_profile: kiln_types::ExternalRef,
+    pub body_identity: kiln_types::ContentId,
+    pub idempotency_key: kiln_types::ExternalRef,
     pub body: Vec<u8>,
 }
 
@@ -106,11 +106,11 @@ pub enum NotificationOutcome {
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NotificationObservation {
-    pub effect_id: kiln_core::types::EffectId,
-    pub endpoint_profile: kiln_core::types::ExternalRef,
-    pub body_identity: kiln_core::types::ContentId,
+    pub effect_id: kiln_types::EffectId,
+    pub endpoint_profile: kiln_types::ExternalRef,
+    pub body_identity: kiln_types::ContentId,
     pub outcome: NotificationOutcome,
-    pub external_reference: Option<kiln_core::types::ExternalRef>,
+    pub external_reference: Option<kiln_types::ExternalRef>,
     pub retryable: bool,
 }
 
@@ -123,7 +123,7 @@ pub struct InfrastructureFailure {
 // r[impl kiln.providers.error_ownership]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PortFailure {
-    Domain(kiln_core::types::Diagnostic),
+    Domain(kiln_types::Diagnostic),
     Infrastructure(InfrastructureFailure),
     Retryable(InfrastructureFailure),
     TimedOut(InfrastructureFailure),
@@ -135,23 +135,23 @@ pub type PortResult<T> = Result<T, PortFailure>;
 
 impl PortFailure {
     #[must_use]
-    pub const fn disposition(&self) -> kiln_core::provider::ProviderFailureDisposition {
+    pub const fn disposition(&self) -> kiln_ci_core::provider::ProviderFailureDisposition {
         let class = match self {
-            Self::Domain(_) => kiln_core::provider::ProviderFailureClass::Domain,
-            Self::Infrastructure(_) => kiln_core::provider::ProviderFailureClass::Infrastructure,
+            Self::Domain(_) => kiln_ci_core::provider::ProviderFailureClass::Domain,
+            Self::Infrastructure(_) => kiln_ci_core::provider::ProviderFailureClass::Infrastructure,
             Self::Retryable(_) => {
-                kiln_core::provider::ProviderFailureClass::RetryableInfrastructure
+                kiln_ci_core::provider::ProviderFailureClass::RetryableInfrastructure
             }
-            Self::TimedOut(_) => kiln_core::provider::ProviderFailureClass::TimedOut,
-            Self::Cancelled(_) => kiln_core::provider::ProviderFailureClass::Cancelled,
-            Self::Unknown(_) => kiln_core::provider::ProviderFailureClass::Unknown,
+            Self::TimedOut(_) => kiln_ci_core::provider::ProviderFailureClass::TimedOut,
+            Self::Cancelled(_) => kiln_ci_core::provider::ProviderFailureClass::Cancelled,
+            Self::Unknown(_) => kiln_ci_core::provider::ProviderFailureClass::Unknown,
         };
-        kiln_core::provider::classify_provider_failure(class)
+        kiln_ci_core::provider::classify_provider_failure(class)
     }
 }
 
-impl From<kiln_core::types::Diagnostic> for PortFailure {
-    fn from(error: kiln_core::types::Diagnostic) -> Self {
+impl From<kiln_types::Diagnostic> for PortFailure {
+    fn from(error: kiln_types::Diagnostic) -> Self {
         Self::Domain(error)
     }
 }
@@ -164,52 +164,52 @@ pub trait NotificationPort {
 
     fn reconcile(
         &mut self,
-        effect_id: &kiln_core::types::EffectId,
+        effect_id: &kiln_types::EffectId,
     ) -> Result<NotificationObservation, PortFailure>;
 }
 
 pub trait EvidencePort: crate::engine::ProviderPort {}
 
 pub trait GatePort {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile;
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile;
     fn evaluate(
         &mut self,
-        plan: &kiln_core::gating::GateEffectPlan,
-    ) -> PortResult<kiln_core::gating::GateEvaluationObservation>;
+        plan: &kiln_ci_core::gating::GateEffectPlan,
+    ) -> PortResult<kiln_ci_core::gating::GateEvaluationObservation>;
     fn reconcile(
         &mut self,
-        plan: &kiln_core::gating::GateEffectPlan,
-    ) -> PortResult<kiln_core::gating::GateEvaluationObservation>;
+        plan: &kiln_ci_core::gating::GateEffectPlan,
+    ) -> PortResult<kiln_ci_core::gating::GateEvaluationObservation>;
 }
 
 // r[impl kiln.patchgate.request]
 // r[impl kiln.patchgate.nonclaims]
 /// Isolated review evidence under the collaboration role, without mutation authority.
 pub trait ReviewPort {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile;
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile;
     fn review(
         &mut self,
-        plan: &kiln_core::review::ReviewEffectPlan,
-    ) -> PortResult<kiln_core::review::ReviewEvaluationObservation>;
+        plan: &kiln_review_core::review::ReviewEffectPlan,
+    ) -> PortResult<kiln_review_core::review::ReviewEvaluationObservation>;
     fn review_with_cancellation(
         &mut self,
-        plan: &kiln_core::review::ReviewEffectPlan,
+        plan: &kiln_review_core::review::ReviewEffectPlan,
         cancellation: &core::sync::atomic::AtomicBool,
-    ) -> PortResult<kiln_core::review::ReviewEvaluationObservation>;
+    ) -> PortResult<kiln_review_core::review::ReviewEvaluationObservation>;
     fn reconcile(
         &self,
-        plan: &kiln_core::review::ReviewEffectPlan,
-        prior: &kiln_core::review::ReviewEvaluationObservation,
+        plan: &kiln_review_core::review::ReviewEffectPlan,
+        prior: &kiln_review_core::review::ReviewEvaluationObservation,
         report: &[u8],
-    ) -> PortResult<kiln_core::review::ReviewEvaluationObservation>;
+    ) -> PortResult<kiln_review_core::review::ReviewEvaluationObservation>;
 }
 
 pub fn role_matches_port(
-    profile: &kiln_core::provider::CapabilityProfile,
-    expected: kiln_core::provider::ProviderRole,
-) -> kiln_core::types::CoreResult<()> {
+    profile: &kiln_ci_core::provider::CapabilityProfile,
+    expected: kiln_ci_core::provider::ProviderRole,
+) -> kiln_types::CoreResult<()> {
     if profile.role != expected {
-        return Err(kiln_core::Diagnostic::new(
+        return Err(kiln_types::Diagnostic::new(
             "provider_role_mismatch",
             "provider.role",
             "provider profile does not match the selected narrow port",
@@ -223,20 +223,20 @@ mod tests {
     #[test]
     fn roles_remain_distinct() {
         assert_ne!(
-            kiln_core::provider::ProviderRole::Source,
-            kiln_core::provider::ProviderRole::Collaboration
+            kiln_ci_core::provider::ProviderRole::Source,
+            kiln_ci_core::provider::ProviderRole::Collaboration
         );
         assert_ne!(
-            kiln_core::provider::ProviderRole::Discovery,
-            kiln_core::provider::ProviderRole::Workflow
+            kiln_ci_core::provider::ProviderRole::Discovery,
+            kiln_ci_core::provider::ProviderRole::Workflow
         );
         assert_ne!(
-            kiln_core::provider::ProviderRole::Discovery,
-            kiln_core::provider::ProviderRole::Build
+            kiln_ci_core::provider::ProviderRole::Discovery,
+            kiln_ci_core::provider::ProviderRole::Build
         );
         assert_ne!(
-            kiln_core::provider::ProviderRole::Workflow,
-            kiln_core::provider::ProviderRole::Build
+            kiln_ci_core::provider::ProviderRole::Workflow,
+            kiln_ci_core::provider::ProviderRole::Build
         );
     }
 
@@ -257,15 +257,15 @@ mod tests {
         );
         assert_eq!(
             super::PortFailure::Infrastructure(failure.clone()).disposition(),
-            kiln_core::provider::ProviderFailureDisposition::ProviderFailure
+            kiln_ci_core::provider::ProviderFailureDisposition::ProviderFailure
         );
         assert_eq!(
             super::PortFailure::Retryable(failure.clone()).disposition(),
-            kiln_core::provider::ProviderFailureDisposition::RetryInfrastructure
+            kiln_ci_core::provider::ProviderFailureDisposition::RetryInfrastructure
         );
         assert_eq!(
             super::PortFailure::Unknown(failure).disposition(),
-            kiln_core::provider::ProviderFailureDisposition::ReconcileUnknown
+            kiln_ci_core::provider::ProviderFailureDisposition::ReconcileUnknown
         );
     }
 }

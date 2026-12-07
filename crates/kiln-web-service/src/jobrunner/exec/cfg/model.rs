@@ -33,7 +33,7 @@ pub struct WorkerProfile {
     pub tls_ca_path: std::path::PathBuf,
     pub work_root: std::path::PathBuf,
     #[serde(deserialize_with = "snapshot_limits")]
-    pub snapshot_limits: kiln_core::source::GitSnapshotLimits,
+    pub snapshot_limits: kiln_ci_core::source::GitSnapshotLimits,
     pub command_timeout_ms: u64,
     pub maximum_output_bytes: usize,
     pub teardown_timeout_ms: u64,
@@ -54,7 +54,7 @@ pub struct WorkerProfile {
     pub untrusted_capable: bool,
     /// Optional explicit monorepo build graph for affected-slice narrowing.
     #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
-    pub build_graph: Option<kiln_core::monorepo::BuildGraph>,
+    pub build_graph: Option<kiln_ci_core::monorepo::BuildGraph>,
     /// Optional repository-relative changed paths for affected-slice planning.
     #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
     pub changed_paths: Vec<String>,
@@ -72,7 +72,7 @@ pub struct WorkerProfile {
     pub fleet_origin: Option<String>,
     /// Optional Mneme repair memory precedents supplied for failure-triage enrichment.
     #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
-    pub mneme_memories: Vec<kiln_core::mneme_recall::MnemeRepairMemoryEntry>,
+    pub mneme_memories: Vec<kiln_ci_core::mneme_recall::MnemeRepairMemoryEntry>,
     pub steps: Vec<Step>,
 }
 
@@ -96,7 +96,7 @@ pub struct Step {
     pub target_id: Option<String>,
     /// Optional capability effect class admitted against `CapabilityTier`.
     #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
-    pub effect: Option<kiln_core::ci_scheduler::StepEffectKind>,
+    pub effect: Option<kiln_ci_core::ci_scheduler::StepEffectKind>,
     /// Maximum automatic retry attempts permitted on transient step failure.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub retry_limit: u8,
@@ -104,7 +104,7 @@ pub struct Step {
 
 fn snapshot_limits<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<kiln_core::source::GitSnapshotLimits, D::Error> {
+) -> Result<kiln_ci_core::source::GitSnapshotLimits, D::Error> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct RawBounds {
@@ -114,7 +114,7 @@ fn snapshot_limits<'de, D: serde::Deserializer<'de>>(
         max_total_bytes: usize,
     }
     let value = <RawBounds as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(kiln_core::source::GitSnapshotLimits {
+    Ok(kiln_ci_core::source::GitSnapshotLimits {
         max_entries: value.max_entries,
         max_path_bytes: value.max_path_bytes,
         max_file_bytes: value.max_file_bytes,

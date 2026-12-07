@@ -1,4 +1,4 @@
-use kiln_core::types::{ContentId, CoreResult, Diagnostic, EffectId, ExternalRef};
+use kiln_types::{ContentId, CoreResult, Diagnostic, EffectId, ExternalRef};
 use serde::{Deserialize, Serialize};
 
 pub const IDENTITY_MAPPING_SCHEMA: &str = "kiln.aspen-runtime.identity-mapping.v1";

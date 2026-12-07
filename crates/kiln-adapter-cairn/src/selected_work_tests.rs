@@ -16,7 +16,7 @@ use cairn_core::verified::selected_work::{
 use cairn_core::{
     AdmittedWorkflowObligationCatalog, WorkflowObligationPolicy, admit_workflow_obligation_policy,
 };
-use kiln_core::implementation::selected_work::{
+use kiln_impl_core::selected_work::{
     AttemptSnapshotContract, AuthoritativeCompletion, AuthoritativeVerdict,
     CanonicalCheckObservation, CheckState, CohortField, GapReason, IntakeProfile, NodeSelection,
     ObligationCompletion, SelectedWorkHistory, SelectedWorkObservation, SurfaceObservation,
@@ -419,9 +419,9 @@ fn native_snapshot_admits_with_exact_identities_and_typed_facts() {
     let references = admitted.references();
     assert_eq!(references.len(), 2);
     assert!(references.iter().any(|reference| reference.kind
-        == kiln_core::implementation::selected_work::ReferenceKind::Requirement));
+        == kiln_impl_core::selected_work::ReferenceKind::Requirement));
     assert!(references.iter().any(|reference| reference.kind
-        == kiln_core::implementation::selected_work::ReferenceKind::Acceptance));
+        == kiln_impl_core::selected_work::ReferenceKind::Acceptance));
     let plan = admitted.plan().unwrap_or_else(|| unreachable!());
     assert_eq!(plan.definition_id, "verify");
     assert_eq!(

@@ -17,20 +17,20 @@ pub(crate) fn sample_intake_policy() -> super::LinearIntakePolicy {
         base: None,
         base_branch: Some("main".to_owned()),
         requested_outcome: "implement the admitted Linear issue".to_owned(),
-        acceptance: vec![kiln_core::implementation::AcceptanceObligation {
+        acceptance: vec![kiln_impl_core::AcceptanceObligation {
             id: "accepted".to_owned(),
             statement: "verified by canonical Kiln checks".to_owned(),
         }],
         dependencies: Vec::new(),
         permitted_paths: vec!["crates".to_owned()],
         permitted_effects: std::collections::BTreeSet::from(["write_source".to_owned()]),
-        verification_profile: kiln_core::types::ContentId::from_blake3_hex("b".repeat(64))
+        verification_profile: kiln_types::ContentId::from_blake3_hex("b".repeat(64))
             .unwrap_or_else(|_| unreachable!()),
-        budget: kiln_core::implementation::WorkBudget {
+        budget: kiln_impl_core::WorkBudget {
             attempts: 2,
             minutes_per_attempt: 60,
         },
-        terminal_policy: kiln_core::implementation::TerminalPolicy::VerifiedPullRequest,
+        terminal_policy: kiln_impl_core::TerminalPolicy::VerifiedPullRequest,
         priority_map: super::LinearPriorityMap::standard(),
     }
 }
@@ -49,7 +49,7 @@ fn priority_map_maps_zero_through_four_and_rejects_out_of_range() {
 
 #[test]
 fn preflight_admits_valid_and_refuses_unenrolled_or_malformed() {
-    let enrollment = kiln_core::implementation::Enrollment {
+    let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from(["onixresearch/kiln".to_owned()]),
         actors: std::collections::BTreeSet::from(["operator".to_owned()]),
     };
@@ -71,7 +71,7 @@ fn preflight_admits_valid_and_refuses_unenrolled_or_malformed() {
     escaping.permitted_paths = vec!["../escape".to_owned()];
     assert!(super::check_linear_policy(&escaping, &enrollment).is_err());
 
-    let other_enrollment = kiln_core::implementation::Enrollment {
+    let other_enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from(["onixresearch/other".to_owned()]),
         actors: std::collections::BTreeSet::from(["operator".to_owned()]),
     };

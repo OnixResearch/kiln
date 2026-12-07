@@ -2,7 +2,7 @@
 //!
 //! The shell lists the exact candidate tree, reads the blobs named by
 //! [`wanted_files`] and hands both to [`cargo_graph`] or [`nix_graph`]. The result
-//! is a [`kiln_core::monorepo::GraphFacts`]: either an available
+//! is a [`kiln_ci_core::monorepo::GraphFacts`]: either an available
 //! [`BuildGraph`] or an explicit unavailable reason. Uncertain input (missing or
 //! unparsable manifests, unsupported forms, inputs beyond the named bounds) is
 //! always unavailable, never a partial graph.
@@ -15,7 +15,7 @@
 //! `depends_on`.
 //!
 //! [`cargo_layout`] reads the same manifests into the
-//! [`kiln_core::projection::build_inputs::CargoLayout`] a build-input plan
+//! [`kiln_review_core::projection::build_inputs::CargoLayout`] a build-input plan
 //! needs: workspace membership, path dependencies outside the repository and
 //! remaining registry or Git dependencies. In a graph those outside paths are
 //! ignored; in a layout they are counted, so a plan can refuse them.
@@ -26,7 +26,7 @@ mod nix;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::monorepo::{
+use kiln_ci_core::monorepo::{
     BuildGraph, GraphFacts, GraphKind, GraphResult, MAX_GRAPH_EDGES, MAX_GRAPH_PACKAGES, Package,
 };
 

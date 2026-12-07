@@ -19,9 +19,9 @@ use std::time::{Duration, Instant};
 use kiln_adapter_github::implementation::{ImplementationIssuePolicy, drain_issue_queue};
 use kiln_adapter_github::profile::ImplementationQueueConfig;
 use kiln_adapter_swarm::{MirrorContext, MirrorJournal, SwarmClient, SwarmConfig, mirror};
-use kiln_core::implementation::Enrollment;
-use kiln_core::implementation::ImplementationWork;
-use kiln_core::implementation::swarm::{
+use kiln_impl_core::Enrollment;
+use kiln_impl_core::ImplementationWork;
+use kiln_impl_core::swarm::{
     ArticleView, AttemptSnapshot, ClaimScope, OverlapDecision, evaluate_overlap,
 };
 use kiln_implementer::{ClaimSelection, Implementer, MirrorObserver};
@@ -141,7 +141,7 @@ fn inspect_work(flags: &BTreeMap<String, String>) -> Result<(), ()> {
             .current()
             .find(|work| work.identity().is_ok_and(|id| id == identity))
             .ok_or("work is not current")?;
-        let acceptance = kiln_core::implementation::acceptance_digest(work)
+        let acceptance = kiln_impl_core::acceptance_digest(work)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
         Ok(serde_json::json!({"work":work,"identity":identity,"acceptance_digest":acceptance}))
     })();
@@ -156,30 +156,30 @@ fn inspect_work(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 
 #[derive(serde::Serialize)]
 struct AttemptProjection<'a> {
-    attempt: &'a kiln_core::implementation::ImplementationAttempt,
-    work: &'a kiln_core::implementation::ImplementationWork,
-    acceptance_digest: kiln_core::types::ContentId,
-    handoff: Option<&'a kiln_core::implementation::CandidateHandoff>,
-    verification: Option<&'a kiln_core::implementation::CandidateVerification>,
-    handoff_identity: Option<kiln_core::types::ContentId>,
-    verification_identity: Option<kiln_core::types::ContentId>,
-    publication: Option<&'a kiln_core::implementation::PublicationRecord>,
+    attempt: &'a kiln_impl_core::ImplementationAttempt,
+    work: &'a kiln_impl_core::ImplementationWork,
+    acceptance_digest: kiln_types::ContentId,
+    handoff: Option<&'a kiln_impl_core::CandidateHandoff>,
+    verification: Option<&'a kiln_impl_core::CandidateVerification>,
+    handoff_identity: Option<kiln_types::ContentId>,
+    verification_identity: Option<kiln_types::ContentId>,
+    publication: Option<&'a kiln_impl_core::PublicationRecord>,
     publication_branch: String,
 }
 
 fn current_attempt_projection<'a>(
     ledgers: &'a kiln_implementer::campaign_consumer::CanonicalCampaignLedgers,
     enrollment: &Enrollment,
-    identity: &kiln_core::types::ContentId,
+    identity: &kiln_types::ContentId,
     fence: u64,
     now_ms: u64,
 ) -> Result<AttemptProjection<'a>, String> {
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         AttemptPhase, acceptance_digest, admit_candidate_handoff, admit_candidate_verification,
         branch_for,
     };
     let diagnostic =
-        |error: kiln_core::types::Diagnostic| format!("{}: {}", error.code, error.message);
+        |error: kiln_types::Diagnostic| format!("{}: {}", error.code, error.message);
     let attempt = ledgers
         .attempts
         .get(identity)
@@ -293,9 +293,9 @@ fn observe_cairn_lifecycle(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 }
 
 fn prepare_needs(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    let result = (|| -> Result<kiln_core::types::ContentId, String> {
+    let result = (|| -> Result<kiln_types::ContentId, String> {
         let identity = required_identity(flags, "--work")?;
-        let mut needs: kiln_core::inventory::WorkNeeds =
+        let mut needs: kiln_ci_core::inventory::WorkNeeds =
             read_json(&required_path(flags, "--needs-file")?)?;
         let mut store = open_implementer(flags)?;
         let ledger = store.work()?;
@@ -312,7 +312,7 @@ fn prepare_needs(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         needs.work_version = identity.as_str().into();
         needs.policy_ref = policy.as_str().into();
         let attachment =
-            kiln_core::inventory::WorkNeedsAttachment::new(identity, work.revision, policy, needs)
+            kiln_ci_core::inventory::WorkNeedsAttachment::new(identity, work.revision, policy, needs)
                 .map_err(str::to_string)?;
         let identity = attachment.identity().map_err(str::to_string)?;
         let bytes = serde_json::to_vec_pretty(&attachment).map_err(|error| error.to_string())?;
@@ -338,7 +338,7 @@ fn prepare_needs(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 }
 
 fn prepare_verification_profile(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    let result = (|| -> Result<kiln_core::types::ContentId, String> {
+    let result = (|| -> Result<kiln_types::ContentId, String> {
         let mut profile: kiln_implementer::verification::VerificationProfile =
             read_json(&required_path(flags, "--profile")?)?;
         profile.environment_identity = profile.derived_environment_identity()?;
@@ -367,13 +367,13 @@ fn prepare_verification_profile(flags: &BTreeMap<String, String>) -> Result<(), 
 }
 
 fn capture_candidate(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    let result = (|| -> Result<kiln_core::types::ContentId, String> {
+    let result = (|| -> Result<kiln_types::ContentId, String> {
         use kiln_implementer::verification::{
             VerificationProfile, VerifierAuthority, materialize_candidate,
         };
         let identity = required_identity(flags, "--attempt")?;
         let fence = required_positive_u64(flags, "--fence")?;
-        let dispatch: kiln_core::implementation::ImplementationDispatchPlan =
+        let dispatch: kiln_impl_core::ImplementationDispatchPlan =
             read_json(&required_path(flags, "--dispatch-plan")?)?;
         let profile: VerificationProfile = read_json(&required_path(flags, "--profile")?)?;
         let authority: VerifierAuthority = read_json(&required_path(flags, "--authority")?)?;
@@ -450,7 +450,7 @@ fn admission_status(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 }
 
 fn admission_explanation(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    let result = (|| -> Result<kiln_core::fair_admission::AdmissionExplanation, String> {
+    let result = (|| -> Result<kiln_ci_core::fair_admission::AdmissionExplanation, String> {
         let work = required_identity(flags, "--work")?;
         let mut store = open_implementer(flags)?;
         let ledger = store.admission_snapshot()?;
@@ -475,7 +475,7 @@ fn admission_explanation(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 /// reviewed Nickel export; reserve and release name one exact attempt/fence.
 fn host_owner_command(command: &str, flags: &BTreeMap<String, String>) -> Result<(), ()> {
     let result = (|| -> Result<serde_json::Value, String> {
-        let profile: kiln_core::fair_admission::HostOwnerProfile =
+        let profile: kiln_impl_core::host_owner::HostOwnerProfile =
             read_json(&required_path(flags, "--profile")?)?;
         let mut store = open_implementer(flags)?;
         let now_ms = wall_clock_ms();
@@ -527,7 +527,7 @@ fn reconcile_termination(flags: &BTreeMap<String, String>) -> Result<(), ()> {
     let result = (|| -> Result<(), String> {
         let attempt = required_identity(flags, "--attempt")?;
         let fence = required_positive_u64(flags, "--fence")?;
-        let observed: kiln_core::types::ExternalRef =
+        let observed: kiln_types::ExternalRef =
             read_json(&required_path(flags, "--termination-file")?)?;
         open_implementer(flags)?.reconcile_unknown(&attempt, fence, &observed)
     })();
@@ -541,8 +541,8 @@ fn reconcile_termination(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 }
 
 fn attach_needs(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    let result = (|| -> Result<kiln_core::types::ContentId, String> {
-        let attachment: kiln_core::inventory::WorkNeedsAttachment =
+    let result = (|| -> Result<kiln_types::ContentId, String> {
+        let attachment: kiln_ci_core::inventory::WorkNeedsAttachment =
             read_json(&required_path(flags, "--needs-file")?)?;
         open_implementer(flags)?.attach_work_needs(&attachment)
     })();
@@ -556,7 +556,7 @@ fn attach_needs(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 }
 
 fn show_needs(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    let result = (|| -> Result<Option<kiln_core::inventory::WorkNeedsAttachment>, String> {
+    let result = (|| -> Result<Option<kiln_ci_core::inventory::WorkNeedsAttachment>, String> {
         let work = required_identity(flags, "--work")?;
         let policy = required_identity(flags, "--policy-identity")?;
         open_implementer(flags)?.work_needs(&work, &policy)
@@ -661,7 +661,7 @@ fn cancel(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Ok(value) => value,
         Err(error) => return fail(&error),
     };
-    let identity = match kiln_core::types::ContentId::from_blake3_hex(attempt) {
+    let identity = match kiln_types::ContentId::from_blake3_hex(attempt) {
         Ok(identity) => identity,
         Err(_) => return fail("--attempt must be one BLAKE3 identity"),
     };
@@ -734,7 +734,7 @@ fn reserve(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Err(error) => return fail(&error),
     };
     let provider = match required_value(flags, "--provider") {
-        Ok(value) => match kiln_core::types::ProviderProfileId::new(value) {
+        Ok(value) => match kiln_types::ProviderProfileId::new(value) {
             Ok(provider) => provider,
             Err(_) => return fail("--provider must be a bounded profile identity"),
         },
@@ -762,7 +762,7 @@ fn reserve_plan(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Ok(path) => path,
         Err(error) => return fail(&error),
     };
-    let plan: kiln_core::implementation::ImplementationDispatchPlan = match read_json(&plan_file) {
+    let plan: kiln_impl_core::ImplementationDispatchPlan = match read_json(&plan_file) {
         Ok(plan) => plan,
         Err(error) => return fail(&error),
     };
@@ -821,7 +821,7 @@ fn start(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Ok(id) => id,
         Err(error) => return fail(&error),
     };
-    let workflow = match kiln_core::types::ExternalRef::new(namespace, &kind, &id) {
+    let workflow = match kiln_types::ExternalRef::new(namespace, &kind, &id) {
         Ok(workflow) => workflow,
         Err(_) => return fail("--workflow-kind or --workflow-id is malformed"),
     };
@@ -844,7 +844,7 @@ fn prepare_publication(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Ok(path) => path,
         Err(error) => return fail(&error),
     };
-    let plan: kiln_core::implementation::PublicationPlan = match read_json(&file) {
+    let plan: kiln_impl_core::PublicationPlan = match read_json(&file) {
         Ok(plan) => plan,
         Err(error) => return fail(&error),
     };
@@ -895,7 +895,7 @@ fn prepare_publication(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 
 // r[impl kiln.implementation.publication] r[impl kiln.github.publication] r[impl kiln.implementation.stack]
 fn publish(flags: &BTreeMap<String, String>) -> Result<(), ()> {
-    use kiln_core::implementation::{PublicationRoute, resolve_route};
+    use kiln_impl_core::{PublicationRoute, resolve_route};
     let route = match flags.get("--route").map(String::as_str) {
         None | Some("pull_request") => PublicationRoute::PullRequest,
         Some("github_stack") => PublicationRoute::GithubStack,
@@ -903,7 +903,7 @@ fn publish(flags: &BTreeMap<String, String>) -> Result<(), ()> {
             let err = resolve_route(PublicationRoute::OriginStack, false)
                 .err()
                 .unwrap_or_else(|| {
-                    kiln_core::types::Diagnostic::new(
+                    kiln_types::Diagnostic::new(
                         "implementation_stack_destination_unsupported",
                         "stack.route",
                         "Origin stacks are unsupported",
@@ -932,7 +932,7 @@ fn publish(flags: &BTreeMap<String, String>) -> Result<(), ()> {
             Ok(value) => value,
             Err(error) => return fail(&error),
         };
-    let pub_plan: Option<kiln_core::implementation::PublicationPlan> =
+    let pub_plan: Option<kiln_impl_core::PublicationPlan> =
         match publication_path.as_deref().map(read_json).transpose() {
             Ok(value) => value,
             Err(error) => return fail(&error),
@@ -1078,7 +1078,7 @@ fn publish_pull_request(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Ok(path) => path,
         Err(error) => return fail(&error),
     };
-    let plan: kiln_core::implementation::PublicationPlan = match read_json(&file) {
+    let plan: kiln_impl_core::PublicationPlan = match read_json(&file) {
         Ok(plan) => plan,
         Err(error) => return fail(&error),
     };
@@ -1106,7 +1106,7 @@ fn publish_pull_request(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 
 fn publish_single_pr(
     implementer: &mut Implementer,
-    plan: kiln_core::implementation::PublicationPlan,
+    plan: kiln_impl_core::PublicationPlan,
     source: &kiln_adapter_github::publication::PublicationSourceProfile,
     secret_file: &std::path::Path,
     timeout_ms: u64,
@@ -1121,9 +1121,9 @@ fn publish_single_pr(
     }
     if matches!(
         record.phase,
-        kiln_core::implementation::PublicationPhase::PullRequestPublished
-            | kiln_core::implementation::PublicationPhase::Integrated
-            | kiln_core::implementation::PublicationPhase::SourceReconciled
+        kiln_impl_core::PublicationPhase::PullRequestPublished
+            | kiln_impl_core::PublicationPhase::Integrated
+            | kiln_impl_core::PublicationPhase::SourceReconciled
     ) {
         println!(
             "{{\"pull_request\":\"{}\"}}",
@@ -1160,7 +1160,7 @@ fn publish_single_pr(
         Err(error) => return fail(&error),
     };
     let handoff_identity =
-        match kiln_core::implementation::admit_candidate_handoff(&work, &attempt, &handoff) {
+        match kiln_impl_core::admit_candidate_handoff(&work, &attempt, &handoff) {
             Ok(identity) => identity,
             Err(_) => return fail("publication candidate handoff is invalid"),
         };
@@ -1361,7 +1361,7 @@ fn publish_with_stack(
         Err(error) => return fail(&error),
     };
     let handoff_identity =
-        match kiln_core::implementation::admit_candidate_handoff(&work, &attempt, &handoff) {
+        match kiln_impl_core::admit_candidate_handoff(&work, &attempt, &handoff) {
             Ok(identity) => identity,
             Err(_) => return fail("stack publication candidate handoff is invalid"),
         };
@@ -1490,7 +1490,7 @@ fn recover_stack_integration(flags: &BTreeMap<String, String>) -> Result<(), ()>
             else {
                 return fail("external stack integration is not independently established");
             };
-            let admitted = match kiln_core::implementation::admit_stack_integration(
+            let admitted = match kiln_impl_core::admit_stack_integration(
                 &input.plan,
                 &publication,
                 integration,
@@ -1596,7 +1596,7 @@ fn stack_gate_command(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Err(_) => return fail("landing transport configuration is invalid"),
     };
     let states = client.observe_stack(&landing_plans, integrated_layers);
-    let gates = match kiln_core::implementation::stack_gate(&states) {
+    let gates = match kiln_impl_core::stack_gate(&states) {
         Ok(gates) => gates,
         Err(error) => return fail(&format!("{}: {}", error.code, error.message)),
     };
@@ -1623,7 +1623,7 @@ fn recover_integration(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Ok(path) => path,
         Err(error) => return fail(&error),
     };
-    let plan: kiln_core::implementation::PublicationPlan = match read_json(&publication_file) {
+    let plan: kiln_impl_core::PublicationPlan = match read_json(&publication_file) {
         Ok(plan) => plan,
         Err(error) => return fail(&error),
     };
@@ -1648,7 +1648,7 @@ fn recover_integration(flags: &BTreeMap<String, String>) -> Result<(), ()> {
     if record.plan != plan {
         return fail("publication file differs from the prepared plan");
     }
-    if record.phase == kiln_core::implementation::PublicationPhase::Integrated {
+    if record.phase == kiln_impl_core::PublicationPhase::Integrated {
         let receipt = match implementer.integration_receipt(&plan.attempt) {
             Ok(Some(receipt)) => receipt,
             _ => return fail("integration receipt is missing"),
@@ -1659,7 +1659,7 @@ fn recover_integration(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         );
         return Ok(());
     }
-    if record.phase != kiln_core::implementation::PublicationPhase::PullRequestPublished {
+    if record.phase != kiln_impl_core::PublicationPhase::PullRequestPublished {
         return fail("publication does not have a pull request");
     }
     let Some(pull_request) = &record.pull_request else {
@@ -1719,11 +1719,11 @@ fn recover_integration(flags: &BTreeMap<String, String>) -> Result<(), ()> {
                 return Ok(None);
             };
             let commit = |value: &str| {
-                kiln_core::types::ExternalRef::new("git", "commit", value)
+                kiln_types::ExternalRef::new("git", "commit", value)
                     .map_err(|error| format!("{error:?}"))
             };
-            let receipt = kiln_core::implementation::IntegrationReceipt {
-                schema: kiln_core::implementation::INTEGRATION_SCHEMA.to_string(),
+            let receipt = kiln_impl_core::IntegrationReceipt {
+                schema: kiln_impl_core::INTEGRATION_SCHEMA.to_string(),
                 work_identity: plan.work_identity.clone(),
                 work_revision: plan.work_revision,
                 attempt: plan.attempt.clone(),
@@ -1762,7 +1762,7 @@ fn close_source(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Ok(path) => path,
         Err(error) => return fail(&error),
     };
-    let plan: kiln_core::implementation::SourceStatusPlan = match read_json(&plan_file) {
+    let plan: kiln_impl_core::SourceStatusPlan = match read_json(&plan_file) {
         Ok(plan) => plan,
         Err(error) => return fail(&error),
     };
@@ -1795,7 +1795,7 @@ fn close_source(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Err(error) => return fail(&error),
     };
     if attempt.publication.as_ref().is_some_and(|publication| {
-        publication.phase == kiln_core::implementation::PublicationPhase::SourceReconciled
+        publication.phase == kiln_impl_core::PublicationPhase::SourceReconciled
     }) {
         let retained = match implementer.source_status_receipt(&plan.attempt) {
             Ok(Some(receipt)) => receipt,
@@ -1814,7 +1814,7 @@ fn close_source(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         println!("{{\"source_status\":\"retained\"}}");
         return Ok(());
     }
-    if kiln_core::implementation::admit_source_status_plan(&work, &attempt, &plan).is_err() {
+    if kiln_impl_core::admit_source_status_plan(&work, &attempt, &plan).is_err() {
         return fail("source-status plan is not admissible for the current publication state");
     }
     // Resolve the credential only inside the transport closure, after the
@@ -1842,8 +1842,8 @@ fn close_source(flags: &BTreeMap<String, String>) -> Result<(), ()> {
             if observed.state != "closed" {
                 return Ok(None);
             }
-            let receipt = kiln_core::implementation::SourceStatusReceipt {
-                schema: kiln_core::implementation::SOURCE_STATUS_SCHEMA.to_string(),
+            let receipt = kiln_impl_core::SourceStatusReceipt {
+                schema: kiln_impl_core::SOURCE_STATUS_SCHEMA.to_string(),
                 work_identity: plan.work_identity.clone(),
                 work_revision: plan.work_revision,
                 attempt: plan.attempt.clone(),
@@ -1883,7 +1883,7 @@ fn source_status(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Ok(path) => path,
         Err(error) => return fail(&error),
     };
-    let plan: kiln_core::implementation::SourceStatusPlan = match read_json(&plan_file) {
+    let plan: kiln_impl_core::SourceStatusPlan = match read_json(&plan_file) {
         Ok(plan) => plan,
         Err(error) => return fail(&error),
     };
@@ -1964,15 +1964,15 @@ fn metrics(flags: &BTreeMap<String, String>) -> Result<(), ()> {
     if input.traces.len() > 8 {
         return fail("--usage-file has too many trace references");
     }
-    let usage = kiln_core::implementation::AttemptUsage {
+    let usage = kiln_impl_core::AttemptUsage {
         tokens: input
             .tokens
-            .unwrap_or(kiln_core::implementation::TokenObservation::Absent {
-                reason: kiln_core::implementation::AbsenceReason::NotReported,
+            .unwrap_or(kiln_impl_core::TokenObservation::Absent {
+                reason: kiln_impl_core::AbsenceReason::NotReported,
             }),
         auxiliary_calls: input.auxiliary_calls.unwrap_or(
-            kiln_core::implementation::AuxiliaryCallObservation::Absent {
-                reason: kiln_core::implementation::AbsenceReason::NotReported,
+            kiln_impl_core::AuxiliaryCallObservation::Absent {
+                reason: kiln_impl_core::AbsenceReason::NotReported,
             },
         ),
         model_turns: input.model_turns.unwrap_or_default(),
@@ -2038,7 +2038,7 @@ fn metrics_report(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 // r[impl kiln.implementation.plan_review]
 fn plan_review(flags: &BTreeMap<String, String>) -> Result<(), ()> {
     let result = (|| -> Result<_, String> {
-        let command: kiln_core::implementation::PlanReviewCommand =
+        let command: kiln_impl_core::PlanReviewCommand =
             read_json(&required_path(flags, "--command-file")?)?;
         let result = open_implementer(flags)?.plan_review(&command)?;
         serde_json::to_string(&result).map_err(|_| "plan review could not be encoded".to_owned())
@@ -2073,9 +2073,9 @@ fn plan_feedback(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 // r[impl kiln.implementation.plan_review.comparison]
 fn plan_review_receipt(flags: &BTreeMap<String, String>) -> Result<(), ()> {
     let result = (|| -> Result<_, String> {
-        let cases: kiln_core::implementation::PlanCases =
+        let cases: kiln_impl_core::PlanCases =
             read_json(&required_path(flags, "--cases")?)?;
-        let receipt = kiln_core::implementation::plan_review_receipt(&cases)
+        let receipt = kiln_impl_core::plan_review_receipt(&cases)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
         serde_json::to_string(&receipt)
             .map_err(|_| "plan-review receipt could not be encoded".to_owned())
@@ -2093,13 +2093,13 @@ fn plan_review_receipt(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 #[serde(deny_unknown_fields)]
 struct MetricsInput {
     #[serde(default)]
-    tokens: Option<kiln_core::implementation::TokenObservation>,
+    tokens: Option<kiln_impl_core::TokenObservation>,
     #[serde(default)]
-    auxiliary_calls: Option<kiln_core::implementation::AuxiliaryCallObservation>,
+    auxiliary_calls: Option<kiln_impl_core::AuxiliaryCallObservation>,
     #[serde(default)]
-    model_turns: Option<kiln_core::implementation::ModelTurnObservation>,
+    model_turns: Option<kiln_impl_core::ModelTurnObservation>,
     #[serde(default)]
-    traces: Vec<kiln_core::types::ExternalRef>,
+    traces: Vec<kiln_types::ExternalRef>,
 }
 
 // r[impl kiln.implementation.dispatch]
@@ -2121,7 +2121,7 @@ fn reconcile(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Ok(id) => id,
         Err(error) => return fail(&error),
     };
-    let workflow = match kiln_core::types::ExternalRef::new(namespace, &kind, &id) {
+    let workflow = match kiln_types::ExternalRef::new(namespace, &kind, &id) {
         Ok(workflow) => workflow,
         Err(_) => return fail("--workflow-kind or --workflow-id is malformed"),
     };
@@ -2144,7 +2144,7 @@ fn handoff(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         Ok(path) => path,
         Err(error) => return fail(&error),
     };
-    let handoff: kiln_core::implementation::CandidateHandoff = match read_json(&handoff_file) {
+    let handoff: kiln_impl_core::CandidateHandoff = match read_json(&handoff_file) {
         Ok(handoff) => handoff,
         Err(error) => return fail(&error),
     };
@@ -2175,9 +2175,9 @@ fn handoff(flags: &BTreeMap<String, String>) -> Result<(), ()> {
 fn required_identity(
     flags: &BTreeMap<String, String>,
     key: &str,
-) -> Result<kiln_core::types::ContentId, String> {
+) -> Result<kiln_types::ContentId, String> {
     let value = required_value(flags, key)?;
-    kiln_core::types::ContentId::from_blake3_hex(value)
+    kiln_types::ContentId::from_blake3_hex(value)
         .map_err(|_| format!("{key} must be one BLAKE3 identity"))
 }
 
@@ -2189,9 +2189,9 @@ fn open_implementer(flags: &BTreeMap<String, String>) -> Result<Implementer, Str
     // `kiln.implementation-authority-config.v1`) or the explicit
     // `--local-operator` shorthand; neither selects the absent profile. The
     // subcommand's reviewed rows fix the holder seeds it may load.
-    let roles = kiln_core::implementation::authority::entry_point_roles(
-        kiln_core::implementation::authority::ENTRY_POINTS,
-        kiln_core::implementation::authority::IMPLEMENTER_CLI,
+    let roles = kiln_impl_core::authority::entry_point_roles(
+        kiln_impl_core::authority::ENTRY_POINTS,
+        kiln_impl_core::authority::IMPLEMENTER_CLI,
         SUBCOMMAND.get().map_or("", String::as_str),
     );
     Implementer::open_with_authority(
@@ -2613,7 +2613,7 @@ fn status(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         .count();
     let verified = attempts
         .attempts()
-        .filter(|attempt| attempt.phase == kiln_core::implementation::AttemptPhase::Verified)
+        .filter(|attempt| attempt.phase == kiln_impl_core::AttemptPhase::Verified)
         .count();
     let published = attempts
         .attempts()
@@ -2621,9 +2621,9 @@ fn status(flags: &BTreeMap<String, String>) -> Result<(), ()> {
             attempt.publication.as_ref().is_some_and(|publication| {
                 matches!(
                     publication.phase,
-                    kiln_core::implementation::PublicationPhase::PullRequestPublished
-                        | kiln_core::implementation::PublicationPhase::Integrated
-                        | kiln_core::implementation::PublicationPhase::SourceReconciled
+                    kiln_impl_core::PublicationPhase::PullRequestPublished
+                        | kiln_impl_core::PublicationPhase::Integrated
+                        | kiln_impl_core::PublicationPhase::SourceReconciled
                 )
             })
         })
@@ -2634,8 +2634,8 @@ fn status(flags: &BTreeMap<String, String>) -> Result<(), ()> {
             attempt.publication.as_ref().is_some_and(|publication| {
                 matches!(
                     publication.phase,
-                    kiln_core::implementation::PublicationPhase::Integrated
-                        | kiln_core::implementation::PublicationPhase::SourceReconciled
+                    kiln_impl_core::PublicationPhase::Integrated
+                        | kiln_impl_core::PublicationPhase::SourceReconciled
                 )
             })
         })
@@ -2644,25 +2644,25 @@ fn status(flags: &BTreeMap<String, String>) -> Result<(), ()> {
         .attempts()
         .filter(|attempt| {
             attempt.publication.as_ref().is_some_and(|publication| {
-                publication.phase == kiln_core::implementation::PublicationPhase::SourceReconciled
+                publication.phase == kiln_impl_core::PublicationPhase::SourceReconciled
             })
         })
         .count();
     let failed = attempts
         .attempts()
-        .filter(|attempt| attempt.phase == kiln_core::implementation::AttemptPhase::Failed)
+        .filter(|attempt| attempt.phase == kiln_impl_core::AttemptPhase::Failed)
         .count();
     let blocked = attempts
         .attempts()
-        .filter(|attempt| attempt.phase == kiln_core::implementation::AttemptPhase::Blocked)
+        .filter(|attempt| attempt.phase == kiln_impl_core::AttemptPhase::Blocked)
         .count();
     let cancelled = attempts
         .attempts()
-        .filter(|attempt| attempt.phase == kiln_core::implementation::AttemptPhase::Cancelled)
+        .filter(|attempt| attempt.phase == kiln_impl_core::AttemptPhase::Cancelled)
         .count();
     let superseded = attempts
         .attempts()
-        .filter(|attempt| attempt.phase == kiln_core::implementation::AttemptPhase::Superseded)
+        .filter(|attempt| attempt.phase == kiln_impl_core::AttemptPhase::Superseded)
         .count();
     println!(
         "{{\"work\":{},\"attempts\":{},\"active\":{active},\"verified\":{verified},\"published\":{published},\"integrated\":{integrated},\"source_reconciled\":{source_reconciled},\"failed\":{failed},\"blocked\":{blocked},\"cancelled\":{cancelled},\"superseded\":{superseded}}}",
@@ -2983,7 +2983,7 @@ mod tests {
     // r[verify kiln.implementation.json_input_diagnostics] r[verify kiln.implementation.json_input_diagnostics.scenario.schema]
     #[test]
     fn schema_mismatch_names_the_missing_field_and_its_location() {
-        let message = diagnosis::<kiln_core::types::ExternalRef>(
+        let message = diagnosis::<kiln_types::ExternalRef>(
             "{\n  \"provider_namespace\": \"git\",\n  \"native_kind\": \"commit\",\n  \"native_id\": \"base\"\n}",
         );
         assert_eq!(
@@ -3008,7 +3008,7 @@ mod tests {
     #[test]
     fn value_bearing_schema_errors_never_echo_the_value() {
         let secret = "do-not-echo";
-        let wrong_type = diagnosis::<kiln_core::types::ExternalRef>(&format!(
+        let wrong_type = diagnosis::<kiln_types::ExternalRef>(&format!(
             "{{\"contract_version\": \"{secret}\"}}"
         ));
         assert_eq!(
@@ -3016,7 +3016,7 @@ mod tests {
             "policy.json does not match its schema: a value has the wrong type, expected u16 at line 1 column 34"
         );
         let variant =
-            diagnosis::<kiln_core::implementation::TerminalPolicy>(&format!("\"{secret}\""));
+            diagnosis::<kiln_impl_core::TerminalPolicy>(&format!("\"{secret}\""));
         assert!(!variant.contains(secret), "{variant}");
         assert!(variant.contains("a value names an unknown variant, expected"));
     }

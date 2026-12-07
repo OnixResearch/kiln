@@ -1,6 +1,6 @@
 fn write_contract(
     path: &std::path::Path,
-    contract: &kiln_core::implementation::campaign::CampaignContract,
+    contract: &kiln_impl_core::campaign::CampaignContract,
 ) -> super::support::TestResult {
     std::fs::write(path, serde_json::to_vec(contract)?)?;
     Ok(())
@@ -35,14 +35,14 @@ fn start_previews_bind_frozen_definitions_and_their_delivery_route() -> super::s
         &previewed,
         &super::support::contract(
             "previewed",
-            kiln_core::implementation::campaign::CompletionGoal::NativeLifecycleComplete,
+            kiln_impl_core::campaign::CompletionGoal::NativeLifecycleComplete,
         )?,
     )?;
     write_contract(
         &unsupported,
         &super::support::contract(
             "unsupported",
-            kiln_core::implementation::campaign::CompletionGoal::VerifiedPullRequest,
+            kiln_impl_core::campaign::CompletionGoal::VerifiedPullRequest,
         )?,
     )?;
     let profile = super::support::write_profile(
@@ -220,7 +220,7 @@ fn assert_start_conflicts(
     );
     let mut widened = super::support::contract(
         "unsupported",
-        kiln_core::implementation::campaign::CompletionGoal::VerifiedCandidate,
+        kiln_impl_core::campaign::CompletionGoal::VerifiedCandidate,
     )?;
     widened.revision = 2;
     write_contract(unsupported, &widened)?;

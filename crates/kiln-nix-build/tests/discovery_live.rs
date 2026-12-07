@@ -10,10 +10,10 @@ use kiln_adapter_nix_eval::{
     PINNED_COHORT_MANIFEST_BLAKE3, PINNED_COHORT_MANIFEST_PATH, PINNED_EXECUTABLE_BLAKE3,
     PINNED_EXECUTABLE_PATH,
 };
-use kiln_core::discovery::{
+use kiln_ci_core::discovery::{
     DiscoveryBounds, DiscoveryEffectPlan, DiscoveryOptions, DiscoverySourceMode, DiscoveryTerminal,
 };
-use kiln_core::types::{
+use kiln_types::{
     ContentId, EffectId, EvaluationId, ExternalRef, PipelineRevisionId, PolicyId, ProjectId,
     ProviderProfileId,
 };
@@ -139,7 +139,7 @@ fn real_discovery_task_builds_through_the_composition() -> Result<(), String> {
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(
         build.outcome,
-        kiln_core::build::BuildEvaluationOutcome::Success
+        kiln_ci_core::build::BuildEvaluationOutcome::Success
     );
     let output = build.products.first().unwrap_or_else(|| unreachable!());
     assert_eq!(output.name.as_str(), "out");

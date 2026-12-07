@@ -8,7 +8,7 @@ use kiln_adapter_aspen::protocol::{
     CALLBACK_REQUEST_SCHEMA, CallbackCommand, CallbackRequest, CallbackState,
     encode_callback_request,
 };
-use kiln_core::types::ExternalRef;
+use kiln_types::ExternalRef;
 
 fn main() -> Result<(), String> {
     let admitted = admit_profile(&profile_fixture())

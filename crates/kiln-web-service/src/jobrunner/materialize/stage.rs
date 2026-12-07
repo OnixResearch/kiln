@@ -1,15 +1,15 @@
 fn input_authority_request(
-    plan: &kiln_core::projection::materialization::MaterializationPlan,
-) -> kiln_core::projection::authority::SourceAuthorityRequest {
-    kiln_core::projection::authority::SourceAuthorityRequest {
-        operation: kiln_core::projection::authority::SourceViewOperation::PrepareWorkspace,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
+) -> kiln_review_core::projection::authority::SourceAuthorityRequest {
+    kiln_review_core::projection::authority::SourceAuthorityRequest {
+        operation: kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace,
         repository: plan.repository().clone(),
-        snapshot: kiln_core::projection::authority::SnapshotRule::Exact {
+        snapshot: kiln_review_core::projection::authority::SnapshotRule::Exact {
             revision: plan.source().clone(),
         },
         view_binding: plan.manifest().clone(),
-        scope: kiln_core::projection::authority::OriginScope::Components {
-            path: kiln_core::projection::authority::PathScope::root(),
+        scope: kiln_review_core::projection::authority::OriginScope::Components {
+            path: kiln_review_core::projection::authority::PathScope::root(),
         },
         request_digest: *blake3::hash(plan.input_identity().as_str().as_bytes()).as_bytes(),
         attempt: None,
@@ -17,20 +17,20 @@ fn input_authority_request(
 }
 
 fn overlay_authority_request(
-    pin: &kiln_core::projection::materialization::WorkspacePin,
-) -> kiln_core::projection::authority::SourceAuthorityRequest {
-    kiln_core::projection::authority::SourceAuthorityRequest {
-        operation: kiln_core::projection::authority::SourceViewOperation::PrepareWorkspace,
+    pin: &kiln_review_core::projection::materialization::WorkspacePin,
+) -> kiln_review_core::projection::authority::SourceAuthorityRequest {
+    kiln_review_core::projection::authority::SourceAuthorityRequest {
+        operation: kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace,
         repository: pin.repository.clone(),
-        snapshot: kiln_core::projection::authority::SnapshotRule::Exact {
+        snapshot: kiln_review_core::projection::authority::SnapshotRule::Exact {
             revision: pin.source.clone(),
         },
         view_binding: pin.manifest.clone(),
-        scope: kiln_core::projection::authority::OriginScope::Components {
-            path: kiln_core::projection::authority::PathScope::root(),
+        scope: kiln_review_core::projection::authority::OriginScope::Components {
+            path: kiln_review_core::projection::authority::PathScope::root(),
         },
         request_digest: *blake3::hash(pin.overlay.as_str().as_bytes()).as_bytes(),
-        attempt: Some(kiln_core::projection::authority::AttemptFence {
+        attempt: Some(kiln_review_core::projection::authority::AttemptFence {
             attempt: pin.attempt.clone(),
             fence: pin.fence,
         }),
@@ -44,7 +44,7 @@ fn overlay_authority_request(
 /// admitting and revalidating `PrepareWorkspace` via `auth`.
 pub fn prepare_input(
     store: &std::path::Path,
-    plan: &kiln_core::projection::materialization::MaterializationPlan,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
     repository: &git2::Repository,
     auth: &mut crate::worker::source_auth::SourceAuthorization<'_>,
 ) -> Result<std::path::PathBuf, String> {
@@ -81,8 +81,8 @@ pub fn prepare_input(
 /// when its binding records that same pin.
 pub fn prepare_overlay(
     store: &std::path::Path,
-    plan: &kiln_core::projection::materialization::MaterializationPlan,
-    pin: &kiln_core::projection::materialization::WorkspacePin,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
+    pin: &kiln_review_core::projection::materialization::WorkspacePin,
     auth: &mut crate::worker::source_auth::SourceAuthorization<'_>,
 ) -> Result<std::path::PathBuf, String> {
     let request = overlay_authority_request(pin);

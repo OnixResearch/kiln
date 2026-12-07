@@ -96,35 +96,35 @@ fn review_authorship_flags_build_declarations_and_reject_misuse() {
     let parse = |kind, harness, model| super::super::review_authorship(kind, harness, model);
     assert_eq!(
         parse(None, None, None),
-        Ok(kiln_core::change_review::Authorship::Undeclared)
+        Ok(kiln_review_core::change_review::Authorship::Undeclared)
     );
     assert_eq!(
         parse(Some("undeclared"), None, None),
-        Ok(kiln_core::change_review::Authorship::Undeclared)
+        Ok(kiln_review_core::change_review::Authorship::Undeclared)
     );
     assert_eq!(
         parse(Some("human"), None, None),
-        Ok(kiln_core::change_review::Authorship::Human)
+        Ok(kiln_review_core::change_review::Authorship::Human)
     );
     assert_eq!(
         parse(Some("mixed"), None, None),
-        Ok(kiln_core::change_review::Authorship::Mixed)
+        Ok(kiln_review_core::change_review::Authorship::Mixed)
     );
     assert_eq!(
         parse(Some("agent"), Some("omp"), Some("claude")),
-        Ok(kiln_core::change_review::Authorship::Agent {
+        Ok(kiln_review_core::change_review::Authorship::Agent {
             harness: "omp".into(),
             model: Some("claude".into()),
         })
     );
     assert_eq!(
         parse(Some("agent"), Some("omp"), None),
-        Ok(kiln_core::change_review::Authorship::Agent {
+        Ok(kiln_review_core::change_review::Authorship::Agent {
             harness: "omp".into(),
             model: None,
         })
     );
-    let oversized = "h".repeat(kiln_core::change_review::MAX_AUTHORSHIP_TEXT_BYTES + 1);
+    let oversized = "h".repeat(kiln_review_core::change_review::MAX_AUTHORSHIP_TEXT_BYTES + 1);
     for (kind, harness, model) in [
         (Some("agent"), None, None),
         (Some("agent"), None, Some("claude")),

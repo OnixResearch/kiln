@@ -18,26 +18,26 @@ pub(super) struct RunListSpec<'a> {
     pub(super) needle: Option<String>,
 }
 
-fn outcome_name(outcome: kiln_core::domain::Outcome) -> &'static str {
+fn outcome_name(outcome: kiln_ci_core::domain::Outcome) -> &'static str {
     match outcome {
-        kiln_core::domain::Outcome::Pending => "pending",
-        kiln_core::domain::Outcome::Success => "success",
-        kiln_core::domain::Outcome::DomainFailure => "domain_failure",
-        kiln_core::domain::Outcome::Denied => "denied",
-        kiln_core::domain::Outcome::Cancelled => "cancelled",
-        kiln_core::domain::Outcome::TimedOut => "timed_out",
-        kiln_core::domain::Outcome::ProviderError => "provider_error",
-        kiln_core::domain::Outcome::Unknown => "unknown",
+        kiln_ci_core::domain::Outcome::Pending => "pending",
+        kiln_ci_core::domain::Outcome::Success => "success",
+        kiln_ci_core::domain::Outcome::DomainFailure => "domain_failure",
+        kiln_ci_core::domain::Outcome::Denied => "denied",
+        kiln_ci_core::domain::Outcome::Cancelled => "cancelled",
+        kiln_ci_core::domain::Outcome::TimedOut => "timed_out",
+        kiln_ci_core::domain::Outcome::ProviderError => "provider_error",
+        kiln_ci_core::domain::Outcome::Unknown => "unknown",
     }
 }
 
-pub(super) fn is_failed(outcome: kiln_core::domain::Outcome) -> bool {
+pub(super) fn is_failed(outcome: kiln_ci_core::domain::Outcome) -> bool {
     matches!(
         outcome,
-        kiln_core::domain::Outcome::DomainFailure
-            | kiln_core::domain::Outcome::Denied
-            | kiln_core::domain::Outcome::TimedOut
-            | kiln_core::domain::Outcome::ProviderError
+        kiln_ci_core::domain::Outcome::DomainFailure
+            | kiln_ci_core::domain::Outcome::Denied
+            | kiln_ci_core::domain::Outcome::TimedOut
+            | kiln_ci_core::domain::Outcome::ProviderError
     )
 }
 

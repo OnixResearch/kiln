@@ -213,7 +213,7 @@ fn submit_dependent_child(
     workspace: &kiln_web_service::code_review::Workspace,
     parent: &serde_json::Value,
     child: &serde_json::Value,
-    child_ci: kiln_core::change_review::CiFact,
+    child_ci: kiln_review_core::change_review::CiFact,
 ) -> crate::codereview::env::TestResult {
     let child = crate::codereview::rpc::change_after(
         workspace,

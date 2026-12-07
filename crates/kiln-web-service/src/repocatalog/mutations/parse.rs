@@ -35,7 +35,7 @@ pub(super) fn parse_import_request(
     }
     if let Some(ref label) = req.label
         && (label.trim().is_empty()
-            || label.len() > kiln_core::repository_catalog::MAX_SLUG_BYTES
+            || label.len() > kiln_ci_core::repository_catalog::MAX_SLUG_BYTES
             || label.chars().any(char::is_control))
     {
         return Err(super::super::error_json(
@@ -52,7 +52,7 @@ pub(super) fn parse_attach_mirror_request(
     body: &[u8],
 ) -> Result<
     (
-        kiln_core::ContentId,
+        kiln_types::ContentId,
         super::super::model::AttachMirrorRequest,
     ),
     crate::engine::ApiResponse,
@@ -85,7 +85,7 @@ pub(super) fn parse_attach_mirror_request(
 pub(super) fn parse_remove_request(
     id_hex: &str,
     body: &[u8],
-) -> Result<(kiln_core::ContentId, super::super::model::RemoveRequest), crate::engine::ApiResponse>
+) -> Result<(kiln_types::ContentId, super::super::model::RemoveRequest), crate::engine::ApiResponse>
 {
     let Some(target_id) = super::codec::parse_content_id(id_hex) else {
         return Err(super::super::error_json(

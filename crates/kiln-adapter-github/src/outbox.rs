@@ -23,12 +23,12 @@
 use std::path::Path;
 use std::time::Duration;
 
-use kiln_core::forge_projection::{
+use kiln_ci_core::forge_projection::{
     BindingRefusal, CandidateBinding, CommitState, DeliveryChannel, DeliveryRecord,
     DeliveryRequest, DeliveryResult, ForgeKind, OutboxLimits, OutboxSnapshot, ProjectionError,
     SourceHint, StatusContext, StatusOutbox, StatusUpdate, bind_hint,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_provider_api::{PortFailure, PortResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -86,7 +86,7 @@ pub fn source_hint(event: &VerifiedEvent) -> Result<SourceHint, ProjectionError>
 /// See [`BindError`].
 pub fn bind_event(
     event: &VerifiedEvent,
-    admitted: &[kiln_core::forge_projection::AdmittedCandidate],
+    admitted: &[kiln_ci_core::forge_projection::AdmittedCandidate],
 ) -> Result<CandidateBinding, BindError> {
     let hint = source_hint(event).map_err(BindError::Hint)?;
     bind_hint(&hint, admitted).map_err(BindError::Refused)
@@ -239,7 +239,7 @@ pub trait ForgeStatusSink {
 #[derive(Debug)]
 pub struct GithubOutboxSink<P> {
     port: P,
-    repository: kiln_core::forge_projection::RepositoryKey,
+    repository: kiln_ci_core::forge_projection::RepositoryKey,
     owner: String,
     name: String,
 }
@@ -250,7 +250,7 @@ impl<P> GithubOutboxSink<P> {
     /// # Errors
     /// Rejects malformed owner or repository names.
     pub fn new(port: P, owner: &str, name: &str) -> PortResult<Self> {
-        let repository = kiln_core::forge_projection::RepositoryKey::from_parts(owner, name)
+        let repository = kiln_ci_core::forge_projection::RepositoryKey::from_parts(owner, name)
             .map_err(projection_failure)?;
         Ok(Self {
             port,

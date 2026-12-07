@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::types::{ContentId, CoreResult, Diagnostic, ExternalRef};
+use kiln_types::{ContentId, CoreResult, Diagnostic, ExternalRef};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use valence_core::evidence_ir::{
@@ -512,7 +512,7 @@ pub fn publish_evidence<T: ValenceTransport>(
 // r[impl kiln.valence.nonclaims]
 #[cfg(test)]
 mod tests {
-    use kiln_core::domain::State;
+    use kiln_ci_core::domain::State;
 
     use super::*;
 

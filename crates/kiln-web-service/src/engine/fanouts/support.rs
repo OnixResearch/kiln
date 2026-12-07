@@ -1,7 +1,7 @@
 pub(super) struct DispatchLimits {
     pub(super) max_concurrency: u16,
-    pub(super) budget: kiln_core::implementation::FanoutBudget,
-    pub(super) claim_policy: kiln_core::implementation::FanoutClaimPolicy,
+    pub(super) budget: kiln_impl_core::FanoutBudget,
+    pub(super) claim_policy: kiln_impl_core::FanoutClaimPolicy,
 }
 
 pub(super) fn resolve_limits(
@@ -17,7 +17,7 @@ pub(super) fn resolve_limits(
     let max_concurrency_limit = runbook
         .fanout
         .as_ref()
-        .map_or(kiln_core::implementation::MAX_FANOUT_CONCURRENCY, |cfg| {
+        .map_or(kiln_impl_core::MAX_FANOUT_CONCURRENCY, |cfg| {
             cfg.max_concurrency_limit
         });
     if max_concurrency == 0 || max_concurrency > max_concurrency_limit {
@@ -32,19 +32,19 @@ pub(super) fn resolve_limits(
     let max_budget_cap = runbook
         .fanout
         .as_ref()
-        .map_or(kiln_core::implementation::MAX_FANOUT_BUDGET_UNITS, |cfg| {
+        .map_or(kiln_impl_core::MAX_FANOUT_BUDGET_UNITS, |cfg| {
             cfg.max_budget_cap
         });
     if budget_cap == 0 || budget_cap > max_budget_cap {
         return crate::engine::api::error(400, "fanout_budget_invalid").map(Err);
     }
-    let budget = match kiln_core::implementation::FanoutBudget::new(budget_cap, 1) {
+    let budget = match kiln_impl_core::FanoutBudget::new(budget_cap, 1) {
         Ok(parsed) => parsed,
         Err(_) => return crate::engine::api::error(400, "fanout_budget_invalid").map(Err),
     };
     let claim_policy = req
         .claim_policy
-        .unwrap_or(kiln_core::implementation::FanoutClaimPolicy::Refuse);
+        .unwrap_or(kiln_impl_core::FanoutClaimPolicy::Refuse);
     Ok(Ok(DispatchLimits {
         max_concurrency,
         budget,
@@ -55,7 +55,7 @@ pub(super) fn resolve_limits(
 pub(super) fn resolve_source_for_target(
     project: &crate::profile::ProjectProfile,
     reference: &str,
-) -> Result<kiln_core::source::SourceResolution, (u16, &'static str)> {
+) -> Result<kiln_ci_core::source::SourceResolution, (u16, &'static str)> {
     crate::engine::queue::resolve_source(project, reference, None).map_err(|code| {
         let status = if code == "source_unavailable" {
             503
@@ -80,7 +80,7 @@ pub(super) fn derive_run_id(
     selectors: &[String],
 ) -> Result<String, String> {
     let hash = crate::engine::identity(&(
-        kiln_core::implementation::FANOUT_RUN_SCHEMA,
+        kiln_impl_core::FANOUT_RUN_SCHEMA,
         service_id,
         runbook_id,
         principal_id,
@@ -93,8 +93,8 @@ pub(super) fn derive_run_id(
 pub(super) fn extract_active_write_scope(
     engine: &crate::engine::Engine,
     run: &crate::engine::model::RunRecord,
-) -> Option<kiln_core::fleet::FleetScope> {
-    if run.is_engine_owned_execution() || run.outcome() != kiln_core::domain::Outcome::Pending {
+) -> Option<kiln_fleet_core::FleetScope> {
+    if run.is_engine_owned_execution() || run.outcome() != kiln_ci_core::domain::Outcome::Pending {
         return None;
     }
     if let Some(fanout_id) = &run.fanout_run_id {
@@ -127,12 +127,12 @@ pub(super) fn extract_active_write_scope(
         .scope
         .as_ref()
         .map_or(".", |scope| scope.root.as_str());
-    kiln_core::fleet::parse_scope(repo, root).ok()
+    kiln_fleet_core::parse_scope(repo, root).ok()
 }
 
 pub(super) fn build_child_binding(
-    fanout: &kiln_core::implementation::FanOutRun,
-    child: &kiln_core::implementation::FanoutChild,
+    fanout: &kiln_impl_core::FanOutRun,
+    child: &kiln_impl_core::FanoutChild,
     approval_gate: crate::runbooks::ApprovalGate,
 ) -> crate::runbooks::RunbookRunBinding {
     let source_env = std::collections::BTreeMap::from([
@@ -158,10 +158,10 @@ pub(super) fn build_child_binding(
     crate::runbooks::RunbookRunBinding {
         runbook_id: fanout.runbook_id.clone(),
         mode: match fanout.mode {
-            kiln_core::implementation::FanoutMode::ReadOnly => {
+            kiln_impl_core::FanoutMode::ReadOnly => {
                 crate::runbooks::RunbookMode::ReadOnly
             }
-            kiln_core::implementation::FanoutMode::Mutating => {
+            kiln_impl_core::FanoutMode::Mutating => {
                 crate::runbooks::RunbookMode::Mutating
             }
         },

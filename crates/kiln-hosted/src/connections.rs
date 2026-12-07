@@ -559,7 +559,7 @@ fn ingest_admitted(
 pub struct PendingDispatch {
     pub run: String,
     pub attempt: String,
-    pub plan: kiln_core::workflow::WorkflowEffectPlan,
+    pub plan: kiln_ci_core::workflow::WorkflowEffectPlan,
 }
 
 fn work_records(
@@ -732,7 +732,7 @@ pub fn status(
     let store = open_store(&admitted).map_err(provider)?;
     let mut runs = Vec::new();
     for row in rows {
-        let run = kiln_core::types::ContentId::from_blake3_hex(row.map_err(storage)?)
+        let run = kiln_types::ContentId::from_blake3_hex(row.map_err(storage)?)
             .map_err(|_| "invalid retained run identity")?;
         let record = store
             .load(&run)

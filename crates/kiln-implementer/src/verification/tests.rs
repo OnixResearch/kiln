@@ -1,10 +1,10 @@
 use super::*;
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AcceptanceObligation, AttemptLedger, CANDIDATE_HANDOFF_SCHEMA, CandidateEvidence,
     DEFAULT_LEASE_MS, EvidenceKind, EvidenceOutcome, IMPLEMENTATION_WORK_SCHEMA, SourceRef,
     WorkBudget, WorkSourceKind, acceptance_digest,
 };
-use kiln_core::types::ExternalRef;
+use kiln_types::ExternalRef;
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

@@ -1,16 +1,16 @@
 pub(super) struct RenderState<'a> {
     pub(super) config: Option<&'a super::RecoveryConfig>,
     pub(super) database: &'a std::path::Path,
-    pub(super) work: Option<&'a kiln_core::implementation::WorkLedger>,
-    pub(super) ledger: &'a kiln_core::implementation::AttemptLedger,
-    pub(super) attempt: &'a kiln_core::implementation::ImplementationAttempt,
+    pub(super) work: Option<&'a kiln_impl_core::WorkLedger>,
+    pub(super) ledger: &'a kiln_impl_core::AttemptLedger,
+    pub(super) attempt: &'a kiln_impl_core::ImplementationAttempt,
     pub(super) is_admitted: bool,
 }
 
 pub(super) fn execute_command(
     config: Option<&super::RecoveryConfig>,
     database: &std::path::Path,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     command: &super::RecoveryCommand,
     is_admitted: bool,
 ) -> crate::engine::ApiResponse {

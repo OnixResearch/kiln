@@ -61,7 +61,7 @@ pub fn admit_issue_query(
 /// Pre-effect capability and bound guard for [`crate::spi::tickets::IssueTrackerPort::transition_issue`].
 pub fn admit_issue_transition(
     capabilities: &crate::spi::tickets::IssueTrackerCapabilities,
-    issue_id: &kiln_core::types::ExternalRef,
+    issue_id: &kiln_types::ExternalRef,
     transition: &crate::spi::tickets::IssueStateTransition,
 ) -> crate::PortResult<()> {
     if !capabilities.supports_state_transitions {
@@ -101,7 +101,7 @@ pub fn admit_issue_transition(
 /// Pre-effect capability and bound guard for [`crate::spi::tickets::IssueTrackerPort::post_comment`].
 pub fn admit_issue_comment(
     capabilities: &crate::spi::tickets::IssueTrackerCapabilities,
-    issue_id: &kiln_core::types::ExternalRef,
+    issue_id: &kiln_types::ExternalRef,
     comment: &crate::spi::tickets::IssueComment,
 ) -> crate::PortResult<()> {
     if !capabilities.supports_comments {
@@ -137,7 +137,7 @@ pub fn checked_list_issues(
 /// Guarded helper enforcing [`admit_issue_transition`] before calling `port.transition_issue`.
 pub fn checked_transition_issue(
     port: &mut (impl crate::spi::tickets::IssueTrackerPort + ?Sized),
-    issue_id: &kiln_core::types::ExternalRef,
+    issue_id: &kiln_types::ExternalRef,
     transition: &crate::spi::tickets::IssueStateTransition,
 ) -> crate::PortResult<crate::spi::tickets::IssueTransitionReceipt> {
     admit_issue_transition(&port.capabilities(), issue_id, transition)?;
@@ -147,7 +147,7 @@ pub fn checked_transition_issue(
 /// Guarded helper enforcing [`admit_issue_comment`] before calling `port.post_comment`.
 pub fn checked_post_comment(
     port: &mut (impl crate::spi::tickets::IssueTrackerPort + ?Sized),
-    issue_id: &kiln_core::types::ExternalRef,
+    issue_id: &kiln_types::ExternalRef,
     comment: &crate::spi::tickets::IssueComment,
 ) -> crate::PortResult<crate::spi::tickets::IssueCommentReceipt> {
     admit_issue_comment(&port.capabilities(), issue_id, comment)?;
@@ -161,7 +161,7 @@ fn is_valid_tag(value: &str) -> bool {
 }
 
 fn refusal(code: &str, field: &str, message: &str) -> crate::PortFailure {
-    crate::PortFailure::Domain(kiln_core::types::Diagnostic::new(code, field, message))
+    crate::PortFailure::Domain(kiln_types::Diagnostic::new(code, field, message))
 }
 
 #[cfg(test)]
@@ -195,7 +195,7 @@ mod tests {
 
         fn transition_issue(
             &mut self,
-            issue_id: &kiln_core::types::ExternalRef,
+            issue_id: &kiln_types::ExternalRef,
             _transition: &crate::spi::tickets::IssueStateTransition,
         ) -> crate::PortResult<crate::spi::tickets::IssueTransitionReceipt> {
             self.calls += 1;
@@ -207,7 +207,7 @@ mod tests {
 
         fn post_comment(
             &mut self,
-            issue_id: &kiln_core::types::ExternalRef,
+            issue_id: &kiln_types::ExternalRef,
             _comment: &crate::spi::tickets::IssueComment,
         ) -> crate::PortResult<crate::spi::tickets::IssueCommentReceipt> {
             self.calls += 1;
@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn unsupported_capabilities_fail_closed_before_external_effects() {
         let mut mock = ReadOnlyMock { calls: 0 };
-        let issue_ref = kiln_core::types::ExternalRef::new("tracker", "issue", "PROJ-1")
+        let issue_ref = kiln_types::ExternalRef::new("tracker", "issue", "PROJ-1")
             .unwrap_or_else(|_| unreachable!());
 
         let mut cursor_query = base_query(10);

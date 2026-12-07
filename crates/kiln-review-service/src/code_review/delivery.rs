@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kiln_adapter_webhook::{AuthMaterial, TransportProgress, TransportResult, WebhookRuntime};
-use kiln_core::change_review as domain;
-use kiln_core::domain::Outcome;
-use kiln_core::types::{EffectId, RunId};
+use kiln_review_core::change_review as domain;
+use kiln_ci_core::domain::Outcome;
+use kiln_types::{EffectId, RunId};
 use kiln_provider_api::NotificationRequest;
 use serde::{Deserialize, Serialize};
 

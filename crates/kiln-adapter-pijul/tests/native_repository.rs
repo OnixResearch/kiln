@@ -6,8 +6,8 @@ use std::io;
 use std::path::Path;
 
 use kiln_adapter_pijul::{LocalPijulAdapter, PijulSourceProfile, resolve_and_acquire};
-use kiln_core::source::{SourceNativeFacts, SourceResolution};
-use kiln_core::types::ExternalRef;
+use kiln_ci_core::source::{SourceNativeFacts, SourceResolution};
+use kiln_types::ExternalRef;
 
 fn resolve_channel(repository: &Path, channel: &str) -> io::Result<SourceResolution> {
     let profile = PijulSourceProfile::pinned_local();

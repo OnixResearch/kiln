@@ -6,16 +6,14 @@ use std::{
 
 use git2::CredentialType;
 
-use kiln_core::{
-    implementation::{
-        campaign::{
-            CampaignOperation, EnumerationState, Freshness, MemberObservation, MemberSelector,
-            MemberStage, RecoveryDisposition, selector_key,
-        },
-        selected_work::{IntakeProfile, SelectedWorkObservation, SurfaceObservation},
+use kiln_impl_core::{
+    campaign::{
+        CampaignOperation, EnumerationState, Freshness, MemberObservation, MemberSelector,
+        MemberStage, RecoveryDisposition, selector_key,
     },
-    types::{ContentId, ExternalRef},
+    selected_work::{IntakeProfile, SelectedWorkObservation, SurfaceObservation},
 };
+use kiln_types::{ContentId, ExternalRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -51,7 +49,7 @@ impl NativeCairnProfile {
             || self.implementation_policy.base.is_none()
             || self.implementation_policy.acceptance.is_empty()
             || self.implementation_policy.acceptance.len()
-                >= kiln_core::implementation::MAX_ACCEPTANCE
+                >= kiln_impl_core::MAX_ACCEPTANCE
             || self.implementation_policy.permitted_paths.is_empty()
         {
             return Err(
@@ -122,7 +120,7 @@ pub(super) fn refresh(
     }
     let native_profile_identity = profile.native_cairn.identity()?;
 
-    let enrollment: kiln_core::implementation::Enrollment = read_json(&profile.worker.enrollment)?;
+    let enrollment: kiln_impl_core::Enrollment = read_json(&profile.worker.enrollment)?;
     let mut implementer =
         kiln_implementer::Implementer::open(&profile.implementation_database, enrollment)?;
     let canonical_work = implementer.work()?;
@@ -238,7 +236,7 @@ pub(super) fn refresh(
             let Some(alias) = work
                 .aliases
                 .iter()
-                .find(|alias| alias.kind == kiln_core::implementation::WorkSourceKind::CairnTask)
+                .find(|alias| alias.kind == kiln_impl_core::WorkSourceKind::CairnTask)
             else {
                 continue;
             };
@@ -630,7 +628,7 @@ fn retain_selected_work(
     store: &mut kiln_implementer::campaign::CampaignStore,
     campaign_id: &str,
     version: u64,
-    state: &kiln_core::implementation::campaign::CampaignState,
+    state: &kiln_impl_core::campaign::CampaignState,
     member: &str,
     observation: SelectedWorkObservation,
 ) -> Result<u64, String> {
@@ -652,7 +650,7 @@ fn retain_selected_work(
         && history.contract_for(&attempt).is_none()
         && let SelectedWorkObservation::Admitted { snapshot, target } = &history.latest
     {
-        let contract = kiln_core::implementation::selected_work::bind_attempt(
+        let contract = kiln_impl_core::selected_work::bind_attempt(
             attempt,
             work,
             target.clone(),
@@ -672,7 +670,7 @@ fn retain_selected_work(
 pub(super) fn worker_selected_work(
     profile: &ImplementationCampaignDriveProfile,
     member: &str,
-) -> Result<Option<kiln_core::implementation::selected_work::SelectedWorkSurface>, String> {
+) -> Result<Option<kiln_impl_core::selected_work::SelectedWorkSurface>, String> {
     if profile.native_cairn.intake != IntakeProfile::TypedSnapshotV1 {
         return Ok(None);
     }
@@ -688,9 +686,9 @@ pub(super) fn worker_selected_work(
 /// member gets no obligation guidance rather than an empty list.
 // r[impl kiln.selected_work.completion.scenario.surfaces]
 fn worker_surface(
-    state: &kiln_core::implementation::campaign::CampaignState,
+    state: &kiln_impl_core::campaign::CampaignState,
     member: &str,
-) -> Result<kiln_core::implementation::selected_work::SelectedWorkSurface, String> {
+) -> Result<kiln_impl_core::selected_work::SelectedWorkSurface, String> {
     let surface = state
         .selected_work
         .get(member)
@@ -708,8 +706,8 @@ fn worker_surface(
 
 pub(super) fn bind_stage_request(
     profile: &ImplementationCampaignDriveProfile,
-    effect: &kiln_core::implementation::campaign::PendingEffect,
-    work: &kiln_core::implementation::ImplementationWork,
+    effect: &kiln_impl_core::campaign::PendingEffect,
+    work: &kiln_impl_core::ImplementationWork,
     request: &mut Value,
 ) -> Result<(), String> {
     let identity = work.identity().map_err(show)?;
@@ -717,7 +715,7 @@ pub(super) fn bind_stage_request(
         return Err("stage effect does not bind the selected canonical work".into());
     }
     let (kind, alias) = unique_cairn_alias(work)?;
-    let is_artifact = kind == kiln_core::implementation::WorkSourceKind::CairnArtifact;
+    let is_artifact = kind == kiln_impl_core::WorkSourceKind::CairnArtifact;
     if matches!(
         effect.operation,
         CampaignOperation::AuthorArtifact | CampaignOperation::RepairArtifact
@@ -836,7 +834,7 @@ pub(super) fn bind_stage_request(
             return Err("Cairn task/change source is stale or absent from native implementation-ready selection".into());
         }
     }
-    let acceptance = kiln_core::implementation::acceptance_digest(work).map_err(show)?;
+    let acceptance = kiln_impl_core::acceptance_digest(work).map_err(show)?;
     let envelope = request
         .get_mut("envelope")
         .and_then(Value::as_object_mut)
@@ -950,7 +948,7 @@ fn artifact_work(
     artifact: &Value,
     native_id: &str,
     current_source: &ExternalRef,
-) -> Result<kiln_core::implementation::ImplementationWork, String> {
+) -> Result<kiln_impl_core::ImplementationWork, String> {
     let instruction = snapshot
         .workflow_instructions
         .get(
@@ -1010,8 +1008,8 @@ fn artifact_work(
                 .into(),
         );
     }
-    let source = kiln_core::implementation::SourceRef {
-        kind: kiln_core::implementation::WorkSourceKind::CairnArtifact,
+    let source = kiln_impl_core::SourceRef {
+        kind: kiln_impl_core::WorkSourceKind::CairnArtifact,
         source: ExternalRef::new(
             profile.native_cairn.source.provider_namespace.as_str(),
             "artifact",
@@ -1030,12 +1028,12 @@ fn artifact_work(
         .implementation_policy
         .acceptance
         .clone();
-    acceptance.push(kiln_core::implementation::AcceptanceObligation {
+    acceptance.push(kiln_impl_core::AcceptanceObligation {
         id: format!("cairn-artifact-{}", &fingerprint.as_str()[..16]),
         statement: format!("Author native Cairn workflow artifact `{artifact_id}` for change `{}` at canonical repository output `{canonical_output}`; follow the bound native workflow instructions.", snapshot.change),
     });
-    Ok(kiln_core::implementation::ImplementationWork {
-        schema: kiln_core::implementation::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
+    Ok(kiln_impl_core::ImplementationWork {
+        schema: kiln_impl_core::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
         revision: 1,
         actor: profile.native_cairn.implementation_policy.actor.clone(),
         repository: profile
@@ -1100,7 +1098,7 @@ fn required_native_units(
             .and_then(|ordering| ordering.get("order"))
             .and_then(Value::as_array)
             .ok_or("native ordered change omitted its full task order")?;
-        if order.is_empty() || order.len() > kiln_core::implementation::campaign::MAX_MEMBERS {
+        if order.is_empty() || order.len() > kiln_impl_core::campaign::MAX_MEMBERS {
             return Err("native task order is empty or exceeds selected-scope bounds".into());
         }
         order
@@ -1139,7 +1137,7 @@ fn native_ordered_unit(
 fn stage_for_tasks(
     change: &str,
     tasks: &[String],
-    works: &BTreeMap<String, kiln_core::implementation::ImplementationWork>,
+    works: &BTreeMap<String, kiln_impl_core::ImplementationWork>,
     outcome: &str,
     snapshot: &kiln_adapter_cairn::campaign::CairnCampaignSnapshot,
     observation: &mut MemberObservation,
@@ -1152,7 +1150,7 @@ fn stage_for_tasks(
         observation.source_identity = work
             .aliases
             .iter()
-            .find(|alias| alias.kind == kiln_core::implementation::WorkSourceKind::CairnTask)
+            .find(|alias| alias.kind == kiln_impl_core::WorkSourceKind::CairnTask)
             .map(|alias| alias.version.clone());
         observation.canonical_work_key = Some(work.canonical_key().map_err(show)?);
         observation.work_identity = Some(work.identity().map_err(show)?);
@@ -1224,7 +1222,7 @@ fn stage_for_tasks(
 fn native_dependencies(
     graph: &Value,
     change: &str,
-    members: &[kiln_core::implementation::campaign::MemberBinding],
+    members: &[kiln_impl_core::campaign::MemberBinding],
 ) -> Result<Vec<String>, String> {
     let edges = graph["edges"]
         .as_array()
@@ -1250,7 +1248,7 @@ fn native_dependencies(
 }
 
 fn context_identity(
-    binding: &kiln_core::implementation::campaign::MemberBinding,
+    binding: &kiln_impl_core::campaign::MemberBinding,
 ) -> Result<Option<ContentId>, String> {
     if binding.context.is_empty() {
         return Ok(None);
@@ -1274,11 +1272,11 @@ fn selector_parts(selector: &MemberSelector) -> (&str, Vec<String>) {
     }
 }
 fn unique_cairn_alias(
-    work: &kiln_core::implementation::ImplementationWork,
+    work: &kiln_impl_core::ImplementationWork,
 ) -> Result<
     (
-        kiln_core::implementation::WorkSourceKind,
-        kiln_core::implementation::SourceRef,
+        kiln_impl_core::WorkSourceKind,
+        kiln_impl_core::SourceRef,
     ),
     String,
 > {
@@ -1288,8 +1286,8 @@ fn unique_cairn_alias(
         .filter(|alias| {
             matches!(
                 alias.kind,
-                kiln_core::implementation::WorkSourceKind::CairnArtifact
-                    | kiln_core::implementation::WorkSourceKind::CairnTask
+                kiln_impl_core::WorkSourceKind::CairnArtifact
+                    | kiln_impl_core::WorkSourceKind::CairnTask
             )
         })
         .collect::<Vec<_>>();
@@ -1299,15 +1297,15 @@ fn unique_cairn_alias(
     Ok((alias.kind, alias.clone()))
 }
 fn parse_source(
-    kind: kiln_core::implementation::WorkSourceKind,
+    kind: kiln_impl_core::WorkSourceKind,
     value: &str,
 ) -> Result<(&str, &str, &str), String> {
     let parts = value.split('/').collect::<Vec<_>>();
     match (kind, parts.as_slice()) {
-        (kiln_core::implementation::WorkSourceKind::CairnArtifact, &[change, stage, subject]) => {
+        (kiln_impl_core::WorkSourceKind::CairnArtifact, &[change, stage, subject]) => {
             Ok((change, stage, subject))
         }
-        (kiln_core::implementation::WorkSourceKind::CairnTask, &[change, unit])
+        (kiln_impl_core::WorkSourceKind::CairnTask, &[change, unit])
             if unit.starts_with("task:") || unit.starts_with("change:") =>
         {
             Ok((change, "tasks", unit))
@@ -1442,7 +1440,7 @@ fn current_source(
 
 fn integrated_successor_permitted(
     profile: &ImplementationCampaignDriveProfile,
-    campaign: &kiln_core::implementation::campaign::CampaignState,
+    campaign: &kiln_impl_core::campaign::CampaignState,
     current_source: &ExternalRef,
     target_ref: &str,
     target_remote_identity: &ContentId,
@@ -1452,7 +1450,7 @@ fn integrated_successor_permitted(
     for attempt in ledgers
         .attempts
         .attempts()
-        .filter(|attempt| attempt.phase == kiln_core::implementation::AttemptPhase::Verified)
+        .filter(|attempt| attempt.phase == kiln_impl_core::AttemptPhase::Verified)
     {
         let work = ledgers
             .work
@@ -1467,8 +1465,8 @@ fn integrated_successor_permitted(
             || !work.aliases.iter().any(|alias| {
                 matches!(
                     alias.kind,
-                    kiln_core::implementation::WorkSourceKind::CairnTask
-                        | kiln_core::implementation::WorkSourceKind::CairnArtifact
+                    kiln_impl_core::WorkSourceKind::CairnTask
+                        | kiln_impl_core::WorkSourceKind::CairnArtifact
                 )
             })
         {
@@ -1477,7 +1475,7 @@ fn integrated_successor_permitted(
         let Some(effect) = campaign.pending_effects.values().find(|effect| {
             effect.operation == CampaignOperation::Integrate
                 && effect.state
-                    == kiln_core::implementation::campaign::EffectState::ObservedComplete
+                    == kiln_impl_core::campaign::EffectState::ObservedComplete
                 && effect.progress_applied
                 && effect.selection_identity == campaign.selection_identity
                 && effect.evidence_identity.is_some()
@@ -1536,7 +1534,7 @@ fn route_integration(
     profile: &ImplementationCampaignDriveProfile,
     ledgers: &kiln_implementer::campaign_consumer::CanonicalCampaignLedgers,
     implementer: &mut kiln_implementer::Implementer,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
 ) -> Result<Option<super::adoption::Integration>, String> {
     match profile.delivery.route {
         super::delivery::NativeDeliveryRoute::NativeGit => {
@@ -1589,7 +1587,7 @@ fn route_integration(
 fn work_publication_integration<'a>(
     ledgers: &'a kiln_implementer::campaign_consumer::CanonicalCampaignLedgers,
     identity: &ContentId,
-) -> Option<&'a kiln_core::implementation::IntegrationReceipt> {
+) -> Option<&'a kiln_impl_core::IntegrationReceipt> {
     ledgers
         .attempts
         .get(identity)?
@@ -1599,7 +1597,7 @@ fn work_publication_integration<'a>(
         .as_ref()
 }
 
-fn next_work_revision(ledger: &kiln_core::implementation::WorkLedger) -> Result<u64, String> {
+fn next_work_revision(ledger: &kiln_impl_core::WorkLedger) -> Result<u64, String> {
     ledger
         .current()
         .chain(ledger.superseded().iter())
@@ -1612,7 +1610,7 @@ fn next_work_revision(ledger: &kiln_core::implementation::WorkLedger) -> Result<
 
 fn retain_work_revision(
     implementer: &mut kiln_implementer::Implementer,
-    work: &mut kiln_core::implementation::ImplementationWork,
+    work: &mut kiln_impl_core::ImplementationWork,
 ) -> Result<(), String> {
     let ledger = implementer.work()?;
     let key = work.canonical_key().map_err(show)?;
@@ -1656,7 +1654,7 @@ fn hash(bytes: &[u8]) -> Result<ContentId, String> {
 #[cfg(test)]
 mod tests {
     use super::{native_dependencies, native_ordered_unit, native_prompt_profile, parse_source};
-    use kiln_core::implementation::WorkSourceKind;
+    use kiln_impl_core::WorkSourceKind;
     use serde_json::json;
 
     #[test]
@@ -1703,7 +1701,7 @@ mod tests {
 
     #[test]
     fn whole_change_selects_first_native_ordered_admitted_unit_only() {
-        let id = kiln_core::types::ContentId::from_blake3_hex("a".repeat(64))
+        let id = kiln_types::ContentId::from_blake3_hex("a".repeat(64))
             .unwrap_or_else(|_| unreachable!());
         let snapshot = kiln_adapter_cairn::campaign::CairnCampaignSnapshot {
             change: "change-a".into(),

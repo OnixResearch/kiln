@@ -5,12 +5,12 @@ use kiln_adapter_basalt::test_support::{
     self, EXPIRED_AT_S, Fixture, GENERATION, UNTRUSTED_ROOT_SEED, VERIFY_AT_S,
 };
 use kiln_adapter_basalt::{BasaltAuthority, HolderKey, RoleSigner, VerifiedAuthorityConfig};
-use kiln_core::implementation::authority::{
+use kiln_impl_core::authority::{
     AUTHORITY_DIGEST_BYTES, AttemptCurrentness, AuthorityDenialReason, AuthorityProfile,
     AuthorityProvenance, AuthorityRequest, HolderInvocationSigner, ProtectedAuthority,
     ProtectedOperation,
 };
-use kiln_core::implementation::grant::GrantRole;
+use kiln_impl_core::grant::GrantRole;
 
 fn request(operation: ProtectedOperation) -> AuthorityRequest {
     AuthorityRequest {

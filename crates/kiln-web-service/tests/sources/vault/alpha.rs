@@ -73,17 +73,17 @@ fn check_full_70_tree_and_files(
 
 fn check_basalt_full_70(
     browser: &kiln_web_service::sources::Browser,
-    adm: &kiln_core::projection::AdmittedRepository,
+    adm: &kiln_review_core::projection::AdmittedRepository,
     repos: &[kiln_web_service::sources::RestrictedSourceRepo<'_>],
-    handle_key: &kiln_core::projection::disclosure::HandleKey,
+    handle_key: &kiln_review_core::projection::disclosure::HandleKey,
 ) -> crate::helpers::TestResult {
     let fixture = crate::guard::setup::direct_fixture(
         adm.identity(),
         &[(
-            kiln_core::projection::authority::PathScope::root(),
+            kiln_review_core::projection::authority::PathScope::root(),
             vec![
-                kiln_core::projection::authority::SourceViewOperation::Discover,
-                kiln_core::projection::authority::SourceViewOperation::ReadContent,
+                kiln_review_core::projection::authority::SourceViewOperation::Discover,
+                kiln_review_core::projection::authority::SourceViewOperation::ReadContent,
             ],
         )],
     );
@@ -95,24 +95,24 @@ fn check_basalt_full_70(
 
 fn check_basalt_partial_70(
     browser: &kiln_web_service::sources::Browser,
-    adm: &kiln_core::projection::AdmittedRepository,
+    adm: &kiln_review_core::projection::AdmittedRepository,
     repos: &[kiln_web_service::sources::RestrictedSourceRepo<'_>],
-    handle_key: &kiln_core::projection::disclosure::HandleKey,
+    handle_key: &kiln_review_core::projection::disclosure::HandleKey,
 ) -> crate::helpers::TestResult {
     let fixture = crate::guard::setup::direct_fixture(
         adm.identity(),
         &[
             (
-                kiln_core::projection::authority::PathScope::root(),
-                vec![kiln_core::projection::authority::SourceViewOperation::Discover],
+                kiln_review_core::projection::authority::PathScope::root(),
+                vec![kiln_review_core::projection::authority::SourceViewOperation::Discover],
             ),
             (
                 crate::guard::setup::path_scope("src/f00.rs", false)?,
-                vec![kiln_core::projection::authority::SourceViewOperation::ReadContent],
+                vec![kiln_review_core::projection::authority::SourceViewOperation::ReadContent],
             ),
             (
                 crate::guard::setup::path_scope("src/f69.rs", false)?,
-                vec![kiln_core::projection::authority::SourceViewOperation::ReadContent],
+                vec![kiln_review_core::projection::authority::SourceViewOperation::ReadContent],
             ),
         ],
     );
@@ -187,7 +187,7 @@ fn restricted_sources_support_over_64_files_under_local_and_basalt_authorities()
         .collect();
     let facts = crate::guard::setup::make_facts(&adm, rev, b"t-70", &byte_refs)?;
     let cur = crate::guard::setup::make_currentness(facts.exact_revision.clone(), None);
-    let handle_key = kiln_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
+    let handle_key = kiln_review_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
     let repos = [kiln_web_service::sources::RestrictedSourceRepo {
         policy_id: "kiln",
         admitted: &adm,

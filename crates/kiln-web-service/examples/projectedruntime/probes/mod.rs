@@ -8,9 +8,9 @@ pub(super) struct Context<'a> {
     pub(super) checkout: &'a std::path::Path,
     pub(super) store: &'a std::path::Path,
     pub(super) overlay: &'a std::path::Path,
-    pub(super) pin: &'a kiln_core::projection::materialization::WorkspacePin,
-    pub(super) routed: &'a kiln_core::projection::materialization::ProjectedWorkspaceRoute,
-    pub(super) build_plan: &'a kiln_core::projection::build_inputs::BuildInputPlan,
+    pub(super) pin: &'a kiln_review_core::projection::materialization::WorkspacePin,
+    pub(super) routed: &'a kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
+    pub(super) build_plan: &'a kiln_review_core::projection::build_inputs::BuildInputPlan,
 }
 
 pub(super) struct Plan {

@@ -15,10 +15,10 @@ use bounded_exec::{
     CommandSpec, EnvironmentMode, ExecutionLimits, Input, OutcomePolicy, RunRequest,
     TerminationScope,
 };
-use kiln_core::source::{
+use kiln_ci_core::source::{
     JujutsuBackend, JujutsuFacts, admit_jujutsu_facts, valid_jujutsu_change_id,
 };
-use kiln_core::types::{CoreResult, Diagnostic, ExternalRef};
+use kiln_types::{CoreResult, Diagnostic, ExternalRef};
 use serde::Deserialize;
 
 /// Largest stack (and therefore change-ID list) one observation admits.

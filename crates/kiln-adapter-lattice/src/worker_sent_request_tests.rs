@@ -9,8 +9,8 @@ use super::{
     WorkerTransportProfile, first_launch, launch_request, prepare_launch_files, sent_request,
     sent_request_and_state,
 };
-use kiln_core::fair_admission::ClaimRef;
-use kiln_core::implementation::{
+use kiln_ci_core::fair_admission::ClaimRef;
+use kiln_impl_core::{
     FrozenRequest, ImplementationAttempt, TransportLaunch, TransportStart,
 };
 use std::collections::BTreeMap;

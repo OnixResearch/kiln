@@ -1,12 +1,12 @@
 use super::*;
-use kiln_core::change_review::CiFact;
-use kiln_core::implementation::campaign::{EnumerationState, MemberStage};
-use kiln_core::implementation::{
+use kiln_review_core::change_review::CiFact;
+use kiln_impl_core::campaign::{EnumerationState, MemberStage};
+use kiln_impl_core::{
     ATTEMPT_SCHEMA, AcceptanceObligation, AttemptLedger, CandidateVerification, DEFAULT_LEASE_MS,
     Enrollment, FailureClass, IMPLEMENTATION_WORK_SCHEMA, SourceRef, TerminalPolicy,
     VERIFICATION_SCHEMA, WorkBudget, WorkLedger,
 };
-use kiln_core::types::ExternalRef;
+use kiln_types::ExternalRef;
 
 const REPOSITORY: &str = "onix/kiln";
 const CHANGE: &str = "chg";

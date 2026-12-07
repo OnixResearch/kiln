@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use kiln_adapter_git::change_review::{LocalGitReviewProfile, LocalGitReviewProvider};
-use kiln_core::change_review as domain;
-use kiln_core::types::ContentId;
+use kiln_review_core::change_review as domain;
+use kiln_types::ContentId;
 use kiln_provider_api::change_review::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1337,13 +1337,13 @@ impl Workspace {
                 .admitted_scope()?
                 .map(|scope| scope.identity().as_str().to_owned());
             let row = match evaluation.set.decision(&project.id).map(|d| &d.outcome) {
-                Some(kiln_core::monorepo::Outcome::Skipped { reason }) => {
+                Some(kiln_ci_core::monorepo::Outcome::Skipped { reason }) => {
                     json!({"project_id":project.id,"label":project.label,"outcome":"skipped",
                         "reason":reason,"run_id":null,"state":null})
                 }
                 outcome => {
                     let reasons = match outcome {
-                        Some(kiln_core::monorepo::Outcome::Affected { reasons }) => json!(reasons),
+                        Some(kiln_ci_core::monorepo::Outcome::Affected { reasons }) => json!(reasons),
                         _ => json!([]),
                     };
                     let (run_id, state) = ci_state(ci, &project.id, repository, commit, &scope);
@@ -1881,7 +1881,7 @@ fn ci_summary_for_change(
     if fact
         .untrusted
         .as_ref()
-        .is_some_and(|gate| gate.state == kiln_core::untrusted::UntrustedState::AwaitingApproval)
+        .is_some_and(|gate| gate.state == kiln_ci_core::untrusted::UntrustedState::AwaitingApproval)
     {
         return "awaiting_approval";
     }

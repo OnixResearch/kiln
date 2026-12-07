@@ -180,7 +180,7 @@ fn project_logs(
 /// byte overflow; truncates bounded logs explicitly with `truncated: true`.
 pub fn project_artifact(
     raw_bytes: &[u8],
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     route: &super::AdmittedArtifactRoute,
     now_ms: u64,
     bounds: &super::ArtifactBounds,
@@ -241,10 +241,10 @@ pub fn project_artifact(
 }
 
 pub(super) struct UnobservedSpec<'a> {
-    pub(super) attempt: &'a kiln_core::implementation::ImplementationAttempt,
+    pub(super) attempt: &'a kiln_impl_core::ImplementationAttempt,
     pub(super) status: &'static str,
     pub(super) reason: &'static str,
-    pub(super) execution: Option<kiln_core::types::ExternalRef>,
+    pub(super) execution: Option<kiln_types::ExternalRef>,
     pub(super) now_ms: u64,
     pub(super) freshness_window_ms: u64,
 }

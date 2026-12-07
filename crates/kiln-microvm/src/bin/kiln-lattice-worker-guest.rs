@@ -20,7 +20,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_microvm::lattice_worker::{
     self, AdmittedWorkflow, AttemptRequest, EffectRequirements, GuestEnvironment, GuestMessage,
     HostMessage, LATTICE_WORKER_PORT, Report, ReportOutcome, RunSummary, WORKSPACE_PROBE_BYTES,

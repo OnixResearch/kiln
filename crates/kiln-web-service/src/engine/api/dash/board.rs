@@ -6,13 +6,13 @@ fn project_health(latest: Option<&&crate::engine::model::RunRecord>) -> &'static
         return "queued";
     }
     let outcome = run.outcome();
-    if outcome == kiln_core::domain::Outcome::Success {
+    if outcome == kiln_ci_core::domain::Outcome::Success {
         return "healthy";
     }
     if super::criteria::is_failed(outcome) {
         return "failing";
     }
-    if outcome == kiln_core::domain::Outcome::Unknown {
+    if outcome == kiln_ci_core::domain::Outcome::Unknown {
         return "unknown";
     }
     if !outcome.is_terminal() {
@@ -142,10 +142,10 @@ impl crate::engine::Engine {
                     "runs": runs.len(),
                     "active": runs.iter().filter(|r| !r.outcome().is_terminal() && !r.waiting()).count(),
                     "queued": runs.iter().filter(|r| r.waiting()).count(),
-                    "succeeded": runs.iter().filter(|r| r.outcome() == kiln_core::domain::Outcome::Success).count(),
+                    "succeeded": runs.iter().filter(|r| r.outcome() == kiln_ci_core::domain::Outcome::Success).count(),
                     "failed": runs.iter().filter(|r| super::criteria::is_failed(r.outcome())).count(),
-                    "cancelled": runs.iter().filter(|r| r.outcome() == kiln_core::domain::Outcome::Cancelled).count(),
-                    "unknown": runs.iter().filter(|r| r.outcome() == kiln_core::domain::Outcome::Unknown).count(),
+                    "cancelled": runs.iter().filter(|r| r.outcome() == kiln_ci_core::domain::Outcome::Cancelled).count(),
+                    "unknown": runs.iter().filter(|r| r.outcome() == kiln_ci_core::domain::Outcome::Unknown).count(),
                 },
                 "projects": projects,
                 "duration_trend": trend,

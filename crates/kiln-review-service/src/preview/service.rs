@@ -5,7 +5,7 @@ use super::{
     engine::EngineBundle,
     nix::{NativeNix, verify_nar},
 };
-use kiln_core::preview::{PreviewBinding, PreviewDescriptor};
+use kiln_ci_core::preview::{PreviewBinding, PreviewDescriptor};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -123,7 +123,7 @@ pub(crate) fn canonical_build_matches(
         && build.plan.candidate_id == binding.candidate_id
         && build.plan.attempt_id == binding.attempt_id
         && build.plan.required_products.contains(&binding.product)
-        && observation.outcome == kiln_core::build::BuildEvaluationOutcome::Success
+        && observation.outcome == kiln_ci_core::build::BuildEvaluationOutcome::Success
         && observation.receipt_identity.as_ref() == Some(&binding.build_receipt)
         && product.artifact_identity == binding.artifact_identity
         && product.store_identity == binding.store_identity
@@ -175,7 +175,7 @@ impl Payload {
             Self::StaticAssets { expires_at } => *expires_at,
         }
     }
-    fn closure(&self) -> &[kiln_core::preview::RuntimeMember] {
+    fn closure(&self) -> &[kiln_ci_core::preview::RuntimeMember] {
         match self {
             Self::Admitted(d) => &d.closure,
             Self::Cohort(d) => &d.closure,
@@ -257,7 +257,7 @@ impl PreviewServer {
             request.descriptor.limits.expires_at,
         )?;
         let nars = nix.export(&request.descriptor, export.path())?;
-        kiln_core::preview::validate_descriptor(&request.descriptor, now()?)
+        kiln_ci_core::preview::validate_descriptor(&request.descriptor, now()?)
             .map_err(|e| format!("{}: {}", e.code, e.message))?;
         Self::from_payload(
             Payload::Admitted(Box::new(request.descriptor)),
@@ -1073,11 +1073,11 @@ mod tests {
     use super::*;
     fn canonical_builds() -> std::collections::BTreeMap<String, crate::support::PreviewBuildEvidence>
     {
-        use kiln_core::build::{
+        use kiln_ci_core::build::{
             BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
             BuildProductObservation, BuildStoreObjectObservation,
         };
-        use kiln_core::types::{
+        use kiln_types::{
             Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId,
             ProviderProfileId,
         };
@@ -1180,7 +1180,7 @@ mod tests {
     #[test]
     fn catalog_requires_exact_canonical_run_source_and_unexpired_entry()
     -> Result<(), Box<dyn std::error::Error>> {
-        use kiln_core::{Alias, AttemptId, CandidateId, ContentId, RunId};
+        use kiln_types::{Alias, AttemptId, CandidateId, ContentId, RunId};
         let content = ContentId::from_blake3_hex("a".repeat(64)).map_err(|e| e.message)?;
         let row = ReviewPreview {
             descriptor_identity: "a".repeat(64),

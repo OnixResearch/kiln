@@ -1191,7 +1191,7 @@ fn encode_request(
 
 fn encode_fanout(
     fanout_id: &str,
-    fanout: &kiln_core::implementation::FanOutRun,
+    fanout: &kiln_impl_core::FanOutRun,
 ) -> Result<EncodedFanout, String> {
     let payload_json = encode_json(fanout, "fanout")?;
     let mut hasher = RowHasher::new();
@@ -2178,9 +2178,9 @@ fn parse_log_chunk_row(row: &rusqlite::Row<'_>) -> Result<(String, crate::engine
         .saturating_add(stream.len())
         .saturating_add(blake3.len());
 
-    let attempt_id = kiln_core::types::AttemptId::new(attempt_raw)
+    let attempt_id = kiln_types::AttemptId::new(attempt_raw)
         .map_err(|_| "retained log attempt identity invalid")?;
-    let execution: kiln_core::types::ExternalRef =
+    let execution: kiln_types::ExternalRef =
         serde_json::from_str(&exec_json).map_err(|_| "retained log execution malformed")?;
     let cursor = u64::try_from(cursor_i64).map_err(|_| "retained log cursor negative")?;
     let bytes = usize::try_from(bytes_i64).map_err(|_| "retained log size invalid")?;
@@ -2220,7 +2220,7 @@ fn parse_artifact_row(
         .saturating_add(blake3.len())
         .saturating_add(download_path.len());
 
-    let attempt_id = kiln_core::types::AttemptId::new(attempt_raw)
+    let attempt_id = kiln_types::AttemptId::new(attempt_raw)
         .map_err(|_| "retained artifact attempt identity invalid")?;
     let bytes = usize::try_from(bytes_i64).map_err(|_| "retained artifact size invalid")?;
     let view = crate::engine::model::ArtifactView {
@@ -2450,7 +2450,7 @@ fn parse_run_row(row: &rusqlite::Row<'_>) -> Result<(crate::engine::model::RunRe
         .saturating_add(opt_str_len(runbook_json.as_ref()))
         .saturating_add(opt_str_len(fanout_run_id.as_ref()));
 
-    let pipeline_identity = kiln_core::types::ContentId::from_blake3_hex(pipeline_raw)
+    let pipeline_identity = kiln_types::ContentId::from_blake3_hex(pipeline_raw)
         .map_err(|_| "stored run pipeline identity rejected")?;
     let auto_retry = auto_retry_i64
         .map(|val| u32::try_from(val).map_err(|_| "stored run auto_retry invalid"))
@@ -2736,7 +2736,7 @@ fn load_requests(
             .saturating_add(kind_raw.len())
             .saturating_add(opt_str_len(response_json.as_ref()));
 
-        let fingerprint = kiln_core::types::ContentId::from_blake3_hex(fingerprint_raw)
+        let fingerprint = kiln_types::ContentId::from_blake3_hex(fingerprint_raw)
             .map_err(|_| "stored request fingerprint rejected")?;
         let kind = decode_request_kind(&kind_raw)?;
         let status = u16::try_from(status_i64).map_err(|_| "stored request status invalid")?;
@@ -2770,7 +2770,7 @@ fn load_fanouts(
         bytes = bytes
             .saturating_add(fanout_id.len())
             .saturating_add(payload_json.len());
-        let fanout: kiln_core::implementation::FanOutRun = decode_json(&payload_json, "fanout")?;
+        let fanout: kiln_impl_core::FanOutRun = decode_json(&payload_json, "fanout")?;
         state.fanouts.insert(fanout_id, fanout);
     }
     Ok(bytes)
@@ -2899,18 +2899,18 @@ mod tests {
     use base64::Engine as _;
 
     struct ActivePort {
-        profile: kiln_core::provider::CapabilityProfile,
+        profile: kiln_ci_core::provider::CapabilityProfile,
         sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
-        last_plan: std::sync::Mutex<Option<kiln_core::workflow::WorkflowEffectPlan>>,
+        last_plan: std::sync::Mutex<Option<kiln_ci_core::workflow::WorkflowEffectPlan>>,
     }
 
     impl ActivePort {
         fn build_obs(
             &self,
-            plan: &kiln_core::workflow::WorkflowEffectPlan,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+            plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             let seq = self.sequence.load(std::sync::atomic::Ordering::Acquire);
-            let workflow = kiln_core::types::ExternalRef::new("lattice", "workflow", "test")
+            let workflow = kiln_types::ExternalRef::new("lattice", "workflow", "test")
                 .map_err(|e| {
                     kiln_provider_api::PortFailure::Infrastructure(
                         kiln_provider_api::InfrastructureFailure {
@@ -2920,7 +2920,7 @@ mod tests {
                     )
                 })?;
             let execution =
-                kiln_core::types::ExternalRef::new("lattice", "execution", "exec-1").map_err(
+                kiln_types::ExternalRef::new("lattice", "execution", "exec-1").map_err(
                     |e| {
                         kiln_provider_api::PortFailure::Infrastructure(
                             kiln_provider_api::InfrastructureFailure {
@@ -2931,7 +2931,7 @@ mod tests {
                     },
                 )?;
             let adapter =
-                kiln_core::types::ExternalRef::new("lattice", "adapter", "local").map_err(|e| {
+                kiln_types::ExternalRef::new("lattice", "adapter", "local").map_err(|e| {
                     kiln_provider_api::PortFailure::Infrastructure(
                         kiln_provider_api::InfrastructureFailure {
                             code: "ref".into(),
@@ -2942,16 +2942,16 @@ mod tests {
             let nodes = plan
                 .nodes
                 .iter()
-                .map(|node| kiln_core::workflow::WorkflowNodeObservation {
+                .map(|node| kiln_ci_core::workflow::WorkflowNodeObservation {
                     node_id: node.id.clone(),
-                    state: kiln_core::workflow::WorkflowNodeState::Running,
+                    state: kiln_ci_core::workflow::WorkflowNodeState::Running,
                     terminal: false,
                     successful: false,
                     adapter: adapter.clone(),
                     receipt: None,
                 })
                 .collect();
-            Ok(kiln_core::workflow::WorkflowObservation {
+            Ok(kiln_ci_core::workflow::WorkflowObservation {
                 effect_id: plan.effect_id.clone(),
                 attempt_id: plan.attempt_id.clone(),
                 candidate_id: plan.candidate_id.clone(),
@@ -2962,10 +2962,10 @@ mod tests {
                 workflow,
                 execution,
                 sequence: seq,
-                state: kiln_core::workflow::WorkflowState::Running,
+                state: kiln_ci_core::workflow::WorkflowState::Running,
                 terminal: false,
                 successful: false,
-                outcome: kiln_core::domain::Outcome::Pending,
+                outcome: kiln_ci_core::domain::Outcome::Pending,
                 nodes,
                 logs: Vec::new(),
                 receipt: None,
@@ -2974,14 +2974,14 @@ mod tests {
     }
 
     impl kiln_provider_api::WorkflowPort for ActivePort {
-        fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+        fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
             &self.profile
         }
 
         fn dispatch(
             &mut self,
-            plan: &kiln_core::workflow::WorkflowEffectPlan,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+            plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             if let Ok(mut guard) = self.last_plan.lock() {
                 *guard = Some(plan.clone());
             }
@@ -2990,8 +2990,8 @@ mod tests {
 
         fn recover_dispatch(
             &mut self,
-            plan: &kiln_core::workflow::WorkflowEffectPlan,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+            plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             if let Ok(mut guard) = self.last_plan.lock() {
                 *guard = Some(plan.clone());
             }
@@ -3000,8 +3000,8 @@ mod tests {
 
         fn observe(
             &mut self,
-            _id: &kiln_core::types::EffectId,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+            _id: &kiln_types::EffectId,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             let plan = self
                 .last_plan
                 .lock()
@@ -3020,8 +3020,8 @@ mod tests {
 
         fn control(
             &mut self,
-            _request: &kiln_core::workflow::WorkflowControlRequest,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+            _request: &kiln_ci_core::workflow::WorkflowControlRequest,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             Err(kiln_provider_api::PortFailure::Infrastructure(
                 kiln_provider_api::InfrastructureFailure {
                     code: "unused".into(),
@@ -3032,8 +3032,8 @@ mod tests {
 
         fn read_log(
             &mut self,
-            _request: &kiln_core::workflow::WorkflowLogReadRequest,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowLogChunk> {
+            _request: &kiln_ci_core::workflow::WorkflowLogReadRequest,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowLogChunk> {
             Err(kiln_provider_api::PortFailure::Infrastructure(
                 kiln_provider_api::InfrastructureFailure {
                     code: "unused".into(),
@@ -3044,8 +3044,8 @@ mod tests {
 
         fn reconcile(
             &mut self,
-            _id: &kiln_core::types::EffectId,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+            _id: &kiln_types::EffectId,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             Err(kiln_provider_api::PortFailure::Infrastructure(
                 kiln_provider_api::InfrastructureFailure {
                     code: "unused".into(),
@@ -3686,25 +3686,25 @@ mod tests {
             .source
             .clone();
         let fanout_id = "fanout-v1-1".to_owned();
-        let fanout = kiln_core::implementation::FanOutRun {
-            schema: kiln_core::implementation::FANOUT_RUN_SCHEMA.into(),
+        let fanout = kiln_impl_core::FanOutRun {
+            schema: kiln_impl_core::FANOUT_RUN_SCHEMA.into(),
             id: fanout_id.clone(),
             ordinal: 1,
             runbook_id: "deploy-check".into(),
-            mode: kiln_core::implementation::FanoutMode::ReadOnly,
+            mode: kiln_impl_core::FanoutMode::ReadOnly,
             principal_id: "alice".into(),
             request_id: "fanout-req-1".into(),
             target_selectors: vec!["fixture".into()],
             max_concurrency: 1,
-            budget: kiln_core::implementation::FanoutBudget {
+            budget: kiln_impl_core::FanoutBudget {
                 ceiling_units: 4,
                 unit_cost: 1,
                 drawn_units: 0,
                 admitted_runs: 0,
             },
-            claim_policy: kiln_core::implementation::FanoutClaimPolicy::Refuse,
-            admission: kiln_core::implementation::FanoutAdmissionState::Open,
-            phase: kiln_core::implementation::FanoutPhase::Active,
+            claim_policy: kiln_impl_core::FanoutClaimPolicy::Refuse,
+            admission: kiln_impl_core::FanoutAdmissionState::Open,
+            phase: kiln_impl_core::FanoutPhase::Active,
             stop_reason: None,
             lattice_bundle_id: None,
             lattice_bundle_identity: "e".repeat(64),
@@ -3713,7 +3713,7 @@ mod tests {
             params_identity: "f".repeat(64),
             params: std::collections::BTreeMap::new(),
             env_bindings: std::collections::BTreeMap::new(),
-            children: vec![kiln_core::implementation::FanoutChild {
+            children: vec![kiln_impl_core::FanoutChild {
                 index: 0,
                 target: "fixture".into(),
                 repository: run_source.repository.native_id.as_str().to_owned(),
@@ -3722,7 +3722,7 @@ mod tests {
                 source_revision: base_rev,
                 source: run_source,
                 write_scope: None,
-                status: kiln_core::implementation::FanoutChildStatus::Pending,
+                status: kiln_impl_core::FanoutChildStatus::Pending,
                 run_id: None,
                 outcome_detail: None,
                 reason: None,

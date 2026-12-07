@@ -10,8 +10,9 @@ workspace = true
 [dependencies]
 blake3.workspace = true
 kiln-adapter-aspen.workspace = true
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
 kiln-provider-api.workspace = true
+kiln-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

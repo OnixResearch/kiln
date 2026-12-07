@@ -1,10 +1,10 @@
-use kiln_core::{
+use kiln_ci_core::{
     fair_admission::AdmissionPolicy,
-    implementation::*,
     inventory::*,
     operations::FairnessStrategy,
-    types::{Alias, ContentId, ExternalRef},
 };
+use kiln_impl_core::*;
+use kiln_types::{Alias, ContentId, ExternalRef};
 use kiln_implementer::{
     Implementer, admission::AdmissionCommand, observation::ImplementationObservation,
 };

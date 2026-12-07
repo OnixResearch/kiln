@@ -56,10 +56,10 @@ fn validate_run_linkage(
     if run.is_independent_verification() {
         return crate::engine::verify::proof::validate_stored_record(profile, project, id, run);
     }
-    let source = kiln_core::workflow::WorkflowSourceContext {
-        provider: kiln_core::types::Alias::new("git").map_err(|_| "git alias invalid")?,
+    let source = kiln_ci_core::workflow::WorkflowSourceContext {
+        provider: kiln_types::Alias::new("git").map_err(|_| "git alias invalid")?,
         repository: run.source.repository.clone(),
-        revision: kiln_core::types::ExternalRef::new(
+        revision: kiln_types::ExternalRef::new(
             "git",
             "revision",
             run.source.exact_revision.native_id.as_str(),
@@ -99,7 +99,7 @@ fn validate_run_phase(run: &crate::engine::model::RunRecord) -> Result<(), Strin
             | "terminal"
     ) || (is_waiting
         && (run.observation.is_some()
-            || run.outcome() != kiln_core::domain::Outcome::Pending
+            || run.outcome() != kiln_ci_core::domain::Outcome::Pending
             || !run.artifacts.is_empty()
             || !run.logs.is_empty()
             || !run.reports.is_empty()))
@@ -140,14 +140,14 @@ fn validate_retry_parent(
     let mut selected: std::collections::BTreeSet<String> = observation
         .nodes
         .iter()
-        .filter(|node| node.state == kiln_core::workflow::WorkflowNodeState::Failed)
+        .filter(|node| node.state == kiln_ci_core::workflow::WorkflowNodeState::Failed)
         .map(|node| node.node_id.as_str().into())
         .collect();
     if selected.is_empty()
         || observation
             .nodes
             .iter()
-            .any(|node| node.state == kiln_core::workflow::WorkflowNodeState::Unknown)
+            .any(|node| node.state == kiln_ci_core::workflow::WorkflowNodeState::Unknown)
         || run.source != parent.source
     {
         return Err("stored failed retry source or outcome conflict".into());

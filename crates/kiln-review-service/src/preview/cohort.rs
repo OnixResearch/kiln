@@ -1,13 +1,11 @@
 //! Real engine qualification with no invented CI provenance. This payload cannot
 //! be exported to the review catalog and has no run/attempt/candidate/receipt.
 use super::{PreviewSelection, engine::EngineBundle, nix::NativeNix};
-use kiln_core::{
-    Alias, ContentId,
-    preview::{
-        MAX_PREVIEW_ARGS, MAX_PREVIEW_KEYS, MAX_PREVIEW_LIFETIME_SECONDS, MAX_PREVIEW_RUN_SECONDS,
-        PreviewEngine, PreviewLimits, RuntimeMember, validate_runtime_closure,
-    },
+use kiln_ci_core::preview::{
+    MAX_PREVIEW_ARGS, MAX_PREVIEW_KEYS, MAX_PREVIEW_LIFETIME_SECONDS, MAX_PREVIEW_RUN_SECONDS,
+    PreviewEngine, PreviewLimits, RuntimeMember, validate_runtime_closure,
 };
+use kiln_types::{Alias, ContentId};
 use serde::Serialize;
 use std::path::Path;
 
@@ -46,7 +44,7 @@ impl EngineCohort {
         {
             return Err("preview_cohort_expired_or_exhausted".into());
         }
-        if !kiln_core::preview::store_path(&selection.root_path)
+        if !kiln_ci_core::preview::store_path(&selection.root_path)
             || !selection
                 .executable
                 .starts_with(&format!("{}/bin/", selection.root_path))

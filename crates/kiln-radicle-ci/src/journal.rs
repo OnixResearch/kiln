@@ -5,9 +5,9 @@ use kiln_adapter_aspen::{
 use kiln_adapter_radicle::status::{
     StatusDispatch, StatusPlan, StatusWriteObservation, classify_status_outcome,
 };
-use kiln_core::domain::{Command, CommandEnvelope, Outcome, State, decide, evolve};
-use kiln_core::operations::{JournalRecord, replay};
-use kiln_core::types::{CONTRACT_VERSION_V1, CommandId, ExternalRef, Limits};
+use kiln_ci_core::domain::{Command, CommandEnvelope, Outcome, State, decide, evolve};
+use kiln_ci_core::operations::{JournalRecord, replay};
+use kiln_types::{CONTRACT_VERSION_V1, CommandId, ExternalRef, Limits};
 use kiln_onixos_pilot::identity;
 use kiln_provider_api::TriggerRequest;
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ const JOURNAL_SCHEMA: &str = "kiln.radicle-ci.journal.v1";
 #[serde(deny_unknown_fields)]
 pub struct CiJournal {
     pub schema: String,
-    pub profile_identity: kiln_core::ContentId,
+    pub profile_identity: kiln_types::ContentId,
     pub source: SourceContext,
     pub source_intent: ProjectSourceIntent,
     pub trigger: TriggerRequest,
@@ -35,11 +35,11 @@ pub struct CiJournal {
     pub worker_result: Option<ProjectWorkerResult>,
     pub status_intent: Option<StatusPlan>,
     pub status_observation: Option<StatusDispatch>,
-    pub identity: kiln_core::ContentId,
+    pub identity: kiln_types::ContentId,
 }
 
 impl CiJournal {
-    fn content_identity(&self) -> Result<kiln_core::ContentId> {
+    fn content_identity(&self) -> Result<kiln_types::ContentId> {
         identity(&(
             &self.schema,
             &self.profile_identity,
@@ -270,7 +270,7 @@ fn start_command(
     Ok(Command::StartRun {
         run_id: bindings.run_id,
         attempt_id: bindings.attempt_id,
-        provider_profile: kiln_core::ProviderProfileId::new(
+        provider_profile: kiln_types::ProviderProfileId::new(
             &worker.build_profile.provider_profile_id,
         )
         .map_err(text)?,
@@ -323,7 +323,7 @@ fn append_records(
 
 pub(crate) fn terminal_outcome(
     state: &State,
-    attempt: &kiln_core::AttemptId,
+    attempt: &kiln_types::AttemptId,
 ) -> Result<Option<Outcome>> {
     let outcome = state
         .attempts
@@ -335,7 +335,7 @@ pub(crate) fn terminal_outcome(
 
 pub(crate) fn admit_native(
     ingress: &AspenServiceIngress,
-    run: &kiln_core::RunId,
+    run: &kiln_types::RunId,
     native: &ServiceTransportOutcome,
 ) -> Result<()> {
     match native {

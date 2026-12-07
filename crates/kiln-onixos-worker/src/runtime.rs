@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 use kiln_adapter_nix_eval::{
     BoundedNixEvalRuntime, NixEvalProcessOutput, NixEvalRuntime, ProcessInvocation,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 
 /// Retains the actual bounded process bytes before the adapter normalizes them.

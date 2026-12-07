@@ -13,7 +13,7 @@ use bao_tree::io::EncodeError;
 use bao_tree::io::outboard::PreOrderMemOutboard;
 use bao_tree::io::sync::{DecodeResponseIter, ReadAt, Size, encode_ranges_validated, outboard};
 use bao_tree::{BaoTree, BlockSize, ChunkNum, ChunkRanges};
-use kiln_core::types::{ContentId, Diagnostic};
+use kiln_types::{ContentId, Diagnostic};
 
 use crate::diagnostic;
 

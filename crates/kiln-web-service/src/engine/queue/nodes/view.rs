@@ -34,7 +34,7 @@ pub(super) struct LatestRun<'a> {
     pub(super) id: &'a str,
     pub(super) project_id: &'a str,
     pub(super) phase: &'a str,
-    pub(super) outcome: kiln_core::domain::Outcome,
+    pub(super) outcome: kiln_ci_core::domain::Outcome,
     pub(super) sequence: Option<u64>,
     pub(super) error_code: Option<&'a str>,
     pub(super) created_at_ms: Option<u64>,

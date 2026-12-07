@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use kiln_core::operations::JournalRecord;
+use kiln_ci_core::operations::JournalRecord;
 use kiln_observe_core::ObservationView;
 use serde::Serialize;
 

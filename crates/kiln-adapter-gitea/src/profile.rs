@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use kiln_adapter_lattice::{LatticeAdapterLimits, LatticeProfile, lower_request};
 use kiln_codec::encode_and_identify;
-use kiln_core::types::{Alias, ContentId, ExternalRef, PolicyId, ProviderProfileId};
-use kiln_core::workflow::{WorkflowBounds, WorkflowControls, WorkflowEffectClass};
+use kiln_types::{Alias, ContentId, ExternalRef, PolicyId, ProviderProfileId};
+use kiln_ci_core::workflow::{WorkflowBounds, WorkflowControls, WorkflowEffectClass};
 use kiln_provider_api::PortResult;
 use lattice_workflow_transport::{
     PeerPolicy, REQUIRED_NON_CLAIMS as TRANSPORT_NON_CLAIMS, TRANSPORT_PROFILE_SCHEMA,

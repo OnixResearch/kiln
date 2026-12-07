@@ -18,8 +18,8 @@ use std::time::Duration;
 use git2::{Oid, Repository};
 use kiln_adapter_git::native_publication::{NativeRemoteProfile, NativeTransport, remote_identity};
 use kiln_adapter_github::publication::PUBLICATION_SOURCE_PROFILE_SCHEMA;
-use kiln_core::change_review::{CiCheck, CiFact};
-use kiln_core::implementation::{
+use kiln_review_core::change_review::{CiCheck, CiFact};
+use kiln_impl_core::{
     AcceptanceObligation, CANDIDATE_HANDOFF_SCHEMA, CandidateEvidence, CandidateHandoff,
     CandidateVerification, Enrollment, EvidenceKind, EvidenceOutcome, IMPLEMENTATION_WORK_SCHEMA,
     ImplementationWork, LAYER_VERIFICATION_SCHEMA, LayerVerification, PUBLICATION_SCHEMA,
@@ -27,7 +27,7 @@ use kiln_core::implementation::{
     VERIFICATION_SCHEMA, WorkBudget, WorkSourceKind, acceptance_digest, admit_candidate_handoff,
     admit_candidate_verification, admit_layer_verification, branch_for, layer_branch,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use kiln_implementer::Implementer;
 #[cfg(feature = "protocol-fixtures")]
 use kiln_implementer::stack_publication::StackEffectKind;
@@ -307,7 +307,7 @@ fn setup_verified_fixture() -> VerifiedStackFixture {
             attempt.fence,
             now_ms,
             &content('d'),
-            &kiln_core::types::ProviderProfileId::new("lattice-implementation")
+            &kiln_types::ProviderProfileId::new("lattice-implementation")
                 .unwrap_or_else(|_| unreachable!()),
         )
         .unwrap_or_else(|error| unreachable!("{error}"));
@@ -1597,7 +1597,7 @@ fn supersede_and_claim_newer_attempt(fixture: &VerifiedStackFixture) {
         .admit_with_supersession(
             &work2,
             None,
-            kiln_core::implementation::SupersessionRule::AbortActive,
+            kiln_impl_core::SupersessionRule::AbortActive,
             now_ms,
         )
         .unwrap_or_else(|error| unreachable!("{error}"));
@@ -2499,7 +2499,7 @@ fn stack_gate_rejects_mismatched_pr_number_and_tampered_repo_prefix_without_http
                 |row| row.get(0),
             )
             .unwrap_or_else(|error| unreachable!("{error}"));
-        let mut stored: kiln_core::implementation::StackPublication =
+        let mut stored: kiln_impl_core::StackPublication =
             serde_json::from_slice(&bytes).unwrap_or_else(|_| unreachable!());
         let first = stored
             .pull_requests

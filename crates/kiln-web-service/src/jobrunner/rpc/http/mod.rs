@@ -16,7 +16,7 @@ pub use self::verify::exact_binding;
 
 pub(crate) struct RunTarget<'a> {
     pub(crate) profile: &'a crate::jobrunner::exec::cfg::WorkerProfile,
-    pub(crate) source: &'a kiln_core::source::SourceResolution,
+    pub(crate) source: &'a kiln_ci_core::source::SourceResolution,
     pub(crate) binding: &'a RunBinding,
     pub(crate) node_id: &'a str,
 }

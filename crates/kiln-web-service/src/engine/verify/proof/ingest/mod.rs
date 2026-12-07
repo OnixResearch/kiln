@@ -6,10 +6,10 @@ use std::io::Read;
 
 pub(super) struct ExecutionContext {
     pub(super) project: crate::profile::ProjectProfile,
-    pub(super) work: kiln_core::implementation::ImplementationWork,
-    pub(super) attempt: kiln_core::implementation::ImplementationAttempt,
-    pub(super) handoff: kiln_core::implementation::CandidateHandoff,
-    pub(super) run_identity: kiln_core::types::ContentId,
+    pub(super) work: kiln_impl_core::ImplementationWork,
+    pub(super) attempt: kiln_impl_core::ImplementationAttempt,
+    pub(super) handoff: kiln_impl_core::CandidateHandoff,
+    pub(super) run_identity: kiln_types::ContentId,
     pub(super) run_id: String,
 }
 
@@ -17,7 +17,7 @@ pub(super) fn load_context(
     service: &crate::engine::Engine,
     ledger: &mut kiln_implementer::Implementer,
     executed: &kiln_implementer::verification::VerificationRun,
-    attempt_id: &kiln_core::types::ContentId,
+    attempt_id: &kiln_types::ContentId,
     fence: u64,
 ) -> Result<ExecutionContext, String> {
     let attempt = ledger
@@ -67,8 +67,8 @@ pub(super) fn load_context(
 }
 
 pub(super) type ResolvedChecks = (
-    Result<kiln_core::implementation::CandidateVerification, String>,
-    Vec<kiln_core::change_review::CiCheck>,
+    Result<kiln_impl_core::CandidateVerification, String>,
+    Vec<kiln_review_core::change_review::CiCheck>,
     Option<Vec<u8>>,
 );
 
@@ -81,7 +81,7 @@ pub(super) fn resolve_checks(
         .work
         .aliases
         .iter()
-        .any(|alias| alias.kind == kiln_core::implementation::WorkSourceKind::CairnTask);
+        .any(|alias| alias.kind == kiln_impl_core::WorkSourceKind::CairnTask);
     let admission = if is_cairn {
         kiln_adapter_cairn::acceptance::verify_cairn_completion(
             executed,
@@ -114,7 +114,7 @@ pub(super) fn resolve_checks(
         };
         let hash = blake3::hash(&bytes).to_hex().to_string();
         native_unmet = Some(bytes);
-        checks.push(kiln_core::change_review::CiCheck {
+        checks.push(kiln_review_core::change_review::CiCheck {
             name: super::NATIVE_CHECK.into(),
             kind: "cairn-agent-completion-v2".into(),
             outcome: "fail".into(),

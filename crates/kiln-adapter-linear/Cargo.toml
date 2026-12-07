@@ -12,7 +12,8 @@ path = "src/bin/linear-intake.rs"
 
 [dependencies]
 blake3.workspace = true
-kiln-core.workspace = true
+kiln-impl-core.workspace = true
+kiln-types.workspace = true
 kiln-forge-shell.workspace = true
 kiln-implementer.workspace = true
 kiln-provider-api.workspace = true

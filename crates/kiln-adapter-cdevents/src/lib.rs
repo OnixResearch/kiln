@@ -9,12 +9,12 @@
 
 use std::collections::BTreeSet;
 
-use kiln_core::domain::Outcome;
-use kiln_core::interchange::{
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::interchange::{
     ExternalEvent, ExternalEventDecision, InterchangeKind, InterchangeProfile,
     decide_external_event,
 };
-use kiln_core::types::{CoreResult, DEFAULT_MAX_ID_BYTES, Diagnostic, ExternalRef, NativeEventId};
+use kiln_types::{CoreResult, DEFAULT_MAX_ID_BYTES, Diagnostic, ExternalRef, NativeEventId};
 use serde::{Deserialize, Serialize};
 
 pub const CDEVENTS_SPEC_VERSION: &str = "0.5.1";

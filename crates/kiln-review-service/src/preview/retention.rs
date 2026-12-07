@@ -22,7 +22,7 @@ const SCHEMA: &str = "kiln.preview.export-lease.v1";
 
 pub fn create(scratch: &Path, purpose: &str, expires_at: u64) -> Result<tempfile::TempDir, String> {
     let now = super::service::now()?;
-    if expires_at <= now || expires_at - now > kiln_core::preview::MAX_PREVIEW_LIFETIME_SECONDS {
+    if expires_at <= now || expires_at - now > kiln_ci_core::preview::MAX_PREVIEW_LIFETIME_SECONDS {
         return Err("preview_export_expired".into());
     }
     cleanup(scratch, now)?;
@@ -85,7 +85,7 @@ pub fn cleanup(scratch: &Path, now: u64) -> Result<usize, String> {
         if lease.schema != SCHEMA
             || lease.expires_at < lease.created_at
             || lease.expires_at - lease.created_at
-                > kiln_core::preview::MAX_PREVIEW_LIFETIME_SECONDS
+                > kiln_ci_core::preview::MAX_PREVIEW_LIFETIME_SECONDS
             || lease.expires_at > now
         {
             continue;

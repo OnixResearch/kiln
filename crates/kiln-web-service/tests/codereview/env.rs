@@ -63,8 +63,8 @@ impl Fixture {
         revision: &str,
         ordinal: u64,
         is_success: bool,
-    ) -> kiln_core::change_review::CiFact {
-        kiln_core::change_review::CiFact {
+    ) -> kiln_review_core::change_review::CiFact {
+        kiln_review_core::change_review::CiFact {
             project: self.profile.project.clone(),
             repository: self.profile.provider.repository_id.clone(),
             revision: revision.into(),
@@ -114,20 +114,20 @@ fn build_profile(
                 kiln_provider_api::change_review::ReviewCapability::CherryPick,
             ],
         },
-        policy: kiln_core::change_review::Policy {
+        policy: kiln_review_core::change_review::Policy {
             id: "review-policy".into(),
             eligible_reviewers: std::collections::BTreeSet::from([BOB.into()]),
             submitters: std::collections::BTreeSet::from([CAROL.into()]),
             minimum_approvals: 1,
             require_ci: true,
-            ownership: kiln_core::change_review::OwnershipPolicy {
+            ownership: kiln_review_core::change_review::OwnershipPolicy {
                 teams: std::collections::BTreeMap::new(),
                 rules: Vec::new(),
                 classes: Vec::new(),
                 dependents: std::collections::BTreeMap::new(),
             },
             optional_ci: Vec::new(),
-            agent_votes: kiln_core::change_review::AgentVotes::Advisory,
+            agent_votes: kiln_review_core::change_review::AgentVotes::Advisory,
             required_checks: Vec::new(),
         },
         read_principals: vec![ALICE.into(), BOB.into(), CAROL.into()],

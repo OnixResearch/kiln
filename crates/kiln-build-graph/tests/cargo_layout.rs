@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kiln_build_graph::{ManifestTree, cargo_graph, cargo_layout};
-use kiln_core::monorepo::GraphResult;
-use kiln_core::projection::build_inputs::{
+use kiln_ci_core::monorepo::GraphResult;
+use kiln_review_core::projection::build_inputs::{
     CargoLayout, CargoLayoutResult, CargoMembers, CargoPackage,
 };
 

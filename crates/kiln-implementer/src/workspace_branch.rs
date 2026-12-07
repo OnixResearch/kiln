@@ -7,8 +7,8 @@
 
 use std::path::PathBuf;
 
-use kiln_core::implementation::{ImplementationAttempt, ImplementationWork};
-use kiln_core::types::Diagnostic;
+use kiln_impl_core::{ImplementationAttempt, ImplementationWork};
+use kiln_types::Diagnostic;
 use kiln_provider_api::workspace_branch::{
     BranchCreateRequest, BranchDeltaManifest, BranchSummary, DEFAULT_DENIED_PREFIXES,
     GitViewProjection, PijulComposeObservation, PijulComposeRequest, PijulDeltaPort,
@@ -306,7 +306,7 @@ mod tests {
     use std::cell::Cell;
     use std::path::Path;
 
-    use kiln_core::types::ExternalRef;
+    use kiln_types::ExternalRef;
 
     use super::*;
 

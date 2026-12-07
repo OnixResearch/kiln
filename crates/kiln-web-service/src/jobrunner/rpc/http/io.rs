@@ -94,7 +94,7 @@ impl super::types::ServiceClient {
     pub(crate) fn lookup(
         &self,
         profile: &crate::jobrunner::exec::cfg::WorkerProfile,
-        source: &kiln_core::source::SourceResolution,
+        source: &kiln_ci_core::source::SourceResolution,
     ) -> Result<Option<super::types::RunBinding>, String> {
         self.lookup_with_timeout(
             profile,
@@ -106,7 +106,7 @@ impl super::types::ServiceClient {
     fn lookup_with_timeout(
         &self,
         profile: &crate::jobrunner::exec::cfg::WorkerProfile,
-        source: &kiln_core::source::SourceResolution,
+        source: &kiln_ci_core::source::SourceResolution,
         timeout: std::time::Duration,
     ) -> Result<Option<super::types::RunBinding>, String> {
         let runs = self.fetch_runs_list(
@@ -138,7 +138,7 @@ impl super::types::ServiceClient {
     pub(crate) fn await_binding(
         &self,
         profile: &crate::jobrunner::exec::cfg::WorkerProfile,
-        source: &kiln_core::source::SourceResolution,
+        source: &kiln_ci_core::source::SourceResolution,
         cancellation: &std::sync::atomic::AtomicBool,
     ) -> Result<super::types::RunBinding, String> {
         let deadline_ms = self

@@ -41,20 +41,20 @@ pub use runbook_routing::{RunbookRoutingLock, RunbookRoutingStore};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use kiln_core::fleet::remediation::{
+use kiln_fleet_core::remediation::{
     MAX_BRANCH_BYTES, MAX_CANDIDATE_ID_BYTES, MAX_REMEDIATION_PROMPT_BYTES, MAX_REPOSITORY_BYTES,
     MAX_REVISION_BYTES, RemediationAttemptRecord, RemediationDecision, RemediationFailureReport,
     RemediationPolicy, compute_failure_fingerprint, plan_remediation,
 };
-use kiln_core::fleet::tokens::{
+use kiln_fleet_core::tokens::{
     ApiTokenRecord, AuthorAssociation, PrApprovalRecord, PrApprovalStatus, TokenRole,
     revoke_api_token,
 };
-use kiln_core::implementation::authority::{
+use kiln_impl_core::authority::{
     AuthorityDecision, AuthorityRequest, AuthoritySelection, AuthoritySessionId,
     NO_EXPECTED_TARGET, ProtectedAuthority, ProtectedOperation,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AcceptanceObligation, AdmissionDecision, AttemptLedger, AttemptMetrics, AttemptUsage,
     CandidateHandoff, CandidateVerification, DispatchReservation, Enrollment,
     IMPLEMENTATION_WORK_SCHEMA, INTERACTIVE_AGENT_EFFECT, ImplementationAttempt,
@@ -64,8 +64,8 @@ use kiln_core::implementation::{
     SourceStatusPlan, SourceStatusReceipt, TerminalPolicy, VerificationOutcome, WorkBudget,
     WorkLedger, WorkSourceKind, WorkerObservation,
 };
-use kiln_core::nix_ci::CachedBuildHit;
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_ci_core::nix_ci::CachedBuildHit;
+use kiln_types::{ContentId, ExternalRef};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 const WORK_KIND: &str = "work";
@@ -447,7 +447,7 @@ pub trait MirrorObserver {
     /// Returns a diagnostic when the mirror journal cannot be read or written.
     fn reconcile(
         &mut self,
-        snapshots: &[kiln_core::implementation::swarm::AttemptSnapshot],
+        snapshots: &[kiln_impl_core::swarm::AttemptSnapshot],
         now_ms: u64,
     ) -> Result<(), String>;
 }
@@ -488,10 +488,10 @@ pub struct DispatchRecord {
     /// [`Implementer::dispatch_requires_recovery`] answers.
     pub transport_started: bool,
     /// The launch recorded for the attempt, as [`Implementer::dispatch_launch`] answers.
-    pub launch: Option<kiln_core::implementation::TransportLaunch>,
+    pub launch: Option<kiln_impl_core::TransportLaunch>,
     /// The request that launch sent, as [`Implementer::dispatch_request`]
     /// answers: `None` for a launch an earlier binary recorded.
-    pub request: Option<kiln_core::implementation::FrozenRequest>,
+    pub request: Option<kiln_impl_core::FrozenRequest>,
 }
 
 impl Implementer {
@@ -752,7 +752,7 @@ impl Implementer {
         enrollment: Enrollment,
         local_operator: Option<&str>,
         authority_config: Option<&Path>,
-        roles: &std::collections::BTreeSet<kiln_core::implementation::grant::GrantRole>,
+        roles: &std::collections::BTreeSet<kiln_impl_core::grant::GrantRole>,
     ) -> Result<Self, String> {
         let config = authority_config::ImplementationAuthorityConfig::resolve(
             local_operator,
@@ -814,7 +814,7 @@ impl Implementer {
         self.admit_with_supersession(
             work,
             mapping,
-            kiln_core::implementation::SupersessionRule::AbortActive,
+            kiln_impl_core::SupersessionRule::AbortActive,
             now_ms,
         )
     }
@@ -826,7 +826,7 @@ impl Implementer {
         &mut self,
         work: &ImplementationWork,
         mapping: Option<&SourceMapping>,
-        rule: kiln_core::implementation::SupersessionRule,
+        rule: kiln_impl_core::SupersessionRule,
         now_ms: u64,
     ) -> Result<AdmissionDecision, String> {
         let enrollment = self.enrollment.clone();
@@ -850,7 +850,7 @@ impl Implementer {
                 .map_err(diagnostic)?
                 .map(|attempt_id| {
                     let is_unknown = attempts.get(&attempt_id).is_some_and(|attempt| {
-                        attempt.failure == Some(kiln_core::implementation::FailureClass::Unknown)
+                        attempt.failure == Some(kiln_impl_core::FailureClass::Unknown)
                     });
                     (attempt_id, is_unknown)
                 })
@@ -865,7 +865,7 @@ impl Implementer {
         }
         transaction.commit().map_err(text)?;
         if let Some((attempt_id, is_unknown)) = superseded
-            && (rule == kiln_core::implementation::SupersessionRule::AbortActive || is_unknown)
+            && (rule == kiln_impl_core::SupersessionRule::AbortActive || is_unknown)
         {
             grant_issuance::fence_or_revoke_for_attempt(
                 &self.database,
@@ -962,7 +962,7 @@ impl Implementer {
                         .supersede(
                             &key,
                             work.revision,
-                            kiln_core::implementation::SupersessionRule::AbortActive,
+                            kiln_impl_core::SupersessionRule::AbortActive,
                             now_ms,
                         )
                         .map_err(diagnostic)?
@@ -970,7 +970,7 @@ impl Implementer {
                         attempts_mutated = true;
                         let is_unknown = attempts.get(&attempt_id).is_some_and(|attempt| {
                             attempt.failure
-                                == Some(kiln_core::implementation::FailureClass::Unknown)
+                                == Some(kiln_impl_core::FailureClass::Unknown)
                         });
                         superseded_attempts.push((attempt_id, is_unknown));
                     }
@@ -1352,14 +1352,14 @@ impl Implementer {
     ) -> Result<ImplementationAttempt, String> {
         self.with_attempt_ledger_read(|attempts| {
             if !attempts.is_current(identity, fence, now_ms) {
-                return Err(kiln_core::types::Diagnostic::new(
+                return Err(kiln_types::Diagnostic::new(
                     "implementation_fence_stale",
                     "attempt.fence",
                     "attempt does not own the current unexpired claim",
                 ));
             }
             attempts.get(identity).cloned().ok_or_else(|| {
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "implementation_attempt_missing",
                     "attempt.identity",
                     "attempt is not retained",
@@ -1379,7 +1379,7 @@ impl Implementer {
         now_ms: u64,
     ) -> Result<ImplementationWork, String> {
         self.with_ledgers_read(|work, attempts| {
-            let refusal = || kiln_core::types::Diagnostic::new(
+            let refusal = || kiln_types::Diagnostic::new(
                 "implementation_frozen_work_stale", "attempt.work",
                 "frozen work requires a current active claim and explicit finish-active lineage",
             );
@@ -1409,7 +1409,7 @@ impl Implementer {
         &mut self,
         identity: &ContentId,
         fence: u64,
-        termination: &kiln_core::types::ExternalRef,
+        termination: &kiln_types::ExternalRef,
     ) -> Result<(), String> {
         self.with_attempt_ledger(|attempts| {
             attempts.reconcile_unknown(identity, fence, termination)
@@ -1421,7 +1421,7 @@ impl Implementer {
     /// exact current work version. Readiness never grants provider resources.
     pub fn attach_work_needs(
         &mut self,
-        attachment: &kiln_core::inventory::WorkNeedsAttachment,
+        attachment: &kiln_ci_core::inventory::WorkNeedsAttachment,
     ) -> Result<ContentId, String> {
         let transaction = self
             .connection
@@ -1429,7 +1429,7 @@ impl Implementer {
             .map_err(text)?;
         let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (admission, _) =
-            load::<kiln_core::fair_admission::AdmissionLedger>(&transaction, "fair-admission-v1")?;
+            load::<kiln_ci_core::fair_admission::AdmissionLedger>(&transaction, "fair-admission-v1")?;
         let policy = admission
             .policy
             .as_ref()
@@ -1458,7 +1458,7 @@ impl Implementer {
             policy.as_str()
         );
         let (existing, version) =
-            load::<Option<kiln_core::inventory::WorkNeedsAttachment>>(&transaction, &key)?;
+            load::<Option<kiln_ci_core::inventory::WorkNeedsAttachment>>(&transaction, &key)?;
         if existing
             .as_ref()
             .is_some_and(|existing| existing != attachment)
@@ -1478,14 +1478,14 @@ impl Implementer {
         &mut self,
         work_identity: &ContentId,
         policy_identity: &ContentId,
-    ) -> Result<Option<kiln_core::inventory::WorkNeedsAttachment>, String> {
+    ) -> Result<Option<kiln_ci_core::inventory::WorkNeedsAttachment>, String> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(text)?;
         let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (admission, _) =
-            load::<kiln_core::fair_admission::AdmissionLedger>(&transaction, "fair-admission-v1")?;
+            load::<kiln_ci_core::fair_admission::AdmissionLedger>(&transaction, "fair-admission-v1")?;
         let policy = admission
             .policy
             .as_ref()
@@ -1501,7 +1501,7 @@ impl Implementer {
             .ok_or("work identity is not current")?;
         let key = format!("needs:{}:{}", work_identity.as_str(), policy.as_str());
         let (attachment, _) =
-            load::<Option<kiln_core::inventory::WorkNeedsAttachment>>(&transaction, &key)?;
+            load::<Option<kiln_ci_core::inventory::WorkNeedsAttachment>>(&transaction, &key)?;
         if let Some(attachment) = &attachment {
             attachment
                 .validate_for(work_identity, current.revision, policy_identity)
@@ -1521,8 +1521,8 @@ impl Implementer {
         fence: u64,
         now_ms: u64,
         plan: &ContentId,
-        launch: Option<&kiln_core::implementation::TransportLaunch>,
-    ) -> Result<kiln_core::implementation::TransportStart, String> {
+        launch: Option<&kiln_impl_core::TransportLaunch>,
+    ) -> Result<kiln_impl_core::TransportStart, String> {
         self.begin_dispatch_transport_sending(identity, fence, now_ms, plan, launch, None)
     }
 
@@ -1535,9 +1535,9 @@ impl Implementer {
         fence: u64,
         now_ms: u64,
         plan: &ContentId,
-        launch: Option<&kiln_core::implementation::TransportLaunch>,
-        request: Option<&kiln_core::implementation::FrozenRequest>,
-    ) -> Result<kiln_core::implementation::TransportStart, String> {
+        launch: Option<&kiln_impl_core::TransportLaunch>,
+        request: Option<&kiln_impl_core::FrozenRequest>,
+    ) -> Result<kiln_impl_core::TransportStart, String> {
         self.with_launches(|attempts, launches, requests| {
             let previously_started =
                 attempts.begin_dispatch_transport(identity, fence, now_ms, plan)?;
@@ -1552,9 +1552,9 @@ impl Implementer {
     pub fn dispatch_launch(
         &mut self,
         identity: &ContentId,
-    ) -> Result<Option<kiln_core::implementation::TransportLaunch>, String> {
+    ) -> Result<Option<kiln_impl_core::TransportLaunch>, String> {
         let transaction = self.connection.transaction().map_err(text)?;
-        let (launches, _) = load::<kiln_core::implementation::TransportLaunches>(
+        let (launches, _) = load::<kiln_impl_core::TransportLaunches>(
             &transaction,
             TRANSPORT_LAUNCH_KIND,
         )?;
@@ -1568,14 +1568,14 @@ impl Implementer {
     pub fn dispatch_request(
         &mut self,
         identity: &ContentId,
-    ) -> Result<Option<kiln_core::implementation::FrozenRequest>, String> {
+    ) -> Result<Option<kiln_impl_core::FrozenRequest>, String> {
         let transaction = self.connection.transaction().map_err(text)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
-        let (launches, _) = load::<kiln_core::implementation::TransportLaunches>(
+        let (launches, _) = load::<kiln_impl_core::TransportLaunches>(
             &transaction,
             TRANSPORT_LAUNCH_KIND,
         )?;
-        let (requests, _) = load::<kiln_core::implementation::TransportRequests>(
+        let (requests, _) = load::<kiln_impl_core::TransportRequests>(
             &transaction,
             TRANSPORT_REQUEST_KIND,
         )?;
@@ -1597,11 +1597,11 @@ impl Implementer {
     ) -> Result<Option<DispatchRecord>, String> {
         let transaction = self.connection.transaction().map_err(text)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
-        let (launches, _) = load::<kiln_core::implementation::TransportLaunches>(
+        let (launches, _) = load::<kiln_impl_core::TransportLaunches>(
             &transaction,
             TRANSPORT_LAUNCH_KIND,
         )?;
-        let (requests, _) = load::<kiln_core::implementation::TransportRequests>(
+        let (requests, _) = load::<kiln_impl_core::TransportRequests>(
             &transaction,
             TRANSPORT_REQUEST_KIND,
         )?;
@@ -1703,7 +1703,7 @@ impl Implementer {
                 // r[impl kiln.admission.host_owner]
                 // A host-owner policy counts only claims made through admission.
                 if governed {
-                    return Err(kiln_core::types::Diagnostic::new(
+                    return Err(kiln_types::Diagnostic::new(
                         "host_owner_admission_required",
                         "attempt.claim",
                         "a host-owner admission policy governs this store; claim through admission",
@@ -1759,7 +1759,7 @@ impl Implementer {
     /// Returns the ledger diagnostic when the store cannot be read.
     pub fn swarm_snapshots(
         &mut self,
-    ) -> Result<Vec<kiln_core::implementation::swarm::AttemptSnapshot>, String> {
+    ) -> Result<Vec<kiln_impl_core::swarm::AttemptSnapshot>, String> {
         self.with_ledgers_read(|ledger, attempts| {
             let mut snapshots = Vec::new();
             for attempt in attempts.attempts() {
@@ -1781,7 +1781,7 @@ impl Implementer {
                     .unwrap_or_default();
                 let lease_ms = attempt.lease_until_ms.saturating_sub(attempt.claimed_at_ms);
                 let lease_minutes = u32::try_from((lease_ms / 60_000).max(1)).unwrap_or(u32::MAX);
-                snapshots.push(kiln_core::implementation::swarm::AttemptSnapshot {
+                snapshots.push(kiln_impl_core::swarm::AttemptSnapshot {
                     identity: attempt.identity.as_str().to_owned(),
                     fence: attempt.fence,
                     terminal: !attempt.phase.is_active(),
@@ -1831,7 +1831,7 @@ impl Implementer {
         fence: u64,
         now_ms: u64,
         plan: &ContentId,
-        provider_profile: &kiln_core::types::ProviderProfileId,
+        provider_profile: &kiln_types::ProviderProfileId,
     ) -> Result<DispatchReservation, String> {
         self.with_dispatch_ledgers(now_ms, true, |work, attempts, gate| {
             let reservation = attempts
@@ -1953,7 +1953,7 @@ impl Implementer {
         identity: &ContentId,
         fence: u64,
         now_ms: u64,
-        workflow: &kiln_core::types::ExternalRef,
+        workflow: &kiln_types::ExternalRef,
     ) -> Result<(), String> {
         self.with_dispatch_ledgers(now_ms, true, |work, attempts, gate| {
             attempts
@@ -1986,7 +1986,7 @@ impl Implementer {
         identity: &ContentId,
         fence: u64,
         now_ms: u64,
-        observed: &kiln_core::types::ExternalRef,
+        observed: &kiln_types::ExternalRef,
     ) -> Result<(), String> {
         // r[impl kiln.implementation.authority.reconcile]
         // Adopting an observed run settles the original dispatch effect: a
@@ -2043,7 +2043,7 @@ impl Implementer {
         fence: u64,
         now_ms: u64,
         usage: AttemptUsage,
-        traces: Vec<kiln_core::types::ExternalRef>,
+        traces: Vec<kiln_types::ExternalRef>,
     ) -> Result<AttemptMetrics, String> {
         self.with_attempt_ledger_read(|attempts| {
             attempts.observe_metrics(identity, fence, now_ms, usage, traces)
@@ -2056,7 +2056,7 @@ impl Implementer {
         fence: u64,
         now_ms: u64,
         usage: AttemptUsage,
-        traces: Vec<kiln_core::types::ExternalRef>,
+        traces: Vec<kiln_types::ExternalRef>,
     ) -> Result<AttemptMetrics, String> {
         self.with_attempt_ledger(|attempts| {
             attempts.record_metrics(identity, fence, now_ms, usage, traces)
@@ -2072,10 +2072,10 @@ impl Implementer {
         &mut self,
         from_ms: u64,
         to_ms: u64,
-    ) -> Result<kiln_core::implementation::AttemptReport, String> {
+    ) -> Result<kiln_impl_core::AttemptReport, String> {
         let transaction = self.connection.transaction().map_err(text)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
-        let report = kiln_core::implementation::AttemptReport::observe(&attempts, from_ms, to_ms)
+        let report = kiln_impl_core::AttemptReport::observe(&attempts, from_ms, to_ms)
             .map_err(diagnostic)?;
         transaction.commit().map_err(text)?;
         Ok(report)
@@ -2115,7 +2115,7 @@ impl Implementer {
     ) -> Result<ContentId, String> {
         let facts = self.authority_facts(identity, fence)?;
         let handoff_identity =
-            kiln_core::implementation::admit_candidate_handoff(work, &facts.attempt, handoff)
+            kiln_impl_core::admit_candidate_handoff(work, &facts.attempt, handoff)
                 .map_err(diagnostic)?;
         let request = facts.request(
             ProtectedOperation::CandidateSubmit,
@@ -2171,7 +2171,7 @@ impl Implementer {
             return Err("single-PR publication conflicts with retained stack publication".into());
         }
         let result = attempts
-            .prepare_publication(kiln_core::implementation::PreparePublicationInput {
+            .prepare_publication(kiln_impl_core::PreparePublicationInput {
                 work,
                 identity,
                 fence,
@@ -2285,7 +2285,7 @@ impl Implementer {
         identity: &ContentId,
         fence: u64,
         now_ms: u64,
-        remote_head: &kiln_core::types::ExternalRef,
+        remote_head: &kiln_types::ExternalRef,
     ) -> Result<(), String> {
         let facts = self.authority_facts(identity, fence)?;
         let candidate = facts
@@ -2317,8 +2317,8 @@ impl Implementer {
         identity: &ContentId,
         fence: u64,
         now_ms: u64,
-        pull_request: &kiln_core::types::ExternalRef,
-        head: &kiln_core::types::ExternalRef,
+        pull_request: &kiln_types::ExternalRef,
+        head: &kiln_types::ExternalRef,
     ) -> Result<(), String> {
         let facts = self.authority_facts(identity, fence)?;
         let candidate = facts
@@ -2355,7 +2355,7 @@ impl Implementer {
         verification: &CandidateVerification,
     ) -> Result<ContentId, String> {
         let facts = self.authority_facts(identity, fence)?;
-        let verification_identity = kiln_core::implementation::admit_candidate_verification(
+        let verification_identity = kiln_impl_core::admit_candidate_verification(
             work,
             &facts.attempt,
             handoff,
@@ -2372,7 +2372,7 @@ impl Implementer {
         let currentness = self.attempt_currentness(identity, fence, now_ms);
         self.authorize_and_revalidate(&request, currentness, now_ms)?;
         let result = self.with_attempt_ledger(|attempts| {
-            attempts.record_verification(kiln_core::implementation::RecordVerificationInput {
+            attempts.record_verification(kiln_impl_core::RecordVerificationInput {
                 work,
                 identity,
                 fence,
@@ -2408,7 +2408,7 @@ impl Implementer {
         identity: &ContentId,
         fence: u64,
         now_ms: u64,
-        candidate: &kiln_core::types::ExternalRef,
+        candidate: &kiln_types::ExternalRef,
     ) -> Result<(), String> {
         self.with_attempt_ledger(|attempts| {
             attempts.produce_candidate(identity, fence, now_ms, candidate)
@@ -2429,7 +2429,7 @@ impl Implementer {
         identity: &ContentId,
         fence: u64,
         now_ms: u64,
-        class: kiln_core::implementation::FailureClass,
+        class: kiln_impl_core::FailureClass,
         cause: &str,
     ) -> Result<(), String> {
         let result = self
@@ -2438,7 +2438,7 @@ impl Implementer {
             grant_issuance::fence_or_revoke_for_attempt(
                 &self.database,
                 identity,
-                class == kiln_core::implementation::FailureClass::Unknown,
+                class == kiln_impl_core::FailureClass::Unknown,
                 now_ms,
             )?;
             self.mirror_reconcile(now_ms);
@@ -2490,20 +2490,20 @@ impl Implementer {
         &mut self,
         canonical_key: &ContentId,
         new_revision: u64,
-        rule: kiln_core::implementation::SupersessionRule,
+        rule: kiln_impl_core::SupersessionRule,
         now_ms: u64,
     ) -> Result<Option<ContentId>, String> {
         let (superseded, is_unknown) = self.with_attempt_ledger(|attempts| {
             let superseded = attempts.supersede(canonical_key, new_revision, rule, now_ms)?;
             let is_unknown = superseded.as_ref().is_some_and(|attempt_id| {
                 attempts.get(attempt_id).is_some_and(|a| {
-                    a.failure == Some(kiln_core::implementation::FailureClass::Unknown)
+                    a.failure == Some(kiln_impl_core::FailureClass::Unknown)
                 })
             });
             Ok((superseded, is_unknown))
         })?;
         if let Some(attempt_id) = superseded.as_ref()
-            && (rule == kiln_core::implementation::SupersessionRule::AbortActive || is_unknown)
+            && (rule == kiln_impl_core::SupersessionRule::AbortActive || is_unknown)
         {
             grant_issuance::fence_or_revoke_for_attempt(
                 &self.database,
@@ -2525,7 +2525,7 @@ impl Implementer {
                 .iter()
                 .map(|id| {
                     let is_unknown = attempts.get(id).is_some_and(|attempt| {
-                        attempt.failure == Some(kiln_core::implementation::FailureClass::Unknown)
+                        attempt.failure == Some(kiln_impl_core::FailureClass::Unknown)
                     });
                     (id.clone(), is_unknown)
                 })
@@ -2637,7 +2637,7 @@ impl Implementer {
         Ok(records)
     }
 
-    /// Revoke a persisted API token record via `kiln_core::fleet::tokens::revoke_api_token`.
+    /// Revoke a persisted API token record via `kiln_fleet_core::tokens::revoke_api_token`.
     pub fn revoke_api_token_record(
         &mut self,
         token_id: &str,
@@ -2905,7 +2905,7 @@ impl Implementer {
 
     pub(crate) fn with_attempt_ledger<T>(
         &mut self,
-        apply: impl FnOnce(&mut AttemptLedger) -> Result<T, kiln_core::types::Diagnostic>,
+        apply: impl FnOnce(&mut AttemptLedger) -> Result<T, kiln_types::Diagnostic>,
     ) -> Result<T, String> {
         let transaction = self
             .connection
@@ -2921,7 +2921,7 @@ impl Implementer {
 
     fn with_attempt_ledger_read<T>(
         &mut self,
-        apply: impl FnOnce(&AttemptLedger) -> Result<T, kiln_core::types::Diagnostic>,
+        apply: impl FnOnce(&AttemptLedger) -> Result<T, kiln_types::Diagnostic>,
     ) -> Result<T, String> {
         let transaction = self
             .connection
@@ -2936,7 +2936,7 @@ impl Implementer {
 
     fn with_work_ledger<T>(
         &mut self,
-        apply: impl FnOnce(&mut WorkLedger) -> Result<T, kiln_core::types::Diagnostic>,
+        apply: impl FnOnce(&mut WorkLedger) -> Result<T, kiln_types::Diagnostic>,
     ) -> Result<T, String> {
         let transaction = self
             .connection
@@ -2952,7 +2952,7 @@ impl Implementer {
 
     fn with_work_ledger_read<T>(
         &mut self,
-        apply: impl FnOnce(&WorkLedger) -> Result<T, kiln_core::types::Diagnostic>,
+        apply: impl FnOnce(&WorkLedger) -> Result<T, kiln_types::Diagnostic>,
     ) -> Result<T, String> {
         let transaction = self
             .connection
@@ -2966,7 +2966,7 @@ impl Implementer {
 
     fn with_ledgers_read<T>(
         &mut self,
-        apply: impl FnOnce(&WorkLedger, &AttemptLedger) -> Result<T, kiln_core::types::Diagnostic>,
+        apply: impl FnOnce(&WorkLedger, &AttemptLedger) -> Result<T, kiln_types::Diagnostic>,
     ) -> Result<T, String> {
         let transaction = self
             .connection
@@ -2992,7 +2992,7 @@ impl Implementer {
             bool,
             &mut Option<Box<dyn ProtectedAuthority>>,
             &AuthoritySelection,
-        ) -> Result<(T, bool), kiln_core::types::Diagnostic>,
+        ) -> Result<(T, bool), kiln_types::Diagnostic>,
     ) -> Result<T, String> {
         let transaction = self
             .connection
@@ -3000,11 +3000,11 @@ impl Implementer {
             .map_err(text)?;
         let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (mut attempts, attempt_version) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
-        let (admission, _) = load::<kiln_core::fair_admission::AdmissionLedger>(
+        let (admission, _) = load::<kiln_ci_core::fair_admission::AdmissionLedger>(
             &transaction,
             admission::ADMISSION_KIND,
         )?;
-        let governed = kiln_core::fair_admission::host_owner_governed(&admission)
+        let governed = kiln_impl_core::host_owner::host_owner_governed(&admission)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
         let (result, attempts_mutated) = apply(
             &work,
@@ -3049,7 +3049,7 @@ impl Implementer {
             .map_err(text)?;
         let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (mut attempts, attempt_version) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
-        let (launches, _) = load::<kiln_core::implementation::TransportLaunches>(
+        let (launches, _) = load::<kiln_impl_core::TransportLaunches>(
             &transaction,
             TRANSPORT_LAUNCH_KIND,
         )?;
@@ -3076,20 +3076,20 @@ impl Implementer {
         &mut self,
         apply: impl FnOnce(
             &mut AttemptLedger,
-            &mut kiln_core::implementation::TransportLaunches,
-            &mut kiln_core::implementation::TransportRequests,
-        ) -> Result<T, kiln_core::types::Diagnostic>,
+            &mut kiln_impl_core::TransportLaunches,
+            &mut kiln_impl_core::TransportRequests,
+        ) -> Result<T, kiln_types::Diagnostic>,
     ) -> Result<T, String> {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(text)?;
         let (mut attempts, attempt_version) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
-        let (mut launches, launch_version) = load::<kiln_core::implementation::TransportLaunches>(
+        let (mut launches, launch_version) = load::<kiln_impl_core::TransportLaunches>(
             &transaction,
             TRANSPORT_LAUNCH_KIND,
         )?;
-        let (mut requests, request_version) = load::<kiln_core::implementation::TransportRequests>(
+        let (mut requests, request_version) = load::<kiln_impl_core::TransportRequests>(
             &transaction,
             TRANSPORT_REQUEST_KIND,
         )?;
@@ -3182,7 +3182,7 @@ fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn diagnostic(error: kiln_core::types::Diagnostic) -> String {
+fn diagnostic(error: kiln_types::Diagnostic) -> String {
     format!("{}: {}", error.code, error.message)
 }
 
@@ -3623,7 +3623,7 @@ mod normalized_table_tests {
     use std::collections::BTreeSet;
     use std::io::Read as _;
 
-    use kiln_core::fleet::tokens::{
+    use kiln_fleet_core::tokens::{
         ApiTokenMintSpec, AuthorAssociation, CreatePrApprovalInput, DecidePrApprovalInput,
         PrApprovalStatus, TokenRole, create_pr_approval, decide_pr_approval, mint_api_token_record,
     };

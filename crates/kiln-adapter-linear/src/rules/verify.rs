@@ -54,21 +54,21 @@ fn validate_team_and_base(policy: &super::LinearIntakePolicy) -> kiln_provider_a
 fn validate_core_bounds(policy: &super::LinearIntakePolicy) -> kiln_provider_api::PortResult<()> {
     if !bounded_identifier(
         &policy.repository,
-        kiln_core::implementation::MAX_REPOSITORY_BYTES,
+        kiln_impl_core::MAX_REPOSITORY_BYTES,
     ) || !bounded_identifier(&policy.project, 100)
-        || !bounded_identifier(&policy.actor, kiln_core::implementation::MAX_ACTOR_BYTES)
+        || !bounded_identifier(&policy.actor, kiln_impl_core::MAX_ACTOR_BYTES)
         || policy.requested_outcome.trim().is_empty()
-        || policy.requested_outcome.len() > kiln_core::implementation::MAX_OUTCOME_BYTES
+        || policy.requested_outcome.len() > kiln_impl_core::MAX_OUTCOME_BYTES
         || policy.requested_outcome.contains('\0')
         || policy.acceptance.is_empty()
-        || policy.acceptance.len() > kiln_core::implementation::MAX_ACCEPTANCE
-        || policy.dependencies.len() > kiln_core::implementation::MAX_DEPENDENCIES
-        || policy.permitted_paths.len() > kiln_core::implementation::MAX_PATHS
-        || policy.permitted_effects.len() > kiln_core::implementation::MAX_EFFECTS
+        || policy.acceptance.len() > kiln_impl_core::MAX_ACCEPTANCE
+        || policy.dependencies.len() > kiln_impl_core::MAX_DEPENDENCIES
+        || policy.permitted_paths.len() > kiln_impl_core::MAX_PATHS
+        || policy.permitted_effects.len() > kiln_impl_core::MAX_EFFECTS
         || policy.budget.attempts == 0
-        || policy.budget.attempts > kiln_core::implementation::MAX_ATTEMPTS_BOUND
+        || policy.budget.attempts > kiln_impl_core::MAX_ATTEMPTS_BOUND
         || policy.budget.minutes_per_attempt == 0
-        || policy.budget.minutes_per_attempt > kiln_core::implementation::MAX_MINUTES_PER_ATTEMPT
+        || policy.budget.minutes_per_attempt > kiln_impl_core::MAX_MINUTES_PER_ATTEMPT
     {
         return Err(crate::domain(
             "linear_policy_bounds",
@@ -130,7 +130,7 @@ fn validate_obligations_and_scopes(
     for obligation in &policy.acceptance {
         if !bounded_identifier(&obligation.id, 128)
             || obligation.statement.trim().is_empty()
-            || obligation.statement.len() > kiln_core::implementation::MAX_OBLIGATION_BYTES
+            || obligation.statement.len() > kiln_impl_core::MAX_OBLIGATION_BYTES
             || obligation.statement.contains('\0')
             || !obligation_ids.insert(obligation.id.as_str())
         {
@@ -163,10 +163,10 @@ fn validate_obligations_and_scopes(
 }
 
 /// Preflight a Linear intake policy and enrollment using one synthetic probe issue
-/// against an empty in-memory [`kiln_core::implementation::WorkLedger`], without network or SQLite access.
+/// against an empty in-memory [`kiln_impl_core::WorkLedger`], without network or SQLite access.
 pub fn check_linear_policy(
     policy: &super::LinearIntakePolicy,
-    enrollment: &kiln_core::implementation::Enrollment,
+    enrollment: &kiln_impl_core::Enrollment,
 ) -> kiln_provider_api::PortResult<super::LinearPolicyCheck> {
     policy.validate()?;
     let probe_team_key = policy.team_key.as_deref().unwrap_or("ENG").to_owned();
@@ -236,7 +236,7 @@ pub(crate) fn valid_filter_value(value: &str) -> bool {
 
 fn valid_relative_path(path: &str) -> bool {
     !path.is_empty()
-        && path.len() <= kiln_core::implementation::MAX_PATH_BYTES
+        && path.len() <= kiln_impl_core::MAX_PATH_BYTES
         && !path.starts_with('/')
         && !path.contains('\\')
         && !path.chars().any(char::is_control)

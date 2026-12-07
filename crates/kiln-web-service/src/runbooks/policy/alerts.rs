@@ -200,7 +200,7 @@ fn verify_service_write_scopes(
         return Ok(());
     };
     for scope_path in &fanout.write_scopes {
-        kiln_core::fleet::parse_scope(&target.repository, scope_path).map_err(|_| {
+        kiln_fleet_core::parse_scope(&target.repository, scope_path).map_err(|_| {
             format!(
                 "runbook {} write_scope {scope_path} invalid for {}",
                 runbook.id, target.repository

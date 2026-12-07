@@ -1,4 +1,4 @@
-use kiln_core::parity_cutover::{
+use kiln_ci_core::parity_cutover::{
     ActiveWriterAuthority, AggregateGateDecision, AttrOutcomeKind, AttributeObservation,
     CiRunObservation, CutoverConfig, CutoverEvent, CutoverPhase, DEFAULT_CUTOVER_CONTEXT,
     DEFAULT_LEGACY_CONTEXT, DEFAULT_SHADOW_CONTEXT, DependencyOutcome, ExplainedDivergence,
@@ -11,7 +11,7 @@ use kiln_core::parity_cutover::{
     ShadowParityQualification, ShadowSideEffectAttempt, ShadowSideEffectKind,
     SingleWriterCutoverMachine,
 };
-use kiln_core::types::{BLAKE3_HEX_BYTES, CoreResult};
+use kiln_types::{BLAKE3_HEX_BYTES, CoreResult};
 
 fn digest(ch: char) -> String {
     std::iter::repeat_n(ch, BLAKE3_HEX_BYTES).collect()

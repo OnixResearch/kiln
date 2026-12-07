@@ -3,7 +3,7 @@
 //! engine access; the queue shell supplies observations and applies decisions.
 // r[impl kiln.review.queue.speculative.chain]
 // r[impl kiln.review.queue.speculative.window]
-use kiln_core::gating::{GateMode, WindowPolicy, admitted_candidate_indices, update_window};
+use kiln_ci_core::gating::{GateMode, WindowPolicy, admitted_candidate_indices, update_window};
 use serde::{Deserialize, Serialize};
 
 use super::{Failure, hash};

@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_microvm::retained::{Placement, SessionIdentity};
 use serde::{Deserialize, Serialize};
 

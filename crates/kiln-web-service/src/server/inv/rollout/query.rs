@@ -22,14 +22,14 @@ pub(crate) fn admit_campaign_request(
     let value = query
         .strip_prefix("campaign=")
         .filter(|value| {
-            value.len() <= kiln_core::implementation::campaign::MAX_ID_BYTES * 3
+            value.len() <= kiln_impl_core::campaign::MAX_ID_BYTES * 3
                 && !value.contains('&')
         })
         .ok_or((400, "campaign_projection_query_invalid"))?;
     let identity = crate::engine::api::decoded(value)
         .map_err(|_| (400, "campaign_projection_query_invalid"))?;
     if identity.trim().is_empty()
-        || identity.len() > kiln_core::implementation::campaign::MAX_ID_BYTES
+        || identity.len() > kiln_impl_core::campaign::MAX_ID_BYTES
         || identity.chars().any(char::is_control)
     {
         return Err((400, "campaign_projection_query_invalid"));
@@ -69,7 +69,7 @@ pub(crate) struct CampaignIndex {
 }
 
 fn campaign_status(
-    state: &kiln_core::implementation::campaign::CampaignState,
+    state: &kiln_impl_core::campaign::CampaignState,
     is_complete: bool,
 ) -> &'static str {
     if state.cancelled {
@@ -85,34 +85,34 @@ fn campaign_status(
         !effect.progress_applied
             && matches!(
                 effect.state,
-                kiln_core::implementation::campaign::EffectState::IntentPersisted
-                    | kiln_core::implementation::campaign::EffectState::Unknown
+                kiln_impl_core::campaign::EffectState::IntentPersisted
+                    | kiln_impl_core::campaign::EffectState::Unknown
             )
     });
     if has_pending_effect {
         return "reconciling";
     }
     match state.evaluate().decision.operation {
-        kiln_core::implementation::campaign::CampaignOperation::Blocked => "blocked",
-        kiln_core::implementation::campaign::CampaignOperation::Wait => "waiting",
-        kiln_core::implementation::campaign::CampaignOperation::Reconcile
-        | kiln_core::implementation::campaign::CampaignOperation::AuthorArtifact
-        | kiln_core::implementation::campaign::CampaignOperation::RepairArtifact
-        | kiln_core::implementation::campaign::CampaignOperation::Code
-        | kiln_core::implementation::campaign::CampaignOperation::RepairCode
-        | kiln_core::implementation::campaign::CampaignOperation::RetryInfrastructure
-        | kiln_core::implementation::campaign::CampaignOperation::Verify
-        | kiln_core::implementation::campaign::CampaignOperation::Publish
-        | kiln_core::implementation::campaign::CampaignOperation::Integrate
-        | kiln_core::implementation::campaign::CampaignOperation::Lifecycle
-        | kiln_core::implementation::campaign::CampaignOperation::RequestDecision
-        | kiln_core::implementation::campaign::CampaignOperation::Replan
-        | kiln_core::implementation::campaign::CampaignOperation::Complete => "active",
+        kiln_impl_core::campaign::CampaignOperation::Blocked => "blocked",
+        kiln_impl_core::campaign::CampaignOperation::Wait => "waiting",
+        kiln_impl_core::campaign::CampaignOperation::Reconcile
+        | kiln_impl_core::campaign::CampaignOperation::AuthorArtifact
+        | kiln_impl_core::campaign::CampaignOperation::RepairArtifact
+        | kiln_impl_core::campaign::CampaignOperation::Code
+        | kiln_impl_core::campaign::CampaignOperation::RepairCode
+        | kiln_impl_core::campaign::CampaignOperation::RetryInfrastructure
+        | kiln_impl_core::campaign::CampaignOperation::Verify
+        | kiln_impl_core::campaign::CampaignOperation::Publish
+        | kiln_impl_core::campaign::CampaignOperation::Integrate
+        | kiln_impl_core::campaign::CampaignOperation::Lifecycle
+        | kiln_impl_core::campaign::CampaignOperation::RequestDecision
+        | kiln_impl_core::campaign::CampaignOperation::Replan
+        | kiln_impl_core::campaign::CampaignOperation::Complete => "active",
     }
 }
 
 pub(super) fn summarize_campaign(
-    state: &kiln_core::implementation::campaign::CampaignState,
+    state: &kiln_impl_core::campaign::CampaignState,
     store_version: u64,
     last_batch_ms: Option<u64>,
 ) -> CampaignSummary {
@@ -121,14 +121,14 @@ pub(super) fn summarize_campaign(
         .decisions
         .values()
         .filter(|decision| {
-            decision.state == kiln_core::implementation::campaign::DecisionRequestState::Outstanding
+            decision.state == kiln_impl_core::campaign::DecisionRequestState::Outstanding
         })
         .count();
     let unissued_decisions = state
         .decisions
         .values()
         .filter(|decision| {
-            decision.state == kiln_core::implementation::campaign::DecisionRequestState::Unissued
+            decision.state == kiln_impl_core::campaign::DecisionRequestState::Unissued
         })
         .count();
     let pending_effects = state

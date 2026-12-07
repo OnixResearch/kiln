@@ -312,8 +312,8 @@ impl HydratedFleetState {
         })
     }
 
-    pub(crate) fn apply_watch_event(&mut self, event: &kiln_core::fleet::watch::WatchEvent) -> bool {
-        use kiln_core::fleet::watch::{WatchEventKind, WatchResourceKind};
+    pub(crate) fn apply_watch_event(&mut self, event: &kiln_fleet_core::watch::WatchEvent) -> bool {
+        use kiln_fleet_core::watch::{WatchEventKind, WatchResourceKind};
 
         if event.kind == WatchEventKind::Bookmark || event.resource == WatchResourceKind::Bookmark {
             if event.rv > self.head_rv {

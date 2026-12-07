@@ -166,14 +166,14 @@ fn build_s5_files() -> Vec<(String, String)> {
 }
 
 fn make_s5_fixtures(
-    adm: &kiln_core::projection::AdmittedRepository,
+    adm: &kiln_review_core::projection::AdmittedRepository,
 ) -> crate::helpers::TestResult<(
     kiln_adapter_basalt::test_support::SourceFixture,
     kiln_adapter_basalt::test_support::SourceFixture,
 )> {
     let read_ops = vec![
-        kiln_core::projection::authority::SourceViewOperation::Discover,
-        kiln_core::projection::authority::SourceViewOperation::ReadContent,
+        kiln_review_core::projection::authority::SourceViewOperation::Discover,
+        kiln_review_core::projection::authority::SourceViewOperation::ReadContent,
     ];
     let broad = crate::guard::setup::direct_fixture(
         adm.identity(),
@@ -184,7 +184,7 @@ fn make_s5_fixtures(
             ),
             (
                 crate::guard::setup::path_scope("src/discover_only", true)?,
-                vec![kiln_core::projection::authority::SourceViewOperation::Discover],
+                vec![kiln_review_core::projection::authority::SourceViewOperation::Discover],
             ),
         ],
     );
@@ -225,7 +225,7 @@ fn restricted_search_download_and_tree_redaction_close_s5_oracles_and_cursor_rep
         .collect();
     let facts = crate::guard::setup::make_facts(&adm, rev, b"t-s5", &byte_refs)?;
     let cur = crate::guard::setup::make_currentness(facts.exact_revision.clone(), None);
-    let handle_key = kiln_core::projection::disclosure::HandleKey::from_bytes([0x55; 32]);
+    let handle_key = kiln_review_core::projection::disclosure::HandleKey::from_bytes([0x55; 32]);
     let repos = [kiln_web_service::sources::RestrictedSourceRepo {
         policy_id: "kiln",
         admitted: &adm,

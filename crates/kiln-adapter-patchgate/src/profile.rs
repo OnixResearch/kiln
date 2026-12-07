@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use kiln_core::gating::CandidateSet;
-use kiln_core::provider::{CapabilityProfile, Operation, ProviderRole};
-use kiln_core::types::{CONTRACT_VERSION_V1, ContentId};
+use kiln_ci_core::gating::CandidateSet;
+use kiln_ci_core::provider::{CapabilityProfile, Operation, ProviderRole};
+use kiln_types::{CONTRACT_VERSION_V1, ContentId};
 use kiln_provider_api::PortResult;
 use serde::{Deserialize, Serialize};
 

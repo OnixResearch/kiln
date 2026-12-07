@@ -1,20 +1,20 @@
 pub struct WorksBundle {
-    pub work_verified: kiln_core::implementation::ImplementationWork,
-    pub work_verified_id: kiln_core::types::ContentId,
-    pub attempt1_id: kiln_core::types::ContentId,
+    pub work_verified: kiln_impl_core::ImplementationWork,
+    pub work_verified_id: kiln_types::ContentId,
+    pub attempt1_id: kiln_types::ContentId,
     pub fence1: u64,
-    pub cand_ref: kiln_core::types::ExternalRef,
-    pub attempt2_id: kiln_core::types::ContentId,
-    pub work_old_id: kiln_core::types::ContentId,
-    pub work_plan_id: kiln_core::types::ContentId,
-    pub plan_v1_id: kiln_core::types::ContentId,
+    pub cand_ref: kiln_types::ExternalRef,
+    pub attempt2_id: kiln_types::ContentId,
+    pub work_old_id: kiln_types::ContentId,
+    pub work_plan_id: kiln_types::ContentId,
+    pub plan_v1_id: kiln_types::ContentId,
 }
 
 fn build_verified_work(
-    base_ref: &kiln_core::types::ExternalRef,
-) -> Result<kiln_core::implementation::ImplementationWork, Box<dyn std::error::Error>> {
-    Ok(kiln_core::implementation::ImplementationWork {
-        schema: kiln_core::implementation::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
+    base_ref: &kiln_types::ExternalRef,
+) -> Result<kiln_impl_core::ImplementationWork, Box<dyn std::error::Error>> {
+    Ok(kiln_impl_core::ImplementationWork {
+        schema: kiln_impl_core::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
         revision: 1,
         actor: "local:operator".to_owned(),
         repository: "onix/kiln".to_owned(),
@@ -22,13 +22,13 @@ fn build_verified_work(
         base: Some(base_ref.clone()),
         title: "Verified candidate unit".to_owned(),
         requested_outcome: "ship verified change".to_owned(),
-        acceptance: vec![kiln_core::implementation::AcceptanceObligation {
+        acceptance: vec![kiln_impl_core::AcceptanceObligation {
             id: "a1".into(),
             statement: "tests pass".into(),
         }],
         dependencies: Vec::new(),
-        aliases: vec![kiln_core::implementation::SourceRef {
-            kind: kiln_core::implementation::WorkSourceKind::CairnTask,
+        aliases: vec![kiln_impl_core::SourceRef {
+            kind: kiln_impl_core::WorkSourceKind::CairnTask,
             source: super::external_ref("cairn", "task", "chg-p2/t1")?,
             native_id: "chg-p2/t1".into(),
             version: super::content_hash("1")?,
@@ -36,32 +36,32 @@ fn build_verified_work(
         permitted_paths: vec!["crates".into()],
         permitted_effects: std::collections::BTreeSet::new(),
         verification_profile: super::content_hash("9")?,
-        budget: kiln_core::implementation::WorkBudget {
+        budget: kiln_impl_core::WorkBudget {
             attempts: 2,
             minutes_per_attempt: 60,
         },
-        terminal_policy: kiln_core::implementation::TerminalPolicy::VerifiedPullRequest,
+        terminal_policy: kiln_impl_core::TerminalPolicy::VerifiedPullRequest,
         priority: 2,
     })
 }
 
 fn seed_plan_review_work(
     implementer: &mut kiln_implementer::Implementer,
-    work_verified: &kiln_core::implementation::ImplementationWork,
-) -> Result<(kiln_core::types::ContentId, kiln_core::types::ContentId), Box<dyn std::error::Error>>
+    work_verified: &kiln_impl_core::ImplementationWork,
+) -> Result<(kiln_types::ContentId, kiln_types::ContentId), Box<dyn std::error::Error>>
 {
     let _configured =
-        implementer.plan_review(&kiln_core::implementation::PlanReviewCommand::Configure {
-            policy: Some(kiln_core::implementation::PlanReviewPolicy {
-                schema: kiln_core::implementation::PLAN_REVIEW_POLICY_SCHEMA.to_owned(),
+        implementer.plan_review(&kiln_impl_core::PlanReviewCommand::Configure {
+            policy: Some(kiln_impl_core::PlanReviewPolicy {
+                schema: kiln_impl_core::PLAN_REVIEW_POLICY_SCHEMA.to_owned(),
                 repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
                 reviewers: std::collections::BTreeSet::from(["local:operator".to_owned()]),
             }),
         })?;
-    let work_plan = kiln_core::implementation::ImplementationWork {
+    let work_plan = kiln_impl_core::ImplementationWork {
         title: "Plan review unit".to_owned(),
-        aliases: vec![kiln_core::implementation::SourceRef {
-            kind: kiln_core::implementation::WorkSourceKind::CairnTask,
+        aliases: vec![kiln_impl_core::SourceRef {
+            kind: kiln_impl_core::WorkSourceKind::CairnTask,
             source: super::external_ref("cairn", "task", "chg-p2/t4")?,
             native_id: "chg-p2/t4".into(),
             version: super::content_hash("a")?,
@@ -72,18 +72,18 @@ fn seed_plan_review_work(
         .identity()
         .map_err(|error| std::io::Error::other(error.message))?;
     let _admitted = implementer.admit(&work_plan, None)?;
-    let plan_v1 = kiln_core::implementation::ImplementationPlan {
-        schema: kiln_core::implementation::PLAN_SCHEMA.to_owned(),
+    let plan_v1 = kiln_impl_core::ImplementationPlan {
+        schema: kiln_impl_core::PLAN_SCHEMA.to_owned(),
         work_identity: work_plan_id.clone(),
         revision: 1,
         previous: None,
         author: "agent:coder".into(),
         steps: vec![
-            kiln_core::implementation::PlanStep {
+            kiln_impl_core::PlanStep {
                 id: "step-1".into(),
                 text: "Implement core".into(),
             },
-            kiln_core::implementation::PlanStep {
+            kiln_impl_core::PlanStep {
                 id: "step-2".into(),
                 text: "Add negative tests".into(),
             },
@@ -93,19 +93,19 @@ fn seed_plan_review_work(
         .identity()
         .map_err(|error| std::io::Error::other(error.message))?;
     let _proposed = implementer
-        .plan_review(&kiln_core::implementation::PlanReviewCommand::Propose { plan: plan_v1 })?;
+        .plan_review(&kiln_impl_core::PlanReviewCommand::Propose { plan: plan_v1 })?;
     Ok((work_plan_id, plan_v1_id))
 }
 
 fn seed_unverified_and_superseded(
     implementer: &mut kiln_implementer::Implementer,
-    work_verified: &kiln_core::implementation::ImplementationWork,
-) -> Result<(kiln_core::types::ContentId, kiln_core::types::ContentId), Box<dyn std::error::Error>>
+    work_verified: &kiln_impl_core::ImplementationWork,
+) -> Result<(kiln_types::ContentId, kiln_types::ContentId), Box<dyn std::error::Error>>
 {
-    let work_unverified = kiln_core::implementation::ImplementationWork {
+    let work_unverified = kiln_impl_core::ImplementationWork {
         title: "Unrecorded metrics unit".to_owned(),
-        aliases: vec![kiln_core::implementation::SourceRef {
-            kind: kiln_core::implementation::WorkSourceKind::CairnTask,
+        aliases: vec![kiln_impl_core::SourceRef {
+            kind: kiln_impl_core::WorkSourceKind::CairnTask,
             source: super::external_ref("cairn", "task", "chg-p2/t2")?,
             native_id: "chg-p2/t2".into(),
             version: super::content_hash("5")?,
@@ -119,10 +119,10 @@ fn seed_unverified_and_superseded(
         .ok_or("missing claim2")?;
     let attempt2_id = claim2.identity;
 
-    let work_old = kiln_core::implementation::ImplementationWork {
+    let work_old = kiln_impl_core::ImplementationWork {
         title: "Superseded unit".to_owned(),
-        aliases: vec![kiln_core::implementation::SourceRef {
-            kind: kiln_core::implementation::WorkSourceKind::CairnTask,
+        aliases: vec![kiln_impl_core::SourceRef {
+            kind: kiln_impl_core::WorkSourceKind::CairnTask,
             source: super::external_ref("cairn", "task", "chg-p2/t3")?,
             native_id: "chg-p2/t3".into(),
             version: super::content_hash("6")?,
@@ -133,7 +133,7 @@ fn seed_unverified_and_superseded(
         .identity()
         .map_err(|error| std::io::Error::other(error.message))?;
     let _admitted = implementer.admit(&work_old, None)?;
-    let work_new = kiln_core::implementation::ImplementationWork {
+    let work_new = kiln_impl_core::ImplementationWork {
         revision: 2,
         requested_outcome: "updated outcome".to_owned(),
         ..work_old
@@ -141,7 +141,7 @@ fn seed_unverified_and_superseded(
     let _superseded = implementer.admit_with_supersession(
         &work_new,
         None,
-        kiln_core::implementation::SupersessionRule::AbortActive,
+        kiln_impl_core::SupersessionRule::AbortActive,
         2_500,
     )?;
     Ok((attempt2_id, work_old_id))

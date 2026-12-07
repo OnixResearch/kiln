@@ -5,29 +5,29 @@
 //!   to narrow execution targets when repository-relative changed paths stay
 //!   within package boundaries, or escalate to a full rebuild on root
 //!   invalidators, failing closed on cycles or escaping paths.
-//! - [`triage_failed_job`] delegates to [`kiln_core::failure_triage::classify_gate_failure`]
-//!   and exhaustively maps every [`kiln_core::failure_triage::FailureClass`]
-//!   and [`kiln_core::failure_triage::RepairAction`] to a typed
+//! - [`triage_failed_job`] delegates to [`kiln_ci_core::failure_triage::classify_gate_failure`]
+//!   and exhaustively maps every [`kiln_ci_core::failure_triage::FailureClass`]
+//!   and [`kiln_ci_core::failure_triage::RepairAction`] to a typed
 //!   [`JobTriageAction`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use kiln_build_graph::{FullRebuildReason, SliceError, compute_affected_slice};
-use kiln_core::ci_scheduler::{
+use kiln_ci_core::ci_scheduler::{
     AdmittedStepPlan, CapabilityTier, StepEffectKind, StepExecutionTracker, StepNode, StepPlan,
     admit_step_plan,
 };
-use kiln_core::failure_triage::{
+use kiln_ci_core::failure_triage::{
     FailureClass, GateFailureReceipt, MAX_AUTO_RETRIES, MAX_STDERR_EXCERPT_BYTES, RepairAction,
     RepairWorkSpec, RetryHistory, TriageError, classify_gate_failure,
 };
-use kiln_core::mneme_recall::{
+use kiln_ci_core::mneme_recall::{
     EnrichedRepairDispatch, MAX_RECALL_RESULTS, MnemeRecallError, MnemeRepairMemoryEntry,
     build_recall_query, enrich_repair_dispatch, rank_repair_memories,
 };
-use kiln_core::monorepo::{BuildGraph, ChangedFiles, GraphResult, blake3_framed_identity};
-use kiln_core::types::{Alias, CandidateId, ContentId};
+use kiln_ci_core::monorepo::{BuildGraph, ChangedFiles, GraphResult, blake3_framed_identity};
+use kiln_types::{Alias, CandidateId, ContentId};
 
 /// Domain separation tag for job-runner synthetic stack identities when no
 /// explicit speculative stack identity was supplied by the binding.
@@ -277,7 +277,7 @@ pub(crate) struct AdmittedStepSchedule {
     pub(crate) skipped_steps: Vec<String>,
 }
 
-/// Admit the full step DAG via `kiln_core::ci_scheduler::admit_step_plan`
+/// Admit the full step DAG via `kiln_ci_core::ci_scheduler::admit_step_plan`
 /// (enforcing acyclicity, valid dependencies, and capability isolation), then
 /// project the selected steps into an executable [`AdmittedStepSchedule`].
 ///
@@ -723,7 +723,7 @@ pub(crate) fn triage_step_failure_with_mneme(
 mod tests {
     use super::*;
     use kiln_build_graph::PathRejectionReason;
-    use kiln_core::monorepo::{BuildGraph, Package};
+    use kiln_ci_core::monorepo::{BuildGraph, Package};
 
     fn sample_graph() -> BuildGraph {
         BuildGraph {
@@ -1060,7 +1060,7 @@ mod tests {
                 assert_eq!(top.entry.memory_id, "11".repeat(32));
                 assert_eq!(
                     top.match_kind,
-                    kiln_core::mneme_recall::RecallMatchKind::ExactSignature
+                    kiln_ci_core::mneme_recall::RecallMatchKind::ExactSignature
                 );
             }
             other => {

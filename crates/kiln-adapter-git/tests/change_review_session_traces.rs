@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use git2::{Oid, Repository, Signature, Time};
 use kiln_adapter_git::change_review::{LocalGitReviewProfile, LocalGitReviewProvider};
-use kiln_core::change_review::{
+use kiln_review_core::change_review::{
     MAX_SESSION_TRACE_NOTE_BYTES, MAX_SESSION_TRACES, RevisionSessionTraces, SessionTraceStatus,
     SessionTraceUnavailable,
 };
@@ -114,7 +114,7 @@ impl Drop for Fixture {
 }
 fn traces(
     observation: &RevisionSessionTraces,
-) -> &[kiln_core::change_review::SessionTraceIdentity] {
+) -> &[kiln_review_core::change_review::SessionTraceIdentity] {
     let SessionTraceStatus::Attached { traces } = &observation.observation else {
         unreachable!("expected attached pointers: {observation:?}")
     };

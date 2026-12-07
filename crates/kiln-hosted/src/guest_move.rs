@@ -6,13 +6,13 @@
 //! By default, missing Aspen or Lattice prerequisites fail closed before any
 //! durable write or external effect.
 
-use kiln_core::fleet::guest_move::{
+use kiln_fleet_core::guest_move::{
     DestinationAdmission, DestinationPlacementGrant, GuestCompatibilityProfile, GuestMoveEffect,
     GuestMoveOutcome, GuestMovePlan, GuestMoveReconcileObservation, GuestMoveRequest,
     GuestMoveSource, GuestMoveState, GuestMoveStepKind, GuestMoveStepObservation,
     GuestMoveStepStatus, ReconnectConfirmation, plan_guest_move,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -747,7 +747,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::fleet::guest_move::{GuestRunState, GuestSourceKind};
+    use kiln_fleet_core::guest_move::{GuestRunState, GuestSourceKind};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;

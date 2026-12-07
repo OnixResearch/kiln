@@ -21,7 +21,7 @@ use kiln_adapter_herdr::{
     HerdrEnvironment, HerdrFailure, HerdrInventory, HerdrMachine, INVENTORY_SCHEMA, MachineLoad,
     PaneSize, Placement, place,
 };
-use kiln_core::ContentId;
+use kiln_types::ContentId;
 
 const SCRIPT: &str = r#"#!/bin/sh
 state="$HOME"

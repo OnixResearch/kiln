@@ -7,20 +7,20 @@ struct ApprovalRequest {
     source_commit: String,
 }
 
-fn rejection_status(rejection: kiln_core::untrusted::ApprovalRejection) -> u16 {
+fn rejection_status(rejection: kiln_ci_core::untrusted::ApprovalRejection) -> u16 {
     match rejection {
-        kiln_core::untrusted::ApprovalRejection::Unauthorized => 403,
-        kiln_core::untrusted::ApprovalRejection::InvalidActor
-        | kiln_core::untrusted::ApprovalRejection::InvalidCommit => 400,
-        kiln_core::untrusted::ApprovalRejection::RunMismatch
-        | kiln_core::untrusted::ApprovalRejection::StaleCommit
-        | kiln_core::untrusted::ApprovalRejection::Superseded
-        | kiln_core::untrusted::ApprovalRejection::AlreadyApproved => 409,
+        kiln_ci_core::untrusted::ApprovalRejection::Unauthorized => 403,
+        kiln_ci_core::untrusted::ApprovalRejection::InvalidActor
+        | kiln_ci_core::untrusted::ApprovalRejection::InvalidCommit => 400,
+        kiln_ci_core::untrusted::ApprovalRejection::RunMismatch
+        | kiln_ci_core::untrusted::ApprovalRejection::StaleCommit
+        | kiln_ci_core::untrusted::ApprovalRejection::Superseded
+        | kiln_ci_core::untrusted::ApprovalRejection::AlreadyApproved => 409,
     }
 }
 
 enum ApprovalDecision {
-    Approved(kiln_core::untrusted::UntrustedApproval),
+    Approved(kiln_ci_core::untrusted::UntrustedApproval),
     Rejected(crate::engine::ApiResponse),
 }
 
@@ -31,8 +31,8 @@ fn evaluate_approval(
     principal: &crate::access::Principal,
 ) -> Result<ApprovalDecision, String> {
     let run = service.state.runs.get(id).ok_or("run missing")?;
-    let command = kiln_core::untrusted::ApproveUntrustedRun {
-        actor: kiln_core::untrusted::Approver {
+    let command = kiln_ci_core::untrusted::ApproveUntrustedRun {
+        actor: kiln_ci_core::untrusted::Approver {
             id: principal.id.clone(),
             label: principal.label.clone(),
             authority: super::authority(principal),
@@ -40,10 +40,10 @@ fn evaluate_approval(
         run: id.to_owned(),
         source_commit: request.source_commit.clone(),
     };
-    if command.actor.authority != kiln_core::untrusted::APPROVER_AUTHORITY {
+    if command.actor.authority != kiln_ci_core::untrusted::APPROVER_AUTHORITY {
         return Ok(ApprovalDecision::Rejected(crate::engine::api::error(
             403,
-            kiln_core::untrusted::ApprovalRejection::Unauthorized.code(),
+            kiln_ci_core::untrusted::ApprovalRejection::Unauthorized.code(),
         )?));
     }
     let Some(untrusted) = &run.untrusted else {
@@ -52,7 +52,7 @@ fn evaluate_approval(
             "untrusted_gate_missing",
         )?));
     };
-    let approval = match kiln_core::untrusted::decide_approval(
+    let approval = match kiln_ci_core::untrusted::decide_approval(
         id,
         untrusted,
         &command,
@@ -69,7 +69,7 @@ fn evaluate_approval(
     if run.phase != super::AWAITING_APPROVAL {
         return Ok(ApprovalDecision::Rejected(crate::engine::api::error(
             409,
-            kiln_core::untrusted::ApprovalRejection::AlreadyApproved.code(),
+            kiln_ci_core::untrusted::ApprovalRejection::AlreadyApproved.code(),
         )?));
     }
     if !service
@@ -100,11 +100,11 @@ impl crate::engine::Engine {
             return Err("untrusted gate does not bind the run's exact source".into());
         }
         match untrusted.state() {
-            kiln_core::untrusted::UntrustedState::AwaitingApproval => {
+            kiln_ci_core::untrusted::UntrustedState::AwaitingApproval => {
                 record.phase = super::AWAITING_APPROVAL.into();
             }
-            kiln_core::untrusted::UntrustedState::Approved => {}
-            kiln_core::untrusted::UntrustedState::Superseded => {
+            kiln_ci_core::untrusted::UntrustedState::Approved => {}
+            kiln_ci_core::untrusted::UntrustedState::Superseded => {
                 return Err("superseded untrusted gate reused".into());
             }
         }
@@ -135,7 +135,7 @@ impl crate::engine::Engine {
                         && run.phase == super::AWAITING_APPROVAL
                         && run.source.repository == repository
                         && run.untrusted.as_ref().is_some_and(|prior| {
-                            kiln_core::untrusted::supersedes(&untrusted, prior)
+                            kiln_ci_core::untrusted::supersedes(&untrusted, prior)
                         })
                 })
                 .map(|run| run.id.clone())
@@ -146,7 +146,7 @@ impl crate::engine::Engine {
             if let Some(prior) = run.untrusted.as_mut() {
                 prior.superseded_by = Some(newer_id.to_owned());
             }
-            run.complete(kiln_core::domain::Outcome::Cancelled, None)?;
+            run.complete(kiln_ci_core::domain::Outcome::Cancelled, None)?;
             run.phase = "terminal".into();
             run.error_code = Some(super::SUPERSEDED.into());
             run.completed_at_ms = Some(now);

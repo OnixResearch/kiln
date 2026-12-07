@@ -1,17 +1,17 @@
 //! Attention item builders for plan review gates.
 
-fn plan_gate_label(gate: Option<&kiln_core::implementation::PlanGate>) -> &'static str {
+fn plan_gate_label(gate: Option<&kiln_impl_core::PlanGate>) -> &'static str {
     match gate {
-        Some(kiln_core::implementation::PlanGate::NoPlan) | None => "no_plan",
-        Some(kiln_core::implementation::PlanGate::Unresolved { .. }) => "unresolved",
-        Some(kiln_core::implementation::PlanGate::Unreviewed { .. }) => "unreviewed",
-        Some(kiln_core::implementation::PlanGate::ChangesRequested { .. }) => "changes_requested",
-        Some(kiln_core::implementation::PlanGate::Accepted { .. }) => "accepted",
+        Some(kiln_impl_core::PlanGate::NoPlan) | None => "no_plan",
+        Some(kiln_impl_core::PlanGate::Unresolved { .. }) => "unresolved",
+        Some(kiln_impl_core::PlanGate::Unreviewed { .. }) => "unreviewed",
+        Some(kiln_impl_core::PlanGate::ChangesRequested { .. }) => "changes_requested",
+        Some(kiln_impl_core::PlanGate::Accepted { .. }) => "accepted",
     }
 }
 
 fn collect_plan_steps(
-    latest_plan: Option<&kiln_core::implementation::ImplementationPlan>,
+    latest_plan: Option<&kiln_impl_core::ImplementationPlan>,
 ) -> Vec<serde_json::Value> {
     let Some(plan) = latest_plan else {
         return Vec::new();
@@ -24,7 +24,7 @@ fn collect_plan_steps(
 }
 
 fn collect_unresolved_annotations(
-    thread: Option<&kiln_core::implementation::PlanThread>,
+    thread: Option<&kiln_impl_core::PlanThread>,
 ) -> Vec<serde_json::Value> {
     let Some(thread) = thread else {
         return Vec::new();
@@ -69,9 +69,9 @@ fn plan_gate_actions(
 }
 
 fn build_plan_gate_item(
-    work: &kiln_core::implementation::ImplementationWork,
-    work_id: &kiln_core::types::ContentId,
-    ledger: &kiln_core::implementation::WorkLedger,
+    work: &kiln_impl_core::ImplementationWork,
+    work_id: &kiln_types::ContentId,
+    ledger: &kiln_impl_core::WorkLedger,
     snapshot: &kiln_implementer::observation::CanonicalSnapshot,
     reviewers: &[String],
 ) -> super::super::data::UnifiedAttentionItem {
@@ -132,7 +132,7 @@ fn build_plan_gate_item(
 }
 
 pub(super) fn append_plan_gate_items(
-    ledger: &kiln_core::implementation::WorkLedger,
+    ledger: &kiln_impl_core::WorkLedger,
     snapshot: &kiln_implementer::observation::CanonicalSnapshot,
     sink: &mut super::super::data::AttentionSink,
 ) {
@@ -149,8 +149,8 @@ pub(super) fn append_plan_gate_items(
         };
         let is_plan_blocked = matches!(
             ledger.eligibility_of(&canonical_key),
-            Some(kiln_core::implementation::Eligibility::Blocked { reasons })
-                if reasons.contains(&kiln_core::implementation::BlockReason::PlanNotAccepted)
+            Some(kiln_impl_core::Eligibility::Blocked { reasons })
+                if reasons.contains(&kiln_impl_core::BlockReason::PlanNotAccepted)
         );
         if is_plan_blocked {
             sink.push(build_plan_gate_item(

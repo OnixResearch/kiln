@@ -17,7 +17,7 @@
 // r[impl kiln.inventory.producers.scenario.compute]
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     ComputeDevice, FactMeta, FactRef, Health, InventoryFragment, InventoryKind,
     MAX_INVENTORY_ITEMS, PoolAllocation, ResourcePool, SourceObservation, public_token,
 };

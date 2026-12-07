@@ -37,10 +37,10 @@ pub const NATIVE_TARGET_OBSERVATION_SCHEMA: &str = "kiln.native-git-target-obser
 #[serde(deny_unknown_fields)]
 pub struct NativeTargetObservation {
     pub schema: String,
-    pub remote_identity: kiln_core::types::ContentId,
+    pub remote_identity: kiln_types::ContentId,
     pub target_ref: String,
-    pub current_commit: kiln_core::types::ExternalRef,
-    pub freshness_identity: kiln_core::types::ContentId,
+    pub current_commit: kiln_types::ExternalRef,
+    pub freshness_identity: kiln_types::ContentId,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PushObservation {
@@ -52,7 +52,7 @@ pub enum PushObservation {
 /// Deterministic identity for one exact remote locator and enrolled transport.
 pub fn remote_identity(
     profile: &NativeRemoteProfile,
-) -> Result<kiln_core::types::ContentId, Error> {
+) -> Result<kiln_types::ContentId, Error> {
     validate_profile_input(profile)?;
     let transport = match profile.transport {
         NativeTransport::Https => "https-strict-tls",
@@ -73,7 +73,7 @@ pub fn remote_identity(
 pub fn push_exact_ref(
     repository: &Repository,
     profile: &NativeRemoteProfile,
-    expected_remote_identity: &kiln_core::types::ContentId,
+    expected_remote_identity: &kiln_types::ContentId,
     source_oid: git2::Oid,
     destination_ref: &str,
     expected_old: git2::Oid,
@@ -198,7 +198,7 @@ pub fn push_exact_ref(
 pub fn read_remote_ref(
     repository: &Repository,
     profile: &NativeRemoteProfile,
-    expected_remote_identity: &kiln_core::types::ContentId,
+    expected_remote_identity: &kiln_types::ContentId,
     reference: &str,
     mut credential: impl FnMut(&str, Option<&str>, CredentialType) -> Result<Cred, Error>,
 ) -> Result<Option<git2::Oid>, Error> {
@@ -242,7 +242,7 @@ pub fn read_remote_ref(
 pub fn observe_remote_target(
     repository: &Repository,
     profile: &NativeRemoteProfile,
-    expected_remote_identity: &kiln_core::types::ContentId,
+    expected_remote_identity: &kiln_types::ContentId,
     target_ref: &str,
     credential: impl FnMut(&str, Option<&str>, CredentialType) -> Result<Cred, Error>,
 ) -> Result<NativeTargetObservation, Error> {
@@ -257,7 +257,7 @@ pub fn observe_remote_target(
     repository
         .find_commit(oid)
         .map_err(|_| Error::from_str("qualified target object is not an available Git commit"))?;
-    let current_commit = kiln_core::types::ExternalRef::new("git", "commit", &oid.to_string())
+    let current_commit = kiln_types::ExternalRef::new("git", "commit", &oid.to_string())
         .map_err(|error| {
             Error::from_str(&format!(
                 "qualified target commit identity is invalid: {error:?}"

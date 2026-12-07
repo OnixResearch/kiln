@@ -7,33 +7,33 @@ const ADMISSION_RESULT_SCHEMA: &str = "kiln.implementation-admission-result.v1";
 struct AdmissionPolicyUpdateBody {
     request_id: String,
     #[serde(default = "super::super::no_value")]
-    expected_policy_id: Option<kiln_core::types::ContentId>,
+    expected_policy_id: Option<kiln_types::ContentId>,
     #[serde(default = "super::super::no_value")]
     command: Option<String>,
     #[serde(default = "super::super::no_value")]
     shares: Option<std::collections::BTreeMap<String, u64>>,
     #[serde(default = "super::super::no_value")]
-    policy: Option<kiln_core::fair_admission::AdmissionPolicy>,
+    policy: Option<kiln_ci_core::fair_admission::AdmissionPolicy>,
     #[serde(default = "super::super::no_value")]
     account: Option<serde_json::Value>,
 }
 
 fn parse_shares_policy(
     raw_shares: std::collections::BTreeMap<String, u64>,
-    current_policy: Option<kiln_core::fair_admission::AdmissionPolicy>,
-) -> Result<kiln_core::fair_admission::AdmissionPolicy, super::super::AdmissionFailure> {
-    if raw_shares.is_empty() || raw_shares.len() > kiln_core::fair_admission::MAX_RECORDS {
+    current_policy: Option<kiln_ci_core::fair_admission::AdmissionPolicy>,
+) -> Result<kiln_ci_core::fair_admission::AdmissionPolicy, super::super::AdmissionFailure> {
+    if raw_shares.is_empty() || raw_shares.len() > kiln_ci_core::fair_admission::MAX_RECORDS {
         return Err((400, "admission_shares_invalid"));
     }
     let mut shares = std::collections::BTreeMap::new();
     for (name, share) in raw_shares {
-        if shares.len() >= kiln_core::fair_admission::MAX_RECORDS {
+        if shares.len() >= kiln_ci_core::fair_admission::MAX_RECORDS {
             return Err((400, "admission_shares_invalid"));
         }
         if share == 0 {
             return Err((400, "admission_shares_invalid"));
         }
-        let Ok(alias) = kiln_core::types::Alias::new(name) else {
+        let Ok(alias) = kiln_types::Alias::new(name) else {
             return Err((400, "admission_shares_invalid"));
         };
         shares.insert(alias, share);
@@ -47,7 +47,7 @@ fn parse_shares_policy(
 
 fn parse_admission_command(
     body: AdmissionPolicyUpdateBody,
-    current_policy: Option<kiln_core::fair_admission::AdmissionPolicy>,
+    current_policy: Option<kiln_ci_core::fair_admission::AdmissionPolicy>,
 ) -> Result<(String, kiln_implementer::admission::AdmissionCommand), super::super::AdmissionFailure>
 {
     let request_id = body.request_id;
@@ -71,7 +71,7 @@ fn parse_admission_command(
                 return Err((400, "admission_account_invalid"));
             };
             let Ok(account) =
-                serde_json::from_value::<kiln_core::fair_admission::BudgetAccount>(account_val)
+                serde_json::from_value::<kiln_ci_core::fair_admission::BudgetAccount>(account_val)
             else {
                 return Err((400, "admission_account_invalid"));
             };
@@ -81,7 +81,7 @@ fn parse_admission_command(
             let Some(account_val) = body.account else {
                 return Err((400, "admission_account_invalid"));
             };
-            let Ok(account) = serde_json::from_value::<kiln_core::types::ContentId>(account_val)
+            let Ok(account) = serde_json::from_value::<kiln_types::ContentId>(account_val)
             else {
                 return Err((400, "admission_account_invalid"));
             };
@@ -94,7 +94,7 @@ fn parse_admission_command(
 
 fn map_admission_apply_error(
     err: &str,
-    current_policy_id: Option<&kiln_core::types::ContentId>,
+    current_policy_id: Option<&kiln_types::ContentId>,
 ) -> crate::engine::ApiResponse {
     if err.contains("admission_policy_frozen") {
         return super::super::json_error_with(
@@ -120,7 +120,7 @@ fn map_admission_apply_error(
 
 fn format_admission_result(
     result: kiln_implementer::admission::AdmissionResult,
-    current_policy_id: Option<&kiln_core::types::ContentId>,
+    current_policy_id: Option<&kiln_types::ContentId>,
     request_id: &str,
 ) -> crate::engine::ApiResponse {
     match result {
@@ -229,7 +229,7 @@ pub(crate) fn admission_policy_response(
     };
     let mut implementer = match kiln_implementer::Implementer::open(
         database,
-        kiln_core::implementation::Enrollment {
+        kiln_impl_core::Enrollment {
             repositories: std::collections::BTreeSet::new(),
             actors: std::collections::BTreeSet::new(),
         },

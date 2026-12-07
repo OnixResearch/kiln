@@ -81,11 +81,11 @@ fn restricted_sources_eliminate_400_vs_404_oracle_on_invalid_queries() -> crate:
     let fixture = crate::guard::setup::direct_fixture(
         adm_a.identity(),
         &[(
-            kiln_core::projection::authority::PathScope::root(),
-            vec![kiln_core::projection::authority::SourceViewOperation::Discover],
+            kiln_review_core::projection::authority::PathScope::root(),
+            vec![kiln_review_core::projection::authority::SourceViewOperation::Discover],
         )],
     );
-    let handle_key = kiln_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
+    let handle_key = kiln_review_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
     let repos = [
         kiln_web_service::sources::RestrictedSourceRepo {
             policy_id: "kiln",
@@ -166,11 +166,11 @@ fn check_multi_ceiling_trees(
 }
 
 fn multi_ceiling_fixture(
-    adm: &kiln_core::projection::AdmittedRepository,
+    adm: &kiln_review_core::projection::AdmittedRepository,
 ) -> crate::helpers::TestResult<kiln_adapter_basalt::test_support::SourceFixture> {
     let ops = vec![
-        kiln_core::projection::authority::SourceViewOperation::Discover,
-        kiln_core::projection::authority::SourceViewOperation::ReadContent,
+        kiln_review_core::projection::authority::SourceViewOperation::Discover,
+        kiln_review_core::projection::authority::SourceViewOperation::ReadContent,
     ];
     Ok(crate::guard::setup::direct_fixture(
         adm.identity(),
@@ -224,7 +224,7 @@ fn restricted_sources_support_multi_ceiling_and_sub_ceiling_discovery_and_handle
     )?;
     let cur = crate::guard::setup::make_currentness(facts.exact_revision.clone(), None);
     let fixture = multi_ceiling_fixture(&adm)?;
-    let handle_key = kiln_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
+    let handle_key = kiln_review_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
     let repos = [kiln_web_service::sources::RestrictedSourceRepo {
         policy_id: "kiln",
         admitted: &adm,

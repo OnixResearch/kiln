@@ -8,7 +8,7 @@ use bounded_exec::{
     CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, Operation as ExecOperation,
     OutcomePolicy, RunError, RunRequest, TerminationScope, run, run_with_cancellation,
 };
-use kiln_core::types::{ContentId, Diagnostic, ExternalRef};
+use kiln_types::{ContentId, Diagnostic, ExternalRef};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 
 const HASH_BUFFER_BYTES: usize = 65_536;

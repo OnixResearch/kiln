@@ -8,11 +8,11 @@ use std::thread;
 #[cfg(feature = "nix-live")]
 use std::time::Duration;
 
-use kiln_core::build::{
+use kiln_ci_core::build::{
     BuildEffectPlan, BuildEvaluationOutcome, BuildLogReadRequest, RebuildCheck,
     admit_build_evaluation,
 };
-use kiln_core::types::{
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, Diagnostic, EffectId, PipelineRevisionId,
     ProviderProfileId,
 };
@@ -264,7 +264,7 @@ impl NixBuildRuntime for FakeRuntime {
         &self,
         _path: &Path,
         _bounds: NarBounds,
-    ) -> PortResult<Option<kiln_core::build::BuildInputObservation>> {
+    ) -> PortResult<Option<kiln_ci_core::build::BuildInputObservation>> {
         Ok(None)
     }
 

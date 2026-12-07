@@ -1,9 +1,9 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
-use kiln_core::domain::{Event, Outcome};
-use kiln_core::operations::JournalRecord;
-use kiln_core::task_ops::LogStreamMeta;
-use kiln_core::types::{ContentId, CoreResult, ExternalRef};
+use kiln_ci_core::domain::{Event, Outcome};
+use kiln_ci_core::operations::JournalRecord;
+use kiln_ci_core::task_ops::LogStreamMeta;
+use kiln_types::{ContentId, CoreResult, ExternalRef};
 
 use crate::model::{
     AttemptDetailView, AttemptSummaryView, EventPageInfo, EventProjection, EventRecordView,
@@ -16,7 +16,7 @@ use crate::review::{
     AnchorPageInfo, AuthorshipBasis, AuthorshipFrictionView, Distribution, ReviewChangeFact,
     ReviewFrictionView, ReviewWindow, SuggestionAnchorView, SuggestionAnchorsView,
 };
-use kiln_core::change_review::AuthorshipClass;
+use kiln_review_core::change_review::AuthorshipClass;
 
 const PROFILE_IDENTITY_TAG: &[u8] = b"kiln.observe.profile.v1\0";
 const VIEW_IDENTITY_TAG: &[u8] = b"kiln.observe.view.v1\0";
@@ -103,27 +103,27 @@ fn encode_external_ref(output: &mut Vec<u8>, value: &ExternalRef) {
     push_str(output, value.native_id.as_str());
 }
 
-fn encode_run_id(output: &mut Vec<u8>, value: &kiln_core::types::RunId) {
+fn encode_run_id(output: &mut Vec<u8>, value: &kiln_types::RunId) {
     push_str(output, value.as_str());
 }
 
-fn encode_attempt_id(output: &mut Vec<u8>, value: &kiln_core::types::AttemptId) {
+fn encode_attempt_id(output: &mut Vec<u8>, value: &kiln_types::AttemptId) {
     push_str(output, value.as_str());
 }
 
-fn encode_stream_id(output: &mut Vec<u8>, value: &kiln_core::types::StreamId) {
+fn encode_stream_id(output: &mut Vec<u8>, value: &kiln_types::StreamId) {
     push_str(output, value.as_str());
 }
 
-fn encode_command_id(output: &mut Vec<u8>, value: &kiln_core::types::CommandId) {
+fn encode_command_id(output: &mut Vec<u8>, value: &kiln_types::CommandId) {
     push_str(output, value.as_str());
 }
 
-fn encode_provider_profile(output: &mut Vec<u8>, value: &kiln_core::types::ProviderProfileId) {
+fn encode_provider_profile(output: &mut Vec<u8>, value: &kiln_types::ProviderProfileId) {
     push_str(output, value.as_str());
 }
 
-fn encode_alias(output: &mut Vec<u8>, value: &kiln_core::types::Alias) {
+fn encode_alias(output: &mut Vec<u8>, value: &kiln_types::Alias) {
     push_str(output, value.as_str());
 }
 

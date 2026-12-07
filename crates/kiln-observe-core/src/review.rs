@@ -5,10 +5,10 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
-use kiln_core::change_review::{
+use kiln_review_core::change_review::{
     AuthorshipClass, OwnershipPolicy, ReviewState, VoteValue, authorship_class_of, owning_rule,
 };
-use kiln_core::types::{CoreResult, Diagnostic};
+use kiln_types::{CoreResult, Diagnostic};
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{ObservationProfile, ReviewBounds, ViewField, text_bound};

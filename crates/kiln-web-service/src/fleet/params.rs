@@ -64,9 +64,9 @@ pub(super) fn validated_tenant_param(value: &str) -> Option<String> {
     if decoded.contains('%') {
         return None;
     }
-    kiln_core::fleet::wire_types::TenantId::parse(&decoded)
+    kiln_fleet_core::wire_types::TenantId::parse(&decoded)
         .ok()
-        .map(kiln_core::fleet::wire_types::TenantId::into_inner)
+        .map(kiln_fleet_core::wire_types::TenantId::into_inner)
 }
 
 pub(super) fn validated_work_list_query(raw: &str) -> Option<String> {
@@ -112,9 +112,9 @@ pub(super) fn validated_work_list_query(raw: &str) -> Option<String> {
 }
 
 pub(super) fn validated_hc_connection_param(value: &str) -> Option<String> {
-    kiln_core::fleet::wire_types::HcConnectionId::parse(value)
+    kiln_fleet_core::wire_types::HcConnectionId::parse(value)
         .ok()
-        .map(kiln_core::fleet::wire_types::HcConnectionId::into_inner)
+        .map(kiln_fleet_core::wire_types::HcConnectionId::into_inner)
 }
 
 pub(super) fn validated_windows_connection_query(raw: &str) -> Option<String> {
@@ -140,7 +140,7 @@ pub(super) fn validated_windows_list_query(raw: &str) -> Option<String> {
         let (key, value) = pair.split_once('=')?;
         match key {
             "machine" if machine.is_none() => {
-                let label = kiln_core::fleet::wire_types::MachineLabel::parse(value).ok()?;
+                let label = kiln_fleet_core::wire_types::MachineLabel::parse(value).ok()?;
                 machine = Some(label.into_inner());
             }
             "connection" if connection.is_none() => {
@@ -212,7 +212,7 @@ pub(super) fn validated_repo_slug_param(value: &str) -> Option<String> {
     if decoded.contains('%') {
         return None;
     }
-    kiln_core::fleet::wire_types::RepoSlug::parse(&decoded)
+    kiln_fleet_core::wire_types::RepoSlug::parse(&decoded)
         .ok()
-        .map(kiln_core::fleet::wire_types::RepoSlug::into_inner)
+        .map(kiln_fleet_core::wire_types::RepoSlug::into_inner)
 }

@@ -1,7 +1,7 @@
 type ExactRuntimeQuery = (
-    kiln_core::types::ContentId,
+    kiln_types::ContentId,
     u64,
-    kiln_core::types::ContentId,
+    kiln_types::ContentId,
 );
 
 fn native_runtime_query(target: &str) -> Option<ExactRuntimeQuery> {
@@ -16,7 +16,7 @@ fn native_runtime_query(target: &str) -> Option<ExactRuntimeQuery> {
         {
             return None;
         }
-        kiln_core::types::ContentId::from_blake3_hex(value).ok()
+        kiln_types::ContentId::from_blake3_hex(value).ok()
     };
     if fence.starts_with('0') || !fence.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -122,7 +122,7 @@ fn project_visibilities(
 
 fn canonical_ci_facts(
     context: &crate::server::boot::runtime::Context<'_>,
-) -> Result<Vec<kiln_core::change_review::CiFact>, crate::engine::ApiResponse> {
+) -> Result<Vec<kiln_review_core::change_review::CiFact>, crate::engine::ApiResponse> {
     context
         .engine
         .lock()
@@ -172,7 +172,7 @@ pub(crate) fn canonical_badge_response_for_target(
         download_name: None,
         headers: vec![(
             "Cache-Control",
-            kiln_core::forge_projection::BADGE_DENIED_CACHE_CONTROL.to_owned(),
+            kiln_ci_core::forge_projection::BADGE_DENIED_CACHE_CONTROL.to_owned(),
         )],
     };
     let Some((owner, repo, branch)) = crate::badges::parse_canonical_badge_target(&request.target)
@@ -239,7 +239,7 @@ pub(crate) fn logs_response_for_request(
         return crate::ci_projection::error_no_store(405, "logs_read_only");
     }
     let max_read = u64::try_from(context.profile.bounds.max_log_read_bytes)
-        .unwrap_or(kiln_core::ci_scheduler::step_logs::MAX_LOG_READ_BYTES);
+        .unwrap_or(kiln_ci_core::ci_scheduler::step_logs::MAX_LOG_READ_BYTES);
     let accept = crate::server::wire::framing::header(request, "accept");
     let last_event_id = crate::server::wire::framing::header(request, "last-event-id");
     let query = match crate::ci_projection::parse_logs_query(

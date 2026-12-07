@@ -1,5 +1,5 @@
 use super::*;
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 
 fn launch(root: &Path) -> TransportLaunch {
     TransportLaunch {

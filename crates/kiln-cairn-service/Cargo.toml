@@ -19,7 +19,10 @@ kiln-adapter-git.workspace = true
 kiln-adapter-github = { path = "../kiln-adapter-github" }
 kiln-adapter-lattice.workspace = true
 kiln-adapter-swarm = { path = "../kiln-adapter-swarm" }
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-impl-core.workspace = true
+kiln-review-core.workspace = true
+kiln-types.workspace = true
 kiln-implementer.workspace = true
 kiln-provider-api.workspace = true
 kiln-review-service = { path = "../kiln-review-service" }

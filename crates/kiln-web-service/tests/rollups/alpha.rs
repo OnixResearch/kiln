@@ -70,7 +70,7 @@ fn check_crash_recovery(
         let mut map = backends.lock();
         let entry = map.get_mut("proj-a").ok_or("proj-a backend missing")?;
         entry.should_fail_unknown = false;
-        entry.outcome = Some(kiln_core::domain::Outcome::Success);
+        entry.outcome = Some(kiln_ci_core::domain::Outcome::Success);
     }
     let fo = super::setup::post(
         &mut engine,

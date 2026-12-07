@@ -277,7 +277,7 @@ fn store_dedupes_replay_keys_and_tokens_durably() {
     );
     let mut other = (*record).clone();
     other.pipeline_id = "kiln-other".into();
-    other.replay_key = some(kiln_core::types::ContentId::from_blake3_hex("e".repeat(64)).ok());
+    other.replay_key = some(kiln_types::ContentId::from_blake3_hex("e".repeat(64)).ok());
     assert!(store.insert(&other).is_err(), "bounded pipeline count");
     let mut changed = loaded;
     changed.retries = 1;
@@ -343,7 +343,7 @@ fn endpoint_once(response: Option<&'static str>) -> (String, JoinHandle<Captured
 fn delivery() -> StatusDelivery {
     StatusDelivery {
         pipeline_id: "kiln-0123".into(),
-        request_identity: some(kiln_core::types::ContentId::from_blake3_hex("a".repeat(64)).ok()),
+        request_identity: some(kiln_types::ContentId::from_blake3_hex("a".repeat(64)).ok()),
         body: br#"{"id":"kiln-0123","workflows":[]}"#.to_vec(),
     }
 }

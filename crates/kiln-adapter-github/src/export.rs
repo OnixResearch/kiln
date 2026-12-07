@@ -2,10 +2,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use kiln_codec::encode_and_identify;
-use kiln_core::domain::{Outcome, State};
-use kiln_core::operations::{JournalRecord, replay};
-use kiln_core::types::{CONTRACT_VERSION_V1, ContentId, ExternalRef, RunId};
-use kiln_core::workflow::WorkflowSourceContext;
+use kiln_ci_core::domain::{Outcome, State};
+use kiln_ci_core::operations::{JournalRecord, replay};
+use kiln_types::{CONTRACT_VERSION_V1, ContentId, ExternalRef, RunId};
+use kiln_ci_core::workflow::WorkflowSourceContext;
 use kiln_provider_api::PortResult;
 use serde::Serialize;
 

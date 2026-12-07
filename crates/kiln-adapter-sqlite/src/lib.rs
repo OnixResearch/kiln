@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kiln_codec::identity_from_bytes;
-use kiln_core::domain::{Event, State};
-use kiln_core::operations::{
+use kiln_ci_core::domain::{Event, State};
+use kiln_ci_core::operations::{
     JournalRecord, LeaseState, OutboxRecord, RecoveryAction, classify_recovery, replay,
 };
-use kiln_core::types::{
+use kiln_types::{
     CONTRACT_VERSION_V1, ContentId, CoreResult, Diagnostic, EffectId, ExternalRef,
     ProviderProfileId,
 };
@@ -1538,7 +1538,7 @@ fn io_infrastructure(error: std::io::Error) -> PortFailure {
 // r[impl kiln.sqlite.nonclaims]
 #[cfg(test)]
 mod tests {
-    use kiln_core::types::CommandId;
+    use kiln_types::CommandId;
     use tempfile::TempDir;
 
     use super::*;

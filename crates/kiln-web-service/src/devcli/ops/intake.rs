@@ -7,9 +7,9 @@ pub fn review_authorship(
     kind: Option<&str>,
     harness: Option<&str>,
     model: Option<&str>,
-) -> Result<kiln_core::change_review::Authorship, String> {
+) -> Result<kiln_review_core::change_review::Authorship, String> {
     let authorship = match (kind.unwrap_or("undeclared"), harness, model) {
-        ("agent", Some(harness), model) => kiln_core::change_review::Authorship::Agent {
+        ("agent", Some(harness), model) => kiln_review_core::change_review::Authorship::Agent {
             harness: harness.into(),
             model: model.map(Into::into),
         },
@@ -21,12 +21,12 @@ pub fn review_authorship(
                 "developer --agent-harness/--agent-model require --authorship agent".into(),
             );
         }
-        ("undeclared", ..) => kiln_core::change_review::Authorship::Undeclared,
-        ("human", ..) => kiln_core::change_review::Authorship::Human,
-        ("mixed", ..) => kiln_core::change_review::Authorship::Mixed,
+        ("undeclared", ..) => kiln_review_core::change_review::Authorship::Undeclared,
+        ("human", ..) => kiln_review_core::change_review::Authorship::Human,
+        ("mixed", ..) => kiln_review_core::change_review::Authorship::Mixed,
         _ => return Err("developer --authorship invalid".into()),
     };
-    kiln_core::change_review::validate_authorship(&authorship)
+    kiln_review_core::change_review::validate_authorship(&authorship)
         .map_err(|_| "developer agent harness or model invalid".to_owned())?;
     Ok(authorship)
 }
@@ -95,7 +95,7 @@ fn build_change_id_action(
         (Some(ids), None, false) => {
             if ids
                 .iter()
-                .any(|id| !kiln_core::source::valid_jujutsu_change_id(id))
+                .any(|id| !kiln_ci_core::source::valid_jujutsu_change_id(id))
             {
                 return Err("developer --jj-change requires full exact jj change IDs".into());
             }

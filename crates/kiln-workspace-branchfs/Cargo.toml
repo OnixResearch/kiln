@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 blake3.workspace = true
 cap-root-core.workspace = true
-kiln-core.workspace = true
+kiln-types.workspace = true
 kiln-provider-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true

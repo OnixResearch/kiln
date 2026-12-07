@@ -3,8 +3,8 @@
 fn readback_json(
     action: &str,
     body: &super::gate::LifecycleActionBody,
-    attempt_candidate: &kiln_core::types::ExternalRef,
-    publication: &kiln_core::implementation::PublicationRecord,
+    attempt_candidate: &kiln_types::ExternalRef,
+    publication: &kiln_impl_core::PublicationRecord,
     receipt: Option<serde_json::Value>,
 ) -> crate::engine::ApiResponse {
     let mut payload = serde_json::json!({
@@ -27,17 +27,17 @@ fn readback_json(
 pub(super) fn idempotent_lifecycle_readback(
     action: &str,
     body: &super::gate::LifecycleActionBody,
-    attempt_candidate: &kiln_core::types::ExternalRef,
-    publication: &kiln_core::implementation::PublicationRecord,
+    attempt_candidate: &kiln_types::ExternalRef,
+    publication: &kiln_impl_core::PublicationRecord,
     implementer: &mut kiln_implementer::Implementer,
 ) -> Option<crate::engine::ApiResponse> {
     match action {
         "publish"
             if matches!(
                 publication.phase,
-                kiln_core::implementation::PublicationPhase::PullRequestPublished
-                    | kiln_core::implementation::PublicationPhase::Integrated
-                    | kiln_core::implementation::PublicationPhase::SourceReconciled
+                kiln_impl_core::PublicationPhase::PullRequestPublished
+                    | kiln_impl_core::PublicationPhase::Integrated
+                    | kiln_impl_core::PublicationPhase::SourceReconciled
             ) =>
         {
             Some(readback_json(
@@ -51,8 +51,8 @@ pub(super) fn idempotent_lifecycle_readback(
         "recover-integration"
             if matches!(
                 publication.phase,
-                kiln_core::implementation::PublicationPhase::Integrated
-                    | kiln_core::implementation::PublicationPhase::SourceReconciled
+                kiln_impl_core::PublicationPhase::Integrated
+                    | kiln_impl_core::PublicationPhase::SourceReconciled
             ) =>
         {
             let receipt = implementer
@@ -70,7 +70,7 @@ pub(super) fn idempotent_lifecycle_readback(
         }
         "close-source"
             if publication.phase
-                == kiln_core::implementation::PublicationPhase::SourceReconciled =>
+                == kiln_impl_core::PublicationPhase::SourceReconciled =>
         {
             let receipt = implementer
                 .source_status_receipt(&body.attempt_id)
@@ -93,7 +93,7 @@ pub(super) fn provider_mutation_denied(
     action: &str,
     database: &std::path::Path,
     body: &super::gate::LifecycleActionBody,
-    attempt_candidate: &kiln_core::types::ExternalRef,
+    attempt_candidate: &kiln_types::ExternalRef,
 ) -> crate::engine::ApiResponse {
     // Fail closed before any remote GitHub or Radicle mutation: the web service
     // does not hold forge tokens or Radicle signing keys (`AGENTS.md`).

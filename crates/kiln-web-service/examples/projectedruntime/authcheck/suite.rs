@@ -154,32 +154,32 @@ fn only_a_projection_enabled_verified_profile_qualifies() {
 
 #[test]
 fn negative_source_authority_checks_all_pass() -> super::super::types::Result {
-    let repo = kiln_core::types::ContentId::from_blake3_hex(
+    let repo = kiln_types::ContentId::from_blake3_hex(
         blake3::hash(b"projected-runtime-repo").to_hex().to_string(),
     )
     .map_err(|e| e.message)?;
-    let rev = kiln_core::types::ExternalRef::new("git", "commit", &"a".repeat(40))
+    let rev = kiln_types::ExternalRef::new("git", "commit", &"a".repeat(40))
         .map_err(|e| e.message)?;
     let binding =
-        kiln_core::types::ContentId::from_blake3_hex(blake3::hash(b"binding").to_hex().to_string())
+        kiln_types::ContentId::from_blake3_hex(blake3::hash(b"binding").to_hex().to_string())
             .map_err(|e| e.message)?;
-    let fence = kiln_core::projection::authority::AttemptFence {
-        attempt: kiln_core::types::ContentId::from_blake3_hex(
+    let fence = kiln_review_core::projection::authority::AttemptFence {
+        attempt: kiln_types::ContentId::from_blake3_hex(
             blake3::hash(b"attempt").to_hex().to_string(),
         )
         .map_err(|e| e.message)?,
         fence: 1,
     };
-    let current = kiln_core::projection::authority::SourceCurrentness {
+    let current = kiln_review_core::projection::authority::SourceCurrentness {
         generation: kiln_adapter_basalt::test_support::GENERATION,
         revocation_generation: 0,
-        snapshot: kiln_core::projection::authority::SnapshotObservation {
+        snapshot: kiln_review_core::projection::authority::SnapshotObservation {
             revision: rev.clone(),
             ref_name: None,
             previous: None,
             fast_forward: false,
         },
-        attempt: kiln_core::implementation::authority::AttemptCurrentness::Current,
+        attempt: kiln_impl_core::authority::AttemptCurrentness::Current,
     };
     let checks = super::verify_negative_source_authority(&repo, &rev, &binding, &fence, &current);
     assert_eq!(checks.len(), 3);

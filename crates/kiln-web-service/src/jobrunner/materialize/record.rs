@@ -4,8 +4,8 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
 const BINDING_SCHEMA: &str = "kiln.materialization.binding.v2";
-pub(super) const INPUTS: &str = kiln_core::projection::materialization::INPUTS_DIRECTORY;
-pub(super) const OVERLAYS: &str = kiln_core::projection::materialization::OVERLAYS_DIRECTORY;
+pub(super) const INPUTS: &str = kiln_review_core::projection::materialization::INPUTS_DIRECTORY;
+pub(super) const OVERLAYS: &str = kiln_review_core::projection::materialization::OVERLAYS_DIRECTORY;
 pub(super) const PREPARING_PREFIX: &str = ".preparing-";
 /// Largest binding record read back.
 const MAX_BINDING_BYTES: u64 = 4_096;
@@ -23,15 +23,15 @@ fn default_none<T>() -> Option<T> {
 #[serde(deny_unknown_fields)]
 pub(super) struct Binding {
     pub(super) schema: String,
-    pub(super) manifest: kiln_core::types::ContentId,
-    pub(super) input: kiln_core::types::ContentId,
+    pub(super) manifest: kiln_types::ContentId,
+    pub(super) input: kiln_types::ContentId,
     #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
-    pub(super) overlay: Option<kiln_core::projection::materialization::WorkspacePin>,
+    pub(super) overlay: Option<kiln_review_core::projection::materialization::WorkspacePin>,
 }
 
 impl Binding {
     pub(super) fn input(
-        plan: &kiln_core::projection::materialization::MaterializationPlan,
+        plan: &kiln_review_core::projection::materialization::MaterializationPlan,
     ) -> Self {
         Self {
             schema: BINDING_SCHEMA.into(),

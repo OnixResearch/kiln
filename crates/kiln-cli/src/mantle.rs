@@ -16,10 +16,10 @@ use kiln_adapter_mantle::{
     BoundedMantleRuntime, MantleAdapter, MantleAdapterLimits, MantleProfile, MantleRuntime,
     MantleRuntimeBinding,
 };
-use kiln_core::build::{
+use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
 };
-use kiln_core::types::{
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
 use kiln_provider_api::BuildPort;

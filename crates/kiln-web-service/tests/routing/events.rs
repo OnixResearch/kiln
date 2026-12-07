@@ -68,7 +68,7 @@ fn command_routes() -> Vec<kiln_adapter_github::runbook_routing::CommandRunbookR
 pub fn build_policy(
     origin: &str,
 ) -> super::TestResult<kiln_adapter_github::implementation::ImplementationIssuePolicy> {
-    let verification_profile = kiln_core::types::ContentId::from_blake3_hex("a".repeat(64))
+    let verification_profile = kiln_types::ContentId::from_blake3_hex("a".repeat(64))
         .map_err(|err| format!("verification profile hex: {err:?}"))?;
     Ok(
         kiln_adapter_github::implementation::ImplementationIssuePolicy {
@@ -77,12 +77,12 @@ pub fn build_policy(
                 repository: "kiln".into(),
                 repository_id: 42,
                 allow_fork_pull_requests: false,
-                untrusted_pull_requests: kiln_core::untrusted::UntrustedPullRequests::Deny,
+                untrusted_pull_requests: kiln_ci_core::untrusted::UntrustedPullRequests::Deny,
             },
             project: "kiln".into(),
             base: None,
             requested_outcome: "implement".into(),
-            acceptance: vec![kiln_core::implementation::AcceptanceObligation {
+            acceptance: vec![kiln_impl_core::AcceptanceObligation {
                 id: "accepted".into(),
                 statement: "verified".into(),
             }],
@@ -90,11 +90,11 @@ pub fn build_policy(
             permitted_paths: vec!["crates".into()],
             permitted_effects: std::collections::BTreeSet::from(["write_source".into()]),
             verification_profile,
-            budget: kiln_core::implementation::WorkBudget {
+            budget: kiln_impl_core::WorkBudget {
                 attempts: 2,
                 minutes_per_attempt: 60,
             },
-            terminal_policy: kiln_core::implementation::TerminalPolicy::VerifiedPullRequest,
+            terminal_policy: kiln_impl_core::TerminalPolicy::VerifiedPullRequest,
             priority: 1,
             selection: None,
             runbook_routing: Some(kiln_adapter_github::runbook_routing::RunbookRoutingPolicy {

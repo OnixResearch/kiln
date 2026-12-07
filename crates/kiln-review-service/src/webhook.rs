@@ -10,7 +10,7 @@ use kiln_adapter_webhook::{
     AuthMaterial, AuthPolicy, NetworkPolicy, TransportProgress, TransportResult, WebhookProfile,
     WebhookRuntime,
 };
-use kiln_core::types::ExternalRef;
+use kiln_types::ExternalRef;
 use kiln_provider_api::{InfrastructureFailure, NotificationRequest};
 use serde::{Deserialize, Serialize};
 

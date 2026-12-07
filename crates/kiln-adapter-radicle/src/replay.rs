@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use kiln_core::types::{Diagnostic, RunId};
-use kiln_core::workflow::{WorkflowEffectPlan, WorkflowObservation};
+use kiln_types::{Diagnostic, RunId};
+use kiln_ci_core::workflow::{WorkflowEffectPlan, WorkflowObservation};
 use kiln_provider_api::{PortFailure, PortResult, TriggerRequest, TriggerRun};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};

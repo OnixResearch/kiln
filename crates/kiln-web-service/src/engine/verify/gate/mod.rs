@@ -1,6 +1,6 @@
 //! Untrusted pull-request runs in the web service: durable blocked gates,
 //! operator approval, supersession, dispatch eligibility and stored-state
-//! validation. Decisions come from the pure `kiln_core::untrusted` core.
+//! validation. Decisions come from the pure `kiln_ci_core::untrusted` core.
 
 mod ops;
 
@@ -18,19 +18,19 @@ const INTERACTIVE_OPERATOR_PREFIXES: [&str; 1] = ["tailscale:"];
 /// The single approver role: an interactive operator principal.
 pub(crate) fn authority(
     principal: &crate::access::Principal,
-) -> kiln_core::untrusted::ApproverAuthority {
+) -> kiln_ci_core::untrusted::ApproverAuthority {
     match principal.role {
-        crate::engine::Role::Viewer => kiln_core::untrusted::ApproverAuthority::Viewer,
-        crate::engine::Role::Worker => kiln_core::untrusted::ApproverAuthority::Worker,
+        crate::engine::Role::Viewer => kiln_ci_core::untrusted::ApproverAuthority::Viewer,
+        crate::engine::Role::Worker => kiln_ci_core::untrusted::ApproverAuthority::Worker,
         crate::engine::Role::Operator
             if INTERACTIVE_OPERATOR_IDS.contains(&principal.id.as_str())
                 || INTERACTIVE_OPERATOR_PREFIXES
                     .iter()
                     .any(|prefix| principal.id.starts_with(prefix)) =>
         {
-            kiln_core::untrusted::ApproverAuthority::Operator
+            kiln_ci_core::untrusted::ApproverAuthority::Operator
         }
-        crate::engine::Role::Operator => kiln_core::untrusted::ApproverAuthority::Automation,
+        crate::engine::Role::Operator => kiln_ci_core::untrusted::ApproverAuthority::Automation,
     }
 }
 
@@ -43,7 +43,7 @@ pub(crate) fn validate_stored(run: &crate::engine::model::RunRecord) -> Result<(
         return Ok(());
     };
     let exact = run.source.exact_revision.native_id.as_str();
-    let rebuilt = kiln_core::untrusted::UntrustedGate::new(
+    let rebuilt = kiln_ci_core::untrusted::UntrustedGate::new(
         untrusted.reason,
         untrusted.pull_request,
         untrusted.head_repository.clone(),
@@ -61,7 +61,7 @@ pub(crate) fn validate_stored(run: &crate::engine::model::RunRecord) -> Result<(
     }
     let is_consistent = match run.phase.as_str() {
         AWAITING_APPROVAL => {
-            untrusted.state() == kiln_core::untrusted::UntrustedState::AwaitingApproval
+            untrusted.state() == kiln_ci_core::untrusted::UntrustedState::AwaitingApproval
         }
         "terminal" => true,
         _ => untrusted.may_dispatch(),

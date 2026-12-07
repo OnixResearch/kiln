@@ -61,11 +61,11 @@ fn is_safe_absolute_path(path: &std::path::Path) -> bool {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionBinding {
-    pub plan: kiln_core::workflow::WorkflowEffectPlan,
+    pub plan: kiln_ci_core::workflow::WorkflowEffectPlan,
     pub binding: kiln_provider_api::WorkflowDispatchBinding,
-    pub execution: Option<kiln_core::types::ExternalRef>,
+    pub execution: Option<kiln_types::ExternalRef>,
     pub phase: String,
-    pub outcome: kiln_core::domain::Outcome,
+    pub outcome: kiln_ci_core::domain::Outcome,
     /// Durable interactive cancellation intent for this exact attempt. Intent is
     /// not completed cancellation; the backend must still prove teardown.
     #[serde(default = "default_false")]

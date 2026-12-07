@@ -11,17 +11,15 @@ use kiln_adapter_cairn::{
     BoundedCairnRuntime, CairnProcessOutput, CairnRuntime, ProcessInvocation,
 };
 
-use kiln_core::{
-    implementation::{
-        AttemptPhase, ImplementationWork,
-        campaign::{
-            CampaignOperation, CampaignState, EffectState, MAX_ID_BYTES, MemberObservation,
-            MemberStage, RecoveryDisposition,
-        },
-        continuation::ContinuationPolicy,
+use kiln_impl_core::{
+    AttemptPhase, ImplementationWork,
+    campaign::{
+        CampaignOperation, CampaignState, EffectState, MAX_ID_BYTES, MemberObservation,
+        MemberStage, RecoveryDisposition,
     },
-    types::ContentId,
+    continuation::ContinuationPolicy,
 };
+use kiln_types::ContentId;
 use kiln_implementer::{
     campaign::{
         CampaignClaim, CampaignDriveShell, CampaignEffectConsumer, CampaignOwnerObservation,
@@ -149,7 +147,7 @@ impl ImplementationCampaignDriveProfile {
     pub(super) fn configure_authority(
         &self,
         implementer: &mut kiln_implementer::Implementer,
-        role: kiln_core::implementation::grant::GrantRole,
+        role: kiln_impl_core::grant::GrantRole,
     ) -> Result<(), String> {
         implementer.select_authority(
             &kiln_implementer::authority_config::ImplementationAuthorityConfig::resolve(
@@ -481,7 +479,7 @@ impl CampaignDriveShell for NativeCampaignConsumer {
             kiln_implementer::Implementer::open(&profile.implementation_database, enrollment)?;
         profile.configure_authority(
             &mut owner,
-            kiln_core::implementation::grant::GrantRole::Coding,
+            kiln_impl_core::grant::GrantRole::Coding,
         )?;
         let now_ms = wall_clock_ms()?;
         attach_swarm_mirror(profile, &mut owner, now_ms)?;
@@ -541,7 +539,7 @@ impl CampaignDriveShell for NativeCampaignConsumer {
 impl NativeCampaignConsumer {
     fn consume(
         &mut self,
-        effect: &kiln_core::implementation::campaign::PendingEffect,
+        effect: &kiln_impl_core::campaign::PendingEffect,
         reconciliation: bool,
     ) -> Result<Option<CampaignOwnerObservation>, String> {
         if matches!(
@@ -690,7 +688,7 @@ impl NativeCampaignConsumer {
     fn export_and_capture(
         &self,
         work: &ImplementationWork,
-        attempt: &kiln_core::implementation::ImplementationAttempt,
+        attempt: &kiln_impl_core::ImplementationAttempt,
     ) -> Result<(), String> {
         let worker = self
             .worker
@@ -862,7 +860,7 @@ impl NativeCampaignConsumer {
         &self,
         member_key: &str,
         work_id: &ContentId,
-        attempt: &kiln_core::implementation::ImplementationAttempt,
+        attempt: &kiln_impl_core::ImplementationAttempt,
         ledgers: &CanonicalCampaignLedgers,
     ) -> Result<MemberObservation, String> {
         let observer =
@@ -891,8 +889,8 @@ impl NativeCampaignConsumer {
             .find(|alias| {
                 matches!(
                     alias.kind,
-                    kiln_core::implementation::WorkSourceKind::CairnTask
-                        | kiln_core::implementation::WorkSourceKind::CairnArtifact
+                    kiln_impl_core::WorkSourceKind::CairnTask
+                        | kiln_impl_core::WorkSourceKind::CairnArtifact
                 )
             })
             .map(|alias| alias.version.clone());
@@ -900,7 +898,7 @@ impl NativeCampaignConsumer {
             .handoff
             .as_ref()
             .map(|handoff| {
-                kiln_core::implementation::admit_candidate_handoff(work, attempt, handoff)
+                kiln_impl_core::admit_candidate_handoff(work, attempt, handoff)
                     .map_err(show)
             })
             .transpose()?;
@@ -925,16 +923,16 @@ impl NativeCampaignConsumer {
             MemberStage::Blocked
         };
         member.candidate_freshness = if attempt.handoff.is_some() {
-            kiln_core::implementation::campaign::Freshness::Current
+            kiln_impl_core::campaign::Freshness::Current
         } else {
-            kiln_core::implementation::campaign::Freshness::Unknown
+            kiln_impl_core::campaign::Freshness::Unknown
         };
         member.verifier_freshness = if verified {
-            kiln_core::implementation::campaign::Freshness::Current
+            kiln_impl_core::campaign::Freshness::Current
         } else if attempt.verification.is_some() {
-            kiln_core::implementation::campaign::Freshness::Stale
+            kiln_impl_core::campaign::Freshness::Stale
         } else {
-            kiln_core::implementation::campaign::Freshness::Unknown
+            kiln_impl_core::campaign::Freshness::Unknown
         };
         member.required_checks_satisfied = verified
             && attempt.verification.as_ref().is_some_and(|verification| {
@@ -972,7 +970,7 @@ impl NativeCampaignConsumer {
 
 fn required_checks_present(
     required: &[String],
-    checks: &[kiln_core::change_review::CiCheck],
+    checks: &[kiln_review_core::change_review::CiCheck],
 ) -> bool {
     required.iter().all(|name| {
         checks
@@ -982,16 +980,16 @@ fn required_checks_present(
 }
 
 fn selected_member_goal(
-    contract: &kiln_core::implementation::campaign::CampaignContract,
+    contract: &kiln_impl_core::campaign::CampaignContract,
     member: &str,
-) -> Result<kiln_core::implementation::campaign::CompletionGoal, String> {
+) -> Result<kiln_impl_core::campaign::CompletionGoal, String> {
     Ok(selected_member_binding(contract, member)?.goal)
 }
 
 fn selected_member_binding<'a>(
-    contract: &'a kiln_core::implementation::campaign::CampaignContract,
+    contract: &'a kiln_impl_core::campaign::CampaignContract,
     member: &str,
-) -> Result<&'a kiln_core::implementation::campaign::MemberBinding, String> {
+) -> Result<&'a kiln_impl_core::campaign::MemberBinding, String> {
     let (change_key, unit_key) = member
         .split_once('/')
         .ok_or("campaign member key is malformed")?;
@@ -999,10 +997,10 @@ fn selected_member_binding<'a>(
         .members
         .iter()
         .find(|binding| match &binding.selector {
-            kiln_core::implementation::campaign::MemberSelector::WholeChange { change } => {
+            kiln_impl_core::campaign::MemberSelector::WholeChange { change } => {
                 change == change_key && unit_key == "*"
             }
-            kiln_core::implementation::campaign::MemberSelector::Tasks { change, tasks } => {
+            kiln_impl_core::campaign::MemberSelector::Tasks { change, tasks } => {
                 change == change_key && unit_key.split(',').eq(tasks.iter().map(String::as_str))
             }
         })
@@ -1010,7 +1008,7 @@ fn selected_member_binding<'a>(
 }
 
 fn retain_unit_milestone(
-    goal: kiln_core::implementation::campaign::CompletionGoal,
+    goal: kiln_impl_core::campaign::CompletionGoal,
     member: &mut MemberObservation,
     work: &ImplementationWork,
 ) {
@@ -1021,8 +1019,8 @@ fn retain_unit_milestone(
         for alias in &work.aliases {
             if matches!(
                 alias.kind,
-                kiln_core::implementation::WorkSourceKind::CairnTask
-                    | kiln_core::implementation::WorkSourceKind::CairnArtifact
+                kiln_impl_core::WorkSourceKind::CairnTask
+                    | kiln_impl_core::WorkSourceKind::CairnArtifact
             ) {
                 member.remaining_obligations.remove(&alias.native_id);
             }
@@ -1033,13 +1031,13 @@ fn retain_unit_milestone(
 impl CampaignEffectConsumer for NativeCampaignConsumer {
     fn dispatch(
         &mut self,
-        effect: &kiln_core::implementation::campaign::PendingEffect,
+        effect: &kiln_impl_core::campaign::PendingEffect,
     ) -> Result<Option<CampaignOwnerObservation>, String> {
         self.consume(effect, false)
     }
     fn reconcile(
         &mut self,
-        effect: &kiln_core::implementation::campaign::PendingEffect,
+        effect: &kiln_impl_core::campaign::PendingEffect,
     ) -> Result<Option<CampaignOwnerObservation>, String> {
         self.consume(effect, true)
     }
@@ -1139,7 +1137,7 @@ fn wall_clock_ms() -> Result<u64, String> {
 fn id(hex: &str) -> Result<ContentId, String> {
     ContentId::from_blake3_hex(hex.to_owned()).map_err(show)
 }
-fn show(error: kiln_core::types::Diagnostic) -> String {
+fn show(error: kiln_types::Diagnostic) -> String {
     format!("{}: {}", error.code, error.message)
 }
 fn text(error: impl std::fmt::Display) -> String {
@@ -1420,7 +1418,7 @@ struct CampaignSwarmMirror {
 impl kiln_implementer::MirrorObserver for CampaignSwarmMirror {
     fn reconcile(
         &mut self,
-        snapshots: &[kiln_core::implementation::swarm::AttemptSnapshot],
+        snapshots: &[kiln_impl_core::swarm::AttemptSnapshot],
         now_ms: u64,
     ) -> Result<(), String> {
         let mut journal = kiln_adapter_swarm::MirrorJournal::load(&self.journal_path)?;
@@ -1451,7 +1449,7 @@ fn attach_swarm_mirror(
     let read_limit = config.read_limit;
     let from = config.from.clone();
     let client = kiln_adapter_swarm::SwarmClient::new(config)?;
-    let views: Vec<kiln_core::implementation::swarm::ArticleView> = client
+    let views: Vec<kiln_impl_core::swarm::ArticleView> = client
         .read_recent(read_limit)
         .map(|articles| {
             articles
@@ -1462,7 +1460,7 @@ fn attach_swarm_mirror(
         .unwrap_or_default();
     let closure_from = from.clone();
     owner.set_overlap(Some(Box::new(move |work| {
-        let scope = kiln_core::implementation::swarm::ClaimScope {
+        let scope = kiln_impl_core::swarm::ClaimScope {
             repository: work.repository.clone(),
             scope: work
                 .permitted_paths
@@ -1470,20 +1468,20 @@ fn attach_swarm_mirror(
                 .cloned()
                 .unwrap_or_else(|| work.project.clone()),
         };
-        match kiln_core::implementation::swarm::evaluate_overlap(
+        match kiln_impl_core::swarm::evaluate_overlap(
             &views,
             &closure_from,
             &scope,
             now_ms,
         ) {
-            kiln_core::implementation::swarm::OverlapDecision::Deferred {
+            kiln_impl_core::swarm::OverlapDecision::Deferred {
                 message_id,
                 author,
                 age_ms,
             } => Some(format!(
                 "open swarm claim {message_id} by {author} ({age_ms} ms)"
             )),
-            kiln_core::implementation::swarm::OverlapDecision::Allowed => None,
+            kiln_impl_core::swarm::OverlapDecision::Allowed => None,
         }
     })));
     owner.set_mirror(Some(Box::new(CampaignSwarmMirror {
@@ -1502,7 +1500,7 @@ mod tests {
 
     #[test]
     fn selected_required_checks_need_the_exact_passing_canonical_checks() {
-        use kiln_core::change_review::CiCheck;
+        use kiln_review_core::change_review::CiCheck;
         let required = vec!["acceptance".to_owned()];
         let check = |name: &str, outcome: &str| CiCheck {
             name: name.into(),

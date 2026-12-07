@@ -3,13 +3,13 @@ impl super::super::CatalogService {
         &self,
         store: &mut super::super::model::CatalogStore,
         req: &super::super::model::ImportRequest,
-        endpoint: kiln_core::repository_catalog::RemoteEndpoint,
+        endpoint: kiln_ci_core::repository_catalog::RemoteEndpoint,
         fleet: Option<&crate::fleet::Client>,
     ) -> Result<
         (
             u16,
             &'static str,
-            kiln_core::repository_catalog::RepositoryRecord,
+            kiln_ci_core::repository_catalog::RepositoryRecord,
         ),
         crate::engine::ApiResponse,
     > {
@@ -29,18 +29,18 @@ impl super::super::CatalogService {
         if let Some((code, msg)) = super::codec::check_import_duplicate(&store.records, &endpoint) {
             return Err(super::super::error_json(409, code, msg));
         }
-        if store.records.len() >= kiln_core::repository_catalog::MAX_CATALOG_REPOS {
+        if store.records.len() >= kiln_ci_core::repository_catalog::MAX_CATALOG_REPOS {
             return Err(super::super::error_json(
                 409,
                 "catalog_limit_exceeded",
                 "repository catalog has reached MAX_CATALOG_REPOS",
             ));
         }
-        let record = kiln_core::repository_catalog::build_repository_record(
+        let record = kiln_ci_core::repository_catalog::build_repository_record(
             endpoint,
             Vec::new(),
             req.label.clone(),
-            kiln_core::repository_catalog::RepositoryAdmission {
+            kiln_ci_core::repository_catalog::RepositoryAdmission {
                 catalog_imported: true,
                 ci_configured: false,
                 source_configured: false,
@@ -55,14 +55,14 @@ impl super::super::CatalogService {
     pub(super) fn attach_to_existing(
         &self,
         store: &mut super::super::model::CatalogStore,
-        target_id: &kiln_core::ContentId,
-        endpoint: kiln_core::repository_catalog::RemoteEndpoint,
+        target_id: &kiln_types::ContentId,
+        endpoint: kiln_ci_core::repository_catalog::RemoteEndpoint,
         label_override: Option<String>,
         fleet: Option<&crate::fleet::Client>,
-    ) -> Result<kiln_core::repository_catalog::RepositoryRecord, (u16, &'static str, String)> {
+    ) -> Result<kiln_ci_core::repository_catalog::RepositoryRecord, (u16, &'static str, String)> {
         if let Some(record) = store.records.iter_mut().find(|r| &r.identity == target_id) {
             if let Err(diag) =
-                kiln_core::repository_catalog::attach_remote_to_record(record, endpoint)
+                kiln_ci_core::repository_catalog::attach_remote_to_record(record, endpoint)
             {
                 let status = super::codec::map_diagnostic_status(&diag.code);
                 return Err((status, super::codec::static_code(&diag.code), diag.message));
@@ -73,7 +73,7 @@ impl super::super::CatalogService {
             record.admission.catalog_imported = true;
             return Ok(record.clone());
         }
-        if store.records.len() >= kiln_core::repository_catalog::MAX_CATALOG_REPOS {
+        if store.records.len() >= kiln_ci_core::repository_catalog::MAX_CATALOG_REPOS {
             return Err((
                 409,
                 "catalog_limit_exceeded",
@@ -82,7 +82,7 @@ impl super::super::CatalogService {
         }
         let discovered = self.observe_without_store(fleet);
         let reconciled =
-            kiln_core::repository_catalog::reconcile_catalog(&[], &discovered.all_copies);
+            kiln_ci_core::repository_catalog::reconcile_catalog(&[], &discovered.all_copies);
         let Some(mut promoted) = reconciled.into_iter().find(|r| &r.identity == target_id) else {
             return Err((
                 404,
@@ -91,7 +91,7 @@ impl super::super::CatalogService {
             ));
         };
         if let Err(diag) =
-            kiln_core::repository_catalog::attach_remote_to_record(&mut promoted, endpoint)
+            kiln_ci_core::repository_catalog::attach_remote_to_record(&mut promoted, endpoint)
         {
             let status = super::codec::map_diagnostic_status(&diag.code);
             return Err((status, super::codec::static_code(&diag.code), diag.message));
@@ -107,13 +107,13 @@ impl super::super::CatalogService {
 
     pub(super) fn reconcile_single_record(
         &self,
-        records: &[kiln_core::repository_catalog::RepositoryRecord],
-        target: &kiln_core::repository_catalog::RepositoryRecord,
+        records: &[kiln_ci_core::repository_catalog::RepositoryRecord],
+        target: &kiln_ci_core::repository_catalog::RepositoryRecord,
         fleet: Option<&crate::fleet::Client>,
-    ) -> Result<kiln_core::repository_catalog::RepositoryRecord, ()> {
+    ) -> Result<kiln_ci_core::repository_catalog::RepositoryRecord, ()> {
         let obs = self.observe_without_store(fleet);
         let mut reconciled =
-            kiln_core::repository_catalog::reconcile_catalog(records, &obs.all_copies);
+            kiln_ci_core::repository_catalog::reconcile_catalog(records, &obs.all_copies);
         super::super::gather::enrich_admissions(&mut reconciled, &obs);
         reconciled
             .into_iter()

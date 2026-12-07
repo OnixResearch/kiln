@@ -13,7 +13,8 @@ default = []
 git-fixtures = []
 
 [dependencies]
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-types.workspace = true
 kiln-forge-shell.workspace = true
 kiln-provider-api.workspace = true
 kiln-codec.workspace = true

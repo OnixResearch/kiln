@@ -13,11 +13,11 @@ pub mod fixtures;
 pub mod staging;
 
 use kiln_codec::identity_from_bytes;
-use kiln_core::source::{
+use kiln_ci_core::source::{
     JujutsuBackend, JujutsuFacts, SourceNativeFacts, SourceResolution, admit_jujutsu_facts,
     validate_resolution,
 };
-use kiln_core::types::{Diagnostic, ExternalRef, ProviderProfileId};
+use kiln_types::{Diagnostic, ExternalRef, ProviderProfileId};
 use kiln_provider_api::{PortFailure, PortResult, SourceRepositoryBackend, SourceRepositoryPort};
 
 pub fn resolve_and_acquire<R: SourceRepositoryPort>(
@@ -81,7 +81,7 @@ pub fn resolve_and_acquire<R: SourceRepositoryPort>(
 mod tests {
     use std::cell::Cell;
 
-    use kiln_core::types::Alias;
+    use kiln_types::Alias;
     use kiln_provider_api::{SourceRepositoryObservation, SourceResolutionObservation};
 
     use super::*;

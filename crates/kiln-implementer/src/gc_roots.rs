@@ -1,14 +1,14 @@
 //! Thin imperative store-local GC root manager for terminal Nix attribute roots.
 //!
 //! Pure ordering, CAS transitions, and reconciliation planning live in
-//! `kiln_core::nix_ci::roots`; this shell owns only store symlink I/O,
+//! `kiln_ci_core::nix_ci::roots`; this shell owns only store symlink I/O,
 //! SQLite pointer persistence, and restart reconciliation execution.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use kiln_core::nix_ci::{
+use kiln_ci_core::nix_ci::{
     KILN_ROOT_LINK_PREFIX, NIX_STORE_PREFIX, ReconcileRootEntry, ReconciliationPlan,
     RetainedArtifactSet, RetentionKey, RetentionRegistry, RetentionSlot, RootLinkEntry,
     RootSwapBeginOutcome, RootSwapCommitOutcome, RootSwapTransaction, RunGeneration,
@@ -29,7 +29,7 @@ fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-fn diagnostic(error: kiln_core::types::Diagnostic) -> String {
+fn diagnostic(error: kiln_types::Diagnostic) -> String {
     format!("{}: {}", error.code, error.message)
 }
 

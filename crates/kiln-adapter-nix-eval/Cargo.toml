@@ -22,7 +22,8 @@ required-features = ["fixture-process"]
 [dependencies]
 blake3.workspace = true
 bounded-exec.workspace = true
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-types.workspace = true
 libc = "0.2.189"
 kiln-provider-api.workspace = true
 nix = { version = "=0.30.1", features = ["signal"], optional = true }

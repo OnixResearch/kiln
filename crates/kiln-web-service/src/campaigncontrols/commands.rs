@@ -3,7 +3,7 @@ const MAX_COMMAND_BYTES: usize = 16 * 1024;
 fn start_intent(
     profile: &super::cfg::Profile,
     grant: &super::cfg::Grant,
-    definition_identity: kiln_core::types::ContentId,
+    definition_identity: kiln_types::ContentId,
 ) -> Result<kiln_implementer::campaign::OperatorIntent, super::ControlResponse> {
     let loaded = super::cfg::read_definitions(profile)
         .map_err(|_| super::failure(503, "campaign_controls_unavailable"))?;
@@ -28,7 +28,7 @@ fn verify_review_audience(
     profile: &super::cfg::Profile,
     grant: &super::cfg::Grant,
     campaign_id: &str,
-    decision_identity: &kiln_core::types::ContentId,
+    decision_identity: &kiln_types::ContentId,
 ) -> Result<(), super::ControlResponse> {
     let observation =
         kiln_implementer::campaign::CampaignObservation::open(&profile.campaign_database)
@@ -41,7 +41,7 @@ fn verify_review_audience(
         .decisions
         .get(decision_identity)
         .ok_or_else(|| super::failure(404, "campaign_decision_unknown"))?;
-    if decision.kind == kiln_core::implementation::campaign::DecisionKind::RequiredReview
+    if decision.kind == kiln_impl_core::campaign::DecisionKind::RequiredReview
         && !grant.in_audience(super::queue::required_reviews(&state, &decision.member))
     {
         return Err(super::denied("campaign_command_denied"));

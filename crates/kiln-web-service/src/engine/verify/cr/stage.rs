@@ -4,8 +4,8 @@ struct ReadyBuild {
     project: String,
     repository: String,
     revision: String,
-    plan: kiln_core::build::BuildEffectPlan,
-    observation: kiln_core::build::BuildEvaluationObservation,
+    plan: kiln_ci_core::build::BuildEffectPlan,
+    observation: kiln_ci_core::build::BuildEvaluationObservation,
     product_paths: std::collections::BTreeMap<String, String>,
 }
 
@@ -86,10 +86,10 @@ fn load_ready_build(
     let is_completed_node = observed_node.is_some_and(|observed| {
         observed.terminal
             && observed.successful
-            && observed.state == kiln_core::workflow::WorkflowNodeState::Completed
+            && observed.state == kiln_ci_core::workflow::WorkflowNodeState::Completed
     });
     if evidence.node_id != node.id
-        || node.effect_class != kiln_core::workflow::WorkflowEffectClass::Build
+        || node.effect_class != kiln_ci_core::workflow::WorkflowEffectClass::Build
         || !is_completed_node
         || evidence.plan.candidate_id != workflow.candidate_id
         || evidence.plan.attempt_id != workflow.attempt_id
@@ -117,7 +117,7 @@ fn make_preview_binding(
     run_id: &str,
     ready: &ReadyBuild,
     selection: &crate::preview::PreviewSelection,
-) -> Result<kiln_core::preview::PreviewBinding, String> {
+) -> Result<kiln_ci_core::preview::PreviewBinding, String> {
     let product_name = ready
         .product_paths
         .iter()
@@ -138,11 +138,11 @@ fn make_preview_binding(
         .iter()
         .find(|product| product.name.as_str() == product_name)
         .ok_or("preview_product_missing")?;
-    Ok(kiln_core::preview::PreviewBinding {
+    Ok(kiln_ci_core::preview::PreviewBinding {
         project: ready.project.clone(),
         repository: ready.repository.clone(),
         revision: ready.revision.clone(),
-        run_id: kiln_core::RunId::new(run_id).map_err(|_| "preview_run_invalid")?,
+        run_id: kiln_types::RunId::new(run_id).map_err(|_| "preview_run_invalid")?,
         attempt_id: ready.plan.attempt_id.clone(),
         candidate_id: ready.plan.candidate_id.clone(),
         build_receipt: ready

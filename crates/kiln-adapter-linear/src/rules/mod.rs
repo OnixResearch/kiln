@@ -127,7 +127,7 @@ pub struct LinearIntakePolicy {
         default = "crate::defaults::none",
         skip_serializing_if = "Option::is_none"
     )]
-    pub base: Option<kiln_core::types::ExternalRef>,
+    pub base: Option<kiln_types::ExternalRef>,
     /// Optional target branch metadata hint (validated as a Git branch reference).
     #[serde(
         default = "crate::defaults::none",
@@ -136,17 +136,17 @@ pub struct LinearIntakePolicy {
     pub base_branch: Option<String>,
     /// Operator-supplied requested outcome.
     pub requested_outcome: String,
-    pub acceptance: Vec<kiln_core::implementation::AcceptanceObligation>,
+    pub acceptance: Vec<kiln_impl_core::AcceptanceObligation>,
     #[serde(
         default = "crate::defaults::empty_vec",
         skip_serializing_if = "Vec::is_empty"
     )]
-    pub dependencies: Vec<kiln_core::types::ContentId>,
+    pub dependencies: Vec<kiln_types::ContentId>,
     pub permitted_paths: Vec<String>,
     pub permitted_effects: std::collections::BTreeSet<String>,
-    pub verification_profile: kiln_core::types::ContentId,
-    pub budget: kiln_core::implementation::WorkBudget,
-    pub terminal_policy: kiln_core::implementation::TerminalPolicy,
+    pub verification_profile: kiln_types::ContentId,
+    pub budget: kiln_impl_core::WorkBudget,
+    pub terminal_policy: kiln_impl_core::TerminalPolicy,
     #[serde(default = "LinearPriorityMap::standard")]
     pub priority_map: LinearPriorityMap,
 }

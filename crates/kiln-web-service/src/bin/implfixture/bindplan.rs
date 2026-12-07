@@ -1,27 +1,27 @@
 fn build_attempt_binding(
-    actual: &kiln_core::implementation::ImplementationAttempt,
+    actual: &kiln_impl_core::ImplementationAttempt,
     worker_profile: String,
     model: String,
     route_identity: &str,
-) -> kiln_core::inventory::AttemptBinding {
+) -> kiln_ci_core::inventory::AttemptBinding {
     let local_source = "scripted-local-fixture".to_owned();
-    kiln_core::inventory::AttemptBinding {
+    kiln_ci_core::inventory::AttemptBinding {
         work_version: actual.work_identity.as_str().to_owned(),
         attempt: actual.identity.as_str().to_owned(),
         fence: actual.fence,
-        worker: kiln_core::inventory::FactRef {
+        worker: kiln_ci_core::inventory::FactRef {
             source: local_source.clone(),
             id: worker_profile,
         },
-        execution_grant: kiln_core::inventory::FactRef {
+        execution_grant: kiln_ci_core::inventory::FactRef {
             source: local_source.clone(),
             id: actual.identity.as_str().to_owned(),
         },
-        model_services: vec![kiln_core::inventory::FactRef {
+        model_services: vec![kiln_ci_core::inventory::FactRef {
             source: local_source.clone(),
             id: model,
         }],
-        request_admissions: vec![kiln_core::inventory::FactRef {
+        request_admissions: vec![kiln_ci_core::inventory::FactRef {
             source: local_source,
             id: route_identity.to_owned(),
         }],
@@ -32,29 +32,29 @@ pub(super) fn attach_plan_and_reserve(
     owner: &mut kiln_implementer::Implementer,
     flags: &std::collections::BTreeMap<String, String>,
     ctx: (
-        &kiln_core::implementation::ImplementationWork,
-        &kiln_core::implementation::ImplementationAttempt,
-        &kiln_core::types::ContentId,
+        &kiln_impl_core::ImplementationWork,
+        &kiln_impl_core::ImplementationAttempt,
+        &kiln_types::ContentId,
         &str,
     ),
     request: &mut serde_json::Value,
-    projected: Option<kiln_core::projection::materialization::ProjectedWorkspaceRoute>,
+    projected: Option<kiln_review_core::projection::materialization::ProjectedWorkspaceRoute>,
 ) -> Result<serde_json::Value, String> {
     let (work, actual, policy, route_identity) = ctx;
-    let mut plan: kiln_core::implementation::ImplementationDispatchPlan =
+    let mut plan: kiln_impl_core::ImplementationDispatchPlan =
         super::read_json(&super::required(flags, "--dispatch-plan-template")?)?;
     validate_plan_template(&plan, work, actual, projected.as_ref())?;
     let (worker_profile, model) = extract_profile_and_model(request, &plan)?;
     let requirements = build_work_needs(actual, policy, &plan, &worker_profile)?;
-    let native_profile = kiln_core::types::ContentId::from_blake3_hex(worker_profile.clone())
+    let native_profile = kiln_types::ContentId::from_blake3_hex(worker_profile.clone())
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
     let refs = build_attempt_binding(actual, worker_profile, model, route_identity);
-    plan.execution = Some(kiln_core::implementation::DispatchExecutionBindings {
+    plan.execution = Some(kiln_impl_core::DispatchExecutionBindings {
         requirements: requirements.clone(),
         attempt: refs,
         native_request_profile: Some(native_profile),
     });
-    let plan_identity = kiln_core::implementation::admit_dispatch_plan(work, actual, &plan)
+    let plan_identity = kiln_impl_core::admit_dispatch_plan(work, actual, &plan)
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
     let seed = request
         .as_object_mut()
@@ -76,7 +76,7 @@ pub(super) fn attach_plan_and_reserve(
     }
     super::slot::reserve_local_fixture(owner, actual, &plan, kiln_web_service::host::wall_ms())?;
     let now = kiln_web_service::host::wall_ms();
-    let observations: Vec<kiln_core::fair_admission::EligibilityInput> = owner
+    let observations: Vec<kiln_ci_core::fair_admission::EligibilityInput> = owner
         .admission_snapshot()?
         .eligibility
         .into_values()
@@ -100,10 +100,10 @@ pub(super) fn attach_plan_and_reserve(
 }
 
 fn validate_plan_template(
-    plan: &kiln_core::implementation::ImplementationDispatchPlan,
-    work: &kiln_core::implementation::ImplementationWork,
-    actual: &kiln_core::implementation::ImplementationAttempt,
-    projected: Option<&kiln_core::projection::materialization::ProjectedWorkspaceRoute>,
+    plan: &kiln_impl_core::ImplementationDispatchPlan,
+    work: &kiln_impl_core::ImplementationWork,
+    actual: &kiln_impl_core::ImplementationAttempt,
+    projected: Option<&kiln_review_core::projection::materialization::ProjectedWorkspaceRoute>,
 ) -> Result<(), String> {
     let is_paths_invalid = match projected {
         Some(route) => {
@@ -114,7 +114,7 @@ fn validate_plan_template(
         }
         None => plan.permitted_paths != vec!["src/scripted_model_result.txt".to_owned()],
     };
-    if plan.schema != kiln_core::implementation::DISPATCH_PLAN_SCHEMA
+    if plan.schema != kiln_impl_core::DISPATCH_PLAN_SCHEMA
         || plan.work_identity != actual.work_identity
         || plan.work_revision != actual.work_revision
         || plan.attempt_identity != actual.identity
@@ -138,7 +138,7 @@ fn validate_plan_template(
 
 fn extract_profile_and_model(
     request: &serde_json::Value,
-    plan: &kiln_core::implementation::ImplementationDispatchPlan,
+    plan: &kiln_impl_core::ImplementationDispatchPlan,
 ) -> Result<(String, String), String> {
     let envelope = request
         .get("envelope")
@@ -168,20 +168,20 @@ fn extract_profile_and_model(
 }
 
 fn build_work_needs(
-    actual: &kiln_core::implementation::ImplementationAttempt,
-    policy: &kiln_core::types::ContentId,
-    plan: &kiln_core::implementation::ImplementationDispatchPlan,
+    actual: &kiln_impl_core::ImplementationAttempt,
+    policy: &kiln_types::ContentId,
+    plan: &kiln_impl_core::ImplementationDispatchPlan,
     worker_profile: &str,
-) -> Result<kiln_core::inventory::WorkNeedsAttachment, String> {
-    kiln_core::inventory::WorkNeedsAttachment::new(
+) -> Result<kiln_ci_core::inventory::WorkNeedsAttachment, String> {
+    kiln_ci_core::inventory::WorkNeedsAttachment::new(
         actual.work_identity.clone(),
         actual.work_revision,
         policy.clone(),
-        kiln_core::inventory::WorkNeeds {
+        kiln_ci_core::inventory::WorkNeeds {
             work_version: actual.work_identity.as_str().to_owned(),
             task_family: "scripted_implementation".into(),
             output_contract: plan.expected_output.as_str().to_owned(),
-            definition: kiln_core::inventory::FactRef {
+            definition: kiln_ci_core::inventory::FactRef {
                 source: "scripted-local-fixture".into(),
                 id: "implementation-contract".into(),
             },
@@ -193,7 +193,7 @@ fn build_work_needs(
             execution_backend: "native_lattice_local".into(),
             model_backend: "scripted_local".into(),
             context_tokens: 4096,
-            execution_resources: vec![kiln_core::inventory::ResourceRequirement {
+            execution_resources: vec![kiln_ci_core::inventory::ResourceRequirement {
                 unit: "worker_requests".into(),
                 amount: 1,
             }],

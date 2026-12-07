@@ -1,20 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::projection::authority::PathScope;
-use kiln_core::projection::disclosure::ViewCeiling;
-use kiln_core::projection::manifest_store::{
+use kiln_review_core::projection::authority::PathScope;
+use kiln_review_core::projection::disclosure::ViewCeiling;
+use kiln_review_core::projection::manifest_store::{
     BrokerDenial, BrokerRevocationState, BrokerTargetKind, BrokerTicketRequest, BrokerTicketScope,
     CasCondition, EvictionDecision, EvictionPolicy, MAX_MANIFEST_ENVELOPE_BYTES,
     ManifestLifecycleStage, RetentionRoot, RetentionRootKind, StorageTier, TierPresence,
 };
-use kiln_core::projection::{
+use kiln_review_core::projection::{
     ComponentVersion, Coverage, DEFINITION_SCHEMA, DependencyDeclaration, EntryKind,
     GeneratedInputs, Mount, ProjectionDefinition, ProjectionFacts, ProjectionOperation,
     ProjectionProfile, ProviderBinding, RepositoryEnrollment, RepositoryLocator,
     ResolvedProjectionManifest, Selection, SourceCapability, SourceEntry, TargetProfile,
     admit_definition, admit_repositories, resolve,
 };
-use kiln_core::types::{ContentId, ExternalRef, ProviderProfileId};
+use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
 
 use super::super::*;
 use super::support::{TEST_MAXIMUM_BYTES, admitted, reference};
@@ -35,7 +35,7 @@ fn digest_bytes(bytes: &[u8]) -> ContentId {
     ))
 }
 
-fn projection_def(id: &str, root: &str, include: Vec<&str>) -> kiln_core::projection::AdmittedDefinition {
+fn projection_def(id: &str, root: &str, include: Vec<&str>) -> kiln_review_core::projection::AdmittedDefinition {
     let def = ProjectionDefinition {
         schema: DEFINITION_SCHEMA.to_string(),
         id: id.to_string(),

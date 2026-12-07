@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use kiln_adapter_pijul::{PijulDeltaBridge, PijulSourceProfile};
-use kiln_core::source::PijulEntryKind;
+use kiln_ci_core::source::PijulEntryKind;
 use kiln_provider_api::PortFailure;
 use kiln_provider_api::workspace_branch::{
     BranchCreateRequest, PijulComposeRequest, PijulDeltaPort, SplitViewPolicy, WorkspaceMountPort,

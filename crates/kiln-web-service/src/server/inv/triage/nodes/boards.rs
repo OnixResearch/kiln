@@ -1,16 +1,16 @@
 //! Attention item builders for campaign decisions and unapplied effects.
 
 fn decision_actions(
-    state: &kiln_core::implementation::campaign::DecisionRequestState,
+    state: &kiln_impl_core::campaign::DecisionRequestState,
     scope: &str,
     has_cairn_change: bool,
 ) -> Vec<&'static str> {
     let mut actions = Vec::with_capacity(3);
-    if *state == kiln_core::implementation::campaign::DecisionRequestState::Outstanding
+    if *state == kiln_impl_core::campaign::DecisionRequestState::Outstanding
         && scope == "current"
     {
         actions.push("resolve_decision");
-    } else if *state == kiln_core::implementation::campaign::DecisionRequestState::Unissued {
+    } else if *state == kiln_impl_core::campaign::DecisionRequestState::Unissued {
         actions.push("issue_decision");
     }
     actions.push("inspect");
@@ -21,15 +21,15 @@ fn decision_actions(
 }
 
 fn build_campaign_decision_item(
-    state: &kiln_core::implementation::campaign::CampaignState,
+    state: &kiln_impl_core::campaign::CampaignState,
     store_version: u64,
-    decision: &kiln_core::implementation::campaign::HumanDecisionRequest,
+    decision: &kiln_impl_core::campaign::HumanDecisionRequest,
     now_ms: u64,
 ) -> super::super::data::UnifiedAttentionItem {
     let cairn_change = super::super::merge::member_cairn_change(state, &decision.member);
     let scope = kiln_cairn_service::cairn_workspace::decision_scope(state, decision);
     let severity = if decision.state
-        == kiln_core::implementation::campaign::DecisionRequestState::Outstanding
+        == kiln_impl_core::campaign::DecisionRequestState::Outstanding
     {
         super::super::data::AttentionSeverity::High
     } else {
@@ -79,8 +79,8 @@ fn build_campaign_decision_item(
 }
 
 fn build_campaign_effect_item(
-    state: &kiln_core::implementation::campaign::CampaignState,
-    effect: &kiln_core::implementation::campaign::PendingEffect,
+    state: &kiln_impl_core::campaign::CampaignState,
+    effect: &kiln_impl_core::campaign::PendingEffect,
 ) -> super::super::data::UnifiedAttentionItem {
     let cairn_change = super::super::merge::member_cairn_change(state, &effect.member);
     super::super::data::UnifiedAttentionItem {
@@ -131,7 +131,7 @@ fn build_campaign_effect_item(
 }
 
 pub(super) fn append_campaign_items(
-    campaigns: &[(kiln_core::implementation::campaign::CampaignState, u64)],
+    campaigns: &[(kiln_impl_core::campaign::CampaignState, u64)],
     now_ms: u64,
     known_repositories: &mut std::collections::BTreeSet<String>,
     sink: &mut super::super::data::AttentionSink,
@@ -146,8 +146,8 @@ pub(super) fn append_campaign_items(
             }
             if matches!(
                 decision.state,
-                kiln_core::implementation::campaign::DecisionRequestState::Outstanding
-                    | kiln_core::implementation::campaign::DecisionRequestState::Unissued
+                kiln_impl_core::campaign::DecisionRequestState::Outstanding
+                    | kiln_impl_core::campaign::DecisionRequestState::Unissued
             ) {
                 sink.push(build_campaign_decision_item(
                     state,
@@ -164,8 +164,8 @@ pub(super) fn append_campaign_items(
             let is_pending = !effect.progress_applied
                 && matches!(
                     effect.state,
-                    kiln_core::implementation::campaign::EffectState::Unknown
-                        | kiln_core::implementation::campaign::EffectState::IntentPersisted
+                    kiln_impl_core::campaign::EffectState::Unknown
+                        | kiln_impl_core::campaign::EffectState::IntentPersisted
                 );
             if is_pending {
                 sink.push(build_campaign_effect_item(state, effect));

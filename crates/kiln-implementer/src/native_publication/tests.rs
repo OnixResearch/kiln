@@ -8,11 +8,11 @@ fn id(value: char) -> ContentId {
 #[test]
 fn retained_intent_resume_matches_only_the_same_operation_scope() {
     let external = |native_id: char, object_type: &str| {
-        kiln_core::types::ExternalRef::new("git", object_type, &native_id.to_string().repeat(40))
+        kiln_types::ExternalRef::new("git", object_type, &native_id.to_string().repeat(40))
             .unwrap_or_else(|error| unreachable!("fixture reference failed: {}", error.message))
     };
     let plan = NativeGitPlan {
-        schema: kiln_core::implementation::NATIVE_GIT_SCHEMA.into(),
+        schema: kiln_impl_core::NATIVE_GIT_SCHEMA.into(),
         work_identity: id('1'),
         work_revision: 2,
         attempt: id('2'),
@@ -45,19 +45,19 @@ fn retained_intent_resume_matches_only_the_same_operation_scope() {
 }
 
 use crate::admission::AdmissionCommand;
-use kiln_core::change_review::{
+use kiln_review_core::change_review::{
     self, AgentVotes, CiCheck, CiFact, Command as ReviewCommand, Facts, OwnershipPolicy,
     Policy as ReviewPolicy, ReviewState, ReviewerRole, Revision, SourceFact, VoteValue,
 };
-use kiln_core::fair_admission::AdmissionPolicy;
-use kiln_core::implementation::{
+use kiln_ci_core::fair_admission::AdmissionPolicy;
+use kiln_impl_core::{
     AcceptanceObligation, CANDIDATE_HANDOFF_SCHEMA, CandidateEvidence, CandidateHandoff,
     CandidateVerification, Enrollment, EvidenceKind, EvidenceOutcome, IMPLEMENTATION_WORK_SCHEMA,
     ImplementationWork, SourceRef, TerminalPolicy, VERIFICATION_SCHEMA, WorkBudget, WorkSourceKind,
     acceptance_digest,
 };
-use kiln_core::operations::FairnessStrategy;
-use kiln_core::types::{Alias, ExternalRef, ProviderProfileId};
+use kiln_ci_core::operations::FairnessStrategy;
+use kiln_types::{Alias, ExternalRef, ProviderProfileId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -321,7 +321,7 @@ struct NativeFixture {
     base_oid: Oid,
     candidate_oid: Oid,
     work: ImplementationWork,
-    attempt: kiln_core::implementation::ImplementationAttempt,
+    attempt: kiln_impl_core::ImplementationAttempt,
     review: NativeGitReviewAuthority,
     plan: NativeGitPlan,
     plan_id: ContentId,
@@ -454,7 +454,7 @@ impl NativeFixture {
             .begin_verification(&claim.identity, claim.fence, 4)
             .unwrap_or_else(|error| unreachable!("verification start failed: {error}"));
         let handoff_id =
-            kiln_core::implementation::admit_candidate_handoff(&work, &claim, &handoff)
+            kiln_impl_core::admit_candidate_handoff(&work, &claim, &handoff)
                 .unwrap_or_else(|_| unreachable!());
         let verification = CandidateVerification {
             schema: VERIFICATION_SCHEMA.into(),
@@ -502,11 +502,11 @@ impl NativeFixture {
             .unwrap_or_else(|_| unreachable!())
             .unwrap_or_else(|| unreachable!());
         let handoff_id =
-            kiln_core::implementation::admit_candidate_handoff(&work, &attempt, &handoff)
+            kiln_impl_core::admit_candidate_handoff(&work, &attempt, &handoff)
                 .unwrap_or_else(|error| {
                     unreachable!("retained handoff identity failed: {}", error.message)
                 });
-        let verification_id = kiln_core::implementation::admit_candidate_verification(
+        let verification_id = kiln_impl_core::admit_candidate_verification(
             &work,
             &attempt,
             &handoff,
@@ -517,7 +517,7 @@ impl NativeFixture {
         });
         let review = review_authority(&candidate, &base);
         let mut plan = NativeGitPlan {
-            schema: kiln_core::implementation::NATIVE_GIT_SCHEMA.into(),
+            schema: kiln_impl_core::NATIVE_GIT_SCHEMA.into(),
             work_identity: work.identity().unwrap_or_else(|_| unreachable!()),
             work_revision: work.revision,
             attempt: claim.identity.clone(),
@@ -671,7 +671,7 @@ fn valid_lifecycle(
                 .work
                 .aliases
                 .iter()
-                .find(|alias| alias.kind == kiln_core::implementation::WorkSourceKind::CairnTask)
+                .find(|alias| alias.kind == kiln_impl_core::WorkSourceKind::CairnTask)
                 .cloned()
                 .unwrap_or_else(|| unreachable!("Cairn task alias absent")),
             handoff: fixture.plan.handoff.clone(),

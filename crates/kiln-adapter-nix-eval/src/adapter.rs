@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use kiln_core::discovery::{
+use kiln_ci_core::discovery::{
     DiscoveryCompletionFacts, DiscoveryEffectPlan, DiscoveryObservation, GcRootDecision,
     GcRootObservation, GcRootState, ProcessCompletionFact, ReadyDerivation, StreamDiscoveryBounds,
     TaskProposal, admit_discovery_observation, decide_gc_root_handoff,
 };
-use kiln_core::types::{Alias, Diagnostic, EffectId, ExternalRef, TaskId};
+use kiln_types::{Alias, Diagnostic, EffectId, ExternalRef, TaskId};
 use kiln_provider_api::{DiscoveryPort, PortFailure, PortResult};
 
 use crate::mapping::{
@@ -65,7 +65,7 @@ impl<R: NixEvalRuntime> NixEvalAdapter<R> {
     }
 
     /// Run the pinned `nix-eval-jobs` cohort and stream bounded attribute and
-    /// evaluation-error records into [`kiln_core::discovery::DiscoveryReducer`],
+    /// evaluation-error records into [`kiln_ci_core::discovery::DiscoveryReducer`],
     /// emitting ready derivations via `on_ready` before discovery completes.
     ///
     /// Fails closed on any evaluator crash, SIGKILL, timeout, cancellation,
@@ -273,7 +273,7 @@ impl<R: NixEvalRuntime> NixEvalAdapter<R> {
 }
 
 impl<R: NixEvalRuntime> DiscoveryPort for NixEvalAdapter<R> {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.profile.provider
     }
 
@@ -506,7 +506,7 @@ fn invalid_stream(error: PortFailure) -> StreamAdmission {
     };
     StreamAdmission {
         jobs: Vec::new(),
-        errors: vec![kiln_core::discovery::DiscoveredJobError {
+        errors: vec![kiln_ci_core::discovery::DiscoveredJobError {
             attribute: Alias::new("stream").unwrap_or_else(|_| unreachable!()),
             diagnostic,
             fatal: true,

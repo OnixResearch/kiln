@@ -8,11 +8,11 @@
 //! executable until the owner re-admits it with new exact identities.
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::implementation::selected_work::{
+use kiln_impl_core::selected_work::{
     AdmittedSelectedWork, AttemptSnapshotContract, EvidenceKind, NodeSelection, ObligationNode,
     guidance_projection,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

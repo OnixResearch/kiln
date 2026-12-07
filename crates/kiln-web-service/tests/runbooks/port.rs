@@ -1,5 +1,5 @@
 pub struct Backend {
-    pub plan: Option<kiln_core::workflow::WorkflowEffectPlan>,
+    pub plan: Option<kiln_ci_core::workflow::WorkflowEffectPlan>,
     pub sequence: u64,
     pub is_terminal: bool,
     pub is_cancelled: bool,
@@ -21,7 +21,7 @@ impl Backend {
 }
 
 pub struct StubWorkflow {
-    pub profile: kiln_core::provider::CapabilityProfile,
+    pub profile: kiln_ci_core::provider::CapabilityProfile,
     pub backend: std::sync::Arc<parking_lot::Mutex<Backend>>,
 }
 
@@ -36,49 +36,49 @@ fn make_ref(
     provider: &str,
     kind: &str,
     id: &str,
-) -> kiln_provider_api::PortResult<kiln_core::types::ExternalRef> {
-    kiln_core::types::ExternalRef::new(provider, kind, id)
+) -> kiln_provider_api::PortResult<kiln_types::ExternalRef> {
+    kiln_types::ExternalRef::new(provider, kind, id)
         .map_err(kiln_provider_api::PortFailure::Domain)
 }
 
 fn resolve_states(
     state: &Backend,
 ) -> (
-    kiln_core::workflow::WorkflowNodeState,
-    kiln_core::workflow::WorkflowState,
-    kiln_core::domain::Outcome,
+    kiln_ci_core::workflow::WorkflowNodeState,
+    kiln_ci_core::workflow::WorkflowState,
+    kiln_ci_core::domain::Outcome,
 ) {
     if state.is_cancelled {
         (
-            kiln_core::workflow::WorkflowNodeState::Cancelled,
-            kiln_core::workflow::WorkflowState::Cancelled,
-            kiln_core::domain::Outcome::Cancelled,
+            kiln_ci_core::workflow::WorkflowNodeState::Cancelled,
+            kiln_ci_core::workflow::WorkflowState::Cancelled,
+            kiln_ci_core::domain::Outcome::Cancelled,
         )
     } else if state.is_failed {
         (
-            kiln_core::workflow::WorkflowNodeState::Failed,
-            kiln_core::workflow::WorkflowState::Failed,
-            kiln_core::domain::Outcome::DomainFailure,
+            kiln_ci_core::workflow::WorkflowNodeState::Failed,
+            kiln_ci_core::workflow::WorkflowState::Failed,
+            kiln_ci_core::domain::Outcome::DomainFailure,
         )
     } else if state.is_terminal {
         (
-            kiln_core::workflow::WorkflowNodeState::Completed,
-            kiln_core::workflow::WorkflowState::Completed,
-            kiln_core::domain::Outcome::Success,
+            kiln_ci_core::workflow::WorkflowNodeState::Completed,
+            kiln_ci_core::workflow::WorkflowState::Completed,
+            kiln_ci_core::domain::Outcome::Success,
         )
     } else {
         (
-            kiln_core::workflow::WorkflowNodeState::Running,
-            kiln_core::workflow::WorkflowState::Running,
-            kiln_core::domain::Outcome::Pending,
+            kiln_ci_core::workflow::WorkflowNodeState::Running,
+            kiln_ci_core::workflow::WorkflowState::Running,
+            kiln_ci_core::domain::Outcome::Pending,
         )
     }
 }
 
 fn observation(
-    plan: &kiln_core::workflow::WorkflowEffectPlan,
+    plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
     state: &Backend,
-) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
     let is_done = state.is_terminal || state.is_cancelled || state.is_failed;
     let is_ok = state.is_terminal && !state.is_cancelled && !state.is_failed;
     let (node_state, workflow_state, outcome) = resolve_states(state);
@@ -89,7 +89,7 @@ fn observation(
         } else {
             None
         };
-        nodes.push(kiln_core::workflow::WorkflowNodeObservation {
+        nodes.push(kiln_ci_core::workflow::WorkflowNodeObservation {
             node_id: node.id.clone(),
             state: node_state,
             terminal: is_done,
@@ -103,7 +103,7 @@ fn observation(
     } else {
         None
     };
-    Ok(kiln_core::workflow::WorkflowObservation {
+    Ok(kiln_ci_core::workflow::WorkflowObservation {
         effect_id: plan.effect_id.clone(),
         attempt_id: plan.attempt_id.clone(),
         candidate_id: plan.candidate_id.clone(),
@@ -125,14 +125,14 @@ fn observation(
 }
 
 impl kiln_provider_api::WorkflowPort for StubWorkflow {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.profile
     }
 
     fn dispatch(
         &mut self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut state = self.backend.lock();
         state.dispatches = state.dispatches.saturating_add(1);
         state.plan = Some(plan.clone());
@@ -141,16 +141,16 @@ impl kiln_provider_api::WorkflowPort for StubWorkflow {
 
     fn recover_dispatch(
         &mut self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let state = self.backend.lock();
         observation(plan, &state)
     }
 
     fn observe(
         &mut self,
-        _: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        _: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let state = self.backend.lock();
         let plan = state
             .plan
@@ -161,8 +161,8 @@ impl kiln_provider_api::WorkflowPort for StubWorkflow {
 
     fn control(
         &mut self,
-        request: &kiln_core::workflow::WorkflowControlRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        request: &kiln_ci_core::workflow::WorkflowControlRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut state = self.backend.lock();
         assert_eq!(request.expected_sequence, state.sequence);
         state.sequence = state.sequence.saturating_add(1);
@@ -177,18 +177,18 @@ impl kiln_provider_api::WorkflowPort for StubWorkflow {
 
     fn reconcile(
         &mut self,
-        id: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        id: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         self.observe(id)
     }
 
     fn read_log(
         &mut self,
-        request: &kiln_core::workflow::WorkflowLogReadRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowLogChunk> {
+        request: &kiln_ci_core::workflow::WorkflowLogReadRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowLogChunk> {
         let bytes = b"runbook log\n";
-        Ok(kiln_core::workflow::WorkflowLogChunk {
-            reference: kiln_core::workflow::WorkflowLogReference {
+        Ok(kiln_ci_core::workflow::WorkflowLogChunk {
+            reference: kiln_ci_core::workflow::WorkflowLogReference {
                 node_id: request.node_id.clone(),
                 stream: request.stream,
                 reference: make_ref("lattice", "log", "runbook-log")?,

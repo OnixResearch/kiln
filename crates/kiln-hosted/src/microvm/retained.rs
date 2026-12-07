@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bounded_exec::{Completion, Input};
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_microvm::backend::{VmmBackend, cloud_hypervisor_restore};
 use kiln_microvm::retained::{ControlKind, OwnerToken, RetainedSession, RetainedState};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};

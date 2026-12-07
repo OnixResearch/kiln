@@ -9,12 +9,12 @@ fn assert_missing_and_corrupt_refused(fixture: &super::harness::Fixture) {
         (
             "crates/kiln-core/Cargo.toml",
             cargo,
-            kiln_core::projection::EntryKind::File,
+            kiln_review_core::projection::EntryKind::File,
         ),
         (
             "crates/kiln-core/src/lib.rs",
             absent,
-            kiln_core::projection::EntryKind::File,
+            kiln_review_core::projection::EntryKind::File,
         ),
     ]);
     assert!(super::harness::prep_input(&fixture.store, &missing, &fixture.repository).is_err());
@@ -45,12 +45,12 @@ fn assert_missing_and_corrupt_refused(fixture: &super::harness::Fixture) {
         (
             "crates/kiln-core/Cargo.toml",
             cargo,
-            kiln_core::projection::EntryKind::File,
+            kiln_review_core::projection::EntryKind::File,
         ),
         (
             "crates/kiln-core/src/lib.rs",
             damaged,
-            kiln_core::projection::EntryKind::File,
+            kiln_review_core::projection::EntryKind::File,
         ),
     ]);
     assert!(super::harness::prep_input(&fixture.store, &corrupt, &reopened).is_err());
@@ -59,7 +59,7 @@ fn assert_missing_and_corrupt_refused(fixture: &super::harness::Fixture) {
 
 fn assert_damaged_and_truncated_refused(
     fixture: &super::harness::Fixture,
-    plan: &kiln_core::projection::materialization::MaterializationPlan,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
 ) {
     // A published input damaged afterwards is not reused.
     let input = super::harness::ok(super::harness::prep_input(
@@ -92,7 +92,7 @@ fn assert_damaged_and_truncated_refused(
 
 fn assert_unbound_directories_refused(
     fixture: &super::harness::Fixture,
-    plan: &kiln_core::projection::materialization::MaterializationPlan,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
 ) {
     // A directory without its binding is neither reused nor overwritten.
     let unbound_store = super::harness::private(fixture.root.path().join("unbound-store"));
@@ -172,7 +172,7 @@ fn an_overlay_is_prepared_and_resumed_only_for_its_exact_pin() {
 
     // A pin naming another source, definition, manifest or profile than the
     // plan is refused, even though its overlay generation is consistent.
-    type Mutation = fn(&mut kiln_core::projection::materialization::WorkspacePin);
+    type Mutation = fn(&mut kiln_review_core::projection::materialization::WorkspacePin);
     let changes: [Mutation; 4] = [
         |pin| pin.source = super::harness::external("git", "commit", &"c".repeat(40)),
         |pin| pin.definition = super::harness::content("other-definition"),

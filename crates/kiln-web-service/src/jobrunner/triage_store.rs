@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use kiln_core::ci_scheduler::AttemptLineageRecord;
-use kiln_core::failure_triage::{FailureClass, RepairPriority, RepairWorkSpec, RetryHistory};
-use kiln_core::mneme_recall::{EnrichedRepairDispatch, MnemeRepairMemoryEntry};
-use kiln_core::monorepo::blake3_framed_identity;
-use kiln_core::types::ContentId;
+use kiln_ci_core::ci_scheduler::AttemptLineageRecord;
+use kiln_ci_core::failure_triage::{FailureClass, RepairPriority, RepairWorkSpec, RetryHistory};
+use kiln_ci_core::mneme_recall::{EnrichedRepairDispatch, MnemeRepairMemoryEntry};
+use kiln_ci_core::monorepo::blake3_framed_identity;
+use kiln_types::ContentId;
 
 use crate::jobrunner::exec::cfg::WorkerProfile;
 use crate::jobrunner::rpc::http::RunBinding;
@@ -136,7 +136,7 @@ pub(crate) fn load_retry_history(
     default_max_auto_retries: u8,
 ) -> Result<RetryHistory, String> {
     let ledger = load_ledger(state_dir)?;
-    let bounded_max = default_max_auto_retries.min(kiln_core::failure_triage::MAX_AUTO_RETRIES);
+    let bounded_max = default_max_auto_retries.min(kiln_ci_core::failure_triage::MAX_AUTO_RETRIES);
     match ledger.entries.get(key) {
         Some(entry) => Ok(RetryHistory {
             prior_attempts: entry.history.prior_attempts,
@@ -144,7 +144,7 @@ pub(crate) fn load_retry_history(
                 .history
                 .max_auto_retries
                 .max(bounded_max)
-                .min(kiln_core::failure_triage::MAX_AUTO_RETRIES),
+                .min(kiln_ci_core::failure_triage::MAX_AUTO_RETRIES),
             previously_passed_on_same_snapshot: entry.history.previously_passed_on_same_snapshot,
         }),
         None => Ok(RetryHistory {

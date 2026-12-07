@@ -1,5 +1,5 @@
 use super::*;
-use kiln_core::implementation::*;
+use kiln_impl_core::*;
 use kiln_implementer::publication_effects::CairnLifecycleAction;
 
 fn id(c: char) -> ContentId {

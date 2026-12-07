@@ -3,13 +3,13 @@ use std::io::Write as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn make_claim(scope: kiln_core::fleet::FleetScope) -> Result<kiln_core::fleet::FleetClaim, String> {
-    let identity = kiln_core::types::ContentId::from_blake3_hex("f".repeat(64))
+fn make_claim(scope: kiln_fleet_core::FleetScope) -> Result<kiln_fleet_core::FleetClaim, String> {
+    let identity = kiln_types::ContentId::from_blake3_hex("f".repeat(64))
         .map_err(|e| format!("{e:?}"))?;
-    Ok(kiln_core::fleet::FleetClaim {
+    Ok(kiln_fleet_core::FleetClaim {
         identity,
         scope,
-        holder: kiln_core::fleet::FleetAgent {
+        holder: kiln_fleet_core::FleetAgent {
             tool: "codex".into(),
             host: "aspen3".into(),
             session: "s-claim".into(),
@@ -19,10 +19,10 @@ fn make_claim(scope: kiln_core::fleet::FleetScope) -> Result<kiln_core::fleet::F
         initial_fence: None,
         granted_ms: 1_000,
         expires_ms: 600_000,
-        state: kiln_core::fleet::ClaimState::Open,
+        state: kiln_fleet_core::ClaimState::Open,
         attempt: None,
-        claim_mirror: kiln_core::fleet::MirrorStatus::Posted { message_id: None },
-        release_mirror: kiln_core::fleet::MirrorStatus::Pending,
+        claim_mirror: kiln_fleet_core::MirrorStatus::Posted { message_id: None },
+        release_mirror: kiln_fleet_core::MirrorStatus::Pending,
         extra_scopes: Vec::new(),
         touched: Vec::new(),
         pinned: Vec::new(),
@@ -64,29 +64,29 @@ fn serve_once(
 fn live_claims_rejects_uncanonical_and_malformed_claim_scopes() -> TestResult {
     let cases = [
         (
-            make_claim(kiln_core::fleet::FleetScope {
-                target: kiln_core::fleet::FleetTarget::Repository("OnixResearch/Kiln".into()),
-                path: kiln_core::fleet::ScopePath::Whole,
+            make_claim(kiln_fleet_core::FleetScope {
+                target: kiln_fleet_core::FleetTarget::Repository("OnixResearch/Kiln".into()),
+                path: kiln_fleet_core::ScopePath::Whole,
             })?,
             false,
         ),
         (
-            make_claim(kiln_core::fleet::FleetScope {
-                target: kiln_core::fleet::FleetTarget::Repository("onixresearch/kiln".into()),
-                path: kiln_core::fleet::ScopePath::Path("./crates/".into()),
+            make_claim(kiln_fleet_core::FleetScope {
+                target: kiln_fleet_core::FleetTarget::Repository("onixresearch/kiln".into()),
+                path: kiln_fleet_core::ScopePath::Path("./crates/".into()),
             })?,
             false,
         ),
         (
-            make_claim(kiln_core::fleet::FleetScope {
-                target: kiln_core::fleet::FleetTarget::Repository("onixresearch/kiln".into()),
-                path: kiln_core::fleet::ScopePath::Path("crates/../secret".into()),
+            make_claim(kiln_fleet_core::FleetScope {
+                target: kiln_fleet_core::FleetTarget::Repository("onixresearch/kiln".into()),
+                path: kiln_fleet_core::ScopePath::Path("crates/../secret".into()),
             })?,
             false,
         ),
         (
             make_claim(
-                kiln_core::fleet::parse_scope_text("OnixResearch/Kiln .")
+                kiln_fleet_core::parse_scope_text("OnixResearch/Kiln .")
                     .map_err(|e| format!("{e:?}"))?,
             )?,
             true,

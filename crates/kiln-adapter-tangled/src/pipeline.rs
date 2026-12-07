@@ -3,20 +3,20 @@
 //! One admitted event and one exact acquisition become one Tangled pipeline
 //! holding one Kiln run per matched reviewed workflow. Each run is a
 //! `WorkflowEffectPlan` bound to the exact object id, with
-//! `kiln_core::domain` events recording its lifecycle.
+//! `kiln_ci_core::domain` events recording its lifecycle.
 
 use kiln_codec::encode_and_identify;
-use kiln_core::domain::{Command, CommandEnvelope, Event, Outcome, State, decide, evolve};
-use kiln_core::monorepo::ChangedFiles;
-use kiln_core::types::{
+use kiln_ci_core::domain::{Command, CommandEnvelope, Event, Outcome, State, decide, evolve};
+use kiln_ci_core::monorepo::ChangedFiles;
+use kiln_types::{
     Alias, AttemptId, CONTRACT_VERSION_V1, CandidateId, CommandId, ContentId, EffectId,
     ExternalRef, Limits, PipelineRevisionId, PolicyId, ProviderProfileId, RunId,
 };
-use kiln_core::untrusted::{
+use kiln_ci_core::untrusted::{
     ApprovalRejection, ApproveUntrustedRun, Approver, ApproverAuthority, UntrustedGate,
     decide_approval,
 };
-use kiln_core::workflow::{
+use kiln_ci_core::workflow::{
     WorkflowEffectClass, WorkflowEffectPlan, WorkflowNode, WorkflowObservation,
     WorkflowSourceContext, WorkflowState, admit_workflow_observation, validate_workflow_plan,
 };
@@ -380,7 +380,7 @@ fn plan_run(
     } else {
         &workflow.untrusted_policy_id
     };
-    let core = |_: kiln_core::types::Diagnostic| internal("tangled_run_plan");
+    let core = |_: kiln_types::Diagnostic| internal("tangled_run_plan");
     let run = run_identity.as_str();
     let plan = WorkflowEffectPlan {
         effect_id: EffectId::new(format!("tangled-effect-{run}")).map_err(core)?,

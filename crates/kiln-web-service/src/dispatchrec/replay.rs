@@ -1,16 +1,16 @@
 pub(super) struct RecoverInput<'a> {
     pub(super) config: &'a super::RecoveryConfig,
     pub(super) database: &'a std::path::Path,
-    pub(super) identity: &'a kiln_core::types::ContentId,
+    pub(super) identity: &'a kiln_types::ContentId,
     pub(super) fence: u64,
-    pub(super) work: &'a kiln_core::types::ContentId,
-    pub(super) plan: &'a kiln_core::types::ContentId,
+    pub(super) work: &'a kiln_types::ContentId,
+    pub(super) plan: &'a kiln_types::ContentId,
 }
 
 pub(super) fn unknown(
-    identity: &kiln_core::types::ContentId,
+    identity: &kiln_types::ContentId,
     fence: u64,
-    work: &kiln_core::types::ContentId,
+    work: &kiln_types::ContentId,
 ) -> crate::engine::ApiResponse {
     super::json_response(
         503,
@@ -59,7 +59,7 @@ fn is_dispatch_record_eligible(
     })
 }
 
-fn recover_via_transport(input: &RecoverInput<'_>) -> Option<kiln_core::types::ExternalRef> {
+fn recover_via_transport(input: &RecoverInput<'_>) -> Option<kiln_types::ExternalRef> {
     let mut transport = kiln_adapter_lattice::UnixWorkflowExchange::new(
         input.config.profile.socket_path.clone(),
         input.config.profile.transport_profile.clone(),
@@ -73,7 +73,7 @@ fn recover_via_transport(input: &RecoverInput<'_>) -> Option<kiln_core::types::E
         &input.config.request,
     )
     .ok()?;
-    kiln_core::types::ExternalRef::new("lattice", "workflow", accepted.execution_identity.as_str())
+    kiln_types::ExternalRef::new("lattice", "workflow", accepted.execution_identity.as_str())
         .ok()
 }
 

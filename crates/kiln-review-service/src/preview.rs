@@ -9,7 +9,7 @@ pub mod observation;
 pub mod retention;
 pub mod service;
 
-use kiln_core::{
+use kiln_ci_core::{
     build::{BuildEffectPlan, BuildEvaluationObservation},
     preview::{PreviewBinding, PreviewDescriptor, admit_preview},
 };
@@ -19,7 +19,7 @@ use std::{fs::File, io::Read, path::Path};
 /// successful run that was superseded by a later failure or incomplete run.
 pub fn selected_successful_ci_run<'a>(
     selected_run: Option<&str>,
-    facts: &'a [kiln_core::change_review::CiFact],
+    facts: &'a [kiln_review_core::change_review::CiFact],
     project: &str,
     repository: &str,
     revision: &str,
@@ -67,9 +67,9 @@ pub struct PreviewSelection {
     pub root_path: String,
     pub executable: String,
     pub arguments: Vec<String>,
-    pub trust_identity: kiln_core::ContentId,
+    pub trust_identity: kiln_types::ContentId,
     pub public_keys: Vec<String>,
-    pub limits: kiln_core::preview::PreviewLimits,
+    pub limits: kiln_ci_core::preview::PreviewLimits,
 }
 
 pub fn enforce_policy(
@@ -106,7 +106,7 @@ pub fn produce(
     } = input;
     let closure = nix.runtime_members(&selection.root_path, scratch)?;
     let descriptor = PreviewDescriptor {
-        version: kiln_core::preview::PREVIEW_VERSION,
+        version: kiln_ci_core::preview::PREVIEW_VERSION,
         binding: current.clone(),
         platform: plan.platform.clone(),
         root_path: selection.root_path,
@@ -132,7 +132,7 @@ pub fn produce(
         request.descriptor.limits.expires_at,
     )?;
     nix.export(&request.descriptor, verified.path())?;
-    kiln_core::preview::validate_descriptor(&request.descriptor, service::now()?)
+    kiln_ci_core::preview::validate_descriptor(&request.descriptor, service::now()?)
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
     Ok(request)
 }
@@ -209,7 +209,7 @@ mod tests {
     }
     #[test]
     fn only_selected_current_full_clean_successful_run_can_back_preview() {
-        use kiln_core::change_review::CiFact;
+        use kiln_review_core::change_review::CiFact;
         let successful = CiFact {
             project: "p".into(),
             repository: "r".into(),

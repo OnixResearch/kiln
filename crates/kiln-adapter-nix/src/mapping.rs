@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use kiln_core::build::{
+use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
     BuildProductObservation, admit_build_evaluation, validate_build_effect_plan,
 };
-use kiln_core::types::{ContentId, Diagnostic, EffectId};
+use kiln_types::{ContentId, Diagnostic, EffectId};
 use kiln_provider_api::{PortFailure, PortResult};
 
 use crate::profile::NixBuildProfile;

@@ -82,16 +82,16 @@ pub(super) fn release(root: &std::path::Path) {
     }
 }
 
-pub(super) fn digest(bytes: &[u8]) -> super::types::Result<kiln_core::types::ContentId> {
-    kiln_core::types::ContentId::from_blake3_hex(blake3::hash(bytes).to_hex().to_string())
+pub(super) fn digest(bytes: &[u8]) -> super::types::Result<kiln_types::ContentId> {
+    kiln_types::ContentId::from_blake3_hex(blake3::hash(bytes).to_hex().to_string())
         .map_err(diagnostic)
 }
 
-pub(super) fn diagnostic(error: kiln_core::types::Diagnostic) -> Box<dyn std::error::Error> {
+pub(super) fn diagnostic(error: kiln_types::Diagnostic) -> Box<dyn std::error::Error> {
     format!("{}: {}", error.code, error.message).into()
 }
 
-pub(super) fn diagnostics(errors: Vec<kiln_core::types::Diagnostic>) -> Box<dyn std::error::Error> {
+pub(super) fn diagnostics(errors: Vec<kiln_types::Diagnostic>) -> Box<dyn std::error::Error> {
     errors
         .into_iter()
         .map(|error| format!("{}: {}", error.code, error.message))

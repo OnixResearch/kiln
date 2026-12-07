@@ -1,15 +1,15 @@
 const CLAIM_GRANTED_MS: u64 = 1_000_000;
 const CLAIM_EXPIRES_MS: u64 = 4_102_444_800_000;
 
-fn live_kiln_claim() -> crate::kit::one::TestResult<kiln_core::fleet::FleetClaim> {
-    let identity = kiln_core::types::ContentId::from_blake3_hex("f".repeat(64))
+fn live_kiln_claim() -> crate::kit::one::TestResult<kiln_fleet_core::FleetClaim> {
+    let identity = kiln_types::ContentId::from_blake3_hex("f".repeat(64))
         .map_err(|err| format!("content id: {err:?}"))?;
-    let scope = kiln_core::fleet::parse_scope_text("OnixResearch/kiln .")
+    let scope = kiln_fleet_core::parse_scope_text("OnixResearch/kiln .")
         .map_err(|err| format!("parse scope: {err:?}"))?;
-    Ok(kiln_core::fleet::FleetClaim {
+    Ok(kiln_fleet_core::FleetClaim {
         identity,
         scope,
-        holder: kiln_core::fleet::FleetAgent {
+        holder: kiln_fleet_core::FleetAgent {
             tool: "codex".into(),
             host: "aspen3".into(),
             session: "s-claim".into(),
@@ -19,10 +19,10 @@ fn live_kiln_claim() -> crate::kit::one::TestResult<kiln_core::fleet::FleetClaim
         initial_fence: None,
         granted_ms: CLAIM_GRANTED_MS,
         expires_ms: CLAIM_EXPIRES_MS,
-        state: kiln_core::fleet::ClaimState::Open,
+        state: kiln_fleet_core::ClaimState::Open,
         attempt: None,
-        claim_mirror: kiln_core::fleet::MirrorStatus::Posted { message_id: None },
-        release_mirror: kiln_core::fleet::MirrorStatus::Pending,
+        claim_mirror: kiln_fleet_core::MirrorStatus::Posted { message_id: None },
+        release_mirror: kiln_fleet_core::MirrorStatus::Pending,
         extra_scopes: Vec::new(),
         touched: Vec::new(),
         pinned: Vec::new(),
@@ -35,7 +35,7 @@ fn live_kiln_claim() -> crate::kit::one::TestResult<kiln_core::fleet::FleetClaim
 fn assert_unavailable_refuse_and_readonly(
     engine: &mut kiln_web_service::engine::Engine,
     backends: &crate::kit::two::BackendMap,
-    claim: &kiln_core::fleet::FleetClaim,
+    claim: &kiln_fleet_core::FleetClaim,
     op: &kiln_web_service::access::Principal,
 ) -> crate::kit::one::TestResult {
     engine.set_fleet_claims_snapshot(kiln_web_service::engine::FleetClaimsSnapshot::Unavailable);

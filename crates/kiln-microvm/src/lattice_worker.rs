@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use kiln_core::types::{ContentId, Diagnostic};
+use kiln_types::{ContentId, Diagnostic};
 
 /// Immutable environment record baked into the initramfs.
 pub const ENVIRONMENT_SCHEMA: &str = "kiln.lattice-worker-environment.v1";

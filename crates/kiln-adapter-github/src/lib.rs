@@ -18,7 +18,7 @@ pub mod service;
 pub mod source_status;
 pub mod status;
 
-use kiln_core::types::Diagnostic;
+use kiln_types::Diagnostic;
 use kiln_provider_api::{InfrastructureFailure, PortFailure};
 
 pub(crate) fn domain(code: &str, field: &str, message: &str) -> PortFailure {

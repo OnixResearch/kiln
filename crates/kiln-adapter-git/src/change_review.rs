@@ -643,7 +643,7 @@ impl kiln_provider_api::change_review::ChangeReviewReadExtensions for LocalGitRe
     fn session_traces(
         &self,
         id: &str,
-    ) -> ReviewResult<kiln_core::change_review::RevisionSessionTraces> {
+    ) -> ReviewResult<kiln_review_core::change_review::RevisionSessionTraces> {
         self.require(ReviewCapability::Inspect)?;
         let repo = self.repository()?;
         commit(&repo, id)?;
@@ -969,7 +969,7 @@ fn diff_options(limits: DiffLimits, whitespace: WhitespaceMode) -> DiffOptions {
 pub fn change_id_header(commit: &git2::Commit<'_>) -> Option<String> {
     let value = commit.header_field_bytes("change-id").ok()?;
     let value = std::str::from_utf8(&value).ok()?.trim_end_matches('\n');
-    kiln_core::source::valid_jujutsu_change_id(value).then(|| value.to_owned())
+    kiln_ci_core::source::valid_jujutsu_change_id(value).then(|| value.to_owned())
 }
 
 /// Bounded exact rows of `diff`, with exact blob coordinates on both sides.

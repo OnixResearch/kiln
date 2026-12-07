@@ -5,8 +5,8 @@ use kiln_adapter_opentelemetry::{
     OTLP_PROTO_VERSION, SEMANTIC_CONVENTIONS_REVISION, SEMANTIC_CONVENTIONS_VERSION, Signal,
     TelemetryProfile, plan_batches, project_attempt,
 };
-use kiln_core::domain::{Metric, Outcome};
-use kiln_core::types::{
+use kiln_ci_core::domain::{Metric, Outcome};
+use kiln_types::{
     Alias, AttemptId, BLAKE3_HEX_BYTES, ContentId, ProviderProfileId, RunId, TaskId,
 };
 

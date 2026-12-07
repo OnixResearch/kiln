@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 bounded-exec.workspace = true
-kiln-core.workspace = true
+kiln-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

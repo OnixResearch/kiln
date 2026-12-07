@@ -44,7 +44,7 @@ pub enum IssueStateCategory {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IssueDependency {
-    pub issue_ref: kiln_core::types::ExternalRef,
+    pub issue_ref: kiln_types::ExternalRef,
     pub native_id: String,
     pub state_category: IssueStateCategory,
 }
@@ -53,7 +53,7 @@ pub struct IssueDependency {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrackedIssue {
-    pub issue_ref: kiln_core::types::ExternalRef,
+    pub issue_ref: kiln_types::ExternalRef,
     pub native_id: String,
     #[serde(
         default = "crate::defaults::none",
@@ -96,7 +96,7 @@ pub struct TrackedIssue {
         skip_serializing_if = "Option::is_none"
     )]
     pub branch_hint: Option<String>,
-    pub version: kiln_core::types::ContentId,
+    pub version: kiln_types::ContentId,
 }
 
 /// Provider-neutral paginated issue query.
@@ -167,7 +167,7 @@ pub struct IssueComment {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IssueTransitionReceipt {
-    pub issue_ref: kiln_core::types::ExternalRef,
+    pub issue_ref: kiln_types::ExternalRef,
     pub state_updated: bool,
 }
 
@@ -175,7 +175,7 @@ pub struct IssueTransitionReceipt {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IssueCommentReceipt {
-    pub issue_ref: kiln_core::types::ExternalRef,
+    pub issue_ref: kiln_types::ExternalRef,
     pub comment_id: String,
 }
 
@@ -190,13 +190,13 @@ pub trait IssueTrackerPort {
 
     fn transition_issue(
         &mut self,
-        issue_id: &kiln_core::types::ExternalRef,
+        issue_id: &kiln_types::ExternalRef,
         transition: &IssueStateTransition,
     ) -> crate::PortResult<IssueTransitionReceipt>;
 
     fn post_comment(
         &mut self,
-        issue_id: &kiln_core::types::ExternalRef,
+        issue_id: &kiln_types::ExternalRef,
         comment: &IssueComment,
     ) -> crate::PortResult<IssueCommentReceipt>;
 }

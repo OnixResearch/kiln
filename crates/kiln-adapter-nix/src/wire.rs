@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use kiln_core::types::{Alias, CoreResult, Diagnostic};
+use kiln_types::{Alias, CoreResult, Diagnostic};
 use serde::{Deserialize, Serialize};
 
 pub const REQUEST_SCHEMA: &str = "kiln.nix-build-request.v1";

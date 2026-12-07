@@ -206,19 +206,19 @@ pub struct LinearPollPage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LinearIssueAdmission {
     /// Issue matched policy filters and projected to a canonical `ImplementationWork`.
-    Work(Box<kiln_core::implementation::ImplementationWork>),
+    Work(Box<kiln_impl_core::ImplementationWork>),
     /// Issue is in a terminal Linear state (`completed` or `canceled`).
     /// Never admitted as new work and never proves implementation completion.
     Closed {
         identifier: String,
         sequence: u64,
-        source_version: kiln_core::types::ContentId,
+        source_version: kiln_types::ContentId,
     },
     /// Issue is open but filtered out by team, state, or label rules.
     Unselected {
         identifier: String,
         sequence: u64,
-        source_version: kiln_core::types::ContentId,
+        source_version: kiln_types::ContentId,
     },
 }
 

@@ -12,9 +12,9 @@ use kiln_adapter_celld::{
     EMPTY_SCHEMA_IDENTITY, HMAC_SHA256_ID, HTTPS_SCHEME, HttpCelldRuntime, STORE_SCHEMA_VERSION,
     StoredSchema, WORKER_PROTOCOL_VERSION, lease_recovery_action, plan_migration, protocol,
 };
-use kiln_core::domain::Event;
-use kiln_core::operations::{JournalRecord, LeaseState, OutboxRecord, RecoveryAction};
-use kiln_core::types::{
+use kiln_ci_core::domain::Event;
+use kiln_ci_core::operations::{JournalRecord, LeaseState, OutboxRecord, RecoveryAction};
+use kiln_types::{
     AttemptId, CONTRACT_VERSION_V1, CommandId, ContentId, EffectId, ExternalRef, ProviderProfileId,
     RunId,
 };

@@ -194,7 +194,7 @@ impl kiln_provider_api::issue_tracker::IssueTrackerPort for LinearGraphQlClient 
 
     fn transition_issue(
         &mut self,
-        issue_id: &kiln_core::types::ExternalRef,
+        issue_id: &kiln_types::ExternalRef,
         transition: &kiln_provider_api::issue_tracker::IssueStateTransition,
     ) -> kiln_provider_api::PortResult<kiln_provider_api::issue_tracker::IssueTransitionReceipt>
     {
@@ -227,7 +227,7 @@ impl kiln_provider_api::issue_tracker::IssueTrackerPort for LinearGraphQlClient 
 
     fn post_comment(
         &mut self,
-        issue_id: &kiln_core::types::ExternalRef,
+        issue_id: &kiln_types::ExternalRef,
         comment: &kiln_provider_api::issue_tracker::IssueComment,
     ) -> kiln_provider_api::PortResult<kiln_provider_api::issue_tracker::IssueCommentReceipt> {
         kiln_provider_api::issue_tracker::admit_issue_comment(
@@ -253,7 +253,7 @@ impl kiln_provider_api::issue_tracker::IssueTrackerPort for LinearGraphQlClient 
 }
 
 fn ensure_linear_namespace(
-    issue_id: &kiln_core::types::ExternalRef,
+    issue_id: &kiln_types::ExternalRef,
 ) -> kiln_provider_api::PortResult<()> {
     if issue_id.provider_namespace.as_str() != "linear" {
         return Err(crate::domain(

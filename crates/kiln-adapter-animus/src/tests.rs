@@ -3,7 +3,7 @@
 //! saturated, ready and absent services.
 // r[verify kiln.inventory.producers.scenario.serving]
 // r[verify kiln.inventory.producers.scenario.refused]
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     FactRef, InventoryFragment, InventoryJoins, ModelService, Permission, ServingState,
     SourceObservation,
 };

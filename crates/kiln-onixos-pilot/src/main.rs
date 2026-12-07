@@ -55,7 +55,7 @@ fn native_workflow(config: &str, trigger: &str, effect_id: Option<&str>) -> Resu
     )
     .map_err(|error| format!("Radicle workflow plan: {error:?}"))?;
     if let Some(effect_id) = effect_id {
-        record.plan.effect_id = kiln_core::EffectId::new(effect_id)
+        record.plan.effect_id = kiln_types::EffectId::new(effect_id)
             .map_err(|error| format!("native callback effect: {error:?}"))?;
     }
     emit(

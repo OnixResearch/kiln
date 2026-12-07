@@ -8,19 +8,19 @@ struct ReservedEntry {
     trigger: crate::automation::TriggerProfile,
     received_at_ms: u64,
     status: &'static str,
-    decision: Option<kiln_core::trigger_filter::FilterDecision>,
-    untrusted: Option<kiln_core::untrusted::UntrustedGate>,
+    decision: Option<kiln_ci_core::trigger_filter::FilterDecision>,
+    untrusted: Option<kiln_ci_core::untrusted::UntrustedGate>,
 }
 
 fn build_untrusted_gate(
     info: Option<&evaluate::UntrustedInfo>,
     status: &str,
     can_satisfy_required_ci: bool,
-) -> Result<Option<kiln_core::untrusted::UntrustedGate>, String> {
+) -> Result<Option<kiln_ci_core::untrusted::UntrustedGate>, String> {
     let (Some(info), "reserved") = (info, status) else {
         return Ok(None);
     };
-    kiln_core::untrusted::UntrustedGate::new(
+    kiln_ci_core::untrusted::UntrustedGate::new(
         info.reason,
         info.number,
         info.head_repository.clone(),
@@ -196,12 +196,12 @@ impl crate::engine::Engine {
                 .evaluation
                 .as_ref()
                 .and_then(|e| e.set.decision(&trigger.project_id))
-                .map(kiln_core::monorepo::ProjectDecision::is_affected);
+                .map(kiln_ci_core::monorepo::ProjectDecision::is_affected);
             // r[impl kiln.triggers.record]
             let decision = plan.decisions.get_mut(index).and_then(Option::take);
             let is_filtered = matches!(
                 decision,
-                Some(kiln_core::trigger_filter::FilterDecision::Skip { .. })
+                Some(kiln_ci_core::trigger_filter::FilterDecision::Skip { .. })
             );
             let status = classify_trigger_status(plan.revision.is_some(), is_filtered, is_affected);
             if status == "reserved" {

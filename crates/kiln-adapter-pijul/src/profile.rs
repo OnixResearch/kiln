@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 
-use kiln_core::source::{
+use kiln_ci_core::source::{
     PijulEntryKind, PijulSnapshotLimits, SourceCapability, SourceProviderProfile,
     admit_source_capability,
 };
-use kiln_core::types::{Alias, Diagnostic, ExternalRef, ProviderProfileId};
+use kiln_types::{Alias, Diagnostic, ExternalRef, ProviderProfileId};
 use kiln_provider_api::PortResult;
 use serde::{Deserialize, Serialize};
 

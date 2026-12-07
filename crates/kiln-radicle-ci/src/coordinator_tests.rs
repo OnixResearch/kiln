@@ -1,8 +1,8 @@
 use super::*;
 use crate::journal::tests::{fixture, native};
 use crate::project::identity;
-use kiln_core::domain::Outcome;
-use kiln_core::types::ExternalRef;
+use kiln_ci_core::domain::Outcome;
+use kiln_types::ExternalRef;
 
 fn service_fixture() -> (CiService, CiJournal, ProjectWorkerResult) {
     let (profile, worker, runtime, journal, result) = fixture();

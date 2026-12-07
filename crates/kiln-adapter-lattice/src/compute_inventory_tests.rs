@@ -3,7 +3,7 @@
 //! that shares the execution host's memory pool.
 // r[verify kiln.inventory.producers.scenario.compute]
 // r[verify kiln.inventory.producers.scenario.refused]
-use kiln_core::inventory::{FactRef, Health, InventoryFragment, SourceObservation};
+use kiln_ci_core::inventory::{FactRef, Health, InventoryFragment, SourceObservation};
 use serde_json::Value;
 
 use super::{EXECUTION_ALLOCATION_KIND, SERVING_ALLOCATION_KIND, map_compute_observations};

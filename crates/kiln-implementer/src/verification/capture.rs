@@ -7,17 +7,17 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use git2::{ErrorCode, IndexEntry, IndexTime, Oid, Repository, Signature, Time};
-use kiln_core::fleet::{
+use kiln_fleet_core::{
     GIT_AI_NOTES_REF, GitAiAuthorshipLog, GitAiNoteOutcome, MAX_GIT_AI_NOTE_BYTES,
     rewrite_git_ai_note,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     CANDIDATE_HANDOFF_SCHEMA, CandidateEvidence, CandidateHandoff, EvidenceKind, EvidenceOutcome,
     INTERACTIVE_PROVIDER_PROFILE, ImplementationAttempt, ImplementationDispatchPlan,
     ImplementationWork, MAX_CHANGED_PATHS, acceptance_digest, admit_candidate_handoff,
     admit_dispatch_plan,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use serde::{Deserialize, Serialize};
 
 use super::{VerificationProfile, VerifierAuthority, digest, source, text};
@@ -442,7 +442,7 @@ fn materialize_admitted_candidate(
     if unchanged
         && (!profile.allow_already_satisfied
             || work.terminal_policy
-                != kiln_core::implementation::TerminalPolicy::VerifiedOrAlreadySatisfied)
+                != kiln_impl_core::TerminalPolicy::VerifiedOrAlreadySatisfied)
     {
         return Err(
             "unchanged source has no explicit independently verified terminal policy".into(),

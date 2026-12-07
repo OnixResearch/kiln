@@ -12,8 +12,8 @@ pub(super) fn read_corpus(path: std::path::PathBuf) -> super::types::Result<supe
     Ok(corpus)
 }
 
-pub(super) fn content(label: &str) -> super::types::Result<kiln_core::types::ContentId> {
-    kiln_core::types::ContentId::from_blake3_hex(
+pub(super) fn content(label: &str) -> super::types::Result<kiln_types::ContentId> {
+    kiln_types::ContentId::from_blake3_hex(
         blake3::hash(label.as_bytes()).to_hex().to_string(),
     )
     .map_err(|error| format!("{}: {}", error.code, error.message).into())
@@ -23,7 +23,7 @@ pub(super) fn blake3_file(path: &std::path::Path) -> super::types::Result<String
     Ok(blake3::hash(&std::fs::read(path)?).to_hex().to_string())
 }
 
-pub(super) fn diagnostics(errors: Vec<kiln_core::types::Diagnostic>) -> Box<dyn std::error::Error> {
+pub(super) fn diagnostics(errors: Vec<kiln_types::Diagnostic>) -> Box<dyn std::error::Error> {
     errors
         .into_iter()
         .map(|error| format!("{}: {}", error.code, error.message))
@@ -108,51 +108,51 @@ pub(super) fn commit(
 
 pub(super) fn facts(
     corpus: &super::types::Corpus,
-    repository: &kiln_core::types::ContentId,
+    repository: &kiln_types::ContentId,
     revision: git2::Oid,
     tree: git2::Oid,
     objects: &std::collections::BTreeMap<String, git2::Oid>,
-) -> super::types::Result<kiln_core::projection::ProjectionFacts> {
+) -> super::types::Result<kiln_review_core::projection::ProjectionFacts> {
     let entries = corpus
         .files
         .iter()
         .map(
-            |file| -> super::types::Result<kiln_core::projection::SourceEntry> {
+            |file| -> super::types::Result<kiln_review_core::projection::SourceEntry> {
                 let oid = objects
                     .get(&file.path)
                     .ok_or("a corpus file has no object")?;
-                Ok(kiln_core::projection::SourceEntry {
+                Ok(kiln_review_core::projection::SourceEntry {
                     path: file.path.clone(),
-                    object: kiln_core::types::ExternalRef::new("git", "blob", &oid.to_string())
+                    object: kiln_types::ExternalRef::new("git", "blob", &oid.to_string())
                         .map_err(|error| error.message)?,
                     kind: if file.executable {
-                        kiln_core::projection::EntryKind::Executable
+                        kiln_review_core::projection::EntryKind::Executable
                     } else {
-                        kiln_core::projection::EntryKind::File
+                        kiln_review_core::projection::EntryKind::File
                     },
                 })
             },
         )
         .collect::<super::types::Result<Vec<_>>>()?;
-    Ok(kiln_core::projection::ProjectionFacts {
+    Ok(kiln_review_core::projection::ProjectionFacts {
         repository: repository.clone(),
-        exact_revision: kiln_core::types::ExternalRef::new("git", "commit", &revision.to_string())
+        exact_revision: kiln_types::ExternalRef::new("git", "commit", &revision.to_string())
             .map_err(|error| error.message)?,
         canonical_tree: content(&tree.to_string())?,
-        evaluator: kiln_core::projection::ComponentVersion {
+        evaluator: kiln_review_core::projection::ComponentVersion {
             name: "kiln-projection".into(),
             version: "1".into(),
         },
-        adapter: kiln_core::projection::ComponentVersion {
+        adapter: kiln_review_core::projection::ComponentVersion {
             name: "git-source".into(),
             version: "1".into(),
         },
         source_capabilities: vec![
-            kiln_core::projection::SourceCapability::ExactTree,
-            kiln_core::projection::SourceCapability::ExecutableBit,
-            kiln_core::projection::SourceCapability::Symlinks,
+            kiln_review_core::projection::SourceCapability::ExactTree,
+            kiln_review_core::projection::SourceCapability::ExecutableBit,
+            kiln_review_core::projection::SourceCapability::Symlinks,
         ],
-        coverage: kiln_core::projection::Coverage::Complete,
+        coverage: kiln_review_core::projection::Coverage::Complete,
         entries,
         dependencies: Vec::new(),
         generated: Vec::new(),
@@ -179,21 +179,21 @@ pub(super) fn work(
     base: git2::Oid,
     case: &str,
     writable: &[String],
-) -> super::types::Result<kiln_core::implementation::ImplementationWork> {
+) -> super::types::Result<kiln_impl_core::ImplementationWork> {
     let source_id = format!("projected-runtime/task:{case}");
-    Ok(kiln_core::implementation::ImplementationWork {
-        schema: kiln_core::implementation::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
+    Ok(kiln_impl_core::ImplementationWork {
+        schema: kiln_impl_core::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
         revision: 1,
         actor: "operator".into(),
         repository: super::types::REPOSITORY.into(),
         project: "qualification".into(),
         base: Some(
-            kiln_core::types::ExternalRef::new("git", "commit", &base.to_string())
+            kiln_types::ExternalRef::new("git", "commit", &base.to_string())
                 .map_err(|e| e.message)?,
         ),
         title: format!("Projected runtime qualification: {case}"),
         requested_outcome: "run the planned build in the projected workspace".into(),
-        acceptance: vec![kiln_core::implementation::AcceptanceObligation {
+        acceptance: vec![kiln_impl_core::AcceptanceObligation {
             id: "build".into(),
             statement: "the planned command succeeds in the restricted runtime".into(),
         }],
@@ -201,15 +201,15 @@ pub(super) fn work(
         permitted_paths: writable.to_vec(),
         permitted_effects: std::collections::BTreeSet::from(["write_source".to_string()]),
         verification_profile: content("projected-runtime-verification")?,
-        budget: kiln_core::implementation::WorkBudget {
+        budget: kiln_impl_core::WorkBudget {
             attempts: 3,
             minutes_per_attempt: super::types::DEADLINE_MINUTES,
         },
-        terminal_policy: kiln_core::implementation::TerminalPolicy::VerifiedPullRequest,
+        terminal_policy: kiln_impl_core::TerminalPolicy::VerifiedPullRequest,
         priority: 1,
-        aliases: vec![kiln_core::implementation::SourceRef {
-            kind: kiln_core::implementation::WorkSourceKind::CairnTask,
-            source: kiln_core::types::ExternalRef::new("cairn", "task", &source_id)
+        aliases: vec![kiln_impl_core::SourceRef {
+            kind: kiln_impl_core::WorkSourceKind::CairnTask,
+            source: kiln_types::ExternalRef::new("cairn", "task", &source_id)
                 .map_err(|e| e.message)?,
             native_id: source_id.clone(),
             version: content(&format!("readiness:{source_id}"))?,
@@ -221,13 +221,13 @@ pub(super) fn work(
 pub(super) fn claim(
     directory: &std::path::Path,
     programs: &super::types::Programs,
-    work: &kiln_core::implementation::ImplementationWork,
+    work: &kiln_impl_core::ImplementationWork,
 ) -> super::types::Result<(
     std::path::PathBuf,
     std::path::PathBuf,
-    kiln_core::implementation::ImplementationAttempt,
+    kiln_impl_core::ImplementationAttempt,
 )> {
-    let enrollment = kiln_core::implementation::Enrollment {
+    let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from([super::types::REPOSITORY.to_string()]),
         actors: std::collections::BTreeSet::from(["operator".to_string()]),
     };
@@ -253,7 +253,7 @@ pub(super) fn claim(
     let mut owner = kiln_implementer::Implementer::open(&database, enrollment)?;
     owner.select_local_operator(super::types::OPERATOR)?;
     let now = now_ms()?;
-    let inputs: Vec<kiln_core::fair_admission::EligibilityInput> = owner
+    let inputs: Vec<kiln_ci_core::fair_admission::EligibilityInput> = owner
         .admission_snapshot()?
         .eligibility
         .into_values()

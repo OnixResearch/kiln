@@ -3,7 +3,7 @@ use kiln_adapter_radicle::status::{
     PINNED_SECRETSPEC_EXECUTABLE_BLAKE3, PINNED_SECRETSPEC_EXECUTABLE_PATH,
     PINNED_SECRETSPEC_VERSION, PinnedSecretSpecExecutable, ResolvedSigner, SecretSpecDeclaration,
 };
-use kiln_core::untrusted::{Approver, ApproverAuthority};
+use kiln_ci_core::untrusted::{Approver, ApproverAuthority};
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 

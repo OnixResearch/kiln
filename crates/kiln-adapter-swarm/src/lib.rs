@@ -5,7 +5,7 @@
 //! credentials, reads the newest window of the claim group, posts with Kiln's
 //! own `From` address, and classifies every post as accepted, rejected, unknown or
 //! unavailable. Claim formatting, redaction and overlap rules live in
-//! `kiln_core::implementation::swarm`.
+//! `kiln_impl_core::swarm`.
 
 #![cfg_attr(
     not(test),
@@ -32,7 +32,7 @@ pub use gossip_presence::{
     PresenceDirectory, PresenceRecord, RESERVED_AUTHORITY_NAMESPACES, WorkerLiveness,
     current_unix_ms, validate_presence_key, validate_presence_key_bytes, validate_ttl_ms,
 };
-pub use kiln_core::implementation::swarm::AttemptSnapshot;
+pub use kiln_impl_core::swarm::AttemptSnapshot;
 pub use mirror::{
     MirrorAction, MirrorContext, MirrorEntry, MirrorJournal, MirrorPost, MirrorTransport, reconcile,
 };

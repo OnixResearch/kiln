@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use kiln_core::discovery::{DiscoveryEffectPlan, admit_discovery_observation};
-use kiln_core::domain::Outcome;
-use kiln_core::provider::{
+use kiln_ci_core::discovery::{DiscoveryEffectPlan, admit_discovery_observation};
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::provider::{
     Operation, OperationRequest, ProviderRole, admit_observation, admit_operation,
 };
-use kiln_core::types::{CONTRACT_VERSION_V1, CoreResult, Diagnostic};
+use kiln_types::{CONTRACT_VERSION_V1, CoreResult, Diagnostic};
 use kiln_provider_api::{DiscoveryPort, ProviderPort, ProviderRequest};
 
 // r[impl kiln.nix_eval_jobs.dependency_boundary]
@@ -1285,10 +1285,10 @@ pub fn parse_cargo_metadata_resolved_edges(
 
 #[cfg(test)]
 mod tests {
-    use kiln_core::provider::{
+    use kiln_ci_core::provider::{
         CapabilityProfile, ProviderLimits, ProviderObservation, ProviderRole,
     };
-    use kiln_core::types::{EffectId, ExternalRef, ProviderProfileId};
+    use kiln_types::{EffectId, ExternalRef, ProviderProfileId};
 
     use super::*;
 

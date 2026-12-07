@@ -31,10 +31,10 @@ pub struct RuntimeEvidenceProfile {
 #[serde(deny_unknown_fields)]
 pub struct RuntimeEvidence {
     pub schema: &'static str,
-    pub work_identity: kiln_core::types::ContentId,
-    pub attempt_identity: kiln_core::types::ContentId,
+    pub work_identity: kiln_types::ContentId,
+    pub attempt_identity: kiln_types::ContentId,
     pub fence: u64,
-    pub request_identity: kiln_core::types::ContentId,
+    pub request_identity: kiln_types::ContentId,
     pub profile: kiln_adapter_lattice::worker::inspect::NativeProfile,
     pub worker: Option<kiln_adapter_lattice::worker::inspect::NativeInstance>,
     pub model_requests: kiln_adapter_lattice::worker::inspect::ModelRequests,

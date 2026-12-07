@@ -120,7 +120,7 @@ fn served_rollup_enriches_with_read_only_implementation_work_outside_engine_lock
     backends.lock().insert(
         "kiln".into(),
         super::super::kit::ProjectBackend {
-            outcome: Some(kiln_core::domain::Outcome::Success),
+            outcome: Some(kiln_ci_core::domain::Outcome::Success),
             should_fail_unknown: false,
             sequence: 0,
             plans: std::collections::BTreeMap::new(),

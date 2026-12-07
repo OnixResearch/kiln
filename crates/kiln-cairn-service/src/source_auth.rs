@@ -1,7 +1,7 @@
 //! Shared source-authority enforcement helper for worker materialization and writeback.
 
-use kiln_core::implementation::authority::AuthorityProfile;
-use kiln_core::projection::authority::{
+use kiln_impl_core::authority::AuthorityProfile;
+use kiln_review_core::projection::authority::{
     EffectiveSourceScope, SourceAuthority, SourceAuthorityRequest, SourceCurrentness, check_request,
 };
 

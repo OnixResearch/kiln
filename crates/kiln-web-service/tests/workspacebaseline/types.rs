@@ -32,7 +32,7 @@ pub(super) struct CorpusFile {
 #[serde(deny_unknown_fields)]
 pub(super) struct CorpusDependency {
     pub(super) name: String,
-    pub(super) identity: kiln_core::types::ContentId,
+    pub(super) identity: kiln_types::ContentId,
 }
 
 /// The `kiln.workspace-corpus.v1` export of `config/workspace-corpus-contracts.ncl`.
@@ -42,7 +42,7 @@ pub(super) struct Corpus {
     pub(super) schema: String,
     pub(super) files: Vec<CorpusFile>,
     pub(super) dependencies: Vec<CorpusDependency>,
-    pub(super) projections: Vec<kiln_core::projection::ProjectionDefinition>,
+    pub(super) projections: Vec<kiln_review_core::projection::ProjectionDefinition>,
     pub(super) attempts: Vec<String>,
 }
 
@@ -50,8 +50,8 @@ pub(super) struct Corpus {
 pub struct Receipt {
     pub schema: &'static str,
     /// BLAKE3 over the corpus document.
-    pub corpus: kiln_core::types::ContentId,
-    pub materializer_profile: kiln_core::types::ContentId,
+    pub corpus: kiln_types::ContentId,
+    pub materializer_profile: kiln_types::ContentId,
     pub revision: String,
     pub projections: Vec<ProjectionRecord>,
     pub checks: Vec<CheckRecord>,
@@ -63,8 +63,8 @@ pub struct Receipt {
 #[derive(Debug, serde::Serialize)]
 pub struct ProjectionRecord {
     pub id: String,
-    pub manifest: kiln_core::types::ContentId,
-    pub input: kiln_core::types::ContentId,
+    pub manifest: kiln_types::ContentId,
+    pub input: kiln_types::ContentId,
     pub dependencies: Vec<String>,
     pub entries: Vec<EntryRecord>,
     pub overlays: Vec<OverlayRecord>,
@@ -74,14 +74,14 @@ pub struct ProjectionRecord {
 pub struct EntryRecord {
     pub destination: String,
     pub executable: bool,
-    pub origin: kiln_core::types::ContentId,
+    pub origin: kiln_types::ContentId,
     pub object: String,
 }
 
 #[derive(Debug, serde::Serialize)]
 pub struct OverlayRecord {
     pub attempt: String,
-    pub overlay: kiln_core::types::ContentId,
+    pub overlay: kiln_types::ContentId,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -108,14 +108,14 @@ pub struct Timing {
 
 pub(super) struct Overlay {
     pub(super) label: String,
-    pub(super) pin: kiln_core::projection::materialization::WorkspacePin,
+    pub(super) pin: kiln_review_core::projection::materialization::WorkspacePin,
     pub(super) path: std::path::PathBuf,
 }
 
 pub(super) struct View {
     pub(super) id: String,
-    pub(super) complete: kiln_core::projection::CompleteProjection,
-    pub(super) plan: kiln_core::projection::materialization::MaterializationPlan,
+    pub(super) complete: kiln_review_core::projection::CompleteProjection,
+    pub(super) plan: kiln_review_core::projection::materialization::MaterializationPlan,
     pub(super) input: std::path::PathBuf,
     pub(super) reused: std::path::PathBuf,
     pub(super) fresh: std::path::PathBuf,

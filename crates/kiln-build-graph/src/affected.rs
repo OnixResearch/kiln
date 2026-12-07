@@ -10,11 +10,11 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
-use kiln_core::monorepo::{
+use kiln_ci_core::monorepo::{
     BuildGraph, MAX_CHANGED_PATH_BYTES, MAX_CHANGED_PATHS, MAX_GRAPH_EDGES, MAX_GRAPH_PACKAGES,
     blake3_framed_identity,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 
 /// Maximum number of changed paths admitted into one slice calculation.
 pub const MAX_SLICE_CHANGED_PATHS: usize = MAX_CHANGED_PATHS;
@@ -554,7 +554,7 @@ fn compute_slice_identity(
 
 #[cfg(test)]
 mod tests {
-    use kiln_core::monorepo::{BuildGraph, Package};
+    use kiln_ci_core::monorepo::{BuildGraph, Package};
 
     use super::*;
 

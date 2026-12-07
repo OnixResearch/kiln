@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kiln_codec::encode_and_identify;
-use kiln_core::paths::valid_pattern;
-use kiln_core::trigger_filter::admit_filter;
-use kiln_core::types::ContentId;
+use kiln_ci_core::paths::valid_pattern;
+use kiln_ci_core::trigger_filter::admit_filter;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 

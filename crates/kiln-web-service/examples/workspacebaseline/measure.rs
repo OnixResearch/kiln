@@ -2,18 +2,18 @@ struct Stores<'a> {
     repository: &'a git2::Repository,
     store: &'a std::path::Path,
     fresh_store: &'a std::path::Path,
-    attempts: &'a [(String, kiln_core::types::ContentId)],
+    attempts: &'a [(String, kiln_types::ContentId)],
 }
 
-fn default_profile() -> kiln_core::projection::materialization::MaterializerProfile {
-    kiln_core::projection::materialization::MaterializerProfile {
-        schema: kiln_core::projection::materialization::MATERIALIZER_PROFILE_SCHEMA.into(),
-        kind: kiln_core::projection::materialization::MaterializerKind::EagerLocalDirectory,
-        materializer: kiln_core::projection::ComponentVersion {
+fn default_profile() -> kiln_review_core::projection::materialization::MaterializerProfile {
+    kiln_review_core::projection::materialization::MaterializerProfile {
+        schema: kiln_review_core::projection::materialization::MATERIALIZER_PROFILE_SCHEMA.into(),
+        kind: kiln_review_core::projection::materialization::MaterializerKind::EagerLocalDirectory,
+        materializer: kiln_review_core::projection::ComponentVersion {
             name: "kiln-eager-local".into(),
             version: "1".into(),
         },
-        platform: kiln_core::projection::TargetProfile::POSIX,
+        platform: kiln_review_core::projection::TargetProfile::POSIX,
     }
 }
 
@@ -26,7 +26,7 @@ pub(super) fn run_baseline(
     let repository = git2::Repository::init_bare(&source)?;
     let (revision, tree, objects) = super::corpus::commit(&repository, corpus)?;
     let admitted =
-        kiln_core::projection::admit_repositories(&[super::corpus::enrollment(&source)?], &[])
+        kiln_review_core::projection::admit_repositories(&[super::corpus::enrollment(&source)?], &[])
             .map_err(super::fsops::diagnostics)?
             .pop()
             .ok_or("the corpus repository was not admitted")?;
@@ -47,16 +47,16 @@ pub(super) fn run_baseline(
     };
     let mut views = Vec::with_capacity(corpus.projections.len());
     for definition in &corpus.projections {
-        let complete = kiln_core::projection::resolve(
-            &kiln_core::projection::admit_definition(definition)
+        let complete = kiln_review_core::projection::resolve(
+            &kiln_review_core::projection::admit_definition(definition)
                 .map_err(super::fsops::diagnostics)?,
             &admitted,
             &facts,
         )
         .map_err(super::fsops::diagnostics)?
-        .require_complete(kiln_core::projection::ProjectionOperation::Build)
+        .require_complete(kiln_review_core::projection::ProjectionOperation::Build)
         .map_err(|incomplete| super::fsops::diagnostics(incomplete.diagnostics))?;
-        let planned = kiln_core::projection::materialization::plan(&complete, &profile)
+        let planned = kiln_review_core::projection::materialization::plan(&complete, &profile)
             .map_err(super::fsops::diagnostics)?;
         views.push(materialize(
             definition.id.clone(),
@@ -83,7 +83,7 @@ pub(super) fn run_baseline(
 }
 
 fn prepare_overlays(
-    planned: &kiln_core::projection::materialization::MaterializationPlan,
+    planned: &kiln_review_core::projection::materialization::MaterializationPlan,
     stores: &Stores<'_>,
     auth: &mut kiln_web_service::worker::source_auth::SourceAuthorization<'_>,
 ) -> super::types::Result<(Vec<super::types::Overlay>, u64)> {
@@ -116,8 +116,8 @@ fn prepare_overlays(
 
 fn materialize(
     id: String,
-    complete: kiln_core::projection::CompleteProjection,
-    planned: kiln_core::projection::materialization::MaterializationPlan,
+    complete: kiln_review_core::projection::CompleteProjection,
+    planned: kiln_review_core::projection::materialization::MaterializationPlan,
     stores: &Stores<'_>,
 ) -> super::types::Result<super::types::View> {
     let (mut local_auth, profile, current) = super::corpus::baseline_auth(&planned)?;
@@ -177,17 +177,17 @@ fn record(view: &super::types::View) -> super::types::Result<super::types::Proje
         .entries
         .iter()
         .filter_map(|entry| match &entry.origin {
-            kiln_core::projection::EntryOrigin::Native {
+            kiln_review_core::projection::EntryOrigin::Native {
                 object,
                 origin_identity,
                 ..
             } => Some(super::types::EntryRecord {
                 destination: entry.destination.clone(),
-                executable: entry.kind == kiln_core::projection::EntryKind::Executable,
+                executable: entry.kind == kiln_review_core::projection::EntryKind::Executable,
                 origin: origin_identity.clone(),
                 object: object.native_id.as_str().to_owned(),
             }),
-            kiln_core::projection::EntryOrigin::Generated { .. } => None,
+            kiln_review_core::projection::EntryOrigin::Generated { .. } => None,
         })
         .collect();
     Ok(super::types::ProjectionRecord {

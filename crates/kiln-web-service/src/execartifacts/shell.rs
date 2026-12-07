@@ -50,9 +50,9 @@ fn json_ok(view: &super::ExecutionArtifactsView) -> crate::engine::ApiResponse {
 }
 
 fn lookup_exact_attempt(
-    ledger: &kiln_core::implementation::AttemptLedger,
+    ledger: &kiln_impl_core::AttemptLedger,
     query: &super::ArtifactQuery,
-) -> Result<kiln_core::implementation::ImplementationAttempt, super::AdmissionError> {
+) -> Result<kiln_impl_core::ImplementationAttempt, super::AdmissionError> {
     let Some(attempt) = ledger.get(&query.attempt) else {
         return Err(super::AdmissionError {
             status: 404,
@@ -116,7 +116,7 @@ pub fn handle(req: &ArtifactHttpRequest<'_>) -> crate::engine::ApiResponse {
 }
 
 fn evaluate_for_attempt(
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     profile: &super::ExecutionArtifactsProfile,
     now_ms: u64,
 ) -> crate::engine::ApiResponse {
@@ -151,7 +151,7 @@ fn evaluate_for_attempt(
 }
 
 fn read_and_project(
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     profile: &super::ExecutionArtifactsProfile,
     route: &super::AdmittedArtifactRoute,
     filename: &str,

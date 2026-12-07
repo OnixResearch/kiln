@@ -319,7 +319,7 @@ impl ControlClient {
         match self.send(&ControlRequest::CreateFencedSandbox { request })? {
             ControlResponse::FencedSandboxCreated { sandbox } => Ok(sandbox),
             ControlResponse::Error { code, message } => Err(PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(&code, "branchfs.control", &message),
+                kiln_types::Diagnostic::new(&code, "branchfs.control", &message),
             )),
             other => Err(unexpected_response(&other)),
         }
@@ -332,7 +332,7 @@ impl WorkspaceMountPort for ControlClient {
         match self.send(&ControlRequest::CreateBranch { request })? {
             ControlResponse::Created { branch } => Ok(branch),
             ControlResponse::Error { code, message } => Err(PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(&code, "branchfs.control", &message),
+                kiln_types::Diagnostic::new(&code, "branchfs.control", &message),
             )),
             other => Err(unexpected_response(&other)),
         }
@@ -344,7 +344,7 @@ impl WorkspaceMountPort for ControlClient {
         })? {
             ControlResponse::Delta { manifest } => Ok(manifest),
             ControlResponse::Error { code, message } => Err(PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(&code, "branchfs.control", &message),
+                kiln_types::Diagnostic::new(&code, "branchfs.control", &message),
             )),
             other => Err(unexpected_response(&other)),
         }
@@ -356,7 +356,7 @@ impl WorkspaceMountPort for ControlClient {
         })? {
             ControlResponse::Aborted { .. } => Ok(()),
             ControlResponse::Error { code, message } => Err(PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(&code, "branchfs.control", &message),
+                kiln_types::Diagnostic::new(&code, "branchfs.control", &message),
             )),
             other => Err(unexpected_response(&other)),
         }
@@ -366,7 +366,7 @@ impl WorkspaceMountPort for ControlClient {
         match self.send(&ControlRequest::ListBranches)? {
             ControlResponse::Branches { branches } => Ok(branches),
             ControlResponse::Error { code, message } => Err(PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(&code, "branchfs.control", &message),
+                kiln_types::Diagnostic::new(&code, "branchfs.control", &message),
             )),
             other => Err(unexpected_response(&other)),
         }

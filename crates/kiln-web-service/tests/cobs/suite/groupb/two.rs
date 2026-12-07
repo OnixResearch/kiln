@@ -57,7 +57,7 @@ fn build_bounded_case_tip(
 fn native_action_operation_and_tip_bounds_fail_closed_without_mutation()
 -> crate::helpers::TestResult {
     let root = tempfile::tempdir()?;
-    let kind = kiln_core::cob::INITIAL_CAIRN_TYPES
+    let kind = kiln_review_core::cob::INITIAL_CAIRN_TYPES
         .first()
         .copied()
         .ok_or("fixture type absent")?;

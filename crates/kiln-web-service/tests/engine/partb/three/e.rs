@@ -185,7 +185,7 @@ fn approval_needs_an_untrusted_capable_project_runner() -> crate::support::TestR
         .first_mut()
         .ok_or_else(|| "trigger missing".to_owned())?
         .repository
-        .untrusted_pull_requests = kiln_core::untrusted::UntrustedPullRequests::Approve;
+        .untrusted_pull_requests = kiln_ci_core::untrusted::UntrustedPullRequests::Approve;
     let backend = super::super::common::ops::new_backend();
     let mut engine = crate::support::env::open(profile, backend.clone())?;
     crate::support::client::enroll(&mut engine)?;

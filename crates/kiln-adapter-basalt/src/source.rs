@@ -1,6 +1,6 @@
 //! Basalt-backed `SourceAuthority` adapter and `kiln://source/v1/` holder signer.
 //!
-//! Bridges Kiln's pure `SourceAuthority` port (`kiln_core::projection::authority`)
+//! Bridges Kiln's pure `SourceAuthority` port (`kiln_review_core::projection::authority`)
 //! to vendored `basalt::kiln::{Verifier::verify_source, revalidate_source,
 //! source_enforcement, SourceRequest, SourceScope, SourceSession}` and
 //! `kiln://source/v1/` UCANs.
@@ -16,19 +16,19 @@ use basalt::kiln::{
     SourceRequest, SourceScope, SourceSession, Verifier,
 };
 use basalt::ucan_enforcement::{UcanEnforcementBoundaries, bind_enforcement_action};
-use kiln_core::implementation::authority::{
+use kiln_impl_core::authority::{
     AUTHORITY_SIGNATURE_BYTES, AttemptCurrentness, AuthorityCredential, AuthorityProfile,
     AuthorityProvenance, AuthoritySessionId,
 };
-use kiln_core::projection::authority::{
+use kiln_review_core::projection::authority::{
     AttemptFence, CapabilityContext, EffectiveScopeFacts, EffectiveSourceScope,
     MAX_DELEGATION_DEPTH, MAX_SOURCE_DECISIONS, MAX_SOURCE_GRANTS, MAX_SOURCE_SESSIONS,
     OriginScope, PathScope, RefEvolution, SessionCapability, SnapshotRule, SourceAuthority,
     SourceAuthorityDecision, SourceAuthorityRequest, SourceCurrentness, SourceDenialReason,
     SourceGrant, SourceViewOperation, check_request, operation_for_ability, source_coverage,
 };
-use kiln_core::projection::sharing::SharePlan;
-use kiln_core::types::{ContentId, CoreResult, Diagnostic};
+use kiln_review_core::projection::sharing::SharePlan;
+use kiln_types::{ContentId, CoreResult, Diagnostic};
 use ucan::{
     AudienceDid, CapabilityDocument, CapabilitySet, CompactToken, ED25519_SECRET_KEY_BYTES,
     Ed25519InMemorySigner, HolderInvocationLimits, HolderInvocationNonce,

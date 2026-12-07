@@ -574,7 +574,7 @@ fn failed_runs_map_to_failed_and_unknown_outcomes_stay_pending() {
         Ok(observation(
             &plan,
             true,
-            kiln_core::domain::Outcome::DomainFailure,
+            kiln_ci_core::domain::Outcome::DomainFailure,
             1,
         )),
         NOW,
@@ -596,7 +596,7 @@ fn failed_runs_map_to_failed_and_unknown_outcomes_stay_pending() {
         Ok(observation(
             &plan,
             true,
-            kiln_core::domain::Outcome::Success,
+            kiln_ci_core::domain::Outcome::Success,
             1,
         )),
         NOW,

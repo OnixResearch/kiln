@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use kiln_core::discovery::{
+use kiln_ci_core::discovery::{
     CacheAdvisory, DiscoveryReducer, ReadyDerivation, SealedDiscovery, StreamDiscoveryBounds,
     WireAttributeRecord, WireCompletionMarker, WireDiscoveryEvent, WireEvalErrorRecord,
     WireProgressRecord,
 };
-use kiln_core::types::{ContentId, Diagnostic};
+use kiln_types::{ContentId, Diagnostic};
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::Deserialize;
 use serde_json::Value;
@@ -54,7 +54,7 @@ pub struct StreamingDiscoveryOutcome {
 }
 
 /// Bounded streaming decoder bridging `nix-eval-jobs` NDJSON output directly
-/// into [`kiln_core::discovery::DiscoveryReducer`].
+/// into [`kiln_ci_core::discovery::DiscoveryReducer`].
 ///
 /// Emits [`ReadyDerivation`] batches incrementally as soon as admitted input
 /// edges clear, without waiting for evaluation EOF, and refuses to mint
@@ -581,11 +581,11 @@ fn domain(code: &str, field: &str, message: &str) -> PortFailure {
 mod tests {
     use std::collections::BTreeMap;
 
-    use kiln_core::discovery::{
+    use kiln_ci_core::discovery::{
         AttributeRowOutcome, DiscoveryGateStatus, RealizationKey, RealizationProvenance,
         StreamDiscoveryBounds, reduce_discovery_gate, reduce_sealed_gate,
     };
-    use kiln_core::types::{BLAKE3_HEX_BYTES, ContentId};
+    use kiln_types::{BLAKE3_HEX_BYTES, ContentId};
 
     use super::{
         StreamProcessExit, StreamingDecoderConfig, StreamingNixEvalDecoder, stream_nix_eval_bytes,

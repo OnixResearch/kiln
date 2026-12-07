@@ -4,12 +4,12 @@ const MAX_FLEET_ATTEMPT_HINTS: usize = 2_048;
 
 #[derive(serde::Deserialize)]
 struct DecisionsEnvelope {
-    decisions: Vec<kiln_core::fleet::Decision>,
+    decisions: Vec<kiln_fleet_core::Decision>,
 }
 
 #[derive(serde::Deserialize)]
 struct ClaimsWithForeignEnvelope {
-    claims: Vec<kiln_core::fleet::FleetClaim>,
+    claims: Vec<kiln_fleet_core::FleetClaim>,
     #[serde(default = "Vec::new")]
     foreign_claims: Vec<super::data::ForeignClaimView>,
 }

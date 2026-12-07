@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use kiln_adapter_nix::{
     NixBuildAdapter, NixBuildProfile, NixBuildRuntime, NixOutputBinding, admit_profile,
 };
-use kiln_core::build::{BuildEffectPlan, BuildEvaluationObservation, validate_build_effect_plan};
-use kiln_core::discovery::TaskProposal;
-use kiln_core::types::{
+use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationObservation, validate_build_effect_plan};
+use kiln_ci_core::discovery::TaskProposal;
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, Diagnostic, EffectId, PipelineRevisionId,
 };
 use kiln_nix_store::derivation::{AdmittedDerivation, DerivationBounds, ExpectedOutput};

@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
-use kiln_core::ci_scheduler::StepEffectKind;
-use kiln_core::failure_triage::FailureClass;
-use kiln_core::mneme_recall::{MnemeRepairMemoryEntry, RecallMatchKind, build_recall_query};
-use kiln_core::monorepo::{BuildGraph, Package};
+use kiln_ci_core::ci_scheduler::StepEffectKind;
+use kiln_ci_core::failure_triage::FailureClass;
+use kiln_ci_core::mneme_recall::{MnemeRepairMemoryEntry, RecallMatchKind, build_recall_query};
+use kiln_ci_core::monorepo::{BuildGraph, Package};
 
 use super::*;
 
@@ -333,7 +333,7 @@ fn setup_fixture(
         )),
     )?;
 
-    let provider = kiln_core::types::ProviderProfileId::new("test-git")
+    let provider = kiln_types::ProviderProfileId::new("test-git")
         .map_err(|err| format!("{err:?}"))?;
     let adapter = kiln_adapter_git::LocalGitAdapter::new(
         repo_path,
@@ -354,7 +354,7 @@ fn setup_fixture(
         revision: commit.to_string(),
     };
 
-    let execution = kiln_core::types::ExternalRef::new("lattice", "execution", "native-exec-1")
+    let execution = kiln_types::ExternalRef::new("lattice", "execution", "native-exec-1")
         .map_err(|err| format!("{err:?}"))?;
     let nodes = profile
         .steps
@@ -498,7 +498,7 @@ fn base_revision_git_diff_discovers_cargo_graph_and_rejects_escaping_paths() -> 
     let (base_rev, head_rev) = init_cargo_workspace_repo(&cargo_repo)?;
     let sync = fix.sync_dir.display().to_string();
 
-    let provider = kiln_core::types::ProviderProfileId::new("cargo-git")
+    let provider = kiln_types::ProviderProfileId::new("cargo-git")
         .map_err(|err| format!("{err:?}"))?;
     let adapter = kiln_adapter_git::LocalGitAdapter::new(
         cargo_repo.clone(),
@@ -779,7 +779,7 @@ fn deterministic_failure_invokes_mneme_recall_and_submits_fleet_handoff() -> Tes
         1,
         &excerpt,
         &stack_id,
-        &kiln_core::failure_triage::RetryHistory::default(),
+        &kiln_ci_core::failure_triage::RetryHistory::default(),
         &[],
     )
     .map_err(|err| format!("base triage failed: {err}"))?;

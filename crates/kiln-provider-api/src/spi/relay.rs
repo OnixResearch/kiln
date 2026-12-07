@@ -29,8 +29,8 @@ impl OutboundMessage {
 /// Provider-neutral inbound message returned by [`MessagingPort::poll`].
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InboundMessage {
-    pub id: kiln_core::types::ExternalRef,
-    pub sender_id: kiln_core::types::BoundedText,
+    pub id: kiln_types::ExternalRef,
+    pub sender_id: kiln_types::BoundedText,
     #[serde(
         default = "crate::defaults::none",
         skip_serializing_if = "Option::is_none"
@@ -54,7 +54,7 @@ pub struct InboundMessage {
 /// Receipt returned by [`MessagingPort::post`].
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MessageReceipt {
-    pub id: kiln_core::types::ExternalRef,
+    pub id: kiln_types::ExternalRef,
     pub channel: crate::spi::chat::ChannelRef,
     #[serde(
         default = "crate::defaults::none",
@@ -106,7 +106,7 @@ impl MessageCursor {
             || self.position.chars().any(char::is_control)
         {
             return Err(crate::PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "invalid_cursor",
                     "cursor.position",
                     "cursor position must be bounded single-line text",
@@ -119,7 +119,7 @@ impl MessageCursor {
                 || queue_id.chars().any(char::is_control))
         {
             return Err(crate::PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "invalid_cursor",
                     "cursor.queue_id",
                     "cursor queue_id must be bounded single-line text",
@@ -158,17 +158,17 @@ pub trait MessagingPort {
     /// Returns [`crate::PortFailure`] on capability denial, bound violation, or transport failure.
     fn post(&mut self, msg: &OutboundMessage) -> crate::PortResult<MessageReceipt>;
 
-    /// Edit a previously posted message identified by its provider [`kiln_core::types::ExternalRef`].
+    /// Edit a previously posted message identified by its provider [`kiln_types::ExternalRef`].
     ///
     /// # Errors
     /// Returns [`crate::PortFailure`] if editing is unsupported, `id` is invalid, or delivery fails.
-    fn edit(&mut self, id: &kiln_core::types::ExternalRef, body: &str) -> crate::PortResult<()>;
+    fn edit(&mut self, id: &kiln_types::ExternalRef, body: &str) -> crate::PortResult<()>;
 
-    /// Add a reaction to a message identified by its provider [`kiln_core::types::ExternalRef`].
+    /// Add a reaction to a message identified by its provider [`kiln_types::ExternalRef`].
     ///
     /// # Errors
     /// Returns [`crate::PortFailure`] if reactions are unsupported, `id` is invalid, or delivery fails.
-    fn react(&mut self, id: &kiln_core::types::ExternalRef, emoji: &str) -> crate::PortResult<()>;
+    fn react(&mut self, id: &kiln_types::ExternalRef, emoji: &str) -> crate::PortResult<()>;
 
     /// Poll for up to `limit` inbound messages starting from `cursor`.
     ///
@@ -188,7 +188,7 @@ pub(crate) fn check_body_bounds(
 ) -> crate::PortResult<()> {
     if body.trim().is_empty() {
         return Err(crate::PortFailure::Domain(
-            kiln_core::types::Diagnostic::new(
+            kiln_types::Diagnostic::new(
                 "empty_message_body",
                 field,
                 "message body must not be empty",
@@ -197,7 +197,7 @@ pub(crate) fn check_body_bounds(
     }
     if body.len() > max_bytes {
         return Err(crate::PortFailure::Domain(
-            kiln_core::types::Diagnostic::new(
+            kiln_types::Diagnostic::new(
                 "message_bound_exceeded",
                 field,
                 "message body exceeds provider max_message_bytes",
@@ -211,7 +211,7 @@ pub(crate) fn unsupported_capability(
     field: &'static str,
     message: &'static str,
 ) -> crate::PortFailure {
-    crate::PortFailure::Domain(kiln_core::types::Diagnostic::new(
+    crate::PortFailure::Domain(kiln_types::Diagnostic::new(
         "unsupported_capability",
         field,
         message,

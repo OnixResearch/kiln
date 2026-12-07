@@ -1,9 +1,9 @@
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    attempt_id: kiln_core::types::AttemptId,
+    attempt_id: kiln_types::AttemptId,
     #[serde(deserialize_with = "crate::engine::api::deserialize_execution")]
-    execution: kiln_core::types::ExternalRef,
+    execution: kiln_types::ExternalRef,
     source_revision: String,
     node_id: String,
     key: crate::cache::CacheKey,
@@ -26,7 +26,7 @@ fn is_active(run: &crate::engine::model::RunRecord, request: &Request) -> bool {
         && run.observation.as_ref().is_some_and(|obs| {
             obs.execution == request.execution
                 && !obs.terminal
-                && obs.state != kiln_core::workflow::WorkflowState::Unknown
+                && obs.state != kiln_ci_core::workflow::WorkflowState::Unknown
         })
         && run
             .plan

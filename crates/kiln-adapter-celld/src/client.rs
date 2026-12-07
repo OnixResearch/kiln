@@ -1,7 +1,7 @@
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kiln_core::types::{ContentId, CoreResult, Diagnostic, ExternalRef};
+use kiln_types::{ContentId, CoreResult, Diagnostic, ExternalRef};
 use kiln_provider_api::{
     EventAppendRequest, EventStorePort, EventStoreSnapshot, InfrastructureFailure, PortFailure,
 };
@@ -16,7 +16,7 @@ use crate::protocol::{
     AuthEnvelope, READ_PATH, RECONCILE_PATH, WorkerResponse, classify_worker_response,
 };
 use crate::protocol::{LEASE_PATH, MIGRATE_PATH};
-use kiln_core::types::EffectId;
+use kiln_types::EffectId;
 
 // r[impl kiln.celld.ambiguity]
 /// Outcome of one dispatch. The runtime must not invent success; an ambiguous
@@ -808,21 +808,21 @@ mod tests {
     }
 
     fn request() -> EventAppendRequest {
-        use kiln_core::operations::JournalRecord;
-        let event = kiln_core::domain::Event::RunStarted {
-            command_id: kiln_core::types::CommandId::new("kiln-command-1")
+        use kiln_ci_core::operations::JournalRecord;
+        let event = kiln_ci_core::domain::Event::RunStarted {
+            command_id: kiln_types::CommandId::new("kiln-command-1")
                 .unwrap_or_else(|_| unreachable!("builds")),
-            run_id: kiln_core::types::RunId::new("kiln-run-1")
+            run_id: kiln_types::RunId::new("kiln-run-1")
                 .unwrap_or_else(|_| unreachable!("builds")),
-            attempt_id: kiln_core::types::AttemptId::new("kiln-attempt-1")
+            attempt_id: kiln_types::AttemptId::new("kiln-attempt-1")
                 .unwrap_or_else(|_| unreachable!("builds")),
-            provider_profile: kiln_core::types::ProviderProfileId::new("nix")
+            provider_profile: kiln_types::ProviderProfileId::new("nix")
                 .unwrap_or_else(|_| unreachable!("builds")),
         };
         let identity = crate::protocol::identity_from_event(&event)
             .unwrap_or_else(|_| unreachable!("identity"));
         let record = JournalRecord {
-            schema_version: kiln_core::types::CONTRACT_VERSION_V1,
+            schema_version: kiln_types::CONTRACT_VERSION_V1,
             stream: ExternalRef::new("kiln", "stream", "builds")
                 .unwrap_or_else(|_| unreachable!("stream builds")),
             expected_revision: 0,

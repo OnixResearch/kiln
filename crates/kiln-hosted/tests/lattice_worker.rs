@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_hosted::execution::{Backend, Config};
 use kiln_hosted::microvm::lattice_worker::{self, DispatchOutcome};
 use kiln_hosted::microvm::retained::{

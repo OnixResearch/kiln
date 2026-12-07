@@ -12,7 +12,7 @@ pub fn mirror_claim_via_port(
     let Some(plan) = super::plan_claim_mirror(config, event)? else {
         return Ok(super::LinearMirrorOutcome::Skipped);
     };
-    let issue_ref = kiln_core::types::ExternalRef::new("linear", "issue", &plan.issue_identifier)
+    let issue_ref = kiln_types::ExternalRef::new("linear", "issue", &plan.issue_identifier)
         .map_err(|_| {
         crate::domain(
             "linear_mirror_identifier",

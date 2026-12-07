@@ -12,15 +12,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use bounded_exec::ExecutionLimits;
-use kiln_core::build::{
+use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
     BuildProductObservation, admit_build_evaluation,
 };
-use kiln_core::domain::Outcome;
-use kiln_core::provider::{
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::provider::{
     CapabilityProfile, Operation, OperationRequest, ProviderLimits, ProviderRole, admit_operation,
 };
-use kiln_core::types::{
+use kiln_types::{
     CONTRACT_VERSION_V1, ContentId, Diagnostic, EffectId, ExternalRef, ProviderProfileId,
 };
 use kiln_provider_api::{BuildPort, PortFailure, PortResult, role_matches_port};
@@ -621,8 +621,8 @@ impl<R: MantleRuntime> BuildPort for MantleRealizeAdapter<R> {
 
     fn read_log(
         &mut self,
-        _request: &kiln_core::build::BuildLogReadRequest,
-    ) -> PortResult<kiln_core::build::BuildLogChunk> {
+        _request: &kiln_ci_core::build::BuildLogReadRequest,
+    ) -> PortResult<kiln_ci_core::build::BuildLogChunk> {
         Err(domain(
             "mantle_realize_log_missing",
             "mantle.realize.log",

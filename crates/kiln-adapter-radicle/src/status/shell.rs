@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use kiln_core::types::{Diagnostic, ExternalRef};
+use kiln_types::{Diagnostic, ExternalRef};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use onix_radicle_cob_git_store::{GitCobStore, GitCobStoreError};
 use radicle_cob::change::Storage as _;

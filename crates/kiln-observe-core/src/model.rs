@@ -1,9 +1,9 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
-use kiln_core::domain::Outcome;
-use kiln_core::operations::JournalRecord;
-use kiln_core::task_ops::LogStreamMeta;
-use kiln_core::types::{
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::operations::JournalRecord;
+use kiln_ci_core::task_ops::LogStreamMeta;
+use kiln_types::{
     Alias, AttemptId, CommandId, ContentId, ExternalRef, ProviderProfileId, RunId, StreamId,
 };
 use serde::{Deserialize, Serialize};

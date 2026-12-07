@@ -1,12 +1,12 @@
 //! Versioned, read-only operator projection of admitted selected campaigns.
 use std::{collections::BTreeMap, path::Path};
 
-use kiln_core::implementation::campaign::{
+use kiln_impl_core::campaign::{
     CampaignDecision, CampaignState, CompletionGoal, DecisionKind, DecisionRequestState,
     EnumerationState, Freshness, MemberObservation, MemberStage, SelectionBasis, selector_key,
 };
-use kiln_core::implementation::selected_work::{IntakeProfile, SelectedWorkSurface};
-use kiln_core::inventory::{AttemptBinding, InventoryProjection};
+use kiln_impl_core::selected_work::{IntakeProfile, SelectedWorkSurface};
+use kiln_ci_core::inventory::{AttemptBinding, InventoryProjection};
 use kiln_implementer::campaign::CampaignObservation;
 use kiln_implementer::observation::ImplementationObservation;
 use serde::Serialize;
@@ -102,9 +102,9 @@ pub fn repository_identity(repository: &str) -> String {
 
 fn member_projection(
     state: &CampaignState,
-    member: &kiln_core::implementation::campaign::MemberBinding,
+    member: &kiln_impl_core::campaign::MemberBinding,
 ) -> MemberProjection {
-    use kiln_core::implementation::campaign::MemberSelector;
+    use kiln_impl_core::campaign::MemberSelector;
     let key = selector_key(&member.selector);
     let (change, tasks) = match &member.selector {
         MemberSelector::WholeChange { change } => (change.clone(), Vec::new()),
@@ -184,8 +184,8 @@ fn member_projection(
             .push(effect.effect_id.as_str().to_owned());
         uncertain_effect |= matches!(
             effect.state,
-            kiln_core::implementation::campaign::EffectState::Unknown
-                | kiln_core::implementation::campaign::EffectState::IntentPersisted
+            kiln_impl_core::campaign::EffectState::Unknown
+                | kiln_impl_core::campaign::EffectState::IntentPersisted
         );
     }
     if uncertain_effect {
@@ -515,7 +515,7 @@ pub fn join_current_work(
             member.canonical_work_state = "not_bound";
             continue;
         };
-        let Ok(identity) = kiln_core::types::ContentId::from_blake3_hex(work) else {
+        let Ok(identity) = kiln_types::ContentId::from_blake3_hex(work) else {
             member.canonical_work_state = "malformed_binding";
             continue;
         };
@@ -586,11 +586,11 @@ pub fn read_campaign_with_inventory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::implementation::campaign::{
+    use kiln_impl_core::campaign::{
         CAMPAIGN_SCHEMA, CampaignContract, CampaignOperation, HumanDecisionRequest, MemberBinding,
         MemberSelector, WorkflowProfile,
     };
-    use kiln_core::types::ContentId;
+    use kiln_types::ContentId;
     use kiln_implementer::campaign::CampaignStore;
 
     fn id() -> ContentId {

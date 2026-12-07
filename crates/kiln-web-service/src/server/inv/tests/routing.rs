@@ -86,7 +86,7 @@ fn assert_invalid_campaign_queries(target: &str) {
         "%".to_owned(),
         "x&campaign=y".to_owned(),
         "x&unknown=y".to_owned(),
-        "x".repeat(kiln_core::implementation::campaign::MAX_ID_BYTES + 1),
+        "x".repeat(kiln_impl_core::campaign::MAX_ID_BYTES + 1),
     ] {
         assert_eq!(
             super::super::rollout::query::admit_campaign_request(
@@ -165,15 +165,15 @@ fn seed_campaign_index_store(db_path: &std::path::Path) -> Result<(), Box<dyn st
         .ok_or("missing")?;
     newer_state.decisions.insert(
         hash.clone(),
-        kiln_core::implementation::campaign::HumanDecisionRequest {
+        kiln_impl_core::campaign::HumanDecisionRequest {
             identity: hash.clone(),
-            kind: kiln_core::implementation::campaign::DecisionKind::Preference,
+            kind: kiln_impl_core::campaign::DecisionKind::Preference,
             member: "change:chg-1".to_owned(),
             work_identity: None,
             decision_revision: None,
             policy_identity: hash,
             candidate_identity: None,
-            state: kiln_core::implementation::campaign::DecisionRequestState::Outstanding,
+            state: kiln_impl_core::campaign::DecisionRequestState::Outstanding,
             created_ms: 9_000,
             question: "Proceed?".to_owned(),
             options: vec!["yes".to_owned()],

@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
-use kiln_core::monorepo::{ChangedFallback, ChangedFiles};
-use kiln_core::trigger_filter::{
+use kiln_ci_core::monorepo::{ChangedFallback, ChangedFiles};
+use kiln_ci_core::trigger_filter::{
     self, EventKind, PullRequestType, Selection, TriggerEvent, TriggerFilter,
 };
 use kiln_web_service::schedule::{self, CronSchedule, Reservation};

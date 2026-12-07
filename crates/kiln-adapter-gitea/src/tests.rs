@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
-use kiln_core::domain::Outcome;
-use kiln_core::provider::CapabilityProfile;
-use kiln_core::types::{ContentId, EffectId, ExternalRef};
-use kiln_core::workflow::*;
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::provider::CapabilityProfile;
+use kiln_types::{ContentId, EffectId, ExternalRef};
+use kiln_ci_core::workflow::*;
 use kiln_provider_api::{PortResult, WorkflowPort};
 use sha2::Sha256;
 use tempfile::TempDir;
@@ -930,7 +930,7 @@ impl StatusPort for ScriptedStatusPort {
 #[test]
 // r[verify kiln.ci.forge.outbox]
 fn service_outbox_backs_off_on_429_coalesces_pending_to_success_and_persists_across_restart() {
-    use kiln_core::forge_projection::{ForgeKind, OutboxLimits, RetryPolicy};
+    use kiln_ci_core::forge_projection::{ForgeKind, OutboxLimits, RetryPolicy};
     use kiln_provider_api::{InfrastructureFailure, PortFailure};
 
     let root = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
@@ -1064,7 +1064,7 @@ fn service_outbox_backs_off_on_429_coalesces_pending_to_success_and_persists_acr
 #[test]
 // r[verify kiln.ci.forge.outbox]
 fn service_outbox_suppresses_stale_generation_and_refuses_domain_rejection() {
-    use kiln_core::forge_projection::{Lane, LaneAdvance, OutboxLimits, RetryPolicy, RevisionSha};
+    use kiln_ci_core::forge_projection::{Lane, LaneAdvance, OutboxLimits, RetryPolicy, RevisionSha};
     use kiln_provider_api::{InfrastructureFailure, PortFailure};
 
     let root = tempfile::tempdir().unwrap_or_else(|_| unreachable!());

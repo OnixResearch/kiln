@@ -8,8 +8,8 @@ use cairn_core::{
     AgentArtifactReference, AgentExecutionResult, AgentVerificationContract, canonical_json_hash,
     evaluate_authoritative_agent_completion,
 };
-use kiln_core::change_review::CiCheck;
-use kiln_core::implementation::{
+use kiln_review_core::change_review::CiCheck;
+use kiln_impl_core::{
     CandidateHandoff, CandidateVerification, ImplementationAttempt, ImplementationWork,
     VERIFICATION_SCHEMA, WorkSourceKind, admit_candidate_handoff, admit_candidate_verification,
 };

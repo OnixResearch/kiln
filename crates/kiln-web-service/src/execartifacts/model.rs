@@ -64,9 +64,9 @@ pub struct ExecutionArtifactsProfile {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArtifactQuery {
-    pub attempt: kiln_core::types::ContentId,
+    pub attempt: kiln_types::ContentId,
     pub fence: u64,
-    pub work: kiln_core::types::ContentId,
+    pub work: kiln_types::ContentId,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,13 +81,13 @@ pub enum RouteSelection<'a> {
         reason: &'static str,
     },
     Unsupported {
-        execution: kiln_core::types::ExternalRef,
+        execution: kiln_types::ExternalRef,
         reason: &'static str,
     },
     UnsafeIdentity,
     Admitted {
         route: &'a AdmittedArtifactRoute,
-        execution: kiln_core::types::ExternalRef,
+        execution: kiln_types::ExternalRef,
         filename: String,
     },
 }
@@ -96,10 +96,10 @@ pub enum RouteSelection<'a> {
 #[serde(deny_unknown_fields)]
 pub struct ExecutionArtifactRecord {
     pub schema: String,
-    pub work_identity: kiln_core::types::ContentId,
-    pub attempt_identity: kiln_core::types::ContentId,
+    pub work_identity: kiln_types::ContentId,
+    pub attempt_identity: kiln_types::ContentId,
     pub fence: u64,
-    pub execution: kiln_core::types::ExternalRef,
+    pub execution: kiln_types::ExternalRef,
     pub observed_at_ms: u64,
     #[serde(default = "default_none")]
     pub execution_state: Option<String>,
@@ -273,10 +273,10 @@ pub struct ExecutionArtifactsView {
     pub schema: &'static str,
     pub status: &'static str,
     pub reason: Option<&'static str>,
-    pub attempt: kiln_core::types::ContentId,
+    pub attempt: kiln_types::ContentId,
     pub fence: u64,
-    pub work_identity: kiln_core::types::ContentId,
-    pub execution: Option<kiln_core::types::ExternalRef>,
+    pub work_identity: kiln_types::ContentId,
+    pub execution: Option<kiln_types::ExternalRef>,
     pub execution_state: Option<String>,
     pub observed_at_ms: Option<u64>,
     pub evaluated_at_ms: u64,

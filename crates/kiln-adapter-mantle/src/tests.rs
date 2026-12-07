@@ -3,11 +3,11 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use kiln_core::build::{
+use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
     BuildLogReadRequest,
 };
-use kiln_core::types::{
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
 use kiln_nix_store::nar::{NarBounds, StoreObjectFacts};
@@ -403,7 +403,7 @@ fn profile_and_file_identity_drift_fail_before_dispatch() {
     capability
         .provider
         .operations
-        .remove(&kiln_core::provider::Operation::Cancel);
+        .remove(&kiln_ci_core::provider::Operation::Cancel);
     assert!(admit_profile(&capability).is_err());
 
     let mut runtime = FakeRuntime::with_outputs([exited(success_report(false, true))]);
@@ -535,18 +535,20 @@ fn bounded_runtime_hashes_files_and_enforces_log_bounds() {
 #[test]
 fn core_and_provider_manifests_do_not_import_mantle_or_bounded_exec() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let core_manifest = std::fs::read_to_string(root.join("crates/kiln-core/Cargo.toml"))
-        .unwrap_or_else(|_| unreachable!());
-    let provider_manifest =
-        std::fs::read_to_string(root.join("crates/kiln-provider-api/Cargo.toml"))
-            .unwrap_or_else(|_| unreachable!());
-    for forbidden in [
-        "mantle-build-contract",
-        "bounded-exec",
-        "kiln-adapter-mantle",
+    for relative in [
+        "crates/kiln-types/Cargo.toml",
+        "crates/kiln-ci-core/Cargo.toml",
+        "crates/kiln-provider-api/Cargo.toml",
     ] {
-        assert!(!core_manifest.contains(forbidden));
-        assert!(!provider_manifest.contains(forbidden));
+        let manifest = std::fs::read_to_string(root.join(relative))
+            .unwrap_or_else(|_| unreachable!());
+        for forbidden in [
+            "mantle-build-contract",
+            "bounded-exec",
+            "kiln-adapter-mantle",
+        ] {
+            assert!(!manifest.contains(forbidden));
+        }
     }
 }
 

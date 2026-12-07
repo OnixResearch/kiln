@@ -9,21 +9,21 @@ use kiln_adapter_basalt::test_support::{
 use kiln_adapter_basalt::{
     BasaltSourceAuthority, SourceSigner, encode_snapshot_rule, issue_delegated_source_grant,
 };
-use kiln_core::implementation::authority::{
+use kiln_impl_core::authority::{
     AttemptCurrentness, AuthorityProfile, AuthorityProvenance,
 };
-use kiln_core::projection::authority::{
+use kiln_review_core::projection::authority::{
     AttemptFence, MAX_DELEGATION_DEPTH, OriginScope, PathScope, RefEvolution, SOURCE_DIGEST_BYTES,
     SnapshotObservation, SnapshotRule, SourceAuthority, SourceAuthorityRequest, SourceCurrentness,
     SourceDenialReason, SourceViewOperation,
 };
-use kiln_core::projection::disclosure::{OpaqueHandle, ViewCeiling};
-use kiln_core::projection::sharing::{ShareRequest, admit_share};
-use kiln_core::projection::{
+use kiln_review_core::projection::disclosure::{OpaqueHandle, ViewCeiling};
+use kiln_review_core::projection::sharing::{ShareRequest, admit_share};
+use kiln_review_core::projection::{
     GeneratedInputs, Mount, ProjectionDefinition, ProjectionProfile, Selection, SourceCapability,
     TargetProfile, admit_definition,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use ucan::token::TokenSigner;
 use ucan::{
     AudienceDid, CapabilityDocument, CapabilitySet, ProofReferences, TokenTimeBounds,
@@ -520,7 +520,7 @@ fn delegation_depth_attenuation_and_escalation_refusal() {
 
     // SharePlan -> real delegated UCAN via issue_delegated_source_grant
     let def = ok(admit_definition(&ProjectionDefinition {
-        schema: kiln_core::projection::DEFINITION_SCHEMA.into(),
+        schema: kiln_review_core::projection::DEFINITION_SCHEMA.into(),
         id: "def".into(),
         profile: ProjectionProfile::Runnable,
         selection: Selection {
@@ -587,7 +587,7 @@ fn delegation_depth_attenuation_and_escalation_refusal() {
     ));
     let read_scope = some(del_auth.effective_scope(some(read_dec.session)));
     let joined = ok(
-        kiln_core::projection::authority::EffectiveSourceScope::join(&[
+        kiln_review_core::projection::authority::EffectiveSourceScope::join(&[
             del_scope.clone(),
             read_scope.clone(),
         ]),

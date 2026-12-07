@@ -3,7 +3,7 @@
 //! Rows come from canonical CI facts (one row per workflow node of the latest
 //! run for the repository, optionally pinned to an exact revision). Paging,
 //! ordering, summary and the `kiln/ci` aggregate are decided by the pure core
-//! (`kiln_core::forge_projection`); this shell only parses the query and
+//! (`kiln_ci_core::forge_projection`); this shell only parses the query and
 //! encodes JSON. Large matrices stay paginated in Kiln rather than on forges.
 // r[impl kiln.ci.forge.badges]
 
@@ -18,7 +18,7 @@ pub use logs::{
     step_dir_name,
 };
 
-use kiln_core::forge_projection::{
+use kiln_ci_core::forge_projection::{
     AttributeRow, AttributeStatus, CommitState, MatrixPageRequest, MatrixPageResponse,
     RepositoryKey, RevisionSha, paginate_matrix,
 };
@@ -102,7 +102,7 @@ pub fn parse_matrix_query(target: &str) -> Result<MatrixQuery, &'static str> {
         .map(|value| AttributeStatus::parse(&value).ok_or("matrix_status_invalid"))
         .transpose()?;
     let page = MatrixPageRequest::new(limit, after.as_deref(), status).map_err(|error| {
-        if error == kiln_core::forge_projection::ProjectionError::InvalidCursor {
+        if error == kiln_ci_core::forge_projection::ProjectionError::InvalidCursor {
             "matrix_cursor_invalid"
         } else {
             "matrix_limit_invalid"
@@ -133,7 +133,7 @@ pub fn attribute_status(outcome: &str, run_terminal: bool) -> AttributeStatus {
 
 /// Matrix rows of one canonical CI fact.
 #[must_use]
-pub fn matrix_rows(fact: &kiln_core::change_review::CiFact) -> Vec<AttributeRow> {
+pub fn matrix_rows(fact: &kiln_review_core::change_review::CiFact) -> Vec<AttributeRow> {
     fact.checks
         .iter()
         .map(|check| AttributeRow {
@@ -146,9 +146,9 @@ pub fn matrix_rows(fact: &kiln_core::change_review::CiFact) -> Vec<AttributeRow>
 /// Latest canonical fact for the queried repository (and exact revision).
 #[must_use]
 pub fn select_fact<'a>(
-    facts: &'a [kiln_core::change_review::CiFact],
+    facts: &'a [kiln_review_core::change_review::CiFact],
     query: &MatrixQuery,
-) -> Option<&'a kiln_core::change_review::CiFact> {
+) -> Option<&'a kiln_review_core::change_review::CiFact> {
     facts
         .iter()
         .filter(|fact| {
@@ -181,7 +181,7 @@ struct MatrixBody<'a> {
 #[must_use]
 pub fn matrix_response(
     query: &MatrixQuery,
-    facts: &[kiln_core::change_review::CiFact],
+    facts: &[kiln_review_core::change_review::CiFact],
 ) -> crate::engine::ApiResponse {
     let Some(fact) = select_fact(facts, query) else {
         return crate::server::wire::framing::error_response(404, "matrix_not_found");

@@ -11,12 +11,12 @@ use std::collections::{BTreeMap, VecDeque};
 use kiln_adapter_nix::{
     BinaryCachePublisher, BinaryCacheReader, DistributedNixRealizer, NixDaemonRealizer,
 };
-use kiln_core::discovery::{
+use kiln_ci_core::discovery::{
     AttributeRowOutcome, DiscoveryGateStatus, DiscoveryReducer, ReadyDerivation, RealizationKey,
     RealizationOutcome, SealedDiscovery, StreamDiscoveryBounds, WireDiscoveryEvent,
     reduce_sealed_gate,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_provider_api::{PortFailure, PortResult};
 
 /// Outcome returned when sealing a [`StreamingRealizationPipeline`].
@@ -131,13 +131,13 @@ mod tests {
         BinaryCachePublisher, CacheUploadReceipt, DaemonRealizationReport, DistributedNixRealizer,
         NixDaemonRealizer, StoreFactCacheReader,
     };
-    use kiln_core::discovery::{
+    use kiln_ci_core::discovery::{
         BuildProfile, CANONICAL_NIX_STORE_DIR, CachePublishAuthority, CacheReadPolicy,
         ClosureTransferMode, DiscoveryGateStatus, LogicalStoreEndpoint, PublishAuthorization,
         QUALIFIED_MULTIARCH_SYSTEMS, RealizationKey, RealizationProvenance, RealizedOutputFact,
         StreamDiscoveryBounds, WireAttributeRecord, WireCompletionMarker, WireDiscoveryEvent,
     };
-    use kiln_core::types::{Alias, BLAKE3_HEX_BYTES, ContentId, Diagnostic, ProviderProfileId};
+    use kiln_types::{Alias, BLAKE3_HEX_BYTES, ContentId, Diagnostic, ProviderProfileId};
     use kiln_provider_api::{PortFailure, PortResult};
     use nix_derivation::StorePath;
 

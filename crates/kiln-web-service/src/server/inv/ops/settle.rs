@@ -7,12 +7,12 @@ const RECONCILE_TERMINATION_SCHEMA: &str = "kiln.termination-reconciliation-resu
 struct ReconcileTerminationBody {
     #[serde(default = "super::super::no_value")]
     campaign_id: Option<String>,
-    work_id: kiln_core::types::ContentId,
-    attempt_id: kiln_core::types::ContentId,
+    work_id: kiln_types::ContentId,
+    attempt_id: kiln_types::ContentId,
     fence: u64,
     request_id: String,
     #[serde(default = "super::super::no_value")]
-    termination: Option<kiln_core::types::ExternalRef>,
+    termination: Option<kiln_types::ExternalRef>,
     #[serde(default = "super::super::no_value")]
     reason: Option<String>,
 }
@@ -40,7 +40,7 @@ fn validate_reconcile_request(
     }
     if body.campaign_id.as_deref().is_some_and(|cid| {
         cid.trim().is_empty()
-            || cid.len() > kiln_core::implementation::campaign::MAX_ID_BYTES
+            || cid.len() > kiln_impl_core::campaign::MAX_ID_BYTES
             || cid.chars().any(char::is_control)
     }) {
         return Err((400, "campaign_id_invalid"));
@@ -64,7 +64,7 @@ fn verify_campaign_binding(
     database: &std::path::Path,
     campaign_id: &str,
     body: &ReconcileTerminationBody,
-    work_ledger: Option<&kiln_core::implementation::WorkLedger>,
+    work_ledger: Option<&kiln_impl_core::WorkLedger>,
 ) -> Result<(), super::super::AdmissionFailure> {
     let campaign_obs = kiln_implementer::campaign::CampaignObservation::open(database)
         .map_err(|_| (503, "campaign_store_unavailable"))?;
@@ -129,7 +129,7 @@ fn verify_attempt_for_reconcile(
     if attempt.fence != body.fence {
         return Err((409, "reconcile_fence_mismatch"));
     }
-    if attempt.failure != Some(kiln_core::implementation::FailureClass::Unknown) {
+    if attempt.failure != Some(kiln_impl_core::FailureClass::Unknown) {
         return Err((409, "implementation_reconciliation_binding"));
     }
     if let Some(campaign_id) = body.campaign_id.as_deref() {
@@ -154,11 +154,11 @@ fn map_reconcile_error(err: &str) -> crate::engine::ApiResponse {
 
 fn resolve_termination_ref(
     body: &ReconcileTerminationBody,
-) -> Result<kiln_core::types::ExternalRef, super::super::AdmissionFailure> {
+) -> Result<kiln_types::ExternalRef, super::super::AdmissionFailure> {
     if let Some(term) = &body.termination {
         return Ok(term.clone());
     }
-    kiln_core::types::ExternalRef::new(
+    kiln_types::ExternalRef::new(
         "kiln-operator",
         "termination",
         &format!("{}-{}", body.attempt_id.as_str(), body.fence),
@@ -172,8 +172,8 @@ fn wake_reconciled_campaign(database: &std::path::Path, campaign_id: Option<&str
             .and_then(|mut store| {
                 store.record_wake(
                     id,
-                    kiln_core::implementation::continuation::WakeHint {
-                        kind: kiln_core::implementation::continuation::WakeKind::Reconciliation,
+                    kiln_impl_core::continuation::WakeHint {
+                        kind: kiln_impl_core::continuation::WakeKind::Reconciliation,
                         observed_version: None,
                     },
                 )
@@ -204,7 +204,7 @@ pub(crate) fn reconcile_termination_response(
     };
     let mut implementer = match kiln_implementer::Implementer::open(
         database,
-        kiln_core::implementation::Enrollment {
+        kiln_impl_core::Enrollment {
             repositories: std::collections::BTreeSet::new(),
             actors: std::collections::BTreeSet::new(),
         },

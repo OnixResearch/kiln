@@ -5,7 +5,7 @@
 //! protection, observes coordinator-local checkouts (`git`, `jj`, `pijul`, and
 //! `.cairn/changes` counts) strictly read-only, fetches proxied Fleet local
 //! copies when configured, and reconciles everything via
-//! [`kiln_core::repository_catalog::reconcile_catalog`].
+//! [`kiln_ci_core::repository_catalog::reconcile_catalog`].
 //!
 //! Radicle RIDs are recorded strictly as read-only declarations; this module
 //! never invokes Radicle init, signing, push, sync, or mirror publication.

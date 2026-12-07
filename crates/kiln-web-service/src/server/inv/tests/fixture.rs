@@ -3,16 +3,16 @@
 use std::os::unix::fs::PermissionsExt as _;
 
 pub(super) struct SeededWorkflowIds {
-    pub(super) work_id: kiln_core::types::ContentId,
-    pub(super) attempt_id: kiln_core::types::ContentId,
+    pub(super) work_id: kiln_types::ContentId,
+    pub(super) attempt_id: kiln_types::ContentId,
     pub(super) fence: u64,
-    pub(super) plan_id: kiln_core::types::ContentId,
+    pub(super) plan_id: kiln_types::ContentId,
 }
 
 pub(super) fn seed_workflow_store(
     db_path: &std::path::Path,
 ) -> Result<SeededWorkflowIds, Box<dyn std::error::Error>> {
-    let enrollment = kiln_core::implementation::Enrollment {
+    let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
         actors: std::collections::BTreeSet::from(["local:operator".to_owned()]),
     };
@@ -33,23 +33,23 @@ pub(super) fn seed_workflow_store(
         &attempt_id,
         fence,
         2_000,
-        kiln_core::implementation::FailureClass::Unknown,
+        kiln_impl_core::FailureClass::Unknown,
         "ambiguous",
     )?;
-    implementer.plan_review(&kiln_core::implementation::PlanReviewCommand::Configure {
-        policy: Some(kiln_core::implementation::PlanReviewPolicy {
-            schema: kiln_core::implementation::PLAN_REVIEW_POLICY_SCHEMA.to_owned(),
+    implementer.plan_review(&kiln_impl_core::PlanReviewCommand::Configure {
+        policy: Some(kiln_impl_core::PlanReviewPolicy {
+            schema: kiln_impl_core::PLAN_REVIEW_POLICY_SCHEMA.to_owned(),
             repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
             reviewers: std::collections::BTreeSet::from(["local:operator".to_owned()]),
         }),
     })?;
-    let plan = kiln_core::implementation::ImplementationPlan {
-        schema: kiln_core::implementation::PLAN_SCHEMA.to_owned(),
+    let plan = kiln_impl_core::ImplementationPlan {
+        schema: kiln_impl_core::PLAN_SCHEMA.to_owned(),
         work_identity: work_id.clone(),
         revision: 1,
         previous: None,
         author: "agent:coder".into(),
-        steps: vec![kiln_core::implementation::PlanStep {
+        steps: vec![kiln_impl_core::PlanStep {
             id: "step-1".into(),
             text: "Ship".into(),
         }],
@@ -57,7 +57,7 @@ pub(super) fn seed_workflow_store(
     let plan_id = plan
         .identity()
         .map_err(|err| std::io::Error::other(err.message))?;
-    implementer.plan_review(&kiln_core::implementation::PlanReviewCommand::Propose { plan })?;
+    implementer.plan_review(&kiln_impl_core::PlanReviewCommand::Propose { plan })?;
     let hash_a = super::repeat_hash("a")?;
     let mut store = kiln_implementer::campaign::CampaignStore::open(db_path)?;
     store.start(super::sample_contract("camp-wake", "onix/kiln", &hash_a))?;

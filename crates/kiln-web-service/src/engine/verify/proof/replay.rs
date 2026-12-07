@@ -1,9 +1,9 @@
 //! Retained independent-verification lookup and current work resolution.
 
 pub(super) struct RetainedLookup<'a> {
-    pub(super) attempt_id: &'a kiln_core::types::ContentId,
+    pub(super) attempt_id: &'a kiln_types::ContentId,
     pub(super) fence: u64,
-    pub(super) profile: &'a kiln_core::types::ContentId,
+    pub(super) profile: &'a kiln_types::ContentId,
     pub(super) authority: &'a kiln_implementer::verification::VerifierAuthority,
 }
 
@@ -12,7 +12,7 @@ impl crate::engine::Engine {
         &self,
         ledger: &mut kiln_implementer::Implementer,
         lookup: &RetainedLookup<'_>,
-    ) -> Result<Option<kiln_core::implementation::CandidateVerification>, String> {
+    ) -> Result<Option<kiln_impl_core::CandidateVerification>, String> {
         if self.storage_failed {
             return Err("durable canonical CI state unavailable".into());
         }
@@ -26,7 +26,7 @@ impl crate::engine::Engine {
         let handoff = ledger
             .candidate_handoff(lookup.attempt_id)?
             .ok_or("retained handoff missing")?;
-        kiln_core::implementation::admit_candidate_verification(
+        kiln_impl_core::admit_candidate_verification(
             &work, &attempt, &handoff, &retained,
         )
         .map_err(super::debug_text)?;
@@ -43,9 +43,9 @@ impl crate::engine::Engine {
 
 fn check_retained_run(
     service: &crate::engine::Engine,
-    work: &kiln_core::implementation::ImplementationWork,
-    handoff: &kiln_core::implementation::CandidateHandoff,
-    retained: &kiln_core::implementation::CandidateVerification,
+    work: &kiln_impl_core::ImplementationWork,
+    handoff: &kiln_impl_core::CandidateHandoff,
+    retained: &kiln_impl_core::CandidateVerification,
     authority: &kiln_implementer::verification::VerifierAuthority,
 ) -> Result<(), String> {
     let record = service
@@ -95,8 +95,8 @@ fn check_retained_run(
 // FinishActive authority is available only through active_work while fenced.
 pub(super) fn current_work(
     ledger: &mut kiln_implementer::Implementer,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
-) -> Result<kiln_core::implementation::ImplementationWork, String> {
+    attempt: &kiln_impl_core::ImplementationAttempt,
+) -> Result<kiln_impl_core::ImplementationWork, String> {
     let work = ledger
         .work()?
         .get(&attempt.canonical_key)

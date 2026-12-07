@@ -15,7 +15,7 @@
 //!
 // r[impl kiln.github.event_proof.audit]
 // r[verify kiln.github.event_proof.audit.scenario.names]
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_forge_shell::webhook::{
     self, nonzero_sha, valid_branch_reference, valid_push_reference, valid_repository_name,
     valid_sha,
@@ -40,9 +40,9 @@ pub struct EventPolicy {
     // r[impl kiln.untrusted.policy]
     #[serde(
         default,
-        skip_serializing_if = "kiln_core::untrusted::UntrustedPullRequests::is_deny"
+        skip_serializing_if = "kiln_ci_core::untrusted::UntrustedPullRequests::is_deny"
     )]
-    pub untrusted_pull_requests: kiln_core::untrusted::UntrustedPullRequests,
+    pub untrusted_pull_requests: kiln_ci_core::untrusted::UntrustedPullRequests,
 }
 
 /// The HTTP boundary must reject repeated headers before constructing this type.
@@ -126,10 +126,10 @@ pub struct VerifiedEvent {
     native_repository: NativeRepository,
     selector: EventSelector,
     /// Why an admitted pull request is untrusted; absent when trusted.
-    untrusted: Option<kiln_core::untrusted::UntrustedReason>,
+    untrusted: Option<kiln_ci_core::untrusted::UntrustedReason>,
     /// The pull request action; absent for pushes. Closed and merged pull
     /// requests appear only through [`admit_event_with`] when requested.
-    pull_request_action: Option<kiln_core::trigger_filter::PullRequestType>,
+    pull_request_action: Option<kiln_ci_core::trigger_filter::PullRequestType>,
 }
 
 impl VerifiedEvent {
@@ -166,11 +166,11 @@ impl VerifiedEvent {
         &self.selector
     }
     /// Why an admitted pull request is untrusted; absent when trusted.
-    pub fn untrusted(&self) -> Option<kiln_core::untrusted::UntrustedReason> {
+    pub fn untrusted(&self) -> Option<kiln_ci_core::untrusted::UntrustedReason> {
         self.untrusted
     }
     /// The pull request action; absent for pushes.
-    pub fn pull_request_action(&self) -> Option<kiln_core::trigger_filter::PullRequestType> {
+    pub fn pull_request_action(&self) -> Option<kiln_ci_core::trigger_filter::PullRequestType> {
         self.pull_request_action
     }
 }
@@ -238,7 +238,7 @@ struct PullRequestSide {
 pub fn admit_event_policy(policy: &EventPolicy) -> PortResult<()> {
     if !valid_owner(&policy.owner)
         || !valid_repository_name(&policy.repository)
-        || policy.owner.len() + 1 + policy.repository.len() > kiln_core::types::DEFAULT_MAX_ID_BYTES
+        || policy.owner.len() + 1 + policy.repository.len() > kiln_types::DEFAULT_MAX_ID_BYTES
         || policy.repository_id == 0
         || policy.allow_fork_pull_requests
     {
@@ -337,7 +337,7 @@ pub fn admit_event_with(
         "pull_request" => {
             let envelope: PullRequestEnvelope = decode(body)?;
             admit_repository(policy, &envelope.repository)?;
-            use kiln_core::trigger_filter::PullRequestType;
+            use kiln_ci_core::trigger_filter::PullRequestType;
             let action = match envelope.action.as_str() {
                 "opened" => PullRequestType::Opened,
                 "reopened" => PullRequestType::Reopened,
@@ -375,22 +375,22 @@ pub fn admit_event_with(
                 return Err(invalid_payload());
             }
             // r[impl kiln.untrusted.classification]
-            match kiln_core::untrusted::classify(
+            match kiln_ci_core::untrusted::classify(
                 policy.untrusted_pull_requests,
-                kiln_core::untrusted::PullRequestTrustFacts {
+                kiln_ci_core::untrusted::PullRequestTrustFacts {
                     same_repository: same_id,
                     author_association: pr.author_association.as_deref(),
                 },
             ) {
-                kiln_core::untrusted::TrustDecision::Trusted => {}
-                kiln_core::untrusted::TrustDecision::Refused => {
+                kiln_ci_core::untrusted::TrustDecision::Trusted => {}
+                kiln_ci_core::untrusted::TrustDecision::Refused => {
                     return Err(domain(
                         "github_fork_denied",
                         "pull_request.head.repo",
                         "GitHub fork pull request execution is not permitted",
                     ));
                 }
-                kiln_core::untrusted::TrustDecision::Untrusted(reason) => untrusted = Some(reason),
+                kiln_ci_core::untrusted::TrustDecision::Untrusted(reason) => untrusted = Some(reason),
             }
             (
                 event.repository,
@@ -543,7 +543,7 @@ fn candidate_identity(
     repository_id: u64,
     revision: &str,
     selector: &EventSelector,
-    action: Option<kiln_core::trigger_filter::PullRequestType>,
+    action: Option<kiln_ci_core::trigger_filter::PullRequestType>,
 ) -> PortResult<ContentId> {
     let mut hash = blake3::Hasher::new();
     let mut field = |bytes: &[u8]| {
@@ -575,8 +575,8 @@ fn candidate_identity(
             // Closing actions never replay the open/synchronize candidate of
             // the same head; earlier identities stay unchanged.
             if let Some(
-                action @ (kiln_core::trigger_filter::PullRequestType::Closed
-                | kiln_core::trigger_filter::PullRequestType::Merged),
+                action @ (kiln_ci_core::trigger_filter::PullRequestType::Closed
+                | kiln_ci_core::trigger_filter::PullRequestType::Merged),
             ) = action
             {
                 field(action_name(action));
@@ -586,8 +586,8 @@ fn candidate_identity(
     content_identity(hash.finalize())
 }
 
-fn action_name(action: kiln_core::trigger_filter::PullRequestType) -> &'static [u8] {
-    use kiln_core::trigger_filter::PullRequestType;
+fn action_name(action: kiln_ci_core::trigger_filter::PullRequestType) -> &'static [u8] {
+    use kiln_ci_core::trigger_filter::PullRequestType;
     match action {
         PullRequestType::Opened => b"opened",
         PullRequestType::Reopened => b"reopened",

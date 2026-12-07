@@ -102,20 +102,20 @@ pub(super) fn commit(
 
 pub(super) fn enrollment(
     source: &std::path::Path,
-) -> super::types::Result<kiln_core::projection::RepositoryEnrollment> {
-    Ok(kiln_core::projection::RepositoryEnrollment {
+) -> super::types::Result<kiln_review_core::projection::RepositoryEnrollment> {
+    Ok(kiln_review_core::projection::RepositoryEnrollment {
         repository_id: "build-input-corpus".into(),
-        binding: kiln_core::projection::ProviderBinding {
-            source_provider: kiln_core::types::ProviderProfileId::new("git-source-v1")
+        binding: kiln_review_core::projection::ProviderBinding {
+            source_provider: kiln_types::ProviderProfileId::new("git-source-v1")
                 .map_err(super::fsops::diagnostic)?,
-            native_repository: kiln_core::types::ExternalRef::new(
+            native_repository: kiln_types::ExternalRef::new(
                 "git",
                 "repository",
                 "build-input-corpus",
             )
             .map_err(super::fsops::diagnostic)?,
         },
-        locators: vec![kiln_core::projection::RepositoryLocator::LocalPath {
+        locators: vec![kiln_review_core::projection::RepositoryLocator::LocalPath {
             path: source.to_string_lossy().into_owned(),
         }],
     })
@@ -123,11 +123,11 @@ pub(super) fn enrollment(
 
 pub(super) fn facts(
     corpus: &super::types::Corpus,
-    repository: &kiln_core::types::ContentId,
+    repository: &kiln_types::ContentId,
     revision: &git2::Oid,
     tree: &git2::Oid,
     objects: &std::collections::BTreeMap<String, git2::Oid>,
-) -> super::types::Result<kiln_core::projection::ProjectionFacts> {
+) -> super::types::Result<kiln_review_core::projection::ProjectionFacts> {
     let entries = corpus
         .files
         .iter()
@@ -135,37 +135,37 @@ pub(super) fn facts(
             let oid = objects
                 .get(&file.path)
                 .ok_or("a corpus file has no object")?;
-            Ok(kiln_core::projection::SourceEntry {
+            Ok(kiln_review_core::projection::SourceEntry {
                 path: file.path.clone(),
-                object: kiln_core::types::ExternalRef::new("git", "blob", &oid.to_string())
+                object: kiln_types::ExternalRef::new("git", "blob", &oid.to_string())
                     .map_err(super::fsops::diagnostic)?,
                 kind: if file.executable {
-                    kiln_core::projection::EntryKind::Executable
+                    kiln_review_core::projection::EntryKind::Executable
                 } else {
-                    kiln_core::projection::EntryKind::File
+                    kiln_review_core::projection::EntryKind::File
                 },
             })
         })
         .collect::<super::types::Result<Vec<_>>>()?;
-    Ok(kiln_core::projection::ProjectionFacts {
+    Ok(kiln_review_core::projection::ProjectionFacts {
         repository: repository.clone(),
-        exact_revision: kiln_core::types::ExternalRef::new("git", "commit", &revision.to_string())
+        exact_revision: kiln_types::ExternalRef::new("git", "commit", &revision.to_string())
             .map_err(super::fsops::diagnostic)?,
         canonical_tree: super::fsops::digest(tree.to_string().as_bytes())?,
-        evaluator: kiln_core::projection::ComponentVersion {
+        evaluator: kiln_review_core::projection::ComponentVersion {
             name: "kiln-projection".into(),
             version: "1".into(),
         },
-        adapter: kiln_core::projection::ComponentVersion {
+        adapter: kiln_review_core::projection::ComponentVersion {
             name: "git-source".into(),
             version: "1".into(),
         },
         source_capabilities: vec![
-            kiln_core::projection::SourceCapability::ExactTree,
-            kiln_core::projection::SourceCapability::ExecutableBit,
-            kiln_core::projection::SourceCapability::Symlinks,
+            kiln_review_core::projection::SourceCapability::ExactTree,
+            kiln_review_core::projection::SourceCapability::ExecutableBit,
+            kiln_review_core::projection::SourceCapability::Symlinks,
         ],
-        coverage: kiln_core::projection::Coverage::Complete,
+        coverage: kiln_review_core::projection::Coverage::Complete,
         entries,
         dependencies: Vec::new(),
         generated: Vec::new(),

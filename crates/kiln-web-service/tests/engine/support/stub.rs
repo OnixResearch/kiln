@@ -1,5 +1,5 @@
 pub struct Backend {
-    pub plan: Option<kiln_core::workflow::WorkflowEffectPlan>,
+    pub plan: Option<kiln_ci_core::workflow::WorkflowEffectPlan>,
     pub dispatches: usize,
     pub recoveries: usize,
     pub observations: usize,
@@ -43,13 +43,13 @@ impl Backend {
 }
 
 pub struct Port {
-    pub profile: kiln_core::provider::CapabilityProfile,
+    pub profile: kiln_ci_core::provider::CapabilityProfile,
     pub backend: std::sync::Arc<parking_lot::Mutex<Backend>>,
 }
 
 fn current_plan(
     state: &Backend,
-) -> kiln_provider_api::PortResult<&kiln_core::workflow::WorkflowEffectPlan> {
+) -> kiln_provider_api::PortResult<&kiln_ci_core::workflow::WorkflowEffectPlan> {
     state
         .plan
         .as_ref()
@@ -57,14 +57,14 @@ fn current_plan(
 }
 
 impl kiln_provider_api::WorkflowPort for Port {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.profile
     }
 
     fn dispatch(
         &mut self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut state = self.backend.lock();
         state.dispatches += 1;
         state.plan = Some(plan.clone());
@@ -85,7 +85,7 @@ impl kiln_provider_api::WorkflowPort for Port {
             .is_some_and(|sets| !sets.contains(&selected))
         {
             return Err(kiln_provider_api::PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "route_not_registered",
                     "workflow.nodes",
                     "No exact registered route for selected graph",
@@ -113,8 +113,8 @@ impl kiln_provider_api::WorkflowPort for Port {
 
     fn recover_dispatch(
         &mut self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut state = self.backend.lock();
         state.recoveries += 1;
         assert_eq!(state.plan.as_ref(), Some(plan));
@@ -129,8 +129,8 @@ impl kiln_provider_api::WorkflowPort for Port {
 
     fn observe(
         &mut self,
-        _: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        _: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut state = self.backend.lock();
         state.observations += 1;
         if state.reconcile_fail {
@@ -144,8 +144,8 @@ impl kiln_provider_api::WorkflowPort for Port {
 
     fn control(
         &mut self,
-        request: &kiln_core::workflow::WorkflowControlRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        request: &kiln_ci_core::workflow::WorkflowControlRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut state = self.backend.lock();
         state.controls += 1;
         assert_eq!(request.expected_sequence, state.sequence);
@@ -164,15 +164,15 @@ impl kiln_provider_api::WorkflowPort for Port {
 
     fn reconcile(
         &mut self,
-        id: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        id: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         self.observe(id)
     }
 
     fn read_log(
         &mut self,
-        request: &kiln_core::workflow::WorkflowLogReadRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowLogChunk> {
+        request: &kiln_ci_core::workflow::WorkflowLogReadRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowLogChunk> {
         let start = request.cursor.max(4);
         let retained = b"line\n";
         let retained_u64 = u64::try_from(retained.len())
@@ -185,8 +185,8 @@ impl kiln_provider_api::WorkflowPort for Port {
             .copied()
             .take(request.max_bytes)
             .collect::<Vec<_>>();
-        Ok(kiln_core::workflow::WorkflowLogChunk {
-            reference: kiln_core::workflow::WorkflowLogReference {
+        Ok(kiln_ci_core::workflow::WorkflowLogChunk {
+            reference: kiln_ci_core::workflow::WorkflowLogReference {
                 node_id: request.node_id.clone(),
                 stream: request.stream,
                 reference: crate::support::synth::ext_ref("lattice", "log", "native-log")?,

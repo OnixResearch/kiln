@@ -232,7 +232,7 @@ fn route_with_headers(
 // r[verify kiln.ci.logs.indexed]
 #[test]
 fn step_logs_route_enforces_auth_serves_range_cursor_sse_and_rejects_bad_offsets() {
-    use kiln_core::ci_scheduler::step_logs::{
+    use kiln_ci_core::ci_scheduler::step_logs::{
         LogChannel, SecretRedactor, StepLogBook, StepLogBounds, StepLogKey,
     };
 
@@ -242,9 +242,9 @@ fn step_logs_route_enforces_auth_serves_range_cursor_sse_and_rejects_bad_offsets
     let worker = "b".repeat(64);
 
     let key = StepLogKey {
-        attempt_id: kiln_core::types::AttemptId::new("attempt-live-1")
+        attempt_id: kiln_types::AttemptId::new("attempt-live-1")
             .unwrap_or_else(|_| unreachable!()),
-        step_id: kiln_core::types::Alias::new("compile").unwrap_or_else(|_| unreachable!()),
+        step_id: kiln_types::Alias::new("compile").unwrap_or_else(|_| unreachable!()),
     };
     let mut book = StepLogBook::new(StepLogBounds::default()).unwrap_or_else(|_| unreachable!());
     book.open_step(

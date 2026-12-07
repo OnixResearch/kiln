@@ -14,7 +14,7 @@ pub(super) fn check_provenance(run: &crate::engine::model::RunRecord) -> Result<
         .ok_or("verification observation missing")?;
     let has_matching_tree = matches!(
         &run.source.native_facts,
-        kiln_core::source::SourceNativeFacts::Git(facts)
+        kiln_ci_core::source::SourceNativeFacts::Git(facts)
             if facts.native_tree == provenance.handoff.tree
     );
     if !run.is_independent_verification()
@@ -23,7 +23,7 @@ pub(super) fn check_provenance(run: &crate::engine::model::RunRecord) -> Result<
         || run.source.exact_revision != provenance.handoff.candidate
         || !has_matching_tree
         || provenance.observation_identity != crate::engine::identity(&observation)?
-        || (run.outcome() == kiln_core::domain::Outcome::Success
+        || (run.outcome() == kiln_ci_core::domain::Outcome::Success
             && provenance.independent_receipt.is_none())
         || !matches!(run.phase.as_str(), "terminal" | "unknown")
     {
@@ -89,7 +89,7 @@ pub(super) fn check_reports(run: &crate::engine::model::RunRecord) -> Result<(),
 fn check_node_report(
     run: &crate::engine::model::RunRecord,
     provenance: &super::Provenance,
-    node: &kiln_core::workflow::WorkflowNode,
+    node: &kiln_ci_core::workflow::WorkflowNode,
 ) -> Result<(), String> {
     let observed = run
         .observation
@@ -106,8 +106,8 @@ fn check_node_report(
         .iter()
         .filter(|report| report.node_id == node.id.as_str());
     let Some(report) = reports.next() else {
-        if run.outcome() == kiln_core::domain::Outcome::Unknown
-            && observed.state == kiln_core::workflow::WorkflowNodeState::Unknown
+        if run.outcome() == kiln_ci_core::domain::Outcome::Unknown
+            && observed.state == kiln_ci_core::workflow::WorkflowNodeState::Unknown
             && !observed.terminal
             && !observed.successful
             && observed.receipt.is_none()
@@ -137,10 +137,10 @@ fn check_node_report(
 
 fn check_report_artifact_linkage(
     run: &crate::engine::model::RunRecord,
-    observed: &kiln_core::workflow::WorkflowNodeObservation,
+    observed: &kiln_ci_core::workflow::WorkflowNodeObservation,
     report: &crate::engine::model::ReportRecord,
     artifact: &crate::engine::model::ArtifactView,
-    node: &kiln_core::workflow::WorkflowNode,
+    node: &kiln_ci_core::workflow::WorkflowNode,
 ) -> Result<(), String> {
     let has_matching_artifact = run.artifacts.iter().any(|retained| {
         retained.id == artifact.id
@@ -187,10 +187,10 @@ pub(super) fn check_stored(
         .as_ref()
         .ok_or("independent verification provenance is absent")?;
     let pipeline = crate::engine::identity(&project.workflow)?;
-    let source = kiln_core::workflow::WorkflowSourceContext {
-        provider: kiln_core::types::Alias::new("git").map_err(super::debug_text)?,
+    let source = kiln_ci_core::workflow::WorkflowSourceContext {
+        provider: kiln_types::Alias::new("git").map_err(super::debug_text)?,
         repository: run.source.repository.clone(),
-        revision: kiln_core::types::ExternalRef::new(
+        revision: kiln_types::ExternalRef::new(
             "git",
             "revision",
             run.source.exact_revision.native_id.as_str(),
@@ -203,7 +203,7 @@ pub(super) fn check_stored(
         &pipeline,
         Some(source),
     )?;
-    expected.provider_profile = kiln_core::types::ProviderProfileId::new(super::VERIFIER_PROVIDER)
+    expected.provider_profile = kiln_types::ProviderProfileId::new(super::VERIFIER_PROVIDER)
         .map_err(super::debug_text)?;
     if profile.service_id != provenance.service_id
         || run.id != run_id
@@ -226,10 +226,10 @@ pub(super) fn check_stored(
 
 fn native_repository_reference(
     root: &std::path::Path,
-) -> Result<kiln_core::types::ExternalRef, String> {
+) -> Result<kiln_types::ExternalRef, String> {
     // LocalGitAdapter identifies a repository with BLAKE3 of the canonical
     // UTF-8 path bytes, not the path itself or packed-Preserves encoding.
     let path = root.to_str().ok_or("non UTF8 verifier acquisition root")?;
     let id = kiln_codec::identity_from_bytes(path.as_bytes()).map_err(super::debug_text)?;
-    kiln_core::types::ExternalRef::new("git", "repository", id.as_str()).map_err(super::debug_text)
+    kiln_types::ExternalRef::new("git", "repository", id.as_str()).map_err(super::debug_text)
 }

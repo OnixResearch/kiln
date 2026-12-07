@@ -3,7 +3,7 @@ use std::path::Component;
 use std::path::PathBuf;
 
 use kiln_codec::identity_from_bytes;
-use kiln_core::types::Diagnostic;
+use kiln_types::Diagnostic;
 use kiln_provider_api::InfrastructureFailure;
 use kiln_provider_api::PortFailure;
 use kiln_provider_api::PortResult;

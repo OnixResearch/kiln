@@ -10,10 +10,10 @@ use kiln_adapter_slurm::{
     SLURM_PROFILE_SCHEMA, SlurmAdapter, SlurmExecutablePaths, SlurmJobPhase, SlurmPartitionInfo,
     SlurmPolicyBounds, SlurmProfile, SlurmRequestedFeature, SlurmResources, SlurmSubmissionSpec,
 };
-use kiln_core::domain::Outcome;
-use kiln_core::provider::ProviderFailureDisposition;
-use kiln_core::remote::{RemoteAction, RemoteCapability};
-use kiln_core::types::{
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::provider::ProviderFailureDisposition;
+use kiln_ci_core::remote::{RemoteAction, RemoteCapability};
+use kiln_types::{
     AttemptId, BLAKE3_HEX_BYTES, ContentId, EffectId, ExternalRef, PipelineRevisionId,
     ProviderProfileId,
 };

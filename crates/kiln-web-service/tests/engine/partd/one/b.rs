@@ -11,7 +11,7 @@ fn assert_changed_bounds(
     };
     assert!(matches!(
         kiln_web_service::monorepo::changed_files(repository, Some(base), renamed, at),
-        kiln_core::monorepo::ChangedFiles::Exact(_)
+        kiln_ci_core::monorepo::ChangedFiles::Exact(_)
     ));
     assert_eq!(
         kiln_web_service::monorepo::changed_files(
@@ -20,8 +20,8 @@ fn assert_changed_bounds(
             renamed,
             kiln_web_service::monorepo::ChangedBounds { max_paths: 2, ..at },
         ),
-        kiln_core::monorepo::ChangedFiles::Fallback(
-            kiln_core::monorepo::ChangedFallback::Truncated
+        kiln_ci_core::monorepo::ChangedFiles::Fallback(
+            kiln_ci_core::monorepo::ChangedFallback::Truncated
         )
     );
     assert!(matches!(
@@ -34,7 +34,7 @@ fn assert_changed_bounds(
                 max_path_bytes: expected_bytes,
             },
         ),
-        kiln_core::monorepo::ChangedFiles::Exact(_)
+        kiln_ci_core::monorepo::ChangedFiles::Exact(_)
     ));
     assert_eq!(
         kiln_web_service::monorepo::changed_files(
@@ -46,8 +46,8 @@ fn assert_changed_bounds(
                 max_path_bytes: expected_bytes.saturating_sub(1),
             },
         ),
-        kiln_core::monorepo::ChangedFiles::Fallback(
-            kiln_core::monorepo::ChangedFallback::Truncated
+        kiln_ci_core::monorepo::ChangedFiles::Fallback(
+            kiln_ci_core::monorepo::ChangedFallback::Truncated
         )
     );
 }
@@ -72,7 +72,7 @@ fn changed_files_are_exact_with_renames_new_references_and_bounds() -> crate::su
         "rename",
     )?;
     let bounds = kiln_web_service::monorepo::CHANGED_BOUNDS;
-    let kiln_core::monorepo::ChangedFiles::Exact(paths) =
+    let kiln_ci_core::monorepo::ChangedFiles::Exact(paths) =
         kiln_web_service::monorepo::changed_files(&repository, Some(&base), &renamed, bounds)
     else {
         return Err("exact diff expected".to_owned());
@@ -89,7 +89,7 @@ fn changed_files_are_exact_with_renames_new_references_and_bounds() -> crate::su
     // A new reference has no previous head: explicit fallback, never a partial list.
     assert_eq!(
         kiln_web_service::monorepo::changed_files(&repository, None, &renamed, bounds),
-        kiln_core::monorepo::ChangedFiles::Fallback(kiln_core::monorepo::ChangedFallback::NoBase)
+        kiln_ci_core::monorepo::ChangedFiles::Fallback(kiln_ci_core::monorepo::ChangedFallback::NoBase)
     );
     let bytes: usize = expected.iter().map(String::len).sum();
     assert_changed_bounds(&repository, &base, &renamed, bytes);
@@ -101,8 +101,8 @@ fn changed_files_are_exact_with_renames_new_references_and_bounds() -> crate::su
             &renamed,
             bounds,
         ),
-        kiln_core::monorepo::ChangedFiles::Fallback(
-            kiln_core::monorepo::ChangedFallback::ReadError
+        kiln_ci_core::monorepo::ChangedFiles::Fallback(
+            kiln_ci_core::monorepo::ChangedFallback::ReadError
         )
     );
     Ok(())

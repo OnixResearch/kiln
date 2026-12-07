@@ -1,5 +1,5 @@
-use kiln_core::operations::{JournalRecord, OutboxRecord};
-use kiln_core::types::{ContentId, CoreResult, Diagnostic, ExternalRef};
+use kiln_ci_core::operations::{JournalRecord, OutboxRecord};
+use kiln_types::{ContentId, CoreResult, Diagnostic, ExternalRef};
 use kiln_provider_api::EventAppendRequest;
 use std::collections::BTreeMap;
 
@@ -191,19 +191,19 @@ impl CelldWorker {
 mod tests {
     use super::*;
     use crate::profile::{admit_profile, profile_fixture};
-    use kiln_core::operations::{JournalRecord, LeaseState, OutboxRecord};
-    use kiln_core::types::{CONTRACT_VERSION_V1, CommandId, ProviderProfileId, RunId};
+    use kiln_ci_core::operations::{JournalRecord, LeaseState, OutboxRecord};
+    use kiln_types::{CONTRACT_VERSION_V1, CommandId, ProviderProfileId, RunId};
 
     fn stream() -> ExternalRef {
         ExternalRef::new("kiln", "stream", "builds")
             .unwrap_or_else(|_| unreachable!("stream builds"))
     }
 
-    fn event() -> kiln_core::domain::Event {
-        kiln_core::domain::Event::RunStarted {
+    fn event() -> kiln_ci_core::domain::Event {
+        kiln_ci_core::domain::Event::RunStarted {
             command_id: CommandId::new("kiln-command-1").unwrap_or_else(|_| unreachable!("builds")),
             run_id: RunId::new("kiln-run-1").unwrap_or_else(|_| unreachable!("builds")),
-            attempt_id: kiln_core::types::AttemptId::new("kiln-attempt-1")
+            attempt_id: kiln_types::AttemptId::new("kiln-attempt-1")
                 .unwrap_or_else(|_| unreachable!("builds")),
             provider_profile: ProviderProfileId::new("nix")
                 .unwrap_or_else(|_| unreachable!("builds")),
@@ -342,7 +342,7 @@ mod tests {
     fn worker_commits_outbox_and_event_together() {
         let mut worker = worker();
         let outbox = OutboxRecord {
-            effect_id: kiln_core::types::EffectId::new("kiln-effect-1")
+            effect_id: kiln_types::EffectId::new("kiln-effect-1")
                 .unwrap_or_else(|_| unreachable!("builds")),
             provider_profile: ProviderProfileId::new("nix")
                 .unwrap_or_else(|_| unreachable!("builds")),

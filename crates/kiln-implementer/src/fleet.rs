@@ -2,7 +2,7 @@
 //!
 //! The state is one versioned JSON row, [`FleetState`], under kind
 //! [`FLEET_STATE_KIND`] in `implementation_state`. Every mutating method loads
-//! it, decides with the pure rules in `kiln_core::fleet` and saves it in one
+//! it, decides with the pure rules in `kiln_fleet_core` and saves it in one
 //! immediate SQLite transaction, like the work and attempt ledgers. Methods
 //! that need attempt facts read the work and attempt ledgers in that same
 //! transaction; this module never writes them. Read-only methods use a
@@ -10,23 +10,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::fleet::admission::{
+use kiln_fleet_core::admission::{
     AdmissionContext, AdmissionMutationKind, AdmissionRejection, AdmissionRequest, admit_mutation,
 };
-use kiln_core::fleet::drift::{
+use kiln_fleet_core::drift::{
     DEFAULT_STATUS_STALE_AFTER_MS, MachineDriftState, MachineObservedStatus, MachineSpec,
     SpecUpdateError, SpecUpdateRequest, apply_spec_update, classify_machine_drift,
 };
-use kiln_core::fleet::finalizers::{
+use kiln_fleet_core::finalizers::{
     AttemptLifecyclePhase, FinalizerCommand, FinalizerEffect, FinalizerError, FinalizerState,
     retry_delay_ms, step_finalizers,
 };
-use kiln_core::fleet::scheduling::{FleetDisruptionBudget, MachineTaint, PauseState, TaintEffect};
-use kiln_core::fleet::watch::{
+use kiln_fleet_core::scheduling::{FleetDisruptionBudget, MachineTaint, PauseState, TaintEffect};
+use kiln_fleet_core::watch::{
     WatchError, WatchEvent, WatchEventKind, WatchResourceKind, WatchRing,
 };
-use kiln_core::fleet::{
-    self, AttemptScope, AttemptView, AttemptViewState, BoardPost, BoardPostKind, BoardReadResult,
+use kiln_fleet_core::{
+    self as fleet, AttemptScope, AttemptView, AttemptViewState, BoardPost, BoardPostKind, BoardReadResult,
     ClaimCommand, ClaimContext, ClaimEffect, ClaimOutcome, ClaimState, ClaimWaiter, Decision,
     DecisionLedger, FleetClaim, FleetClaimRegistry, FleetEffect, FleetPolicy, FleetSession,
     ForeignClaim, MentionGraph, MentionTarget, Observation, Placement, QuotaFailoverRequest,
@@ -35,11 +35,11 @@ use kiln_core::fleet::{
     SwarmRunPhase, TickInput, VerdictDecision, VerdictOutcome, VerifierVerdict,
     WHOLE_REPOSITORY_PATH, WatchdogAction,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AttemptLedger, DEFAULT_LEASE_MS, INTERACTIVE_PROVIDER_PROFILE, ImplementationAttempt,
     TransportLaunches, WorkLedger,
 };
-use kiln_core::types::{ContentId, Diagnostic, EffectId};
+use kiln_types::{ContentId, Diagnostic, EffectId};
 use rusqlite::{Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
@@ -1044,7 +1044,7 @@ impl Implementer {
             if expected.is_some() && expected != reserved {
                 return Err("fleet_placement_stale: reservation changed before session bind".into());
             }
-            let (moved, _) = load::<Option<kiln_core::fleet::placement::MovePlan>>(
+            let (moved, _) = load::<Option<kiln_fleet_core::placement::MovePlan>>(
                 tx, &crate::admission::moved_attempt_row(&placement.attempt),
             )?;
             if let Some(moved) = moved
@@ -4284,8 +4284,8 @@ fn query_watch_log_since(
 mod watch_log_tests {
     use std::collections::BTreeSet;
 
-    use kiln_core::fleet::finalizers::FinalizerKey;
-    use kiln_core::implementation::Enrollment;
+    use kiln_fleet_core::finalizers::FinalizerKey;
+    use kiln_impl_core::Enrollment;
 
     use super::*;
 

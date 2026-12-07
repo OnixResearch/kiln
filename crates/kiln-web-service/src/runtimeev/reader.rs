@@ -1,9 +1,9 @@
 pub(super) fn exact_instance(
     instance: &kiln_adapter_lattice::worker::inspect::NativeInstance,
-    work: &kiln_core::types::ContentId,
-    attempt: &kiln_core::types::ContentId,
+    work: &kiln_types::ContentId,
+    attempt: &kiln_types::ContentId,
     fence: u64,
-    request: &kiln_core::types::ContentId,
+    request: &kiln_types::ContentId,
 ) -> bool {
     instance.work_id == work.as_str()
         && instance.attempt_id == attempt.as_str()
@@ -12,15 +12,15 @@ pub(super) fn exact_instance(
 }
 
 struct SealedRequest {
-    digest: kiln_core::types::ContentId,
+    digest: kiln_types::ContentId,
     request: serde_json::Value,
     bytes: Vec<u8>,
 }
 
 fn load_sealed_request(
     profile: &super::RuntimeEvidenceProfile,
-    work_identity: &kiln_core::types::ContentId,
-    attempt_identity: &kiln_core::types::ContentId,
+    work_identity: &kiln_types::ContentId,
+    attempt_identity: &kiln_types::ContentId,
     fence: u64,
 ) -> Result<SealedRequest, String> {
     let (works, attempts) = kiln_implementer::observation::ImplementationObservation::open(
@@ -47,7 +47,7 @@ fn load_sealed_request(
     if plan.execution.is_none() {
         return Err("attempt is not a native worker dispatch".into());
     }
-    let plan_id = kiln_core::implementation::admit_dispatch_plan(work, attempt, plan)
+    let plan_id = kiln_impl_core::admit_dispatch_plan(work, attempt, plan)
         .map_err(|_| "canonical dispatch plan crossed")?;
     if attempt.dispatch.as_ref().is_none_or(|reservation| {
         reservation.plan != plan_id || reservation.provider_profile != plan.provider_profile
@@ -64,7 +64,7 @@ fn load_sealed_request(
     ));
     let bytes = super::bounded_file(&request_path, super::MAX_REQUEST_BYTES)?;
     let digest =
-        kiln_core::types::ContentId::from_blake3_hex(blake3::hash(&bytes).to_hex().to_string())
+        kiln_types::ContentId::from_blake3_hex(blake3::hash(&bytes).to_hex().to_string())
             .map_err(|_| "native request digest invalid")?;
     seal.validate_for(attempt_identity, fence, &plan_id, &digest)
         .map_err(|_| "native request differs from canonical dispatch seal")?;
@@ -80,10 +80,10 @@ fn load_sealed_request(
 
 fn validate_request_envelope(
     request: &serde_json::Value,
-    work_identity: &kiln_core::types::ContentId,
-    attempt_identity: &kiln_core::types::ContentId,
+    work_identity: &kiln_types::ContentId,
+    attempt_identity: &kiln_types::ContentId,
     fence: u64,
-    plan: &kiln_core::implementation::ImplementationDispatchPlan,
+    plan: &kiln_impl_core::ImplementationDispatchPlan,
 ) -> Result<(), String> {
     if request.get("schema").and_then(serde_json::Value::as_str)
         != Some("lattice.implementation-attempt-run.v3")
@@ -106,7 +106,7 @@ fn validate_request_envelope(
                 .execution
                 .as_ref()
                 .and_then(|execution| execution.native_request_profile.as_ref())
-                .map(kiln_core::types::ContentId::as_str)
+                .map(kiln_types::ContentId::as_str)
     {
         return Err("native request differs from exact owner attempt generation".into());
     }
@@ -118,8 +118,8 @@ fn validate_request_envelope(
 /// substitute receipt. The native producer does not claim live host/replica state.
 pub fn read_lattice(
     profile: &super::RuntimeEvidenceProfile,
-    work_identity: &kiln_core::types::ContentId,
-    attempt_identity: &kiln_core::types::ContentId,
+    work_identity: &kiln_types::ContentId,
+    attempt_identity: &kiln_types::ContentId,
     fence: u64,
 ) -> Result<super::RuntimeEvidence, String> {
     if fence == 0 || profile.schema != super::PROFILE_SCHEMA {

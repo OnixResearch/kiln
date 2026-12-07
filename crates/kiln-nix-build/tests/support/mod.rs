@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use kiln_adapter_nix::{NixBuildLimits, NixBuildProfile, NixBuildProfileConfig, NixOutputBinding};
-use kiln_core::types::{
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
 use kiln_nix_build::NixBuildIntent;

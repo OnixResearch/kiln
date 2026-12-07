@@ -150,7 +150,7 @@ fn setup_agent_workspace() -> crate::codereview::env::TestResult<(
     fixture.profile.agent_principals = vec![crate::codereview::env::BOB.into()];
     fixture.profile.agent_metadata.insert(
         crate::codereview::env::BOB.into(),
-        kiln_core::change_review::AgentIdentity {
+        kiln_review_core::change_review::AgentIdentity {
             harness: "omp".into(),
             model: Some("deepseek".into()),
         },

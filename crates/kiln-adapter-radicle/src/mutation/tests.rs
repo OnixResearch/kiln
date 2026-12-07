@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use kiln_core::cob::{CobCapability, CobEffectPlan};
-use kiln_core::types::{CobObjectId, ContentId, EffectId, ExternalRef, PolicyId};
+use kiln_review_core::cob::{CobCapability, CobEffectPlan};
+use kiln_types::{CobObjectId, ContentId, EffectId, ExternalRef, PolicyId};
 
 use crate::status::{
     PINNED_SECRETSPEC_EXECUTABLE_BLAKE3, PINNED_SECRETSPEC_EXECUTABLE_PATH,

@@ -1,23 +1,23 @@
-pub(super) fn local_provider() -> Result<kiln_core::types::ProviderProfileId, String> {
-    kiln_core::types::ProviderProfileId::new("scripted-local-omp")
+pub(super) fn local_provider() -> Result<kiln_types::ProviderProfileId, String> {
+    kiln_types::ProviderProfileId::new("scripted-local-omp")
         .map_err(|e| format!("{}: {}", e.code, e.message))
 }
 
-pub(super) fn local_amounts() -> Result<kiln_core::fair_admission::Amounts, String> {
+pub(super) fn local_amounts() -> Result<kiln_ci_core::fair_admission::Amounts, String> {
     Ok(std::collections::BTreeMap::from([(
-        kiln_core::types::Alias::new("worker_requests").map_err(super::diagnostic)?,
+        kiln_types::Alias::new("worker_requests").map_err(super::diagnostic)?,
         1,
     )]))
 }
 
 pub(super) fn local_policy(
-    work: &kiln_core::implementation::ImplementationWork,
-) -> Result<kiln_core::fair_admission::AdmissionPolicy, String> {
+    work: &kiln_impl_core::ImplementationWork,
+) -> Result<kiln_ci_core::fair_admission::AdmissionPolicy, String> {
     let identity = work
         .identity()
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
-    let campaign = kiln_core::types::Alias::new("scripted_local").map_err(super::diagnostic)?;
-    Ok(kiln_core::fair_admission::AdmissionPolicy {
+    let campaign = kiln_types::Alias::new("scripted_local").map_err(super::diagnostic)?;
+    Ok(kiln_ci_core::fair_admission::AdmissionPolicy {
         version: 1,
         accounting_basis: identity,
         max_items: 1,
@@ -27,7 +27,7 @@ pub(super) fn local_policy(
         max_retry_after_ms: 30_000,
         max_children: 1,
         max_active: 1,
-        strategy: kiln_core::operations::FairnessStrategy::DominantShare,
+        strategy: kiln_ci_core::operations::FairnessStrategy::DominantShare,
         shares: std::collections::BTreeMap::from([(campaign, 1)]),
         group_limits: Vec::new(),
         serving: None,
@@ -50,16 +50,16 @@ fn ensure_empty_admission(owner: &mut kiln_implementer::Implementer) -> Result<(
 
 pub(super) fn setup_local_admission(
     owner: &mut kiln_implementer::Implementer,
-    work: &kiln_core::implementation::ImplementationWork,
+    work: &kiln_impl_core::ImplementationWork,
     now: u64,
 ) -> Result<(), String> {
     let identity = work
         .identity()
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
     let provider = local_provider()?;
-    let campaign = kiln_core::types::Alias::new("scripted_local").map_err(super::diagnostic)?;
-    let tenant = kiln_core::types::Alias::new("scripted_local").map_err(super::diagnostic)?;
-    let dimension = kiln_core::types::Alias::new("worker_requests").map_err(super::diagnostic)?;
+    let campaign = kiln_types::Alias::new("scripted_local").map_err(super::diagnostic)?;
+    let tenant = kiln_types::Alias::new("scripted_local").map_err(super::diagnostic)?;
+    let dimension = kiln_types::Alias::new("worker_requests").map_err(super::diagnostic)?;
     let deadline = now.saturating_add(360_000);
     let policy = local_policy(work)?;
     ensure_empty_admission(owner)?;
@@ -71,7 +71,7 @@ pub(super) fn setup_local_admission(
     )?;
     owner.admission_apply(
         kiln_implementer::admission::AdmissionCommand::Root {
-            account: kiln_core::fair_admission::BudgetAccount {
+            account: kiln_ci_core::fair_admission::BudgetAccount {
                 identity: identity.clone(),
                 parent: None,
                 parent_attempt: None,
@@ -79,13 +79,13 @@ pub(super) fn setup_local_admission(
                 tenant: tenant.clone(),
                 deadline_ms: deadline,
                 available: local_amounts()?,
-                consumed: kiln_core::fair_admission::Amounts::new(),
+                consumed: kiln_ci_core::fair_admission::Amounts::new(),
                 children: 0,
             },
         },
         now,
     )?;
-    let usage = kiln_core::operations::TenantUsage {
+    let usage = kiln_ci_core::operations::TenantUsage {
         tenant: tenant.clone(),
         share: 1,
         provider: provider.clone(),
@@ -94,7 +94,7 @@ pub(super) fn setup_local_admission(
         observed_at: now,
         resources: std::collections::BTreeMap::from([(
             dimension,
-            kiln_core::operations::UsageValue {
+            kiln_ci_core::operations::UsageValue {
                 amount: 0,
                 capacity: Some(1),
             },
@@ -102,7 +102,7 @@ pub(super) fn setup_local_admission(
     };
     owner.admission_apply(
         kiln_implementer::admission::AdmissionCommand::Observe {
-            observation: kiln_core::fair_admission::UsageObservation {
+            observation: kiln_ci_core::fair_admission::UsageObservation {
                 usage,
                 generation: 1,
                 accounting_basis: policy.accounting_basis,
@@ -117,12 +117,12 @@ pub(super) fn setup_local_admission(
 
 fn enqueue_and_select_fixture(
     owner: &mut kiln_implementer::Implementer,
-    work: &kiln_core::implementation::ImplementationWork,
+    work: &kiln_impl_core::ImplementationWork,
     ids: (
-        &kiln_core::types::ContentId,
-        &kiln_core::types::ProviderProfileId,
-        &kiln_core::types::Alias,
-        &kiln_core::types::Alias,
+        &kiln_types::ContentId,
+        &kiln_types::ProviderProfileId,
+        &kiln_types::Alias,
+        &kiln_types::Alias,
     ),
     now: u64,
 ) -> Result<(), String> {
@@ -130,12 +130,12 @@ fn enqueue_and_select_fixture(
     let deadline = now.saturating_add(360_000);
     owner.admission_apply(
         kiln_implementer::admission::AdmissionCommand::Enqueue {
-            item: kiln_core::fair_admission::QueueItem {
+            item: kiln_ci_core::fair_admission::QueueItem {
                 work_version: identity.clone(),
                 account: identity.clone(),
                 tenant: tenant.clone(),
                 campaign: campaign.clone(),
-                repository: kiln_core::types::Alias::new("qualification-disposable")
+                repository: kiln_types::Alias::new("qualification-disposable")
                     .map_err(super::diagnostic)?,
                 priority: work.priority,
                 bytes: 1,
@@ -143,12 +143,12 @@ fn enqueue_and_select_fixture(
                 deadline_ms: deadline,
                 eligible_at_ms: now,
                 claim: None,
-                phase: kiln_core::fair_admission::AdmissionPhase::PreClaim,
-                reason: kiln_core::fair_admission::AdmissionReason::Waiting,
+                phase: kiln_ci_core::fair_admission::AdmissionPhase::PreClaim,
+                reason: kiln_ci_core::fair_admission::AdmissionReason::Waiting,
                 order: 0,
                 required_owners: std::collections::BTreeMap::from([(
                     provider.clone(),
-                    kiln_core::fair_admission::ChargeKind::WorkerRequest,
+                    kiln_ci_core::fair_admission::ChargeKind::WorkerRequest,
                 )]),
                 shared_allocations: Vec::new(),
                 budget: local_amounts()?,
@@ -158,9 +158,9 @@ fn enqueue_and_select_fixture(
     )?;
     owner.admission_apply(
         kiln_implementer::admission::AdmissionCommand::Select {
-            inputs: vec![kiln_core::fair_admission::EligibilityInput {
+            inputs: vec![kiln_ci_core::fair_admission::EligibilityInput {
                 work_version: identity.clone(),
-                reason: kiln_core::fair_admission::AdmissionReason::Eligible,
+                reason: kiln_ci_core::fair_admission::AdmissionReason::Eligible,
                 provider: provider.clone(),
                 generation: 1,
                 observed_at_ms: now,

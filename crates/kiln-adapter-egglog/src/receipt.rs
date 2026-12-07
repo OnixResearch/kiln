@@ -1,10 +1,10 @@
 //! Deterministic BLAKE3 proof receipts and `kiln-core` observation bindings.
 
-use kiln_core::semantic_merge::{
+use kiln_review_core::semantic_merge::{
     ArtifactKind, AttemptBinding, BoundArtifact, CheckerIdentity, CheckerObservation,
     CheckerVerdict, EvidenceKind, ExhaustionBound, RequestBinding, artifact_binding,
 };
-use kiln_core::types::{Alias, ContentId};
+use kiln_types::{Alias, ContentId};
 use serde::{Deserialize, Serialize};
 
 use crate::egraph::SaturationStats;
@@ -72,8 +72,8 @@ impl EgglogProofReceipt {
         }
     }
 
-    /// Bind this receipt into a `kiln_core::semantic_merge::CheckerObservation`
-    /// ready for `kiln_core::semantic_merge::evolve`.
+    /// Bind this receipt into a `kiln_review_core::semantic_merge::CheckerObservation`
+    /// ready for `kiln_review_core::semantic_merge::evolve`.
     ///
     /// # Errors
     /// Returns a diagnostic when the artifact alias cannot be constructed.

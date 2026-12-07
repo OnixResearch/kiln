@@ -3,10 +3,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use kiln_core::domain::{AttemptState, Event, Metric, Outcome, Product, RunState, State};
-use kiln_core::operations::JournalRecord;
-use kiln_core::task_ops::{LogSegmentMeta, LogStreamMeta};
-use kiln_core::types::{
+use kiln_ci_core::domain::{AttemptState, Event, Metric, Outcome, Product, RunState, State};
+use kiln_ci_core::operations::JournalRecord;
+use kiln_ci_core::task_ops::{LogSegmentMeta, LogStreamMeta};
+use kiln_types::{
     Alias, AttemptId, CommandId, ContentId, CoreResult, ExternalRef, ProviderProfileId, RunId,
     StreamId,
 };

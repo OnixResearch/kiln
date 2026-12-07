@@ -77,7 +77,7 @@ fn verify_accounts_and_metrics(
     assert_eq!(
         m2.get("tokens_absence_reason"),
         Some(&serde_json::to_value(
-            kiln_core::implementation::AbsenceReason::NotReported
+            kiln_impl_core::AbsenceReason::NotReported
         )?)
     );
     Ok(())
@@ -151,7 +151,7 @@ fn verify_fresh_db_configure(
     let fresh_db = root.join("fresh.sqlite");
     let mut fresh_imp = kiln_implementer::Implementer::open_with_local_operator(
         &fresh_db,
-        kiln_core::implementation::Enrollment {
+        kiln_impl_core::Enrollment {
             repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
             actors: std::collections::BTreeSet::from(["local:operator".to_owned()]),
         },

@@ -10,10 +10,10 @@ use kiln_adapter_mantle::{
     FleetMantleScheduler, HostBuildAttestation, MAX_FINGERPRINT_MAP_ENTRIES,
     MAX_REPRODUCIBILITY_ATTESTATIONS, PlacementDecision, PlacementError, ReproducibilityVerdict,
 };
-use kiln_core::build::{
+use kiln_ci_core::build::{
     BuildCacheKind, BuildEvaluationObservation, BuildEvaluationOutcome, RebuildCheck,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 pub const MANTLE_STATUS_SCHEMA: &str = "kiln.mantle-status.v1";

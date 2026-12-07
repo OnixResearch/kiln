@@ -9,7 +9,10 @@ publish = false
 [dependencies]
 blake3.workspace = true
 bounded-exec.workspace = true
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-impl-core.workspace = true
+kiln-review-core.workspace = true
+kiln-types.workspace = true
 kiln-adapter-basalt.workspace = true
 kiln-provider-api.workspace = true
 kiln-codec.workspace = true

@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use kiln_codec::identity_from_bytes;
-use kiln_core::domain::Outcome;
-use kiln_core::types::{
+use kiln_ci_core::domain::Outcome;
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, ExternalRef, PipelineRevisionId, PolicyId,
     ProviderProfileId,
 };
-use kiln_core::workflow::{
+use kiln_ci_core::workflow::{
     WorkflowBounds, WorkflowControlAction, WorkflowControlRequest, WorkflowControls, WorkflowEdge,
     WorkflowEffectClass, WorkflowEffectPlan, WorkflowLogReadRequest, WorkflowLogStream,
     WorkflowNode, WorkflowSourceContext, WorkflowState,
@@ -332,7 +332,7 @@ fn profile_rejects_missing_operation_and_capability_drift() {
     invalid
         .provider
         .operations
-        .remove(&kiln_core::provider::Operation::Observe);
+        .remove(&kiln_ci_core::provider::Operation::Observe);
     assert!(admit_profile(&invalid).is_err());
     invalid = profile();
     invalid.contract.controls.pause = true;

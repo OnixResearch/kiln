@@ -23,24 +23,24 @@ pub(crate) type PortHandle =
 
 pub(crate) struct DispatchPlan {
     pub(crate) run_id: String,
-    pub(crate) plan: kiln_core::workflow::WorkflowEffectPlan,
+    pub(crate) plan: kiln_ci_core::workflow::WorkflowEffectPlan,
     pub(crate) port: PortHandle,
 }
 
 pub(crate) struct PendingControl {
     pub(crate) run_id: String,
     pub(crate) request_id: String,
-    pub(crate) request: kiln_core::workflow::WorkflowControlRequest,
+    pub(crate) request: kiln_ci_core::workflow::WorkflowControlRequest,
     pub(crate) port: PortHandle,
 }
 
 pub(crate) struct DiagnosticLogPlan {
     pub(crate) run_id: String,
-    pub(crate) plan: kiln_core::workflow::WorkflowEffectPlan,
-    pub(crate) request: kiln_core::workflow::WorkflowLogReadRequest,
+    pub(crate) plan: kiln_ci_core::workflow::WorkflowEffectPlan,
+    pub(crate) request: kiln_ci_core::workflow::WorkflowLogReadRequest,
     pub(crate) node: String,
     pub(crate) stream_name: &'static str,
-    pub(crate) stream: kiln_core::workflow::WorkflowLogStream,
+    pub(crate) stream: kiln_ci_core::workflow::WorkflowLogStream,
     pub(crate) cursor: u64,
     pub(crate) max: usize,
     pub(crate) is_known: bool,
@@ -76,13 +76,13 @@ pub(crate) struct PendingSupersedeCancel {
 
 pub(crate) fn identity<T: serde::Serialize>(
     value: &T,
-) -> Result<kiln_core::types::ContentId, String> {
+) -> Result<kiln_types::ContentId, String> {
     kiln_review_service::support::identity(value)
 }
 
 pub(crate) fn read_only_code_review_ci(
     profile: &crate::profile::ServiceProfile,
-) -> Result<Vec<kiln_core::change_review::CiFact>, String> {
+) -> Result<Vec<kiln_review_core::change_review::CiFact>, String> {
     verify::cr::read_only_code_review_ci(profile)
 }
 
@@ -91,7 +91,7 @@ pub(crate) fn host_time_ms() -> Result<u64, String> {
 }
 
 impl kiln_review_service::code_review::queue::ReviewQueueEngine for Engine {
-    fn code_review_ci(&self) -> Vec<kiln_core::change_review::CiFact> {
+    fn code_review_ci(&self) -> Vec<kiln_review_core::change_review::CiFact> {
         self.code_review_ci()
     }
 
@@ -131,7 +131,7 @@ pub struct Engine {
     /// Affected decision handed from automation dispatch to the run it starts.
     automation_affected: Option<crate::monorepo::RunAffected>,
     /// Untrusted gate handed from automation dispatch or retry to its new run.
-    pending_untrusted: Option<kiln_core::untrusted::UntrustedGate>,
+    pending_untrusted: Option<kiln_ci_core::untrusted::UntrustedGate>,
     /// Raw dedicated feed capability token, used only to render operator-facing
     /// subscription links and Atom self links.
     feeds_token: Option<zeroize::Zeroizing<String>>,
@@ -239,7 +239,7 @@ impl Engine {
             .values()
             .filter(|run| {
                 run.phase == untrusted::AWAITING_APPROVAL
-                    || run.outcome() == kiln_core::domain::Outcome::Unknown
+                    || run.outcome() == kiln_ci_core::domain::Outcome::Unknown
                     || run.phase == "unknown"
             })
             .map(model::RunRecord::view)

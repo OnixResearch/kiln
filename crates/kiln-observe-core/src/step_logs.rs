@@ -1,6 +1,6 @@
 //! Indexed, redacted, multi-channel CI step logs for observation clients.
 //!
-//! The pure core lives in `kiln_core::ci_scheduler::step_logs` so that the
+//! The pure core lives in `kiln_ci_core::ci_scheduler::step_logs` so that the
 //! fleet step-log store shell and observation projections share exactly one
 //! implementation of `LogOffset`, `LogSequence`, `LogChannel`,
 //! `RedactedChunk`, `LogRangeQuery`, `LogTailCursor`, the bounded chunk
@@ -8,12 +8,12 @@
 
 // r[impl kiln.ci.logs.indexed]
 
-pub use kiln_core::ci_scheduler::step_logs::*;
+pub use kiln_ci_core::ci_scheduler::step_logs::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::types::{Alias, AttemptId};
+    use kiln_types::{Alias, AttemptId};
 
     // r[verify kiln.ci.logs.indexed]
     #[test]

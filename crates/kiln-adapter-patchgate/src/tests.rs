@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::sync::atomic::AtomicBool;
 
-use kiln_core::gating::{CandidateChange, CandidateSet};
-use kiln_core::provider::{CapabilityProfile, Operation, ProviderLimits, ProviderRole};
-use kiln_core::review::{ReviewDecision, ReviewEffectPlan};
-use kiln_core::types::{
+use kiln_ci_core::gating::{CandidateChange, CandidateSet};
+use kiln_ci_core::provider::{CapabilityProfile, Operation, ProviderLimits, ProviderRole};
+use kiln_review_core::review::{ReviewDecision, ReviewEffectPlan};
+use kiln_types::{
     CandidateId, ContentId, EffectId, ExternalRef, PipelineRevisionId, PolicyId, ProviderProfileId,
 };
 use kiln_provider_api::PortFailure;
@@ -169,7 +169,7 @@ fn reconcile(
     profile: &PatchgateProfile,
     plan: &ReviewEffectPlan,
     report: &Value,
-) -> kiln_provider_api::PortResult<kiln_core::review::ReviewEvaluationObservation> {
+) -> kiln_provider_api::PortResult<kiln_review_core::review::ReviewEvaluationObservation> {
     let raw = bytes(report);
     mapping::validate_plan(profile, plan, Operation::Reconcile)?;
     let prior = mapping::admit_report(profile, plan, &raw)?;

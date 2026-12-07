@@ -17,7 +17,7 @@ pub use composition::{
     profile_for_admitted_task, profile_for_task,
 };
 pub use distributed::{SealedPipelineRun, StreamingRealizationPipeline};
-pub use kiln_core::nix_ci::{
+pub use kiln_ci_core::nix_ci::{
     BuildReuseDisposition, CachedBuildHit, GcRootPlan, ObservedDerivation,
 };
 pub use reuse::{

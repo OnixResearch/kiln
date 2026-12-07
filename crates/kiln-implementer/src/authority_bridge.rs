@@ -4,16 +4,16 @@
 //! work/attempt/fence state and calls the configured protected-authority port
 //! before each protected effect.
 
-use kiln_core::implementation::authority::{
+use kiln_impl_core::authority::{
     AUTHORITY_DIGEST_BYTES, AttemptCurrentness, AuthorityDecision, AuthorityRequest,
     AuthoritySelection, AuthoritySessionId, NO_EXPECTED_TARGET, ProtectedAuthority,
     ProtectedOperation, payload_digest_v2,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AttemptLedger, AttemptPhase, ImplementationAttempt, ImplementationWork, TransportLaunch,
     TransportLaunches, WorkLedger,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 
 use super::{ATTEMPT_KIND, Implementer, TRANSPORT_LAUNCH_KIND, WORK_KIND, load, text};
 
@@ -32,7 +32,7 @@ pub(crate) struct PayloadBinding<'a> {
 /// Worker incarnation of one recorded transport launch, or none before launch.
 #[must_use]
 pub(crate) fn incarnation(launch: Option<&TransportLaunch>) -> Option<ContentId> {
-    kiln_core::implementation::authority::incarnation_identity(launch?).ok()
+    kiln_impl_core::authority::incarnation_identity(launch?).ok()
 }
 
 /// Canonical digest of one external reference.
@@ -167,7 +167,7 @@ pub(crate) fn admit_with(
         return Err(format!(
             "authority: holder-not-loaded ({:?} needs the {:?} holder, which this entry point does not load)",
             request.operation,
-            kiln_core::implementation::grant::GrantRole::of(request.operation),
+            kiln_impl_core::grant::GrantRole::of(request.operation),
         ));
     }
     let profile = selection.profile_for(request);

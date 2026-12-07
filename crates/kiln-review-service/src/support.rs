@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use kiln_codec::encode_and_identify;
-use kiln_core::monorepo::AdmittedScope;
-use kiln_core::types::ContentId;
+use kiln_ci_core::monorepo::AdmittedScope;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -36,11 +36,11 @@ pub struct PreviewBuildEvidence {
     pub source_run_id: String,
     pub request_id: String,
     pub profile_identity: ContentId,
-    pub node_id: kiln_core::Alias,
-    pub plan: kiln_core::build::BuildEffectPlan,
+    pub node_id: kiln_types::Alias,
+    pub plan: kiln_ci_core::build::BuildEffectPlan,
     pub product_paths: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observation: Option<kiln_core::build::BuildEvaluationObservation>,
+    pub observation: Option<kiln_ci_core::build::BuildEvaluationObservation>,
 }
 
 pub fn identity<T: Serialize>(value: &T) -> Result<ContentId, String> {

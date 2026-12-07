@@ -14,7 +14,7 @@ pub trait InventoryObservationPort {
     fn observe_inventory(
         &mut self,
         principal: &str,
-    ) -> Result<kiln_core::inventory::InventorySnapshot, InventoryReadFailure>;
+    ) -> Result<kiln_ci_core::inventory::InventorySnapshot, InventoryReadFailure>;
 }
 
 /// Implementations must validate attachment against current canonical work, revision and policy.
@@ -22,6 +22,6 @@ pub trait InventoryObservationPort {
 pub trait InventoryWorkPort {
     fn current_requirements(
         &self,
-        work: &kiln_core::types::ContentId,
-    ) -> Result<Option<kiln_core::inventory::WorkNeedsAttachment>, InventoryReadFailure>;
+        work: &kiln_types::ContentId,
+    ) -> Result<Option<kiln_ci_core::inventory::WorkNeedsAttachment>, InventoryReadFailure>;
 }

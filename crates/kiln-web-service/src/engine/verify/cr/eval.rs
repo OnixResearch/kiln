@@ -1,54 +1,54 @@
 //! Outcome mapping, workflow observation assembly, and build finalization.
 
 fn map_build_states(
-    outcome: kiln_core::build::BuildEvaluationOutcome,
+    outcome: kiln_ci_core::build::BuildEvaluationOutcome,
 ) -> (
-    kiln_core::workflow::WorkflowState,
-    kiln_core::workflow::WorkflowNodeState,
-    kiln_core::domain::Outcome,
+    kiln_ci_core::workflow::WorkflowState,
+    kiln_ci_core::workflow::WorkflowNodeState,
+    kiln_ci_core::domain::Outcome,
     bool,
 ) {
     match outcome {
-        kiln_core::build::BuildEvaluationOutcome::Success => (
-            kiln_core::workflow::WorkflowState::Completed,
-            kiln_core::workflow::WorkflowNodeState::Completed,
-            kiln_core::domain::Outcome::Success,
+        kiln_ci_core::build::BuildEvaluationOutcome::Success => (
+            kiln_ci_core::workflow::WorkflowState::Completed,
+            kiln_ci_core::workflow::WorkflowNodeState::Completed,
+            kiln_ci_core::domain::Outcome::Success,
             true,
         ),
-        kiln_core::build::BuildEvaluationOutcome::Cancelled => (
-            kiln_core::workflow::WorkflowState::Cancelled,
-            kiln_core::workflow::WorkflowNodeState::Cancelled,
-            kiln_core::domain::Outcome::Cancelled,
+        kiln_ci_core::build::BuildEvaluationOutcome::Cancelled => (
+            kiln_ci_core::workflow::WorkflowState::Cancelled,
+            kiln_ci_core::workflow::WorkflowNodeState::Cancelled,
+            kiln_ci_core::domain::Outcome::Cancelled,
             false,
         ),
-        kiln_core::build::BuildEvaluationOutcome::Unknown => (
-            kiln_core::workflow::WorkflowState::Unknown,
-            kiln_core::workflow::WorkflowNodeState::Unknown,
-            kiln_core::domain::Outcome::Unknown,
+        kiln_ci_core::build::BuildEvaluationOutcome::Unknown => (
+            kiln_ci_core::workflow::WorkflowState::Unknown,
+            kiln_ci_core::workflow::WorkflowNodeState::Unknown,
+            kiln_ci_core::domain::Outcome::Unknown,
             false,
         ),
-        kiln_core::build::BuildEvaluationOutcome::Failed
-        | kiln_core::build::BuildEvaluationOutcome::TimedOut
-        | kiln_core::build::BuildEvaluationOutcome::ProviderError => (
-            kiln_core::workflow::WorkflowState::Failed,
-            kiln_core::workflow::WorkflowNodeState::Failed,
-            kiln_core::domain::Outcome::DomainFailure,
+        kiln_ci_core::build::BuildEvaluationOutcome::Failed
+        | kiln_ci_core::build::BuildEvaluationOutcome::TimedOut
+        | kiln_ci_core::build::BuildEvaluationOutcome::ProviderError => (
+            kiln_ci_core::workflow::WorkflowState::Failed,
+            kiln_ci_core::workflow::WorkflowNodeState::Failed,
+            kiln_ci_core::domain::Outcome::DomainFailure,
             false,
         ),
     }
 }
 
 pub(super) fn build_workflow_observation(
-    plan: &kiln_core::workflow::WorkflowEffectPlan,
-    profile_identity: &kiln_core::ContentId,
-    build: &kiln_core::build::BuildEvaluationObservation,
-) -> Result<kiln_core::workflow::WorkflowObservation, String> {
+    plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    profile_identity: &kiln_types::ContentId,
+    build: &kiln_ci_core::build::BuildEvaluationObservation,
+) -> Result<kiln_ci_core::workflow::WorkflowObservation, String> {
     let (state, node_state, outcome, is_successful) = map_build_states(build.outcome);
     let receipt = build
         .receipt_identity
         .as_ref()
         .map(|id| {
-            kiln_core::types::ExternalRef::new("kiln", "native-nix-build-receipt", id.as_str())
+            kiln_types::ExternalRef::new("kiln", "native-nix-build-receipt", id.as_str())
                 .map_err(|error| error.message)
         })
         .transpose()?;
@@ -56,25 +56,25 @@ pub(super) fn build_workflow_observation(
         .nodes
         .first()
         .ok_or("canonical_nix_build_node_missing")?;
-    let execution = kiln_core::types::ExternalRef::new(
+    let execution = kiln_types::ExternalRef::new(
         "kiln",
         "native-nix-build-effect",
         plan.effect_id.as_str(),
     )
     .map_err(|error| error.message)?;
-    let workflow = kiln_core::types::ExternalRef::new(
+    let workflow = kiln_types::ExternalRef::new(
         "kiln",
         "native-nix-build-profile",
         profile_identity.as_str(),
     )
     .map_err(|error| error.message)?;
-    let adapter = kiln_core::types::ExternalRef::new(
+    let adapter = kiln_types::ExternalRef::new(
         "kiln",
         "native-nix-build-provider",
         plan.provider_profile.as_str(),
     )
     .map_err(|error| error.message)?;
-    Ok(kiln_core::workflow::WorkflowObservation {
+    Ok(kiln_ci_core::workflow::WorkflowObservation {
         effect_id: plan.effect_id.clone(),
         attempt_id: plan.attempt_id.clone(),
         candidate_id: plan.candidate_id.clone(),
@@ -89,7 +89,7 @@ pub(super) fn build_workflow_observation(
         terminal: state.is_terminal(),
         successful: is_successful,
         outcome,
-        nodes: vec![kiln_core::workflow::WorkflowNodeObservation {
+        nodes: vec![kiln_ci_core::workflow::WorkflowNodeObservation {
             node_id: node.id.clone(),
             state: node_state,
             terminal: node_state.is_terminal(),
@@ -103,18 +103,18 @@ pub(super) fn build_workflow_observation(
 }
 
 pub(super) fn build_domain_outcome(
-    outcome: kiln_core::build::BuildEvaluationOutcome,
-) -> kiln_core::domain::Outcome {
+    outcome: kiln_ci_core::build::BuildEvaluationOutcome,
+) -> kiln_ci_core::domain::Outcome {
     match outcome {
-        kiln_core::build::BuildEvaluationOutcome::Success => kiln_core::domain::Outcome::Success,
-        kiln_core::build::BuildEvaluationOutcome::Cancelled => {
-            kiln_core::domain::Outcome::Cancelled
+        kiln_ci_core::build::BuildEvaluationOutcome::Success => kiln_ci_core::domain::Outcome::Success,
+        kiln_ci_core::build::BuildEvaluationOutcome::Cancelled => {
+            kiln_ci_core::domain::Outcome::Cancelled
         }
-        kiln_core::build::BuildEvaluationOutcome::Unknown => kiln_core::domain::Outcome::Unknown,
-        kiln_core::build::BuildEvaluationOutcome::Failed
-        | kiln_core::build::BuildEvaluationOutcome::TimedOut
-        | kiln_core::build::BuildEvaluationOutcome::ProviderError => {
-            kiln_core::domain::Outcome::DomainFailure
+        kiln_ci_core::build::BuildEvaluationOutcome::Unknown => kiln_ci_core::domain::Outcome::Unknown,
+        kiln_ci_core::build::BuildEvaluationOutcome::Failed
+        | kiln_ci_core::build::BuildEvaluationOutcome::TimedOut
+        | kiln_ci_core::build::BuildEvaluationOutcome::ProviderError => {
+            kiln_ci_core::domain::Outcome::DomainFailure
         }
     }
 }
@@ -123,7 +123,7 @@ pub(super) fn build_reserved_record(
     derived: &super::spec::DerivedBuild,
     ordinal: u64,
     now: u64,
-    meta: (&str, kiln_core::source::SourceResolution, &str),
+    meta: (&str, kiln_ci_core::source::SourceResolution, &str),
     keys: (&str, &str),
 ) -> crate::engine::model::RunRecord {
     let (project_id, source, node_name) = meta;
@@ -196,11 +196,11 @@ pub(super) fn finalize_canonical_nix_build(
         .as_ref()
         .ok_or("canonical_nix_build_workflow_observation_missing")?;
     let outcome = build_domain_outcome(build.outcome);
-    if outcome == kiln_core::domain::Outcome::Unknown {
+    if outcome == kiln_ci_core::domain::Outcome::Unknown {
         record.phase = "unknown".into();
         record.mark_unknown()?;
     } else {
-        if outcome != kiln_core::domain::Outcome::Success {
+        if outcome != kiln_ci_core::domain::Outcome::Success {
             record.error_code = Some("native_nix_build_failed".into());
         }
         record.phase = "terminal".into();

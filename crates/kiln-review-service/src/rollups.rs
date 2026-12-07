@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use kiln_core::domain::Outcome;
-use kiln_core::implementation::{
+use kiln_ci_core::domain::Outcome;
+use kiln_impl_core::{
     FanOutRun, FanoutAdmissionState, FanoutChildStatus, PublicationPhase, VerificationOutcome,
 };
 use kiln_implementer::observation::ImplementationObservation;
@@ -500,8 +500,8 @@ pub fn load_implementation_work_index(path: &Path) -> ImplementationWorkIndex {
 }
 
 fn pull_request_link_from_publication(
-    pub_rec: &kiln_core::implementation::PublicationRecord,
-    pr_ref: &kiln_core::types::ExternalRef,
+    pub_rec: &kiln_impl_core::PublicationRecord,
+    pr_ref: &kiln_types::ExternalRef,
 ) -> Option<RollupPullRequestLink> {
     if pr_ref.provider_namespace.as_str() != "github"
         || pr_ref.native_kind.as_str() != "pull_request"

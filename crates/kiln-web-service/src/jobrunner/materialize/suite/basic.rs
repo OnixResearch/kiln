@@ -62,8 +62,8 @@ fn repeated_materialization_is_byte_and_mode_equivalent() {
 
 fn assert_overlay_resume_and_fence(
     store: &std::path::Path,
-    plan: &kiln_core::projection::materialization::MaterializationPlan,
-    attempt_a: &kiln_core::types::ContentId,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
+    attempt_a: &kiln_types::ContentId,
     overlay_a: &std::path::Path,
 ) {
     // The attempt resumes its own overlay, edits included; a later fence of

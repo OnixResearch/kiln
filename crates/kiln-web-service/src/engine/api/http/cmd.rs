@@ -1,15 +1,15 @@
 struct ControlDispatch {
     request_id: String,
-    fingerprint: kiln_core::types::ContentId,
+    fingerprint: kiln_types::ContentId,
     project: String,
-    request: kiln_core::workflow::WorkflowControlRequest,
+    request: kiln_ci_core::workflow::WorkflowControlRequest,
 }
 
 fn validate_control_target(
     run: &crate::engine::model::RunRecord,
     req: &super::wire::ControlRequest,
     max_events_per_run: usize,
-) -> Result<Result<kiln_core::workflow::WorkflowControlAction, crate::engine::ApiResponse>, String>
+) -> Result<Result<kiln_ci_core::workflow::WorkflowControlAction, crate::engine::ApiResponse>, String>
 {
     let caps = run.capabilities();
     if run.plan.attempt_id != req.attempt_id
@@ -22,9 +22,9 @@ fn validate_control_target(
         return Ok(Err(crate::engine::api::error(409, "control_stale")?));
     }
     let action = match req.action.as_str() {
-        "cancel" if caps.cancel => kiln_core::workflow::WorkflowControlAction::Cancel,
-        "pause" if caps.pause => kiln_core::workflow::WorkflowControlAction::Pause,
-        "resume" if caps.resume => kiln_core::workflow::WorkflowControlAction::Resume,
+        "cancel" if caps.cancel => kiln_ci_core::workflow::WorkflowControlAction::Cancel,
+        "pause" if caps.pause => kiln_ci_core::workflow::WorkflowControlAction::Pause,
+        "resume" if caps.resume => kiln_ci_core::workflow::WorkflowControlAction::Resume,
         _ => return Ok(Err(crate::engine::api::error(409, "control_unsupported")?)),
     };
     if run.events.len().saturating_add(3) > max_events_per_run {
@@ -77,7 +77,7 @@ impl crate::engine::Engine {
     // r[impl kiln.storage.web_lock_free_io]
     pub(crate) fn execute_control(
         pending: &crate::engine::PendingControl,
-    ) -> Result<kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation>, String> {
+    ) -> Result<kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation>, String> {
         let mut port = pending
             .port
             .lock()
@@ -90,7 +90,7 @@ impl crate::engine::Engine {
         &mut self,
         pending: crate::engine::PendingControl,
         result: Result<
-            kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation>,
+            kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation>,
             String,
         >,
     ) -> Result<crate::engine::ApiResponse, String> {
@@ -200,7 +200,7 @@ impl crate::engine::Engine {
             request_id: req.request_id,
             fingerprint,
             project: run.project_id.clone(),
-            request: kiln_core::workflow::WorkflowControlRequest {
+            request: kiln_ci_core::workflow::WorkflowControlRequest {
                 effect_id: run.plan.effect_id.clone(),
                 execution: req.execution,
                 expected_sequence: req.expected_sequence,
@@ -217,8 +217,8 @@ impl crate::engine::Engine {
     ) -> Result<crate::engine::ApiResponse, String> {
         let port = self.port_handle(&dispatch.project)?;
         let run = self.state.runs.get_mut(id).ok_or("run missing")?;
-        if dispatch.request.action == kiln_core::workflow::WorkflowControlAction::Cancel {
-            run.apply(kiln_core::domain::Command::Cancel {
+        if dispatch.request.action == kiln_ci_core::workflow::WorkflowControlAction::Cancel {
+            run.apply(kiln_ci_core::domain::Command::Cancel {
                 attempt_id: run.plan.attempt_id.clone(),
                 effect_id: run.plan.effect_id.clone(),
             })?;

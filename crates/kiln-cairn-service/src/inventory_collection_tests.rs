@@ -17,7 +17,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     EvidenceProvenance, FactRef, Health, InventoryProfile, InventoryProjection, InventorySnapshot,
     ObservationState, ReadinessExplanation, RevisionManagement, RevisionPin, ServingState,
     TaskFamilyQualification, WorkNeeds, WorkerLifecycle, explain_readiness, project_inventory,
@@ -932,7 +932,7 @@ fn declared_needs() -> TestResult<WorkNeeds> {
 
 type OwnedBlocker<'a> = (&'a str, &'a str, &'a str);
 
-fn owned(blockers: &[kiln_core::inventory::Blocker]) -> BTreeSet<OwnedBlocker<'_>> {
+fn owned(blockers: &[kiln_ci_core::inventory::Blocker]) -> BTreeSet<OwnedBlocker<'_>> {
     blockers
         .iter()
         .filter_map(|b| {

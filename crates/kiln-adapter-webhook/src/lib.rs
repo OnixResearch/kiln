@@ -12,8 +12,8 @@ use std::fmt;
 use std::net::IpAddr;
 
 use kiln_codec::identity_from_bytes;
-use kiln_core::domain::{NotificationIntent, Outcome};
-use kiln_core::types::{CoreResult, Diagnostic, EffectId, ExternalRef};
+use kiln_ci_core::domain::{NotificationIntent, Outcome};
+use kiln_types::{CoreResult, Diagnostic, EffectId, ExternalRef};
 use kiln_provider_api::{
     InfrastructureFailure, NotificationObservation, NotificationOutcome, NotificationPort,
     NotificationRequest, PortFailure,
@@ -575,7 +575,7 @@ const fn outcome_name(outcome: Outcome) -> &'static str {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use kiln_core::types::RunId;
+    use kiln_types::RunId;
 
     use super::*;
 

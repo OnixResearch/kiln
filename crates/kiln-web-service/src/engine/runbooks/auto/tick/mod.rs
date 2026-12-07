@@ -12,7 +12,7 @@ struct ScheduleWork {
 struct NotificationSpec {
     index: usize,
     run_id: String,
-    outcome: kiln_core::domain::Outcome,
+    outcome: kiln_ci_core::domain::Outcome,
     delivery_id: String,
     now: u64,
     next: usize,
@@ -97,12 +97,12 @@ impl crate::engine::Engine {
             .clone();
         let request = kiln_adapter_webhook::project_notification(
             &registration.webhook()?,
-            &kiln_core::domain::NotificationIntent {
-                run_id: kiln_core::types::RunId::new(item.run_id.clone())
+            &kiln_ci_core::domain::NotificationIntent {
+                run_id: kiln_types::RunId::new(item.run_id.clone())
                     .map_err(|_| "notification run identity invalid")?,
                 outcome: item.outcome,
             },
-            kiln_core::types::EffectId::new(item.delivery_id.clone())
+            kiln_types::EffectId::new(item.delivery_id.clone())
                 .map_err(|_| "notification effect identity invalid")?,
             crate::automod::external("notification-policy", &registration.id)?,
             crate::automod::external("idempotency", &item.delivery_id)?,

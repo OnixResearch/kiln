@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kiln_adapter_mantle::{BuilderHealth, PlacementError, ReproducibilityVerdict};
-use kiln_core::build::{
+use kiln_ci_core::build::{
     BuildCacheKind, BuildEvaluationObservation, BuildEvaluationOutcome, BuildInputObservation,
     BuildProductObservation, BuildStoreObjectObservation,
 };
-use kiln_core::types::{
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
 
@@ -501,10 +501,10 @@ fn recent_builds_ring_diff_reproducibility_and_project_validation() {
         sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::Local, true);
     matched_obs
         .rebuild
-        .push(kiln_core::build::BuildRebuildObservation {
+        .push(kiln_ci_core::build::BuildRebuildObservation {
             output: Alias::new("out").unwrap_or_else(|_| unreachable!()),
             path: "/mantle/store/out".to_owned(),
-            check: kiln_core::build::RebuildCheck::Matched,
+            check: kiln_ci_core::build::RebuildCheck::Matched,
             retained_path: None,
             log_identity: sample_content_id(0x99),
         });
@@ -519,10 +519,10 @@ fn recent_builds_ring_diff_reproducibility_and_project_validation() {
         sample_observation(BuildEvaluationOutcome::Success, BuildCacheKind::None, true);
     equiv_obs
         .rebuild
-        .push(kiln_core::build::BuildRebuildObservation {
+        .push(kiln_ci_core::build::BuildRebuildObservation {
             output: Alias::new("out").unwrap_or_else(|_| unreachable!()),
             path: "/mantle/store/out".to_owned(),
-            check: kiln_core::build::RebuildCheck::Differed,
+            check: kiln_ci_core::build::RebuildCheck::Differed,
             retained_path: Some("/mantle/store/out.check".to_owned()),
             log_identity: sample_content_id(0xaa),
         });

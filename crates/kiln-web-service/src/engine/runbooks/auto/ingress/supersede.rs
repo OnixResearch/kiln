@@ -35,7 +35,7 @@ impl crate::engine::Engine {
         &self,
         reservation: &crate::automation::SourceRecord,
         new_run: &str,
-        new_revision: &kiln_core::types::ExternalRef,
+        new_revision: &kiln_types::ExternalRef,
         new_ordinal: u64,
     ) -> (Vec<String>, Vec<String>) {
         let capacity = self.state.automation.sources.len();

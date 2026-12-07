@@ -46,7 +46,7 @@ pub fn valid_write_scope_path(path: &str) -> bool {
         || (!path.is_empty()
             && path.len() <= MAX_WRITE_SCOPE_BYTES
             && path.bytes().all(|b| b.is_ascii_graphic())
-            && kiln_core::paths::canonical(path))
+            && kiln_ci_core::paths::canonical(path))
 }
 
 pub fn valid_relative_path(path: &str) -> bool {

@@ -1,6 +1,6 @@
 use kiln_adapter_radicle::status::{RadicleStatusShell, StatusDispatch};
-use kiln_core::domain::State;
-use kiln_core::operations::replay;
+use kiln_ci_core::domain::State;
+use kiln_ci_core::operations::replay;
 use kiln_onixos_pilot::JournalLock;
 
 use crate::Result;

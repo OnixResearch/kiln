@@ -3,22 +3,22 @@ mod quota;
 mod receipt;
 
 pub struct SeedState {
-    pub work_verified: kiln_core::implementation::ImplementationWork,
-    pub work_verified_id: kiln_core::types::ContentId,
-    pub attempt1_id: kiln_core::types::ContentId,
+    pub work_verified: kiln_impl_core::ImplementationWork,
+    pub work_verified_id: kiln_types::ContentId,
+    pub attempt1_id: kiln_types::ContentId,
     pub fence1: u64,
-    pub cand_ref: kiln_core::types::ExternalRef,
-    pub attempt2_id: kiln_core::types::ContentId,
-    pub work_old_id: kiln_core::types::ContentId,
-    pub work_plan_id: kiln_core::types::ContentId,
-    pub plan_v1_id: kiln_core::types::ContentId,
-    pub policy_id: kiln_core::types::ContentId,
-    pub root_a_id: kiln_core::types::ContentId,
-    pub child_a_id: kiln_core::types::ContentId,
+    pub cand_ref: kiln_types::ExternalRef,
+    pub attempt2_id: kiln_types::ContentId,
+    pub work_old_id: kiln_types::ContentId,
+    pub work_plan_id: kiln_types::ContentId,
+    pub plan_v1_id: kiln_types::ContentId,
+    pub policy_id: kiln_types::ContentId,
+    pub root_a_id: kiln_types::ContentId,
+    pub child_a_id: kiln_types::ContentId,
 }
 
-pub fn content_hash(ch: &str) -> Result<kiln_core::types::ContentId, Box<dyn std::error::Error>> {
-    kiln_core::types::ContentId::from_blake3_hex(ch.repeat(64))
+pub fn content_hash(ch: &str) -> Result<kiln_types::ContentId, Box<dyn std::error::Error>> {
+    kiln_types::ContentId::from_blake3_hex(ch.repeat(64))
         .map_err(|error| std::io::Error::other(format!("{error:?}")).into())
 }
 
@@ -26,13 +26,13 @@ pub fn external_ref(
     provider: &str,
     kind: &str,
     id: &str,
-) -> Result<kiln_core::types::ExternalRef, Box<dyn std::error::Error>> {
-    kiln_core::types::ExternalRef::new(provider, kind, id)
+) -> Result<kiln_types::ExternalRef, Box<dyn std::error::Error>> {
+    kiln_types::ExternalRef::new(provider, kind, id)
         .map_err(|error| std::io::Error::other(format!("{error:?}")).into())
 }
 
 pub fn populate_store(db_path: &std::path::Path) -> Result<SeedState, Box<dyn std::error::Error>> {
-    let enrollment = kiln_core::implementation::Enrollment {
+    let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from([
             "onix/kiln".to_owned(),
             "onix/adm".to_owned(),

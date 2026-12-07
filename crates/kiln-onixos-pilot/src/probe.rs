@@ -38,9 +38,9 @@ struct Credentials {
 pub struct ProbeReport {
     pub schema: &'static str,
     pub revision: u64,
-    pub canonical_run_outcome: kiln_core::domain::Outcome,
-    pub run_view_identity: kiln_core::ContentId,
-    pub attempt_view_identity: kiln_core::ContentId,
+    pub canonical_run_outcome: kiln_ci_core::domain::Outcome,
+    pub run_view_identity: kiln_types::ContentId,
+    pub attempt_view_identity: kiln_types::ContentId,
     pub wrong_holder_status: u16,
     pub wrong_target_status: u16,
     pub replay_status: u16,
@@ -60,8 +60,8 @@ pub fn init(
 /// Initializes isolated observation credentials for an existing canonical run.
 pub fn init_for_run(
     template: &Path,
-    state: &kiln_core::domain::State,
-    run_id: &kiln_core::RunId,
+    state: &kiln_ci_core::domain::State,
+    run_id: &kiln_types::RunId,
     directory: &Path,
 ) -> Result<()> {
     let mut http: HttpObservationProfile = load_json(template, MAX_CONFIG_BYTES)?;
@@ -335,9 +335,9 @@ pub fn run(profile: &PilotProfile, journal_path: &Path, directory: &Path) -> Res
 
 /// Exercises authenticated views and denial cases against one replayed attempt.
 pub fn run_for_attempt(
-    state: &kiln_core::domain::State,
-    run_id: &kiln_core::RunId,
-    attempt_id: &kiln_core::AttemptId,
+    state: &kiln_ci_core::domain::State,
+    run_id: &kiln_types::RunId,
+    attempt_id: &kiln_types::AttemptId,
     directory: &Path,
 ) -> Result<ProbeReport> {
     let http: HttpObservationProfile = load_json(&directory.join("http.json"), MAX_CONFIG_BYTES)?;

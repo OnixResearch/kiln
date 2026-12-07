@@ -94,11 +94,11 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     InventoryProfile, InventoryProjection, InventorySnapshot, WorkNeedsAttachment,
     project_inventory,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_provider_api::inventory::{InventoryReadFailure, InventoryWorkPort};
 use serde::{Deserialize, Serialize};
 

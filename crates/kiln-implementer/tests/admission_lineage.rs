@@ -1,9 +1,9 @@
 //! Durable recursive lineage and serving backpressure over the committed
 //! Nickel exports. Injected owner replies and snapshots only; no live provider.
-use kiln_core::fair_admission::*;
-use kiln_core::implementation::*;
-use kiln_core::operations::{TenantUsage, UsageValue};
-use kiln_core::types::{Alias, ContentId, ExternalRef, ProviderProfileId};
+use kiln_ci_core::fair_admission::*;
+use kiln_impl_core::*;
+use kiln_ci_core::operations::{TenantUsage, UsageValue};
+use kiln_types::{Alias, ContentId, ExternalRef, ProviderProfileId};
 use kiln_implementer::{
     Implementer,
     admission::{AdmissionCommand as Cmd, AdmissionResult as ResultFact},

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
-use kiln_core::domain::Outcome;
-use kiln_core::types::{CoreResult, Diagnostic, ExternalRef, RunId};
+use kiln_ci_core::domain::Outcome;
+use kiln_types::{CoreResult, Diagnostic, ExternalRef, RunId};
 use serde::{Deserialize, Serialize};
 
 pub const CI_JOB_TYPE_NAME: &str = "xyz.radicle.ci-job";

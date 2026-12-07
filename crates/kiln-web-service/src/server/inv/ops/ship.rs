@@ -7,7 +7,7 @@ pub(super) struct PreparePublicationInput<'a> {
     pub(super) principal: &'a crate::access::Principal,
     pub(super) body: &'a super::gate::LifecycleActionBody,
     pub(super) resolved: &'a super::gate::ResolvedLifecycleContext,
-    pub(super) enrollment: kiln_core::implementation::Enrollment,
+    pub(super) enrollment: kiln_impl_core::Enrollment,
 }
 
 struct PlanFieldOverrides {
@@ -40,18 +40,18 @@ fn resolve_plan_fields(
     let existing = resolved.attempt.publication.as_ref().map(|rec| &rec.plan);
     let branch = parse_optional_field(
         body.branch.as_deref(),
-        kiln_core::implementation::MAX_BRANCH_BYTES,
+        kiln_impl_core::MAX_BRANCH_BYTES,
         false,
         "lifecycle_branch_invalid",
         || {
             existing.map(|plan| plan.branch.clone()).unwrap_or_else(|| {
-                kiln_core::implementation::branch_for(&body.work_id, &body.attempt_id)
+                kiln_impl_core::branch_for(&body.work_id, &body.attempt_id)
             })
         },
     )?;
     let base_branch = parse_optional_field(
         body.base_branch.as_deref(),
-        kiln_core::implementation::MAX_BRANCH_BYTES,
+        kiln_impl_core::MAX_BRANCH_BYTES,
         false,
         "lifecycle_branch_invalid",
         || {
@@ -62,7 +62,7 @@ fn resolve_plan_fields(
     )?;
     let title = parse_optional_field(
         body.title.as_deref(),
-        kiln_core::implementation::MAX_TITLE_BYTES,
+        kiln_impl_core::MAX_TITLE_BYTES,
         false,
         "lifecycle_title_invalid",
         || {
@@ -73,7 +73,7 @@ fn resolve_plan_fields(
     )?;
     let pr_body = parse_optional_field(
         body.body.as_deref(),
-        kiln_core::implementation::MAX_BODY_BYTES,
+        kiln_impl_core::MAX_BODY_BYTES,
         true,
         "lifecycle_body_invalid",
         || {
@@ -95,13 +95,13 @@ fn build_publication_plan<'a>(
     resolved: &'a super::gate::ResolvedLifecycleContext,
 ) -> Result<
     (
-        &'a kiln_core::implementation::CandidateHandoff,
-        &'a kiln_core::implementation::CandidateVerification,
-        kiln_core::implementation::PublicationPlan,
+        &'a kiln_impl_core::CandidateHandoff,
+        &'a kiln_impl_core::CandidateVerification,
+        kiln_impl_core::PublicationPlan,
     ),
     super::super::AdmissionFailure,
 > {
-    if resolved.attempt.phase != kiln_core::implementation::AttemptPhase::Verified {
+    if resolved.attempt.phase != kiln_impl_core::AttemptPhase::Verified {
         return Err((409, "lifecycle_publication_unverified"));
     }
     let Some(handoff) = resolved.attempt.handoff.as_ref() else {
@@ -113,13 +113,13 @@ fn build_publication_plan<'a>(
     let Some(base) = handoff.base.clone() else {
         return Err((409, "lifecycle_handoff_base_missing"));
     };
-    let handoff_id = kiln_core::implementation::admit_candidate_handoff(
+    let handoff_id = kiln_impl_core::admit_candidate_handoff(
         &resolved.work,
         &resolved.attempt,
         handoff,
     )
     .map_err(|_| (409, "lifecycle_publication_unverified"))?;
-    let verification_id = kiln_core::implementation::admit_candidate_verification(
+    let verification_id = kiln_impl_core::admit_candidate_verification(
         &resolved.work,
         &resolved.attempt,
         handoff,
@@ -127,8 +127,8 @@ fn build_publication_plan<'a>(
     )
     .map_err(|_| (409, "lifecycle_publication_unverified"))?;
     let fields = resolve_plan_fields(body, resolved)?;
-    let plan = kiln_core::implementation::PublicationPlan {
-        schema: kiln_core::implementation::PUBLICATION_SCHEMA.to_owned(),
+    let plan = kiln_impl_core::PublicationPlan {
+        schema: kiln_impl_core::PUBLICATION_SCHEMA.to_owned(),
         work_identity: body.work_id.clone(),
         work_revision: resolved.work.revision,
         attempt: body.attempt_id.clone(),

@@ -28,10 +28,10 @@ use kiln_adapter_gitea::status::{
     Publication, StatusConfig, StatusPlan, StatusPort, StatusState, request_identity,
 };
 use kiln_adapter_lattice::{LatticeAdapter, UnixWorkflowExchange};
-use kiln_core::domain::Outcome;
-use kiln_core::source::GitSnapshotLimits;
-use kiln_core::types::ContentId;
-use kiln_core::workflow::{WorkflowBounds, WorkflowControls};
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::source::GitSnapshotLimits;
+use kiln_types::ContentId;
+use kiln_ci_core::workflow::{WorkflowBounds, WorkflowControls};
 use kiln_provider_api::PortResult;
 use lattice_workflow_contract::{
     ACCEPTED_SCHEMA, BLAKE3_PREFIX, ExecutionObservation, ExecutionState, Identity,

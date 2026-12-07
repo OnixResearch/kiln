@@ -11,7 +11,7 @@
 // r[impl kiln.review.jj_intake.stack]
 use git2::{Oid, Repository};
 use kiln_adapter_jj::cli as jj;
-use kiln_core::source::valid_jujutsu_change_id;
+use kiln_ci_core::source::valid_jujutsu_change_id;
 
 use super::store::Journal;
 use super::*;
@@ -61,7 +61,7 @@ impl JujutsuIntake {
                 let observed = jj::observe_repository(workspace).map_err(|_| rejected())?;
                 let git = intake::repository(provider).map_err(|_| rejected())?;
                 let expected = git.path().canonicalize().map_err(|_| rejected())?;
-                if observed.backend != kiln_core::source::JujutsuBackend::Git
+                if observed.backend != kiln_ci_core::source::JujutsuBackend::Git
                     || observed.git_store.as_deref() != Some(expected.as_path())
                 {
                     return Err("review jj workspace is not backed by the review repository".into());
@@ -279,7 +279,7 @@ fn jj_change_of<'a>(state: &'a State, change: &str) -> Option<&'a str> {
 }
 
 /// Map an adapter diagnostic to a stable `review_jj_*` API refusal.
-fn refused(error: &kiln_core::types::Diagnostic) -> Failure {
+fn refused(error: &kiln_types::Diagnostic) -> Failure {
     let status = match error.code.as_str() {
         "change_id_invalid" | "change_duplicate" | "stack_bound" => 400,
         "execution_failed" | "workspace_invalid" | "store_unavailable" | "observation_invalid" => {

@@ -7,11 +7,11 @@ struct RerunRequest {
 
 struct PreparedRerun {
     project: crate::profile::ProjectProfile,
-    source: kiln_core::source::SourceResolution,
+    source: kiln_ci_core::source::SourceResolution,
     dirty_snapshot: Option<crate::snapshot::SnapshotProvenance>,
     selected: std::collections::BTreeSet<String>,
     affected: Option<crate::monorepo::RunAffected>,
-    untrusted: Option<kiln_core::untrusted::UntrustedGate>,
+    untrusted: Option<kiln_ci_core::untrusted::UntrustedGate>,
     runbook: Option<crate::runbooks::RunbookRunBinding>,
 }
 
@@ -22,7 +22,7 @@ fn resolve_rerun_source(
     mode: &str,
 ) -> Result<
     (
-        kiln_core::source::SourceResolution,
+        kiln_ci_core::source::SourceResolution,
         Option<crate::snapshot::SnapshotProvenance>,
     ),
     Result<crate::engine::ApiResponse, String>,
@@ -91,7 +91,7 @@ fn validate_rerun_mode(
                 "untrusted_retry_requires_exact_source",
             ));
         }
-        if gate.state() == kiln_core::untrusted::UntrustedState::Superseded {
+        if gate.state() == kiln_ci_core::untrusted::UntrustedState::Superseded {
             return Err(crate::engine::api::error(409, "untrusted_run_superseded"));
         }
     }

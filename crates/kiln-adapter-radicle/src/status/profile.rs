@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::str::FromStr as _;
 
-use kiln_core::types::{Alias, Diagnostic, ExternalRef, ProviderProfileId};
+use kiln_types::{Alias, Diagnostic, ExternalRef, ProviderProfileId};
 use kiln_provider_api::PortResult;
 use serde::{Deserialize, Serialize};
 

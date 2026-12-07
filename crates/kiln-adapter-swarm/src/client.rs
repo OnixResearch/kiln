@@ -12,7 +12,7 @@ use bounded_exec::{
     CommandSpec, Completion, Disposition, EnvironmentMode, ExecutionLimits, Input, Operation,
     OutcomePolicy, RunError, RunRequest, TerminationScope, run,
 };
-use kiln_core::implementation::swarm::{
+use kiln_impl_core::swarm::{
     ArticleView, ClaimArticle, MAX_MESSAGE_ID_BYTES, admit_body, parse_rfc2822_ms, parse_subject,
 };
 use serde::Deserialize;

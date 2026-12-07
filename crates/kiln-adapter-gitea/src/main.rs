@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use kiln_adapter_gitea::profile::load_config;
 use kiln_adapter_gitea::server::{open_store, runtime, serve};
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_provider_api::PortFailure;
 
 const USAGE: &str = "usage: kiln-adapter-gitea --profile PROFILE.json\n       kiln-adapter-gitea status --profile PROFILE.json --run RUN_BLAKE3\n       kiln-adapter-gitea reconcile --profile PROFILE.json --run RUN_BLAKE3\n       kiln-adapter-gitea export --profile PROFILE.json --run RUN_BLAKE3 --output JOURNAL.json [--database-snapshot SNAPSHOT.sqlite]";
@@ -82,7 +82,7 @@ fn run() -> Result<(), PortFailure> {
             runtime(&admitted)?.reconcile_run(&run)?
         } else {
             open_store(&admitted)?.load(&run)?.ok_or_else(|| {
-                PortFailure::Domain(kiln_core::types::Diagnostic::new(
+                PortFailure::Domain(kiln_types::Diagnostic::new(
                     "gitea_run_missing",
                     "gitea.run",
                     "Gitea run does not exist",
@@ -106,7 +106,7 @@ fn run() -> Result<(), PortFailure> {
 }
 
 fn arguments() -> PortFailure {
-    PortFailure::Domain(kiln_core::types::Diagnostic::new(
+    PortFailure::Domain(kiln_types::Diagnostic::new(
         "gitea_arguments",
         "gitea.arguments",
         USAGE,

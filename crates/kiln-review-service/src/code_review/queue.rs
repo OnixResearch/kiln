@@ -1,6 +1,6 @@
 //! FIFO integration queue over exact reviewed sources and canonical candidate CI.
 //! r[impl kiln.review.parity.queue]
-use kiln_core::gating::WindowPolicy;
+use kiln_ci_core::gating::WindowPolicy;
 
 use super::commands::{Completion, Pending};
 use super::speculation::{self, Chain, Link, Verdict};
@@ -11,7 +11,7 @@ const MAX_CANDIDATE_BUILDS: u32 = 128;
 const MAX_TICK_STEPS: usize = 4;
 
 /// `serial` (default) advances only each target's head; `speculative` stacks
-/// candidates inside an adaptive window (`kiln_core::gating::GateMode`).
+/// candidates inside an adaptive window (`kiln_ci_core::gating::GateMode`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueMode {
@@ -25,7 +25,7 @@ impl QueueMode {
     }
 }
 
-/// Profile form of `kiln_core::gating::WindowPolicy`.
+/// Profile form of `kiln_ci_core::gating::WindowPolicy`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueueWindow {

@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 
-use kiln_core::domain::Outcome;
-use kiln_core::provider::{
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::provider::{
     CapabilityProfile, Operation, OperationRequest, ProviderLimits, ProviderRole, admit_operation,
 };
-use kiln_core::types::{CONTRACT_VERSION_V1, ExternalRef, ProviderProfileId};
+use kiln_types::{CONTRACT_VERSION_V1, ExternalRef, ProviderProfileId};
 
 const MAX_REQUEST_BYTES: usize = 1024;
 const MAX_RESULT_BYTES: usize = 1024;

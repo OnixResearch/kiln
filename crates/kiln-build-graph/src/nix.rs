@@ -10,12 +10,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::discovery::{
+use kiln_ci_core::discovery::{
     DiscoveryReducer, ReadyDerivation, RealizationKey, SealedDiscovery, StreamDiscoveryBounds,
     WireDiscoveryEvent,
 };
-use kiln_core::monorepo::{GraphFacts, GraphKind};
-use kiln_core::types::{ContentId, CoreResult};
+use kiln_ci_core::monorepo::{GraphFacts, GraphKind};
+use kiln_types::{ContentId, CoreResult};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -308,12 +308,12 @@ pub fn sealed_discovery_to_build_graph(sealed: &SealedDiscovery) -> GraphFacts {
 mod streaming_tests {
     use std::collections::BTreeMap;
 
-    use kiln_core::discovery::{
+    use kiln_ci_core::discovery::{
         RealizationKey, StreamDiscoveryBounds, WireAttributeRecord, WireCompletionMarker,
         WireDiscoveryEvent,
     };
-    use kiln_core::monorepo::GraphResult;
-    use kiln_core::types::{BLAKE3_HEX_BYTES, ContentId};
+    use kiln_ci_core::monorepo::GraphResult;
+    use kiln_types::{BLAKE3_HEX_BYTES, ContentId};
 
     use super::{StreamingNixBuildGraph, sealed_discovery_to_build_graph};
 

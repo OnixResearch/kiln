@@ -27,8 +27,8 @@ use kiln_adapter_mantle::{
     BoundedMantleRuntime, MantleAdapter, MantleAdapterLimits, MantleProfile, MantleRuntime,
     MantleRuntimeBinding, PlacementError,
 };
-use kiln_core::build::{BuildEffectPlan, BuildEvaluationObservation};
-use kiln_core::types::{
+use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationObservation};
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
 use kiln_provider_api::BuildPort;
@@ -136,7 +136,7 @@ impl MantleService {
         )?;
         let now_wall = crate::host::wall_ms();
         let now_mono = crate::host::mono_ms();
-        let doctor_ok = observation.outcome == kiln_core::build::BuildEvaluationOutcome::Success;
+        let doctor_ok = observation.outcome == kiln_ci_core::build::BuildEvaluationOutcome::Success;
         let host_system_path = read_current_system_path();
         let host_id = placement
             .as_ref()
@@ -201,7 +201,7 @@ impl MantleService {
         )?;
         let now_wall = crate::host::wall_ms();
         let now_mono = crate::host::mono_ms();
-        let doctor_ok = observation.outcome == kiln_core::build::BuildEvaluationOutcome::Success;
+        let doctor_ok = observation.outcome == kiln_ci_core::build::BuildEvaluationOutcome::Success;
         let host_system_path = read_current_system_path();
         let host_id = placement
             .as_ref()

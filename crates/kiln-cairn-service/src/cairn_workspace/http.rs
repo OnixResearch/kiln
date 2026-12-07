@@ -5,7 +5,7 @@
 //! the exploration workspace share it.
 use std::path::Path;
 
-use kiln_core::implementation::campaign::MAX_ID_BYTES;
+use kiln_impl_core::campaign::MAX_ID_BYTES;
 use kiln_implementer::observation::ImplementationObservation;
 use kiln_provider_api::inventory::InventoryReadFailure;
 

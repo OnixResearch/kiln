@@ -7,8 +7,9 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
 kiln-provider-api.workspace = true
+kiln-types.workspace = true
 serde.workspace = true
 
 [lints]

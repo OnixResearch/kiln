@@ -2,7 +2,7 @@
 //! pure checklist decides whether an untrusted result counts for required CI,
 //! and an approval never touches review approvals, ownership or vetoes.
 
-use kiln_core::change_review::{Change, CiFact, IntegrationFact};
+use kiln_review_core::change_review::{Change, CiFact, IntegrationFact};
 use serde_json::{Value, json};
 
 use super::Failure;

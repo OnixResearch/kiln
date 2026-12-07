@@ -33,7 +33,7 @@ fn assert_invalid_and_limit_scopes(
         invalid_scope_error(root, path, "absolute", serde_json::json!({"root": "/etc"}))?;
     assert!(absolute.contains("\"absolute\""), "{absolute}");
     assert!(absolute.contains("scope.root"), "{absolute}");
-    let over_limit = kiln_core::monorepo::MAX_SCOPE_PATTERNS + 1;
+    let over_limit = kiln_ci_core::monorepo::MAX_SCOPE_PATTERNS + 1;
     let many: Vec<String> = (0..over_limit).map(|i| format!("src/{i}/**")).collect();
     let include = invalid_scope_error(
         root,
@@ -43,7 +43,7 @@ fn assert_invalid_and_limit_scopes(
     )?;
     assert!(include.contains("\"wide\""), "{include}");
     assert!(include.contains("scope.include"), "{include}");
-    let at_limit: Vec<String> = (0..kiln_core::monorepo::MAX_SCOPE_PATTERNS)
+    let at_limit: Vec<String> = (0..kiln_ci_core::monorepo::MAX_SCOPE_PATTERNS)
         .map(|i| format!("src/{i}/**"))
         .collect();
     let edge = super::helpers::project(

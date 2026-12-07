@@ -4,10 +4,10 @@ struct LocalFixtureOwner;
 
 impl LocalFixtureOwner {
     fn reply(
-        request: &kiln_core::fair_admission::OwnerReservation,
-        state: kiln_core::fair_admission::ReservationState,
-    ) -> kiln_core::fair_admission::OwnerReply {
-        kiln_core::fair_admission::OwnerReply {
+        request: &kiln_ci_core::fair_admission::OwnerReservation,
+        state: kiln_ci_core::fair_admission::ReservationState,
+    ) -> kiln_ci_core::fair_admission::OwnerReply {
+        kiln_ci_core::fair_admission::OwnerReply {
             version: 1,
             operation: request.operation.clone(),
             provider: request.provider.clone(),
@@ -23,30 +23,30 @@ impl LocalFixtureOwner {
 impl kiln_implementer::admission::AdmissionOwnerPortV1 for LocalFixtureOwner {
     fn reserve(
         &mut self,
-        request: &kiln_core::fair_admission::OwnerReservation,
-    ) -> Result<kiln_core::fair_admission::OwnerReply, kiln_implementer::admission::OwnerPortFailure>
+        request: &kiln_ci_core::fair_admission::OwnerReservation,
+    ) -> Result<kiln_ci_core::fair_admission::OwnerReply, kiln_implementer::admission::OwnerPortFailure>
     {
         Ok(Self::reply(
             request,
-            kiln_core::fair_admission::ReservationState::Committed,
+            kiln_ci_core::fair_admission::ReservationState::Committed,
         ))
     }
 
     fn reconcile(
         &mut self,
-        request: &kiln_core::fair_admission::OwnerReservation,
-    ) -> Result<kiln_core::fair_admission::OwnerReply, kiln_implementer::admission::OwnerPortFailure>
+        request: &kiln_ci_core::fair_admission::OwnerReservation,
+    ) -> Result<kiln_ci_core::fair_admission::OwnerReply, kiln_implementer::admission::OwnerPortFailure>
     {
         Ok(Self::reply(
             request,
-            kiln_core::fair_admission::ReservationState::Committed,
+            kiln_ci_core::fair_admission::ReservationState::Committed,
         ))
     }
 
     fn cancel(
         &mut self,
-        _request: &kiln_core::fair_admission::OwnerReservation,
-    ) -> Result<kiln_core::fair_admission::OwnerReply, kiln_implementer::admission::OwnerPortFailure>
+        _request: &kiln_ci_core::fair_admission::OwnerReservation,
+    ) -> Result<kiln_ci_core::fair_admission::OwnerReply, kiln_implementer::admission::OwnerPortFailure>
     {
         Err(kiln_implementer::admission::OwnerPortFailure::CancellationObserved)
     }
@@ -54,8 +54,8 @@ impl kiln_implementer::admission::AdmissionOwnerPortV1 for LocalFixtureOwner {
 
 pub(super) fn reserve_local_fixture(
     owner: &mut kiln_implementer::Implementer,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
-    plan: &kiln_core::implementation::ImplementationDispatchPlan,
+    attempt: &kiln_impl_core::ImplementationAttempt,
+    plan: &kiln_impl_core::ImplementationDispatchPlan,
     now: u64,
 ) -> Result<(), String> {
     let (reservation, input) = build_local_reservation(owner, attempt, plan, now)?;
@@ -71,7 +71,7 @@ pub(super) fn reserve_local_fixture(
     let reply = match outcome {
         kiln_implementer::admission::AdmissionResult::Retained {
             reservation: retained,
-        } if retained.state == kiln_core::fair_admission::ReservationState::Committed => {
+        } if retained.state == kiln_ci_core::fair_admission::ReservationState::Committed => {
             return Ok(());
         }
         kiln_implementer::admission::AdmissionResult::Retained {
@@ -96,7 +96,7 @@ pub(super) fn reserve_local_fixture(
     if !ledger
         .reservations
         .get(&operation)
-        .is_some_and(|r| r.state == kiln_core::fair_admission::ReservationState::Committed)
+        .is_some_and(|r| r.state == kiln_ci_core::fair_admission::ReservationState::Committed)
     {
         return Err("local fixture owner reservation was not retained as committed".into());
     }
@@ -104,14 +104,14 @@ pub(super) fn reserve_local_fixture(
 }
 
 fn load_eligible_input<'a>(
-    ledger: &'a kiln_core::fair_admission::AdmissionLedger,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    ledger: &'a kiln_ci_core::fair_admission::AdmissionLedger,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     now: u64,
 ) -> Result<
     (
-        &'a kiln_core::fair_admission::AdmissionPolicy,
-        &'a kiln_core::fair_admission::QueueItem,
-        kiln_core::fair_admission::EligibilityInput,
+        &'a kiln_ci_core::fair_admission::AdmissionPolicy,
+        &'a kiln_ci_core::fair_admission::QueueItem,
+        kiln_ci_core::fair_admission::EligibilityInput,
     ),
     String,
 > {
@@ -124,7 +124,7 @@ fn load_eligible_input<'a>(
         .get(&attempt.work_identity)
         .ok_or("fixture work is not queued")?;
     if item.claim.as_ref()
-        != Some(&kiln_core::fair_admission::ClaimRef {
+        != Some(&kiln_ci_core::fair_admission::ClaimRef {
             attempt: attempt.identity.clone(),
             fence: attempt.fence,
         })
@@ -137,7 +137,7 @@ fn load_eligible_input<'a>(
         .cloned()
         .ok_or("fixture eligibility observation missing")?;
     if input.provider != super::admit::local_provider()?
-        || input.reason != kiln_core::fair_admission::AdmissionReason::Eligible
+        || input.reason != kiln_ci_core::fair_admission::AdmissionReason::Eligible
         || input.valid_until_ms <= now
     {
         return Err("fixture eligibility is stale or belongs to another owner".into());
@@ -145,7 +145,7 @@ fn load_eligible_input<'a>(
     if item.required_owners.len() != 1
         || !item.required_owners.contains_key(&input.provider)
         || item.required_owners.get(&input.provider)
-            != Some(&kiln_core::fair_admission::ChargeKind::WorkerRequest)
+            != Some(&kiln_ci_core::fair_admission::ChargeKind::WorkerRequest)
     {
         return Err("fixture queue requires an unsupported owner grant".into());
     }
@@ -154,13 +154,13 @@ fn load_eligible_input<'a>(
 
 fn build_local_reservation(
     owner: &mut kiln_implementer::Implementer,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
-    plan: &kiln_core::implementation::ImplementationDispatchPlan,
+    attempt: &kiln_impl_core::ImplementationAttempt,
+    plan: &kiln_impl_core::ImplementationDispatchPlan,
     now: u64,
 ) -> Result<
     (
-        kiln_core::fair_admission::OwnerReservation,
-        kiln_core::fair_admission::EligibilityInput,
+        kiln_ci_core::fair_admission::OwnerReservation,
+        kiln_ci_core::fair_admission::EligibilityInput,
     ),
     String,
 > {
@@ -174,37 +174,37 @@ fn build_local_reservation(
         .needs
         .profile_revision
         .clone();
-    let subject = kiln_core::types::ContentId::from_blake3_hex(profile_revision)
+    let subject = kiln_types::ContentId::from_blake3_hex(profile_revision)
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
-    let scope = kiln_core::types::ContentId::from_blake3_hex(
+    let scope = kiln_types::ContentId::from_blake3_hex(
         blake3::hash(b"kiln-scripted-local-serving-scope")
             .to_hex()
             .to_string(),
     )
     .map_err(|e| format!("{}: {}", e.code, e.message))?;
     Ok((
-        kiln_core::fair_admission::OwnerReservation {
+        kiln_ci_core::fair_admission::OwnerReservation {
             version: 1,
             operation: attempt.identity.clone(),
             provider: input.provider.clone(),
             generation: input.generation,
             work_version: attempt.work_identity.clone(),
-            claim: kiln_core::fair_admission::ClaimRef {
+            claim: kiln_ci_core::fair_admission::ClaimRef {
                 attempt: attempt.identity.clone(),
                 fence: attempt.fence,
             },
             account: item.account.clone(),
-            kind: kiln_core::fair_admission::ChargeKind::WorkerRequest,
+            kind: kiln_ci_core::fair_admission::ChargeKind::WorkerRequest,
             subject,
             accounting_basis: policy.accounting_basis.clone(),
-            serving_bounds: Some(kiln_core::fair_admission::ServingBounds {
+            serving_bounds: Some(kiln_ci_core::fair_admission::ServingBounds {
                 scope,
                 max_ongoing: 1,
                 max_queued: 0,
             }),
             amounts: super::admit::local_amounts()?,
             expires_at_ms: item.deadline_ms.min(attempt.lease_until_ms),
-            state: kiln_core::fair_admission::ReservationState::Tentative,
+            state: kiln_ci_core::fair_admission::ReservationState::Tentative,
             receipt: None,
         },
         input,

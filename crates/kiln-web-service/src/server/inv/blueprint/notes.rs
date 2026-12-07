@@ -7,8 +7,8 @@ pub(super) const MAX_PLAN_TEXT_BYTES: usize = 4_096;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PlanFeedbackHttpBody {
-    pub(super) work_id: kiln_core::types::ContentId,
-    pub(super) plan_id: kiln_core::types::ContentId,
+    pub(super) work_id: kiln_types::ContentId,
+    pub(super) plan_id: kiln_types::ContentId,
     #[serde(default = "super::super::no_value")]
     pub(super) expected_revision: Option<u32>,
     #[serde(default = "super::super::no_value")]
@@ -16,7 +16,7 @@ pub(super) struct PlanFeedbackHttpBody {
     #[serde(default = "super::super::no_value")]
     pub(super) step_id: Option<String>,
     #[serde(default = "super::super::no_value")]
-    pub(super) span: Option<kiln_core::implementation::TextSpan>,
+    pub(super) span: Option<kiln_impl_core::TextSpan>,
     #[serde(default = "super::super::no_value")]
     pub(super) comment: Option<String>,
     #[serde(default = "super::super::no_value")]
@@ -29,11 +29,11 @@ pub(super) struct PlanFeedbackHttpBody {
 }
 
 pub(super) struct PlanFeedbackPayloadInput<'a> {
-    pub(super) work_id: &'a kiln_core::types::ContentId,
-    pub(super) plan_id: &'a kiln_core::types::ContentId,
-    pub(super) latest: &'a kiln_core::implementation::ImplementationPlan,
-    pub(super) thread: &'a kiln_core::implementation::PlanThread,
-    pub(super) feedback: &'a kiln_core::implementation::PlanFeedback,
+    pub(super) work_id: &'a kiln_types::ContentId,
+    pub(super) plan_id: &'a kiln_types::ContentId,
+    pub(super) latest: &'a kiln_impl_core::ImplementationPlan,
+    pub(super) thread: &'a kiln_impl_core::PlanThread,
+    pub(super) feedback: &'a kiln_impl_core::PlanFeedback,
     pub(super) request_id: Option<&'a str>,
 }
 

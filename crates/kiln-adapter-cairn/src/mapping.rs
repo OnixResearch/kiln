@@ -5,11 +5,11 @@ use cairn_gate_contract::{
     GateStage as CairnGateStage, GateVerdict, GitRevision, Identity, Label, REQUEST_SCHEMA,
     ToolCohort, request_identity, validate_request, validate_result,
 };
-use kiln_core::gating::{
+use kiln_ci_core::gating::{
     GateEffectPlan, GateEvaluationObservation, GateEvaluationOutcome, GateFinding,
     LifecycleGateStage, validate_gate_effect_plan,
 };
-use kiln_core::types::{BoundedText, ContentId, Diagnostic};
+use kiln_types::{BoundedText, ContentId, Diagnostic};
 use kiln_provider_api::{PortFailure, PortResult};
 
 use crate::profile::{CairnProfile, PINNED_CAIRN_REVISION};

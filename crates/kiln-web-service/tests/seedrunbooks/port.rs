@@ -1,7 +1,7 @@
 #[derive(Clone)]
 pub struct Backend {
     pub dispatches: usize,
-    pub plans: std::collections::BTreeMap<String, kiln_core::workflow::WorkflowEffectPlan>,
+    pub plans: std::collections::BTreeMap<String, kiln_ci_core::workflow::WorkflowEffectPlan>,
     pub sequence: u64,
     pub is_terminal: bool,
 }
@@ -18,7 +18,7 @@ impl Backend {
 }
 
 pub struct StubWorkflow {
-    pub profile: kiln_core::provider::CapabilityProfile,
+    pub profile: kiln_ci_core::provider::CapabilityProfile,
     pub project_id: String,
     pub backend: std::sync::Arc<parking_lot::Mutex<Backend>>,
 }
@@ -34,18 +34,18 @@ fn make_ref(
     provider: &str,
     kind: &str,
     id: &str,
-) -> kiln_provider_api::PortResult<kiln_core::types::ExternalRef> {
-    kiln_core::types::ExternalRef::new(provider, kind, id)
+) -> kiln_provider_api::PortResult<kiln_types::ExternalRef> {
+    kiln_types::ExternalRef::new(provider, kind, id)
         .map_err(kiln_provider_api::PortFailure::Domain)
 }
 
 impl StubWorkflow {
     fn observation(
         &self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
         seq: u64,
         is_terminal: bool,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut nodes = Vec::with_capacity(plan.nodes.len());
         for node in &plan.nodes {
             let receipt = if is_terminal {
@@ -53,12 +53,12 @@ impl StubWorkflow {
             } else {
                 None
             };
-            nodes.push(kiln_core::workflow::WorkflowNodeObservation {
+            nodes.push(kiln_ci_core::workflow::WorkflowNodeObservation {
                 node_id: node.id.clone(),
                 state: if is_terminal {
-                    kiln_core::workflow::WorkflowNodeState::Completed
+                    kiln_ci_core::workflow::WorkflowNodeState::Completed
                 } else {
-                    kiln_core::workflow::WorkflowNodeState::Running
+                    kiln_ci_core::workflow::WorkflowNodeState::Running
                 },
                 terminal: is_terminal,
                 successful: is_terminal,
@@ -71,7 +71,7 @@ impl StubWorkflow {
         } else {
             None
         };
-        Ok(kiln_core::workflow::WorkflowObservation {
+        Ok(kiln_ci_core::workflow::WorkflowObservation {
             effect_id: plan.effect_id.clone(),
             attempt_id: plan.attempt_id.clone(),
             candidate_id: plan.candidate_id.clone(),
@@ -83,16 +83,16 @@ impl StubWorkflow {
             execution: make_ref("lattice", "execution", &format!("exec-{}", self.project_id))?,
             sequence: seq,
             state: if is_terminal {
-                kiln_core::workflow::WorkflowState::Completed
+                kiln_ci_core::workflow::WorkflowState::Completed
             } else {
-                kiln_core::workflow::WorkflowState::Running
+                kiln_ci_core::workflow::WorkflowState::Running
             },
             terminal: is_terminal,
             successful: is_terminal,
             outcome: if is_terminal {
-                kiln_core::domain::Outcome::Success
+                kiln_ci_core::domain::Outcome::Success
             } else {
-                kiln_core::domain::Outcome::Pending
+                kiln_ci_core::domain::Outcome::Pending
             },
             nodes,
             logs: Vec::new(),
@@ -102,14 +102,14 @@ impl StubWorkflow {
 }
 
 impl kiln_provider_api::WorkflowPort for StubWorkflow {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.profile
     }
 
     fn dispatch(
         &mut self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut guard = self.backend.lock();
         guard.dispatches = guard.dispatches.saturating_add(1);
         guard.sequence = guard.sequence.saturating_add(1);
@@ -123,16 +123,16 @@ impl kiln_provider_api::WorkflowPort for StubWorkflow {
 
     fn recover_dispatch(
         &mut self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let guard = self.backend.lock();
         self.observation(plan, guard.sequence, guard.is_terminal)
     }
 
     fn observe(
         &mut self,
-        effect_id: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        effect_id: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let guard = self.backend.lock();
         let plan = guard
             .plans
@@ -143,25 +143,25 @@ impl kiln_provider_api::WorkflowPort for StubWorkflow {
 
     fn reconcile(
         &mut self,
-        id: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        id: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         self.observe(id)
     }
 
     fn control(
         &mut self,
-        request: &kiln_core::workflow::WorkflowControlRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        request: &kiln_ci_core::workflow::WorkflowControlRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         self.observe(&request.effect_id)
     }
 
     fn read_log(
         &mut self,
-        request: &kiln_core::workflow::WorkflowLogReadRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowLogChunk> {
+        request: &kiln_ci_core::workflow::WorkflowLogReadRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowLogChunk> {
         let bytes = b"seed log\n";
-        Ok(kiln_core::workflow::WorkflowLogChunk {
-            reference: kiln_core::workflow::WorkflowLogReference {
+        Ok(kiln_ci_core::workflow::WorkflowLogChunk {
+            reference: kiln_ci_core::workflow::WorkflowLogReference {
                 node_id: request.node_id.clone(),
                 stream: request.stream,
                 reference: make_ref("lattice", "log", "seed-log")?,

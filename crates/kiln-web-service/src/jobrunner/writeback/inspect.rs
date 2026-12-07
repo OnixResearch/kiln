@@ -11,23 +11,23 @@ const EXECUTE_BITS: u32 = 0o111;
 /// the blob) so capture can refuse it; any other special file is an error.
 pub fn observe(
     overlay: &std::path::Path,
-    request: &kiln_core::projection::authority::SourceAuthorityRequest,
+    request: &kiln_review_core::projection::authority::SourceAuthorityRequest,
     auth: &mut crate::worker::source_auth::SourceAuthorization<'_>,
-) -> Result<Vec<kiln_core::projection::writeback::ObservedFile>, String> {
-    if request.operation != kiln_core::projection::authority::SourceViewOperation::RetrieveResult {
+) -> Result<Vec<kiln_review_core::projection::writeback::ObservedFile>, String> {
+    if request.operation != kiln_review_core::projection::authority::SourceViewOperation::RetrieveResult {
         return Err("overlay observation requires RetrieveResult source authority".into());
     }
     if request.scope
-        != (kiln_core::projection::authority::OriginScope::Components {
-            path: kiln_core::projection::authority::PathScope::root(),
+        != (kiln_review_core::projection::authority::OriginScope::Components {
+            path: kiln_review_core::projection::authority::PathScope::root(),
         })
     {
         return Err("overlay observation requires root RetrieveResult source authority".into());
     }
     let scope = auth.authorize(request)?;
     if !scope.permits_scope(
-        kiln_core::projection::authority::SourceViewOperation::RetrieveResult,
-        &kiln_core::projection::authority::PathScope::root(),
+        kiln_review_core::projection::authority::SourceViewOperation::RetrieveResult,
+        &kiln_review_core::projection::authority::PathScope::root(),
     ) {
         return Err("overlay observation requires root RetrieveResult source authority".into());
     }
@@ -38,8 +38,8 @@ pub fn observe(
 
 fn walk_overlay(
     root: &std::path::Path,
-) -> Result<Vec<kiln_core::projection::writeback::ObservedFile>, String> {
-    let max_entries = kiln_core::projection::writeback::MAX_OBSERVED_FILES;
+) -> Result<Vec<kiln_review_core::projection::writeback::ObservedFile>, String> {
+    let max_entries = kiln_review_core::projection::writeback::MAX_OBSERVED_FILES;
     let mut stack = vec![root.to_path_buf()];
     let mut found = Vec::new();
     while let Some(directory) = stack.pop() {
@@ -68,7 +68,7 @@ fn observe_entry(
     root: &std::path::Path,
     path: &std::path::Path,
     metadata: &std::fs::Metadata,
-) -> Result<kiln_core::projection::writeback::ObservedFile, String> {
+) -> Result<kiln_review_core::projection::writeback::ObservedFile, String> {
     let destination = path
         .strip_prefix(root)
         .map_err(|error| error.to_string())?
@@ -78,20 +78,20 @@ fn observe_entry(
     let (kind, bytes) = if metadata.file_type().is_symlink() {
         let target = std::fs::read_link(path).map_err(|error| error.to_string())?;
         (
-            kiln_core::projection::EntryKind::Symlink,
+            kiln_review_core::projection::EntryKind::Symlink,
             target.as_os_str().as_bytes().to_vec(),
         )
     } else if metadata.is_file() {
         let kind = if metadata.mode() & EXECUTE_BITS == 0 {
-            kiln_core::projection::EntryKind::File
+            kiln_review_core::projection::EntryKind::File
         } else {
-            kiln_core::projection::EntryKind::Executable
+            kiln_review_core::projection::EntryKind::Executable
         };
         (kind, super::support::read_file(path)?)
     } else {
         return Err(format!("{destination}: not a regular file or link"));
     };
-    Ok(kiln_core::projection::writeback::ObservedFile {
+    Ok(kiln_review_core::projection::writeback::ObservedFile {
         destination,
         kind,
         object: super::support::blob_ref(&bytes)?,

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use kiln_core::types::ExternalRef;
+use kiln_types::ExternalRef;
 use kiln_provider_api::{InfrastructureFailure, PortFailure};
 
 use crate::protocol::CallbackState;

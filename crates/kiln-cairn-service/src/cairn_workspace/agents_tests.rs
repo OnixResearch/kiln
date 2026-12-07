@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     EvidenceProvenance, FactRef, InventoryProfile, InventorySnapshot, ObservationState, PinStatus,
     Qualification, TaskFamilyQualification, project_inventory,
 };
@@ -443,7 +443,7 @@ fn restricted_context_and_other_work_never_appear() -> TestResult {
             unknown_use: false,
             limitations: Vec::new(),
             valid_until_ms: NOW_MS,
-            authority: kiln_core::inventory::Permission::Unknown,
+            authority: kiln_ci_core::inventory::Permission::Unknown,
         });
     }
     let observation = admitted_with(&profile, &snapshot)?;

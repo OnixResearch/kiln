@@ -5,11 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AcceptanceObligation, IMPLEMENTATION_WORK_SCHEMA, ImplementationWork, MAX_MINUTES_PER_ATTEMPT,
     SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind,
 };
-use kiln_core::types::{ContentId, DEFAULT_MAX_ID_BYTES, Diagnostic, ExternalRef};
+use kiln_types::{ContentId, DEFAULT_MAX_ID_BYTES, Diagnostic, ExternalRef};
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -717,11 +717,11 @@ mod tests {
             .unwrap_or_else(|error| unreachable!("{error:?}"));
         assert_eq!(first.works.len(), 3);
 
-        let enrollment = kiln_core::implementation::Enrollment {
+        let enrollment = kiln_impl_core::Enrollment {
             repositories: BTreeSet::from(["onix/cairn".to_string()]),
             actors: BTreeSet::from(["operator".to_string()]),
         };
-        let mut ledger = kiln_core::implementation::WorkLedger::default();
+        let mut ledger = kiln_impl_core::WorkLedger::default();
         for (work_a, work_b) in first.works.iter().zip(replay.works.iter()) {
             assert_eq!(
                 work_a.canonical_key().unwrap_or_else(|_| unreachable!()),
@@ -735,13 +735,13 @@ mod tests {
                 ledger
                     .admit(work_a, None, &enrollment)
                     .unwrap_or_else(|error| unreachable!("{error:?}")),
-                kiln_core::implementation::AdmissionDecision::Admitted { .. }
+                kiln_impl_core::AdmissionDecision::Admitted { .. }
             ));
             assert!(matches!(
                 ledger
                     .admit(work_b, None, &enrollment)
                     .unwrap_or_else(|error| unreachable!("{error:?}")),
-                kiln_core::implementation::AdmissionDecision::Duplicate { .. }
+                kiln_impl_core::AdmissionDecision::Duplicate { .. }
             ));
         }
 

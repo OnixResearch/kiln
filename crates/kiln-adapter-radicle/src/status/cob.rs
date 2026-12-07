@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use kiln_core::types::{CoreResult, Diagnostic, ExternalRef};
+use kiln_types::{CoreResult, Diagnostic, ExternalRef};
 use onix_radicle_cob_git_store::GitCobStore;
 use radicle_cob::{Entry, TypeName};
 use radicle_oid::Oid;

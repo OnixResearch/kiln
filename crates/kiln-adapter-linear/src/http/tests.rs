@@ -242,7 +242,7 @@ fn linear_client_implements_generic_issue_tracker_port_for_intake_and_mirroring(
         }
     );
 
-    let wrong_ref = kiln_core::types::ExternalRef::new("github", "issue", "owner/repo#1")
+    let wrong_ref = kiln_types::ExternalRef::new("github", "issue", "owner/repo#1")
         .unwrap_or_else(|_| unreachable!());
     assert!(
         client

@@ -36,7 +36,7 @@ struct Inputs {
     service: std::path::PathBuf,
     database: std::path::PathBuf,
     enrollment: std::path::PathBuf,
-    attempt: kiln_core::types::ContentId,
+    attempt: kiln_types::ContentId,
     fence: u64,
     verification: std::path::PathBuf,
     authority: std::path::PathBuf,
@@ -76,7 +76,7 @@ fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Inputs, String> 
         );
     }
     let attempt =
-        kiln_core::types::ContentId::from_blake3_hex(required(&mut fields.attempt, "--attempt")?)
+        kiln_types::ContentId::from_blake3_hex(required(&mut fields.attempt, "--attempt")?)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
     let fence = required(&mut fields.fence, "--fence")?
         .parse::<u64>()
@@ -116,9 +116,9 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T
 }
 
 // r[impl kiln.implementation.verification]
-fn execute(inputs: Inputs) -> Result<kiln_core::implementation::CandidateVerification, String> {
+fn execute(inputs: Inputs) -> Result<kiln_impl_core::CandidateVerification, String> {
     let service = kiln_web_service::profile::ServiceProfile::load(&inputs.service)?;
-    let enrollment: kiln_core::implementation::Enrollment = read_json(&inputs.enrollment)?;
+    let enrollment: kiln_impl_core::Enrollment = read_json(&inputs.enrollment)?;
     let verification: kiln_implementer::verification::VerificationProfile =
         read_json(&inputs.verification)?;
     let authority: kiln_implementer::verification::VerifierAuthority =
@@ -130,7 +130,7 @@ fn execute(inputs: Inputs) -> Result<kiln_core::implementation::CandidateVerific
         inputs.local_operator.as_deref(),
         inputs.authority_config.as_deref(),
         &std::collections::BTreeSet::from([
-            kiln_core::implementation::grant::GrantRole::Verification,
+            kiln_impl_core::grant::GrantRole::Verification,
         ]),
     )?;
     let mut engine = kiln_web_service::engine::Engine::open(service)?;

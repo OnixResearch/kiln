@@ -12,7 +12,8 @@ nix-live = []
 [dependencies]
 kiln-adapter-nix = { path = "../kiln-adapter-nix" }
 kiln-nix-store.workspace = true
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-types.workspace = true
 kiln-provider-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true

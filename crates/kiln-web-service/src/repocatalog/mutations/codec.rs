@@ -1,7 +1,7 @@
 const MAX_REQUEST_LEDGER: usize = 512;
 pub(super) const MAX_REASON_BYTES: usize = 512;
 
-pub(super) fn parse_content_id(raw: &str) -> Option<kiln_core::ContentId> {
+pub(super) fn parse_content_id(raw: &str) -> Option<kiln_types::ContentId> {
     if raw.len() != blake3::OUT_LEN * 2
         || !raw
             .bytes()
@@ -9,7 +9,7 @@ pub(super) fn parse_content_id(raw: &str) -> Option<kiln_core::ContentId> {
     {
         return None;
     }
-    kiln_core::ContentId::from_blake3_hex(raw).ok()
+    kiln_types::ContentId::from_blake3_hex(raw).ok()
 }
 
 pub(super) fn request_fingerprint<T: serde::Serialize>(value: &T) -> String {
@@ -61,8 +61,8 @@ pub(super) fn record_request(
 }
 
 pub(super) fn check_import_duplicate(
-    records: &[kiln_core::repository_catalog::RepositoryRecord],
-    endpoint: &kiln_core::repository_catalog::RemoteEndpoint,
+    records: &[kiln_ci_core::repository_catalog::RepositoryRecord],
+    endpoint: &kiln_ci_core::repository_catalog::RemoteEndpoint,
 ) -> Option<(&'static str, &'static str)> {
     for record in records {
         let is_same_remote = record.remotes.iter().any(|r| {
@@ -71,7 +71,7 @@ pub(super) fn check_import_duplicate(
             c.provider == endpoint.provider && c.normalized_key == endpoint.normalized_key
         });
         if is_same_remote {
-            if endpoint.role == kiln_core::repository_catalog::RemoteRole::Canonical
+            if endpoint.role == kiln_ci_core::repository_catalog::RemoteRole::Canonical
                 && record.canonical.is_some()
             {
                 return Some((

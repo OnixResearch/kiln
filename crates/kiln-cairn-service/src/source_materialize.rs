@@ -7,8 +7,8 @@ use std::path::Path;
 
 use git2::{Oid, Repository, Tree};
 use kiln_adapter_git::{GitSourceProfile, LocalGitAdapter, resolve_and_acquire};
-use kiln_core::source::SourceResolution;
-use kiln_core::types::ProviderProfileId;
+use kiln_ci_core::source::SourceResolution;
+use kiln_types::ProviderProfileId;
 use kiln_review_service::files;
 
 const MAX_TREE_DEPTH: usize = 128;
@@ -17,7 +17,7 @@ const MAX_TREE_DEPTH: usize = 128;
 pub fn materialize_exact(
     backing: &Path,
     revision: &str,
-    limits: &kiln_core::source::GitSnapshotLimits,
+    limits: &kiln_ci_core::source::GitSnapshotLimits,
     destination: &Path,
 ) -> Result<SourceResolution, String> {
     files::directory(backing)?;

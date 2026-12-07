@@ -87,7 +87,7 @@ impl Options {
     pub(crate) fn observation_inputs(&self) -> Result<(), String> {
         if let Some(path) = &self.inventory {
             let input = crate::inventory::InventoryInput::load(path)?;
-            kiln_core::inventory::admit_snapshot(&input.profile, &input.snapshot)
+            kiln_ci_core::inventory::admit_snapshot(&input.profile, &input.snapshot)
                 .map_err(str::to_owned)?;
         }
         if let Some(path) = &self.implementation_work {
@@ -181,7 +181,7 @@ pub(crate) fn load_review_profile(
         for (principal, declaration) in access_agents {
             profile.merge_agent(
                 principal,
-                kiln_core::change_review::AgentIdentity {
+                kiln_review_core::change_review::AgentIdentity {
                     harness: declaration.harness,
                     model: declaration.model,
                 },

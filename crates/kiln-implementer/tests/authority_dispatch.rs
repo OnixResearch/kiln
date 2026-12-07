@@ -12,19 +12,19 @@ use std::path::{Path, PathBuf};
 
 use common::*;
 use kiln_adapter_basalt::test_support::{self, Fixture};
-use kiln_core::fleet::Placement;
-use kiln_core::implementation::SupersessionRule;
-use kiln_core::implementation::authority::{
+use kiln_fleet_core::Placement;
+use kiln_impl_core::SupersessionRule;
+use kiln_impl_core::authority::{
     AttemptCurrentness, AuthorityDecision, AuthorityProfile, AuthorityProvenance, AuthorityRequest,
     AuthoritySelection, AuthoritySessionId, LocalOperatorAuthority, ProtectedAuthority,
     ProtectedOperation,
 };
-use kiln_core::implementation::grant::GrantRole;
-use kiln_core::implementation::{
+use kiln_impl_core::grant::GrantRole;
+use kiln_impl_core::{
     AttemptPhase, DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, ImplementationAttempt,
     ImplementationDispatchPlan, ImplementationWork, WorkspaceIsolation, admit_dispatch_plan,
 };
-use kiln_core::types::{ContentId, ExternalRef, ProviderProfileId};
+use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
 use kiln_implementer::Implementer;
 use kiln_implementer::authority_state::{SqliteReplayLedger, authority_state_path};
 

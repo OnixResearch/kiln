@@ -1,23 +1,23 @@
 //! In-memory demo run and deterministic BLAKE3 receipt generation.
 
 pub(crate) fn demo() -> Result<String, String> {
-    let command = kiln_core::domain::CommandEnvelope {
-        contract_version: kiln_core::types::CONTRACT_VERSION_V1,
-        command_id: kiln_core::types::CommandId::new("demo-start")
+    let command = kiln_ci_core::domain::CommandEnvelope {
+        contract_version: kiln_types::CONTRACT_VERSION_V1,
+        command_id: kiln_types::CommandId::new("demo-start")
             .map_err(|error| error.message)?,
         expected_revision: 0,
-        command: kiln_core::domain::Command::StartRun {
-            run_id: kiln_core::types::RunId::new("demo-run").map_err(|error| error.message)?,
-            attempt_id: kiln_core::types::AttemptId::new("demo-attempt")
+        command: kiln_ci_core::domain::Command::StartRun {
+            run_id: kiln_types::RunId::new("demo-run").map_err(|error| error.message)?,
+            attempt_id: kiln_types::AttemptId::new("demo-attempt")
                 .map_err(|error| error.message)?,
-            provider_profile: kiln_core::types::ProviderProfileId::new("standalone-build-v1")
+            provider_profile: kiln_types::ProviderProfileId::new("standalone-build-v1")
                 .map_err(|error| error.message)?,
-            effect_id: kiln_core::types::EffectId::new("demo-effect")
+            effect_id: kiln_types::EffectId::new("demo-effect")
                 .map_err(|error| error.message)?,
         },
     };
     let mut journal = kiln_standalone::MemoryJournal::recover(kiln_standalone::JournalSnapshot {
-        state: kiln_core::domain::State {
+        state: kiln_ci_core::domain::State {
             revision: 0,
             runs: std::collections::BTreeMap::new(),
             attempts: std::collections::BTreeMap::new(),

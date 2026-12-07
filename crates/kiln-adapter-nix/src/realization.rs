@@ -8,11 +8,11 @@
 
 use std::collections::BTreeSet;
 
-use kiln_core::discovery::{
+use kiln_ci_core::discovery::{
     BuildProfile, CacheReadPolicy, LogicalStoreEndpoint, PublishAuthorization, RealizationKey,
     RealizationOutcome, RealizationProvenance, RealizedOutputFact,
 };
-use kiln_core::types::Diagnostic;
+use kiln_types::Diagnostic;
 use kiln_nix_store::cache::{CacheProjection, verify_cache_read_facts};
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
@@ -306,14 +306,14 @@ fn domain(code: &str, field: &str, message: &str) -> PortFailure {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use kiln_core::discovery::{
+    use kiln_ci_core::discovery::{
         BuildProfile, CANONICAL_NIX_STORE_DIR, CachePublishAuthority, CacheReadPolicy,
         ClosureTransferMode, DiscoveryGateStatus, DiscoveryReducer, LogicalStoreEndpoint,
         PublishAuthorization, QUALIFIED_MULTIARCH_SYSTEMS, RealizationKey, RealizationOutcome,
         RealizationProvenance, RealizedOutputFact, StreamDiscoveryBounds, WireAttributeRecord,
         WireCompletionMarker, WireDiscoveryEvent, reduce_sealed_gate,
     };
-    use kiln_core::types::{Alias, BLAKE3_HEX_BYTES, ContentId, ExternalRef, ProviderProfileId};
+    use kiln_types::{Alias, BLAKE3_HEX_BYTES, ContentId, ExternalRef, ProviderProfileId};
     use kiln_provider_api::PortResult;
     use nix_derivation::StorePath;
 

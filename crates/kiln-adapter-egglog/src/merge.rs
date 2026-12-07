@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use kiln_core::semantic_merge::CheckerVerdict;
+use kiln_review_core::semantic_merge::CheckerVerdict;
 use serde_json::Value;
 
 use crate::egraph::{EGraph, SaturationBounds, SaturationStats};
@@ -231,7 +231,7 @@ pub fn check_json_semantic_merge(
 
 fn exhausted_receipt(
     graph: &EGraph,
-    bound: kiln_core::semantic_merge::ExhaustionBound,
+    bound: kiln_review_core::semantic_merge::ExhaustionBound,
 ) -> EgglogProofReceipt {
     let stats = SaturationStats {
         rounds: 0,

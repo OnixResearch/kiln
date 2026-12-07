@@ -6,10 +6,10 @@
 //! server profile; this module does not create a second workflow engine.
 
 use kiln_codec::identity_from_bytes;
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AttemptPhase, DispatchReservation, ImplementationAttempt, ImplementationDispatchPlan,
 };
-use kiln_core::types::Diagnostic;
+use kiln_types::Diagnostic;
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, WorkflowExchangeOperation,
     WorkflowExchangePort, WorkflowExchangeRequest,
@@ -204,12 +204,12 @@ fn infrastructure(code: &str, message: &str) -> PortFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         AcceptanceObligation, DispatchControls, DispatchWorkspace, IMPLEMENTATION_WORK_SCHEMA,
         ImplementationWork, SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind,
         WorkspaceIsolation,
     };
-    use kiln_core::types::{ContentId, ExternalRef, ProviderProfileId};
+    use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
     use kiln_provider_api::WorkflowExchangeResponse;
     use lattice_workflow_contract::{
         ACCEPTED_SCHEMA, ContractLimits, ControlCapabilities, PROFILE_SCHEMA, REQUIRED_NON_CLAIMS,
@@ -266,7 +266,7 @@ mod tests {
 
     fn dispatch(attempt: &ImplementationAttempt) -> ImplementationDispatchPlan {
         ImplementationDispatchPlan {
-            schema: kiln_core::implementation::DISPATCH_PLAN_SCHEMA.to_string(),
+            schema: kiln_impl_core::DISPATCH_PLAN_SCHEMA.to_string(),
             work_identity: attempt.work_identity.clone(),
             work_revision: attempt.work_revision,
             attempt_identity: attempt.identity.clone(),
@@ -403,8 +403,8 @@ mod tests {
     fn dispatches_an_accepted_request_and_keeps_disconnect_unknown() {
         let profile = profile();
         let request = request(
-            &kiln_core::implementation::ImplementationAttempt {
-                schema: kiln_core::implementation::ATTEMPT_SCHEMA.to_string(),
+            &kiln_impl_core::ImplementationAttempt {
+                schema: kiln_impl_core::ATTEMPT_SCHEMA.to_string(),
                 identity: content('a'),
                 canonical_key: content('b'),
                 work_identity: content('c'),
@@ -417,7 +417,7 @@ mod tests {
                 lease_until_ms: 100,
                 claimed_at_ms: 0,
                 ended_at_ms: None,
-                phase: kiln_core::implementation::AttemptPhase::Claimed,
+                phase: kiln_impl_core::AttemptPhase::Claimed,
                 dispatch: None,
                 dispatch_request_binding: None,
                 workflow: None,
@@ -434,7 +434,7 @@ mod tests {
                 authority: None,
             },
             &ImplementationDispatchPlan {
-                schema: kiln_core::implementation::DISPATCH_PLAN_SCHEMA.to_string(),
+                schema: kiln_impl_core::DISPATCH_PLAN_SCHEMA.to_string(),
                 work_identity: content('c'),
                 work_revision: 1,
                 attempt_identity: content('a'),
@@ -466,11 +466,11 @@ mod tests {
                 execution: None,
             },
             &DispatchReservation {
-                schema: kiln_core::implementation::DISPATCH_SCHEMA.to_string(),
+                schema: kiln_impl_core::DISPATCH_SCHEMA.to_string(),
                 provider_profile: ProviderProfileId::new("lattice")
                     .unwrap_or_else(|_| unreachable!()),
                 plan: content('f'),
-                effect_id: kiln_core::types::EffectId::new("dispatch")
+                effect_id: kiln_types::EffectId::new("dispatch")
                     .unwrap_or_else(|_| unreachable!()),
                 idempotency_key: ExternalRef::new("kiln", "implementation-dispatch", "id")
                     .unwrap_or_else(|_| unreachable!()),
@@ -529,9 +529,9 @@ mod tests {
     // r[verify kiln.implementation.lattice_dispatch] r[verify kiln.implementation.lattice_dispatch.scenario.admit] r[verify kiln.implementation.lattice_dispatch.scenario.refused]
     fn binds_an_exact_lattice_request_to_the_reserved_attempt() {
         let work = work();
-        let mut ledger = kiln_core::implementation::AttemptLedger::default();
+        let mut ledger = kiln_impl_core::AttemptLedger::default();
         let attempt = ledger
-            .claim(&work, 0, kiln_core::implementation::DEFAULT_LEASE_MS)
+            .claim(&work, 0, kiln_impl_core::DEFAULT_LEASE_MS)
             .unwrap_or_else(|_| unreachable!());
         let reservation = ledger
             .reserve_dispatch(

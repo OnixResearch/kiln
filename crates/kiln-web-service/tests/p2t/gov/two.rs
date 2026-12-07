@@ -1,19 +1,19 @@
 fn propose_plan_v2(
     db_path: &std::path::Path,
     state: &crate::p2t::prep::SeedState,
-) -> Result<kiln_core::types::ContentId, Box<dyn std::error::Error>> {
-    let plan_v2 = kiln_core::implementation::ImplementationPlan {
-        schema: kiln_core::implementation::PLAN_SCHEMA.to_owned(),
+) -> Result<kiln_types::ContentId, Box<dyn std::error::Error>> {
+    let plan_v2 = kiln_impl_core::ImplementationPlan {
+        schema: kiln_impl_core::PLAN_SCHEMA.to_owned(),
         work_identity: state.work_plan_id.clone(),
         revision: 2,
         previous: Some(state.plan_v1_id.clone()),
         author: "agent:coder".into(),
         steps: vec![
-            kiln_core::implementation::PlanStep {
+            kiln_impl_core::PlanStep {
                 id: "step-1".into(),
                 text: "Implement core with explicit bounds".into(),
             },
-            kiln_core::implementation::PlanStep {
+            kiln_impl_core::PlanStep {
                 id: "step-2".into(),
                 text: "Add negative tests".into(),
             },
@@ -24,14 +24,14 @@ fn propose_plan_v2(
         .map_err(|error| std::io::Error::other(error.message))?;
     let mut imp = kiln_implementer::Implementer::open_with_local_operator(
         db_path,
-        kiln_core::implementation::Enrollment {
+        kiln_impl_core::Enrollment {
             repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
             actors: std::collections::BTreeSet::from(["local:operator".to_owned()]),
         },
         "local:operator",
     )?;
     let _proposed =
-        imp.plan_review(&kiln_core::implementation::PlanReviewCommand::Propose { plan: plan_v2 })?;
+        imp.plan_review(&kiln_impl_core::PlanReviewCommand::Propose { plan: plan_v2 })?;
     Ok(plan_v2_id)
 }
 
@@ -135,7 +135,7 @@ fn verify_v1_block_and_resolve(
 fn verify_stale_v1_guards(
     live: &crate::p2t::spawn::LaunchedService,
     state: &crate::p2t::prep::SeedState,
-    plan_v2_id: &kiln_core::types::ContentId,
+    plan_v2_id: &kiln_types::ContentId,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (stale_pr_status, stale_pr) = crate::p2t::client::http_json(
         live.addr,

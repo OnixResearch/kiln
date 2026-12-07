@@ -8,7 +8,7 @@
 //! recovery. The bound root is assumed durable: losing or replacing it in place
 //! voids every no-start observation recovered from it.
 
-use kiln_core::implementation::TransportLaunch;
+use kiln_impl_core::TransportLaunch;
 use std::path::Path;
 
 /// Decide the recovery launch from the recorded launch, whether its state

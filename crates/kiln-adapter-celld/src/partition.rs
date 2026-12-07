@@ -1,4 +1,4 @@
-use kiln_core::types::{ContentId, CoreResult, Diagnostic, ExternalRef};
+use kiln_types::{ContentId, CoreResult, Diagnostic, ExternalRef};
 
 use crate::WORKER_PROTOCOL_VERSION;
 

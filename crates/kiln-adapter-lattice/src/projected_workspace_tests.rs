@@ -4,23 +4,23 @@ use std::collections::BTreeSet;
 use kiln_adapter_basalt::test_support::{
     COORDINATOR_SEED, EXPIRES_S, GENERATION, SourceFixture, VERIFY_AT_S,
 };
-use kiln_core::implementation::authority::{AttemptCurrentness, AuthorityProfile};
-use kiln_core::implementation::{
+use kiln_impl_core::authority::{AttemptCurrentness, AuthorityProfile};
+use kiln_impl_core::{
     DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, WorkspaceIsolation,
 };
-use kiln_core::projection::authority::{
+use kiln_review_core::projection::authority::{
     AttemptFence, PathScope, SnapshotObservation, SourceCurrentness, SourceViewOperation,
 };
-use kiln_core::projection::materialization::{
+use kiln_review_core::projection::materialization::{
     MATERIALIZER_PROFILE_SCHEMA, MaterializerKind, MaterializerProfile, RouteRequest, plan, route,
 };
-use kiln_core::projection::{
+use kiln_review_core::projection::{
     ComponentVersion, Coverage, DEFINITION_SCHEMA, EntryKind, GeneratedInputs, Mount,
     ProjectionDefinition, ProjectionFacts, ProjectionOperation, ProjectionProfile, ProviderBinding,
     RepositoryEnrollment, RepositoryLocator, Selection, SourceCapability, SourceEntry,
     TargetProfile, admit_definition, admit_repositories, resolve,
 };
-use kiln_core::types::{ContentId, ExternalRef, ProviderProfileId};
+use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
 
 fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| unreachable!("{error:?}"))

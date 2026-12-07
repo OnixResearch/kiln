@@ -13,7 +13,7 @@ const MAX_FLAGS: usize = 16;
 
 pub(super) const USAGE: &str = "usage: kiln-implementation-fixture prepare-ci --verification-profile ABS_PROFILE --service-profile-template ABS_SEED | prepare-intake --database DB --enrollment FILE | bind-execution --database DB --enrollment FILE --attempt ID --fence N --worker-request FILE --dispatch-plan-template FILE [--projected-workspace-route FILE] | prepare-remote --profile ABS_NATIVE_REMOTE_JSON | prepare-remote-template --profile ABS_NATIVE_REMOTE_JSON";
 
-pub(super) fn diagnostic(error: kiln_core::types::Diagnostic) -> String {
+pub(super) fn diagnostic(error: kiln_types::Diagnostic) -> String {
     format!("{}: {}", error.code, error.message)
 }
 
@@ -64,8 +64,8 @@ pub(super) fn exact_flags(
 }
 
 pub(super) fn fixture_scope(
-    work: &kiln_core::implementation::ImplementationWork,
-    enrollment: &kiln_core::implementation::Enrollment,
+    work: &kiln_impl_core::ImplementationWork,
+    enrollment: &kiln_impl_core::Enrollment,
 ) -> Result<(), String> {
     if work.repository != "qualification/disposable"
         || work.project != "qualification"

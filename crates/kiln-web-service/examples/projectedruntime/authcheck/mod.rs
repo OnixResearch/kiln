@@ -1,4 +1,4 @@
-use kiln_core::projection::authority::SourceAuthority;
+use kiln_review_core::projection::authority::SourceAuthority;
 
 #[cfg(test)]
 mod suite;
@@ -8,15 +8,15 @@ mod suite;
 /// 2) revoked grant refused (`Revoked`),
 /// 3) zero/mismatched attempt fence refused (`RequestInvalid` / `CredentialDenied`).
 pub(super) fn verify_negative_source_authority(
-    repository: &kiln_core::types::ContentId,
-    revision: &kiln_core::types::ExternalRef,
-    view_binding: &kiln_core::types::ContentId,
-    attempt_fence: &kiln_core::projection::authority::AttemptFence,
-    current: &kiln_core::projection::authority::SourceCurrentness,
+    repository: &kiln_types::ContentId,
+    revision: &kiln_types::ExternalRef,
+    view_binding: &kiln_types::ContentId,
+    attempt_fence: &kiln_review_core::projection::authority::AttemptFence,
+    current: &kiln_review_core::projection::authority::SourceCurrentness,
 ) -> Vec<serde_json::Value> {
     let denied_scope =
-        kiln_core::projection::authority::PathScope::from_path("projects/allowed/src", true)
-            .unwrap_or_else(kiln_core::projection::authority::PathScope::root);
+        kiln_review_core::projection::authority::PathScope::from_path("projects/allowed/src", true)
+            .unwrap_or_else(kiln_review_core::projection::authority::PathScope::root);
     let fixture = kiln_adapter_basalt::test_support::SourceFixture::direct(
         kiln_adapter_basalt::test_support::VERIFIER_SEED,
         repository,
@@ -24,8 +24,8 @@ pub(super) fn verify_negative_source_authority(
         &[(
             denied_scope,
             vec![
-                kiln_core::projection::authority::SourceViewOperation::ModifySource,
-                kiln_core::projection::authority::SourceViewOperation::PrepareWorkspace,
+                kiln_review_core::projection::authority::SourceViewOperation::ModifySource,
+                kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace,
             ],
         )],
         kiln_adapter_basalt::test_support::EXPIRES_S,
@@ -33,14 +33,14 @@ pub(super) fn verify_negative_source_authority(
     let mut authority = fixture.authority();
     let signer = fixture.signer();
     let base_req =
-        |operation, path, digest| kiln_core::projection::authority::SourceAuthorityRequest {
+        |operation, path, digest| kiln_review_core::projection::authority::SourceAuthorityRequest {
             operation,
             repository: repository.clone(),
-            snapshot: kiln_core::projection::authority::SnapshotRule::Exact {
+            snapshot: kiln_review_core::projection::authority::SnapshotRule::Exact {
                 revision: revision.clone(),
             },
             view_binding: view_binding.clone(),
-            scope: kiln_core::projection::authority::OriginScope::Components { path },
+            scope: kiln_review_core::projection::authority::OriginScope::Components { path },
             request_digest: [digest; 32],
             attempt: Some(attempt_fence.clone()),
         };
@@ -68,28 +68,28 @@ fn check_revoked(
     authority: &mut impl SourceAuthority,
     signer: &kiln_adapter_basalt::SourceSigner,
     base_req: &impl Fn(
-        kiln_core::projection::authority::SourceViewOperation,
-        kiln_core::projection::authority::PathScope,
+        kiln_review_core::projection::authority::SourceViewOperation,
+        kiln_review_core::projection::authority::PathScope,
         u8,
-    ) -> kiln_core::projection::authority::SourceAuthorityRequest,
-    current: &kiln_core::projection::authority::SourceCurrentness,
+    ) -> kiln_review_core::projection::authority::SourceAuthorityRequest,
+    current: &kiln_review_core::projection::authority::SourceCurrentness,
 ) -> bool {
     let revoked_req = base_req(
-        kiln_core::projection::authority::SourceViewOperation::PrepareWorkspace,
-        kiln_core::projection::authority::PathScope::from_path("projects/allowed/src", true)
-            .unwrap_or_else(kiln_core::projection::authority::PathScope::root),
+        kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace,
+        kiln_review_core::projection::authority::PathScope::from_path("projects/allowed/src", true)
+            .unwrap_or_else(kiln_review_core::projection::authority::PathScope::root),
         9,
     );
     signer.sign(&revoked_req).ok().is_some_and(|cred| {
         matches!(
             authority.admit(
                 &revoked_req,
-                &kiln_core::implementation::authority::AuthorityProfile::VerifiedUcan(cred),
+                &kiln_impl_core::authority::AuthorityProfile::VerifiedUcan(cred),
                 current,
                 kiln_adapter_basalt::test_support::VERIFY_AT_S,
             ),
             Err(denial)
-                if denial.reason == kiln_core::projection::authority::SourceDenialReason::Revoked
+                if denial.reason == kiln_review_core::projection::authority::SourceDenialReason::Revoked
         )
     })
 }
@@ -98,17 +98,17 @@ fn check_ungranted(
     authority: &mut impl SourceAuthority,
     signer: &kiln_adapter_basalt::SourceSigner,
     base_req: &impl Fn(
-        kiln_core::projection::authority::SourceViewOperation,
-        kiln_core::projection::authority::PathScope,
+        kiln_review_core::projection::authority::SourceViewOperation,
+        kiln_review_core::projection::authority::PathScope,
         u8,
-    ) -> kiln_core::projection::authority::SourceAuthorityRequest,
-    current: &kiln_core::projection::authority::SourceCurrentness,
+    ) -> kiln_review_core::projection::authority::SourceAuthorityRequest,
+    current: &kiln_review_core::projection::authority::SourceCurrentness,
 ) -> bool {
     let ungranted_path =
-        kiln_core::projection::authority::PathScope::from_path("projects/secret/src/lib.rs", false)
-            .unwrap_or_else(kiln_core::projection::authority::PathScope::root);
+        kiln_review_core::projection::authority::PathScope::from_path("projects/secret/src/lib.rs", false)
+            .unwrap_or_else(kiln_review_core::projection::authority::PathScope::root);
     let ungranted_req = base_req(
-        kiln_core::projection::authority::SourceViewOperation::ModifySource,
+        kiln_review_core::projection::authority::SourceViewOperation::ModifySource,
         ungranted_path,
         7,
     );
@@ -116,7 +116,7 @@ fn check_ungranted(
         authority
             .admit(
                 &ungranted_req,
-                &kiln_core::implementation::authority::AuthorityProfile::VerifiedUcan(cred),
+                &kiln_impl_core::authority::AuthorityProfile::VerifiedUcan(cred),
                 current,
                 kiln_adapter_basalt::test_support::VERIFY_AT_S,
             )
@@ -127,8 +127,8 @@ fn check_ungranted(
 struct FenceCheckCtx<'a, F> {
     signer: &'a kiln_adapter_basalt::SourceSigner,
     base_req: &'a F,
-    attempt_fence: &'a kiln_core::projection::authority::AttemptFence,
-    current: &'a kiln_core::projection::authority::SourceCurrentness,
+    attempt_fence: &'a kiln_review_core::projection::authority::AttemptFence,
+    current: &'a kiln_review_core::projection::authority::SourceCurrentness,
     replay_calls: u32,
 }
 
@@ -138,19 +138,19 @@ fn run_stale_fence_check<F>(
 ) -> bool
 where
     F: Fn(
-        kiln_core::projection::authority::SourceViewOperation,
-        kiln_core::projection::authority::PathScope,
+        kiln_review_core::projection::authority::SourceViewOperation,
+        kiln_review_core::projection::authority::PathScope,
         u8,
-    ) -> kiln_core::projection::authority::SourceAuthorityRequest,
+    ) -> kiln_review_core::projection::authority::SourceAuthorityRequest,
 {
     let valid_scope_req = (ctx.base_req)(
-        kiln_core::projection::authority::SourceViewOperation::PrepareWorkspace,
-        kiln_core::projection::authority::PathScope::from_path("projects/allowed/src", true)
-            .unwrap_or_else(kiln_core::projection::authority::PathScope::root),
+        kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace,
+        kiln_review_core::projection::authority::PathScope::from_path("projects/allowed/src", true)
+            .unwrap_or_else(kiln_review_core::projection::authority::PathScope::root),
         8,
     );
     let mut zero_fence_req = valid_scope_req.clone();
-    zero_fence_req.attempt = Some(kiln_core::projection::authority::AttemptFence {
+    zero_fence_req.attempt = Some(kiln_review_core::projection::authority::AttemptFence {
         attempt: ctx.attempt_fence.attempt.clone(),
         fence: 0,
     });
@@ -158,17 +158,17 @@ where
         matches!(
             authority.admit(
                 &zero_fence_req,
-                &kiln_core::implementation::authority::AuthorityProfile::VerifiedUcan(cred),
+                &kiln_impl_core::authority::AuthorityProfile::VerifiedUcan(cred),
                 ctx.current,
                 kiln_adapter_basalt::test_support::VERIFY_AT_S,
             ),
             Err(denial)
                 if denial.reason
-                    == kiln_core::projection::authority::SourceDenialReason::RequestInvalid
+                    == kiln_review_core::projection::authority::SourceDenialReason::RequestInvalid
         )
     });
     let mut wrong_fence_req = valid_scope_req;
-    wrong_fence_req.attempt = Some(kiln_core::projection::authority::AttemptFence {
+    wrong_fence_req.attempt = Some(kiln_review_core::projection::authority::AttemptFence {
         attempt: ctx.attempt_fence.attempt.clone(),
         fence: ctx.attempt_fence.fence.saturating_add(1),
     });
@@ -176,13 +176,13 @@ where
         matches!(
             authority.admit(
                 &wrong_fence_req,
-                &kiln_core::implementation::authority::AuthorityProfile::VerifiedUcan(cred),
+                &kiln_impl_core::authority::AuthorityProfile::VerifiedUcan(cred),
                 ctx.current,
                 kiln_adapter_basalt::test_support::VERIFY_AT_S,
             ),
             Err(denial)
                 if denial.reason
-                    == kiln_core::projection::authority::SourceDenialReason::CredentialDenied
+                    == kiln_review_core::projection::authority::SourceDenialReason::CredentialDenied
         )
     });
     is_zero_fence_ok && is_wrong_fence_ok && ctx.replay_calls == 0

@@ -32,8 +32,8 @@ fn check_exclusions(
             .entries
             .iter()
             .filter_map(|entry| match &entry.origin {
-                kiln_core::projection::EntryOrigin::Native { path, .. } => Some(path.as_str()),
-                kiln_core::projection::EntryOrigin::Generated { .. } => None,
+                kiln_review_core::projection::EntryOrigin::Native { path, .. } => Some(path.as_str()),
+                kiln_review_core::projection::EntryOrigin::Generated { .. } => None,
             })
             .collect();
         let definition = corpus
@@ -89,7 +89,7 @@ fn check_shared(
             names.contains(binding.name.as_str())
                 && matches!(
                     binding.status,
-                    kiln_core::projection::DependencyStatus::Present { .. }
+                    kiln_review_core::projection::DependencyStatus::Present { .. }
                 )
         })
     });
@@ -106,19 +106,19 @@ fn check_shared(
 
 fn common_entries(
     views: &[super::types::View],
-) -> std::collections::BTreeMap<String, kiln_core::types::ContentId> {
-    let mut common: Option<std::collections::BTreeMap<String, kiln_core::types::ContentId>> = None;
+) -> std::collections::BTreeMap<String, kiln_types::ContentId> {
+    let mut common: Option<std::collections::BTreeMap<String, kiln_types::ContentId>> = None;
     for view in views {
-        let entries: std::collections::BTreeMap<String, kiln_core::types::ContentId> = view
+        let entries: std::collections::BTreeMap<String, kiln_types::ContentId> = view
             .complete
             .manifest()
             .entries
             .iter()
             .filter_map(|entry| match &entry.origin {
-                kiln_core::projection::EntryOrigin::Native {
+                kiln_review_core::projection::EntryOrigin::Native {
                     origin_identity, ..
                 } => Some((entry.destination.clone(), origin_identity.clone())),
-                kiln_core::projection::EntryOrigin::Generated { .. } => None,
+                kiln_review_core::projection::EntryOrigin::Generated { .. } => None,
             })
             .collect();
         common = Some(match common {

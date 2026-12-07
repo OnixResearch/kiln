@@ -33,7 +33,7 @@ pub(super) fn inventory(
 fn inventory_entry(
     policy: &super::super::model::SourcePolicy,
     repo: &super::super::model::RestrictedSourceRepo<'_>,
-    view: &kiln_core::projection::disclosure::AudienceView,
+    view: &kiln_review_core::projection::disclosure::AudienceView,
 ) -> serde_json::Value {
     let exact = repo.facts.exact_revision.native_id.as_str();
     let (is_available, head_value, reason) = if policy.kind == "pijul" {
@@ -108,12 +108,12 @@ fn repo_contains_revision(
     revision: &str,
     access: &mut super::super::model::RestrictedSourceAccess<'_>,
 ) -> bool {
-    let ceiling = kiln_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
-    let read_history = kiln_core::projection::authority::SourceViewOperation::ReadHistory;
+    let ceiling = kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
+    let read_history = kiln_review_core::projection::authority::SourceViewOperation::ReadHistory;
     if !ceiling.operations().contains(&read_history) {
         return false;
     }
-    let root = kiln_core::projection::authority::PathScope::root();
+    let root = kiln_review_core::projection::authority::PathScope::root();
     let Some(scope) = super::check::authorize_source_op(
         repo,
         read_history,
@@ -144,12 +144,12 @@ pub(super) fn log(
     values: &std::collections::BTreeMap<String, String>,
     access: &mut super::super::model::RestrictedSourceAccess<'_>,
 ) -> Result<crate::engine::ApiResponse, crate::engine::ApiResponse> {
-    let ceiling = kiln_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
-    let read_history = kiln_core::projection::authority::SourceViewOperation::ReadHistory;
+    let ceiling = kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
+    let read_history = kiln_review_core::projection::authority::SourceViewOperation::ReadHistory;
     if !ceiling.operations().contains(&read_history) {
         return Err(super::super::util::public_unavailable());
     }
-    let root = kiln_core::projection::authority::PathScope::root();
+    let root = kiln_review_core::projection::authority::PathScope::root();
     let Some(scope) =
         super::check::authorize_source_op(repo, read_history, root.clone(), b"log", access)
     else {
@@ -196,16 +196,16 @@ pub(super) fn diff(
         return Err(super::super::util::public_unavailable());
     }
     let ceiling =
-        kiln_core::projection::disclosure::ViewCeiling::from_definition(call.repo.definition);
-    let read_history = kiln_core::projection::authority::SourceViewOperation::ReadHistory;
+        kiln_review_core::projection::disclosure::ViewCeiling::from_definition(call.repo.definition);
+    let read_history = kiln_review_core::projection::authority::SourceViewOperation::ReadHistory;
     if !ceiling.operations().contains(&read_history)
-        || !kiln_core::projection::disclosure::permits_unfiltered_history(call.repo.definition)
+        || !kiln_review_core::projection::disclosure::permits_unfiltered_history(call.repo.definition)
     {
         return Err(super::super::util::public_unavailable());
     }
     let revision = call.values.get("revision").map_or("", String::as_str);
     let pinned_rev = super::check::pin_revision(call.policy, call.repo, revision)?;
-    let root = kiln_core::projection::authority::PathScope::root();
+    let root = kiln_review_core::projection::authority::PathScope::root();
     let Some(scope) = super::check::authorize_source_op(
         call.repo,
         read_history,

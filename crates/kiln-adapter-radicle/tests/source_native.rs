@@ -11,7 +11,7 @@ use git2::{Oid, Repository};
 use kiln_adapter_radicle::source::{
     RadicleSourceProfile, RadicleSourceResult, RadicleSourceSelection, RadicleSourceShell,
 };
-use kiln_core::types::ExternalRef;
+use kiln_types::ExternalRef;
 use kiln_provider_api::{PortFailure, SourceRepositoryPort};
 use kiln_radicle_source_contract::{
     CONTRACT_SCHEMA_VERSION, FeatureLevel, SnapshotLimits, SourceRequest,

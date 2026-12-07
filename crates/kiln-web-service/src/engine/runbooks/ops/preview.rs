@@ -27,7 +27,7 @@ struct ResolvedTarget<'a> {
     target_rule: &'a crate::runbooks::RunbookTarget,
     project: crate::profile::ProjectProfile,
     resolved_reference: String,
-    source: kiln_core::source::SourceResolution,
+    source: kiln_ci_core::source::SourceResolution,
 }
 
 impl crate::engine::Engine {

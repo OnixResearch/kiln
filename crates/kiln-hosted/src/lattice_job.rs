@@ -213,7 +213,7 @@ impl CancelWatch {
                 && Instant::now() < deadline
             {
                 if client.execution_binding(&run_id).is_ok_and(|bound| {
-                    bound.cancel_requested || bound.outcome == kiln_core::domain::Outcome::Cancelled
+                    bound.cancel_requested || bound.outcome == kiln_ci_core::domain::Outcome::Cancelled
                 }) {
                     let _ = std::io::Write::write_all(
                         &mut std::io::stderr().lock(),

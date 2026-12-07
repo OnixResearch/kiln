@@ -133,11 +133,11 @@ fn verify_modes(views: &[super::types::View], log: &mut OutcomeLog) -> super::ty
 fn verify_origins(views: &[super::types::View], log: &mut OutcomeLog) -> super::types::Result {
     let mut origins: std::collections::BTreeMap<
         String,
-        std::collections::BTreeMap<kiln_core::types::ContentId, Vec<u8>>,
+        std::collections::BTreeMap<kiln_types::ContentId, Vec<u8>>,
     > = std::collections::BTreeMap::new();
     for view in views {
         for entry in &view.complete.manifest().entries {
-            if let kiln_core::projection::EntryOrigin::Native {
+            if let kiln_review_core::projection::EntryOrigin::Native {
                 object,
                 origin_identity,
                 ..
@@ -151,7 +151,7 @@ fn verify_origins(views: &[super::types::View], log: &mut OutcomeLog) -> super::
             }
         }
     }
-    let shared_bytes: Vec<&std::collections::BTreeMap<kiln_core::types::ContentId, Vec<u8>>> =
+    let shared_bytes: Vec<&std::collections::BTreeMap<kiln_types::ContentId, Vec<u8>>> =
         origins
             .values()
             .filter(|by_origin| by_origin.len() > 1)

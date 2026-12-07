@@ -9,26 +9,26 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::implementation::campaign::{
+use kiln_impl_core::campaign::{
     CampaignDecision, CampaignOperation, CampaignState, CompletionGoal, DecisionKind,
     DecisionRequestState, EffectState, EnumerationState, MemberBinding, MemberSelector,
     MemberStage, selector_key,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AcceptanceObligation, AttemptLedger, AttemptPhase, BlockReason, Eligibility, FailureClass,
     ImplementationAttempt, ImplementationWork, PublicationPhase, SourceRef, TerminalPolicy,
     WorkLedger, WorkSourceKind,
 };
-use kiln_core::projection::authority::{
+use kiln_review_core::projection::authority::{
     EffectiveSourceScope, MAX_SOURCE_GRANTS, OriginScope, PathScope, SnapshotRule, SourceAuthority,
     SourceAuthorityRequest, SourceCurrentness, SourceViewOperation, check_request,
 };
-use kiln_core::projection::disclosure::{
+use kiln_review_core::projection::disclosure::{
     CairnItem, CairnItemKind, CairnObservation, CairnStatus, HandleKey, MAX_CAIRN_TEXT_BYTES,
     RestrictedContext, ScopedEnumeration, ScopedSelection, ViewCeiling, restrict, restrict_context,
 };
-use kiln_core::projection::{AdmittedDefinition, AdmittedRepository, ProjectionFacts, resolve};
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_review_core::projection::{AdmittedDefinition, AdmittedRepository, ProjectionFacts, resolve};
+use kiln_types::{ContentId, ExternalRef};
 use kiln_implementer::campaign::AdmissionState;
 use kiln_implementer::native_publication::NativeCairnLifecycleReceipt;
 use kiln_implementer::observation::CanonicalSnapshot;
@@ -40,7 +40,7 @@ use crate::source_auth::RequestProfile;
 
 pub fn decision_scope(
     state: &CampaignState,
-    request: &kiln_core::implementation::campaign::HumanDecisionRequest,
+    request: &kiln_impl_core::campaign::HumanDecisionRequest,
 ) -> &'static str {
     if state.decision_in_current_scope(request) {
         "current"
@@ -563,11 +563,11 @@ pub struct Detail {
 pub struct ActiveAssignment<'a> {
     pub attempt: String,
     pub fence: u64,
-    pub worker: Option<&'a kiln_core::inventory::FactRef>,
+    pub worker: Option<&'a kiln_ci_core::inventory::FactRef>,
     pub dispatch_profile: Option<&'a str>,
     pub harness: Option<&'a str>,
     pub requested_model: Option<&'a str>,
-    pub model_services: &'a [kiln_core::inventory::FactRef],
+    pub model_services: &'a [kiln_ci_core::inventory::FactRef],
     pub model_services_truncated: bool,
 }
 

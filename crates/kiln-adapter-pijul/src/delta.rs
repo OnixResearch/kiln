@@ -11,8 +11,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use kiln_core::source::{PijulEntryKind, PijulSnapshotEntry, PijulSnapshotLimits};
-use kiln_core::types::{Diagnostic, ExternalRef};
+use kiln_ci_core::source::{PijulEntryKind, PijulSnapshotEntry, PijulSnapshotLimits};
+use kiln_types::{Diagnostic, ExternalRef};
 use kiln_provider_api::workspace_branch::{
     BranchDeltaManifest, GitViewProjection, PijulComposeObservation, PijulComposeRequest,
     PijulDeltaPort, PijulRecordedChange, SplitViewPolicy,

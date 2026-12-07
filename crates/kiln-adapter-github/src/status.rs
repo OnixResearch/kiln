@@ -10,7 +10,7 @@ use bounded_exec::{
     TerminationScope, run,
 };
 
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;

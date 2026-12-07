@@ -84,7 +84,7 @@ impl Executor {
     pub(super) fn execute(
         &self,
         case: &super::types::Case,
-        build_plan: &kiln_core::projection::build_inputs::BuildInputPlan,
+        build_plan: &kiln_review_core::projection::build_inputs::BuildInputPlan,
         overlay: &std::path::Path,
     ) -> super::types::Result<super::types::Execution> {
         let [program, arguments @ ..] = build_plan.command() else {

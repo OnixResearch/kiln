@@ -15,7 +15,7 @@ struct ControlPayload {
 
 fn execute_dispatch(
     plan: &crate::engine::DispatchPlan,
-) -> Result<kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation>, String> {
+) -> Result<kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation>, String> {
     let mut port = plan
         .port
         .lock()
@@ -86,7 +86,7 @@ impl crate::engine::Engine {
         &mut self,
         plan: &crate::engine::DispatchPlan,
         result: Result<
-            kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation>,
+            kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation>,
             String,
         >,
     ) -> Result<(), String> {
@@ -157,7 +157,7 @@ impl crate::engine::Engine {
         if !run.waiting() {
             return crate::engine::api::error(409, "queue_control_stale");
         }
-        run.complete(kiln_core::domain::Outcome::Cancelled, None)?;
+        run.complete(kiln_ci_core::domain::Outcome::Cancelled, None)?;
         run.error_code = req.reason.clone();
         run.superseded_by = req.superseded_by.clone();
         run.superseded_revision = req.superseded_revision.clone();

@@ -142,27 +142,27 @@ fn control_plane_proxy_routes_allow_valid_and_reject_malformed() {
 #[test]
 // r[verify kiln.fleet.rpc_registry.proxy_parity]
 fn upstream_path_delegates_to_rpc_registry_with_exact_parity() -> Result<(), String> {
-    assert_eq!(kiln_core::fleet::routes::FleetRpcId::COUNT, 120);
-    assert_eq!(kiln_core::fleet::routes::FLEET_RPC_SPECS.len(), 120);
+    assert_eq!(kiln_fleet_core::routes::FleetRpcId::COUNT, 120);
+    assert_eq!(kiln_fleet_core::routes::FLEET_RPC_SPECS.len(), 120);
     assert_eq!(
-        kiln_core::fleet::rpc_registry::FLEET_RPC_REGISTRY.len(),
+        kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY.len(),
         120
     );
-    for spec in kiln_core::fleet::rpc_registry::FLEET_RPC_REGISTRY {
+    for spec in kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY {
         verify_registry_spec_parity(spec)?;
     }
     Ok(())
 }
 
 fn verify_registry_spec_parity(
-    spec: &kiln_core::fleet::rpc_registry::FleetRpcSpec,
+    spec: &kiln_fleet_core::rpc_registry::FleetRpcSpec,
 ) -> Result<(), String> {
-    let route = kiln_core::fleet::routes::FleetRpcId::from_spec_id(spec.id)
+    let route = kiln_fleet_core::routes::FleetRpcId::from_spec_id(spec.id)
         .ok_or_else(|| format!("missing FleetRpcId for {}", spec.id))?;
     let id_sample = match route.id_param_kind() {
-        kiln_core::fleet::routes::IdParamKind::FinalizerOrTokenId => "att-1",
-        kiln_core::fleet::routes::IdParamKind::HexIdentity
-        | kiln_core::fleet::routes::IdParamKind::None => super::ID,
+        kiln_fleet_core::routes::IdParamKind::FinalizerOrTokenId => "att-1",
+        kiln_fleet_core::routes::IdParamKind::HexIdentity
+        | kiln_fleet_core::routes::IdParamKind::None => super::ID,
     };
     let concrete_v1 = spec
         .path
@@ -174,7 +174,7 @@ fn verify_registry_spec_parity(
         .ok_or("registry path must start with /v1/")?;
     let api_target = format!("/api/fleet/{suffix}");
     match spec.web_proxy {
-        kiln_core::fleet::rpc_registry::WebProxyPolicy::Denied => {
+        kiln_fleet_core::rpc_registry::WebProxyPolicy::Denied => {
             assert_eq!(
                 super::super::upstream_path(spec.method.as_str(), &api_target),
                 None,
@@ -182,7 +182,7 @@ fn verify_registry_spec_parity(
                 spec.id
             );
         }
-        kiln_core::fleet::rpc_registry::WebProxyPolicy::ExactPath => {
+        kiln_fleet_core::rpc_registry::WebProxyPolicy::ExactPath => {
             assert_eq!(
                 super::super::upstream_path(spec.method.as_str(), &api_target).as_deref(),
                 Some(concrete_v1.as_str()),
@@ -190,7 +190,7 @@ fn verify_registry_spec_parity(
                 spec.id
             );
         }
-        kiln_core::fleet::rpc_registry::WebProxyPolicy::Parameterized => {
+        kiln_fleet_core::rpc_registry::WebProxyPolicy::Parameterized => {
             assert_eq!(
                 super::super::upstream_path(spec.method.as_str(), &api_target).as_deref(),
                 Some(concrete_v1.as_str()),

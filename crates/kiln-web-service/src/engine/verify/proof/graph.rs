@@ -15,7 +15,7 @@ fn validate_frozen_profile(
 
 fn build_workflow_items(
     profile: &kiln_implementer::verification::VerificationProfile,
-    bounds: kiln_core::workflow::WorkflowBounds,
+    bounds: kiln_ci_core::workflow::WorkflowBounds,
 ) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), String> {
     let node_count = profile.checks.len() + usize::from(profile.cairn.is_some());
     let edge_count = profile
@@ -95,7 +95,7 @@ impl crate::engine::Engine {
     pub fn implementation_verification_operation(
         profile: &kiln_implementer::verification::VerificationProfile,
         check: &str,
-    ) -> Result<kiln_core::types::ContentId, String> {
+    ) -> Result<kiln_types::ContentId, String> {
         crate::engine::identity(&(
             "kiln.independent-verification.operation.v1",
             profile.identity()?,
@@ -137,10 +137,10 @@ impl crate::engine::Engine {
         profile: &kiln_implementer::verification::VerificationProfile,
         project: &crate::profile::ProjectProfile,
     ) -> Result<(), String> {
-        let mut checks: Vec<kiln_core::change_review::CiCheck> = profile
+        let mut checks: Vec<kiln_review_core::change_review::CiCheck> = profile
             .checks
             .iter()
-            .map(|check| kiln_core::change_review::CiCheck {
+            .map(|check| kiln_review_core::change_review::CiCheck {
                 name: check.id.clone(),
                 kind: check.kind.clone(),
                 outcome: "unknown".into(),
@@ -148,7 +148,7 @@ impl crate::engine::Engine {
             })
             .collect();
         if profile.cairn.is_some() {
-            checks.push(kiln_core::change_review::CiCheck {
+            checks.push(kiln_review_core::change_review::CiCheck {
                 name: super::NATIVE_CHECK.into(),
                 kind: "cairn-agent-completion-v2".into(),
                 outcome: "unknown".into(),
@@ -164,8 +164,8 @@ impl crate::engine::Engine {
 
 pub(super) fn validate_reviewed_nodes(
     profile: &kiln_implementer::verification::VerificationProfile,
-    checks: &[kiln_core::change_review::CiCheck],
-    plan: &kiln_core::workflow::WorkflowEffectPlan,
+    checks: &[kiln_review_core::change_review::CiCheck],
+    plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
 ) -> Result<(), String> {
     if checks.len() != plan.nodes.len() {
         return Err("reviewed CI workflow does not cover exact verification check set".into());
@@ -193,8 +193,8 @@ pub(super) fn validate_reviewed_nodes(
 
 fn validate_reviewed_edges(
     profile: &kiln_implementer::verification::VerificationProfile,
-    checks: &[kiln_core::change_review::CiCheck],
-    plan: &kiln_core::workflow::WorkflowEffectPlan,
+    checks: &[kiln_review_core::change_review::CiCheck],
+    plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
 ) -> Result<(), String> {
     let mut expected: std::collections::BTreeSet<(String, String)> = profile
         .checks

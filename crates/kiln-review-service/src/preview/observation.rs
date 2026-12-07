@@ -5,7 +5,7 @@
 //! descriptor; the browser supplies only bounded phases and a bounded result.
 //! Records never change CI, review, merge or completion state.
 // r[impl kiln.preview.comparison]
-use kiln_core::preview::{PreviewBinding, PreviewDescriptor};
+use kiln_ci_core::preview::{PreviewBinding, PreviewDescriptor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -707,7 +707,7 @@ mod tests {
 
         let mut different = later.clone();
         different.arguments = vec!["--bench".into()];
-        different.engine.identity = kiln_core::types::ContentId::from_blake3_hex("c".repeat(64))
+        different.engine.identity = kiln_types::ContentId::from_blake3_hex("c".repeat(64))
             .unwrap_or_else(|error| unreachable!("{error:?}"));
         different.executable = format!("{}/bin/other", different.root_path);
         let unlike = compose(&report(complete()), &"f".repeat(64), &different, 2_000)

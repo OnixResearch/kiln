@@ -2,7 +2,7 @@
 //! copies or roots a store path. Hash and Ed25519 checks fail closed.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, VerifyingKey};
-use kiln_core::preview::{PreviewDescriptor, RuntimeMember};
+use kiln_ci_core::preview::{PreviewDescriptor, RuntimeMember};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::io::Write;
@@ -237,7 +237,7 @@ impl NativeNix {
         root: &str,
         scratch: &Path,
     ) -> Result<Vec<RuntimeMember>, String> {
-        if !kiln_core::preview::store_path(root) {
+        if !kiln_ci_core::preview::store_path(root) {
             return Err("preview_root_path".into());
         }
         let directory =
@@ -282,7 +282,7 @@ impl NativeNix {
         } else {
             return Err("preview_native_metadata".into());
         };
-        if infos.len() > kiln_core::preview::MAX_PREVIEW_MEMBERS {
+        if infos.len() > kiln_ci_core::preview::MAX_PREVIEW_MEMBERS {
             return Err("preview_exhausted".into());
         }
         let mut members = Vec::with_capacity(infos.len());

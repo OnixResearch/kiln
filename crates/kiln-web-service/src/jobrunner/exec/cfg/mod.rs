@@ -14,7 +14,7 @@ pub(crate) struct PreparedSource {
     // Owning the temporary directory removes the isolated checkout after the job.
     pub(super) _root: tempfile::TempDir,
     pub(crate) checkout: std::path::PathBuf,
-    pub(crate) resolution: kiln_core::source::SourceResolution,
+    pub(crate) resolution: kiln_ci_core::source::SourceResolution,
 }
 
 pub(crate) fn component(value: &str) -> bool {
@@ -61,9 +61,9 @@ pub(crate) fn prepare(
 pub(crate) fn materialize_exact(
     backing: &std::path::Path,
     revision: &str,
-    limits: &kiln_core::source::GitSnapshotLimits,
+    limits: &kiln_ci_core::source::GitSnapshotLimits,
     destination: &std::path::Path,
-) -> Result<kiln_core::source::SourceResolution, String> {
+) -> Result<kiln_ci_core::source::SourceResolution, String> {
     kiln_cairn_service::source_materialize::materialize_exact(
         backing,
         revision,

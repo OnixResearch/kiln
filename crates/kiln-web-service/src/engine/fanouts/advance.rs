@@ -1,20 +1,20 @@
 struct PassState {
     now_ms: u64,
-    active_write_scopes: Vec<kiln_core::fleet::FleetScope>,
+    active_write_scopes: Vec<kiln_fleet_core::FleetScope>,
     busy_projects: std::collections::BTreeSet<String>,
 }
 
 struct SkipContext<'a> {
     fanout_id: &'a str,
     idx: usize,
-    claim_policy: kiln_core::implementation::FanoutClaimPolicy,
+    claim_policy: kiln_impl_core::FanoutClaimPolicy,
     now_ms: u64,
 }
 
 enum ChildSlotDecision {
     Stop,
     Skip,
-    Admit(Box<kiln_core::implementation::FanoutChild>),
+    Admit(Box<kiln_impl_core::FanoutChild>),
 }
 
 impl crate::engine::Engine {
@@ -32,7 +32,7 @@ impl crate::engine::Engine {
             .fanouts
             .values()
             .filter(|item| {
-                item.admission == kiln_core::implementation::FanoutAdmissionState::Open
+                item.admission == kiln_impl_core::FanoutAdmissionState::Open
                     && item.pending_count() > 0
             })
             .map(|item| (item.ordinal, item.id.clone()))
@@ -62,7 +62,7 @@ impl crate::engine::Engine {
         if !snapshot.budget.can_admit() {
             return Ok(mark_budget_exhausted(self, fanout_id, advance.now_ms));
         }
-        if snapshot.mode == kiln_core::implementation::FanoutMode::Mutating
+        if snapshot.mode == kiln_impl_core::FanoutMode::Mutating
             && matches!(self.fleet_claims, super::FleetClaimsSnapshot::Unavailable)
         {
             return Ok(false);
@@ -93,9 +93,9 @@ impl crate::engine::Engine {
 
     fn evaluate_child_slot(
         &mut self,
-        snapshot: &kiln_core::implementation::FanOutRun,
+        snapshot: &kiln_impl_core::FanOutRun,
         idx: usize,
-        live_claims: &[kiln_core::fleet::FleetClaim],
+        live_claims: &[kiln_fleet_core::FleetClaim],
         advance: &PassState,
     ) -> Result<(ChildSlotDecision, bool), String> {
         let Some(fanout) = self.state.fanouts.get(&snapshot.id) else {
@@ -109,14 +109,14 @@ impl crate::engine::Engine {
         let Some(child) = fanout.children.get(idx).cloned() else {
             return Ok((ChildSlotDecision::Stop, false));
         };
-        if child.status != kiln_core::implementation::FanoutChildStatus::Pending {
+        if child.status != kiln_impl_core::FanoutChildStatus::Pending {
             return Ok((ChildSlotDecision::Skip, false));
         }
-        if snapshot.mode == kiln_core::implementation::FanoutMode::Mutating
+        if snapshot.mode == kiln_impl_core::FanoutMode::Mutating
             && let Some(scope) = &child.write_scope
         {
             if let Some(conflict) =
-                kiln_core::implementation::find_claim_overlap(scope, live_claims, advance.now_ms)
+                kiln_impl_core::find_claim_overlap(scope, live_claims, advance.now_ms)
             {
                 let is_skipped = maybe_skip_conflicted_child(
                     self,
@@ -133,7 +133,7 @@ impl crate::engine::Engine {
             let has_active_overlap = advance
                 .active_write_scopes
                 .iter()
-                .any(|active| kiln_core::fleet::overlaps(active, scope));
+                .any(|active| kiln_fleet_core::overlaps(active, scope));
             if has_active_overlap {
                 return Ok((ChildSlotDecision::Skip, false));
             }
@@ -149,9 +149,9 @@ impl crate::engine::Engine {
 
     fn admit_child_slot(
         &mut self,
-        snapshot: &kiln_core::implementation::FanOutRun,
+        snapshot: &kiln_impl_core::FanOutRun,
         idx: usize,
-        child: kiln_core::implementation::FanoutChild,
+        child: kiln_impl_core::FanoutChild,
         advance: &mut PassState,
     ) -> Result<bool, String> {
         let Some(project) = self
@@ -189,7 +189,7 @@ impl crate::engine::Engine {
         Ok(true)
     }
 
-    fn active_mutating_write_scopes(&self) -> Vec<kiln_core::fleet::FleetScope> {
+    fn active_mutating_write_scopes(&self) -> Vec<kiln_fleet_core::FleetScope> {
         self.state
             .runs
             .values()
@@ -211,7 +211,7 @@ fn collect_busy_projects(
 
 fn live_claims_snapshot(
     snapshot: &super::FleetClaimsSnapshot,
-) -> Vec<kiln_core::fleet::FleetClaim> {
+) -> Vec<kiln_fleet_core::FleetClaim> {
     match snapshot {
         super::FleetClaimsSnapshot::Available(claims) => claims.clone(),
         super::FleetClaimsSnapshot::Unconfigured | super::FleetClaimsSnapshot::Unavailable => {
@@ -246,9 +246,9 @@ fn maybe_exhaust_after_pass(
 fn maybe_skip_conflicted_child(
     engine: &mut crate::engine::Engine,
     ctx: &SkipContext<'_>,
-    conflict: &kiln_core::fleet::ClaimConflict,
+    conflict: &kiln_fleet_core::ClaimConflict,
 ) -> Result<bool, String> {
-    if ctx.claim_policy != kiln_core::implementation::FanoutClaimPolicy::Skip {
+    if ctx.claim_policy != kiln_impl_core::FanoutClaimPolicy::Skip {
         return Ok(false);
     }
     let Some(fanout) = engine.state.fanouts.get_mut(ctx.fanout_id) else {

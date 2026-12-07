@@ -24,8 +24,8 @@ fn changed_origins(
         .iter()
         .filter(|entry| changed.contains(entry.destination.as_str()))
         .filter_map(|entry| match &entry.origin {
-            kiln_core::projection::EntryOrigin::Native { path, .. } => Some(path.clone()),
-            kiln_core::projection::EntryOrigin::Generated { .. } => None,
+            kiln_review_core::projection::EntryOrigin::Native { path, .. } => Some(path.clone()),
+            kiln_review_core::projection::EntryOrigin::Generated { .. } => None,
         })
         .collect())
 }
@@ -36,7 +36,7 @@ fn changed_origins(
 pub(super) fn apply_shared(
     corpus: &super::types::Corpus,
     views: &std::collections::BTreeMap<String, super::types::View>,
-    graph: &kiln_core::monorepo::GraphFacts,
+    graph: &kiln_ci_core::monorepo::GraphFacts,
 ) -> super::types::Result<super::types::EditRecord> {
     let edit = &corpus.shared_edit;
     let view = views
@@ -48,18 +48,18 @@ pub(super) fn apply_shared(
         .projects
         .iter()
         .map(|project| {
-            Ok(kiln_core::monorepo::ProjectInput {
+            Ok(kiln_ci_core::monorepo::ProjectInput {
                 project_id: project.id.clone(),
                 scope: Some(
-                    kiln_core::monorepo::admit_scope(&project.id, &project.scope)
+                    kiln_ci_core::monorepo::admit_scope(&project.id, &project.scope)
                         .map_err(|error| error.to_string())?,
                 ),
             })
         })
         .collect::<super::types::Result<Vec<_>>>()?;
-    let decisions = kiln_core::monorepo::affected(
+    let decisions = kiln_ci_core::monorepo::affected(
         &inputs,
-        &kiln_core::monorepo::ChangedFiles::exact(origins.iter().cloned()),
+        &kiln_ci_core::monorepo::ChangedFiles::exact(origins.iter().cloned()),
         std::slice::from_ref(graph),
     );
     let projects = corpus
@@ -69,12 +69,12 @@ pub(super) fn apply_shared(
             project: project.id.clone(),
             affected: decisions
                 .decision(&project.id)
-                .is_some_and(kiln_core::monorepo::ProjectDecision::is_affected),
+                .is_some_and(kiln_ci_core::monorepo::ProjectDecision::is_affected),
             in_view: manifest.entries.iter().any(|entry| match &entry.origin {
-                kiln_core::projection::EntryOrigin::Native { path, .. } => {
+                kiln_review_core::projection::EntryOrigin::Native { path, .. } => {
                     under(&project.scope.root, path)
                 }
-                kiln_core::projection::EntryOrigin::Generated { .. } => false,
+                kiln_review_core::projection::EntryOrigin::Generated { .. } => false,
             }),
         })
         .collect();

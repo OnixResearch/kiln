@@ -13,8 +13,8 @@ pub use def::{
 };
 
 pub(crate) fn selected_plan(
-    plan: kiln_core::workflow::WorkflowEffectPlan,
+    plan: kiln_ci_core::workflow::WorkflowEffectPlan,
     selected: &[String],
-) -> Result<kiln_core::workflow::WorkflowEffectPlan, String> {
+) -> Result<kiln_ci_core::workflow::WorkflowEffectPlan, String> {
     def::graph::selected_plan(plan, selected)
 }

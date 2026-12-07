@@ -13,11 +13,11 @@
 //! this crate does not depend on it. `docs/fair-admission.md` records the
 //! field mapping.
 
-use kiln_core::fair_admission::{
+use kiln_ci_core::fair_admission::{
     AdmissionLedger, AdmissionReason, ClaimRef, MAX_DIMENSIONS, MAX_LINEAGE_DEPTH,
     ReservationState, ServingExplanation,
 };
-use kiln_core::types::{ContentId, DEFAULT_MAX_ALIAS_BYTES};
+use kiln_types::{ContentId, DEFAULT_MAX_ALIAS_BYTES};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -366,7 +366,7 @@ pub fn derive(
         });
     }
     for (dimension, amount) in &held {
-        let within = |amounts: &kiln_core::fair_admission::Amounts| {
+        let within = |amounts: &kiln_ci_core::fair_admission::Amounts| {
             amounts
                 .iter()
                 .find(|(name, _)| name.as_str() == dimension)

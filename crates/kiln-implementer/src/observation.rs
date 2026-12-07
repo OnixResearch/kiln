@@ -1,10 +1,10 @@
 //! Read-only canonical implementation-work lookup for operator projections.
 use std::collections::BTreeMap;
 
-use kiln_core::implementation::campaign::CampaignState;
-use kiln_core::implementation::{AttemptLedger, WorkLedger};
-use kiln_core::inventory::WorkNeedsAttachment;
-use kiln_core::types::ContentId;
+use kiln_impl_core::campaign::CampaignState;
+use kiln_impl_core::{AttemptLedger, WorkLedger};
+use kiln_ci_core::inventory::WorkNeedsAttachment;
+use kiln_types::ContentId;
 use kiln_provider_api::inventory::{InventoryReadFailure, InventoryWorkPort};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -324,7 +324,7 @@ impl InventoryWorkPort for ImplementationObservation {
         let Some(policy_bytes) = record(&transaction, "fair-admission-v1")? else {
             return Ok(None);
         };
-        let admission: kiln_core::fair_admission::AdmissionLedger =
+        let admission: kiln_ci_core::fair_admission::AdmissionLedger =
             serde_json::from_slice(&policy_bytes)
                 .map_err(|_| InventoryReadFailure::MalformedObservation)?;
         let Some(policy) = admission.policy else {
@@ -368,15 +368,15 @@ impl InventoryWorkPort for ImplementationObservation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::implementation::campaign::{
+    use kiln_impl_core::campaign::{
         CAMPAIGN_SCHEMA, CampaignContract, CompletionGoal, MemberBinding, MemberSelector,
         WorkflowProfile,
     };
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         AcceptanceObligation, Enrollment, IMPLEMENTATION_WORK_SCHEMA, ImplementationWork,
         SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind,
     };
-    use kiln_core::types::ExternalRef;
+    use kiln_types::ExternalRef;
     use std::collections::BTreeSet;
 
     const REPOSITORY: &str = "onix/kiln";

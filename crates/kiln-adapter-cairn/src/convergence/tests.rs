@@ -1,5 +1,5 @@
 use super::*;
-use kiln_core::convergence::{EvidenceState, select_unsatisfied};
+use kiln_ci_core::convergence::{EvidenceState, select_unsatisfied};
 use serde_json::{Value, json};
 
 fn fixture() -> Vec<u8> {

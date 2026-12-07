@@ -14,8 +14,8 @@ pub(crate) fn default_false() -> bool {
     false
 }
 
-pub fn empty_state() -> kiln_core::domain::State {
-    kiln_core::domain::State {
+pub fn empty_state() -> kiln_ci_core::domain::State {
+    kiln_ci_core::domain::State {
         revision: 0,
         runs: std::collections::BTreeMap::new(),
         attempts: std::collections::BTreeMap::new(),
@@ -24,11 +24,11 @@ pub fn empty_state() -> kiln_core::domain::State {
     }
 }
 
-pub(crate) fn default_limits() -> kiln_core::types::Limits {
-    kiln_core::types::Limits {
-        max_collection_items: kiln_core::types::DEFAULT_MAX_COLLECTION_ITEMS,
-        max_transition_items: kiln_core::types::DEFAULT_MAX_TRANSITION_ITEMS,
-        max_diagnostic_bytes: kiln_core::types::DEFAULT_MAX_DIAGNOSTIC_BYTES,
+pub(crate) fn default_limits() -> kiln_types::Limits {
+    kiln_types::Limits {
+        max_collection_items: kiln_types::DEFAULT_MAX_COLLECTION_ITEMS,
+        max_transition_items: kiln_types::DEFAULT_MAX_TRANSITION_ITEMS,
+        max_diagnostic_bytes: kiln_types::DEFAULT_MAX_DIAGNOSTIC_BYTES,
     }
 }
 
@@ -83,7 +83,7 @@ pub struct DurableState {
         default = "empty_map",
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
-    pub fanouts: std::collections::BTreeMap<String, kiln_core::implementation::FanOutRun>,
+    pub fanouts: std::collections::BTreeMap<String, kiln_impl_core::FanOutRun>,
     #[serde(
         default = "empty_map",
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
@@ -120,7 +120,7 @@ pub enum RequestKind {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestRecord {
-    pub fingerprint: kiln_core::types::ContentId,
+    pub fingerprint: kiln_types::ContentId,
     pub resource: String,
     pub kind: RequestKind,
     pub response: Option<serde_json::Value>,
@@ -158,9 +158,9 @@ pub struct ReportRecord {
     pub id: String,
     pub name: String,
     pub node_id: String,
-    pub attempt_id: kiln_core::types::AttemptId,
+    pub attempt_id: kiln_types::AttemptId,
     pub source_revision: String,
-    pub execution: kiln_core::types::ExternalRef,
+    pub execution: kiln_types::ExternalRef,
     pub kind: crate::reports::ReportKind,
     pub artifact: Option<ArtifactView>,
     pub report: Option<crate::reports::Report>,
@@ -174,7 +174,7 @@ pub struct ArtifactView {
     pub id: String,
     pub name: String,
     pub node_id: String,
-    pub attempt_id: kiln_core::types::AttemptId,
+    pub attempt_id: kiln_types::AttemptId,
     pub bytes: usize,
     pub blake3: String,
     pub download_path: String,
@@ -184,8 +184,8 @@ pub struct ArtifactView {
 #[serde(deny_unknown_fields)]
 pub struct LogChunk {
     pub id: String,
-    pub attempt_id: kiln_core::types::AttemptId,
-    pub execution: kiln_core::types::ExternalRef,
+    pub attempt_id: kiln_types::AttemptId,
+    pub execution: kiln_types::ExternalRef,
     pub source_revision: String,
     pub node_id: String,
     pub stream: String,
@@ -196,7 +196,7 @@ pub struct LogChunk {
 }
 
 impl LogChunk {
-    pub fn identity(&self, run_id: &str) -> Result<kiln_core::types::ContentId, String> {
+    pub fn identity(&self, run_id: &str) -> Result<kiln_types::ContentId, String> {
         crate::engine::identity(&(
             "kiln.web-worker-log.v1",
             run_id,

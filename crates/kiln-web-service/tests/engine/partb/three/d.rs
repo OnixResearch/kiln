@@ -91,7 +91,7 @@ fn open_untrusted_pr_engine(
         .first_mut()
         .ok_or_else(|| "trigger missing".to_owned())?
         .repository
-        .untrusted_pull_requests = kiln_core::untrusted::UntrustedPullRequests::Approve;
+        .untrusted_pull_requests = kiln_ci_core::untrusted::UntrustedPullRequests::Approve;
     let mut engine = crate::support::env::open(profile.clone(), backend.clone())?;
     crate::support::client::enroll(&mut engine)?;
     engine

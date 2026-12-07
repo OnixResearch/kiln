@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_hosted::execution::{Backend, Config};
 use kiln_hosted::microvm::retained::{self, Operation, SelectedAspenAuthority};
 use kiln_hosted::microvm::transfer::{CheckpointStore, DurableObject};

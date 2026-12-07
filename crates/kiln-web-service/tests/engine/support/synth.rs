@@ -9,45 +9,45 @@ pub fn ext_ref(
     provider: &str,
     kind: &str,
     id: &str,
-) -> kiln_provider_api::PortResult<kiln_core::types::ExternalRef> {
-    kiln_core::types::ExternalRef::new(provider, kind, id)
+) -> kiln_provider_api::PortResult<kiln_types::ExternalRef> {
+    kiln_types::ExternalRef::new(provider, kind, id)
         .map_err(|error| infra_err("fixture_ref", format!("{error:?}")))
 }
 
-fn workflow_state(state: &crate::support::stub::Backend) -> kiln_core::workflow::WorkflowState {
+fn workflow_state(state: &crate::support::stub::Backend) -> kiln_ci_core::workflow::WorkflowState {
     if state.cancelled {
-        kiln_core::workflow::WorkflowState::Cancelled
+        kiln_ci_core::workflow::WorkflowState::Cancelled
     } else if state.is_terminal && !state.failed_nodes.is_empty() {
-        kiln_core::workflow::WorkflowState::Failed
+        kiln_ci_core::workflow::WorkflowState::Failed
     } else if state.is_terminal {
-        kiln_core::workflow::WorkflowState::Completed
+        kiln_ci_core::workflow::WorkflowState::Completed
     } else {
-        kiln_core::workflow::WorkflowState::Running
+        kiln_ci_core::workflow::WorkflowState::Running
     }
 }
 
-fn workflow_outcome(state: &crate::support::stub::Backend) -> kiln_core::domain::Outcome {
+fn workflow_outcome(state: &crate::support::stub::Backend) -> kiln_ci_core::domain::Outcome {
     if state.cancelled {
-        kiln_core::domain::Outcome::Cancelled
+        kiln_ci_core::domain::Outcome::Cancelled
     } else if state.is_terminal && !state.failed_nodes.is_empty() {
-        kiln_core::domain::Outcome::DomainFailure
+        kiln_ci_core::domain::Outcome::DomainFailure
     } else if state.is_terminal {
-        kiln_core::domain::Outcome::Success
+        kiln_ci_core::domain::Outcome::Success
     } else {
-        kiln_core::domain::Outcome::Pending
+        kiln_ci_core::domain::Outcome::Pending
     }
 }
 
 fn node_observation(
-    node: &kiln_core::workflow::WorkflowNode,
+    node: &kiln_ci_core::workflow::WorkflowNode,
     state: &crate::support::stub::Backend,
     is_terminal: bool,
-    base_node_state: kiln_core::workflow::WorkflowNodeState,
-) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowNodeObservation> {
+    base_node_state: kiln_ci_core::workflow::WorkflowNodeState,
+) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowNodeObservation> {
     let node_state = if state.is_terminal && state.failed_nodes.contains(node.id.as_str()) {
-        kiln_core::workflow::WorkflowNodeState::Failed
+        kiln_ci_core::workflow::WorkflowNodeState::Failed
     } else if state.is_terminal && state.skipped_nodes.contains(node.id.as_str()) {
-        kiln_core::workflow::WorkflowNodeState::Skipped
+        kiln_ci_core::workflow::WorkflowNodeState::Skipped
     } else {
         base_node_state
     };
@@ -56,7 +56,7 @@ fn node_observation(
     } else {
         None
     };
-    Ok(kiln_core::workflow::WorkflowNodeObservation {
+    Ok(kiln_ci_core::workflow::WorkflowNodeObservation {
         node_id: node.id.clone(),
         state: node_state,
         terminal: is_terminal,
@@ -69,16 +69,16 @@ fn node_observation(
 }
 
 pub fn observation(
-    plan: &kiln_core::workflow::WorkflowEffectPlan,
+    plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
     state: &crate::support::stub::Backend,
-) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
     let is_terminal = state.is_terminal || state.cancelled;
     let base_node_state = if state.cancelled {
-        kiln_core::workflow::WorkflowNodeState::Cancelled
+        kiln_ci_core::workflow::WorkflowNodeState::Cancelled
     } else if state.is_terminal {
-        kiln_core::workflow::WorkflowNodeState::Completed
+        kiln_ci_core::workflow::WorkflowNodeState::Completed
     } else {
-        kiln_core::workflow::WorkflowNodeState::Running
+        kiln_ci_core::workflow::WorkflowNodeState::Running
     };
     let mut nodes = Vec::with_capacity(plan.nodes.len());
     for node in &plan.nodes {
@@ -89,7 +89,7 @@ pub fn observation(
     } else {
         None
     };
-    Ok(kiln_core::workflow::WorkflowObservation {
+    Ok(kiln_ci_core::workflow::WorkflowObservation {
         effect_id: plan.effect_id.clone(),
         attempt_id: plan.attempt_id.clone(),
         candidate_id: plan.candidate_id.clone(),

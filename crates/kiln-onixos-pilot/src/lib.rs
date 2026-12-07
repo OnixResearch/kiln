@@ -8,9 +8,9 @@ pub mod service_bundle;
 mod storage;
 
 use kiln_adapter_aspen::AspenRuntimeProfile;
-use kiln_core::build::{BuildEffectPlan, BuildEvaluationObservation};
-use kiln_core::discovery::{DiscoveryEffectPlan, DiscoveryObservation};
-use kiln_core::{Alias, AttemptId, ContentId, RunId};
+use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationObservation};
+use kiln_ci_core::discovery::{DiscoveryEffectPlan, DiscoveryObservation};
+use kiln_types::{Alias, AttemptId, ContentId, RunId};
 use kiln_provider_api::TriggerRequest;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -110,11 +110,11 @@ impl PilotProfile {
         {
             return Err("invalid pilot profile schema or bounds".into());
         }
-        kiln_core::discovery::validate_discovery_plan(&self.discovery_plan)
+        kiln_ci_core::discovery::validate_discovery_plan(&self.discovery_plan)
             .map_err(|error| format!("discovery plan: {error:?}"))?;
-        kiln_core::build::validate_build_effect_plan(
+        kiln_ci_core::build::validate_build_effect_plan(
             &self.build_plan,
-            kiln_core::types::DEFAULT_MAX_COLLECTION_ITEMS,
+            kiln_types::DEFAULT_MAX_COLLECTION_ITEMS,
         )
         .map_err(|error| format!("build plan: {error:?}"))?;
         if self.discovery_plan.source_identity != self.source_identity

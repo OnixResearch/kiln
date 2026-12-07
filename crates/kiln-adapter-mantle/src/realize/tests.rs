@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use kiln_core::types::{Alias, AttemptId, CandidateId, EffectId, PipelineRevisionId};
+use kiln_types::{Alias, AttemptId, CandidateId, EffectId, PipelineRevisionId};
 
 use super::*;
 

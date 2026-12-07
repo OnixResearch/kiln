@@ -21,7 +21,9 @@ name = "ci_source_fixture"
 required-features = ["source-native-fixtures"]
 
 [dependencies]
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-review-core.workspace = true
+kiln-types.workspace = true
 kiln-forge-shell.workspace = true
 kiln-provider-api.workspace = true
 kiln-codec.workspace = true

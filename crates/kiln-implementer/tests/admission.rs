@@ -1,7 +1,7 @@
-use kiln_core::fair_admission::*;
-use kiln_core::implementation::*;
-use kiln_core::operations::{FairnessStrategy, TenantUsage, UsageValue};
-use kiln_core::types::{Alias, ContentId, ExternalRef, ProviderProfileId};
+use kiln_ci_core::fair_admission::*;
+use kiln_impl_core::*;
+use kiln_ci_core::operations::{FairnessStrategy, TenantUsage, UsageValue};
+use kiln_types::{Alias, ContentId, ExternalRef, ProviderProfileId};
 use kiln_implementer::{
     Implementer,
     admission::{
@@ -200,15 +200,15 @@ fn local_operator_claim_retains_bounded_redacted_decision() {
     assert!(decision.allowed);
     assert_eq!(
         decision.operation,
-        kiln_core::implementation::authority::ProtectedOperation::ClaimAcquire
+        kiln_impl_core::authority::ProtectedOperation::ClaimAcquire
     );
     assert_eq!(
         decision.provenance,
-        kiln_core::implementation::authority::AuthorityProvenance::LocalOperator
+        kiln_impl_core::authority::AuthorityProvenance::LocalOperator
     );
     assert_eq!(
         decision.reason,
-        kiln_core::implementation::authority::AuthorityDenialReason::Allowed
+        kiln_impl_core::authority::AuthorityDenialReason::Allowed
     );
     assert_eq!(decision.principal, "test-operator");
     assert!(decision.session.is_some());

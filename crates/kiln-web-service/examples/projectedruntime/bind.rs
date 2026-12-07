@@ -3,9 +3,9 @@ pub(super) struct ExecInput<'a> {
     pub(super) programs: &'a super::types::Programs,
     pub(super) database: &'a std::path::Path,
     pub(super) enrollment: &'a std::path::Path,
-    pub(super) attempt: &'a kiln_core::implementation::ImplementationAttempt,
-    pub(super) work: &'a kiln_core::implementation::ImplementationWork,
-    pub(super) routed: &'a kiln_core::projection::materialization::ProjectedWorkspaceRoute,
+    pub(super) attempt: &'a kiln_impl_core::ImplementationAttempt,
+    pub(super) work: &'a kiln_impl_core::ImplementationWork,
+    pub(super) routed: &'a kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
     pub(super) prompt: &'a str,
     pub(super) endpoint_port: u16,
 }
@@ -51,7 +51,7 @@ fn build_envelope(input: &ExecInput<'_>, zero: &str) -> super::types::Result<ser
         "repository": input.work.repository,
         "base": input.work.base.as_ref().ok_or("base")?.native_id.as_str(),
         "readiness_snapshot": source.version.as_str(),
-        "task_spec_digest": kiln_core::implementation::acceptance_digest(input.work).map_err(|e| e.message)?.as_str(),
+        "task_spec_digest": kiln_impl_core::acceptance_digest(input.work).map_err(|e| e.message)?.as_str(),
         "verification_profile": input.work.verification_profile.as_str(),
         "attempt_id": input.attempt.identity.as_str(),
         "fence": input.attempt.fence,
@@ -124,30 +124,30 @@ fn build_seed(input: &ExecInput<'_>) -> super::types::Result<serde_json::Value> 
 }
 
 fn build_plan_template(
-    attempt: &kiln_core::implementation::ImplementationAttempt,
-    work: &kiln_core::implementation::ImplementationWork,
-    routed: &kiln_core::projection::materialization::ProjectedWorkspaceRoute,
-) -> super::types::Result<kiln_core::implementation::ImplementationDispatchPlan> {
-    Ok(kiln_core::implementation::ImplementationDispatchPlan {
-        schema: kiln_core::implementation::DISPATCH_PLAN_SCHEMA.into(),
+    attempt: &kiln_impl_core::ImplementationAttempt,
+    work: &kiln_impl_core::ImplementationWork,
+    routed: &kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
+) -> super::types::Result<kiln_impl_core::ImplementationDispatchPlan> {
+    Ok(kiln_impl_core::ImplementationDispatchPlan {
+        schema: kiln_impl_core::DISPATCH_PLAN_SCHEMA.into(),
         work_identity: attempt.work_identity.clone(),
         work_revision: attempt.work_revision,
         attempt_identity: attempt.identity.clone(),
         fence: attempt.fence,
         repository: work.repository.clone(),
         base: work.base.clone(),
-        workspace: kiln_core::implementation::DispatchWorkspace {
+        workspace: kiln_impl_core::DispatchWorkspace {
             identity: routed.pin.overlay.clone(),
-            isolation: kiln_core::implementation::WorkspaceIsolation::IsolatedSnapshot,
+            isolation: kiln_impl_core::WorkspaceIsolation::IsolatedSnapshot,
             network: false,
             credentials: false,
             projection: Some(routed.pin.clone()),
         },
-        provider_profile: kiln_core::types::ProviderProfileId::new("scripted-local-omp")
+        provider_profile: kiln_types::ProviderProfileId::new("scripted-local-omp")
             .map_err(|e| e.message)?,
         permitted_paths: work.permitted_paths.clone(),
         permitted_effects: work.permitted_effects.clone(),
-        controls: kiln_core::implementation::DispatchControls {
+        controls: kiln_impl_core::DispatchControls {
             cancel: true,
             pause: false,
             resume: false,

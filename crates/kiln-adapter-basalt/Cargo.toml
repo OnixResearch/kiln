@@ -13,7 +13,9 @@ publish = false
 test-support = []
 
 [dependencies]
-kiln-core = { workspace = true }
+kiln-impl-core = { workspace = true }
+kiln-review-core = { workspace = true }
+kiln-types = { workspace = true }
 basalt = { workspace = true }
 blake3 = { workspace = true }
 getrandom = { workspace = true }

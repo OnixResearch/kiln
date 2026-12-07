@@ -2,19 +2,19 @@
 //! failed preparation never strands committed owner reservations.
 
 use super::{LaunchRequest, WorkerTransportProfile, prepare_launch_files};
-use kiln_core::fair_admission::{
+use kiln_ci_core::fair_admission::{
     AdmissionPhase, AdmissionPolicy, AdmissionReason, Amounts, BudgetAccount, ChargeKind, ClaimRef,
     EligibilityInput, OwnerReply, OwnerReservation, QueueItem, ReservationState, ServingBounds,
     UsageObservation,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AcceptanceObligation, DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, Enrollment,
     IMPLEMENTATION_WORK_SCHEMA, ImplementationAttempt, ImplementationDispatchPlan,
     ImplementationWork, SourceRef, TerminalPolicy, TransportStart, WorkBudget, WorkSourceKind,
     WorkspaceIsolation,
 };
-use kiln_core::operations::{FairnessStrategy, TenantUsage, UsageValue};
-use kiln_core::types::{Alias, ContentId, ExternalRef, ProviderProfileId};
+use kiln_ci_core::operations::{FairnessStrategy, TenantUsage, UsageValue};
+use kiln_types::{Alias, ContentId, ExternalRef, ProviderProfileId};
 use kiln_implementer::Implementer;
 use kiln_implementer::admission::{AdmissionCommand, AdmissionResult};
 use std::collections::{BTreeMap, BTreeSet};

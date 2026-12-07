@@ -16,7 +16,7 @@ use bounded_exec::{
     CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, OutcomePolicy, RunRequest,
     TerminationScope, run,
 };
-use kiln_core::monorepo::{ChangedFallback, ChangedFiles};
+use kiln_ci_core::monorepo::{ChangedFallback, ChangedFiles};
 use kiln_provider_api::PortResult;
 
 use crate::error::{domain, infrastructure, retryable};

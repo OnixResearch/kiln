@@ -3,12 +3,12 @@
 use kiln_provider_api::BuildPort;
 
 struct CleanSource {
-    source: kiln_core::source::SourceResolution,
-    candidate_id: kiln_core::types::CandidateId,
+    source: kiln_ci_core::source::SourceResolution,
+    candidate_id: kiln_types::CandidateId,
     project_id: String,
     config: crate::profile::CanonicalNixBuildProfile,
-    source_context: Option<kiln_core::workflow::WorkflowSourceContext>,
-    bounds: kiln_core::workflow::WorkflowBounds,
+    source_context: Option<kiln_ci_core::workflow::WorkflowSourceContext>,
+    bounds: kiln_ci_core::workflow::WorkflowBounds,
 }
 
 impl crate::engine::Engine {
@@ -54,9 +54,9 @@ impl crate::engine::Engine {
             source_context: Some(source_context),
             bounds: clean.bounds,
         })?;
-        kiln_core::workflow::validate_workflow_plan(&derived.workflow_plan)
+        kiln_ci_core::workflow::validate_workflow_plan(&derived.workflow_plan)
             .map_err(|error| error.message)?;
-        kiln_core::build::validate_build_effect_plan(
+        kiln_ci_core::build::validate_build_effect_plan(
             &derived.build_plan,
             clean.config.profile.limits.max_required_products,
         )
@@ -85,7 +85,7 @@ fn load_clean_source(
         .get(source_run_id)
         .ok_or("canonical_nix_build_source_missing")?;
     if source_run.phase != "terminal"
-        || source_run.outcome() != kiln_core::domain::Outcome::Success
+        || source_run.outcome() != kiln_ci_core::domain::Outcome::Success
         || !source_run.selected_nodes.is_empty()
         || source_run.dirty_snapshot.is_some()
         || source_run.untrusted.is_some()
@@ -171,7 +171,7 @@ fn handle_existing_build(
 fn reserve_build_run(
     service: &mut crate::engine::Engine,
     derived: &super::spec::DerivedBuild,
-    meta: (&str, kiln_core::source::SourceResolution, &str),
+    meta: (&str, kiln_ci_core::source::SourceResolution, &str),
     keys: (&str, &str),
 ) -> Result<(), String> {
     if service.state.runs.len() >= service.profile.bounds.max_runs {
@@ -184,8 +184,8 @@ fn reserve_build_run(
         .ok_or("canonical ordinal overflow")?;
     let now = crate::engine::host_time_ms()?;
     let mut record = super::eval::build_reserved_record(derived, ordinal, now, meta, keys);
-    record.apply(kiln_core::domain::Command::StartRun {
-        run_id: kiln_core::types::RunId::new(derived.run_id.clone())
+    record.apply(kiln_ci_core::domain::Command::StartRun {
+        run_id: kiln_types::RunId::new(derived.run_id.clone())
             .map_err(|error| error.message)?,
         attempt_id: derived.workflow_plan.attempt_id.clone(),
         provider_profile: derived.workflow_plan.provider_profile.clone(),
@@ -212,7 +212,7 @@ fn run_adapter_and_admit(
         }
     };
     if let Err(diagnostic) =
-        kiln_core::build::admit_build_evaluation(&derived.build_plan, &build_observation)
+        kiln_ci_core::build::admit_build_evaluation(&derived.build_plan, &build_observation)
     {
         let code = diagnostic.code.to_string();
         mark_build_unknown(service, &derived.run_id, &code)?;
@@ -223,7 +223,7 @@ fn run_adapter_and_admit(
         &derived.profile_identity,
         &build_observation,
     )?;
-    kiln_core::workflow::admit_workflow_observation(&derived.workflow_plan, &observation)
+    kiln_ci_core::workflow::admit_workflow_observation(&derived.workflow_plan, &observation)
         .map_err(|error| error.message)?;
     {
         let record = service

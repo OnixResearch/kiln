@@ -6,13 +6,13 @@ use std::path::PathBuf;
 
 use git2::{ObjectType, Oid, Repository, Tree};
 use kiln_codec::identity_from_bytes;
-use kiln_core::source::{
+use kiln_ci_core::source::{
     GitEntryKind, GitObjectFormat, GitResolutionFacts, GitSnapshotEntry, GitSnapshotLimits,
     SourceCapability, SourceNativeFacts, SourceProviderProfile, SourceResolution,
     admit_git_resolution, admit_source_capability, build_git_snapshot_manifest,
     validate_resolution,
 };
-use kiln_core::types::{Alias, Diagnostic, ExternalRef, ProviderProfileId};
+use kiln_types::{Alias, Diagnostic, ExternalRef, ProviderProfileId};
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, SourceRepositoryBackend,
     SourceRepositoryObservation, SourceRepositoryPort, SourceResolutionObservation,

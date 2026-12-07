@@ -10,18 +10,18 @@ use std::path::Path;
 use common::*;
 use kiln_adapter_basalt::RevocationView as _;
 use kiln_adapter_basalt::test_support::{self, Fixture};
-use kiln_core::fair_admission::*;
-use kiln_core::implementation::authority::ProtectedOperation as Op;
-use kiln_core::implementation::grant::{
+use kiln_ci_core::fair_admission::*;
+use kiln_impl_core::authority::ProtectedOperation as Op;
+use kiln_impl_core::grant::{
     AuthorityCeiling, CeilingTerms, ChildGrantRequest, GrantBudget, GrantLifecyclePhase,
     RootGrantRequest,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, FailureClass, ImplementationAttempt,
     ImplementationDispatchPlan, ImplementationWork, SupersessionRule, WorkspaceIsolation,
 };
-use kiln_core::operations::{FairnessStrategy, TenantUsage, UsageValue};
-use kiln_core::types::{Alias, ContentId, ExternalRef, ProviderProfileId};
+use kiln_ci_core::operations::{FairnessStrategy, TenantUsage, UsageValue};
+use kiln_types::{Alias, ContentId, ExternalRef, ProviderProfileId};
 use kiln_implementer::Implementer;
 use kiln_implementer::admission::{AdmissionCommand as Cmd, AdmissionResult as Res};
 use kiln_implementer::authority_state::{
@@ -628,7 +628,7 @@ fn parent_revocation_cascades_across_restart_and_blocks_verified_authority() {
         other => unreachable!("{other:?}"),
     };
     let root_proof =
-        test_support::token_ref(fixture.grant(kiln_core::implementation::grant::GrantRole::Coding));
+        test_support::token_ref(fixture.grant(kiln_impl_core::grant::GrantRole::Coding));
     ok(i.admission_apply(
         Cmd::RecordIssuedGrant {
             intent: root_intent.clone(),
@@ -1089,7 +1089,7 @@ fn redacted_admission_explanation_exposes_denial_and_lineage_without_secrets_or_
     );
 
     let json = ok(serde_json::to_string(&explained));
-    let raw_token = fixture.grant(kiln_core::implementation::grant::GrantRole::Coding);
+    let raw_token = fixture.grant(kiln_impl_core::grant::GrantRole::Coding);
     let dir_str = dir.path().to_string_lossy();
     for forbidden in [
         raw_token,

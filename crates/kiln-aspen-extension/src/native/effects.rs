@@ -6,7 +6,7 @@ use kiln_adapter_aspen::protocol::{
     admit_hosted_provider_completion, aspen_content_ref, decode_aspen_effect_completion,
     decode_hosted_provider_completion,
 };
-use kiln_core::types::ExternalRef;
+use kiln_types::ExternalRef;
 
 use super::protocol_string;
 

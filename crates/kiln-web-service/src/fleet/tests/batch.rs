@@ -73,24 +73,24 @@ fn work_list_and_watch_queries_validate_multi_user_filters() {
 #[test]
 fn renewal_and_slurm_routes_are_strictly_allowlisted_and_validate_params() {
     assert_eq!(
-        kiln_core::fleet::routes::FleetRpcId::ClaimsRenewSession.id_param_kind(),
-        kiln_core::fleet::routes::IdParamKind::None
+        kiln_fleet_core::routes::FleetRpcId::ClaimsRenewSession.id_param_kind(),
+        kiln_fleet_core::routes::IdParamKind::None
     );
     assert_eq!(
-        kiln_core::fleet::routes::FleetRpcId::SlurmStatus.id_param_kind(),
-        kiln_core::fleet::routes::IdParamKind::None
+        kiln_fleet_core::routes::FleetRpcId::SlurmStatus.id_param_kind(),
+        kiln_fleet_core::routes::IdParamKind::None
     );
     assert_eq!(
-        kiln_core::fleet::routes::FleetRpcId::SlurmSubmit.id_param_kind(),
-        kiln_core::fleet::routes::IdParamKind::None
+        kiln_fleet_core::routes::FleetRpcId::SlurmSubmit.id_param_kind(),
+        kiln_fleet_core::routes::IdParamKind::None
     );
     assert_eq!(
-        kiln_core::fleet::routes::FleetRpcId::SlurmJobGet.id_param_kind(),
-        kiln_core::fleet::routes::IdParamKind::FinalizerOrTokenId
+        kiln_fleet_core::routes::FleetRpcId::SlurmJobGet.id_param_kind(),
+        kiln_fleet_core::routes::IdParamKind::FinalizerOrTokenId
     );
     assert_eq!(
-        kiln_core::fleet::routes::FleetRpcId::SlurmJobCancel.id_param_kind(),
-        kiln_core::fleet::routes::IdParamKind::FinalizerOrTokenId
+        kiln_fleet_core::routes::FleetRpcId::SlurmJobCancel.id_param_kind(),
+        kiln_fleet_core::routes::IdParamKind::FinalizerOrTokenId
     );
     let id = super::ID;
     super::assert_allowed(&[
@@ -137,23 +137,23 @@ fn renewal_and_slurm_routes_are_strictly_allowlisted_and_validate_params() {
 }
 
 fn assert_slurm_id_param_bounds() {
-    let max_len = kiln_core::fleet::routes::MAX_FINALIZER_OR_TOKEN_ID_BYTES;
+    let max_len = kiln_fleet_core::routes::MAX_FINALIZER_OR_TOKEN_ID_BYTES;
     let max_valid_id = "a".repeat(max_len);
     let oversized_id = "a".repeat(max_len + 1);
     assert!(super::super::validate_rpc_path_params(
-        kiln_core::fleet::routes::FleetRpcId::SlurmJobGet,
+        kiln_fleet_core::routes::FleetRpcId::SlurmJobGet,
         &format!("/v1/slurm/jobs/{max_valid_id}")
     ));
     assert!(super::super::validate_rpc_path_params(
-        kiln_core::fleet::routes::FleetRpcId::SlurmJobCancel,
+        kiln_fleet_core::routes::FleetRpcId::SlurmJobCancel,
         &format!("/v1/slurm/jobs/{max_valid_id}/cancel")
     ));
     assert!(!super::super::validate_rpc_path_params(
-        kiln_core::fleet::routes::FleetRpcId::SlurmJobGet,
+        kiln_fleet_core::routes::FleetRpcId::SlurmJobGet,
         &format!("/v1/slurm/jobs/{oversized_id}")
     ));
     assert!(!super::super::validate_rpc_path_params(
-        kiln_core::fleet::routes::FleetRpcId::SlurmJobCancel,
+        kiln_fleet_core::routes::FleetRpcId::SlurmJobCancel,
         &format!("/v1/slurm/jobs/{oversized_id}/cancel")
     ));
     for bad in [
@@ -166,18 +166,18 @@ fn assert_slurm_id_param_bounds() {
         "bad\nid",
     ] {
         assert!(!super::super::validate_rpc_path_params(
-            kiln_core::fleet::routes::FleetRpcId::SlurmJobGet,
+            kiln_fleet_core::routes::FleetRpcId::SlurmJobGet,
             &format!("/v1/slurm/jobs/{bad}")
         ));
         assert!(!super::super::validate_rpc_path_params(
-            kiln_core::fleet::routes::FleetRpcId::SlurmJobCancel,
+            kiln_fleet_core::routes::FleetRpcId::SlurmJobCancel,
             &format!("/v1/slurm/jobs/{bad}/cancel")
         ));
     }
 }
 
 fn assert_slurm_route_rejections() {
-    let oversized = "a".repeat(kiln_core::fleet::routes::MAX_FINALIZER_OR_TOKEN_ID_BYTES + 1);
+    let oversized = "a".repeat(kiln_fleet_core::routes::MAX_FINALIZER_OR_TOKEN_ID_BYTES + 1);
     let oversized_get = format!("/api/fleet/slurm/jobs/{oversized}");
     let oversized_cancel = format!("/api/fleet/slurm/jobs/{oversized}/cancel");
     super::assert_rejected(&[

@@ -1,4 +1,4 @@
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_provider_api::{
     EventStorePort, PortFailure, RemoteLifecyclePort, RemoteTransportObservation,
     WorkflowExchangeOperation, WorkflowExchangePort, WorkflowExchangeRequest,

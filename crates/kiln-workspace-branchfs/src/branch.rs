@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cap_root_core::RootRelativePath;
-use kiln_core::types::Diagnostic;
+use kiln_types::Diagnostic;
 use kiln_provider_api::workspace_branch::{
     BranchCreateRequest, BranchDeltaManifest, BranchSummary, DeltaFileEntry, ScopeViolationRecord,
     WorkspaceMountPort,

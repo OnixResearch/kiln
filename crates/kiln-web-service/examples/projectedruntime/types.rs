@@ -73,14 +73,14 @@ pub(super) struct CorpusFile {
 #[derive(Debug, serde::Deserialize)]
 pub(super) struct Project {
     pub(super) id: String,
-    pub(super) scope: kiln_core::monorepo::ProjectScope,
+    pub(super) scope: kiln_ci_core::monorepo::ProjectScope,
 }
 
 #[derive(Debug, serde::Deserialize)]
 pub(super) struct Case {
     pub(super) id: String,
-    pub(super) definition: kiln_core::projection::ProjectionDefinition,
-    pub(super) request: kiln_core::projection::build_inputs::BuildRequest,
+    pub(super) definition: kiln_review_core::projection::ProjectionDefinition,
+    pub(super) request: kiln_review_core::projection::build_inputs::BuildRequest,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -118,9 +118,9 @@ pub(super) struct Programs {
 #[derive(Debug, serde::Serialize)]
 pub(super) struct CaseReceipt {
     pub(super) case: String,
-    pub(super) attempt: kiln_core::types::ContentId,
+    pub(super) attempt: kiln_types::ContentId,
     pub(super) fence: u64,
-    pub(super) route: kiln_core::projection::materialization::ProjectedWorkspaceRoute,
+    pub(super) route: kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
     pub(super) refused_dispatches: Vec<serde_json::Value>,
     pub(super) dispatch: serde_json::Value,
     pub(super) observations: Vec<serde_json::Value>,

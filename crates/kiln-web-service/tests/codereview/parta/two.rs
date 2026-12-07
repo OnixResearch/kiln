@@ -2,7 +2,7 @@ fn assert_invalid_ci_rejections(
     fixture: &crate::codereview::env::Fixture,
     workspace: &kiln_web_service::code_review::Workspace,
     change: &serde_json::Value,
-    success: &kiln_core::change_review::CiFact,
+    success: &kiln_review_core::change_review::CiFact,
 ) -> crate::codereview::env::TestResult {
     assert_eq!(
         crate::codereview::rpc::post(
@@ -56,7 +56,7 @@ fn assert_stale_policy_rejected(
     fixture: &crate::codereview::env::Fixture,
     change: &serde_json::Value,
     candidate: &str,
-    success: &kiln_core::change_review::CiFact,
+    success: &kiln_review_core::change_review::CiFact,
 ) -> crate::codereview::env::TestResult {
     let mut altered = fixture.profile.clone();
     altered.policy.minimum_approvals = 2;

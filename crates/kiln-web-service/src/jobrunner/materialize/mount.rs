@@ -8,8 +8,8 @@ const MAX_CREATION_PROBES: usize = 4_096;
 /// via `auth`. Returns the overlay root.
 pub fn prepare_route(
     store: &std::path::Path,
-    plan: &kiln_core::projection::materialization::MaterializationPlan,
-    route: &kiln_core::projection::materialization::ProjectedWorkspaceRoute,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
+    route: &kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
     auth: &mut crate::worker::source_auth::SourceAuthorization<'_>,
 ) -> Result<std::path::PathBuf, String> {
     route.verify().map_err(|diagnostics| {
@@ -25,8 +25,8 @@ pub fn prepare_route(
     let request_digest = *blake3::hash(route.identity.as_str().as_bytes()).as_bytes();
     authorize_route_operation(
         route,
-        kiln_core::projection::authority::SourceViewOperation::PrepareWorkspace,
-        kiln_core::projection::authority::PathScope::root(),
+        kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace,
+        kiln_review_core::projection::authority::PathScope::root(),
         request_digest,
         auth,
     )?;
@@ -47,22 +47,22 @@ pub fn prepare_route(
 }
 
 fn authorize_route_operation(
-    route: &kiln_core::projection::materialization::ProjectedWorkspaceRoute,
-    operation: kiln_core::projection::authority::SourceViewOperation,
-    scope_path: kiln_core::projection::authority::PathScope,
+    route: &kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
+    operation: kiln_review_core::projection::authority::SourceViewOperation,
+    scope_path: kiln_review_core::projection::authority::PathScope,
     request_digest: [u8; 32],
     auth: &mut crate::worker::source_auth::SourceAuthorization<'_>,
 ) -> Result<(), String> {
-    let request = kiln_core::projection::authority::SourceAuthorityRequest {
+    let request = kiln_review_core::projection::authority::SourceAuthorityRequest {
         operation,
         repository: route.pin.repository.clone(),
-        snapshot: kiln_core::projection::authority::SnapshotRule::Exact {
+        snapshot: kiln_review_core::projection::authority::SnapshotRule::Exact {
             revision: route.pin.source.clone(),
         },
         view_binding: route.pin.manifest.clone(),
-        scope: kiln_core::projection::authority::OriginScope::Components { path: scope_path },
+        scope: kiln_review_core::projection::authority::OriginScope::Components { path: scope_path },
         request_digest,
-        attempt: Some(kiln_core::projection::authority::AttemptFence {
+        attempt: Some(kiln_review_core::projection::authority::AttemptFence {
             attempt: route.pin.attempt.clone(),
             fence: route.pin.fence,
         }),
@@ -71,7 +71,7 @@ fn authorize_route_operation(
 }
 
 fn authorize_write_entries(
-    route: &kiln_core::projection::materialization::ProjectedWorkspaceRoute,
+    route: &kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
     write: &str,
     request_digest: [u8; 32],
     auth: &mut crate::worker::source_auth::SourceAuthorization<'_>,
@@ -79,13 +79,13 @@ fn authorize_write_entries(
     let prefix = format!("{write}/");
     for entry in &route.manifest.entries {
         if (entry.destination == write || entry.destination.starts_with(&prefix))
-            && let kiln_core::projection::EntryOrigin::Native { path: origin, .. } = &entry.origin
+            && let kiln_review_core::projection::EntryOrigin::Native { path: origin, .. } = &entry.origin
         {
-            let scope_path = kiln_core::projection::authority::PathScope::from_path(origin, false)
+            let scope_path = kiln_review_core::projection::authority::PathScope::from_path(origin, false)
                 .ok_or_else(|| format!("{origin}: unsafe origin path in route manifest"))?;
             authorize_route_operation(
                 route,
-                kiln_core::projection::authority::SourceViewOperation::ModifySource,
+                kiln_review_core::projection::authority::SourceViewOperation::ModifySource,
                 scope_path,
                 request_digest,
                 auth,
@@ -96,7 +96,7 @@ fn authorize_write_entries(
 }
 
 fn authorize_creation_probes(
-    route: &kiln_core::projection::materialization::ProjectedWorkspaceRoute,
+    route: &kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
     write: &str,
     request_digest: [u8; 32],
     auth: &mut crate::worker::source_auth::SourceAuthorization<'_>,
@@ -119,11 +119,11 @@ fn authorize_creation_probes(
     }
     for source_create_path in probes {
         let scope_path =
-            kiln_core::projection::authority::PathScope::from_path(&source_create_path, false)
+            kiln_review_core::projection::authority::PathScope::from_path(&source_create_path, false)
                 .ok_or_else(|| format!("{write}: unsafe creation destination in route"))?;
         authorize_route_operation(
             route,
-            kiln_core::projection::authority::SourceViewOperation::CreateSource,
+            kiln_review_core::projection::authority::SourceViewOperation::CreateSource,
             scope_path,
             request_digest,
             auth,
@@ -154,7 +154,7 @@ fn ensure_write_paths(overlay: &std::path::Path, write_paths: &[String]) -> Resu
 }
 
 pub(super) fn mapped_creation_probes(
-    route: &kiln_core::projection::materialization::ProjectedWorkspaceRoute,
+    route: &kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
     write: &str,
 ) -> Vec<String> {
     let mut probes = std::collections::BTreeSet::new();
@@ -168,7 +168,7 @@ pub(super) fn mapped_creation_probes(
     probes.into_iter().collect()
 }
 
-fn resolve_probe(entry: &kiln_core::projection::Mount, write: &str) -> Option<String> {
+fn resolve_probe(entry: &kiln_review_core::projection::Mount, write: &str) -> Option<String> {
     let rest = if entry.destination_prefix.is_empty() {
         Some(write)
     } else if write == entry.destination_prefix {

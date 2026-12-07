@@ -7,7 +7,7 @@ pub(crate) fn validate(
         || state.enrolled.len() > bounds.max_projects
         || state.requests.len() > bounds.max_requests
         || state.audit.len() > bounds.max_requests.saturating_mul(4).max(64)
-        || state.fanouts.len() > kiln_core::implementation::MAX_FANOUT_RUNS
+        || state.fanouts.len() > kiln_impl_core::MAX_FANOUT_RUNS
         || state.runbook_notifications.len() > bounds.max_requests.saturating_mul(4).max(256)
         || state.runs.values().any(|run| {
             run.events.len() > bounds.max_events_per_run

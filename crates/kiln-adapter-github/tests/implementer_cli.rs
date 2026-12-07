@@ -1,8 +1,8 @@
 use hmac::{Hmac, Mac};
 use kiln_adapter_github::implementation::ImplementationIssuePolicy;
 use kiln_adapter_github::profile::ImplementationQueueConfig;
-use kiln_core::implementation::{AcceptanceObligation, Enrollment, TerminalPolicy, WorkBudget};
-use kiln_core::types::ContentId;
+use kiln_impl_core::{AcceptanceObligation, Enrollment, TerminalPolicy, WorkBudget};
+use kiln_types::ContentId;
 use kiln_implementer::{DeliveryQueue, Implementer};
 use sha2::Sha256;
 use std::collections::BTreeSet;
@@ -26,7 +26,7 @@ fn policy() -> ImplementationIssuePolicy {
         },
         project: "kiln".to_string(),
         base: Some(
-            kiln_core::types::ExternalRef::new("git", "commit", "base")
+            kiln_types::ExternalRef::new("git", "commit", "base")
                 .unwrap_or_else(|_| unreachable!()),
         ),
         requested_outcome: "implement".to_string(),
@@ -279,26 +279,26 @@ fn drain_binary_admits_queued_issue_and_reports_status() {
         .cloned()
         .unwrap_or_else(|| unreachable!("work"));
     drop(implementer);
-    let plan = kiln_core::implementation::ImplementationDispatchPlan {
-        schema: kiln_core::implementation::DISPATCH_PLAN_SCHEMA.to_string(),
+    let plan = kiln_impl_core::ImplementationDispatchPlan {
+        schema: kiln_impl_core::DISPATCH_PLAN_SCHEMA.to_string(),
         work_identity: stored_attempt.work_identity.clone(),
         work_revision: stored_attempt.work_revision,
         attempt_identity: attempt_identity.clone(),
         fence: stored_attempt.fence,
         repository: work.repository.clone(),
         base: stored_attempt.base.clone(),
-        workspace: kiln_core::implementation::DispatchWorkspace {
+        workspace: kiln_impl_core::DispatchWorkspace {
             identity: content('d'),
-            isolation: kiln_core::implementation::WorkspaceIsolation::IsolatedSnapshot,
+            isolation: kiln_impl_core::WorkspaceIsolation::IsolatedSnapshot,
             network: false,
             credentials: false,
             projection: None,
         },
-        provider_profile: kiln_core::types::ProviderProfileId::new("lattice-implementation")
+        provider_profile: kiln_types::ProviderProfileId::new("lattice-implementation")
             .unwrap_or_else(|_| unreachable!()),
         permitted_paths: vec!["crates".to_string()],
         permitted_effects: BTreeSet::from(["write_source".to_string()]),
-        controls: kiln_core::implementation::DispatchControls {
+        controls: kiln_impl_core::DispatchControls {
             cancel: true,
             pause: false,
             resume: false,
@@ -309,7 +309,7 @@ fn drain_binary_admits_queued_issue_and_reports_status() {
         expected_output: content('e'),
         execution: None,
     };
-    let plan_digest = kiln_core::implementation::admit_dispatch_plan(&work, &stored_attempt, &plan)
+    let plan_digest = kiln_impl_core::admit_dispatch_plan(&work, &stored_attempt, &plan)
         .unwrap_or_else(|_| unreachable!());
     let plan_file = directory.path().join("dispatch-plan.json");
     write(
@@ -420,34 +420,34 @@ fn drain_binary_admits_queued_issue_and_reports_status() {
     .unwrap_or_else(|| unreachable!("stored attempt"));
     assert_eq!(
         stored.phase,
-        kiln_core::implementation::AttemptPhase::Executing
+        kiln_impl_core::AttemptPhase::Executing
     );
     assert!(stored.dispatch.is_some());
     assert!(stored.workflow.is_some());
 
-    let handoff = kiln_core::implementation::CandidateHandoff {
-        schema: kiln_core::implementation::CANDIDATE_HANDOFF_SCHEMA.to_string(),
+    let handoff = kiln_impl_core::CandidateHandoff {
+        schema: kiln_impl_core::CANDIDATE_HANDOFF_SCHEMA.to_string(),
         work_identity: stored.work_identity.clone(),
         work_revision: stored.work_revision,
         attempt_identity: stored.identity.clone(),
         fence: stored.fence,
         repository: work.repository.clone(),
         base: stored.base.clone(),
-        candidate: kiln_core::types::ExternalRef::new("git", "commit", "candidate")
+        candidate: kiln_types::ExternalRef::new("git", "commit", "candidate")
             .unwrap_or_else(|_| unreachable!()),
-        tree: kiln_core::types::ExternalRef::new("git", "tree", "tree")
+        tree: kiln_types::ExternalRef::new("git", "tree", "tree")
             .unwrap_or_else(|_| unreachable!()),
         changed_paths: vec!["crates/src/lib.rs".to_string()],
-        acceptance_digest: kiln_core::implementation::acceptance_digest(&work)
+        acceptance_digest: kiln_impl_core::acceptance_digest(&work)
             .unwrap_or_else(|_| unreachable!()),
         verification_profile: work.verification_profile.clone(),
         toolchain: content('7'),
         environment: content('8'),
-        evidence: vec![kiln_core::implementation::CandidateEvidence {
+        evidence: vec![kiln_impl_core::CandidateEvidence {
             identity: content('e'),
-            kind: kiln_core::implementation::EvidenceKind::Check,
-            outcome: kiln_core::implementation::EvidenceOutcome::Passed,
-            reference: kiln_core::types::ExternalRef::new("kiln", "run", "candidate-check")
+            kind: kiln_impl_core::EvidenceKind::Check,
+            outcome: kiln_impl_core::EvidenceOutcome::Passed,
+            reference: kiln_types::ExternalRef::new("kiln", "run", "candidate-check")
                 .unwrap_or_else(|_| unreachable!()),
         }],
     };
@@ -704,7 +704,7 @@ fn json_output(output: &std::process::Output) -> serde_json::Value {
 // r[verify kiln.implementation.plan_review.scenario.blocked] r[verify kiln.implementation.plan_review.scenario.revision]
 #[test]
 fn plan_review_commands_gate_the_claim_and_return_feedback() {
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         IMPLEMENTATION_WORK_SCHEMA, ImplementationPlan, ImplementationWork,
         PLAN_REVIEW_POLICY_SCHEMA, PLAN_SCHEMA, PlanAnnotation, PlanDecision, PlanNote, PlanRegion,
         PlanResolution, PlanReviewCommand, PlanReviewPolicy, PlanStep, PlanVerdict, SourceRef,
@@ -746,7 +746,7 @@ fn plan_review_commands_gate_the_claim_and_return_feedback() {
         priority: 1,
         aliases: vec![SourceRef {
             kind: WorkSourceKind::GitHubIssue,
-            source: kiln_core::types::ExternalRef::new("github", "issue", "octocat/hello-world#93")
+            source: kiln_types::ExternalRef::new("github", "issue", "octocat/hello-world#93")
                 .unwrap_or_else(|_| unreachable!()),
             native_id: "octocat/hello-world#93".to_string(),
             version: content('1'),
@@ -777,7 +777,7 @@ fn plan_review_commands_gate_the_claim_and_return_feedback() {
             &enrollment_file,
         ))
     };
-    let plan = |revision: u32, previous: Option<kiln_core::types::ContentId>, push: &str| {
+    let plan = |revision: u32, previous: Option<kiln_types::ContentId>, push: &str| {
         PlanReviewCommand::Propose {
             plan: ImplementationPlan {
                 schema: PLAN_SCHEMA.to_string(),
@@ -802,7 +802,7 @@ fn plan_review_commands_gate_the_claim_and_return_feedback() {
         json_output(output)
             .get("plan")
             .and_then(serde_json::Value::as_str)
-            .and_then(|plan| kiln_core::types::ContentId::from_blake3_hex(plan).ok())
+            .and_then(|plan| kiln_types::ContentId::from_blake3_hex(plan).ok())
             .unwrap_or_else(|| unreachable!())
     };
 
@@ -912,11 +912,11 @@ fn plan_review_commands_gate_the_claim_and_return_feedback() {
 // r[verify kiln.admission.host_owner.scenario.reserve] r[verify kiln.admission.operator_claim] r[verify kiln.admission.operator_claim.scenario.governed]
 #[test]
 fn host_owner_commands_admit_claim_and_reserve_the_sandbox_issue() {
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         IMPLEMENTATION_WORK_SCHEMA, ImplementationWork, SourceRef, WorkSourceKind,
     };
     const PROFILE: &str = include_str!("../../../fixtures/fair-admission/host-owner.json");
-    let profile: kiln_core::fair_admission::HostOwnerProfile =
+    let profile: kiln_impl_core::host_owner::HostOwnerProfile =
         serde_json::from_str(PROFILE).unwrap_or_else(|_| unreachable!());
     let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
     let database = directory.path().join("work.sqlite");
@@ -975,7 +975,7 @@ fn host_owner_commands_admit_claim_and_reserve_the_sandbox_issue() {
         priority: 1,
         aliases: vec![SourceRef {
             kind: WorkSourceKind::GitHubIssue,
-            source: kiln_core::types::ExternalRef::new(
+            source: kiln_types::ExternalRef::new(
                 "github",
                 "issue",
                 "onixresearch/implementer-sandbox#1",
@@ -1187,12 +1187,12 @@ fn run_selected(
 // r[verify kiln.implementation.authority.dispatch.scenario.admitted]
 #[test]
 fn cli_reserve_and_start_reach_the_dispatch_check_before_any_mutation() {
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         AttemptPhase, DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace,
         ImplementationDispatchPlan, ImplementationWork, SourceRef, WorkSourceKind,
         WorkspaceIsolation,
     };
-    use kiln_core::types::{ExternalRef, ProviderProfileId};
+    use kiln_types::{ExternalRef, ProviderProfileId};
 
     let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
     let database = directory.path().join("work.sqlite");
@@ -1206,7 +1206,7 @@ fn cli_reserve_and_start_reach_the_dispatch_check_before_any_mutation() {
         &serde_json::to_vec(&enrollment).unwrap_or_else(|_| unreachable!()),
     );
     let work = ImplementationWork {
-        schema: kiln_core::implementation::IMPLEMENTATION_WORK_SCHEMA.to_string(),
+        schema: kiln_impl_core::IMPLEMENTATION_WORK_SCHEMA.to_string(),
         revision: 1,
         actor: "operator".to_string(),
         repository: "octocat/hello-world".to_string(),
@@ -1285,7 +1285,7 @@ fn cli_reserve_and_start_reach_the_dispatch_check_before_any_mutation() {
         expected_output: content('e'),
         execution: None,
     };
-    let digest = kiln_core::implementation::admit_dispatch_plan(&work, &attempt, &plan)
+    let digest = kiln_impl_core::admit_dispatch_plan(&work, &attempt, &plan)
         .unwrap_or_else(|_| unreachable!());
     let plan_file = directory.path().join("dispatch-plan.json");
     write(
@@ -1434,46 +1434,46 @@ fn cli_reserve_and_start_reach_the_dispatch_check_before_any_mutation() {
 
 #[test]
 fn admission_explanation_reports_settled_measured_and_unknown_without_authority() {
-    use kiln_core::fair_admission::{
+    use kiln_ci_core::fair_admission::{
         ADMISSION_VERSION, AdmissionPolicy, BudgetAccount, EligibilityInput, QueueItem,
         SettlementProvenance, UsageObservation,
     };
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, IMPLEMENTATION_WORK_SCHEMA,
         ImplementationDispatchPlan, ImplementationWork, SourceRef, WorkSourceKind,
         WorkspaceIsolation,
     };
-    use kiln_core::operations::{FairnessStrategy, TenantUsage, UsageValue};
-    use kiln_core::types::{Alias, ExternalRef, ProviderProfileId};
+    use kiln_ci_core::operations::{FairnessStrategy, TenantUsage, UsageValue};
+    use kiln_types::{Alias, ExternalRef, ProviderProfileId};
     use kiln_implementer::admission::{AdmissionCommand, AdmissionOwnerPortV1, OwnerPortFailure};
 
     struct TestOwner;
     impl AdmissionOwnerPortV1 for TestOwner {
         fn reserve(
             &mut self,
-            request: &kiln_core::fair_admission::OwnerReservation,
-        ) -> Result<kiln_core::fair_admission::OwnerReply, OwnerPortFailure> {
-            Ok(kiln_core::fair_admission::OwnerReply {
+            request: &kiln_ci_core::fair_admission::OwnerReservation,
+        ) -> Result<kiln_ci_core::fair_admission::OwnerReply, OwnerPortFailure> {
+            Ok(kiln_ci_core::fair_admission::OwnerReply {
                 version: ADMISSION_VERSION,
                 operation: request.operation.clone(),
                 provider: request.provider.clone(),
                 generation: request.generation,
                 receipt: content('d'),
-                state: kiln_core::fair_admission::ReservationState::Committed,
+                state: kiln_ci_core::fair_admission::ReservationState::Committed,
                 retry_at_ms: None,
                 serving_bounds: None,
             })
         }
         fn reconcile(
             &mut self,
-            request: &kiln_core::fair_admission::OwnerReservation,
-        ) -> Result<kiln_core::fair_admission::OwnerReply, OwnerPortFailure> {
+            request: &kiln_ci_core::fair_admission::OwnerReservation,
+        ) -> Result<kiln_ci_core::fair_admission::OwnerReply, OwnerPortFailure> {
             self.reserve(request)
         }
         fn cancel(
             &mut self,
-            request: &kiln_core::fair_admission::OwnerReservation,
-        ) -> Result<kiln_core::fair_admission::OwnerReply, OwnerPortFailure> {
+            request: &kiln_ci_core::fair_admission::OwnerReservation,
+        ) -> Result<kiln_ci_core::fair_admission::OwnerReply, OwnerPortFailure> {
             self.reserve(request)
         }
     }
@@ -1516,7 +1516,7 @@ fn admission_explanation_reports_settled_measured_and_unknown_without_authority(
         priority: 1,
         aliases: vec![SourceRef {
             kind: WorkSourceKind::GitHubIssue,
-            source: kiln_core::types::ExternalRef::new("github", "issue", "octocat/hello-world#60")
+            source: kiln_types::ExternalRef::new("github", "issue", "octocat/hello-world#60")
                 .unwrap_or_else(|_| unreachable!()),
             native_id: "octocat/hello-world#60".to_string(),
             version: content('1'),
@@ -1586,12 +1586,12 @@ fn admission_explanation_reports_settled_measured_and_unknown_without_authority(
                     deadline_ms: 100_000,
                     eligible_at_ms: 100,
                     claim: None,
-                    phase: kiln_core::fair_admission::AdmissionPhase::PreClaim,
-                    reason: kiln_core::fair_admission::AdmissionReason::Waiting,
+                    phase: kiln_ci_core::fair_admission::AdmissionPhase::PreClaim,
+                    reason: kiln_ci_core::fair_admission::AdmissionReason::Waiting,
                     order: 0,
                     required_owners: std::collections::BTreeMap::from([(
                         provider.clone(),
-                        kiln_core::fair_admission::ChargeKind::Execution,
+                        kiln_ci_core::fair_admission::ChargeKind::Execution,
                     )]),
                     shared_allocations: Vec::new(),
                     budget: std::collections::BTreeMap::from([(dim.clone(), 64)]),
@@ -1630,7 +1630,7 @@ fn admission_explanation_reports_settled_measured_and_unknown_without_authority(
         .unwrap_or_else(|error| unreachable!("{error}"));
     let input = vec![EligibilityInput {
         work_version: work_id.clone(),
-        reason: kiln_core::fair_admission::AdmissionReason::Eligible,
+        reason: kiln_ci_core::fair_admission::AdmissionReason::Eligible,
         provider: provider.clone(),
         generation: 1,
         observed_at_ms: 100,
@@ -1649,24 +1649,24 @@ fn admission_explanation_reports_settled_measured_and_unknown_without_authority(
         kiln_implementer::admission::AdmissionResult::Claimed { attempt: Some(a) } => *a,
         other => unreachable!("unexpected claim result: {other:?}"),
     };
-    let reservation = kiln_core::fair_admission::OwnerReservation {
+    let reservation = kiln_ci_core::fair_admission::OwnerReservation {
         version: ADMISSION_VERSION,
         operation: content('0'),
         provider: provider.clone(),
         generation: 1,
         work_version: work_id.clone(),
-        claim: kiln_core::fair_admission::ClaimRef {
+        claim: kiln_ci_core::fair_admission::ClaimRef {
             attempt: attempt.identity.clone(),
             fence: attempt.fence,
         },
         account: root_id,
-        kind: kiln_core::fair_admission::ChargeKind::Execution,
+        kind: kiln_ci_core::fair_admission::ChargeKind::Execution,
         subject: content('f'),
         accounting_basis: content('b'),
         serving_bounds: None,
         amounts: std::collections::BTreeMap::from([(dim.clone(), 64)]),
         expires_at_ms: 60_000,
-        state: kiln_core::fair_admission::ReservationState::Tentative,
+        state: kiln_ci_core::fair_admission::ReservationState::Tentative,
         receipt: None,
     };
     let mut owner = TestOwner;

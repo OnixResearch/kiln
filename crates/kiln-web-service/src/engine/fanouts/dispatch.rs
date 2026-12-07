@@ -7,7 +7,7 @@ struct RunBuildInput<'a> {
     selectors: Vec<String>,
     limits: super::support::DispatchLimits,
     resolved_params: crate::runbooks::ResolvedParams,
-    children: Vec<kiln_core::implementation::FanoutChild>,
+    children: Vec<kiln_impl_core::FanoutChild>,
     now_ms: u64,
 }
 
@@ -51,7 +51,7 @@ impl crate::engine::Engine {
         runbook: &crate::runbooks::RunbookDefinition,
         req: crate::fanouts::FanoutDispatchRequest,
         principal: &crate::access::Principal,
-        fingerprint: kiln_core::types::ContentId,
+        fingerprint: kiln_types::ContentId,
     ) -> Result<crate::engine::ApiResponse, String> {
         let limits = match super::support::resolve_limits(runbook, &req)? {
             Ok(parsed) => parsed,
@@ -134,9 +134,9 @@ impl crate::engine::Engine {
     fn persist_and_finish_dispatch(
         &mut self,
         fanout_id: String,
-        fanout: kiln_core::implementation::FanOutRun,
+        fanout: kiln_impl_core::FanOutRun,
         request_id: &str,
-        fingerprint: kiln_core::types::ContentId,
+        fingerprint: kiln_types::ContentId,
     ) -> Result<crate::engine::ApiResponse, String> {
         self.state.fanouts.insert(fanout_id.clone(), fanout);
         self.reserve_request(
@@ -170,13 +170,13 @@ fn check_dispatch_capacity(
     if engine.state.requests.len() >= engine.profile.bounds.max_requests {
         return crate::engine::api::error(409, "request_retention").map(Some);
     }
-    if engine.state.fanouts.len() >= kiln_core::implementation::MAX_FANOUT_RUNS {
+    if engine.state.fanouts.len() >= kiln_impl_core::MAX_FANOUT_RUNS {
         return crate::engine::api::error(409, "fanout_retention").map(Some);
     }
     Ok(None)
 }
 
-type ExpandedTargets = (Vec<String>, Vec<kiln_core::implementation::FanoutChild>);
+type ExpandedTargets = (Vec<String>, Vec<kiln_impl_core::FanoutChild>);
 
 fn expand_targets(
     engine: &crate::engine::Engine,
@@ -200,8 +200,8 @@ fn expand_targets(
 
 fn apply_mutating_claims(
     fleet_claims: &super::FleetClaimsSnapshot,
-    children: &mut [kiln_core::implementation::FanoutChild],
-    claim_policy: kiln_core::implementation::FanoutClaimPolicy,
+    children: &mut [kiln_impl_core::FanoutChild],
+    claim_policy: kiln_impl_core::FanoutClaimPolicy,
     now_ms: u64,
 ) -> Result<Option<crate::engine::ApiResponse>, String> {
     let live_claims = match fleet_claims {
@@ -216,12 +216,12 @@ fn apply_mutating_claims(
             continue;
         };
         let Some(conflict) =
-            kiln_core::implementation::find_claim_overlap(scope, live_claims, now_ms)
+            kiln_impl_core::find_claim_overlap(scope, live_claims, now_ms)
         else {
             continue;
         };
         match claim_policy {
-            kiln_core::implementation::FanoutClaimPolicy::Refuse => {
+            kiln_impl_core::FanoutClaimPolicy::Refuse => {
                 return crate::engine::api::json_response(
                     409,
                     serde_json::json!({
@@ -236,28 +236,28 @@ fn apply_mutating_claims(
                 )
                 .map(Some);
             }
-            kiln_core::implementation::FanoutClaimPolicy::Skip => {
-                child.status = kiln_core::implementation::FanoutChildStatus::Skipped;
+            kiln_impl_core::FanoutClaimPolicy::Skip => {
+                child.status = kiln_impl_core::FanoutChildStatus::Skipped;
                 child.reason = Some(format!(
                     "fleet_claim_conflict:{}",
                     super::conflict_scope(&conflict)
                 ));
             }
-            kiln_core::implementation::FanoutClaimPolicy::Serialize => {}
+            kiln_impl_core::FanoutClaimPolicy::Serialize => {}
         }
     }
     Ok(None)
 }
 
-fn build_run(input: RunBuildInput<'_>) -> Result<kiln_core::implementation::FanOutRun, String> {
+fn build_run(input: RunBuildInput<'_>) -> Result<kiln_impl_core::FanOutRun, String> {
     let params_json: std::collections::BTreeMap<String, serde_json::Value> = input
         .resolved_params
         .values
         .iter()
         .map(|(key, value)| (key.clone(), serde_json::json!(value)))
         .collect();
-    let mut fanout = kiln_core::implementation::FanOutRun {
-        schema: kiln_core::implementation::FANOUT_RUN_SCHEMA.to_owned(),
+    let mut fanout = kiln_impl_core::FanOutRun {
+        schema: kiln_impl_core::FANOUT_RUN_SCHEMA.to_owned(),
         id: input.fanout_id,
         ordinal: input.ordinal,
         runbook_id: input.runbook.id.clone(),
@@ -268,8 +268,8 @@ fn build_run(input: RunBuildInput<'_>) -> Result<kiln_core::implementation::FanO
         max_concurrency: input.limits.max_concurrency,
         budget: input.limits.budget,
         claim_policy: input.limits.claim_policy,
-        admission: kiln_core::implementation::FanoutAdmissionState::Open,
-        phase: kiln_core::implementation::FanoutPhase::Active,
+        admission: kiln_impl_core::FanoutAdmissionState::Open,
+        phase: kiln_impl_core::FanoutPhase::Active,
         stop_reason: None,
         lattice_bundle_id: input.runbook.lattice.bundle_id.clone(),
         lattice_bundle_identity: input.runbook.lattice.bundle_identity.clone(),

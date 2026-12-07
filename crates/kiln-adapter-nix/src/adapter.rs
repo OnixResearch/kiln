@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use bounded_exec::ExecutionLimits;
-use kiln_core::build::{
+use kiln_ci_core::build::{
     BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome, BuildInputObservation,
     BuildLogChunk, BuildLogReadRequest, BuildRebuildObservation, BuildStoreObjectObservation,
     RebuildCheck, admit_build_evaluation,
 };
-use kiln_core::types::{ContentId, Diagnostic, EffectId};
+use kiln_types::{ContentId, Diagnostic, EffectId};
 use kiln_nix_store::derivation::{DerivationBounds, ExpectedOutput, admit};
 use kiln_nix_store::nar::{NarBounds, input_closure_identity};
 use kiln_provider_api::{BuildPort, InfrastructureFailure, PortFailure, PortResult};
@@ -254,7 +254,7 @@ impl<R: NixBuildRuntime> NixBuildAdapter<R> {
 }
 
 impl<R: NixBuildRuntime> BuildPort for NixBuildAdapter<R> {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.profile.provider
     }
 
@@ -512,7 +512,7 @@ fn attach_store_facts<R: NixBuildRuntime>(
     }
     inputs.sort_by(|left, right| left.path.cmp(&right.path));
     inputs.dedup_by(|left, right| left.path == right.path);
-    inputs.truncate(kiln_core::build::MAX_BUILD_INPUTS);
+    inputs.truncate(kiln_ci_core::build::MAX_BUILD_INPUTS);
     observation.input_closure_identity = input_closure_identity(&inputs);
     observation.input_closure_complete = admitted.input_derivations.is_empty();
     observation.inputs = inputs;

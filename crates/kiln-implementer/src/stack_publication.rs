@@ -5,13 +5,13 @@
 //! `PublicationRecord` retain exact `#[serde(deny_unknown_fields)]` backwards
 //! compatibility with earlier binaries.
 
-use kiln_core::implementation::authority::ProtectedOperation;
-use kiln_core::implementation::{
+use kiln_impl_core::authority::ProtectedOperation;
+use kiln_impl_core::{
     AttemptLedger, ImplementationWork, LayerVerification, StackIntegration, StackPlan,
     StackPublication, WorkLedger, admit_stack_integration, admit_stack_plan,
     admit_stack_publication, stack_identity,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -121,7 +121,7 @@ impl Implementer {
             .verification
             .as_ref()
             .ok_or("stack publication requires retained verification")?;
-        let stack = admit_stack_plan(kiln_core::implementation::StackPlanInput {
+        let stack = admit_stack_plan(kiln_impl_core::StackPlanInput {
             work: &facts.work,
             attempt: &facts.attempt,
             handoff,
@@ -179,7 +179,7 @@ impl Implementer {
             .verification
             .as_ref()
             .ok_or("stack publication requires retained verification")?;
-        let stack = admit_stack_plan(kiln_core::implementation::StackPlanInput {
+        let stack = admit_stack_plan(kiln_impl_core::StackPlanInput {
             work,
             attempt,
             handoff,

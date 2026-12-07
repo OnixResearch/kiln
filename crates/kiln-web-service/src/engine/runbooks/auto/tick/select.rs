@@ -9,7 +9,7 @@ pub(super) enum ReadyEffect {
     Notification {
         index: usize,
         run_id: String,
-        outcome: kiln_core::domain::Outcome,
+        outcome: kiln_ci_core::domain::Outcome,
         delivery_id: String,
     },
 }
@@ -89,8 +89,8 @@ fn find_pending_notification(
         r.project_id == registration.project_id
             && r.ordinal > setting.notification_after_ordinal
             && r.outcome().is_terminal()
-            && ((r.outcome() == kiln_core::domain::Outcome::Success && setting.on_success)
-                || (r.outcome() != kiln_core::domain::Outcome::Success && setting.on_failure))
+            && ((r.outcome() == kiln_ci_core::domain::Outcome::Success && setting.on_success)
+                || (r.outcome() != kiln_ci_core::domain::Outcome::Success && setting.on_failure))
     }) {
         let delivery_id = super::super::digest(&("notification", &registration.id, &run.id))?;
         if !state.automation.deliveries.contains_key(&delivery_id)

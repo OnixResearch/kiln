@@ -9,19 +9,19 @@ use std::rc::Rc;
 
 use common::*;
 use kiln_adapter_basalt::test_support::{CapturingSigner, Fixture, ReplayingSigner};
-use kiln_core::fair_admission::ReservationState;
-use kiln_core::implementation::SupersessionRule;
-use kiln_core::implementation::authority::{
+use kiln_ci_core::fair_admission::ReservationState;
+use kiln_impl_core::SupersessionRule;
+use kiln_impl_core::authority::{
     NO_EXPECTED_TARGET, ProtectedOperation, payload_digest_v2,
 };
-use kiln_core::types::{ExternalRef, ProviderProfileId};
+use kiln_types::{ExternalRef, ProviderProfileId};
 use kiln_implementer::Implementer;
 use kiln_implementer::admission::AdmissionCommand as Cmd;
 use kiln_implementer::authority_state::{SqliteReplayLedger, authority_state_path};
 
 fn supersede_from_second_connection(
     db: &std::path::Path,
-    w: &kiln_core::implementation::ImplementationWork,
+    w: &kiln_impl_core::ImplementationWork,
 ) {
     let mut second =
         Implementer::open(db, enrollment()).unwrap_or_else(|error| unreachable!("{error}"));
@@ -35,10 +35,10 @@ fn supersede_from_second_connection(
 
 fn request_and_confirm(
     i: &mut Implementer,
-    w: &kiln_core::implementation::ImplementationWork,
+    w: &kiln_impl_core::ImplementationWork,
 ) -> (
-    kiln_core::implementation::ImplementationAttempt,
-    kiln_core::fair_admission::OwnerReservation,
+    kiln_impl_core::ImplementationAttempt,
+    kiln_ci_core::fair_admission::OwnerReservation,
 ) {
     let attempt = claim(i, w).unwrap_or_else(|error| unreachable!("{error}"));
     let r = reservation(w, &attempt);

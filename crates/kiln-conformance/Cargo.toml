@@ -12,7 +12,9 @@ kiln-adapter-git.workspace = true
 kiln-adapter-jj.workspace = true
 kiln-adapter-radicle.workspace = true
 kiln-adapter-remote.workspace = true
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-review-core.workspace = true
+kiln-types.workspace = true
 kiln-provider-api.workspace = true
 kiln-standalone.workspace = true
 

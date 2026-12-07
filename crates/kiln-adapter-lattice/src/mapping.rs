@@ -1,7 +1,7 @@
 use kiln_codec::identity_from_bytes;
-use kiln_core::domain::Outcome;
-use kiln_core::types::{Alias, ContentId, Diagnostic};
-use kiln_core::workflow::{
+use kiln_ci_core::domain::Outcome;
+use kiln_types::{Alias, ContentId, Diagnostic};
+use kiln_ci_core::workflow::{
     WorkflowEffectClass, WorkflowEffectPlan, WorkflowLogReference, WorkflowLogStream,
     WorkflowNodeObservation, WorkflowNodeState, WorkflowObservation, WorkflowState,
     admit_workflow_observation, validate_workflow_plan,
@@ -377,8 +377,8 @@ fn label(value: &str) -> PortResult<Label> {
     })
 }
 
-fn external(kind: &str, identity: &Identity) -> PortResult<kiln_core::types::ExternalRef> {
-    kiln_core::types::ExternalRef::new("lattice", kind, identity.as_str())
+fn external(kind: &str, identity: &Identity) -> PortResult<kiln_types::ExternalRef> {
+    kiln_types::ExternalRef::new("lattice", kind, identity.as_str())
         .map_err(PortFailure::Domain)
 }
 

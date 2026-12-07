@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use kiln_core::types::Diagnostic;
+use kiln_types::Diagnostic;
 use kiln_forge_shell::{SecretReference, resolve_secret};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 

@@ -1,4 +1,4 @@
-use kiln_core::types::{
+use kiln_types::{
     ContentId, CoreResult, Diagnostic, EffectId, ExternalRef, ProviderProfileId,
 };
 use serde::{Deserialize, Serialize};

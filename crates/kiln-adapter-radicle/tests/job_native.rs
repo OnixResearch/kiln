@@ -13,7 +13,7 @@ use kiln_adapter_radicle::job::{
 use kiln_adapter_radicle::status::{
     PINNED_SECRETSPEC_VERSION, PinnedSecretSpecExecutable, ResolvedSigner, SecretSpecDeclaration,
 };
-use kiln_core::types::{ExternalRef, RunId};
+use kiln_types::{ExternalRef, RunId};
 use kiln_provider_api::{PortFailure, PortResult};
 use nonempty::NonEmpty;
 use onix_radicle_cob_git_store::GitCobStore;

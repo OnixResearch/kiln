@@ -97,7 +97,7 @@ pub struct RunbookPreviewRequest {
     #[serde(default = "super::default_none")]
     pub budget_cap: Option<u64>,
     #[serde(default = "super::default_none")]
-    pub claim_policy: Option<kiln_core::implementation::FanoutClaimPolicy>,
+    pub claim_policy: Option<kiln_impl_core::FanoutClaimPolicy>,
     #[serde(default = "super::default_none")]
     pub scope_path: Option<String>,
 }

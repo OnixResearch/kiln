@@ -17,8 +17,8 @@ use bounded_exec::{
     CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, ExecutionOutput, Input,
     OutcomePolicy, RunRequest, TerminationScope,
 };
-use kiln_core::source::valid_jujutsu_change_id;
-use kiln_core::types::{CoreResult, Diagnostic};
+use kiln_ci_core::source::valid_jujutsu_change_id;
+use kiln_types::{CoreResult, Diagnostic};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 

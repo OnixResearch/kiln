@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 
 use kiln_codec::identity_from_bytes;
-use kiln_core::source::{
+use kiln_ci_core::source::{
     PijulFacts, SourceCapability, SourceNativeFacts, SourceResolution, admit_pijul_facts,
     admit_source_capability, build_pijul_snapshot_manifest, compute_pijul_observation_identity,
     validate_resolution,
 };
-use kiln_core::types::{Diagnostic, ExternalRef, ProviderProfileId};
+use kiln_types::{Diagnostic, ExternalRef, ProviderProfileId};
 use kiln_provider_api::{PijulReadRequest, PijulRepositoryPort, PortFailure, PortResult};
 
 use crate::profile::{PINNED_FORMAT_COHORT, PijulSourceProfile, admit_profile};

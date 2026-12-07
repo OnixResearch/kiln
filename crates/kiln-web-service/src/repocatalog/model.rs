@@ -47,7 +47,7 @@ impl From<&crate::profile::ProjectProfile> for ConfiguredProject {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HostCensusSummary {
     pub machine: String,
-    pub health: kiln_core::repository_catalog::CopyHealth,
+    pub health: kiln_ci_core::repository_catalog::CopyHealth,
     pub copy_count: usize,
     pub dirty_count: usize,
     pub cairn_count: u32,
@@ -90,7 +90,7 @@ pub struct CatalogSourcesStatus {
 pub struct RepositoriesResponse {
     pub schema: &'static str,
     pub generated_at_ms: u64,
-    pub repositories: Vec<kiln_core::repository_catalog::RepositoryRecord>,
+    pub repositories: Vec<kiln_ci_core::repository_catalog::RepositoryRecord>,
     pub hosts: Vec<HostCensusSummary>,
     pub summary: CatalogSummary,
     pub sources: CatalogSourcesStatus,
@@ -104,7 +104,7 @@ pub struct RepositoriesResponse {
 pub struct MutationResponse {
     pub schema: String,
     pub action: String,
-    pub repository: kiln_core::repository_catalog::RepositoryRecord,
+    pub repository: kiln_ci_core::repository_catalog::RepositoryRecord,
     pub already_recorded: bool,
     pub request_id: String,
 }
@@ -122,7 +122,7 @@ pub(super) struct RecordedRequestEntry {
 #[serde(deny_unknown_fields)]
 pub(super) struct CatalogStore {
     pub(super) schema: String,
-    pub(super) records: Vec<kiln_core::repository_catalog::RepositoryRecord>,
+    pub(super) records: Vec<kiln_ci_core::repository_catalog::RepositoryRecord>,
     #[serde(default = "default_vec")]
     pub(super) requests: Vec<RecordedRequestEntry>,
 }
@@ -140,8 +140,8 @@ impl Default for CatalogStore {
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ImportRequest {
-    pub(super) provider: kiln_core::repository_catalog::RemoteProvider,
-    pub(super) role: kiln_core::repository_catalog::RemoteRole,
+    pub(super) provider: kiln_ci_core::repository_catalog::RemoteProvider,
+    pub(super) role: kiln_ci_core::repository_catalog::RemoteRole,
     pub(super) url: String,
     #[serde(default = "default_none")]
     pub(super) label: Option<String>,
@@ -155,8 +155,8 @@ pub(super) struct ImportRequest {
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AttachMirrorRequest {
-    pub(super) provider: kiln_core::repository_catalog::RemoteProvider,
-    pub(super) role: kiln_core::repository_catalog::RemoteRole,
+    pub(super) provider: kiln_ci_core::repository_catalog::RemoteProvider,
+    pub(super) role: kiln_ci_core::repository_catalog::RemoteRole,
     pub(super) url: String,
     #[serde(default = "default_none")]
     pub(super) default_ref: Option<String>,
@@ -177,7 +177,7 @@ pub(super) struct RefreshRequest {}
 #[derive(Clone, Debug, serde::Deserialize)]
 pub(super) struct FleetHostPayload {
     pub(super) machine: String,
-    pub(super) health: kiln_core::repository_catalog::CopyHealth,
+    pub(super) health: kiln_ci_core::repository_catalog::CopyHealth,
     #[serde(default = "default_none")]
     pub(super) error: Option<String>,
     #[serde(default = "default_zero")]
@@ -193,14 +193,14 @@ pub(super) struct FleetRepositoriesPayload {
     #[serde(default = "default_vec")]
     pub(super) hosts: Vec<FleetHostPayload>,
     #[serde(default = "default_vec")]
-    pub(super) copies: Vec<kiln_core::repository_catalog::FleetLocalCopy>,
+    pub(super) copies: Vec<kiln_ci_core::repository_catalog::FleetLocalCopy>,
     #[serde(default = "default_false")]
     pub(super) truncated: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct LocalObservation {
-    pub(super) copies: Vec<kiln_core::repository_catalog::FleetLocalCopy>,
+    pub(super) copies: Vec<kiln_ci_core::repository_catalog::FleetLocalCopy>,
     pub(super) ci_paths: std::collections::BTreeSet<String>,
     pub(super) source_paths: std::collections::BTreeSet<String>,
     pub(super) truncated: bool,
@@ -212,7 +212,7 @@ pub(super) struct FleetObservation {
     pub(super) configured: bool,
     pub(super) available: bool,
     pub(super) hosts: Vec<FleetHostPayload>,
-    pub(super) copies: Vec<kiln_core::repository_catalog::FleetLocalCopy>,
+    pub(super) copies: Vec<kiln_ci_core::repository_catalog::FleetLocalCopy>,
     pub(super) observed_at_ms: Option<u64>,
     pub(super) truncated: bool,
     pub(super) error: Option<String>,
@@ -221,6 +221,6 @@ pub(super) struct FleetObservation {
 pub(super) struct CombinedObservation {
     pub(super) local: LocalObservation,
     pub(super) fleet: FleetObservation,
-    pub(super) all_copies: Vec<kiln_core::repository_catalog::FleetLocalCopy>,
+    pub(super) all_copies: Vec<kiln_ci_core::repository_catalog::FleetLocalCopy>,
     pub(super) fleet_keys: std::collections::BTreeSet<(String, String)>,
 }

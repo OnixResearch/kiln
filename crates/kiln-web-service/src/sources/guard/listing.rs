@@ -10,7 +10,7 @@ pub(super) fn tree(
     let path = values.get("path").map_or("", String::as_str);
     let parts = super::super::util::components(path)
         .map_err(|()| super::super::util::public_unavailable())?;
-    if kiln_core::projection::authority::PathScope::from_path(path, true).is_none() {
+    if kiln_review_core::projection::authority::PathScope::from_path(path, true).is_none() {
         return Err(super::super::util::public_unavailable());
     }
     let pinned_rev = super::check::pin_revision(policy, repo, revision)?;
@@ -56,9 +56,9 @@ pub(super) fn tree(
 }
 
 fn collect_visible_origins<'a>(
-    view: &kiln_core::projection::disclosure::AudienceView,
-    partial: &'a kiln_core::projection::AdmittedPartialView,
-    scope: &kiln_core::projection::authority::EffectiveSourceScope,
+    view: &kiln_review_core::projection::disclosure::AudienceView,
+    partial: &'a kiln_review_core::projection::AdmittedPartialView,
+    scope: &kiln_review_core::projection::authority::EffectiveSourceScope,
     now_unix_s: u64,
 ) -> (
     std::collections::BTreeSet<&'a str>,
@@ -76,8 +76,8 @@ fn collect_visible_origins<'a>(
             scope,
             now_unix_s,
             &entry.handle,
-            kiln_core::projection::authority::SourceViewOperation::Discover,
-        ) && let kiln_core::projection::EntryOrigin::Native { path, .. } = &manifest_entry.origin
+            kiln_review_core::projection::authority::SourceViewOperation::Discover,
+        ) && let kiln_review_core::projection::EntryOrigin::Native { path, .. } = &manifest_entry.origin
         {
             visible_origins.insert(path.as_str());
             if entry.readable {
@@ -92,7 +92,7 @@ fn filter_tree_body(
     body: &mut serde_json::Value,
     visible_origins: &std::collections::BTreeSet<&str>,
     readable_origins: &std::collections::BTreeSet<&str>,
-    view: &kiln_core::projection::disclosure::AudienceView,
+    view: &kiln_review_core::projection::disclosure::AudienceView,
 ) -> Result<(), crate::engine::ApiResponse> {
     if let Some(entries) = body
         .get_mut("entries")

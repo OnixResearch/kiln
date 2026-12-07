@@ -123,5 +123,5 @@ pub(crate) fn retryable(code: &str, message: &str) -> PortFailure {
 }
 
 pub(crate) fn domain(code: &str, field: &str, message: &str) -> PortFailure {
-    PortFailure::Domain(kiln_core::types::Diagnostic::new(code, field, message))
+    PortFailure::Domain(kiln_types::Diagnostic::new(code, field, message))
 }

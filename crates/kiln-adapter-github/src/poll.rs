@@ -7,10 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AdmissionDecision, Enrollment, IMPLEMENTATION_WORK_SCHEMA, WorkLedger,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_implementer::Implementer;
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::Serialize;
@@ -358,7 +358,7 @@ fn refusal(code: &str, field: &str, message: &str) -> PortFailure {
 mod tests {
     use super::*;
     use crate::implementation::IssueAdmission;
-    use kiln_core::implementation::{AcceptanceObligation, TerminalPolicy, WorkBudget};
+    use kiln_impl_core::{AcceptanceObligation, TerminalPolicy, WorkBudget};
     use std::collections::BTreeSet;
 
     fn policy() -> ImplementationIssuePolicy {
@@ -535,7 +535,7 @@ mod tests {
     fn repeated_polling_admits_one_canonical_work_version() {
         let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
         let database = directory.path().join("work.sqlite");
-        let enrollment = kiln_core::implementation::Enrollment {
+        let enrollment = kiln_impl_core::Enrollment {
             repositories: BTreeSet::from(["onixresearch/kiln".to_string()]),
             actors: BTreeSet::from(["operator".to_string()]),
         };
@@ -583,7 +583,7 @@ mod tests {
     fn closed_poll_observation_does_not_complete_or_cancel_work() {
         let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
         let database = directory.path().join("work.sqlite");
-        let enrollment = kiln_core::implementation::Enrollment {
+        let enrollment = kiln_impl_core::Enrollment {
             repositories: BTreeSet::from(["onixresearch/kiln".to_string()]),
             actors: BTreeSet::from(["operator".to_string()]),
         };
@@ -649,7 +649,7 @@ mod tests {
     #[test]
     fn selection_admits_exactly_the_listed_issue_and_observes_the_rest() {
         let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
-        let enrollment = kiln_core::implementation::Enrollment {
+        let enrollment = kiln_impl_core::Enrollment {
             repositories: BTreeSet::from(["onixresearch/kiln".to_string()]),
             actors: BTreeSet::from(["operator".to_string()]),
         };
@@ -775,7 +775,7 @@ mod tests {
     fn policy_check_admits_what_polling_admits() {
         let mut policy = policy();
         policy.base = Some(
-            kiln_core::types::ExternalRef::new("git", "commit", "base")
+            kiln_types::ExternalRef::new("git", "commit", "base")
                 .unwrap_or_else(|_| unreachable!()),
         );
         assert_eq!(

@@ -14,7 +14,7 @@ pub struct SyntheticRepository {
 pub fn reconstruct(
     base_path: &std::path::Path,
     manifest: &super::SnapshotManifest,
-    limits: &kiln_core::source::GitSnapshotLimits,
+    limits: &kiln_ci_core::source::GitSnapshotLimits,
 ) -> Result<SyntheticRepository, String> {
     manifest.admit()?;
     let source =
@@ -74,7 +74,7 @@ fn apply_manifest_to_tree<'repo>(
     target: &'repo git2::Repository,
     base_tree_id: git2::Oid,
     manifest: &super::SnapshotManifest,
-    limits: &kiln_core::source::GitSnapshotLimits,
+    limits: &kiln_ci_core::source::GitSnapshotLimits,
 ) -> Result<git2::Tree<'repo>, String> {
     let mut index = git2::Index::new().map_err(|_| "snapshot_index_failed")?;
     index
@@ -161,7 +161,7 @@ fn commit_synthetic(
 }
 
 struct TreeBudget<'a> {
-    limits: &'a kiln_core::source::GitSnapshotLimits,
+    limits: &'a kiln_ci_core::source::GitSnapshotLimits,
     entries: usize,
     bytes: usize,
 }

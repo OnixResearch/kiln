@@ -7,7 +7,7 @@ impl crate::engine::Engine {
                 run.outcome().is_terminal(),
                 !self.storage_failed
                     && crate::engine::verify::proof::validate_record_provenance(run).is_ok()
-                    && run.outcome() == kiln_core::domain::Outcome::Success
+                    && run.outcome() == kiln_ci_core::domain::Outcome::Success
                     && run.untrusted.as_ref().is_none_or(|gate| {
                         gate.satisfies_required_ci(run.source.exact_revision.native_id.as_str())
                     }),
@@ -51,7 +51,7 @@ impl crate::engine::Engine {
         if run.phase != "queued" {
             return Ok(false);
         }
-        run.complete(kiln_core::domain::Outcome::Cancelled, None)?;
+        run.complete(kiln_ci_core::domain::Outcome::Cancelled, None)?;
         run.phase = "terminal".into();
         run.completed_at_ms = Some(crate::engine::host_time_ms()?);
         self.persist()?;
@@ -63,7 +63,7 @@ impl crate::engine::Engine {
     /// Keep failed/non-terminal observations: the newest run for an exact source
     /// supersedes an earlier success. Dirty snapshots and partial-node reruns can
     /// be inspected but never satisfy a full clean revision requirement.
-    pub(crate) fn code_review_ci(&self) -> Vec<kiln_core::change_review::CiFact> {
+    pub(crate) fn code_review_ci(&self) -> Vec<kiln_review_core::change_review::CiFact> {
         super::code_review_ci_from_state(&self.state, self.storage_failed)
     }
 }
@@ -71,7 +71,7 @@ impl crate::engine::Engine {
 pub(super) fn project_ci_from_state(
     state: &crate::engine::model::DurableState,
     has_storage_failed: bool,
-) -> Vec<kiln_core::change_review::CiFact> {
+) -> Vec<kiln_review_core::change_review::CiFact> {
     state
         .runs
         .values()
@@ -83,7 +83,7 @@ pub(super) fn project_ci_from_state(
 fn project_run_ci(
     run: &crate::engine::model::RunRecord,
     has_storage_failed: bool,
-) -> kiln_core::change_review::CiFact {
+) -> kiln_review_core::change_review::CiFact {
     let has_trusted_provenance =
         crate::engine::verify::proof::validate_record_provenance(run).is_ok();
     let checks = run
@@ -92,7 +92,7 @@ fn project_run_ci(
         .iter()
         .map(|node| project_node_check(run, node))
         .collect();
-    kiln_core::change_review::CiFact {
+    kiln_review_core::change_review::CiFact {
         project: run.project_id.clone(),
         repository: run
             .implementation_verification
@@ -104,7 +104,7 @@ fn project_run_ci(
         run_id: run.id.clone(),
         ordinal: run.ordinal,
         success: !has_storage_failed
-            && run.outcome() == kiln_core::domain::Outcome::Success
+            && run.outcome() == kiln_ci_core::domain::Outcome::Success
             && has_trusted_provenance,
         full_run: run.selected_nodes.is_empty(),
         clean: run.dirty_snapshot.is_none(),
@@ -113,15 +113,15 @@ fn project_run_ci(
         untrusted: run
             .untrusted
             .as_ref()
-            .map(kiln_core::untrusted::UntrustedGate::summary),
+            .map(kiln_ci_core::untrusted::UntrustedGate::summary),
         checks,
     }
 }
 
 fn project_node_check(
     run: &crate::engine::model::RunRecord,
-    node: &kiln_core::workflow::WorkflowNode,
-) -> kiln_core::change_review::CiCheck {
+    node: &kiln_ci_core::workflow::WorkflowNode,
+) -> kiln_review_core::change_review::CiCheck {
     let outcome = run
         .observation
         .as_ref()
@@ -132,14 +132,14 @@ fn project_node_check(
                 .find(|observed| observed.node_id == node.id)
         })
         .map(|observed| match observed.state {
-            kiln_core::workflow::WorkflowNodeState::Completed => "pass",
-            kiln_core::workflow::WorkflowNodeState::Failed => "fail",
-            kiln_core::workflow::WorkflowNodeState::Cancelled => "cancelled",
-            kiln_core::workflow::WorkflowNodeState::Skipped => "skipped",
-            kiln_core::workflow::WorkflowNodeState::Pending
-            | kiln_core::workflow::WorkflowNodeState::Running
-            | kiln_core::workflow::WorkflowNodeState::Paused
-            | kiln_core::workflow::WorkflowNodeState::Unknown => "unknown",
+            kiln_ci_core::workflow::WorkflowNodeState::Completed => "pass",
+            kiln_ci_core::workflow::WorkflowNodeState::Failed => "fail",
+            kiln_ci_core::workflow::WorkflowNodeState::Cancelled => "cancelled",
+            kiln_ci_core::workflow::WorkflowNodeState::Skipped => "skipped",
+            kiln_ci_core::workflow::WorkflowNodeState::Pending
+            | kiln_ci_core::workflow::WorkflowNodeState::Running
+            | kiln_ci_core::workflow::WorkflowNodeState::Paused
+            | kiln_ci_core::workflow::WorkflowNodeState::Unknown => "unknown",
         })
         .unwrap_or("unknown")
         .to_owned();
@@ -159,7 +159,7 @@ fn project_node_check(
                         .map(|artifact| artifact.blake3.clone())
                 })
         });
-    kiln_core::change_review::CiCheck {
+    kiln_review_core::change_review::CiCheck {
         name: node.id.as_str().to_owned(),
         kind: node.kind.as_str().to_owned(),
         outcome,

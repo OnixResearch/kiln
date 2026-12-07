@@ -80,7 +80,7 @@ pub struct FleetRepositoriesSnapshot {
     pub schema: String,
     pub observed_at_ms: u64,
     pub hosts: Vec<FleetRepositoryHost>,
-    pub copies: Vec<kiln_core::repository_catalog::FleetLocalCopy>,
+    pub copies: Vec<kiln_ci_core::repository_catalog::FleetLocalCopy>,
     pub bounded: bool,
     pub truncated: bool,
 }

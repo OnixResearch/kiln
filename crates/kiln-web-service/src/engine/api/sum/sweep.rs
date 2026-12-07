@@ -1,7 +1,7 @@
 const MAX_POLL_BATCH: usize = 16;
 
 enum SubjectCandidate<'a> {
-    Fanout(&'a kiln_core::implementation::FanOutRun),
+    Fanout(&'a kiln_impl_core::FanOutRun),
     Dispatch(&'a crate::engine::model::RunRecord),
 }
 
@@ -11,12 +11,12 @@ pub(super) struct SubjectInfo<'a> {
     pub(super) runbook_id: &'a str,
     pub(super) mode: crate::runbooks::RunbookMode,
     pub(super) phase: &'a str,
-    pub(super) overall_outcome: Option<kiln_core::domain::Outcome>,
+    pub(super) overall_outcome: Option<kiln_ci_core::domain::Outcome>,
     pub(super) targets: Vec<crate::rollups::RollupTargetView>,
     pub(super) is_success: bool,
     pub(super) is_failure: bool,
     pub(super) is_unknown: bool,
-    pub(super) request_outcome: kiln_core::domain::Outcome,
+    pub(super) request_outcome: kiln_ci_core::domain::Outcome,
 }
 
 struct PlanState {
@@ -82,8 +82,8 @@ impl crate::engine::Engine {
         for fanout in self.state.fanouts.values() {
             if matches!(
                 fanout.phase,
-                kiln_core::implementation::FanoutPhase::Completed
-                    | kiln_core::implementation::FanoutPhase::Cancelled
+                kiln_impl_core::FanoutPhase::Completed
+                    | kiln_impl_core::FanoutPhase::Cancelled
             ) {
                 subjects.push((
                     fanout.ordinal,
@@ -97,7 +97,7 @@ impl crate::engine::Engine {
             if run.runbook.is_some()
                 && run.fanout_run_id.is_none()
                 && (run.outcome().is_terminal()
-                    || run.outcome() == kiln_core::domain::Outcome::Unknown)
+                    || run.outcome() == kiln_ci_core::domain::Outcome::Unknown)
             {
                 subjects.push((
                     run.ordinal,
@@ -146,8 +146,8 @@ impl crate::engine::Engine {
                     return Ok(None);
                 };
                 let outcome = run.outcome();
-                let is_success = outcome == kiln_core::domain::Outcome::Success;
-                let is_unknown = outcome == kiln_core::domain::Outcome::Unknown;
+                let is_success = outcome == kiln_ci_core::domain::Outcome::Success;
+                let is_unknown = outcome == kiln_ci_core::domain::Outcome::Unknown;
                 let is_failure = outcome.is_terminal() && !is_success;
                 let target = crate::rollups::build_dispatch_target_view(
                     run,

@@ -14,7 +14,7 @@ impl crate::engine::Engine {
     pub(crate) fn request_replay(
         &self,
         key: &str,
-        fingerprint: &kiln_core::types::ContentId,
+        fingerprint: &kiln_types::ContentId,
     ) -> Result<Option<crate::engine::ApiResponse>, String> {
         let Some(prior) = self.state.requests.get(key) else {
             return Ok(None);
@@ -97,7 +97,7 @@ impl crate::engine::Engine {
     pub(crate) fn reserve_request(
         &mut self,
         key: String,
-        fingerprint: kiln_core::types::ContentId,
+        fingerprint: kiln_types::ContentId,
         resource: String,
         kind: crate::engine::model::RequestKind,
     ) -> Result<(), String> {

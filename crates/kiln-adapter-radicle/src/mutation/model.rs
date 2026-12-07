@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
-use kiln_core::cob::{CobCapability, CobEffectPlan};
-use kiln_core::types::{CobProfileId, CoreResult, Diagnostic};
+use kiln_review_core::cob::{CobCapability, CobEffectPlan};
+use kiln_types::{CobProfileId, CoreResult, Diagnostic};
 use radicle_oid::Oid;
 use serde::{Deserialize, Serialize};
 

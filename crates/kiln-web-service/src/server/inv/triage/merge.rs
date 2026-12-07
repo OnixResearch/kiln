@@ -1,15 +1,15 @@
 //! Pure attention item assembly, sorting, and cross-domain identity matching.
 
 pub(crate) fn cairn_change_for_work(
-    work: &kiln_core::implementation::ImplementationWork,
+    work: &kiln_impl_core::ImplementationWork,
 ) -> Option<String> {
     work.aliases
         .iter()
         .filter(|alias| {
             matches!(
                 alias.kind,
-                kiln_core::implementation::WorkSourceKind::CairnTask
-                    | kiln_core::implementation::WorkSourceKind::CairnArtifact
+                kiln_impl_core::WorkSourceKind::CairnTask
+                    | kiln_impl_core::WorkSourceKind::CairnArtifact
             )
         })
         .find_map(|alias| {
@@ -22,23 +22,23 @@ pub(crate) fn cairn_change_for_work(
 }
 
 pub(crate) fn selector_change(
-    selector: &kiln_core::implementation::campaign::MemberSelector,
+    selector: &kiln_impl_core::campaign::MemberSelector,
 ) -> &str {
     match selector {
-        kiln_core::implementation::campaign::MemberSelector::WholeChange { change }
-        | kiln_core::implementation::campaign::MemberSelector::Tasks { change, .. } => change,
+        kiln_impl_core::campaign::MemberSelector::WholeChange { change }
+        | kiln_impl_core::campaign::MemberSelector::Tasks { change, .. } => change,
     }
 }
 
 pub(super) struct WorkCampaignLookup<'a> {
-    pub(super) work_id: &'a kiln_core::types::ContentId,
-    pub(super) attempt_id: Option<&'a kiln_core::types::ContentId>,
+    pub(super) work_id: &'a kiln_types::ContentId,
+    pub(super) attempt_id: Option<&'a kiln_types::ContentId>,
     pub(super) repository: Option<&'a str>,
     pub(super) cairn_change: Option<&'a str>,
 }
 
 pub(super) fn campaign_for_work(
-    campaigns: &[(kiln_core::implementation::campaign::CampaignState, u64)],
+    campaigns: &[(kiln_impl_core::campaign::CampaignState, u64)],
     lookup: &WorkCampaignLookup<'_>,
 ) -> Option<String> {
     for (state, _) in campaigns {
@@ -76,7 +76,7 @@ pub(super) fn campaign_for_work(
 }
 
 pub(super) fn member_cairn_change(
-    state: &kiln_core::implementation::campaign::CampaignState,
+    state: &kiln_impl_core::campaign::CampaignState,
     member_key: &str,
 ) -> Option<String> {
     state
@@ -84,7 +84,7 @@ pub(super) fn member_cairn_change(
         .members
         .iter()
         .find(|binding| {
-            kiln_core::implementation::campaign::selector_key(&binding.selector) == member_key
+            kiln_impl_core::campaign::selector_key(&binding.selector) == member_key
         })
         .map(|binding| selector_change(&binding.selector).to_owned())
         .or_else(|| {
@@ -205,7 +205,7 @@ fn append_ci_items(
         }
         if run.phase == crate::engine::untrusted::AWAITING_APPROVAL {
             sink.push(untrusted_run_item(run, now_ms));
-        } else if run.outcome == kiln_core::domain::Outcome::Unknown || run.phase == "unknown" {
+        } else if run.outcome == kiln_ci_core::domain::Outcome::Unknown || run.phase == "unknown" {
             sink.push(unknown_run_item(run, now_ms));
         }
     }

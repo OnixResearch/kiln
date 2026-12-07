@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
 
-use kiln_core::types::{AttemptId, RunId, StreamId};
+use kiln_types::{AttemptId, RunId, StreamId};
 use kiln_observe_core::{ObservationRequest, ViewRequest};
 
 use crate::HttpError;

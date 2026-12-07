@@ -2,12 +2,12 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use kiln_core::change_review::{
+use kiln_review_core::change_review::{
     AgentIdentity, AttestedSubmission, Authorship, AuthorshipClass, Command, Facts,
     OwnershipPolicy, ReviewState, Revision, apply,
 };
-use kiln_core::domain::State;
-use kiln_core::types::{CoreResult, Diagnostic};
+use kiln_ci_core::domain::State;
+use kiln_types::{CoreResult, Diagnostic};
 use serde::Deserialize;
 
 use crate::*;
@@ -753,7 +753,7 @@ fn advisory_state() -> ReviewState {
     ] {
         change
             .advisory
-            .push(kiln_core::change_review::AdvisoryApproval {
+            .push(kiln_review_core::change_review::AdvisoryApproval {
                 actor: actor.into(),
                 revision,
                 created_ms,
@@ -763,7 +763,7 @@ fn advisory_state() -> ReviewState {
         // Historical: bound to an earlier revision, never counted.
         change
             .advisory
-            .push(kiln_core::change_review::AdvisoryApproval {
+            .push(kiln_review_core::change_review::AdvisoryApproval {
                 actor: "gina".into(),
                 revision: earlier,
                 created_ms: latest.1,

@@ -6,10 +6,10 @@ use iroh::{Endpoint, SecretKey};
 use kiln_adapter_http_observe::{
     MemoryObservationSource, ObservationSnapshot, ObservationSource, encode_view,
 };
-use kiln_core::domain::{AttemptState, Event, Outcome, RunState, State};
-use kiln_core::operations::JournalRecord;
-use kiln_core::task_ops::LogStreamMeta;
-use kiln_core::types::{AttemptId, CommandId, ExternalRef, ProviderProfileId, RunId, StreamId};
+use kiln_ci_core::domain::{AttemptState, Event, Outcome, RunState, State};
+use kiln_ci_core::operations::JournalRecord;
+use kiln_ci_core::task_ops::LogStreamMeta;
+use kiln_types::{AttemptId, CommandId, ExternalRef, ProviderProfileId, RunId, StreamId};
 use kiln_observe_core::{
     ObservationProfile, ObservationRequest, ObservationView, ObservationWindow, ReviewWindow,
     ViewBody, ViewRequest, project_observation,

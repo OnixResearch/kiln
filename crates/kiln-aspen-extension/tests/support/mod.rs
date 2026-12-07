@@ -13,7 +13,7 @@ use kiln_adapter_aspen::protocol::{
     aspen_content_ref, encode_aspen_native_envelope, encode_hosted_callback_input,
 };
 use kiln_adapter_aspen::transport::canonical_trigger_identity;
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use kiln_provider_api::{TriggerEventKind, TriggerRequest};
 
 pub const PROCESS_FAILURE_EXIT_CODE: i32 = 1;

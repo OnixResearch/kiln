@@ -14,7 +14,8 @@ bao-tree.workspace = true
 blake3.workspace = true
 iroh = { workspace = true, optional = true }
 iroh-blobs = { workspace = true, optional = true }
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-types.workspace = true
 nix-archive.workspace = true
 nix-derivation.workspace = true
 nix-narinfo.workspace = true

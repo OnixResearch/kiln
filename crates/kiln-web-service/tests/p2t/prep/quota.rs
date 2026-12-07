@@ -1,30 +1,30 @@
 pub struct AdmSeed {
-    pub policy_id: kiln_core::types::ContentId,
-    pub root_a_id: kiln_core::types::ContentId,
-    pub child_a_id: kiln_core::types::ContentId,
+    pub policy_id: kiln_types::ContentId,
+    pub root_a_id: kiln_types::ContentId,
+    pub child_a_id: kiln_types::ContentId,
 }
 
-fn alias(name: &str) -> Result<kiln_core::types::Alias, Box<dyn std::error::Error>> {
-    kiln_core::types::Alias::new(name.to_owned())
+fn alias(name: &str) -> Result<kiln_types::Alias, Box<dyn std::error::Error>> {
+    kiln_types::Alias::new(name.to_owned())
         .map_err(|error| std::io::Error::other(format!("{error:?}")).into())
 }
 
 fn provider_id(
     name: &str,
-) -> Result<kiln_core::types::ProviderProfileId, Box<dyn std::error::Error>> {
-    kiln_core::types::ProviderProfileId::new(name)
+) -> Result<kiln_types::ProviderProfileId, Box<dyn std::error::Error>> {
+    kiln_types::ProviderProfileId::new(name)
         .map_err(|error| std::io::Error::other(format!("{error:?}")).into())
 }
 
 struct AdmActors {
-    camp_a: kiln_core::types::Alias,
-    camp_b: kiln_core::types::Alias,
-    tenant_a: kiln_core::types::Alias,
-    tenant_b: kiln_core::types::Alias,
-    dim_tokens: kiln_core::types::Alias,
-    root_a_id: kiln_core::types::ContentId,
-    root_b_id: kiln_core::types::ContentId,
-    child_a_id: kiln_core::types::ContentId,
+    camp_a: kiln_types::Alias,
+    camp_b: kiln_types::Alias,
+    tenant_a: kiln_types::Alias,
+    tenant_b: kiln_types::Alias,
+    dim_tokens: kiln_types::Alias,
+    root_a_id: kiln_types::ContentId,
+    root_b_id: kiln_types::ContentId,
+    child_a_id: kiln_types::ContentId,
 }
 
 fn observe_serving(
@@ -33,18 +33,18 @@ fn observe_serving(
     let scope_f = super::content_hash("f")?;
     let _obs = implementer.admission_apply(
         kiln_implementer::admission::AdmissionCommand::ObserveServing {
-            observation: kiln_core::fair_admission::ServingObservation {
-                version: kiln_core::fair_admission::ADMISSION_VERSION,
+            observation: kiln_ci_core::fair_admission::ServingObservation {
+                version: kiln_ci_core::fair_admission::ADMISSION_VERSION,
                 provider: provider_id("lattice")?,
                 scope: scope_f.clone(),
                 source_generation: 1,
                 sequence: 1,
                 deployment_generation: 1,
-                readiness: kiln_core::fair_admission::ServingReadiness::Ready,
-                origin: kiln_core::fair_admission::ServingOrigin::ServingOwner,
+                readiness: kiln_ci_core::fair_admission::ServingReadiness::Ready,
+                origin: kiln_ci_core::fair_admission::ServingOrigin::ServingOwner,
                 observed_at_ms: 3_000,
                 valid_until_ms: 18_000,
-                bounds: kiln_core::fair_admission::ServingBounds {
+                bounds: kiln_ci_core::fair_admission::ServingBounds {
                     scope: scope_f,
                     max_ongoing: 8,
                     max_queued: 32,
@@ -61,9 +61,9 @@ fn observe_serving(
 fn configure_roots_and_serving(
     implementer: &mut kiln_implementer::Implementer,
     actors: &AdmActors,
-) -> Result<kiln_core::types::ContentId, Box<dyn std::error::Error>> {
-    let policy = kiln_core::fair_admission::AdmissionPolicy {
-        version: kiln_core::fair_admission::ADMISSION_VERSION,
+) -> Result<kiln_types::ContentId, Box<dyn std::error::Error>> {
+    let policy = kiln_ci_core::fair_admission::AdmissionPolicy {
+        version: kiln_ci_core::fair_admission::ADMISSION_VERSION,
         accounting_basis: super::content_hash("b")?,
         max_items: 64,
         max_bytes: 1_048_576,
@@ -72,15 +72,15 @@ fn configure_roots_and_serving(
         max_retry_after_ms: 5_000,
         max_children: 16,
         max_active: 8,
-        strategy: kiln_core::operations::FairnessStrategy::DominantShare,
+        strategy: kiln_ci_core::operations::FairnessStrategy::DominantShare,
         shares: std::collections::BTreeMap::from([
             (actors.camp_a.clone(), 3),
             (actors.camp_b.clone(), 1),
         ]),
         group_limits: Vec::new(),
-        serving: Some(kiln_core::fair_admission::ServingAdmissionPolicy {
+        serving: Some(kiln_ci_core::fair_admission::ServingAdmissionPolicy {
             max_snapshot_age_ms: 15_000,
-            capacity_rule: kiln_core::fair_admission::ServingCapacityRule::OwnerAdmissionDecides,
+            capacity_rule: kiln_ci_core::fair_admission::ServingCapacityRule::OwnerAdmissionDecides,
         }),
     };
     let policy_id = policy
@@ -96,7 +96,7 @@ fn configure_roots_and_serving(
     ] {
         let _root = implementer.admission_apply(
             kiln_implementer::admission::AdmissionCommand::Root {
-                account: kiln_core::fair_admission::BudgetAccount {
+                account: kiln_ci_core::fair_admission::BudgetAccount {
                     identity: identity.clone(),
                     parent: None,
                     parent_attempt: None,
@@ -121,14 +121,14 @@ fn configure_roots_and_serving(
 fn observe_and_enqueue(
     implementer: &mut kiln_implementer::Implementer,
     actors: &AdmActors,
-    work_adm_id: &kiln_core::types::ContentId,
-    provider_lattice: &kiln_core::types::ProviderProfileId,
+    work_adm_id: &kiln_types::ContentId,
+    provider_lattice: &kiln_types::ProviderProfileId,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let repo_alias = alias("onix-kiln")?;
     let _obs = implementer.admission_apply(
         kiln_implementer::admission::AdmissionCommand::Observe {
-            observation: kiln_core::fair_admission::UsageObservation {
-                usage: kiln_core::operations::TenantUsage {
+            observation: kiln_ci_core::fair_admission::UsageObservation {
+                usage: kiln_ci_core::operations::TenantUsage {
                     tenant: actors.camp_a.clone(),
                     share: 3,
                     provider: provider_lattice.clone(),
@@ -137,7 +137,7 @@ fn observe_and_enqueue(
                     observed_at: 3_000,
                     resources: std::collections::BTreeMap::from([(
                         actors.dim_tokens.clone(),
-                        kiln_core::operations::UsageValue {
+                        kiln_ci_core::operations::UsageValue {
                             amount: 0,
                             capacity: Some(10_000),
                         },
@@ -153,7 +153,7 @@ fn observe_and_enqueue(
     )?;
     let _enq = implementer.admission_apply(
         kiln_implementer::admission::AdmissionCommand::Enqueue {
-            item: kiln_core::fair_admission::QueueItem {
+            item: kiln_ci_core::fair_admission::QueueItem {
                 work_version: work_adm_id.clone(),
                 account: actors.root_a_id.clone(),
                 tenant: actors.tenant_a.clone(),
@@ -165,12 +165,12 @@ fn observe_and_enqueue(
                 deadline_ms: 9_999_999,
                 eligible_at_ms: 3_000,
                 claim: None,
-                phase: kiln_core::fair_admission::AdmissionPhase::PreClaim,
-                reason: kiln_core::fair_admission::AdmissionReason::Eligible,
+                phase: kiln_ci_core::fair_admission::AdmissionPhase::PreClaim,
+                reason: kiln_ci_core::fair_admission::AdmissionReason::Eligible,
                 order: 1,
                 required_owners: std::collections::BTreeMap::from([(
                     provider_lattice.clone(),
-                    kiln_core::fair_admission::ChargeKind::WorkerRequest,
+                    kiln_ci_core::fair_admission::ChargeKind::WorkerRequest,
                 )]),
                 shared_allocations: Vec::new(),
                 budget: std::collections::BTreeMap::from([(actors.dim_tokens.clone(), 3_000)]),
@@ -184,15 +184,15 @@ fn observe_and_enqueue(
 fn enqueue_claim_and_transfer(
     implementer: &mut kiln_implementer::Implementer,
     actors: &AdmActors,
-    work_adm_id: &kiln_core::types::ContentId,
+    work_adm_id: &kiln_types::ContentId,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let provider_lattice = provider_id("lattice")?;
     observe_and_enqueue(implementer, actors, work_adm_id, &provider_lattice)?;
     let claimed_adm = match implementer.admission_apply(
         kiln_implementer::admission::AdmissionCommand::Claim {
-            inputs: vec![kiln_core::fair_admission::EligibilityInput {
+            inputs: vec![kiln_ci_core::fair_admission::EligibilityInput {
                 work_version: work_adm_id.clone(),
-                reason: kiln_core::fair_admission::AdmissionReason::Eligible,
+                reason: kiln_ci_core::fair_admission::AdmissionReason::Eligible,
                 provider: provider_lattice,
                 generation: 1,
                 observed_at_ms: 3_000,
@@ -210,10 +210,10 @@ fn enqueue_claim_and_transfer(
     let _transferred = implementer.admission_apply(
         kiln_implementer::admission::AdmissionCommand::Transfer {
             parent: actors.root_a_id.clone(),
-            child: kiln_core::fair_admission::BudgetAccount {
+            child: kiln_ci_core::fair_admission::BudgetAccount {
                 identity: actors.child_a_id.clone(),
                 parent: Some(actors.root_a_id.clone()),
-                parent_attempt: Some(kiln_core::fair_admission::ClaimRef {
+                parent_attempt: Some(kiln_ci_core::fair_admission::ClaimRef {
                     attempt: claimed_adm.identity,
                     fence: claimed_adm.fence,
                 }),
@@ -232,7 +232,7 @@ fn enqueue_claim_and_transfer(
 
 pub fn seed_admission(
     implementer: &mut kiln_implementer::Implementer,
-    work_verified: &kiln_core::implementation::ImplementationWork,
+    work_verified: &kiln_impl_core::ImplementationWork,
 ) -> Result<AdmSeed, Box<dyn std::error::Error>> {
     let actors = AdmActors {
         camp_a: alias("camp-alpha")?,
@@ -245,11 +245,11 @@ pub fn seed_admission(
         child_a_id: super::content_hash("e")?,
     };
     let policy_id = configure_roots_and_serving(implementer, &actors)?;
-    let work_adm = kiln_core::implementation::ImplementationWork {
+    let work_adm = kiln_impl_core::ImplementationWork {
         repository: "onix/adm".to_owned(),
         title: "Admission transfer unit".to_owned(),
-        aliases: vec![kiln_core::implementation::SourceRef {
-            kind: kiln_core::implementation::WorkSourceKind::CairnTask,
+        aliases: vec![kiln_impl_core::SourceRef {
+            kind: kiln_impl_core::WorkSourceKind::CairnTask,
             source: super::external_ref("cairn", "task", "chg-p2/t5")?,
             native_id: "chg-p2/t5".into(),
             version: super::content_hash("0")?,

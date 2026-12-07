@@ -18,7 +18,7 @@ struct QualificationResult<'a> {
     state: &'a str,
     branch: kiln_implementer::native_publication::NativeGitEffectReservation,
     integration: Option<kiln_implementer::native_publication::NativeGitEffectReservation>,
-    receipt: Option<kiln_core::implementation::NativeGitReceipt>,
+    receipt: Option<kiln_impl_core::NativeGitReceipt>,
 }
 
 /// Execute exactly one operator-authorized native Git qualification request.
@@ -60,7 +60,7 @@ pub(crate) fn run(options: &QualifyOptions<'_>) -> Result<String, String> {
     )?;
     if !matches!(
         branch.observed,
-        Some(kiln_core::implementation::NativeGitObservation::Branch { .. })
+        Some(kiln_impl_core::NativeGitObservation::Branch { .. })
     ) {
         return serialize_result("branch_pending_or_blocked", branch, None, None);
     }
@@ -90,7 +90,7 @@ fn serialize_result(
     state: &str,
     branch: kiln_implementer::native_publication::NativeGitEffectReservation,
     integration: Option<kiln_implementer::native_publication::NativeGitEffectReservation>,
-    receipt: Option<kiln_core::implementation::NativeGitReceipt>,
+    receipt: Option<kiln_impl_core::NativeGitReceipt>,
 ) -> Result<String, String> {
     serde_json::to_string_pretty(&QualificationResult {
         schema: RESULT_SCHEMA,
@@ -139,7 +139,7 @@ fn open_qualification_state(
 ) -> Result<
     (
         kiln_implementer::Implementer,
-        kiln_core::implementation::ImplementationWork,
+        kiln_impl_core::ImplementationWork,
     ),
     String,
 > {
@@ -177,8 +177,8 @@ fn execute_branch_stage(
     options: &QualifyOptions<'_>,
     request: &QualificationRequest,
     work_plan: (
-        &kiln_core::implementation::ImplementationWork,
-        &kiln_core::types::ContentId,
+        &kiln_impl_core::ImplementationWork,
+        &kiln_types::ContentId,
     ),
     git: (
         &git2::Repository,
@@ -210,8 +210,8 @@ fn execute_target_stage(
     options: &QualifyOptions<'_>,
     request: &QualificationRequest,
     work_plan: (
-        &kiln_core::implementation::ImplementationWork,
-        &kiln_core::types::ContentId,
+        &kiln_impl_core::ImplementationWork,
+        &kiln_types::ContentId,
     ),
     git: (
         &git2::Repository,

@@ -1,6 +1,6 @@
 fn list_first_change(
     workspace: &kiln_web_service::code_review::Workspace,
-    ci: &[kiln_core::change_review::CiFact],
+    ci: &[kiln_review_core::change_review::CiFact],
 ) -> crate::codereview::env::TestResult<serde_json::Value> {
     let listed = crate::codereview::rpc::accepted(crate::codereview::rpc::get(
         workspace,
@@ -18,9 +18,9 @@ fn assert_untrusted_ci_summaries(
     // 4. Untrusted run awaiting approval -> "awaiting_approval".
     let mut awaiting = fixture.ci(&fixture.first, 4, false);
     awaiting.terminal = false;
-    awaiting.untrusted = Some(kiln_core::untrusted::UntrustedSummary {
-        state: kiln_core::untrusted::UntrustedState::AwaitingApproval,
-        reason: kiln_core::untrusted::UntrustedReason::Fork,
+    awaiting.untrusted = Some(kiln_ci_core::untrusted::UntrustedSummary {
+        state: kiln_ci_core::untrusted::UntrustedState::AwaitingApproval,
+        reason: kiln_ci_core::untrusted::UntrustedReason::Fork,
         pull_request: 17,
         head_repository: "fork/kiln".into(),
         source_commit: fixture.first.clone(),
@@ -37,9 +37,9 @@ fn assert_untrusted_ci_summaries(
     );
     // 5. Untrusted run approved without counts_for_required_ci -> "unknown".
     let mut uncounted = fixture.ci(&fixture.first, 5, true);
-    uncounted.untrusted = Some(kiln_core::untrusted::UntrustedSummary {
-        state: kiln_core::untrusted::UntrustedState::Approved,
-        reason: kiln_core::untrusted::UntrustedReason::Fork,
+    uncounted.untrusted = Some(kiln_ci_core::untrusted::UntrustedSummary {
+        state: kiln_ci_core::untrusted::UntrustedState::Approved,
+        reason: kiln_ci_core::untrusted::UntrustedReason::Fork,
         pull_request: 17,
         head_repository: "fork/kiln".into(),
         source_commit: fixture.first.clone(),

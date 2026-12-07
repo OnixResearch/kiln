@@ -5,9 +5,11 @@
 
 use std::time::Duration;
 
-use kiln_core::domain::{Command, CommandEnvelope, Outcome, State, decide, evolve};
-use kiln_core::types::{CONTRACT_VERSION_V1, CoreResult, Diagnostic, Limits};
-use kiln_core::{AttemptId, CommandId, EffectId, ProviderProfileId, RunId};
+use kiln_ci_core::domain::{Command, CommandEnvelope, Outcome, State, decide, evolve};
+use kiln_types::{
+    AttemptId, CONTRACT_VERSION_V1, CommandId, CoreResult, Diagnostic, EffectId, Limits,
+    ProviderProfileId, RunId,
+};
 
 const OBSERVATION_WINDOW_SECONDS: u64 = 30;
 

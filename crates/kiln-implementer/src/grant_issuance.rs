@@ -16,16 +16,16 @@
 
 use std::collections::BTreeMap;
 
-use kiln_core::implementation::authority::AUTHORITY_DIGEST_BYTES;
-use kiln_core::implementation::grant::{
+use kiln_impl_core::authority::AUTHORITY_DIGEST_BYTES;
+use kiln_impl_core::grant::{
     AdmittedGrant, AttemptAuthorityBinding, AttemptLineage, ChildConcurrencyLimit,
     ChildConcurrencyState, ChildGrantError, ChildGrantRequest, DelegationFacts,
     GRANT_ISSUANCE_EXPLANATION_SCHEMA, GrantLifecyclePhase, GrantRole, MAX_GRANT_LINEAGE,
     RedactedGrantExplanation, admit_child_with_concurrency, format_grant_ref_digest,
     sanitize_redacted_denial_code,
 };
-use kiln_core::implementation::{AttemptLedger, FailureClass};
-use kiln_core::types::{ContentId, CoreResult, Diagnostic, ExternalRef};
+use kiln_impl_core::{AttemptLedger, FailureClass};
+use kiln_types::{ContentId, CoreResult, Diagnostic, ExternalRef};
 use serde::{Deserialize, Serialize};
 
 /// Journal kind schema of grant issuance records.
@@ -915,7 +915,7 @@ impl GrantIssuanceState {
 #[serde(deny_unknown_fields)]
 pub struct RedactedWorkAdmissionExplanation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admission: Option<kiln_core::fair_admission::AdmissionExplanation>,
+    pub admission: Option<kiln_ci_core::fair_admission::AdmissionExplanation>,
     pub grant_authority: RedactedGrantExplanation,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_denials: Vec<crate::authority_state::RedactedGrantDenial>,
@@ -1268,16 +1268,16 @@ fn refusal(code: &str, field: &str, message: &str) -> Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::implementation::authority::ProtectedOperation;
-    use kiln_core::implementation::grant::{
+    use kiln_impl_core::authority::ProtectedOperation;
+    use kiln_impl_core::grant::{
         AttemptAuthorityBinding, AuthorityCeiling, CeilingTerms, ChildGrantRequest, CurrentFacts,
         DelegationFacts, GrantBudget, RootFacts, RootGrantRequest, admit_child, admit_root,
     };
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         AcceptanceObligation, DEFAULT_LEASE_MS, IMPLEMENTATION_WORK_SCHEMA, ImplementationWork,
         SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind,
     };
-    use kiln_core::types::ExternalRef;
+    use kiln_types::ExternalRef;
     use std::collections::BTreeSet;
 
     const NOW: u64 = 100;

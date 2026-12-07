@@ -820,7 +820,7 @@ pub struct PipelineRequest {
     /// untrusted-capable microVM runners, no secrets, no workload token and no
     /// cache. Omitted for trusted requests, keeping their request identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub untrusted: Option<kiln_core::untrusted::UntrustedProvenance>,
+    pub untrusted: Option<kiln_ci_core::untrusted::UntrustedProvenance>,
 }
 
 fn workspace(
@@ -897,14 +897,14 @@ fn trigger_gate(
         return Ok(Ok(None));
     };
     match crate::pipelines::select_trigger(plan, event, workspace)? {
-        kiln_core::trigger_filter::Selection::Matched {
+        kiln_ci_core::trigger_filter::Selection::Matched {
             index,
             event,
             reasons,
         } => Ok(Ok(Some(
             json!({"index":index,"event":event,"reasons":reasons}),
         ))),
-        kiln_core::trigger_filter::Selection::Excluded { exclusions } => {
+        kiln_ci_core::trigger_filter::Selection::Excluded { exclusions } => {
             let request = attempt.request;
             let record = json!({"attempt_id":request.attempt_id,"pipeline":request.pipeline_id,"state":"skipped","excluded":exclusions});
             db.execute(
@@ -1779,7 +1779,7 @@ fn untrusted_run(request: &PipelineRequest) -> bool {
 /// checked for every job before any reservation or effect.
 fn admit_untrusted_runner(
     backend: &Backend,
-    untrusted: Option<&kiln_core::untrusted::UntrustedProvenance>,
+    untrusted: Option<&kiln_ci_core::untrusted::UntrustedProvenance>,
 ) -> Result<(), String> {
     let Some(provenance) = untrusted else {
         return Ok(());
@@ -1828,7 +1828,7 @@ fn job_grants<'a>(
     runner: &str,
     untrusted: bool,
 ) -> JobGrants<'a> {
-    let grants = kiln_core::untrusted::execution_grants(untrusted);
+    let grants = kiln_ci_core::untrusted::execution_grants(untrusted);
     let policy = config
         .workload
         .iter()

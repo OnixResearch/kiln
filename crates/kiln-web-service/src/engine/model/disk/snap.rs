@@ -35,7 +35,7 @@ pub(crate) fn validate(
 pub(crate) fn resolve_snapshot(
     project: &crate::profile::ProjectProfile,
     record: &crate::snapshot::SnapshotRecord,
-) -> Result<kiln_core::source::SourceResolution, String> {
+) -> Result<kiln_ci_core::source::SourceResolution, String> {
     let base = crate::engine::queue::resolve_source(
         project,
         &record.manifest.reference,
@@ -55,7 +55,7 @@ pub(crate) fn resolve_snapshot(
     if synthetic.revision != record.provenance.synthetic_revision {
         return Err("snapshot_revision_mismatch".into());
     }
-    let provider = kiln_core::types::ProviderProfileId::new(format!("web-git-{}", project.id))
+    let provider = kiln_types::ProviderProfileId::new(format!("web-git-{}", project.id))
         .map_err(|_| "source_profile_invalid")?;
     let adapter = kiln_adapter_git::LocalGitAdapter::new(
         synthetic.repository_path.clone(),
@@ -71,12 +71,12 @@ pub(crate) fn resolve_snapshot(
     // The reviewed base grants repository authority; the independent object store
     // is an acquisition location, never a replacement repository identity.
     resolution.repository = base.repository.clone();
-    if let kiln_core::source::SourceNativeFacts::Git(facts) = &mut resolution.native_facts {
+    if let kiln_ci_core::source::SourceNativeFacts::Git(facts) = &mut resolution.native_facts {
         facts.repository = base.repository;
     } else {
         return Err("snapshot_source_invalid".into());
     }
-    kiln_core::source::validate_resolution(&resolution).map_err(|_| "snapshot_source_invalid")?;
+    kiln_ci_core::source::validate_resolution(&resolution).map_err(|_| "snapshot_source_invalid")?;
     Ok(resolution)
 }
 

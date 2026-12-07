@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use kiln_core::types::{CoreResult, Diagnostic, ExternalRef, RunId};
+use kiln_types::{CoreResult, Diagnostic, ExternalRef, RunId};
 use kiln_provider_api::{PortFailure, PortResult};
 
 use super::plan::{
@@ -105,7 +105,7 @@ fn job_profile_is_pinned_to_job_semantics() {
 #[test]
 fn job_profile_rejects_status_identity_and_type() {
     let mut candidate = profile();
-    candidate.inner_mut().id = kiln_core::types::ProviderProfileId::new("radicle-status-v2")
+    candidate.inner_mut().id = kiln_types::ProviderProfileId::new("radicle-status-v2")
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(
         domain_code(port_error(candidate.admit())),

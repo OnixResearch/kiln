@@ -7,12 +7,12 @@
 use std::io::Read;
 use std::time::Duration;
 
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AdmittedStackIntegration, IntegrationMapping, LayerState, STACK_INTEGRATION_SCHEMA,
     StackIntegration, StackLayerIntegration, StackPlan, StackPublication, admit_stack_integration,
     admit_stack_publication,
 };
-use kiln_core::types::{ContentId, Diagnostic, ExternalRef};
+use kiln_types::{ContentId, Diagnostic, ExternalRef};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 
@@ -88,7 +88,7 @@ pub struct LandingReceipt {
     pub merge_commit: String,
     pub base_ref: String,
     pub base_head: String,
-    pub mapping: kiln_core::implementation::IntegrationMapping,
+    pub mapping: kiln_impl_core::IntegrationMapping,
 }
 
 /// The recovered, admitted bottom prefix of a landed stack.
@@ -598,7 +598,7 @@ impl GithubLandingClient {
             merge_commit: merge_commit.to_string(),
             base_ref: plan.base_ref.clone(),
             base_head,
-            mapping: kiln_core::implementation::IntegrationMapping {
+            mapping: kiln_impl_core::IntegrationMapping {
                 expected_base: ExternalRef::new("git", "commit", &plan.base_head)?,
                 candidate_tree: ExternalRef::new("git", "tree", &candidate.tree.sha)?,
                 landed_tree: ExternalRef::new("git", "tree", &merge.tree.sha)?,

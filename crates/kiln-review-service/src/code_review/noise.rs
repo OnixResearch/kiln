@@ -48,7 +48,7 @@ impl ReviewDisplay {
                 || rule.id.len() > MAX_NOISE_ID_BYTES
                 || !ids.insert(rule.id.as_str())
                 || rule.pattern.len() > MAX_NOISE_PATTERN_BYTES
-                || !kiln_core::paths::valid_pattern(&rule.pattern)
+                || !kiln_ci_core::paths::valid_pattern(&rule.pattern)
                 || !valid_text(&rule.reason, MAX_NOISE_REASON_BYTES)
             {
                 return Err(
@@ -82,7 +82,7 @@ pub fn rule_for<'a>(
         [new_path, old_path]
             .into_iter()
             .flatten()
-            .any(|path| kiln_core::paths::matches(&rule.pattern, path))
+            .any(|path| kiln_ci_core::paths::matches(&rule.pattern, path))
     })
 }
 

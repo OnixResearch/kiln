@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::Path;
 
-use kiln_core::build::BuildInputObservation;
-use kiln_core::types::{ContentId, Diagnostic};
+use kiln_ci_core::build::BuildInputObservation;
+use kiln_types::{ContentId, Diagnostic};
 use nix_archive::nar::{CaseHack, ReferencePattern, encode_path, hash_path};
 
 use crate::derivation::ReferenceCandidate;

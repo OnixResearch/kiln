@@ -54,11 +54,11 @@ fn profile_loads_only_existing_native_transport_v2() -> Result<(), Box<dyn std::
 #[test]
 fn worker_instance_requires_exact_work_attempt_fence_and_request_generation()
 -> Result<(), Box<dyn std::error::Error>> {
-    let work = kiln_core::types::ContentId::from_blake3_hex("ab".repeat(32))
+    let work = kiln_types::ContentId::from_blake3_hex("ab".repeat(32))
         .map_err(|e| format!("{e:?}"))?;
-    let attempt = kiln_core::types::ContentId::from_blake3_hex("cd".repeat(32))
+    let attempt = kiln_types::ContentId::from_blake3_hex("cd".repeat(32))
         .map_err(|e| format!("{e:?}"))?;
-    let request = kiln_core::types::ContentId::from_blake3_hex("ef".repeat(32))
+    let request = kiln_types::ContentId::from_blake3_hex("ef".repeat(32))
         .map_err(|e| format!("{e:?}"))?;
     let mut instance: kiln_adapter_lattice::worker::inspect::NativeInstance =
         serde_json::from_value(serde_json::json!({
@@ -109,7 +109,7 @@ fn zero_fence_never_reaches_canonical_owner() -> Result<(), Box<dyn std::error::
         bound_input_directory: "/unavailable".into(),
         transport_profile: "/unavailable".into(),
     };
-    let id = kiln_core::types::ContentId::from_blake3_hex("ab".repeat(32))
+    let id = kiln_types::ContentId::from_blake3_hex("ab".repeat(32))
         .map_err(|e| format!("{e:?}"))?;
     assert!(super::read_lattice(&profile, &id, &id, 0).is_err());
     Ok(())

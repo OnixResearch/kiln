@@ -109,7 +109,7 @@ fn policy_check_and_offline_snapshot_admission_with_idempotency_and_supersession
     assert_eq!(current.priority, 75);
     assert_eq!(
         current.aliases.first().map(|a| a.kind),
-        Some(kiln_core::implementation::WorkSourceKind::LinearIssue)
+        Some(kiln_impl_core::WorkSourceKind::LinearIssue)
     );
 }
 

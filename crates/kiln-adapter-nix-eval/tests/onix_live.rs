@@ -8,11 +8,11 @@ use kiln_adapter_nix_eval::{
     PINNED_COHORT_MANIFEST_BLAKE3, PINNED_COHORT_MANIFEST_PATH, PINNED_EXECUTABLE_BLAKE3,
     PINNED_EXECUTABLE_PATH, admit_plan, gc_root_directory, onix_cohort,
 };
-use kiln_core::discovery::{
+use kiln_ci_core::discovery::{
     DiscoveryBounds, DiscoveryEffectPlan, DiscoveryOptions, DiscoverySourceMode, DiscoveryTerminal,
     GcRootState, admit_discovery_observation,
 };
-use kiln_core::types::{
+use kiln_types::{
     Alias, ContentId, EffectId, EvaluationId, ExternalRef, PipelineRevisionId, PolicyId, ProjectId,
     ProviderProfileId,
 };

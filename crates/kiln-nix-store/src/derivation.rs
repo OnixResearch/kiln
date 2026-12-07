@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use kiln_core::build::BuildConstraints;
-use kiln_core::types::{Alias, ContentId, Diagnostic};
+use kiln_ci_core::build::BuildConstraints;
+use kiln_types::{Alias, ContentId, Diagnostic};
 use nix_derivation::{Derivation, StorePath};
 
 use crate::{diagnostic, identity};

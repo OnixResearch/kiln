@@ -8,9 +8,9 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use kiln_core::build::{BuildEvaluationObservation, BuildEvaluationOutcome};
-use kiln_core::discovery::{CacheReadPolicy, RealizedOutputFact};
-use kiln_core::types::Diagnostic;
+use kiln_ci_core::build::{BuildEvaluationObservation, BuildEvaluationOutcome};
+use kiln_ci_core::discovery::{CacheReadPolicy, RealizedOutputFact};
+use kiln_types::Diagnostic;
 use nix_derivation::{CAHash, HashAlgorithm, NixHash, StoreDir};
 use nix_narinfo::{Compression, NarInfo, NarInfoBuilder, NixSignature};
 use serde::{Deserialize, Serialize};
@@ -693,11 +693,11 @@ mod tests {
 mod observation_tests {
     use super::*;
     use crate::nar::{NarBounds, input_facts};
-    use kiln_core::build::{
+    use kiln_ci_core::build::{
         BuildCacheKind, BuildEvaluationObservation, BuildEvaluationOutcome,
         BuildProductObservation, BuildStoreObjectObservation,
     };
-    use kiln_core::types::{
+    use kiln_types::{
         Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
     };
     use nix_derivation::StorePath;

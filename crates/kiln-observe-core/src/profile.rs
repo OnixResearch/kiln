@@ -1,7 +1,7 @@
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
-use kiln_core::types::{ContentId, CoreResult, Diagnostic};
+use kiln_types::{ContentId, CoreResult, Diagnostic};
 use serde::{Deserialize, Serialize};
 
 use crate::OBSERVATION_NON_CLAIMS;

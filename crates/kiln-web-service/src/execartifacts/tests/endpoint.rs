@@ -89,8 +89,8 @@ fn assert_route_capabilities_and_edge_cases(
     loaded: &super::super::ExecutionArtifactsProfile,
     artifacts_dir: &std::path::Path,
     ids: (
-        &kiln_core::types::ContentId,
-        &kiln_core::types::ContentId,
+        &kiln_types::ContentId,
+        &kiln_types::ContentId,
         u64,
     ),
 ) -> super::support::TestResult {

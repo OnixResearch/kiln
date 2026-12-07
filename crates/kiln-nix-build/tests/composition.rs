@@ -8,8 +8,8 @@ use kiln_adapter_nix::BoundedNixBuildRuntime;
 use kiln_adapter_nix::{
     NixBuildProcessOutput, NixBuildRuntime, ProcessInvocation, gc_root_directory,
 };
-use kiln_core::discovery::{CacheAdvisory, DiscoveredOutput, TaskProposal};
-use kiln_core::types::{ContentId, ExternalRef, ProviderProfileId, TaskId};
+use kiln_ci_core::discovery::{CacheAdvisory, DiscoveredOutput, TaskProposal};
+use kiln_types::{ContentId, ExternalRef, ProviderProfileId, TaskId};
 use kiln_nix_build::{
     NixBuildState, admit_task_derivation, build_task, plan_for_admitted_task, plan_for_task,
     profile_for_admitted_task, profile_for_task,
@@ -161,7 +161,7 @@ impl NixBuildRuntime for FakeRuntime {
                 .unwrap_or_else(|| task_derivation().0));
         }
         Err(kiln_provider_api::PortFailure::Domain(
-            kiln_core::types::Diagnostic::new(
+            kiln_types::Diagnostic::new(
                 "fixture_derivation",
                 "nix.derivation",
                 "fixture derivation is unavailable",
@@ -243,7 +243,7 @@ fn task_build_is_admitted_and_rooted() {
             .unwrap_or_else(|error| unreachable!("{error:?}"));
     assert_eq!(
         observation.outcome,
-        kiln_core::build::BuildEvaluationOutcome::Success
+        kiln_ci_core::build::BuildEvaluationOutcome::Success
     );
     assert_eq!(observation.products.len(), 1);
     assert_eq!(observation.constraints, plan.constraints);
@@ -320,7 +320,7 @@ fn live_task_build_is_admitted_and_rooted() {
             .unwrap_or_else(|_| unreachable!());
     assert_eq!(
         observation.outcome,
-        kiln_core::build::BuildEvaluationOutcome::Success
+        kiln_ci_core::build::BuildEvaluationOutcome::Success
     );
     assert_eq!(
         std::fs::read_to_string(&output_path).unwrap_or_else(|_| unreachable!()),

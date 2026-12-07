@@ -5,7 +5,7 @@
 //! The refusal vocabulary follows Lattice's coordinator transport contract
 //! (`docs/candidate-worker.md`, "Coordinator transport", Lattice `db64cd65`).
 
-use kiln_core::fair_admission::SettlementProvenance;
+use kiln_ci_core::fair_admission::SettlementProvenance;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;

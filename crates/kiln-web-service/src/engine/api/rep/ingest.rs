@@ -22,7 +22,7 @@ fn check_upload_binding(
         || run
             .observation
             .as_ref()
-            .is_none_or(|o| o.terminal || o.state == kiln_core::workflow::WorkflowState::Unknown)
+            .is_none_or(|o| o.terminal || o.state == kiln_ci_core::workflow::WorkflowState::Unknown)
         || !run
             .plan
             .nodes

@@ -1,23 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::Diagnostic;
-use kiln_core::cob::{
+use kiln_types::Diagnostic;
+use kiln_review_core::cob::{
     CobCapability, CobEffectPlan, CobObservation, CobProfile, plan_effect, select_profile,
 };
-use kiln_core::gating::{
+use kiln_ci_core::gating::{
     CandidateChange, CandidateSet, DependencyEdge, GateResult, MergePreflight, admit_merge,
     validate_candidate_set,
 };
-use kiln_core::hosting::{
+use kiln_review_core::hosting::{
     AcquisitionObservation, AcquisitionRoute, HostingProfile, HostingState, PublicationBundle,
     PublicationCandidate, SourceOnlyPublication, admit_source_only_publication,
     validate_publication_bundle,
 };
-use kiln_core::task_ops::{
+use kiln_ci_core::task_ops::{
     ControlKind, ControlRequest, CursorDecision, LogCursor, LogStreamMeta, StatusRecord,
     StatusSelection, WaitPredicate, admit_control, evaluate_wait, filter_status, validate_cursor,
 };
-use kiln_core::types::{
+use kiln_types::{
     Alias, AttemptId, BLAKE3_HEX_BYTES, CandidateId, CobObjectId, CobProfileId, CobSemanticStateId,
     ContentId, EffectId, EvaluationId, ExternalRef, PipelineRevisionId, PolicyId, ProjectId,
     ProviderProfileId, RunId, StreamId, TaskId,
@@ -165,7 +165,7 @@ fn unknown_cob_schema_fails_closed() {
     assert!(select_profile(&[profile], &observation, CobCapability::TypedRead).is_err());
 }
 
-fn status(outcome: kiln_core::domain::Outcome) -> StatusRecord {
+fn status(outcome: kiln_ci_core::domain::Outcome) -> StatusRecord {
     StatusRecord {
         project_id: ProjectId::new("project").unwrap_or_else(|_| unreachable!()),
         evaluation_id: EvaluationId::new("evaluation").unwrap_or_else(|_| unreachable!()),
@@ -174,15 +174,15 @@ fn status(outcome: kiln_core::domain::Outcome) -> StatusRecord {
         attempt_id: Some(AttemptId::new("attempt").unwrap_or_else(|_| unreachable!())),
         provider: ProviderProfileId::new("provider").unwrap_or_else(|_| unreachable!()),
         capacity_class: Alias::new("local").unwrap_or_else(|_| unreachable!()),
-        readiness: kiln_core::task_ops::ReadinessFacet::Ready,
-        execution: kiln_core::task_ops::ExecutionFacet::Running,
+        readiness: kiln_ci_core::task_ops::ReadinessFacet::Ready,
+        execution: kiln_ci_core::task_ops::ExecutionFacet::Running,
         outcome,
     }
 }
 
 #[test]
 fn status_filter_covers_every_exact_selection_dimension() {
-    let record = status(kiln_core::domain::Outcome::Success);
+    let record = status(kiln_ci_core::domain::Outcome::Success);
     let selection = StatusSelection {
         project_ids: BTreeSet::from([record.project_id.clone()]),
         evaluation_ids: BTreeSet::from([record.evaluation_id.clone()]),
@@ -202,11 +202,11 @@ fn status_filter_covers_every_exact_selection_dimension() {
 #[test]
 fn wait_predicate_is_read_only() {
     assert!(evaluate_wait(
-        &[status(kiln_core::domain::Outcome::Success)],
+        &[status(kiln_ci_core::domain::Outcome::Success)],
         WaitPredicate::AllTerminal
     ));
     assert!(!evaluate_wait(
-        &[status(kiln_core::domain::Outcome::Pending)],
+        &[status(kiln_ci_core::domain::Outcome::Pending)],
         WaitPredicate::AllTerminal
     ));
 }

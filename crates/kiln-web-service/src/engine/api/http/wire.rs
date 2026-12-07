@@ -28,11 +28,11 @@ pub(super) struct ReconcileRequest {
 #[serde(deny_unknown_fields)]
 pub(super) struct ControlRequest {
     pub(super) request_id: String,
-    pub(super) attempt_id: kiln_core::types::AttemptId,
+    pub(super) attempt_id: kiln_types::AttemptId,
     pub(super) expected_revision: u64,
     pub(super) expected_sequence: u64,
     #[serde(deserialize_with = "deserialize_execution")]
-    pub(super) execution: kiln_core::types::ExternalRef,
+    pub(super) execution: kiln_types::ExternalRef,
     pub(super) action: String,
 }
 
@@ -61,17 +61,17 @@ pub(crate) fn project_view(
 
 pub(crate) fn deserialize_execution<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<kiln_core::types::ExternalRef, D::Error> {
+) -> Result<kiln_types::ExternalRef, D::Error> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Fields {
         contract_version: u16,
-        provider_namespace: kiln_core::types::BoundedText,
-        native_kind: kiln_core::types::BoundedText,
-        native_id: kiln_core::types::BoundedText,
+        provider_namespace: kiln_types::BoundedText,
+        native_kind: kiln_types::BoundedText,
+        native_id: kiln_types::BoundedText,
     }
     let fields = <Fields as serde::Deserialize>::deserialize(deserializer)?;
-    let value = kiln_core::types::ExternalRef {
+    let value = kiln_types::ExternalRef {
         contract_version: fields.contract_version,
         provider_namespace: fields.provider_namespace,
         native_kind: fields.native_kind,
@@ -84,7 +84,7 @@ pub(crate) fn deserialize_execution<'de, D: serde::Deserializer<'de>>(
             &value.native_id,
         ]
         .iter()
-        .any(|s| s.as_str().is_empty() || s.as_str().len() > kiln_core::types::DEFAULT_MAX_ID_BYTES)
+        .any(|s| s.as_str().is_empty() || s.as_str().len() > kiln_types::DEFAULT_MAX_ID_BYTES)
     {
         return Err(serde::de::Error::custom(
             "invalid canonical execution reference",

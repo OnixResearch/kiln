@@ -72,9 +72,9 @@ pub(super) fn relative(destination: &str) -> Result<std::path::PathBuf, String> 
 /// Write every planned entry with create-new, in writable modes.
 pub(super) fn write_entries(
     root: &std::path::Path,
-    entries: &[kiln_core::projection::materialization::PlannedEntry],
+    entries: &[kiln_review_core::projection::materialization::PlannedEntry],
     mut bytes: impl FnMut(
-        &kiln_core::projection::materialization::PlannedEntry,
+        &kiln_review_core::projection::materialization::PlannedEntry,
     ) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
     for entry in entries {
@@ -110,7 +110,7 @@ pub(super) fn write_entries(
 /// The bytes of a planned Git blob, verified against its object identity.
 pub(super) fn blob(
     repository: &git2::Repository,
-    entry: &kiln_core::projection::materialization::PlannedEntry,
+    entry: &kiln_review_core::projection::materialization::PlannedEntry,
 ) -> Result<Vec<u8>, String> {
     let oid = blob_oid(entry)?;
     let blob = repository
@@ -128,7 +128,7 @@ pub(super) fn blob(
 }
 
 fn blob_oid(
-    entry: &kiln_core::projection::materialization::PlannedEntry,
+    entry: &kiln_review_core::projection::materialization::PlannedEntry,
 ) -> Result<git2::Oid, String> {
     if entry.object.provider_namespace.as_str() != "git"
         || entry.object.native_kind.as_str() != "blob"
@@ -145,7 +145,7 @@ fn blob_oid(
 /// Make a complete input immutable: read-only files and directories.
 pub(super) fn seal(
     root: &std::path::Path,
-    entries: &[kiln_core::projection::materialization::PlannedEntry],
+    entries: &[kiln_review_core::projection::materialization::PlannedEntry],
 ) -> Result<(), String> {
     for entry in entries {
         let mode = if entry.executable {
@@ -194,7 +194,7 @@ fn seal_directories(root: &std::path::Path) -> Result<(), String> {
 /// contents matching their objects.
 pub(super) fn verify_input(
     root: &std::path::Path,
-    plan: &kiln_core::projection::materialization::MaterializationPlan,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
 ) -> Result<(), String> {
     let mut found = list_files(root)?;
     found.sort();

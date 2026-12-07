@@ -7,8 +7,8 @@
 //! BLAKE3 replay key; it performs no I/O.
 
 use kiln_codec::encode_and_identify;
-use kiln_core::types::ContentId;
-use kiln_core::untrusted::{PullRequestTrustFacts, TrustDecision, UntrustedPullRequests, classify};
+use kiln_types::ContentId;
+use kiln_ci_core::untrusted::{PullRequestTrustFacts, TrustDecision, UntrustedPullRequests, classify};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -28,7 +28,7 @@ pub const MAXIMUM_PUSH_OPTION_BYTES: usize = 1024;
 pub const MAXIMUM_NAMED_WORKFLOWS: usize = 64;
 const MAXIMUM_REPLAY_BYTES: usize = 65_536;
 
-pub use kiln_core::untrusted::UntrustedReason;
+pub use kiln_ci_core::untrusted::UntrustedReason;
 
 /// GitHub-style author association that #12 counts as push access; Tangled
 /// grants it to the profile's pinned trusted actors.

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use preserves::IOValue;
 use serde::Serialize;
 use serde::de::DeserializeOwned;

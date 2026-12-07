@@ -4,8 +4,8 @@ use kiln_adapter_lattice::{
     LatticeAdapterLimits, LatticeProfile, PINNED_LATTICE_CONTRACT_LICENSE, PINNED_LATTICE_REVISION,
     PINNED_LATTICE_SOURCE,
 };
-use kiln_core::types::{Alias, ContentId, Diagnostic, ProviderProfileId};
-use kiln_core::workflow::{
+use kiln_types::{Alias, ContentId, Diagnostic, ProviderProfileId};
+use kiln_ci_core::workflow::{
     WorkflowBounds, WorkflowControls, WorkflowEdge, WorkflowEffectClass, WorkflowNode,
 };
 use kiln_provider_api::{PortFailure, PortResult};
@@ -225,7 +225,7 @@ pub fn admit_config(config: RadicleShellConfig) -> PortResult<AdmittedRadicleCon
             "Radicle shell transport profile is invalid",
         )
     })?;
-    let _policy = kiln_core::types::PolicyId::new(config.workflow.policy_id.clone())?;
+    let _policy = kiln_types::PolicyId::new(config.workflow.policy_id.clone())?;
     let _platform = Alias::new(config.workflow.platform.clone())?;
     let _nodes = workflow_nodes(&config.workflow)?;
     let _edges = workflow_edges(&config.workflow)?;

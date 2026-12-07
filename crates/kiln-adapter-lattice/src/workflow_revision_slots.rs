@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     CompiledWorkflow, FactMeta, FactRef, InventoryFragment, InventoryJoins, InventoryKind,
     MAX_EXACT_NUMBER, MAX_INVENTORY_ITEMS, MAX_WORKFLOW_PINNED_SESSIONS, MAX_WORKFLOW_REVISIONS,
     PinStatus, SelectionKind, SourceObservation, WorkerPairing, WorkflowPin, WorkflowRevision,

@@ -47,7 +47,7 @@ fn sample_snapshot_issues() -> serde_json::Value {
     })
 }
 
-fn verify_snapshot_works_and_ranking(works: &[&kiln_core::implementation::ImplementationWork]) {
+fn verify_snapshot_works_and_ranking(works: &[&kiln_impl_core::ImplementationWork]) {
     let first = works.first().unwrap_or_else(|| unreachable!());
     let second = works.get(1).unwrap_or_else(|| unreachable!());
     assert_eq!(first.title, "ENG-101: Urgent task");
@@ -58,14 +58,14 @@ fn verify_snapshot_works_and_ranking(works: &[&kiln_core::implementation::Implem
     let alias = first.aliases.first().unwrap_or_else(|| unreachable!());
     assert_eq!(
         alias.kind,
-        kiln_core::implementation::WorkSourceKind::LinearIssue
+        kiln_impl_core::WorkSourceKind::LinearIssue
     );
     assert_eq!(alias.native_id, "ENG-101");
     assert_eq!(alias.source.provider_namespace.as_str(), "linear");
     assert_eq!(alias.source.native_kind.as_str(), "issue");
     assert_eq!(alias.source.native_id.as_str(), "ENG-101");
 
-    let enrollment = kiln_core::implementation::Enrollment {
+    let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from(["onixresearch/kiln".to_owned()]),
         actors: std::collections::BTreeSet::from(["operator".to_owned()]),
     };
@@ -73,14 +73,14 @@ fn verify_snapshot_works_and_ranking(works: &[&kiln_core::implementation::Implem
     for work in works {
         assert!(matches!(
             ledger.admit(work, None, &enrollment),
-            Ok(kiln_core::implementation::AdmissionDecision::Admitted {
-                eligibility: kiln_core::implementation::Eligibility::Ready,
+            Ok(kiln_impl_core::AdmissionDecision::Admitted {
+                eligibility: kiln_impl_core::Eligibility::Ready,
                 ..
             })
         ));
         assert!(matches!(
             ledger.admit(work, None, &enrollment),
-            Ok(kiln_core::implementation::AdmissionDecision::Duplicate { .. })
+            Ok(kiln_impl_core::AdmissionDecision::Duplicate { .. })
         ));
     }
     let ranked = ledger.ranked();
@@ -101,7 +101,7 @@ fn snapshot_admission_projects_work_maps_priority_filters_team_state_labels_and_
     let admission = super::admit_linear_snapshot(&policy, 7, &bytes)
         .unwrap_or_else(|error| unreachable!("{error:?}"));
 
-    let works: Vec<&kiln_core::implementation::ImplementationWork> = admission
+    let works: Vec<&kiln_impl_core::ImplementationWork> = admission
         .admissions
         .iter()
         .filter_map(|item| match item {
@@ -174,15 +174,15 @@ fn blocked_by_relations_block_work_until_blocker_completes() {
     };
     assert_eq!(work_v1.dependencies.len(), 1);
 
-    let enrollment = kiln_core::implementation::Enrollment {
+    let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from(["onixresearch/kiln".to_owned()]),
         actors: std::collections::BTreeSet::from(["operator".to_owned()]),
     };
     let mut ledger = crate::defaults::empty_work_ledger().unwrap_or_else(|_| unreachable!());
     assert!(matches!(
         ledger.admit(work_v1, None, &enrollment),
-        Ok(kiln_core::implementation::AdmissionDecision::Admitted {
-            eligibility: kiln_core::implementation::Eligibility::Blocked { .. },
+        Ok(kiln_impl_core::AdmissionDecision::Admitted {
+            eligibility: kiln_impl_core::Eligibility::Blocked { .. },
             ..
         })
     ));
@@ -198,7 +198,7 @@ fn blocked_by_relations_block_work_until_blocker_completes() {
     assert!(work_v2.dependencies.is_empty());
     assert!(matches!(
         ledger.admit(work_v2, None, &enrollment),
-        Ok(kiln_core::implementation::AdmissionDecision::Superseded { .. })
+        Ok(kiln_impl_core::AdmissionDecision::Superseded { .. })
     ));
     assert_eq!(ledger.ranked().len(), 1);
 }

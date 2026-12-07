@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use bounded_exec::ExecutionLimits;
-use kiln_core::build::{
+use kiln_ci_core::build::{
     BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome, BuildLogChunk,
     BuildLogReadRequest, BuildStoreObjectObservation, admit_build_evaluation,
 };
-use kiln_core::types::{ContentId, Diagnostic, EffectId};
+use kiln_types::{ContentId, Diagnostic, EffectId};
 use kiln_nix_store::nar::NarBounds;
 use kiln_provider_api::{BuildPort, PortFailure, PortResult};
 
@@ -179,7 +179,7 @@ impl<R: MantleRuntime> MantleAdapter<R> {
 }
 
 impl<R: MantleRuntime> BuildPort for MantleAdapter<R> {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.profile.provider
     }
 

@@ -1,8 +1,8 @@
 // r[impl kiln.storage.web_lock_free_io]
 pub(crate) struct RefreshPlan {
     pub(crate) run_id: String,
-    plan: kiln_core::workflow::WorkflowEffectPlan,
-    previous_execution: Option<kiln_core::types::ExternalRef>,
+    plan: kiln_ci_core::workflow::WorkflowEffectPlan,
+    previous_execution: Option<kiln_types::ExternalRef>,
     previous_sequence: Option<u64>,
     is_unknown: bool,
     is_known: bool,
@@ -13,7 +13,7 @@ pub(crate) enum RefreshOutcome {
     RecoveryIdentityMismatch,
     Observed {
         recovered_known: bool,
-        result: Box<kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation>>,
+        result: Box<kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation>>,
     },
 }
 
@@ -26,7 +26,7 @@ pub(crate) fn execute_refresh(plan: &RefreshPlan) -> Result<RefreshOutcome, Stri
     if !plan.is_known {
         match port.recover_dispatch(&plan.plan) {
             Ok(recovered) => {
-                if kiln_core::workflow::admit_workflow_observation(&plan.plan, &recovered).is_err()
+                if kiln_ci_core::workflow::admit_workflow_observation(&plan.plan, &recovered).is_err()
                     || plan
                         .previous_execution
                         .as_ref()
@@ -320,7 +320,7 @@ impl crate::engine::Engine {
     pub(crate) fn accept(
         &mut self,
         id: &str,
-        result: kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation>,
+        result: kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation>,
     ) -> Result<(), String> {
         let observation = match result {
             Err(failure) => return self.fail_unknown(id, failure_code(&failure)),
@@ -328,7 +328,7 @@ impl crate::engine::Engine {
         };
         let now = crate::engine::host_time_ms()?;
         let run = self.state.runs.get_mut(id).ok_or("run missing")?;
-        let outcome = kiln_core::workflow::admit_workflow_observation(&run.plan, &observation);
+        let outcome = kiln_ci_core::workflow::admit_workflow_observation(&run.plan, &observation);
         if outcome.is_err()
             || run.observation.as_ref().is_some_and(|prior| {
                 prior.execution != observation.execution
@@ -369,7 +369,7 @@ fn failure_code(failure: &kiln_provider_api::PortFailure) -> &'static str {
 
 fn update_observation_timing(
     run: &mut crate::engine::model::RunRecord,
-    observation: &kiln_core::workflow::WorkflowObservation,
+    observation: &kiln_ci_core::workflow::WorkflowObservation,
     now: u64,
 ) {
     if run.created_at_ms.is_none() {
@@ -378,8 +378,8 @@ fn update_observation_timing(
     if run.started_at_ms.is_none()
         && matches!(
             observation.state,
-            kiln_core::workflow::WorkflowState::Running
-                | kiln_core::workflow::WorkflowState::Paused
+            kiln_ci_core::workflow::WorkflowState::Running
+                | kiln_ci_core::workflow::WorkflowState::Paused
         )
     {
         run.started_at_ms = Some(now);
@@ -392,7 +392,7 @@ fn update_observation_timing(
             .node_timing
             .entry(node.node_id.as_str().to_owned())
             .or_default();
-        if node.state == kiln_core::workflow::WorkflowNodeState::Running
+        if node.state == kiln_ci_core::workflow::WorkflowNodeState::Running
             && timing.started_at_ms.is_none()
         {
             timing.started_at_ms = Some(now);
@@ -405,8 +405,8 @@ fn update_observation_timing(
 
 fn apply_observation_outcome(
     run: &mut crate::engine::model::RunRecord,
-    observation: &kiln_core::workflow::WorkflowObservation,
-    outcome: Result<kiln_core::domain::Outcome, kiln_core::types::Diagnostic>,
+    observation: &kiln_ci_core::workflow::WorkflowObservation,
+    outcome: Result<kiln_ci_core::domain::Outcome, kiln_types::Diagnostic>,
 ) -> Result<(), String> {
     if observation.state.is_terminal() {
         run.complete(
@@ -414,20 +414,20 @@ fn apply_observation_outcome(
             Some(observation.execution.clone()),
         )?;
         run.phase = "terminal".into();
-    } else if observation.state == kiln_core::workflow::WorkflowState::Unknown {
+    } else if observation.state == kiln_ci_core::workflow::WorkflowState::Unknown {
         run.mark_unknown()?;
         run.phase = "unknown".into();
     } else {
-        if run.outcome() == kiln_core::domain::Outcome::Unknown
+        if run.outcome() == kiln_ci_core::domain::Outcome::Unknown
             && matches!(
                 observation.state,
-                kiln_core::workflow::WorkflowState::Running
-                    | kiln_core::workflow::WorkflowState::Paused
+                kiln_ci_core::workflow::WorkflowState::Running
+                    | kiln_ci_core::workflow::WorkflowState::Paused
             )
         {
-            run.apply(kiln_core::domain::Command::ReconcileAttempt {
+            run.apply(kiln_ci_core::domain::Command::ReconcileAttempt {
                 attempt_id: run.plan.attempt_id.clone(),
-                outcome: kiln_core::domain::Outcome::Pending,
+                outcome: kiln_ci_core::domain::Outcome::Pending,
                 external_reference: Some(observation.execution.clone()),
             })?;
         }
@@ -481,8 +481,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) struct BlockingPort {
-        profile: kiln_core::provider::CapabilityProfile,
-        last_plan: Option<kiln_core::workflow::WorkflowEffectPlan>,
+        profile: kiln_ci_core::provider::CapabilityProfile,
+        last_plan: Option<kiln_ci_core::workflow::WorkflowEffectPlan>,
         seq: u64,
         complete_on_observe: bool,
         observe_gate: Option<std::sync::Arc<BarrierGate>>,
@@ -491,7 +491,7 @@ pub(crate) mod tests {
 
     impl BlockingPort {
         pub(crate) fn new(
-            profile: kiln_core::provider::CapabilityProfile,
+            profile: kiln_ci_core::provider::CapabilityProfile,
             complete_on_observe: bool,
             observe_gate: Option<std::sync::Arc<BarrierGate>>,
             control_gate: Option<std::sync::Arc<BarrierGate>>,
@@ -508,14 +508,14 @@ pub(crate) mod tests {
 
         fn build_observation(
             &mut self,
-            plan: &kiln_core::workflow::WorkflowEffectPlan,
-            state: kiln_core::workflow::WorkflowState,
-            node_state: kiln_core::workflow::WorkflowNodeState,
-            outcome: kiln_core::domain::Outcome,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+            plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+            state: kiln_ci_core::workflow::WorkflowState,
+            node_state: kiln_ci_core::workflow::WorkflowNodeState,
+            outcome: kiln_ci_core::domain::Outcome,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             self.seq = self.seq.saturating_add(1);
             let execution =
-                kiln_core::types::ExternalRef::new("lattice", "execution", "exec-lockfree-1")
+                kiln_types::ExternalRef::new("lattice", "execution", "exec-lockfree-1")
                     .map_err(|_| {
                         kiln_provider_api::PortFailure::Infrastructure(
                             kiln_provider_api::InfrastructureFailure {
@@ -525,7 +525,7 @@ pub(crate) mod tests {
                         )
                     })?;
             let workflow =
-                kiln_core::types::ExternalRef::new("lattice", "workflow", "wf-lockfree-1")
+                kiln_types::ExternalRef::new("lattice", "workflow", "wf-lockfree-1")
                     .map_err(|_| {
                         kiln_provider_api::PortFailure::Infrastructure(
                             kiln_provider_api::InfrastructureFailure {
@@ -535,7 +535,7 @@ pub(crate) mod tests {
                         )
                     })?;
             let adapter =
-                kiln_core::types::ExternalRef::new("lattice", "adapter", "local").map_err(
+                kiln_types::ExternalRef::new("lattice", "adapter", "local").map_err(
                     |_| {
                         kiln_provider_api::PortFailure::Infrastructure(
                             kiln_provider_api::InfrastructureFailure {
@@ -547,7 +547,7 @@ pub(crate) mod tests {
                 )?;
             let receipt = if state.is_terminal() {
                 Some(
-                    kiln_core::types::ExternalRef::new("lattice", "receipt", "rcpt-lockfree-1")
+                    kiln_types::ExternalRef::new("lattice", "receipt", "rcpt-lockfree-1")
                         .map_err(|_| {
                             kiln_provider_api::PortFailure::Infrastructure(
                                 kiln_provider_api::InfrastructureFailure {
@@ -562,12 +562,12 @@ pub(crate) mod tests {
             };
             let node_receipt = if matches!(
                 node_state,
-                kiln_core::workflow::WorkflowNodeState::Completed
-                    | kiln_core::workflow::WorkflowNodeState::Failed
-                    | kiln_core::workflow::WorkflowNodeState::Cancelled
+                kiln_ci_core::workflow::WorkflowNodeState::Completed
+                    | kiln_ci_core::workflow::WorkflowNodeState::Failed
+                    | kiln_ci_core::workflow::WorkflowNodeState::Cancelled
             ) {
                 Some(
-                    kiln_core::types::ExternalRef::new("lattice", "node_receipt", "nrcpt-1")
+                    kiln_types::ExternalRef::new("lattice", "node_receipt", "nrcpt-1")
                         .map_err(|_| {
                             kiln_provider_api::PortFailure::Infrastructure(
                                 kiln_provider_api::InfrastructureFailure {
@@ -583,16 +583,16 @@ pub(crate) mod tests {
             let nodes = plan
                 .nodes
                 .iter()
-                .map(|node| kiln_core::workflow::WorkflowNodeObservation {
+                .map(|node| kiln_ci_core::workflow::WorkflowNodeObservation {
                     node_id: node.id.clone(),
                     state: node_state,
                     terminal: node_state.is_terminal(),
-                    successful: node_state == kiln_core::workflow::WorkflowNodeState::Completed,
+                    successful: node_state == kiln_ci_core::workflow::WorkflowNodeState::Completed,
                     adapter: adapter.clone(),
                     receipt: node_receipt.clone(),
                 })
                 .collect();
-            Ok(kiln_core::workflow::WorkflowObservation {
+            Ok(kiln_ci_core::workflow::WorkflowObservation {
                 effect_id: plan.effect_id.clone(),
                 attempt_id: plan.attempt_id.clone(),
                 candidate_id: plan.candidate_id.clone(),
@@ -605,7 +605,7 @@ pub(crate) mod tests {
                 sequence: self.seq,
                 state,
                 terminal: state.is_terminal(),
-                successful: outcome == kiln_core::domain::Outcome::Success,
+                successful: outcome == kiln_ci_core::domain::Outcome::Success,
                 outcome,
                 nodes,
                 logs: Vec::new(),
@@ -615,40 +615,40 @@ pub(crate) mod tests {
     }
 
     impl kiln_provider_api::WorkflowPort for BlockingPort {
-        fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+        fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
             &self.profile
         }
 
         fn dispatch(
             &mut self,
-            plan: &kiln_core::workflow::WorkflowEffectPlan,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+            plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             self.last_plan = Some(plan.clone());
             self.build_observation(
                 plan,
-                kiln_core::workflow::WorkflowState::Running,
-                kiln_core::workflow::WorkflowNodeState::Running,
-                kiln_core::domain::Outcome::Pending,
+                kiln_ci_core::workflow::WorkflowState::Running,
+                kiln_ci_core::workflow::WorkflowNodeState::Running,
+                kiln_ci_core::domain::Outcome::Pending,
             )
         }
 
         fn recover_dispatch(
             &mut self,
-            plan: &kiln_core::workflow::WorkflowEffectPlan,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+            plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             self.last_plan = Some(plan.clone());
             self.build_observation(
                 plan,
-                kiln_core::workflow::WorkflowState::Running,
-                kiln_core::workflow::WorkflowNodeState::Running,
-                kiln_core::domain::Outcome::Pending,
+                kiln_ci_core::workflow::WorkflowState::Running,
+                kiln_ci_core::workflow::WorkflowNodeState::Running,
+                kiln_ci_core::domain::Outcome::Pending,
             )
         }
 
         fn observe(
             &mut self,
-            _id: &kiln_core::types::EffectId,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+            _id: &kiln_types::EffectId,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             if let Some(gate) = &self.observe_gate {
                 gate.wait_if_armed();
             }
@@ -663,24 +663,24 @@ pub(crate) mod tests {
             if self.complete_on_observe {
                 self.build_observation(
                     &plan,
-                    kiln_core::workflow::WorkflowState::Completed,
-                    kiln_core::workflow::WorkflowNodeState::Completed,
-                    kiln_core::domain::Outcome::Success,
+                    kiln_ci_core::workflow::WorkflowState::Completed,
+                    kiln_ci_core::workflow::WorkflowNodeState::Completed,
+                    kiln_ci_core::domain::Outcome::Success,
                 )
             } else {
                 self.build_observation(
                     &plan,
-                    kiln_core::workflow::WorkflowState::Running,
-                    kiln_core::workflow::WorkflowNodeState::Running,
-                    kiln_core::domain::Outcome::Pending,
+                    kiln_ci_core::workflow::WorkflowState::Running,
+                    kiln_ci_core::workflow::WorkflowNodeState::Running,
+                    kiln_ci_core::domain::Outcome::Pending,
                 )
             }
         }
 
         fn control(
             &mut self,
-            _request: &kiln_core::workflow::WorkflowControlRequest,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+            _request: &kiln_ci_core::workflow::WorkflowControlRequest,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             if let Some(gate) = &self.control_gate {
                 gate.wait_if_armed();
             }
@@ -694,16 +694,16 @@ pub(crate) mod tests {
             })?;
             self.build_observation(
                 &plan,
-                kiln_core::workflow::WorkflowState::Cancelled,
-                kiln_core::workflow::WorkflowNodeState::Cancelled,
-                kiln_core::domain::Outcome::Cancelled,
+                kiln_ci_core::workflow::WorkflowState::Cancelled,
+                kiln_ci_core::workflow::WorkflowNodeState::Cancelled,
+                kiln_ci_core::domain::Outcome::Cancelled,
             )
         }
 
         fn read_log(
             &mut self,
-            _request: &kiln_core::workflow::WorkflowLogReadRequest,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowLogChunk> {
+            _request: &kiln_ci_core::workflow::WorkflowLogReadRequest,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowLogChunk> {
             Err(kiln_provider_api::PortFailure::Infrastructure(
                 kiln_provider_api::InfrastructureFailure {
                     code: "unused".into(),
@@ -714,8 +714,8 @@ pub(crate) mod tests {
 
         fn reconcile(
             &mut self,
-            id: &kiln_core::types::EffectId,
-        ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+            id: &kiln_types::EffectId,
+        ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
             self.observe(id)
         }
     }
@@ -931,7 +931,7 @@ pub(crate) mod tests {
             .map_err(|_| "engine mutex poisoned".to_owned())?;
         let run = guard.state.runs.get(&run_id).ok_or("run missing")?;
         assert_eq!(run.phase, "terminal");
-        assert_eq!(run.outcome(), kiln_core::domain::Outcome::Success);
+        assert_eq!(run.outcome(), kiln_ci_core::domain::Outcome::Success);
         assert_eq!(run.observation.as_ref().map(|obs| obs.sequence), Some(2));
         Ok(())
     }
@@ -1024,7 +1024,7 @@ pub(crate) mod tests {
             .map_err(|_| "engine mutex poisoned".to_owned())?;
         let run = guard.state.runs.get(&run_id).ok_or("run missing")?;
         assert_eq!(run.phase, "terminal");
-        assert_eq!(run.outcome(), kiln_core::domain::Outcome::Cancelled);
+        assert_eq!(run.outcome(), kiln_ci_core::domain::Outcome::Cancelled);
         Ok(())
     }
 }

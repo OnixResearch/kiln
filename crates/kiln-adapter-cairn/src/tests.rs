@@ -10,11 +10,11 @@ use cairn_gate_contract::{
     GateRequest as CairnGateRequest, GateResult as CairnGateResult, Identity, result_identity,
     validate_request as validate_cairn_request, validate_result as validate_cairn_result,
 };
-use kiln_core::gating::{
+use kiln_ci_core::gating::{
     CandidateChange, CandidateSet, GateEffectPlan, GateEvaluationOutcome, GateTarget,
     LifecycleGateStage,
 };
-use kiln_core::types::{
+use kiln_types::{
     CandidateId, ContentId, EffectId, ExternalRef, PipelineRevisionId, PolicyId, ProviderProfileId,
 };
 use kiln_provider_api::{GatePort, PortResult};

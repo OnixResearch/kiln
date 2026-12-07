@@ -9,8 +9,8 @@ use std::path::{Component, Path};
 
 use cairn_core::{adapt_cairn_sync_archive_receipt, canonical_json_hash};
 use git2::{ErrorCode, ObjectType, Oid, Repository, Tree};
-use kiln_core::implementation::{PublicationRecord, WorkSourceKind};
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_impl_core::{PublicationRecord, WorkSourceKind};
+use kiln_types::{ContentId, ExternalRef};
 use kiln_implementer::publication_effects::{
     CairnLifecycleAction, CairnLifecycleBinding, CairnLifecycleObservation,
 };
@@ -63,12 +63,12 @@ pub fn observe_reviewed_lifecycle(
 /// Consume independently retained native-Git receipt data without manufacturing a PR record.
 pub fn observe_native_git_lifecycle(
     repository: &Path,
-    native: &kiln_core::implementation::NativeGitReceipt,
+    native: &kiln_impl_core::NativeGitReceipt,
     binding: &CairnLifecycleBinding,
     receipt_path: &str,
     authoritative_report_path: &Path,
 ) -> Result<CairnLifecycleObservation, String> {
-    if native.schema != kiln_core::implementation::NATIVE_GIT_RECEIPT_SCHEMA
+    if native.schema != kiln_impl_core::NATIVE_GIT_RECEIPT_SCHEMA
         || native.resulting_commit != native.candidate
         || binding.source.kind != WorkSourceKind::CairnTask
         || binding.candidate != native.candidate
@@ -391,7 +391,7 @@ fn read_json_file(path: &Path) -> Result<Value, String> {
 fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
-fn diagnostic(error: kiln_core::types::Diagnostic) -> String {
+fn diagnostic(error: kiln_types::Diagnostic) -> String {
     format!("{}: {}", error.code, error.message)
 }
 

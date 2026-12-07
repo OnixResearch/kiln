@@ -1,7 +1,7 @@
-use kiln_core::forge_projection::{AttributeStatus, CommitState, MAX_MATRIX_PAGE_SIZE};
+use kiln_ci_core::forge_projection::{AttributeStatus, CommitState, MAX_MATRIX_PAGE_SIZE};
 
-fn check(name: &str, outcome: &str) -> kiln_core::change_review::CiCheck {
-    kiln_core::change_review::CiCheck {
+fn check(name: &str, outcome: &str) -> kiln_review_core::change_review::CiCheck {
+    kiln_review_core::change_review::CiCheck {
         name: name.to_owned(),
         kind: "test".to_owned(),
         outcome: outcome.to_owned(),
@@ -14,9 +14,9 @@ fn fact(
     ordinal: u64,
     terminal: bool,
     success: bool,
-    checks: Vec<kiln_core::change_review::CiCheck>,
-) -> kiln_core::change_review::CiFact {
-    kiln_core::change_review::CiFact {
+    checks: Vec<kiln_review_core::change_review::CiCheck>,
+) -> kiln_review_core::change_review::CiFact {
+    kiln_review_core::change_review::CiFact {
         project: "kiln".to_owned(),
         repository: "https://github.com/OnixResearch/kiln.git".to_owned(),
         revision: revision.to_string().repeat(40),
@@ -67,7 +67,7 @@ fn matrix_query_admits_bounded_parameters_and_rejects_everything_else() {
     let encoded = query("/api/v1/ci/matrix?repo=OnixResearch%2Fkiln");
     assert_eq!(
         encoded.page.limit(),
-        kiln_core::forge_projection::DEFAULT_MATRIX_PAGE_SIZE
+        kiln_ci_core::forge_projection::DEFAULT_MATRIX_PAGE_SIZE
     );
     let over = format!(
         "/api/v1/ci/matrix?repo=a/b&limit={}",
@@ -222,18 +222,18 @@ fn terminal_failed_gate_never_projects_green_matrix() {
     );
 }
 
-fn step_log_key(attempt: &str, step: &str) -> kiln_core::ci_scheduler::step_logs::StepLogKey {
-    kiln_core::ci_scheduler::step_logs::StepLogKey {
-        attempt_id: kiln_core::types::AttemptId::new(attempt).unwrap_or_else(|_| unreachable!()),
-        step_id: kiln_core::types::Alias::new(step).unwrap_or_else(|_| unreachable!()),
+fn step_log_key(attempt: &str, step: &str) -> kiln_ci_core::ci_scheduler::step_logs::StepLogKey {
+    kiln_ci_core::ci_scheduler::step_logs::StepLogKey {
+        attempt_id: kiln_types::AttemptId::new(attempt).unwrap_or_else(|_| unreachable!()),
+        step_id: kiln_types::Alias::new(step).unwrap_or_else(|_| unreachable!()),
     }
 }
 
 fn sample_log_book() -> (
-    kiln_core::ci_scheduler::step_logs::StepLogKey,
-    kiln_core::ci_scheduler::step_logs::StepLogBook,
+    kiln_ci_core::ci_scheduler::step_logs::StepLogKey,
+    kiln_ci_core::ci_scheduler::step_logs::StepLogBook,
 ) {
-    use kiln_core::ci_scheduler::step_logs::{
+    use kiln_ci_core::ci_scheduler::step_logs::{
         LogChannel, SecretRedactor, StepLogBook, StepLogBounds,
     };
 
@@ -260,7 +260,7 @@ fn sample_log_book() -> (
 // r[verify kiln.ci.logs.indexed]
 #[test]
 fn logs_query_parser_admits_range_cursor_sse_and_rejects_invalid_inputs() {
-    use kiln_core::ci_scheduler::step_logs::{LogChannel, LogOffset, LogSequence};
+    use kiln_ci_core::ci_scheduler::step_logs::{LogChannel, LogOffset, LogSequence};
 
     let range = super::parse_logs_query(
         "/api/v1/ci/logs?attempt_id=attempt-1&step_id=build&channel=stdout&offset=12&limit=512",

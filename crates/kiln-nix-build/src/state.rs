@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use kiln_adapter_nix::{
     BoundedNixBuildRuntime, NixBuildProfile, NixBuildProfileConfig, NixBuildRuntime,
 };
-use kiln_core::build::{BuildEffectPlan, BuildEvaluationObservation};
-use kiln_core::discovery::TaskProposal;
-use kiln_core::types::Diagnostic;
+use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationObservation};
+use kiln_ci_core::discovery::TaskProposal;
+use kiln_types::Diagnostic;
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 

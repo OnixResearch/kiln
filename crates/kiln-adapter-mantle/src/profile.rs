@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use kiln_core::domain::Outcome;
-use kiln_core::provider::{
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::provider::{
     CapabilityProfile, Operation, OperationRequest, ProviderLimits, ProviderRole, admit_operation,
 };
-use kiln_core::types::{
+use kiln_types::{
     CONTRACT_VERSION_V1, ContentId, Diagnostic, ExternalRef, ProviderProfileId,
 };
 use kiln_provider_api::{PortFailure, PortResult, role_matches_port};

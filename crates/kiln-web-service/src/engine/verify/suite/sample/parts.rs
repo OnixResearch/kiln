@@ -1,43 +1,43 @@
 //! Observation, provenance, and RunRecord state-transition builders for fixtures.
 
 fn map_outcome_states(
-    outcome: kiln_core::domain::Outcome,
+    outcome: kiln_ci_core::domain::Outcome,
 ) -> (
-    kiln_core::workflow::WorkflowState,
-    kiln_core::workflow::WorkflowNodeState,
+    kiln_ci_core::workflow::WorkflowState,
+    kiln_ci_core::workflow::WorkflowNodeState,
 ) {
     match outcome {
-        kiln_core::domain::Outcome::Success => (
-            kiln_core::workflow::WorkflowState::Completed,
-            kiln_core::workflow::WorkflowNodeState::Completed,
+        kiln_ci_core::domain::Outcome::Success => (
+            kiln_ci_core::workflow::WorkflowState::Completed,
+            kiln_ci_core::workflow::WorkflowNodeState::Completed,
         ),
-        kiln_core::domain::Outcome::Unknown => (
-            kiln_core::workflow::WorkflowState::Unknown,
-            kiln_core::workflow::WorkflowNodeState::Unknown,
+        kiln_ci_core::domain::Outcome::Unknown => (
+            kiln_ci_core::workflow::WorkflowState::Unknown,
+            kiln_ci_core::workflow::WorkflowNodeState::Unknown,
         ),
-        kiln_core::domain::Outcome::Pending
-        | kiln_core::domain::Outcome::DomainFailure
-        | kiln_core::domain::Outcome::Denied
-        | kiln_core::domain::Outcome::Cancelled
-        | kiln_core::domain::Outcome::TimedOut
-        | kiln_core::domain::Outcome::ProviderError => (
-            kiln_core::workflow::WorkflowState::Failed,
-            kiln_core::workflow::WorkflowNodeState::Failed,
+        kiln_ci_core::domain::Outcome::Pending
+        | kiln_ci_core::domain::Outcome::DomainFailure
+        | kiln_ci_core::domain::Outcome::Denied
+        | kiln_ci_core::domain::Outcome::Cancelled
+        | kiln_ci_core::domain::Outcome::TimedOut
+        | kiln_ci_core::domain::Outcome::ProviderError => (
+            kiln_ci_core::workflow::WorkflowState::Failed,
+            kiln_ci_core::workflow::WorkflowNodeState::Failed,
         ),
     }
 }
 
 pub(super) fn build_observation(
-    plan: &kiln_core::workflow::WorkflowEffectPlan,
-    profile_id: &kiln_core::types::ContentId,
-    execution: &kiln_core::types::ExternalRef,
+    plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    profile_id: &kiln_types::ContentId,
+    execution: &kiln_types::ExternalRef,
     artifact_hash: &str,
-    outcome: kiln_core::domain::Outcome,
-) -> Result<kiln_core::workflow::WorkflowObservation, String> {
+    outcome: kiln_ci_core::domain::Outcome,
+) -> Result<kiln_ci_core::workflow::WorkflowObservation, String> {
     let (workflow_state, node_state) = map_outcome_states(outcome);
-    let receipt = kiln_core::types::ExternalRef::new("kiln", "check-evidence", artifact_hash)
+    let receipt = kiln_types::ExternalRef::new("kiln", "check-evidence", artifact_hash)
         .map_err(crate::engine::verify::proof::debug_text)?;
-    let observation = kiln_core::workflow::WorkflowObservation {
+    let observation = kiln_ci_core::workflow::WorkflowObservation {
         effect_id: plan.effect_id.clone(),
         attempt_id: plan.attempt_id.clone(),
         candidate_id: plan.candidate_id.clone(),
@@ -45,7 +45,7 @@ pub(super) fn build_observation(
         workflow_policy_id: plan.workflow_policy_id.clone(),
         provider_profile: plan.provider_profile.clone(),
         idempotency_key: plan.idempotency_key.clone(),
-        workflow: kiln_core::types::ExternalRef::new(
+        workflow: kiln_types::ExternalRef::new(
             "kiln",
             "verification-profile",
             profile_id.as_str(),
@@ -54,23 +54,23 @@ pub(super) fn build_observation(
         execution: execution.clone(),
         sequence: 1,
         state: workflow_state,
-        terminal: outcome != kiln_core::domain::Outcome::Unknown,
-        successful: outcome == kiln_core::domain::Outcome::Success,
+        terminal: outcome != kiln_ci_core::domain::Outcome::Unknown,
+        successful: outcome == kiln_ci_core::domain::Outcome::Success,
         outcome,
-        nodes: vec![kiln_core::workflow::WorkflowNodeObservation {
-            node_id: kiln_core::types::Alias::new("job")
+        nodes: vec![kiln_ci_core::workflow::WorkflowNodeObservation {
+            node_id: kiln_types::Alias::new("job")
                 .map_err(crate::engine::verify::proof::debug_text)?,
             state: node_state,
             terminal: node_state.is_terminal(),
             successful: node_state.is_successful(),
-            adapter: kiln_core::types::ExternalRef::new("kiln", "verifier", "fixture")
+            adapter: kiln_types::ExternalRef::new("kiln", "verifier", "fixture")
                 .map_err(crate::engine::verify::proof::debug_text)?,
             receipt: node_state.is_terminal().then_some(receipt.clone()),
         }],
         logs: vec![],
-        receipt: (outcome != kiln_core::domain::Outcome::Unknown).then_some(receipt),
+        receipt: (outcome != kiln_ci_core::domain::Outcome::Unknown).then_some(receipt),
     };
-    kiln_core::workflow::admit_workflow_observation(plan, &observation)
+    kiln_ci_core::workflow::admit_workflow_observation(plan, &observation)
         .map_err(crate::engine::verify::proof::debug_text)?;
     Ok(observation)
 }
@@ -78,12 +78,12 @@ pub(super) fn build_observation(
 pub(super) fn build_provenance(
     service: &crate::engine::Engine,
     project: &crate::profile::ProjectProfile,
-    handoff: kiln_core::implementation::CandidateHandoff,
-    observation: &kiln_core::workflow::WorkflowObservation,
-    outcome: kiln_core::domain::Outcome,
+    handoff: kiln_impl_core::CandidateHandoff,
+    observation: &kiln_ci_core::workflow::WorkflowObservation,
+    outcome: kiln_ci_core::domain::Outcome,
 ) -> Result<crate::engine::verify::proof::Provenance, String> {
     let observation_identity = crate::engine::identity(observation)?;
-    let independent_receipt = if outcome == kiln_core::domain::Outcome::Success {
+    let independent_receipt = if outcome == kiln_ci_core::domain::Outcome::Success {
         Some(super::super::harness::content('1')?)
     } else {
         None
@@ -117,20 +117,20 @@ pub(super) fn build_provenance(
 pub(super) fn build_run_record(
     ids: (String, String),
     plan_bundle: (
-        kiln_core::types::ContentId,
-        kiln_core::source::SourceResolution,
-        kiln_core::workflow::WorkflowEffectPlan,
+        kiln_types::ContentId,
+        kiln_ci_core::source::SourceResolution,
+        kiln_ci_core::workflow::WorkflowEffectPlan,
     ),
     evidence_bundle: (
-        kiln_core::workflow::WorkflowObservation,
+        kiln_ci_core::workflow::WorkflowObservation,
         crate::engine::verify::proof::Provenance,
     ),
-    outcome: kiln_core::domain::Outcome,
+    outcome: kiln_ci_core::domain::Outcome,
 ) -> crate::engine::model::RunRecord {
     let (id, project_id) = ids;
     let (pipeline_identity, source, plan) = plan_bundle;
     let (observation, provenance) = evidence_bundle;
-    let phase = if outcome == kiln_core::domain::Outcome::Unknown {
+    let phase = if outcome == kiln_ci_core::domain::Outcome::Unknown {
         "unknown"
     } else {
         "terminal"
@@ -177,17 +177,17 @@ pub(super) fn build_run_record(
 
 pub(super) fn transition_record(
     record: &mut crate::engine::model::RunRecord,
-    outcome: kiln_core::domain::Outcome,
-    execution: &kiln_core::types::ExternalRef,
+    outcome: kiln_ci_core::domain::Outcome,
+    execution: &kiln_types::ExternalRef,
 ) -> Result<(), String> {
-    record.apply(kiln_core::domain::Command::StartRun {
-        run_id: kiln_core::types::RunId::new(record.id.clone())
+    record.apply(kiln_ci_core::domain::Command::StartRun {
+        run_id: kiln_types::RunId::new(record.id.clone())
             .map_err(crate::engine::verify::proof::debug_text)?,
         attempt_id: record.plan.attempt_id.clone(),
         provider_profile: record.plan.provider_profile.clone(),
         effect_id: record.plan.effect_id.clone(),
     })?;
-    if outcome == kiln_core::domain::Outcome::Unknown {
+    if outcome == kiln_ci_core::domain::Outcome::Unknown {
         record.mark_unknown()
     } else {
         record.complete(outcome, Some(execution.clone()))

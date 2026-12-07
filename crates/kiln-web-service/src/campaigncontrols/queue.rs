@@ -1,15 +1,15 @@
 #[derive(serde::Serialize)]
 struct InboxDecision<'a> {
-    identity: &'a kiln_core::types::ContentId,
+    identity: &'a kiln_types::ContentId,
     member: &'a str,
-    category: &'a kiln_core::implementation::campaign::DecisionKind,
-    state: &'a kiln_core::implementation::campaign::DecisionRequestState,
+    category: &'a kiln_impl_core::campaign::DecisionKind,
+    state: &'a kiln_impl_core::campaign::DecisionRequestState,
     question: &'a str,
     options: &'a [String],
     recommendation: Option<&'a str>,
-    work_identity: Option<&'a kiln_core::types::ContentId>,
-    policy_identity: &'a kiln_core::types::ContentId,
-    candidate_identity: Option<&'a kiln_core::types::ContentId>,
+    work_identity: Option<&'a kiln_types::ContentId>,
+    policy_identity: &'a kiln_types::ContentId,
+    candidate_identity: Option<&'a kiln_types::ContentId>,
     decision_revision: Option<&'a str>,
     priority: u8,
     created_ms: u64,
@@ -36,17 +36,17 @@ struct Inbox<'a> {
     non_claims: [&'static str; 4],
 }
 
-const fn state_rank(state: &kiln_core::implementation::campaign::DecisionRequestState) -> u8 {
+const fn state_rank(state: &kiln_impl_core::campaign::DecisionRequestState) -> u8 {
     match state {
-        kiln_core::implementation::campaign::DecisionRequestState::Outstanding => 0,
-        kiln_core::implementation::campaign::DecisionRequestState::Unissued => 1,
-        kiln_core::implementation::campaign::DecisionRequestState::Resolved => 2,
-        kiln_core::implementation::campaign::DecisionRequestState::Expired => 3,
+        kiln_impl_core::campaign::DecisionRequestState::Outstanding => 0,
+        kiln_impl_core::campaign::DecisionRequestState::Unissued => 1,
+        kiln_impl_core::campaign::DecisionRequestState::Resolved => 2,
+        kiln_impl_core::campaign::DecisionRequestState::Expired => 3,
     }
 }
 
 pub(super) fn required_reviews<'a>(
-    state: &'a kiln_core::implementation::campaign::CampaignState,
+    state: &'a kiln_impl_core::campaign::CampaignState,
     member: &str,
 ) -> &'a [String] {
     state
@@ -54,14 +54,14 @@ pub(super) fn required_reviews<'a>(
         .members
         .iter()
         .find(|binding| {
-            kiln_core::implementation::campaign::selector_key(&binding.selector) == member
+            kiln_impl_core::campaign::selector_key(&binding.selector) == member
         })
         .map_or(&[], |binding| binding.required_reviews.as_slice())
 }
 
 fn open_operations(
     grant: Option<&super::cfg::Grant>,
-    state: &kiln_core::implementation::campaign::CampaignState,
+    state: &kiln_impl_core::campaign::CampaignState,
 ) -> Vec<kiln_implementer::campaign::OperatorCommandKind> {
     let Some(grant) = grant else {
         return Vec::new();
@@ -71,7 +71,7 @@ fn open_operations(
         .decisions
         .values()
         .filter(|req| {
-            req.state == kiln_core::implementation::campaign::DecisionRequestState::Outstanding
+            req.state == kiln_impl_core::campaign::DecisionRequestState::Outstanding
         })
         .count();
     let admission = kiln_implementer::campaign::AdmissionState::of(state);
@@ -93,12 +93,12 @@ fn open_operations(
                 == kiln_implementer::campaign::AdmissionState::Open
                 && outstanding < usize::from(state.contract.max_outstanding_decisions)
                 && state.decisions.values().any(|req| {
-                    req.state == kiln_core::implementation::campaign::DecisionRequestState::Unissued
+                    req.state == kiln_impl_core::campaign::DecisionRequestState::Unissued
                 }),
             kiln_implementer::campaign::OperatorCommandKind::ResolveDecision => {
                 state.decisions.values().any(|req| {
                     req.state
-                        == kiln_core::implementation::campaign::DecisionRequestState::Outstanding
+                        == kiln_impl_core::campaign::DecisionRequestState::Outstanding
                 })
             }
         })
@@ -107,26 +107,26 @@ fn open_operations(
 
 fn decision_actions(
     grant: Option<&super::cfg::Grant>,
-    state: &kiln_core::implementation::campaign::CampaignState,
+    state: &kiln_impl_core::campaign::CampaignState,
     operations: &[kiln_implementer::campaign::OperatorCommandKind],
-    request: &kiln_core::implementation::campaign::HumanDecisionRequest,
+    request: &kiln_impl_core::campaign::HumanDecisionRequest,
     scope: &str,
 ) -> Vec<&'static str> {
     let Some(grant) = grant else {
         return Vec::new();
     };
     match request.state {
-        kiln_core::implementation::campaign::DecisionRequestState::Outstanding
+        kiln_impl_core::campaign::DecisionRequestState::Outstanding
             if operations
                 .contains(&kiln_implementer::campaign::OperatorCommandKind::ResolveDecision)
                 && scope == "current"
                 && (request.kind
-                    != kiln_core::implementation::campaign::DecisionKind::RequiredReview
+                    != kiln_impl_core::campaign::DecisionKind::RequiredReview
                     || grant.in_audience(required_reviews(state, &request.member))) =>
         {
             vec!["resolve"]
         }
-        kiln_core::implementation::campaign::DecisionRequestState::Unissued
+        kiln_impl_core::campaign::DecisionRequestState::Unissued
             if operations
                 .contains(&kiln_implementer::campaign::OperatorCommandKind::IssueDecision) =>
         {
@@ -137,10 +137,10 @@ fn decision_actions(
 }
 
 fn build_inbox_decision<'a>(
-    state: &'a kiln_core::implementation::campaign::CampaignState,
+    state: &'a kiln_impl_core::campaign::CampaignState,
     grant: Option<&super::cfg::Grant>,
     operations: &[kiln_implementer::campaign::OperatorCommandKind],
-    request: &'a kiln_core::implementation::campaign::HumanDecisionRequest,
+    request: &'a kiln_impl_core::campaign::HumanDecisionRequest,
 ) -> InboxDecision<'a> {
     let scope = kiln_cairn_service::cairn_workspace::decision_scope(state, request);
     InboxDecision {
@@ -162,7 +162,7 @@ fn build_inbox_decision<'a>(
         active_effort_ms: request.active_effort_ms,
         scope,
         review_roles: if request.kind
-            == kiln_core::implementation::campaign::DecisionKind::RequiredReview
+            == kiln_impl_core::campaign::DecisionKind::RequiredReview
         {
             required_reviews(state, &request.member)
         } else {
@@ -198,7 +198,7 @@ pub(super) fn inbox(
         .flatten()
         .filter(|grant| grant.campaigns.iter().any(|id| id == campaign_id));
     let operations = open_operations(grant, &state);
-    let mut requests: Vec<&kiln_core::implementation::campaign::HumanDecisionRequest> =
+    let mut requests: Vec<&kiln_impl_core::campaign::HumanDecisionRequest> =
         state.decisions.values().collect();
     requests.sort_by(|a, b| {
         state_rank(&a.state)

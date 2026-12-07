@@ -186,7 +186,7 @@ fn seed_five_backends() -> super::kit::BackendMap {
             (
                 pid.to_owned(),
                 super::kit::ProjectBackend {
-                    outcome: (!is_unknown).then_some(kiln_core::domain::Outcome::Success),
+                    outcome: (!is_unknown).then_some(kiln_ci_core::domain::Outcome::Success),
                     should_fail_unknown: is_unknown,
                     sequence: 0,
                     plans: std::collections::BTreeMap::new(),

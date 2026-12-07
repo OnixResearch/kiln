@@ -22,7 +22,7 @@ pub mod cache;
 pub mod derivation;
 pub mod nar;
 
-use kiln_core::types::{ContentId, Diagnostic};
+use kiln_types::{ContentId, Diagnostic};
 
 /// Frame a length-prefixed domain-separated identity input.
 pub(crate) fn identity(domain: &str, fields: &[&[u8]]) -> ContentId {

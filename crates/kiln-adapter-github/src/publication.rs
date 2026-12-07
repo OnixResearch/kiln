@@ -13,11 +13,11 @@ use kiln_adapter_git::native_publication::{
     NativeRemoteProfile, NativeTransport, PushObservation, push_exact_ref, read_remote_ref,
     remote_identity,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     MAX_STACK_LAYERS, MIN_STACK_LAYERS, PublicationPlan, STACK_PUBLICATION_SCHEMA, STACK_SCHEMA,
     StackPlan, StackPublication, admit_stack_publication, layer_publication_plans, stack_identity,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use serde::Deserialize;
 
@@ -813,7 +813,7 @@ fn validate_plan(plan: &PublicationPlan) -> PortResult<()> {
             && !value.chars().any(char::is_control)
     };
     let commit = plan.candidate.native_id.as_str();
-    if plan.schema != kiln_core::implementation::PUBLICATION_SCHEMA
+    if plan.schema != kiln_impl_core::PUBLICATION_SCHEMA
         || plan.candidate.provider_namespace.as_str() != "git"
         || plan.candidate.native_kind.as_str() != "commit"
         || plan.tree.provider_namespace.as_str() != "git"
@@ -1058,7 +1058,7 @@ mod stack_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::types::ContentId;
+    use kiln_types::ContentId;
     use std::io::Write as _;
     use std::net::TcpListener;
 
@@ -1208,7 +1208,7 @@ mod tests {
 
     fn plan() -> PublicationPlan {
         PublicationPlan {
-            schema: kiln_core::implementation::PUBLICATION_SCHEMA.to_string(),
+            schema: kiln_impl_core::PUBLICATION_SCHEMA.to_string(),
             work_identity: ContentId::from_blake3_hex("1".repeat(64))
                 .unwrap_or_else(|_| unreachable!()),
             work_revision: 1,

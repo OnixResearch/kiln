@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use kiln_core::types::{CoreResult, Diagnostic, ExternalRef};
+use kiln_types::{CoreResult, Diagnostic, ExternalRef};
 use kiln_provider_api::{
     EventAppendRequest, EventStorePort, EventStoreSnapshot, InfrastructureFailure, PortFailure,
 };

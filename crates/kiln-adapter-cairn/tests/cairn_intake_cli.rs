@@ -1,6 +1,6 @@
 use kiln_adapter_cairn::implementation::CairnImplementationPolicy;
-use kiln_core::implementation::{AcceptanceObligation, Enrollment, TerminalPolicy, WorkBudget};
-use kiln_core::types::ContentId;
+use kiln_impl_core::{AcceptanceObligation, Enrollment, TerminalPolicy, WorkBudget};
+use kiln_types::ContentId;
 use kiln_implementer::Implementer;
 use serde_json::json;
 use std::collections::BTreeSet;

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use kiln_core::operations::{JournalRecord, OutboxRecord};
-use kiln_core::types::{Diagnostic, ExternalRef};
+use kiln_ci_core::operations::{JournalRecord, OutboxRecord};
+use kiln_types::{Diagnostic, ExternalRef};
 use kiln_provider_api::{EventStoreSnapshot, InfrastructureFailure, PortFailure};
 
 use super::*;

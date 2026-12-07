@@ -1,15 +1,15 @@
 const CLAIM_GRANTED_MS: u64 = 1_700_000_000_000;
 const CLAIM_EXPIRES_MS: u64 = 4_000_000_000_000;
 
-fn sample_claim() -> super::super::super::TestResult<kiln_core::fleet::FleetClaim> {
-    let identity = kiln_core::types::ContentId::from_blake3_hex("f".repeat(64))
+fn sample_claim() -> super::super::super::TestResult<kiln_fleet_core::FleetClaim> {
+    let identity = kiln_types::ContentId::from_blake3_hex("f".repeat(64))
         .map_err(|err| format!("claim identity: {err:?}"))?;
-    let scope = kiln_core::fleet::parse_scope_text("onixresearch/kiln flake.lock")
+    let scope = kiln_fleet_core::parse_scope_text("onixresearch/kiln flake.lock")
         .map_err(|err| format!("scope: {err:?}"))?;
-    Ok(kiln_core::fleet::FleetClaim {
+    Ok(kiln_fleet_core::FleetClaim {
         identity,
         scope,
-        holder: kiln_core::fleet::FleetAgent {
+        holder: kiln_fleet_core::FleetAgent {
             tool: "codex".into(),
             host: "aspen3".into(),
             session: "other-agent".into(),
@@ -19,10 +19,10 @@ fn sample_claim() -> super::super::super::TestResult<kiln_core::fleet::FleetClai
         initial_fence: None,
         granted_ms: CLAIM_GRANTED_MS,
         expires_ms: CLAIM_EXPIRES_MS,
-        state: kiln_core::fleet::ClaimState::Open,
+        state: kiln_fleet_core::ClaimState::Open,
         attempt: None,
-        claim_mirror: kiln_core::fleet::MirrorStatus::Posted { message_id: None },
-        release_mirror: kiln_core::fleet::MirrorStatus::Pending,
+        claim_mirror: kiln_fleet_core::MirrorStatus::Posted { message_id: None },
+        release_mirror: kiln_fleet_core::MirrorStatus::Pending,
         extra_scopes: Vec::new(),
         touched: Vec::new(),
         pinned: Vec::new(),

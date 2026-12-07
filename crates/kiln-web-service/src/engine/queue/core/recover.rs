@@ -1,12 +1,12 @@
 /// Failed outcomes eligible for an automatic retry. Cancelled, pending and
 /// unknown outcomes are never retried, and success has nothing to retry.
-fn failed_outcome(outcome: kiln_core::domain::Outcome) -> bool {
+fn failed_outcome(outcome: kiln_ci_core::domain::Outcome) -> bool {
     matches!(
         outcome,
-        kiln_core::domain::Outcome::DomainFailure
-            | kiln_core::domain::Outcome::Denied
-            | kiln_core::domain::Outcome::TimedOut
-            | kiln_core::domain::Outcome::ProviderError
+        kiln_ci_core::domain::Outcome::DomainFailure
+            | kiln_ci_core::domain::Outcome::Denied
+            | kiln_ci_core::domain::Outcome::TimedOut
+            | kiln_ci_core::domain::Outcome::ProviderError
     )
 }
 
@@ -22,14 +22,14 @@ pub(super) fn failed_selection(
     if observation
         .nodes
         .iter()
-        .any(|node| node.state == kiln_core::workflow::WorkflowNodeState::Unknown)
+        .any(|node| node.state == kiln_ci_core::workflow::WorkflowNodeState::Unknown)
     {
         return Err("failed_nodes_unknown");
     }
     let mut selected: std::collections::BTreeSet<String> = observation
         .nodes
         .iter()
-        .filter(|node| node.state == kiln_core::workflow::WorkflowNodeState::Failed)
+        .filter(|node| node.state == kiln_ci_core::workflow::WorkflowNodeState::Failed)
         .map(|node| node.node_id.as_str().to_owned())
         .collect();
     if selected.is_empty() {
@@ -57,11 +57,11 @@ pub(super) fn failed_selection(
 struct RetryCandidate {
     project: crate::profile::ProjectProfile,
     next: u32,
-    source: kiln_core::source::SourceResolution,
+    source: kiln_ci_core::source::SourceResolution,
     dirty_snapshot: Option<crate::snapshot::SnapshotProvenance>,
     selected: std::collections::BTreeSet<String>,
     affected: Option<crate::monorepo::RunAffected>,
-    untrusted: Option<kiln_core::untrusted::UntrustedGate>,
+    untrusted: Option<kiln_ci_core::untrusted::UntrustedGate>,
     runbook: Option<crate::runbooks::RunbookRunBinding>,
 }
 
@@ -92,7 +92,7 @@ impl crate::engine::Engine {
         if run
             .untrusted
             .as_ref()
-            .is_some_and(|gate| gate.state() == kiln_core::untrusted::UntrustedState::Superseded)
+            .is_some_and(|gate| gate.state() == kiln_ci_core::untrusted::UntrustedState::Superseded)
         {
             return None;
         }

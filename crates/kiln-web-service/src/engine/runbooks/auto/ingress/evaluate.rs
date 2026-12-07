@@ -1,5 +1,5 @@
 pub(super) struct UntrustedInfo {
-    pub(super) reason: kiln_core::untrusted::UntrustedReason,
+    pub(super) reason: kiln_ci_core::untrusted::UntrustedReason,
     pub(super) number: u64,
     pub(super) head_repository: String,
     pub(super) exact: String,
@@ -12,7 +12,7 @@ pub(super) struct TriggerPlan {
     pub(super) evaluation: Option<crate::monorepo::Evaluation>,
     pub(super) head: Option<(String, String)>,
     pub(super) untrusted_event: Option<UntrustedInfo>,
-    pub(super) decisions: Vec<Option<kiln_core::trigger_filter::FilterDecision>>,
+    pub(super) decisions: Vec<Option<kiln_ci_core::trigger_filter::FilterDecision>>,
     pub(super) pull_request_number: Option<u64>,
 }
 
@@ -44,7 +44,7 @@ struct GroupContext<'a> {
 struct ChangeAnalysis {
     evaluation: Option<crate::monorepo::Evaluation>,
     head: Option<(String, String)>,
-    decisions: Vec<Option<kiln_core::trigger_filter::FilterDecision>>,
+    decisions: Vec<Option<kiln_ci_core::trigger_filter::FilterDecision>>,
 }
 
 fn untrusted_info(
@@ -151,7 +151,7 @@ impl crate::engine::Engine {
                     crate::monorepo::CHANGED_BOUNDS,
                 )
             } else {
-                kiln_core::monorepo::ChangedFiles::Exact(std::collections::BTreeSet::new())
+                kiln_ci_core::monorepo::ChangedFiles::Exact(std::collections::BTreeSet::new())
             };
         // Repositories without scoped projects keep today's behaviour exactly.
         let evaluation = if has_scoped_project {

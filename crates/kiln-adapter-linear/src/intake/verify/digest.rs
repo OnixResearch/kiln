@@ -4,7 +4,7 @@
 pub fn linear_blocker_dependency_id(
     repository: &str,
     blocker_identifier: &str,
-) -> kiln_provider_api::PortResult<kiln_core::types::ContentId> {
+) -> kiln_provider_api::PortResult<kiln_types::ContentId> {
     let mut encoder = CanonicalEncoder::new();
     encoder.push_field(crate::intake::LINEAR_BLOCKER_DEPENDENCY_DOMAIN)?;
     encoder.push_field(&repository.to_ascii_lowercase())?;
@@ -20,7 +20,7 @@ pub fn linear_blocker_dependency_id(
 pub fn canonical_issue_version(
     issue: &crate::intake::LinearIssue,
     updated_at_ms: u64,
-) -> kiln_provider_api::PortResult<kiln_core::types::ContentId> {
+) -> kiln_provider_api::PortResult<kiln_types::ContentId> {
     let mut encoder = CanonicalEncoder::new();
     encoder.push_field(crate::intake::LINEAR_ISSUE_VERSION_DOMAIN)?;
     encoder.push_field(&issue.id)?;
@@ -131,8 +131,8 @@ impl CanonicalEncoder {
         code: &str,
         field: &str,
         message: &str,
-    ) -> kiln_provider_api::PortResult<kiln_core::types::ContentId> {
-        kiln_core::types::ContentId::from_blake3_hex(blake3::hash(&self.bytes).to_hex().to_string())
+    ) -> kiln_provider_api::PortResult<kiln_types::ContentId> {
+        kiln_types::ContentId::from_blake3_hex(blake3::hash(&self.bytes).to_hex().to_string())
             .map_err(|_| crate::domain(code, field, message))
     }
 }

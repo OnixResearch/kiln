@@ -6,14 +6,14 @@ pub(super) struct FixtureData {
     pub(super) _root: tempfile::TempDir,
     pub(super) root_path: std::path::PathBuf,
     pub(super) profile: crate::jobrunner::exec::cfg::WorkerProfile,
-    pub(super) source: kiln_core::source::SourceResolution,
+    pub(super) source: kiln_ci_core::source::SourceResolution,
     pub(super) binding: crate::jobrunner::rpc::http::RunBinding,
 }
 
 fn init_fixture_repo(
     repository_path: &std::path::Path,
-    limits: &kiln_core::source::GitSnapshotLimits,
-) -> TestResult<kiln_core::source::SourceResolution> {
+    limits: &kiln_ci_core::source::GitSnapshotLimits,
+) -> TestResult<kiln_ci_core::source::SourceResolution> {
     let repository = git2::Repository::init(repository_path)?;
     let tree_id = repository.index()?.write_tree()?;
     let tree = repository.find_tree(tree_id)?;
@@ -23,7 +23,7 @@ fn init_fixture_repo(
         &git2::Time::new(1_700_000_000, 0),
     )?;
     let commit = repository.commit(Some("HEAD"), &signature, &signature, "source", &tree, &[])?;
-    let provider = kiln_core::types::ProviderProfileId::new("deadline-git")
+    let provider = kiln_types::ProviderProfileId::new("deadline-git")
         .map_err(|error| format!("{error:?}"))?;
     let adapter = kiln_adapter_git::LocalGitAdapter::new(
         repository_path.to_path_buf(),
@@ -72,10 +72,10 @@ pub(super) fn fixture() -> TestResult<FixtureData> {
 
 fn build_run_binding(
     profile: &crate::jobrunner::exec::cfg::WorkerProfile,
-    source: &kiln_core::source::SourceResolution,
+    source: &kiln_ci_core::source::SourceResolution,
 ) -> TestResult<crate::jobrunner::rpc::http::RunBinding> {
     let execution =
-        kiln_core::types::ExternalRef::new("lattice", "execution", "deadline-execution")
+        kiln_types::ExternalRef::new("lattice", "execution", "deadline-execution")
             .map_err(|error| format!("{error:?}"))?;
     Ok(crate::jobrunner::rpc::http::RunBinding {
         id: "deadline-run".into(),
@@ -99,10 +99,10 @@ fn build_run_binding(
 }
 
 pub(super) fn execution_fixture(
-    source: &kiln_core::source::SourceResolution,
+    source: &kiln_ci_core::source::SourceResolution,
     run: &crate::jobrunner::rpc::http::RunBinding,
 ) -> TestResult<crate::jobrunner::rpc::ExecutionBinding> {
-    let revision = kiln_core::types::ExternalRef::new(
+    let revision = kiln_types::ExternalRef::new(
         "git",
         "revision",
         source.exact_revision.native_id.as_str(),
@@ -149,7 +149,7 @@ pub(super) fn execution_fixture(
         },
         execution: Some(serde_json::from_value(run.execution.clone())?),
         phase: "active".into(),
-        outcome: kiln_core::domain::Outcome::Pending,
+        outcome: kiln_ci_core::domain::Outcome::Pending,
         cancel_requested: false,
         log_bounds: run.log_bounds.clone(),
         runbook: None,

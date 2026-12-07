@@ -19,7 +19,7 @@ impl crate::engine::Engine {
 }
 
 fn refresh_single_run(
-    fanout: &mut kiln_core::implementation::FanOutRun,
+    fanout: &mut kiln_impl_core::FanOutRun,
     runs: &std::collections::BTreeMap<String, crate::engine::model::RunRecord>,
     now_ms: u64,
 ) -> Result<bool, String> {
@@ -50,48 +50,48 @@ fn refresh_single_run(
 fn map_run_outcome(
     run: &crate::engine::model::RunRecord,
 ) -> (
-    kiln_core::implementation::FanoutChildStatus,
+    kiln_impl_core::FanoutChildStatus,
     Option<String>,
     Option<String>,
 ) {
     match run.outcome() {
-        kiln_core::domain::Outcome::Pending => (
-            kiln_core::implementation::FanoutChildStatus::Active,
+        kiln_ci_core::domain::Outcome::Pending => (
+            kiln_impl_core::FanoutChildStatus::Active,
             None,
             run.error_code.clone(),
         ),
-        kiln_core::domain::Outcome::Success => (
-            kiln_core::implementation::FanoutChildStatus::Success,
+        kiln_ci_core::domain::Outcome::Success => (
+            kiln_impl_core::FanoutChildStatus::Success,
             Some("success".to_owned()),
             None,
         ),
-        kiln_core::domain::Outcome::DomainFailure => (
-            kiln_core::implementation::FanoutChildStatus::Failure,
+        kiln_ci_core::domain::Outcome::DomainFailure => (
+            kiln_impl_core::FanoutChildStatus::Failure,
             Some("domain_failure".to_owned()),
             run.error_code.clone(),
         ),
-        kiln_core::domain::Outcome::Denied => (
-            kiln_core::implementation::FanoutChildStatus::Failure,
+        kiln_ci_core::domain::Outcome::Denied => (
+            kiln_impl_core::FanoutChildStatus::Failure,
             Some("denied".to_owned()),
             run.error_code.clone(),
         ),
-        kiln_core::domain::Outcome::Cancelled => (
-            kiln_core::implementation::FanoutChildStatus::Failure,
+        kiln_ci_core::domain::Outcome::Cancelled => (
+            kiln_impl_core::FanoutChildStatus::Failure,
             Some("cancelled".to_owned()),
             run.error_code.clone(),
         ),
-        kiln_core::domain::Outcome::TimedOut => (
-            kiln_core::implementation::FanoutChildStatus::Failure,
+        kiln_ci_core::domain::Outcome::TimedOut => (
+            kiln_impl_core::FanoutChildStatus::Failure,
             Some("timed_out".to_owned()),
             run.error_code.clone(),
         ),
-        kiln_core::domain::Outcome::ProviderError => (
-            kiln_core::implementation::FanoutChildStatus::Failure,
+        kiln_ci_core::domain::Outcome::ProviderError => (
+            kiln_impl_core::FanoutChildStatus::Failure,
             Some("provider_error".to_owned()),
             run.error_code.clone(),
         ),
-        kiln_core::domain::Outcome::Unknown => (
-            kiln_core::implementation::FanoutChildStatus::Unknown,
+        kiln_ci_core::domain::Outcome::Unknown => (
+            kiln_impl_core::FanoutChildStatus::Unknown,
             Some("unknown".to_owned()),
             run.error_code.clone(),
         ),

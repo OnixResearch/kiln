@@ -173,7 +173,7 @@ impl Monorepo {
 
     pub(super) fn detail_with(
         &self,
-        ci: &[kiln_core::change_review::CiFact],
+        ci: &[kiln_review_core::change_review::CiFact],
     ) -> super::env::TestResult<serde_json::Value> {
         super::env::accepted(self.workspace.response(
             "GET",

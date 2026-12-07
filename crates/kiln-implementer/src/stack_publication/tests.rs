@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use kiln_core::change_review::{CiCheck, CiFact};
-use kiln_core::implementation::{
+use kiln_review_core::change_review::{CiCheck, CiFact};
+use kiln_impl_core::{
     AcceptanceObligation, AttemptLedger, CANDIDATE_HANDOFF_SCHEMA, CandidateEvidence,
     CandidateHandoff, CandidateVerification, Enrollment, EvidenceKind, EvidenceOutcome,
     IMPLEMENTATION_WORK_SCHEMA, ImplementationAttempt, ImplementationWork, IntegrationMapping,
@@ -13,7 +13,7 @@ use kiln_core::implementation::{
     admit_candidate_verification, admit_layer_verification, branch_for, layer_branch,
     stack_identity,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 
 use super::*;
 
@@ -131,7 +131,7 @@ fn verified_fixture(path: &Path) -> VerifiedFixture {
             attempt.fence,
             0,
             &id('d'),
-            &kiln_core::types::ProviderProfileId::new("lattice-implementation")
+            &kiln_types::ProviderProfileId::new("lattice-implementation")
                 .unwrap_or_else(|_| unreachable!()),
         )
         .unwrap_or_else(|error| unreachable!("{error}"));
@@ -597,7 +597,7 @@ fn absent_authority_refuses_stack_operations_before_persisting() {
 
 #[test]
 fn prepare_publication_rejects_stack_plan_committed_while_waiting_for_write_lock() {
-    use kiln_core::implementation::authority::{
+    use kiln_impl_core::authority::{
         AttemptCurrentness, AuthorityDecision, AuthorityProfile, AuthorityRequest,
         AuthoritySelection, AuthoritySessionId, LocalOperatorAuthority, ProtectedAuthority,
     };

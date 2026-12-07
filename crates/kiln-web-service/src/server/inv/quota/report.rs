@@ -3,14 +3,14 @@
 const ADMISSION_SCHEMA: &str = "kiln.implementation-admission.v1";
 
 fn project_policy(
-    policy: &kiln_core::fair_admission::AdmissionPolicy,
+    policy: &kiln_ci_core::fair_admission::AdmissionPolicy,
 ) -> Result<super::store::AdmissionPolicyView, &'static str> {
     let policy_id = policy
         .identity()
         .map_err(|_| "admission_ledger_malformed")?;
     let (strategy, strategy_weights) = match &policy.strategy {
-        kiln_core::operations::FairnessStrategy::DominantShare => ("dominant_share", None),
-        kiln_core::operations::FairnessStrategy::WeightedScalar { weights } => (
+        kiln_ci_core::operations::FairnessStrategy::DominantShare => ("dominant_share", None),
+        kiln_ci_core::operations::FairnessStrategy::WeightedScalar { weights } => (
             "weighted_scalar",
             Some(
                 weights
@@ -46,7 +46,7 @@ fn project_policy(
 }
 
 fn project_accounts(
-    ledger: &kiln_core::fair_admission::AdmissionLedger,
+    ledger: &kiln_ci_core::fair_admission::AdmissionLedger,
     totals: &super::rollup::ReservationTotals,
 ) -> (Vec<super::store::AdmissionAccountView>, bool) {
     let mut accounts = Vec::with_capacity(
@@ -97,7 +97,7 @@ fn project_accounts(
 }
 
 fn project_queue_items(
-    ledger: &kiln_core::fair_admission::AdmissionLedger,
+    ledger: &kiln_ci_core::fair_admission::AdmissionLedger,
     totals: &super::rollup::ReservationTotals,
 ) -> (Vec<serde_json::Value>, bool) {
     let mut queue_items =
@@ -129,7 +129,7 @@ fn project_queue_items(
 }
 
 fn project_attempt_list(
-    attempts: Option<&kiln_core::implementation::AttemptLedger>,
+    attempts: Option<&kiln_impl_core::AttemptLedger>,
 ) -> (Vec<super::probe::AdmissionAttemptMetricsView>, bool) {
     let Some(attempt_ledger) = attempts else {
         return (Vec::new(), false);
@@ -154,8 +154,8 @@ fn project_attempt_list(
 }
 
 fn build_admission_projection(
-    ledger: &kiln_core::fair_admission::AdmissionLedger,
-    attempts: Option<&kiln_core::implementation::AttemptLedger>,
+    ledger: &kiln_ci_core::fair_admission::AdmissionLedger,
+    attempts: Option<&kiln_impl_core::AttemptLedger>,
 ) -> Result<serde_json::Value, &'static str> {
     let policy_view = ledger.policy.as_ref().map(project_policy).transpose()?;
     let totals = super::rollup::tally_reservations(ledger);

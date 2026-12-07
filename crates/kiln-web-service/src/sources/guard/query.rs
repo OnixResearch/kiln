@@ -1,9 +1,9 @@
 //! Restricted source search over admitted discovery views.
 
 struct AdmittedView<'a> {
-    scope: &'a kiln_core::projection::authority::EffectiveSourceScope,
-    view: &'a kiln_core::projection::disclosure::AudienceView,
-    partial: &'a kiln_core::projection::AdmittedPartialView,
+    scope: &'a kiln_review_core::projection::authority::EffectiveSourceScope,
+    view: &'a kiln_review_core::projection::disclosure::AudienceView,
+    partial: &'a kiln_review_core::projection::AdmittedPartialView,
     now_unix_s: u64,
 }
 
@@ -12,10 +12,10 @@ struct SearchEnv<'a, 'repo> {
     pinned_rev: &'a str,
     needle: &'a str,
     now_unix_s: u64,
-    ceiling: &'a kiln_core::projection::disclosure::ViewCeiling,
-    scope: &'a kiln_core::projection::authority::EffectiveSourceScope,
-    view: &'a kiln_core::projection::disclosure::AudienceView,
-    partial: &'a kiln_core::projection::AdmittedPartialView,
+    ceiling: &'a kiln_review_core::projection::disclosure::ViewCeiling,
+    scope: &'a kiln_review_core::projection::authority::EffectiveSourceScope,
+    view: &'a kiln_review_core::projection::disclosure::AudienceView,
+    partial: &'a kiln_review_core::projection::AdmittedPartialView,
     repository: Option<&'repo git2::Repository>,
     tree: Option<&'a git2::Tree<'repo>>,
 }
@@ -23,7 +23,7 @@ struct SearchEnv<'a, 'repo> {
 struct SearchPage<'a> {
     pinned_rev: &'a str,
     query_text: &'a str,
-    view: &'a kiln_core::projection::disclosure::AudienceView,
+    view: &'a kiln_review_core::projection::disclosure::AudienceView,
     all_matches: &'a [serde_json::Value],
     limit: usize,
     offset: usize,
@@ -89,7 +89,7 @@ fn collect_matches(
     query_text: &str,
     admitted: &AdmittedView<'_>,
 ) -> Result<Vec<serde_json::Value>, crate::engine::ApiResponse> {
-    let ceiling = kiln_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
+    let ceiling = kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
     let needle = query_text.to_lowercase();
     let repository = if policy.kind == "pijul" {
         None
@@ -136,7 +136,7 @@ fn collect_matches(
 
 fn evaluate_entry(
     env: &SearchEnv<'_, '_>,
-    visible: &kiln_core::projection::disclosure::VisibleEntry,
+    visible: &kiln_review_core::projection::disclosure::VisibleEntry,
 ) -> Option<serde_json::Value> {
     let display_path = visible.display_path.as_deref()?;
     let manifest_entry = env
@@ -146,15 +146,15 @@ fn evaluate_entry(
             env.scope,
             env.now_unix_s,
             &visible.handle,
-            kiln_core::projection::authority::SourceViewOperation::Discover,
+            kiln_review_core::projection::authority::SourceViewOperation::Discover,
         )
         .ok()?;
-    let kiln_core::projection::EntryOrigin::Native { path: origin, .. } = &manifest_entry.origin
+    let kiln_review_core::projection::EntryOrigin::Native { path: origin, .. } = &manifest_entry.origin
     else {
         return None;
     };
     let is_path_match = display_path.to_lowercase().contains(env.needle);
-    let read_op = kiln_core::projection::authority::SourceViewOperation::ReadContent;
+    let read_op = kiln_review_core::projection::authority::SourceViewOperation::ReadContent;
     let can_read = visible.readable
         && env.ceiling.allows(read_op, origin)
         && env.scope.permits(read_op, origin)

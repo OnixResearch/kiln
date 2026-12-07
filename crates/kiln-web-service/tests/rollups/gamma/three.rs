@@ -176,10 +176,10 @@ fn run_mixed_fanout_phase(
     {
         let mut map = backends.lock();
         let entry_a = map.get_mut("proj-a").ok_or("proj-a missing")?;
-        entry_a.outcome = Some(kiln_core::domain::Outcome::Success);
+        entry_a.outcome = Some(kiln_ci_core::domain::Outcome::Success);
         entry_a.sequence = entry_a.sequence.saturating_add(1);
         let entry_b = map.get_mut("proj-b").ok_or("proj-b missing")?;
-        entry_b.outcome = Some(kiln_core::domain::Outcome::DomainFailure);
+        entry_b.outcome = Some(kiln_ci_core::domain::Outcome::DomainFailure);
         entry_b.sequence = entry_b.sequence.saturating_add(1);
     }
     engine.poll()?;

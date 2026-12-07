@@ -23,9 +23,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::monorepo::{GraphFacts, GraphKind, MAX_GRAPH_EDGES, MAX_GRAPH_PACKAGES};
-use kiln_core::paths;
-use kiln_core::projection::build_inputs::{
+use kiln_ci_core::monorepo::{GraphFacts, GraphKind, MAX_GRAPH_EDGES, MAX_GRAPH_PACKAGES};
+use kiln_ci_core::paths;
+use kiln_review_core::projection::build_inputs::{
     CargoLayout, CargoLayoutResult, CargoMembers, CargoPackage, CargoWorkspace,
 };
 use toml::{Table, Value};

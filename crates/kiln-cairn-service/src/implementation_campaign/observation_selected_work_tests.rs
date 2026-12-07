@@ -1,15 +1,15 @@
 //! Worker context, campaign inspection and the UI projection carry one
 //! obligation projection for one admitted snapshot. Synthetic retained
 //! producer/consumer fixtures; no live campaign.
-use kiln_core::implementation::campaign::{
+use kiln_impl_core::campaign::{
     CAMPAIGN_SCHEMA, CampaignContract, CampaignState, CompletionGoal, EnumerationState, Freshness,
     MemberBinding, MemberObservation, MemberSelector, MemberStage, WorkflowProfile, selector_key,
 };
-use kiln_core::implementation::selected_work::{
+use kiln_impl_core::selected_work::{
     AdmittedSelectedWork, IntakeProfile, SelectedWorkObservation, SurfaceObservation,
     TransitionKind, bind_attempt,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_implementer::campaign::{CampaignObservation, CampaignStore};
 
 use super::worker_surface;

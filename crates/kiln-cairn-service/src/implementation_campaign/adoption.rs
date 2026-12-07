@@ -8,13 +8,13 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use kiln_core::change_review::CiCheck;
-use kiln_core::implementation::campaign::{Freshness, MemberObservation};
-use kiln_core::implementation::{
+use kiln_review_core::change_review::CiCheck;
+use kiln_impl_core::campaign::{Freshness, MemberObservation};
+use kiln_impl_core::{
     AttemptPhase, ImplementationAttempt, ImplementationWork, WorkSourceKind,
     admit_candidate_handoff,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_implementer::campaign_consumer::CanonicalCampaignLedgers;
 
 use super::show;

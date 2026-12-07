@@ -658,7 +658,7 @@ pub fn label_source_key(repo_id: u64, issue_number: u64, label_name: &str) -> St
 
 pub fn ensure_repository_enrolled(
     policy: &ImplementationIssuePolicy,
-    enrollment: &kiln_core::implementation::Enrollment,
+    enrollment: &kiln_impl_core::Enrollment,
 ) -> PortResult<()> {
     if !enrollment.repositories.contains(&policy.repository_key()) {
         return Err(domain(
@@ -1077,7 +1077,7 @@ fn evaluate_label_route<C: PullRequestOriginCheck>(
         ));
     }
     if routing.require_push_association
-        && !kiln_core::untrusted::author_has_push_access(author_association)
+        && !kiln_ci_core::untrusted::author_has_push_access(author_association)
     {
         return Ok(refusal(
             "github_outside_contributor_denied",
@@ -1174,7 +1174,7 @@ fn evaluate_comment_route<C: PullRequestOriginCheck>(
         ));
     }
     if routing.require_push_association
-        && !kiln_core::untrusted::author_has_push_access(author_association)
+        && !kiln_ci_core::untrusted::author_has_push_access(author_association)
     {
         return Ok(refusal(
             "github_outside_contributor_denied",
@@ -1388,7 +1388,7 @@ pub fn drain_runbooks_queue<C, D>(
     queue_config: &crate::profile::ImplementationQueueConfig,
     secret: &[u8],
     policy: &ImplementationIssuePolicy,
-    enrollment: &kiln_core::implementation::Enrollment,
+    enrollment: &kiln_impl_core::Enrollment,
     store: &mut RunbookRoutingStore,
     comments: &mut C,
     dispatcher: &mut D,
@@ -1657,7 +1657,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub fn poll_runbooks<C, D>(
     policy: &ImplementationIssuePolicy,
-    enrollment: &kiln_core::implementation::Enrollment,
+    enrollment: &kiln_impl_core::Enrollment,
     store: &mut RunbookRoutingStore,
     comments: &mut C,
     dispatcher: &mut D,
@@ -2172,8 +2172,8 @@ mod tests {
     };
     use crate::secret::ResolvedSecret;
     use hmac::{Hmac, Mac};
-    use kiln_core::implementation::{AcceptanceObligation, TerminalPolicy, WorkBudget};
-    use kiln_core::types::ContentId;
+    use kiln_impl_core::{AcceptanceObligation, TerminalPolicy, WorkBudget};
+    use kiln_types::ContentId;
     use kiln_provider_api::InfrastructureFailure;
     use sha2::Sha256;
     use std::io::Write;
@@ -2279,8 +2279,8 @@ mod tests {
         BTreeSet::from(["maintainer".to_string()])
     }
 
-    fn enrollment() -> kiln_core::implementation::Enrollment {
-        kiln_core::implementation::Enrollment {
+    fn enrollment() -> kiln_impl_core::Enrollment {
+        kiln_impl_core::Enrollment {
             repositories: BTreeSet::from(["onixresearch/kiln".to_string()]),
             actors: enrolled(),
         }
@@ -3183,7 +3183,7 @@ mod tests {
         let mut store =
             RunbookRoutingStore::open(&routing_path, 8).unwrap_or_else(|_| unreachable!());
         let policy = routing_policy();
-        let unenrolled = kiln_core::implementation::Enrollment {
+        let unenrolled = kiln_impl_core::Enrollment {
             repositories: BTreeSet::from(["onixresearch/other".to_string()]),
             actors: enrolled(),
         };

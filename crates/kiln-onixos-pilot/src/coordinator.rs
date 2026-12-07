@@ -8,11 +8,11 @@ use kiln_adapter_aspen::{
     IngressSource, SERVICE_ACK_SCHEMA, ServiceTransportOutcome, UnixAspenServiceTransport,
     build_ingress,
 };
-use kiln_core::build::{BuildEvaluationOutcome, admit_build_evaluation};
-use kiln_core::discovery::{DiscoveryTerminal, admit_discovery_observation};
-use kiln_core::domain::{Command, CommandEnvelope, Outcome, Product, State, decide, evolve};
-use kiln_core::operations::{JournalRecord, replay as replay_journal};
-use kiln_core::types::{CONTRACT_VERSION_V1, CommandId, ExternalRef, Limits};
+use kiln_ci_core::build::{BuildEvaluationOutcome, admit_build_evaluation};
+use kiln_ci_core::discovery::{DiscoveryTerminal, admit_discovery_observation};
+use kiln_ci_core::domain::{Command, CommandEnvelope, Outcome, Product, State, decide, evolve};
+use kiln_ci_core::operations::{JournalRecord, replay as replay_journal};
+use kiln_types::{CONTRACT_VERSION_V1, CommandId, ExternalRef, Limits};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
@@ -28,11 +28,11 @@ pub struct PilotJournal {
     pub records: Vec<JournalRecord>,
     pub native_observations: Vec<ServiceTransportOutcome>,
     pub worker_result: Option<WorkerResult>,
-    pub identity: kiln_core::ContentId,
+    pub identity: kiln_types::ContentId,
 }
 
 impl PilotJournal {
-    fn content_identity(&self) -> Result<kiln_core::ContentId> {
+    fn content_identity(&self) -> Result<kiln_types::ContentId> {
         identity(&(
             &self.schema,
             &self.request,

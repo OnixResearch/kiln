@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use kiln_core::implementation::swarm::{
+use kiln_impl_core::swarm::{
     AttemptSnapshot, ClaimScope, claim_subject, format_claim_body, format_release_body,
     from_address, release_subject,
 };
@@ -155,7 +155,7 @@ pub fn reconcile(
             let Some(subject) = claim_subject(&scope.repository, &scope.scope).ok() else {
                 continue;
             };
-            let facts = kiln_core::implementation::swarm::ClaimBodyFacts {
+            let facts = kiln_impl_core::swarm::ClaimBodyFacts {
                 scope: &scope,
                 work: &attempt.identity,
                 attempt: &attempt.identity,

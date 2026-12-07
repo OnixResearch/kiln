@@ -1,4 +1,4 @@
-use kiln_core::change_review::{
+use kiln_review_core::change_review::{
     Anchor, Authorship, Dependency, ReviewerRole, SearchQuery, VoteValue,
 };
 use serde::{Deserialize, Serialize};

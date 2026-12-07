@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_microvm::handoff::{CheckpointExpectation, CheckpointManifest, admit_checkpoint};
 use serde::{Deserialize, Serialize};
 

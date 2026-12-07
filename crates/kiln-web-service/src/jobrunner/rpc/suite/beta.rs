@@ -27,7 +27,7 @@ fn mutate_authority_case(
     match case {
         "source" => {
             bound.plan.source.as_mut().ok_or("source missing")?.revision =
-                kiln_core::types::ExternalRef::new("git", "revision", &"f".repeat(40))
+                kiln_types::ExternalRef::new("git", "revision", &"f".repeat(40))
                     .map_err(|error| format!("{error:?}"))?;
         }
         "repository" => {
@@ -37,19 +37,19 @@ fn mutate_authority_case(
                 .as_mut()
                 .ok_or("source missing")?
                 .repository =
-                kiln_core::types::ExternalRef::new("git", "repository", &"f".repeat(64))
+                kiln_types::ExternalRef::new("git", "repository", &"f".repeat(64))
                     .map_err(|error| format!("{error:?}"))?;
         }
         "execution" => {
             bound.execution = Some(
-                kiln_core::types::ExternalRef::new("lattice", "execution", "other")
+                kiln_types::ExternalRef::new("lattice", "execution", "other")
                     .map_err(|error| format!("{error:?}"))?,
             );
         }
-        "terminal" => bound.outcome = kiln_core::domain::Outcome::Success,
+        "terminal" => bound.outcome = kiln_ci_core::domain::Outcome::Success,
         "approval-source" => {
             bound.binding.source.exact_revision =
-                kiln_core::types::ExternalRef::new("git", "commit", &"f".repeat(40))
+                kiln_types::ExternalRef::new("git", "commit", &"f".repeat(40))
                     .map_err(|error| format!("{error:?}"))?;
         }
         _ => {}

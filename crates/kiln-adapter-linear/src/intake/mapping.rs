@@ -16,7 +16,7 @@ pub fn linear_issue_to_tracked(
     let mut blocked_by = Vec::with_capacity(issue.blocked_by.len());
     for blocker in &issue.blocked_by {
         let blocker_ref =
-            kiln_core::types::ExternalRef::new("linear", "issue", &blocker.identifier).map_err(
+            kiln_types::ExternalRef::new("linear", "issue", &blocker.identifier).map_err(
                 |_| {
                     crate::domain(
                         "linear_issue_relations",
@@ -86,8 +86,8 @@ pub fn classify_and_project_tracked(
         })
         .map(|dep| dep.native_id.as_str())
         .collect();
-    let alias = kiln_core::implementation::SourceRef {
-        kind: kiln_core::implementation::WorkSourceKind::LinearIssue,
+    let alias = kiln_impl_core::SourceRef {
+        kind: kiln_impl_core::WorkSourceKind::LinearIssue,
         source: issue.issue_ref.clone(),
         native_id: issue.native_id.clone(),
         version: issue.version.clone(),
@@ -107,7 +107,7 @@ pub fn classify_and_project_tracked(
 }
 
 /// Classify one validated [`super::LinearIssue`] against `policy` and project admitted issues
-/// to [`kiln_core::implementation::ImplementationWork`].
+/// to [`kiln_impl_core::ImplementationWork`].
 pub fn classify_and_project(
     policy: &crate::policy::LinearIntakePolicy,
     issue: &super::LinearIssue,
@@ -135,12 +135,12 @@ pub fn classify_and_project(
     Ok(super::LinearIssueAdmission::Work(Box::new(work)))
 }
 
-/// Project one validated open [`super::LinearIssue`] into a canonical [`kiln_core::implementation::ImplementationWork`].
+/// Project one validated open [`super::LinearIssue`] into a canonical [`kiln_impl_core::ImplementationWork`].
 pub fn project_linear_issue_to_work(
     policy: &crate::policy::LinearIntakePolicy,
     issue: &super::LinearIssue,
     sequence: u64,
-) -> kiln_provider_api::PortResult<kiln_core::implementation::ImplementationWork> {
+) -> kiln_provider_api::PortResult<kiln_impl_core::ImplementationWork> {
     let updated_ms = super::verify::validate_issue(issue)?;
     let source_version = super::canonical_issue_version(issue, updated_ms)?;
     let active_blockers: Vec<&str> = issue
@@ -149,8 +149,8 @@ pub fn project_linear_issue_to_work(
         .filter(|blocker| blocker.is_active())
         .map(|blocker| blocker.identifier.as_str())
         .collect();
-    let alias = kiln_core::implementation::SourceRef {
-        kind: kiln_core::implementation::WorkSourceKind::LinearIssue,
+    let alias = kiln_impl_core::SourceRef {
+        kind: kiln_impl_core::WorkSourceKind::LinearIssue,
         source: encode_linear_external_ref(&issue.identifier)?,
         native_id: issue.identifier.clone(),
         version: source_version,
@@ -174,16 +174,16 @@ struct WorkInputs<'a> {
     priority: u8,
     sequence: u64,
     active_blockers: Vec<&'a str>,
-    alias: kiln_core::implementation::SourceRef,
+    alias: kiln_impl_core::SourceRef,
 }
 
 fn build_work_item(
     policy: &crate::policy::LinearIntakePolicy,
     mut inputs: WorkInputs<'_>,
-) -> kiln_provider_api::PortResult<kiln_core::implementation::ImplementationWork> {
+) -> kiln_provider_api::PortResult<kiln_impl_core::ImplementationWork> {
     let priority = policy.priority_map.map(inputs.priority)?;
     let title = format!("{}: {}", inputs.identifier, inputs.raw_title.trim());
-    if title.len() > kiln_core::implementation::MAX_TITLE_BYTES {
+    if title.len() > kiln_impl_core::MAX_TITLE_BYTES {
         return Err(crate::domain(
             "linear_issue_title_bound",
             "issue.title",
@@ -200,7 +200,7 @@ fn build_work_item(
     for blocker_id in inputs.active_blockers {
         let dep_id = super::linear_blocker_dependency_id(&policy.repository, blocker_id)?;
         if seen_deps.insert(dep_id.as_str().to_owned()) {
-            if dependencies.len() >= kiln_core::implementation::MAX_DEPENDENCIES {
+            if dependencies.len() >= kiln_impl_core::MAX_DEPENDENCIES {
                 return Err(crate::domain(
                     "linear_issue_dependencies_bound",
                     "issue.blockedBy",
@@ -210,8 +210,8 @@ fn build_work_item(
             dependencies.push(dep_id);
         }
     }
-    Ok(kiln_core::implementation::ImplementationWork {
-        schema: kiln_core::implementation::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
+    Ok(kiln_impl_core::ImplementationWork {
+        schema: kiln_impl_core::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
         revision: inputs.sequence,
         actor: policy.actor.clone(),
         repository: policy.repository.clone(),
@@ -233,8 +233,8 @@ fn build_work_item(
 
 fn encode_linear_external_ref(
     identifier: &str,
-) -> kiln_provider_api::PortResult<kiln_core::types::ExternalRef> {
-    kiln_core::types::ExternalRef::new("linear", "issue", identifier).map_err(|_| {
+) -> kiln_provider_api::PortResult<kiln_types::ExternalRef> {
+    kiln_types::ExternalRef::new("linear", "issue", identifier).map_err(|_| {
         crate::domain(
             "linear_issue_identifier",
             "issue.identifier",

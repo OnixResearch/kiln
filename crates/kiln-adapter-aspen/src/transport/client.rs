@@ -1,4 +1,4 @@
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, TriggerIntakePort, TriggerLifecyclePolicy,
     TriggerRequest, TriggerRun, TriggerTerminal,
@@ -62,14 +62,14 @@ impl<T: AspenServiceTransport> TriggerIntakePort for AspenTriggerClient<T> {
         policy: TriggerLifecyclePolicy,
     ) -> PortResult<TriggerRun> {
         if policy.max_polls == 0 {
-            return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_ingress_zero_poll_bound",
                 "aspen.ingress.max_polls",
                 "Aspen trigger observation requires a nonzero poll bound",
             )));
         }
         let operation = self.last_operation.as_ref().ok_or_else(|| {
-            PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_ingress_missing_operation",
                 "aspen.ingress.operation",
                 "Aspen trigger observation requires the accepted operation identity",
@@ -77,7 +77,7 @@ impl<T: AspenServiceTransport> TriggerIntakePort for AspenTriggerClient<T> {
         })?;
         let observed = classify_transport(self.transport.reconcile(&self.profile, operation))?;
         if observed.run_id != accepted.run_id {
-            return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_ingress_run_drift",
                 "aspen.ingress.run_id",
                 "reconciled Aspen service response names a different Kiln run",
@@ -95,7 +95,7 @@ pub fn canonical_trigger_identity(
     kiln_codec::encode_and_identify(trigger, maximum_bytes)
         .map(|(_bytes, identity)| identity)
         .map_err(|_| {
-            PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_ingress_encoding",
                 "aspen.ingress.trigger",
                 "canonical trigger encoding failed or exceeded its admitted bound",
@@ -173,7 +173,7 @@ pub fn admit_ingress(
         || request.authority_ref != profile.profile.authority_ref
         || request.resource_ref != profile.profile.resource_ref
     {
-        return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+        return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
             "aspen_ingress_profile_drift",
             "aspen.ingress",
             "service ingress does not match the active exact Aspen profile",
@@ -184,7 +184,7 @@ pub fn admit_ingress(
         || rebuilt.idempotency_key != request.idempotency_key
         || rebuilt.trigger_identity != request.trigger_identity
     {
-        return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+        return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
             "aspen_ingress_identity_drift",
             "aspen.ingress.identity",
             "service ingress identity does not match its canonical trigger",
@@ -198,7 +198,7 @@ fn classify_transport(outcome: ServiceTransportOutcome) -> PortResult<TriggerRun
         ServiceTransportOutcome::Acknowledged(ack) | ServiceTransportOutcome::Rejected(ack) => {
             admit_ack(&ack)?;
             let run_id = ack.run_id.ok_or_else(|| {
-                PortFailure::Domain(kiln_core::types::Diagnostic::new(
+                PortFailure::Domain(kiln_types::Diagnostic::new(
                     "aspen_ingress_missing_run",
                     "aspen.ingress.ack",
                     "service acknowledgement omits its Kiln run identity",
@@ -231,7 +231,7 @@ fn classify_transport(outcome: ServiceTransportOutcome) -> PortResult<TriggerRun
             "selected Aspen service is unavailable and no fallback is allowed",
         ))),
         ServiceTransportOutcome::Malformed => {
-            Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_ingress_malformed",
                 "aspen.ingress.ack",
                 "Aspen service returned a malformed acknowledgement",
@@ -242,7 +242,7 @@ fn classify_transport(outcome: ServiceTransportOutcome) -> PortResult<TriggerRun
 
 fn admit_ack(ack: &AspenServiceAck) -> PortResult<()> {
     if ack.schema != SERVICE_ACK_SCHEMA || ack.generation == 0 {
-        return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+        return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
             "aspen_ingress_ack_schema",
             "aspen.ingress.ack",
             "Aspen service acknowledgement schema or generation is invalid",

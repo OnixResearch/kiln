@@ -1,8 +1,8 @@
 //! Selected-campaign owner integration: exact canonical claims and request seals.
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AttemptLedger, DispatchRequestBinding, ImplementationAttempt, ImplementationWork, WorkLedger,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 
 use crate::{ATTEMPT_KIND, Implementer, WORK_KIND, text};
 

@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::provider::{Operation, OperationRequest, ProviderRole, admit_operation};
-use kiln_core::review::{
+use kiln_ci_core::provider::{Operation, OperationRequest, ProviderRole, admit_operation};
+use kiln_review_core::review::{
     ChangeReview, ReviewDecision, ReviewEffectPlan, ReviewEvaluationObservation,
     admit_review_observation, validate_review_effect_plan,
 };
-use kiln_core::types::CONTRACT_VERSION_V1;
+use kiln_types::CONTRACT_VERSION_V1;
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::Deserialize;
 

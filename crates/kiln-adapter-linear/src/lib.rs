@@ -77,7 +77,7 @@ pub(crate) mod defaults {
     }
 
     pub(crate) fn empty_work_ledger()
-    -> kiln_provider_api::PortResult<kiln_core::implementation::WorkLedger> {
+    -> kiln_provider_api::PortResult<kiln_impl_core::WorkLedger> {
         serde_json::from_str(
             r#"{"current":{},"superseded":[],"plan_review":null,"plan_threads":{}}"#,
         )
@@ -92,7 +92,7 @@ pub(crate) mod defaults {
 }
 
 pub(crate) fn domain(code: &str, field: &str, message: &str) -> kiln_provider_api::PortFailure {
-    kiln_provider_api::PortFailure::Domain(kiln_core::types::Diagnostic::new(code, field, message))
+    kiln_provider_api::PortFailure::Domain(kiln_types::Diagnostic::new(code, field, message))
 }
 
 pub(crate) fn infrastructure(code: &str, message: &str) -> kiln_provider_api::PortFailure {

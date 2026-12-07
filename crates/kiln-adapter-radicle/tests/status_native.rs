@@ -9,7 +9,7 @@ use kiln_adapter_radicle::status::{
     RadicleStatusShell, ResolvedSigner, SecretSpecDeclaration, StatusDispatch, StatusOutcome,
     StatusPlan, StatusUnknownObservation, StatusWriteObservation,
 };
-use kiln_core::types::{ExternalRef, RunId};
+use kiln_types::{ExternalRef, RunId};
 use kiln_provider_api::{PortFailure, PortResult};
 use nonempty::NonEmpty;
 use onix_radicle_cob_git_store::GitCobStore;

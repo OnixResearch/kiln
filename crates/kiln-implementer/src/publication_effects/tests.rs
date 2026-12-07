@@ -1,5 +1,5 @@
 use super::*;
-use kiln_core::implementation::*;
+use kiln_impl_core::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -486,7 +486,7 @@ fn integration_and_source_crashes_recover_independently_without_reimplementation
 
 #[test]
 fn cairn_lifecycle_cannot_reuse_another_task_spec_candidate_or_authoritative_result() {
-    use kiln_core::change_review::{CiCheck, CiFact};
+    use kiln_review_core::change_review::{CiCheck, CiFact};
     let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
     let path = dir.path().join("state.db");
     let (mut shell, mut work, mut attempt) = fixture(&path);
@@ -617,7 +617,7 @@ fn cairn_lifecycle_cannot_reuse_another_task_spec_candidate_or_authoritative_res
     let (_, version) = load::<AttemptLedger>(&tx, ATTEMPT_KIND).unwrap_or_else(|_| unreachable!());
     save(&tx, ATTEMPT_KIND, version, &attempts).unwrap_or_else(|_| unreachable!());
     tx.commit().unwrap_or_else(|_| unreachable!());
-    let policy = kiln_core::fair_admission::AdmissionPolicy {
+    let policy = kiln_ci_core::fair_admission::AdmissionPolicy {
         version: 1,
         accounting_basis: id('a'),
         max_items: 16,
@@ -627,9 +627,9 @@ fn cairn_lifecycle_cannot_reuse_another_task_spec_candidate_or_authoritative_res
         max_retry_after_ms: 100,
         max_children: 4,
         max_active: 2,
-        strategy: kiln_core::operations::FairnessStrategy::DominantShare,
+        strategy: kiln_ci_core::operations::FairnessStrategy::DominantShare,
         shares: BTreeMap::from([(
-            kiln_core::types::Alias::new("campaign").unwrap_or_else(|_| unreachable!()),
+            kiln_types::Alias::new("campaign").unwrap_or_else(|_| unreachable!()),
             1,
         )]),
         group_limits: vec![],
@@ -641,7 +641,7 @@ fn cairn_lifecycle_cannot_reuse_another_task_spec_candidate_or_authoritative_res
         .transaction()
         .unwrap_or_else(|_| unreachable!());
     let (mut admission, version) =
-        load::<kiln_core::fair_admission::AdmissionLedger>(&tx, "fair-admission-v1")
+        load::<kiln_ci_core::fair_admission::AdmissionLedger>(&tx, "fair-admission-v1")
             .unwrap_or_else(|_| unreachable!());
     admission.policy = Some(policy);
     save(&tx, "fair-admission-v1", version, &admission).unwrap_or_else(|_| unreachable!());
@@ -702,7 +702,7 @@ fn cairn_lifecycle_cannot_reuse_another_task_spec_candidate_or_authoritative_res
             .read_cairn_lifecycle_effect(&work, &attempt.identity, attempt.fence, &wrong_binding)
             .is_err()
     );
-    let changed_policy = kiln_core::fair_admission::AdmissionPolicy {
+    let changed_policy = kiln_ci_core::fair_admission::AdmissionPolicy {
         version: 1,
         accounting_basis: id('b'),
         max_items: 16,
@@ -712,9 +712,9 @@ fn cairn_lifecycle_cannot_reuse_another_task_spec_candidate_or_authoritative_res
         max_retry_after_ms: 100,
         max_children: 4,
         max_active: 2,
-        strategy: kiln_core::operations::FairnessStrategy::DominantShare,
+        strategy: kiln_ci_core::operations::FairnessStrategy::DominantShare,
         shares: BTreeMap::from([(
-            kiln_core::types::Alias::new("campaign").unwrap_or_else(|_| unreachable!()),
+            kiln_types::Alias::new("campaign").unwrap_or_else(|_| unreachable!()),
             1,
         )]),
         group_limits: vec![],
@@ -725,7 +725,7 @@ fn cairn_lifecycle_cannot_reuse_another_task_spec_candidate_or_authoritative_res
         .transaction()
         .unwrap_or_else(|_| unreachable!());
     let (mut admission, version) =
-        load::<kiln_core::fair_admission::AdmissionLedger>(&tx, "fair-admission-v1")
+        load::<kiln_ci_core::fair_admission::AdmissionLedger>(&tx, "fair-admission-v1")
             .unwrap_or_else(|_| unreachable!());
     admission.policy = Some(changed_policy);
     save(&tx, "fair-admission-v1", version, &admission).unwrap_or_else(|_| unreachable!());

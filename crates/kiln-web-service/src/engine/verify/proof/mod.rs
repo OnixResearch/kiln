@@ -18,26 +18,26 @@ pub(crate) struct Provenance {
     pub(crate) service_id: String,
     pub(crate) repository_alias: String,
     pub(crate) acquisition_root: std::path::PathBuf,
-    pub(crate) handoff: kiln_core::implementation::CandidateHandoff,
+    pub(crate) handoff: kiln_impl_core::CandidateHandoff,
     pub(crate) subject_hash: String,
-    pub(crate) observation_identity: kiln_core::types::ContentId,
-    pub(crate) independent_receipt: Option<kiln_core::types::ContentId>,
-    pub(crate) binding: kiln_core::types::ContentId,
+    pub(crate) observation_identity: kiln_types::ContentId,
+    pub(crate) independent_receipt: Option<kiln_types::ContentId>,
+    pub(crate) binding: kiln_types::ContentId,
 }
 
 pub(crate) struct BindingInput<'a> {
     pub(crate) service: &'a str,
     pub(crate) alias: &'a str,
     pub(crate) root: &'a std::path::Path,
-    pub(crate) handoff: &'a kiln_core::implementation::CandidateHandoff,
+    pub(crate) handoff: &'a kiln_impl_core::CandidateHandoff,
     pub(crate) subject: &'a str,
-    pub(crate) observation: &'a kiln_core::types::ContentId,
-    pub(crate) receipt: Option<&'a kiln_core::types::ContentId>,
+    pub(crate) observation: &'a kiln_types::ContentId,
+    pub(crate) receipt: Option<&'a kiln_types::ContentId>,
 }
 
 pub(crate) fn provenance_binding(
     input: &BindingInput<'_>,
-) -> Result<kiln_core::types::ContentId, String> {
+) -> Result<kiln_types::ContentId, String> {
     crate::engine::identity(&(
         "kiln.implementation.repository-provenance.v1",
         input.service,
@@ -71,8 +71,8 @@ pub(crate) fn validate_stored_record(
     audit::check_stored(profile, project, run_id, run)
 }
 
-pub(crate) fn empty_domain_state() -> kiln_core::domain::State {
-    kiln_core::domain::State {
+pub(crate) fn empty_domain_state() -> kiln_ci_core::domain::State {
+    kiln_ci_core::domain::State {
         revision: 0,
         runs: std::collections::BTreeMap::new(),
         attempts: std::collections::BTreeMap::new(),

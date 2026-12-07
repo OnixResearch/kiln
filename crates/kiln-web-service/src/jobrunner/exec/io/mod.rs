@@ -3,7 +3,7 @@ mod timing;
 
 pub(crate) struct ReportBatch<'a> {
     pub(crate) profile: &'a crate::jobrunner::exec::cfg::WorkerProfile,
-    pub(crate) source: &'a kiln_core::source::SourceResolution,
+    pub(crate) source: &'a kiln_ci_core::source::SourceResolution,
     pub(crate) binding: &'a crate::jobrunner::rpc::http::RunBinding,
     pub(crate) step: &'a crate::jobrunner::exec::cfg::Step,
     pub(crate) checkout: &'a std::path::Path,
@@ -24,7 +24,7 @@ pub(crate) struct StepSummary {
 }
 
 pub(crate) struct TelemetryTarget<'a> {
-    pub(crate) source: &'a kiln_core::source::SourceResolution,
+    pub(crate) source: &'a kiln_ci_core::source::SourceResolution,
     pub(crate) binding: &'a crate::jobrunner::rpc::http::RunBinding,
     pub(crate) node_id: &'a str,
     pub(crate) sequence: u64,

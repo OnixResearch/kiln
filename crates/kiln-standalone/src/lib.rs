@@ -10,17 +10,17 @@
 use std::collections::BTreeMap;
 
 use kiln_codec::identity_from_bytes;
-use kiln_core::domain::{
+use kiln_ci_core::domain::{
     CommandEnvelope, Decision, Event, Metric, NotificationIntent, State, decide, evolve,
 };
-use kiln_core::operations::{LeaseState, OutboxRecord};
-use kiln_core::provider::Operation;
-use kiln_core::task_ops::{
+use kiln_ci_core::operations::{LeaseState, OutboxRecord};
+use kiln_ci_core::provider::Operation;
+use kiln_ci_core::task_ops::{
     ControlKind, ControlRequest, CursorDecision, LogCursor, LogSegmentMeta, LogStreamMeta,
     ReadinessDecision, ReadinessInput, StatusRecord, StatusSelection, WaitPredicate, admit_control,
     decide_readiness, evaluate_wait, filter_status, validate_cursor,
 };
-use kiln_core::types::{
+use kiln_types::{
     AttemptId, CommandId, CoreResult, Diagnostic, EffectId, ExternalRef, Limits, ProviderProfileId,
     StreamId,
 };
@@ -93,19 +93,19 @@ impl MemoryJournal {
     }
 }
 
-fn effect_identity(effect: &kiln_core::domain::Effect) -> (EffectId, ProviderProfileId) {
+fn effect_identity(effect: &kiln_ci_core::domain::Effect) -> (EffectId, ProviderProfileId) {
     match effect {
-        kiln_core::domain::Effect::Dispatch {
+        kiln_ci_core::domain::Effect::Dispatch {
             effect_id,
             provider_profile,
             ..
         }
-        | kiln_core::domain::Effect::Cancel {
+        | kiln_ci_core::domain::Effect::Cancel {
             effect_id,
             provider_profile,
             ..
         }
-        | kiln_core::domain::Effect::Reconcile {
+        | kiln_ci_core::domain::Effect::Reconcile {
             effect_id,
             provider_profile,
             ..
@@ -113,16 +113,16 @@ fn effect_identity(effect: &kiln_core::domain::Effect) -> (EffectId, ProviderPro
     }
 }
 
-pub fn run_reference_fixture(outcome: kiln_core::domain::Outcome) -> CoreResult<State> {
-    let run_id = kiln_core::types::RunId::new("reference-run")?;
-    let attempt_id = kiln_core::types::AttemptId::new("reference-attempt")?;
+pub fn run_reference_fixture(outcome: kiln_ci_core::domain::Outcome) -> CoreResult<State> {
+    let run_id = kiln_types::RunId::new("reference-run")?;
+    let attempt_id = kiln_types::AttemptId::new("reference-attempt")?;
     let provider_profile = ProviderProfileId::new("standalone-build-v1")?;
     let mut journal = MemoryJournal::default();
     let start = CommandEnvelope {
-        contract_version: kiln_core::types::CONTRACT_VERSION_V1,
-        command_id: kiln_core::types::CommandId::new("reference-start")?,
+        contract_version: kiln_types::CONTRACT_VERSION_V1,
+        command_id: kiln_types::CommandId::new("reference-start")?,
         expected_revision: journal.snapshot.state.revision,
-        command: kiln_core::domain::Command::StartRun {
+        command: kiln_ci_core::domain::Command::StartRun {
             run_id,
             attempt_id: attempt_id.clone(),
             provider_profile,
@@ -131,10 +131,10 @@ pub fn run_reference_fixture(outcome: kiln_core::domain::Outcome) -> CoreResult<
     };
     journal.transact(&start, CommitMode::Commit)?;
     let completion = CommandEnvelope {
-        contract_version: kiln_core::types::CONTRACT_VERSION_V1,
-        command_id: kiln_core::types::CommandId::new("reference-complete")?,
+        contract_version: kiln_types::CONTRACT_VERSION_V1,
+        command_id: kiln_types::CommandId::new("reference-complete")?,
         expected_revision: journal.snapshot.state.revision,
-        command: kiln_core::domain::Command::CompleteAttempt {
+        command: kiln_ci_core::domain::Command::CompleteAttempt {
             attempt_id,
             outcome,
             external_reference: None,
@@ -296,10 +296,10 @@ pub fn wire_control(
 ) -> CoreResult<ControlDispatch> {
     match admit_control(request)? {
         None => Ok(ControlDispatch::Canonical(CommandEnvelope {
-            contract_version: kiln_core::types::CONTRACT_VERSION_V1,
+            contract_version: kiln_types::CONTRACT_VERSION_V1,
             command_id,
             expected_revision,
-            command: kiln_core::domain::Command::SetHold {
+            command: kiln_ci_core::domain::Command::SetHold {
                 scope,
                 held: request.kind == ControlKind::Hold,
             },
@@ -453,7 +453,7 @@ impl LogStore {
             )
         })?;
         let redacted =
-            kiln_core::task_ops::safe_diagnostic(text, secrets, marker, max_total_bytes)?;
+            kiln_ci_core::task_ops::safe_diagnostic(text, secrets, marker, max_total_bytes)?;
         self.append(stream_id, redacted.as_bytes(), max_total_bytes)
     }
 
@@ -652,8 +652,8 @@ fn validate_stored_stream(
 
 #[cfg(test)]
 mod tests {
-    use kiln_core::domain::{Command, Outcome};
-    use kiln_core::types::{AttemptId, CONTRACT_VERSION_V1, CommandId, EffectId, RunId};
+    use kiln_ci_core::domain::{Command, Outcome};
+    use kiln_types::{AttemptId, CONTRACT_VERSION_V1, CommandId, EffectId, RunId};
 
     use super::*;
 

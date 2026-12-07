@@ -91,8 +91,8 @@ fn open_verified_lifecycle_state(
 ) -> Result<
     (
         kiln_implementer::Implementer,
-        kiln_core::implementation::ImplementationWork,
-        kiln_core::implementation::NativeGitReceipt,
+        kiln_impl_core::ImplementationWork,
+        kiln_impl_core::NativeGitReceipt,
     ),
     String,
 > {
@@ -131,9 +131,9 @@ fn open_verified_lifecycle_state(
 
 fn build_lifecycle_binding(
     engine: &mut kiln_implementer::Implementer,
-    work: &kiln_core::implementation::ImplementationWork,
+    work: &kiln_impl_core::ImplementationWork,
     request: &LifecycleRequest,
-    native: &kiln_core::implementation::NativeGitReceipt,
+    native: &kiln_impl_core::NativeGitReceipt,
 ) -> Result<kiln_implementer::publication_effects::CairnLifecycleBinding, String> {
     let attempt = engine
         .attempt(&request.attempt)?
@@ -156,7 +156,7 @@ fn build_lifecycle_binding(
     if completion.outcome != "pass" || completion.kind != "cairn-agent-completion-v2" {
         return Err("retained authoritative Cairn completion check is not passing".into());
     }
-    let completion_id = kiln_core::types::ContentId::from_blake3_hex(
+    let completion_id = kiln_types::ContentId::from_blake3_hex(
         completion
             .artifact_digest
             .as_deref()
@@ -167,7 +167,7 @@ fn build_lifecycle_binding(
     let source = work
         .aliases
         .iter()
-        .find(|source| source.kind == kiln_core::implementation::WorkSourceKind::CairnTask)
+        .find(|source| source.kind == kiln_impl_core::WorkSourceKind::CairnTask)
         .cloned()
         .ok_or("native lifecycle work has no Cairn task alias")?;
     Ok(
@@ -185,7 +185,7 @@ fn build_lifecycle_binding(
 fn verify_remote_refs_match(
     repo: &git2::Repository,
     remote: &kiln_adapter_git::native_publication::NativeRemoteProfile,
-    native: &kiln_core::implementation::NativeGitReceipt,
+    native: &kiln_impl_core::NativeGitReceipt,
     credential: &impl Fn(&str, Option<&str>, git2::CredentialType) -> Result<git2::Cred, git2::Error>,
     messages: (&str, &str),
 ) -> Result<(), String> {

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of causal diff entries emitted in one [`CacheMissCausalDiff`].

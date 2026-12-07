@@ -3,7 +3,7 @@ use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use kiln_core::ContentId;
+use kiln_types::ContentId;
 use kiln_onixos_pilot::{MAX_CONFIG_BYTES, load_json, publish_new};
 
 use crate::Result;

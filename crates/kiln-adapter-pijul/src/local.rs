@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use kiln_codec::identity_from_bytes;
-use kiln_core::source::PijulSnapshotLimits;
-use kiln_core::types::{Diagnostic, ExternalRef};
+use kiln_ci_core::source::PijulSnapshotLimits;
+use kiln_types::{Diagnostic, ExternalRef};
 use kiln_provider_api::{
     InfrastructureFailure, PijulReadObservation, PijulReadRequest, PijulRepositoryPort,
     PortFailure, PortResult,
@@ -287,7 +287,7 @@ struct NativeRead {
     state_before: String,
     state_after: String,
     change_sequence: Vec<ExternalRef>,
-    entries: Vec<kiln_core::source::PijulSnapshotEntry>,
+    entries: Vec<kiln_ci_core::source::PijulSnapshotEntry>,
 }
 
 impl PijulRepositoryPort for LocalPijulAdapter {

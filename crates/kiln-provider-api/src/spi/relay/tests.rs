@@ -20,7 +20,7 @@ fn unsupported_capabilities_fail_closed_before_effects() {
         .unwrap_or_else(|_| unreachable!());
     let topic =
         crate::spi::chat::ThreadKey::new("OnixResearch/kiln .").unwrap_or_else(|_| unreachable!());
-    let ext = kiln_core::types::ExternalRef::new("provider", "message", "1")
+    let ext = kiln_types::ExternalRef::new("provider", "message", "1")
         .unwrap_or_else(|_| unreachable!());
 
     let with_topic = super::OutboundMessage::new(ch.clone(), Some(topic), "hello");
@@ -75,7 +75,7 @@ fn full_capabilities_admit_valid_messages_and_reject_invalid_inputs() {
         crate::spi::chat::ChannelRef::channel("kiln-claims").unwrap_or_else(|_| unreachable!());
     let topic =
         crate::spi::chat::ThreadKey::new("OnixResearch/kiln .").unwrap_or_else(|_| unreachable!());
-    let ext = kiln_core::types::ExternalRef::new("provider", "message", "42")
+    let ext = kiln_types::ExternalRef::new("provider", "message", "42")
         .unwrap_or_else(|_| unreachable!());
 
     assert!(

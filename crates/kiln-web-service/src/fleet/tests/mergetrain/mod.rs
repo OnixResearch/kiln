@@ -112,24 +112,24 @@ const CAIRN_DAG_REJECTED: &[(&str, &str)] = &[
 
 #[test]
 fn merge_train_flush_route_is_strictly_allowlisted() {
-    assert_eq!(kiln_core::fleet::routes::FLEET_RPC_SPECS.len(), 120);
+    assert_eq!(kiln_fleet_core::routes::FLEET_RPC_SPECS.len(), 120);
     assert_eq!(
-        kiln_core::fleet::rpc_registry::FLEET_RPC_REGISTRY.len(),
+        kiln_fleet_core::rpc_registry::FLEET_RPC_REGISTRY.len(),
         120
     );
-    let flush_spec = kiln_core::fleet::routes::FleetRpcId::MergeTrainFlush.spec();
+    let flush_spec = kiln_fleet_core::routes::FleetRpcId::MergeTrainFlush.spec();
     assert_eq!(flush_spec.path, "/v1/merge-train/flush");
     assert_eq!(
         flush_spec.web_proxy,
-        kiln_core::fleet::rpc_registry::WebProxyPolicy::ExactPath
+        kiln_fleet_core::rpc_registry::WebProxyPolicy::ExactPath
     );
     assert_eq!(
-        kiln_core::fleet::routes::FleetRpcId::MergeTrainFlush.id_param_kind(),
-        kiln_core::fleet::routes::IdParamKind::None
+        kiln_fleet_core::routes::FleetRpcId::MergeTrainFlush.id_param_kind(),
+        kiln_fleet_core::routes::IdParamKind::None
     );
     assert_eq!(
-        kiln_core::fleet::routes::FleetRpcId::MergeTrainFlush.query_kind(),
-        kiln_core::fleet::routes::QueryKind::None
+        kiln_fleet_core::routes::FleetRpcId::MergeTrainFlush.query_kind(),
+        kiln_fleet_core::routes::QueryKind::None
     );
     super::assert_allowed(MERGE_TRAIN_ALLOWED);
     super::assert_rejected(MERGE_TRAIN_REJECTED);
@@ -139,11 +139,11 @@ fn merge_train_flush_route_is_strictly_allowlisted() {
 fn cairn_sync_and_slurm_dag_launch_routes_are_strictly_allowlisted() {
     for (route, expected_path) in [
         (
-            kiln_core::fleet::routes::FleetRpcId::ProjectsSyncCairns,
+            kiln_fleet_core::routes::FleetRpcId::ProjectsSyncCairns,
             "/v1/projects/sync-cairns",
         ),
         (
-            kiln_core::fleet::routes::FleetRpcId::SlurmCairnDagLaunch,
+            kiln_fleet_core::routes::FleetRpcId::SlurmCairnDagLaunch,
             "/v1/slurm/cairn-dag/launch",
         ),
     ] {
@@ -151,15 +151,15 @@ fn cairn_sync_and_slurm_dag_launch_routes_are_strictly_allowlisted() {
         assert_eq!(spec.path, expected_path);
         assert_eq!(
             spec.web_proxy,
-            kiln_core::fleet::rpc_registry::WebProxyPolicy::ExactPath
+            kiln_fleet_core::rpc_registry::WebProxyPolicy::ExactPath
         );
         assert_eq!(
             route.id_param_kind(),
-            kiln_core::fleet::routes::IdParamKind::None
+            kiln_fleet_core::routes::IdParamKind::None
         );
         assert_eq!(
             route.query_kind(),
-            kiln_core::fleet::routes::QueryKind::None
+            kiln_fleet_core::routes::QueryKind::None
         );
     }
     super::assert_allowed(CAIRN_DAG_ALLOWED);

@@ -1,5 +1,5 @@
 pub(super) struct SingleScope {
-    pub(super) derived: Option<kiln_core::fleet::FleetScope>,
+    pub(super) derived: Option<kiln_fleet_core::FleetScope>,
     pub(super) write_scopes: Vec<String>,
 }
 
@@ -7,7 +7,7 @@ pub(super) struct SingleClaimCheck<'a> {
     pub(super) runbook: &'a crate::runbooks::RunbookDefinition,
     pub(super) target_rule: &'a crate::runbooks::RunbookTarget,
     pub(super) project: &'a crate::profile::ProjectProfile,
-    pub(super) derived: Option<&'a kiln_core::fleet::FleetScope>,
+    pub(super) derived: Option<&'a kiln_fleet_core::FleetScope>,
     pub(super) now_ms: u64,
 }
 
@@ -72,7 +72,7 @@ pub(super) fn resolve_single_scopes(
 
 fn find_claim_conflict(
     check: &SingleClaimCheck<'_>,
-    claims: &[kiln_core::fleet::FleetClaim],
+    claims: &[kiln_fleet_core::FleetClaim],
 ) -> Option<String> {
     if !check.target_rule.repository.contains('/') {
         return None;
@@ -91,9 +91,9 @@ fn find_claim_conflict(
         ]
     };
     for sp in scope_paths {
-        if let Ok(scope) = kiln_core::fleet::parse_scope(&check.target_rule.repository, sp)
+        if let Ok(scope) = kiln_fleet_core::parse_scope(&check.target_rule.repository, sp)
             && let Some(conflict) =
-                kiln_core::implementation::find_claim_overlap(&scope, claims, check.now_ms)
+                kiln_impl_core::find_claim_overlap(&scope, claims, check.now_ms)
         {
             return Some(crate::engine::fanouts::conflict_summary(&conflict));
         }
@@ -118,7 +118,7 @@ impl crate::engine::Engine {
         };
         if let Some(scope) = check.derived {
             let conflict =
-                kiln_core::implementation::find_claim_overlap(scope, claims, check.now_ms)
+                kiln_impl_core::find_claim_overlap(scope, claims, check.now_ms)
                     .map(|item| crate::engine::fanouts::conflict_summary(&item));
             return Ok(Ok(conflict));
         }

@@ -12,7 +12,7 @@
 //! guidance, context or source identity of a workflow.
 use std::collections::BTreeSet;
 
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     AgentDefinition, CompiledWorkflow, EvidenceProvenance, FactRef, InventoryKind,
     InventoryProjection, ObservationState, Permission, PinStatus, RevisionManagement, RevisionPin,
     SelectionKind, SourceStatus, WaitReason, WaitSubject, WorkerInstance, WorkerLifecycle,

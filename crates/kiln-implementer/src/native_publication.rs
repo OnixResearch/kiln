@@ -4,12 +4,12 @@
 //! callback mode to reconciliation-only. Policy and fencing are read from the
 //! durable implementer ledgers in the same transaction as reservation/receipt.
 
-use kiln_core::fair_admission::AdmissionLedger;
-use kiln_core::implementation::{
+use kiln_ci_core::fair_admission::AdmissionLedger;
+use kiln_impl_core::{
     AttemptLedger, ImplementationWork, NATIVE_GIT_RECEIPT_SCHEMA, NativeGitObservation,
     NativeGitPlan, NativeGitReceipt, admit_native_git_plan,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use rusqlite::{Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 pub const NATIVE_GIT_QUALIFICATION_REQUEST_SCHEMA: &str =
@@ -24,8 +24,8 @@ pub struct NativeGitQualificationRequest<R> {
     pub repository_path: std::path::PathBuf,
     pub change_id: String,
     pub actor: String,
-    pub work: kiln_core::types::ContentId,
-    pub attempt: kiln_core::types::ContentId,
+    pub work: kiln_types::ContentId,
+    pub attempt: kiln_types::ContentId,
     pub fence: u64,
     pub plan: NativeGitPlan,
     pub remote: R,
@@ -65,11 +65,11 @@ const EFFECT_PREFIX: &str = "native-git-effect:";
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeGitReviewAuthority {
-    pub state: kiln_core::change_review::ReviewState,
+    pub state: kiln_review_core::change_review::ReviewState,
     pub profile_identity: ContentId,
     pub source_identity: ContentId,
     pub ci_identity: ContentId,
-    pub facts: kiln_core::change_review::Facts,
+    pub facts: kiln_review_core::change_review::Facts,
     pub change_id: String,
     pub revision_id: String,
     pub candidate_id: String,
@@ -123,9 +123,9 @@ pub struct NativeCairnLifecycleReceipt {
     pub attempt: ContentId,
     pub fence: u64,
     pub binding: crate::publication_effects::CairnLifecycleBinding,
-    pub observed_tree: kiln_core::types::ExternalRef,
+    pub observed_tree: kiln_types::ExternalRef,
     pub lifecycle_policy: ContentId,
-    pub lifecycle_receipt: kiln_core::types::ExternalRef,
+    pub lifecycle_receipt: kiln_types::ExternalRef,
 }
 
 pub const NATIVE_CAIRN_LIFECYCLE_SCHEMA: &str = "kiln.cairn-native-git-lifecycle.v1";
@@ -176,7 +176,7 @@ impl Implementer {
             transaction.commit().map_err(text)?;
             return Ok(retained_identity);
         }
-        let (ledger, _) = load::<kiln_core::implementation::WorkLedger>(&transaction, WORK_KIND)?;
+        let (ledger, _) = load::<kiln_impl_core::WorkLedger>(&transaction, WORK_KIND)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         ensure_current_work(&ledger, work)?;
         let attempt = attempts
@@ -195,9 +195,9 @@ impl Implementer {
         plan.review = review_identity;
         plan.checks = checks_identity;
         plan.branch_operation =
-            kiln_core::implementation::native_branch_operation_id(plan).map_err(show)?;
+            kiln_impl_core::native_branch_operation_id(plan).map_err(show)?;
         plan.integration_operation =
-            kiln_core::implementation::native_integration_operation_id(plan).map_err(show)?;
+            kiln_impl_core::native_integration_operation_id(plan).map_err(show)?;
         let plan_identity =
             admit_native_git_plan(work, attempt, handoff, verification, plan).map_err(show)?;
         let (review_identity, checks_identity) = current_review_identities(review, work, plan)?;
@@ -305,10 +305,10 @@ impl Implementer {
         let facts = self.authority_facts(identity, fence)?;
         let operation = match kind {
             NativeGitEffectKind::TargetIntegration => {
-                kiln_core::implementation::authority::ProtectedOperation::IntegrationLand
+                kiln_impl_core::authority::ProtectedOperation::IntegrationLand
             }
             NativeGitEffectKind::BranchPublication => {
-                kiln_core::implementation::authority::ProtectedOperation::PublicationPublish
+                kiln_impl_core::authority::ProtectedOperation::PublicationPublish
             }
         };
         let native_plan = self.native_git_plan(identity)?;
@@ -333,7 +333,7 @@ impl Implementer {
             let current = observe_authority()?;
             let transaction = self.connection.transaction().map_err(text)?;
             let (ledger, _) =
-                load::<kiln_core::implementation::WorkLedger>(&transaction, WORK_KIND)?;
+                load::<kiln_impl_core::WorkLedger>(&transaction, WORK_KIND)?;
             let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
             let attempt = attempts
                 .get(identity)
@@ -388,7 +388,7 @@ impl Implementer {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(text)?;
-        let (ledger, _) = load::<kiln_core::implementation::WorkLedger>(&transaction, WORK_KIND)?;
+        let (ledger, _) = load::<kiln_impl_core::WorkLedger>(&transaction, WORK_KIND)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         let stored_attempt = attempts
             .get(identity)
@@ -474,7 +474,7 @@ impl Implementer {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(text)?;
-        let (ledger, _) = load::<kiln_core::implementation::WorkLedger>(&transaction, WORK_KIND)?;
+        let (ledger, _) = load::<kiln_impl_core::WorkLedger>(&transaction, WORK_KIND)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         let attempt = attempts
             .get(identity)
@@ -528,14 +528,14 @@ impl Implementer {
                         && previous == &retained.plan.expected_old_target && resulting == &retained.plan.candidate)
             {
                 let receipt = receipt_for(&retained);
-                kiln_core::implementation::admit_native_git_receipt(
-                    kiln_core::implementation::NativeGitReceiptInput {
+                kiln_impl_core::admit_native_git_receipt(
+                    kiln_impl_core::NativeGitReceiptInput {
                         work,
                         attempt,
                         plan: &retained.plan,
                         plan_id: &retained.plan_identity,
                         receipt: &receipt,
-                        current: kiln_core::implementation::NativeGitCurrentness {
+                        current: kiln_impl_core::NativeGitCurrentness {
                             authority: true,
                             policy: true,
                             review: true,
@@ -564,7 +564,7 @@ impl Implementer {
         let now_ms = self.now_ms();
         let facts = self.authority_facts(identity, fence)?;
         let request = facts.request(
-            kiln_core::implementation::authority::ProtectedOperation::LifecycleComplete,
+            kiln_impl_core::authority::ProtectedOperation::LifecycleComplete,
             observation.binding.handoff.as_str(),
             observation.observed_tree.native_id.as_str(),
             &[
@@ -582,7 +582,7 @@ impl Implementer {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(text)?;
-        let (ledger, _) = load::<kiln_core::implementation::WorkLedger>(&transaction, WORK_KIND)?;
+        let (ledger, _) = load::<kiln_impl_core::WorkLedger>(&transaction, WORK_KIND)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         ensure_current_work(&ledger, work)?;
         let attempt = attempts
@@ -609,14 +609,14 @@ impl Implementer {
                 "native Git lifecycle authority, policy, review or checks are stale".into(),
             );
         }
-        kiln_core::implementation::admit_native_git_receipt(
-            kiln_core::implementation::NativeGitReceiptInput {
+        kiln_impl_core::admit_native_git_receipt(
+            kiln_impl_core::NativeGitReceiptInput {
                 work,
                 attempt,
                 plan: &effect.plan,
                 plan_id: &effect.plan_identity,
                 receipt: integration,
-                current: kiln_core::implementation::NativeGitCurrentness {
+                current: kiln_impl_core::NativeGitCurrentness {
                     authority: true,
                     policy: true,
                     review: true,
@@ -634,9 +634,9 @@ impl Implementer {
             .iter()
             .filter(|check| check.name == "cairn-authoritative-completion");
         let completion = completion_checks.next();
-        if work.terminal_policy != kiln_core::implementation::TerminalPolicy::VerifiedIntegrated
+        if work.terminal_policy != kiln_impl_core::TerminalPolicy::VerifiedIntegrated
             || observation.binding.source.kind
-                != kiln_core::implementation::WorkSourceKind::CairnTask
+                != kiln_impl_core::WorkSourceKind::CairnTask
             || !work.aliases.contains(&observation.binding.source)
             || observation.binding.handoff != integration.handoff
             || observation.binding.verification != integration.verification
@@ -771,7 +771,7 @@ fn current_review_identities(
     if authority.actor != work.actor {
         return Err("native Git review actor differs from admitted work".into());
     }
-    kiln_core::change_review::validate_candidate(
+    kiln_review_core::change_review::validate_candidate(
         &authority.state,
         &authority.change_id,
         &authority.revision_id,
@@ -804,7 +804,7 @@ fn current_review_identities(
     {
         return Err("current review candidate or target differs from native Git plan".into());
     }
-    let checklist = kiln_core::change_review::checklist(
+    let checklist = kiln_review_core::change_review::checklist(
         &authority.state,
         &authority.change_id,
         &authority.facts,
@@ -857,7 +857,7 @@ fn current_policy_identity(transaction: &Transaction<'_>) -> Result<ContentId, S
 }
 
 fn ensure_current_work(
-    ledger: &kiln_core::implementation::WorkLedger,
+    ledger: &kiln_impl_core::WorkLedger,
     work: &ImplementationWork,
 ) -> Result<(), String> {
     if ledger.current().any(|candidate| candidate == work) {
@@ -868,7 +868,7 @@ fn ensure_current_work(
 }
 
 fn ensure_attempt_work(
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     work: &ImplementationWork,
 ) -> Result<(), String> {
     if attempt.work_identity == work.identity().map_err(show)?
@@ -961,7 +961,7 @@ fn native_receipt_identity(receipt: &NativeGitReceipt) -> Result<ContentId, Stri
     ContentId::from_blake3_hex(blake3::hash(&bytes).to_hex().to_string()).map_err(show)
 }
 
-fn show(error: kiln_core::types::Diagnostic) -> String {
+fn show(error: kiln_types::Diagnostic) -> String {
     format!("{}: {}", error.code, error.message)
 }
 

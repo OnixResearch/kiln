@@ -1,6 +1,6 @@
-use kiln_core::domain::Outcome;
-use kiln_core::types::{ContentId, EffectId, ExternalRef, ProviderProfileId};
-use kiln_core::workflow::WorkflowObservation;
+use kiln_ci_core::domain::Outcome;
+use kiln_types::{ContentId, EffectId, ExternalRef, ProviderProfileId};
+use kiln_ci_core::workflow::WorkflowObservation;
 use serde::{Deserialize, Serialize};
 
 use super::super::{CallbackEffectPlan, CallbackEffectTerminal, ProtocolError};

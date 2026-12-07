@@ -17,8 +17,8 @@ pub(crate) fn write_bytes(path: &std::path::Path, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap_or_else(|_| unreachable!());
 }
 
-pub(crate) fn sample_enrollment() -> kiln_core::implementation::Enrollment {
-    kiln_core::implementation::Enrollment {
+pub(crate) fn sample_enrollment() -> kiln_impl_core::Enrollment {
+    kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from(["onixresearch/kiln".to_owned()]),
         actors: std::collections::BTreeSet::from(["operator".to_owned()]),
     }
@@ -39,25 +39,25 @@ pub(crate) fn sample_policy() -> kiln_adapter_linear::policy::LinearIntakePolicy
         labels: std::collections::BTreeSet::from(["kiln".to_owned()]),
         exclude_labels: std::collections::BTreeSet::from(["blocked-manual".to_owned()]),
         base: Some(
-            kiln_core::types::ExternalRef::new("git", "commit", &"a".repeat(40))
+            kiln_types::ExternalRef::new("git", "commit", &"a".repeat(40))
                 .unwrap_or_else(|_| unreachable!()),
         ),
         base_branch: Some("main".to_owned()),
         requested_outcome: "implement the admitted Linear issue".to_owned(),
-        acceptance: vec![kiln_core::implementation::AcceptanceObligation {
+        acceptance: vec![kiln_impl_core::AcceptanceObligation {
             id: "accepted".to_owned(),
             statement: "verified by canonical Kiln checks".to_owned(),
         }],
         dependencies: Vec::new(),
         permitted_paths: vec!["crates".to_owned()],
         permitted_effects: std::collections::BTreeSet::from(["write_source".to_owned()]),
-        verification_profile: kiln_core::types::ContentId::from_blake3_hex("b".repeat(64))
+        verification_profile: kiln_types::ContentId::from_blake3_hex("b".repeat(64))
             .unwrap_or_else(|_| unreachable!()),
-        budget: kiln_core::implementation::WorkBudget {
+        budget: kiln_impl_core::WorkBudget {
             attempts: 2,
             minutes_per_attempt: 60,
         },
-        terminal_policy: kiln_core::implementation::TerminalPolicy::VerifiedPullRequest,
+        terminal_policy: kiln_impl_core::TerminalPolicy::VerifiedPullRequest,
         priority_map: kiln_adapter_linear::policy::LinearPriorityMap::standard(),
     }
 }

@@ -1,4 +1,4 @@
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, WorkflowExchangeOperation,
     WorkflowExchangePort, WorkflowExchangeRequest, WorkflowExchangeResponse,
@@ -150,7 +150,7 @@ impl<T: AspenWorkflowTransportPort> WorkflowExchangePort for AspenWorkflowExchan
 }
 
 fn domain(code: &str, path: &'static str, message: &str) -> PortFailure {
-    PortFailure::Domain(kiln_core::types::Diagnostic::new(code, path, message))
+    PortFailure::Domain(kiln_types::Diagnostic::new(code, path, message))
 }
 
 fn infrastructure(code: &str, message: &str) -> InfrastructureFailure {

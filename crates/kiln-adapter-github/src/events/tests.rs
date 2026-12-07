@@ -361,7 +361,7 @@ fn pr_base_number_and_head_repository_consistency_are_enforced() {
             .pointer_mut(pointer)
             .unwrap_or_else(|| unreachable!("event fixture pointer exists")) = json!(99);
         let mut enabled = policy();
-        enabled.untrusted_pull_requests = kiln_core::untrusted::UntrustedPullRequests::Approve;
+        enabled.untrusted_pull_requests = kiln_ci_core::untrusted::UntrustedPullRequests::Approve;
         assert!(admit(&enabled, "pull_request", &payload).is_err());
     }
     let mut payload = pull_request();
@@ -387,7 +387,7 @@ fn pr_base_number_and_head_repository_consistency_are_enforced() {
 // r[verify kiln.untrusted.classification]
 #[test]
 fn forks_require_explicit_policy_and_retain_exact_source_facts() {
-    use kiln_core::untrusted::{UntrustedPullRequests, UntrustedReason};
+    use kiln_ci_core::untrusted::{UntrustedPullRequests, UntrustedReason};
     let mut payload = pull_request();
     *payload
         .get_mut("pull_request")
@@ -681,7 +681,7 @@ fn admit_closed(body: &Value) -> PortResult<Option<VerifiedEvent>> {
 // r[verify kiln.triggers.replay]
 #[test]
 fn closed_and_merged_pull_requests_are_opt_in_with_distinct_candidates() {
-    use kiln_core::trigger_filter::PullRequestType;
+    use kiln_ci_core::trigger_filter::PullRequestType;
     // Default admission is unchanged: closed pull requests are ignored.
     assert!(matches!(
         admit(&policy(), "pull_request", &closed_pull_request(true)),

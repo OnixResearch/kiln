@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Context, anyhow};
 use kiln_adapter_pijul::{PijulSourceProfile, admit_profile, resolve_and_acquire};
 use kiln_codec::identity_from_bytes;
-use kiln_core::semantic_merge::{
+use kiln_review_core::semantic_merge::{
     ArtifactKind, BoundArtifact, CandidateSupply, CheckBounds, CheckMode, CheckerDispatchIdentity,
     CheckerIdentity, CheckerObservation, CheckerRequest, CheckerVerdict, ContextExpectation,
     EvidenceKind, ExhaustionBound, IndependentGate, IndependentGateKind, LineagePolicy, MergeRole,
@@ -22,12 +22,12 @@ use kiln_core::semantic_merge::{
     admit_request, artifact_binding, attempt_binding, check_revalidation, checker_workflow_plan,
     combine_gates, decide, decide_gate, evolve, reobserve_binding,
 };
-use kiln_core::source::{PijulEntryKind, PijulSnapshotEntry};
-use kiln_core::types::{
+use kiln_ci_core::source::{PijulEntryKind, PijulSnapshotEntry};
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, Diagnostic, EffectId, EvaluationId, ExternalRef,
     PipelineRevisionId, PolicyId, ProviderProfileId,
 };
-use kiln_core::workflow::WorkflowBounds;
+use kiln_ci_core::workflow::WorkflowBounds;
 use kiln_provider_api::semantic_merge::{
     SemanticCheckerPort, dispatch_semantic_check, producer_failure,
 };
@@ -624,7 +624,7 @@ fn reobserve(
     fixture: &Fixture,
     repository: &FixtureRepository,
 ) -> anyhow::Result<(
-    kiln_core::semantic_merge::RequestBinding,
+    kiln_review_core::semantic_merge::RequestBinding,
     Vec<ContextExpectation>,
 )> {
     let request = build_request(fixture, repository)?;

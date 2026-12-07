@@ -21,8 +21,8 @@ pub(crate) enum WatchOpenError {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WatchFrame {
-    Watch(kiln_core::fleet::watch::WatchEvent),
-    Bookmark(kiln_core::fleet::watch::WatchEvent),
+    Watch(kiln_fleet_core::watch::WatchEvent),
+    Bookmark(kiln_fleet_core::watch::WatchEvent),
     ResyncRequired { lagged_count: u64 },
 }
 
@@ -227,14 +227,14 @@ impl WatchStream {
                     .unwrap_or(0);
                 Some(WatchFrame::ResyncRequired { lagged_count })
             }
-            "bookmark" => serde_json::from_str::<kiln_core::fleet::watch::WatchEvent>(&data)
+            "bookmark" => serde_json::from_str::<kiln_fleet_core::watch::WatchEvent>(&data)
                 .ok()
                 .map(WatchFrame::Bookmark),
             "watch" | "message" => {
-                serde_json::from_str::<kiln_core::fleet::watch::WatchEvent>(&data)
+                serde_json::from_str::<kiln_fleet_core::watch::WatchEvent>(&data)
                     .ok()
                     .map(|event| {
-                        if event.kind == kiln_core::fleet::watch::WatchEventKind::Bookmark {
+                        if event.kind == kiln_fleet_core::watch::WatchEventKind::Bookmark {
                             WatchFrame::Bookmark(event)
                         } else {
                             WatchFrame::Watch(event)
@@ -278,7 +278,7 @@ pub(crate) struct Reply {
 
 #[derive(serde::Deserialize)]
 struct ClaimsEnvelope {
-    claims: Vec<kiln_core::fleet::FleetClaim>,
+    claims: Vec<kiln_fleet_core::FleetClaim>,
 }
 
 #[cfg(test)]
@@ -527,7 +527,7 @@ impl Client {
         })
     }
 
-    pub(crate) fn live_claims(&self) -> Result<Vec<kiln_core::fleet::FleetClaim>, ()> {
+    pub(crate) fn live_claims(&self) -> Result<Vec<kiln_fleet_core::FleetClaim>, ()> {
         let reply = self.call("GET", "/v1/claims", None)?;
         if !(200..300).contains(&reply.status) {
             return Err(());

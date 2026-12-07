@@ -111,7 +111,7 @@ fn default_max_budget_cap() -> u64 {
 }
 
 fn default_max_targets() -> usize {
-    kiln_core::implementation::MAX_FANOUT_TARGETS
+    kiln_impl_core::MAX_FANOUT_TARGETS
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

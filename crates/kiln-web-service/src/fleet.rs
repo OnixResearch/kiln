@@ -34,7 +34,7 @@ pub use crate::upstreamfleet::{
 
 /// Map one console route to the fleet coordinator's coordinator API.
 ///
-/// The mapping delegates route admission to `kiln_core::fleet::rpc_registry`
+/// The mapping delegates route admission to `kiln_fleet_core::rpc_registry`
 /// (`FLEET_RPC_REGISTRY`): denied routes are rejected before forwarding,
 /// parameterized path segments must satisfy their typed validators, and only
 /// explicitly allowlisted query parameters pass through. Swarm routes remain
@@ -58,17 +58,17 @@ pub fn upstream_path(method: &str, target: &str) -> Option<String> {
         None => (rest, None),
     };
     let http_method = match method {
-        "GET" => kiln_core::fleet::rpc_registry::HttpMethod::Get,
-        "POST" => kiln_core::fleet::rpc_registry::HttpMethod::Post,
+        "GET" => kiln_fleet_core::rpc_registry::HttpMethod::Get,
+        "POST" => kiln_fleet_core::rpc_registry::HttpMethod::Post,
         _ => return None,
     };
     let v1_path = format!("/v1/{path}");
-    let spec = kiln_core::fleet::rpc_registry::lookup_rpc(http_method, &v1_path)?;
-    let route = kiln_core::fleet::routes::FleetRpcId::from_spec_id(spec.id)?;
+    let spec = kiln_fleet_core::rpc_registry::lookup_rpc(http_method, &v1_path)?;
+    let route = kiln_fleet_core::routes::FleetRpcId::from_spec_id(spec.id)?;
     match spec.web_proxy {
-        kiln_core::fleet::rpc_registry::WebProxyPolicy::Denied => return None,
-        kiln_core::fleet::rpc_registry::WebProxyPolicy::ExactPath => {}
-        kiln_core::fleet::rpc_registry::WebProxyPolicy::Parameterized => {
+        kiln_fleet_core::rpc_registry::WebProxyPolicy::Denied => return None,
+        kiln_fleet_core::rpc_registry::WebProxyPolicy::ExactPath => {}
+        kiln_fleet_core::rpc_registry::WebProxyPolicy::Parameterized => {
             if !validate_rpc_path_params(route, &v1_path) {
                 return None;
             }
@@ -76,10 +76,10 @@ pub fn upstream_path(method: &str, target: &str) -> Option<String> {
     }
     if matches!(
         route,
-        kiln_core::fleet::routes::FleetRpcId::PlacementGuestMoveOverview
-            | kiln_core::fleet::routes::FleetRpcId::PlacementGuestMovePlan
-            | kiln_core::fleet::routes::FleetRpcId::PlacementGuestMoveSubmit
-            | kiln_core::fleet::routes::FleetRpcId::PlacementGuestMoveStatus
+        kiln_fleet_core::routes::FleetRpcId::PlacementGuestMoveOverview
+            | kiln_fleet_core::routes::FleetRpcId::PlacementGuestMovePlan
+            | kiln_fleet_core::routes::FleetRpcId::PlacementGuestMoveSubmit
+            | kiln_fleet_core::routes::FleetRpcId::PlacementGuestMoveStatus
     ) {
         return crate::guest_move::upstream_path(method, target);
     }
@@ -88,49 +88,49 @@ pub fn upstream_path(method: &str, target: &str) -> Option<String> {
 }
 
 fn validate_rpc_path_params(
-    route: kiln_core::fleet::routes::FleetRpcId,
+    route: kiln_fleet_core::routes::FleetRpcId,
     concrete_path: &str,
 ) -> bool {
     route.validate_path_params(concrete_path)
 }
 
 fn validate_rpc_query(
-    route: kiln_core::fleet::routes::FleetRpcId,
+    route: kiln_fleet_core::routes::FleetRpcId,
     query: Option<&str>,
 ) -> Option<String> {
     let Some(raw) = query else {
         return Some(String::new());
     };
     let validated = match route.query_kind() {
-        kiln_core::fleet::routes::QueryKind::Watch => params::validated_watch_query(raw)?,
-        kiln_core::fleet::routes::QueryKind::WorkList => params::validated_work_list_query(raw)?,
-        kiln_core::fleet::routes::QueryKind::WindowCapture => {
+        kiln_fleet_core::routes::QueryKind::Watch => params::validated_watch_query(raw)?,
+        kiln_fleet_core::routes::QueryKind::WorkList => params::validated_work_list_query(raw)?,
+        kiln_fleet_core::routes::QueryKind::WindowCapture => {
             queryextra::validated_window_capture_query(raw)?
         }
-        kiln_core::fleet::routes::QueryKind::WindowsConnection => {
+        kiln_fleet_core::routes::QueryKind::WindowsConnection => {
             params::validated_windows_connection_query(raw)?
         }
-        kiln_core::fleet::routes::QueryKind::WindowsList => {
+        kiln_fleet_core::routes::QueryKind::WindowsList => {
             params::validated_windows_list_query(raw)?
         }
-        kiln_core::fleet::routes::QueryKind::WindowsStream => {
+        kiln_fleet_core::routes::QueryKind::WindowsStream => {
             params::validated_windows_stream_query(raw)?
         }
-        kiln_core::fleet::routes::QueryKind::ClaimsList => queryextra::validated_claims_query(raw)?,
-        kiln_core::fleet::routes::QueryKind::ClaimsUnits => {
+        kiln_fleet_core::routes::QueryKind::ClaimsList => queryextra::validated_claims_query(raw)?,
+        kiln_fleet_core::routes::QueryKind::ClaimsUnits => {
             queryextra::validated_claims_units_query(raw)?
         }
-        kiln_core::fleet::routes::QueryKind::AttemptPane => queryextra::validated_pane_query(raw)?,
-        kiln_core::fleet::routes::QueryKind::SwarmBoard => queryextra::validated_board_query(raw)?,
-        kiln_core::fleet::routes::QueryKind::SwarmGraph => queryextra::validated_graph_query(raw)?,
-        kiln_core::fleet::routes::QueryKind::CairnChanges => {
+        kiln_fleet_core::routes::QueryKind::AttemptPane => queryextra::validated_pane_query(raw)?,
+        kiln_fleet_core::routes::QueryKind::SwarmBoard => queryextra::validated_board_query(raw)?,
+        kiln_fleet_core::routes::QueryKind::SwarmGraph => queryextra::validated_graph_query(raw)?,
+        kiln_fleet_core::routes::QueryKind::CairnChanges => {
             queryextra::validated_cairn_changes_query(raw)?
         }
-        kiln_core::fleet::routes::QueryKind::CairnDetail => {
+        kiln_fleet_core::routes::QueryKind::CairnDetail => {
             queryextra::validated_cairn_detail_query(raw)?
         }
-        kiln_core::fleet::routes::QueryKind::Version
-        | kiln_core::fleet::routes::QueryKind::None => return None,
+        kiln_fleet_core::routes::QueryKind::Version
+        | kiln_fleet_core::routes::QueryKind::None => return None,
     };
     Some(format!("?{validated}"))
 }

@@ -2,8 +2,8 @@ use cairn_gate_contract::{
     BoundedText as CairnText, GateFinding as CairnFinding, GateResult as CairnGateResult, Identity,
     Label, NATIVE_OBSERVATION_SCHEMA, NativeGateObservation, build_result,
 };
-use kiln_core::gating::{GateEffectPlan, GateEvaluationObservation, GateEvaluationOutcome};
-use kiln_core::types::Diagnostic;
+use kiln_ci_core::gating::{GateEffectPlan, GateEvaluationObservation, GateEvaluationOutcome};
+use kiln_types::Diagnostic;
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

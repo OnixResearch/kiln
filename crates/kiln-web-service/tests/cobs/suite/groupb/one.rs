@@ -3,7 +3,7 @@ fn mutate_malformed_entries(
     kind: &str,
     mut stored: Vec<(String, Vec<u8>)>,
 ) -> crate::helpers::TestResult<Vec<(String, Vec<u8>)>> {
-    let second_kind = kiln_core::cob::INITIAL_CAIRN_TYPES
+    let second_kind = kiln_review_core::cob::INITIAL_CAIRN_TYPES
         .get(1)
         .copied()
         .ok_or("second cairn type absent")?;
@@ -144,7 +144,7 @@ fn verify_malformed_case(
 fn malformed_native_stores_are_explicit_not_false_empty_or_substituted_objects()
 -> crate::helpers::TestResult {
     let root = tempfile::tempdir()?;
-    let kind = kiln_core::cob::INITIAL_CAIRN_TYPES
+    let kind = kiln_review_core::cob::INITIAL_CAIRN_TYPES
         .first()
         .copied()
         .ok_or("fixture type absent")?;

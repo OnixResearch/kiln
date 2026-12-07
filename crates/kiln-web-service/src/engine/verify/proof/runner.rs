@@ -9,11 +9,11 @@ impl crate::engine::Engine {
     pub fn verify_implementation_candidate(
         &mut self,
         ledger: &mut kiln_implementer::Implementer,
-        attempt_id: &kiln_core::types::ContentId,
+        attempt_id: &kiln_types::ContentId,
         fence: u64,
         profile: &kiln_implementer::verification::VerificationProfile,
         authority: &kiln_implementer::verification::VerifierAuthority,
-    ) -> Result<kiln_core::implementation::CandidateVerification, String> {
+    ) -> Result<kiln_impl_core::CandidateVerification, String> {
         let profile_id = profile.identity()?;
         if let Some(retained) = self.retained_implementation(
             ledger,
@@ -41,7 +41,7 @@ impl crate::engine::Engine {
                 ledger.record_verification_outcome(
                     attempt_id,
                     fence,
-                    kiln_core::implementation::VerificationOutcome::Incomplete,
+                    kiln_impl_core::VerificationOutcome::Incomplete,
                 )?;
                 return Err(error);
             }
@@ -56,9 +56,9 @@ impl crate::engine::Engine {
         &mut self,
         ledger: &mut kiln_implementer::Implementer,
         executed: &kiln_implementer::verification::VerificationRun,
-        attempt_id: &kiln_core::types::ContentId,
+        attempt_id: &kiln_types::ContentId,
         fence: u64,
-    ) -> Result<kiln_core::implementation::CandidateVerification, String> {
+    ) -> Result<kiln_impl_core::CandidateVerification, String> {
         if self.storage_failed {
             return Err("durable canonical CI state is unavailable".into());
         }
@@ -102,8 +102,8 @@ impl crate::engine::Engine {
 fn assemble_run(
     ctx: &super::ingest::ExecutionContext,
     executed: &kiln_implementer::verification::VerificationRun,
-    checks: &[kiln_core::change_review::CiCheck],
-    admission: &Result<kiln_core::implementation::CandidateVerification, String>,
+    checks: &[kiln_review_core::change_review::CiCheck],
+    admission: &Result<kiln_impl_core::CandidateVerification, String>,
 ) -> Result<(super::retain::RunAssembly, bool), String> {
     let (source, pipeline, plan) = super::ingest::wire::acquire_source_and_plan(
         &ctx.project,
@@ -124,7 +124,7 @@ fn assemble_run(
         .as_ref()
         .ok()
         .map(|receipt| {
-            kiln_core::implementation::admit_candidate_verification(
+            kiln_impl_core::admit_candidate_verification(
                 &ctx.work,
                 &ctx.attempt,
                 &ctx.handoff,
@@ -151,12 +151,12 @@ fn finalize_admission(
     service: &crate::engine::Engine,
     ledger: &mut kiln_implementer::Implementer,
     ctx: &super::ingest::ExecutionContext,
-    lease: (&kiln_core::types::ContentId, u64),
+    lease: (&kiln_types::ContentId, u64),
     outcome: (
-        Result<kiln_core::implementation::CandidateVerification, String>,
+        Result<kiln_impl_core::CandidateVerification, String>,
         bool,
     ),
-) -> Result<kiln_core::implementation::CandidateVerification, String> {
+) -> Result<kiln_impl_core::CandidateVerification, String> {
     let (attempt_id, fence) = lease;
     let (admission, is_unknown) = outcome;
     let canonical = service
@@ -174,9 +174,9 @@ fn finalize_admission(
             attempt_id,
             fence,
             if is_unknown {
-                kiln_core::implementation::VerificationOutcome::Unknown
+                kiln_impl_core::VerificationOutcome::Unknown
             } else {
-                kiln_core::implementation::VerificationOutcome::Rejected
+                kiln_impl_core::VerificationOutcome::Rejected
             },
         )?;
     }
@@ -187,7 +187,7 @@ fn finalize_admission(
         )
     })?;
     receipt.run = canonical;
-    kiln_core::implementation::admit_candidate_verification(
+    kiln_impl_core::admit_candidate_verification(
         &ctx.work,
         &ctx.attempt,
         &ctx.handoff,

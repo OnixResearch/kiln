@@ -772,8 +772,10 @@ pub fn migrate(yaml: &str) -> Result<Migration, String> {
     // Filters map explicitly; unmappable forms (`*-ignore`, negation) fail.
     let mut trigger_notes = Vec::new();
     let triggers = if let Some(events) = events.as_object() {
+        let mut sorted_events: Vec<(&String, &serde_json::Value)> = events.iter().collect();
+        sorted_events.sort_by_key(|(event, _)| event.as_str());
         let mut triggers = vec![];
-        for (event, config) in events {
+        for (event, config) in sorted_events {
             triggers.push(triggers::actions_trigger(
                 event,
                 Some(config),
@@ -1478,7 +1480,7 @@ mod tests {
     // r[verify kiln.triggers.migrate.scenario.round_trip]
     #[test]
     fn migrate_maps_actions_filters_and_round_trips() {
-        use kiln_core::trigger_filter::{PullRequestType, TriggerFilter};
+        use kiln_ci_core::trigger_filter::{PullRequestType, TriggerFilter};
         let migrated = ok(migrate(FILTERED_ACTIONS));
         assert_eq!(
             migrated.pipeline.triggers,
@@ -1529,7 +1531,7 @@ mod tests {
     // r[verify kiln.triggers.evaluate.scenario.unknown]
     #[test]
     fn hosted_selection_records_match_or_exclusions_and_unknown_files_run() {
-        use kiln_core::trigger_filter::{EventKind, Selection};
+        use kiln_ci_core::trigger_filter::{EventKind, Selection};
         let mut config = example();
         set(
             &mut config,

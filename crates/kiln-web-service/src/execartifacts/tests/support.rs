@@ -1,7 +1,7 @@
 pub(super) type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-pub(super) fn id(ch: char) -> Result<kiln_core::types::ContentId, String> {
-    kiln_core::types::ContentId::from_blake3_hex(std::iter::repeat_n(ch, 64).collect::<String>())
+pub(super) fn id(ch: char) -> Result<kiln_types::ContentId, String> {
+    kiln_types::ContentId::from_blake3_hex(std::iter::repeat_n(ch, 64).collect::<String>())
         .map_err(|e| format!("{e:?}"))
 }
 
@@ -9,8 +9,8 @@ pub(super) fn ext_ref(
     ns: &str,
     kind: &str,
     native_id: &str,
-) -> Result<kiln_core::types::ExternalRef, Box<dyn std::error::Error>> {
-    kiln_core::types::ExternalRef::new(ns, kind, native_id)
+) -> Result<kiln_types::ExternalRef, Box<dyn std::error::Error>> {
+    kiln_types::ExternalRef::new(ns, kind, native_id)
         .map_err(|err| Box::<dyn std::error::Error>::from(std::io::Error::other(err.message)))
 }
 
@@ -26,11 +26,11 @@ pub(super) fn sample_route(dir: &std::path::Path) -> super::super::AdmittedArtif
 }
 
 pub(super) fn sample_attempt(
-    work: &kiln_core::types::ContentId,
-    attempt: &kiln_core::types::ContentId,
+    work: &kiln_types::ContentId,
+    attempt: &kiln_types::ContentId,
     fence: u64,
-    workflow: Option<kiln_core::types::ExternalRef>,
-) -> Result<kiln_core::implementation::ImplementationAttempt, Box<dyn std::error::Error>> {
+    workflow: Option<kiln_types::ExternalRef>,
+) -> Result<kiln_impl_core::ImplementationAttempt, Box<dyn std::error::Error>> {
     let value = serde_json::json!({
         "schema": "kiln.implementation-attempt.v2",
         "identity": attempt,
@@ -62,10 +62,10 @@ pub(super) fn sample_profile(
     }
 }
 
-fn sample_work() -> Result<kiln_core::implementation::ImplementationWork, Box<dyn std::error::Error>>
+fn sample_work() -> Result<kiln_impl_core::ImplementationWork, Box<dyn std::error::Error>>
 {
-    Ok(kiln_core::implementation::ImplementationWork {
-        schema: kiln_core::implementation::IMPLEMENTATION_WORK_SCHEMA.into(),
+    Ok(kiln_impl_core::ImplementationWork {
+        schema: kiln_impl_core::IMPLEMENTATION_WORK_SCHEMA.into(),
         revision: 1,
         actor: "local:operator".into(),
         repository: "onix/kiln".into(),
@@ -73,13 +73,13 @@ fn sample_work() -> Result<kiln_core::implementation::ImplementationWork, Box<dy
         base: Some(ext_ref("git", "commit", &"11".repeat(20))?),
         title: "Stuck execution".into(),
         requested_outcome: "deliver".into(),
-        acceptance: vec![kiln_core::implementation::AcceptanceObligation {
+        acceptance: vec![kiln_impl_core::AcceptanceObligation {
             id: "ci".into(),
             statement: "verified".into(),
         }],
         dependencies: Vec::new(),
-        aliases: vec![kiln_core::implementation::SourceRef {
-            kind: kiln_core::implementation::WorkSourceKind::CairnTask,
+        aliases: vec![kiln_impl_core::SourceRef {
+            kind: kiln_impl_core::WorkSourceKind::CairnTask,
             source: ext_ref("cairn", "task", "stuck/t1")?,
             native_id: "stuck/t1".into(),
             version: id('1')?,
@@ -87,39 +87,39 @@ fn sample_work() -> Result<kiln_core::implementation::ImplementationWork, Box<dy
         permitted_paths: vec!["crates".into()],
         permitted_effects: std::collections::BTreeSet::from(["write_source".to_owned()]),
         verification_profile: id('9')?,
-        budget: kiln_core::implementation::WorkBudget {
+        budget: kiln_impl_core::WorkBudget {
             attempts: 3,
             minutes_per_attempt: 60,
         },
-        terminal_policy: kiln_core::implementation::TerminalPolicy::VerifiedPullRequest,
+        terminal_policy: kiln_impl_core::TerminalPolicy::VerifiedPullRequest,
         priority: 1,
     })
 }
 
 fn sample_dispatch_plan(
-    work_id: &kiln_core::types::ContentId,
-    claim: &kiln_core::implementation::ImplementationAttempt,
-) -> Result<kiln_core::implementation::ImplementationDispatchPlan, Box<dyn std::error::Error>> {
-    Ok(kiln_core::implementation::ImplementationDispatchPlan {
-        schema: kiln_core::implementation::DISPATCH_PLAN_SCHEMA.into(),
+    work_id: &kiln_types::ContentId,
+    claim: &kiln_impl_core::ImplementationAttempt,
+) -> Result<kiln_impl_core::ImplementationDispatchPlan, Box<dyn std::error::Error>> {
+    Ok(kiln_impl_core::ImplementationDispatchPlan {
+        schema: kiln_impl_core::DISPATCH_PLAN_SCHEMA.into(),
         work_identity: work_id.clone(),
         work_revision: 1,
         attempt_identity: claim.identity.clone(),
         fence: claim.fence,
         repository: "onix/kiln".into(),
         base: claim.base.clone(),
-        workspace: kiln_core::implementation::DispatchWorkspace {
+        workspace: kiln_impl_core::DispatchWorkspace {
             identity: id('d')?,
-            isolation: kiln_core::implementation::WorkspaceIsolation::IsolatedSnapshot,
+            isolation: kiln_impl_core::WorkspaceIsolation::IsolatedSnapshot,
             network: false,
             credentials: false,
             projection: None,
         },
-        provider_profile: kiln_core::types::ProviderProfileId::new("lattice-default")
+        provider_profile: kiln_types::ProviderProfileId::new("lattice-default")
             .map_err(|err| std::io::Error::other(err.message))?,
         permitted_paths: vec!["crates".into()],
         permitted_effects: std::collections::BTreeSet::from(["write_source".to_owned()]),
-        controls: kiln_core::implementation::DispatchControls {
+        controls: kiln_impl_core::DispatchControls {
             cancel: true,
             pause: false,
             resume: false,
@@ -134,16 +134,16 @@ fn sample_dispatch_plan(
 
 pub(super) fn seed_ledger_db(
     db_path: &std::path::Path,
-    workflow: Option<&kiln_core::types::ExternalRef>,
+    workflow: Option<&kiln_types::ExternalRef>,
 ) -> Result<
     (
-        kiln_core::types::ContentId,
-        kiln_core::types::ContentId,
+        kiln_types::ContentId,
+        kiln_types::ContentId,
         u64,
     ),
     Box<dyn std::error::Error>,
 > {
-    let enrollment = kiln_core::implementation::Enrollment {
+    let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
         actors: std::collections::BTreeSet::from(["local:operator".to_owned()]),
     };
@@ -158,7 +158,7 @@ pub(super) fn seed_ledger_db(
         .map_err(|err| std::io::Error::other(err.message))?;
     implementer.admit(&work, None)?;
     let claim = implementer
-        .claim_next(1_000, kiln_core::implementation::DEFAULT_LEASE_MS)?
+        .claim_next(1_000, kiln_impl_core::DEFAULT_LEASE_MS)?
         .ok_or("missing claim")?;
     let plan = sample_dispatch_plan(&work_id, &claim)?;
     let reservation =

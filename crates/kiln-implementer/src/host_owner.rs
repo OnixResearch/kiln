@@ -10,12 +10,14 @@
 //! request is reconciled rather than duplicated.
 use crate::Implementer;
 use crate::admission::{AdmissionCommand, AdmissionOwnerPortV1, AdmissionResult, OwnerPortFailure};
-use kiln_core::fair_admission::{
-    AdmissionLedger, AdmissionReason, ClaimRef, EligibilityInput, HostOwnerDecision,
-    HostOwnerProfile, HostReleasePlan, HostReservationPlan, OwnerReply, OwnerReservation,
+use kiln_ci_core::fair_admission::{
+    AdmissionLedger, AdmissionReason, ClaimRef, EligibilityInput, OwnerReply, OwnerReservation,
     ReservationState,
 };
-use kiln_core::types::{ContentId, Diagnostic};
+use kiln_impl_core::host_owner::{
+    HostOwnerDecision, HostOwnerProfile, HostReleasePlan, HostReservationPlan,
+};
+use kiln_types::{ContentId, Diagnostic};
 use serde::Serialize;
 
 /// Records `host-owner-admit` applied or found already applied.

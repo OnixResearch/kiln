@@ -2,11 +2,11 @@ use super::*;
 use crate::{OperatorRequest, PROFILE_SCHEMA, prepare_request};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
-use kiln_core::build::{
+use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildProductObservation,
 };
-use kiln_core::discovery::*;
-use kiln_core::types::*;
+use kiln_ci_core::discovery::*;
+use kiln_types::*;
 
 const NOW: u64 = 1_800_000_000;
 const WINDOW: u64 = 60;

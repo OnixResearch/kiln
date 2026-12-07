@@ -3,11 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use kiln_core::discovery::{
+use kiln_ci_core::discovery::{
     DiscoveryBounds, DiscoveryEffectPlan, DiscoveryEvaluatorCohort, DiscoveryOptions,
     DiscoverySourceMode, DiscoveryTerminal, GcRootState, admit_discovery_observation,
 };
-use kiln_core::types::{
+use kiln_types::{
     Alias, BLAKE3_HEX_BYTES, ContentId, DEFAULT_MAX_ID_BYTES, EffectId, EvaluationId, ExternalRef,
     PipelineRevisionId, PolicyId, ProjectId, ProviderProfileId,
 };
@@ -132,7 +132,7 @@ impl NixEvalRuntime for FakeRuntime {
         {
             Ok(self.manifest_identity.clone())
         } else {
-            Err(PortFailure::Domain(kiln_core::Diagnostic::new(
+            Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "fixture_path",
                 "fixture.path",
                 "fixture received an unknown file path",
@@ -144,7 +144,7 @@ impl NixEvalRuntime for FakeRuntime {
         if path == Path::new(PINNED_COHORT_MANIFEST_PATH) || path == Path::new(ONIX_MANIFEST_PATH) {
             Ok(self.manifest.clone())
         } else {
-            Err(PortFailure::Domain(kiln_core::Diagnostic::new(
+            Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "fixture_path",
                 "fixture.path",
                 "fixture received an unknown manifest path",

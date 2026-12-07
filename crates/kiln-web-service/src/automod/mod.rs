@@ -9,7 +9,7 @@ pub(crate) fn admit_notifications(notifications: &[NotificationProfile]) -> Resu
     kiln_review_service::webhook::admit_notifications(notifications)
 }
 
-pub(crate) fn external(kind: &str, id: &str) -> Result<kiln_core::types::ExternalRef, String> {
+pub(crate) fn external(kind: &str, id: &str) -> Result<kiln_types::ExternalRef, String> {
     kiln_review_service::webhook::external(kind, id)
 }
 
@@ -28,8 +28,8 @@ fn default_none<T>() -> Option<T> {
     None
 }
 
-fn default_trigger_filter() -> kiln_core::trigger_filter::TriggerFilter {
-    kiln_core::trigger_filter::TriggerFilter {
+fn default_trigger_filter() -> kiln_ci_core::trigger_filter::TriggerFilter {
+    kiln_ci_core::trigger_filter::TriggerFilter {
         branches: Vec::new(),
         tags: Vec::new(),
         types: Vec::new(),
@@ -74,9 +74,9 @@ pub struct TriggerProfile {
     /// omitted, so unfiltered profiles keep their fingerprint.
     #[serde(
         default = "default_trigger_filter",
-        skip_serializing_if = "kiln_core::trigger_filter::TriggerFilter::is_empty"
+        skip_serializing_if = "kiln_ci_core::trigger_filter::TriggerFilter::is_empty"
     )]
-    pub filter: kiln_core::trigger_filter::TriggerFilter,
+    pub filter: kiln_ci_core::trigger_filter::TriggerFilter,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

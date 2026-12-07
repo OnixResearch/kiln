@@ -183,8 +183,8 @@ impl Fixture {
             "related",
             &[],
         )?;
-        let mut objects = Vec::with_capacity(kiln_core::cob::INITIAL_CAIRN_TYPES.len());
-        for (index, type_name) in kiln_core::cob::INITIAL_CAIRN_TYPES.into_iter().enumerate() {
+        let mut objects = Vec::with_capacity(kiln_review_core::cob::INITIAL_CAIRN_TYPES.len());
+        for (index, type_name) in kiln_review_core::cob::INITIAL_CAIRN_TYPES.into_iter().enumerate() {
             if objects.len() >= MAX_OBJECTS {
                 return Err("fixture object limit exceeded".into());
             }

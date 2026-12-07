@@ -3,7 +3,7 @@ use super::{
     write_private_idempotently,
 };
 use kiln_adapter_lattice::worker::{WorkerInvocation, WorkerTransportProfile};
-use kiln_core::implementation::{
+use kiln_impl_core::{
     ImplementationAttempt, ImplementationDispatchPlan, ImplementationWork, WorkSourceKind,
     campaign::PendingEffect,
 };
@@ -164,7 +164,7 @@ pub(super) fn bind(
         }
         bind_native_profile(&mut plan, &read_json(&probe_path)?)?;
         let digest =
-            kiln_core::implementation::admit_dispatch_plan(work, attempt, &plan).map_err(show)?;
+            kiln_impl_core::admit_dispatch_plan(work, attempt, &plan).map_err(show)?;
         let planned_seed_path = profile
             .bound_input_directory
             .join(format!("{prefix}.planned-seed.json"));
@@ -182,7 +182,7 @@ pub(super) fn bind(
     let prepared: serde_json::Value = read_json(&worker.request)?;
     bind_native_profile(&mut plan, &prepared)?;
     let digest =
-        kiln_core::implementation::admit_dispatch_plan(work, attempt, &plan).map_err(show)?;
+        kiln_impl_core::admit_dispatch_plan(work, attempt, &plan).map_err(show)?;
     if !binds_plan(&prepared, &digest) {
         return Err("prepared request does not bind its exact dispatch plan".into());
     }
@@ -198,7 +198,7 @@ pub(super) fn bind(
 // r[impl kiln.implementation.lattice_cli.scenario.plan]
 fn planned_seed(
     mut seed: serde_json::Value,
-    plan: &kiln_core::types::ContentId,
+    plan: &kiln_types::ContentId,
 ) -> Result<serde_json::Value, String> {
     seed.as_object_mut()
         .ok_or("worker seed is not an object")?
@@ -207,7 +207,7 @@ fn planned_seed(
 }
 
 /// Whether prepared request bytes carry the exact dispatch-plan identity.
-fn binds_plan(request: &serde_json::Value, plan: &kiln_core::types::ContentId) -> bool {
+fn binds_plan(request: &serde_json::Value, plan: &kiln_types::ContentId) -> bool {
     request
         .get("dispatch_plan")
         .and_then(serde_json::Value::as_str)
@@ -320,15 +320,15 @@ pub(super) fn attach_work_needs(
 
 fn rebound_requirements(
     work: &ImplementationWork,
-    policy: kiln_core::types::ContentId,
-    mut requirements: kiln_core::inventory::WorkNeedsAttachment,
-) -> Result<kiln_core::inventory::WorkNeedsAttachment, String> {
+    policy: kiln_types::ContentId,
+    mut requirements: kiln_ci_core::inventory::WorkNeedsAttachment,
+) -> Result<kiln_ci_core::inventory::WorkNeedsAttachment, String> {
     if requirements.policy_identity != policy {
         return Err("configured resource requirements use a stale admission policy".into());
     }
     let identity = work.identity().map_err(show)?;
     requirements.needs.work_version = identity.as_str().to_owned();
-    kiln_core::inventory::WorkNeedsAttachment::new(
+    kiln_ci_core::inventory::WorkNeedsAttachment::new(
         identity,
         work.revision,
         policy,
@@ -343,10 +343,10 @@ fn context_scope(
     effect: &PendingEffect,
 ) -> Result<
     (
-        kiln_core::types::ContentId,
-        kiln_core::types::ContentId,
+        kiln_types::ContentId,
+        kiln_types::ContentId,
         u64,
-        Option<kiln_core::types::ContentId>,
+        Option<kiln_types::ContentId>,
     ),
     String,
 > {
@@ -365,10 +365,10 @@ fn validate_context_scope(
     effect: &PendingEffect,
 ) -> Result<(), String> {
     let retained: (
-        kiln_core::types::ContentId,
-        kiln_core::types::ContentId,
+        kiln_types::ContentId,
+        kiln_types::ContentId,
         u64,
-        Option<kiln_core::types::ContentId>,
+        Option<kiln_types::ContentId>,
     ) = read_json(&worker.request.with_extension("context.json"))?;
     if retained != context_scope(work, attempt, effect)? {
         return Err(
@@ -407,7 +407,7 @@ fn bind_envelope(
         .ok_or("execution binding missing")?
         .requirements;
     let work_id = work.identity().map_err(show)?;
-    let acceptance = kiln_core::implementation::acceptance_digest(work).map_err(show)?;
+    let acceptance = kiln_impl_core::acceptance_digest(work).map_err(show)?;
     let envelope = request
         .get_mut("envelope")
         .and_then(serde_json::Value::as_object_mut)
@@ -452,7 +452,7 @@ fn validate_retained(
     validate_context_scope(work, attempt, worker, effect)?;
     let plan: ImplementationDispatchPlan = read_json(&worker.dispatch_plan)?;
     let plan_id =
-        kiln_core::implementation::admit_dispatch_plan(work, attempt, &plan).map_err(show)?;
+        kiln_impl_core::admit_dispatch_plan(work, attempt, &plan).map_err(show)?;
     let bytes = fs::read(&worker.request).map_err(text)?;
     let request: serde_json::Value = serde_json::from_slice(&bytes).map_err(text)?;
     let native_profile = plan
@@ -500,7 +500,7 @@ fn exists(path: &Path) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::{binds_plan, planned_seed};
-    use kiln_core::types::ContentId;
+    use kiln_types::ContentId;
 
     fn plan(character: char) -> ContentId {
         ContentId::from_blake3_hex(character.to_string().repeat(64))

@@ -1,6 +1,6 @@
 //! Operator commands over the real SQLite campaign store.
 use super::*;
-use kiln_core::implementation::campaign::{
+use kiln_impl_core::campaign::{
     CAMPAIGN_SCHEMA, CompletionGoal, DecisionKind, EnumerationState, Freshness, MemberBinding,
     MemberSelector, WorkflowProfile,
 };

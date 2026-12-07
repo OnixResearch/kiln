@@ -2,18 +2,18 @@
 
 fn source_request(
     repo: &super::super::model::RestrictedSourceRepo<'_>,
-    operation: kiln_core::projection::authority::SourceViewOperation,
-    path: kiln_core::projection::authority::PathScope,
+    operation: kiln_review_core::projection::authority::SourceViewOperation,
+    path: kiln_review_core::projection::authority::PathScope,
     payload: &[u8],
-) -> kiln_core::projection::authority::SourceAuthorityRequest {
-    kiln_core::projection::authority::SourceAuthorityRequest {
+) -> kiln_review_core::projection::authority::SourceAuthorityRequest {
+    kiln_review_core::projection::authority::SourceAuthorityRequest {
         operation,
         repository: repo.admitted.identity().clone(),
-        snapshot: kiln_core::projection::authority::SnapshotRule::Exact {
+        snapshot: kiln_review_core::projection::authority::SnapshotRule::Exact {
             revision: repo.facts.exact_revision.clone(),
         },
         view_binding: repo.definition.identity().clone(),
-        scope: kiln_core::projection::authority::OriginScope::Components { path },
+        scope: kiln_review_core::projection::authority::OriginScope::Components { path },
         request_digest: *blake3::hash(payload).as_bytes(),
         attempt: None,
     }
@@ -21,14 +21,14 @@ fn source_request(
 
 fn admit_source_op(
     repo: &super::super::model::RestrictedSourceRepo<'_>,
-    operation: kiln_core::projection::authority::SourceViewOperation,
-    path: kiln_core::projection::authority::PathScope,
+    operation: kiln_review_core::projection::authority::SourceViewOperation,
+    path: kiln_review_core::projection::authority::PathScope,
     payload: &[u8],
     access: &mut super::super::model::RestrictedSourceAccess<'_>,
 ) -> Option<(
-    kiln_core::implementation::authority::AuthoritySessionId,
-    kiln_core::projection::authority::SourceAuthorityRequest,
-    kiln_core::projection::authority::EffectiveSourceScope,
+    kiln_impl_core::authority::AuthoritySessionId,
+    kiln_review_core::projection::authority::SourceAuthorityRequest,
+    kiln_review_core::projection::authority::EffectiveSourceScope,
 )> {
     let req = source_request(repo, operation, path, payload);
     let owned_profile;
@@ -45,18 +45,18 @@ fn admit_source_op(
         .ok()?;
     let session = decision.session?;
     let scope = access.authority.effective_scope(session)?.clone();
-    kiln_core::projection::authority::check_request(&scope, &req, repo.current, access.now_unix_s)
+    kiln_review_core::projection::authority::check_request(&scope, &req, repo.current, access.now_unix_s)
         .ok()?;
     Some((session, req, scope))
 }
 
 pub(super) fn authorize_source_op(
     repo: &super::super::model::RestrictedSourceRepo<'_>,
-    operation: kiln_core::projection::authority::SourceViewOperation,
-    path: kiln_core::projection::authority::PathScope,
+    operation: kiln_review_core::projection::authority::SourceViewOperation,
+    path: kiln_review_core::projection::authority::PathScope,
     payload: &[u8],
     access: &mut super::super::model::RestrictedSourceAccess<'_>,
-) -> Option<kiln_core::projection::authority::EffectiveSourceScope> {
+) -> Option<kiln_review_core::projection::authority::EffectiveSourceScope> {
     let (session, req, scope) = admit_source_op(repo, operation, path, payload, access)?;
     let is_revalidated = access
         .authority
@@ -88,20 +88,20 @@ pub(super) fn pin_revision<'a>(
 
 pub(super) fn build_restricted_view(
     repo: &super::super::model::RestrictedSourceRepo<'_>,
-    scope: &kiln_core::projection::authority::EffectiveSourceScope,
-    ceiling: &kiln_core::projection::disclosure::ViewCeiling,
+    scope: &kiln_review_core::projection::authority::EffectiveSourceScope,
+    ceiling: &kiln_review_core::projection::disclosure::ViewCeiling,
     access: &super::super::model::RestrictedSourceAccess<'_>,
 ) -> Option<(
-    kiln_core::projection::AdmittedPartialView,
-    kiln_core::projection::disclosure::AudienceView,
+    kiln_review_core::projection::AdmittedPartialView,
+    kiln_review_core::projection::disclosure::AudienceView,
 )> {
-    let selection = kiln_core::projection::disclosure::ScopedSelection::for_holder(scope, ceiling);
+    let selection = kiln_review_core::projection::disclosure::ScopedSelection::for_holder(scope, ceiling);
     let filtered = selection.filter_facts(repo.facts).ok()?;
-    let partial = kiln_core::projection::resolve(repo.definition, repo.admitted, &filtered).ok()?;
+    let partial = kiln_review_core::projection::resolve(repo.definition, repo.admitted, &filtered).ok()?;
     let enumeration =
-        kiln_core::projection::disclosure::ScopedEnumeration::new(&selection, partial.clone())
+        kiln_review_core::projection::disclosure::ScopedEnumeration::new(&selection, partial.clone())
             .ok()?;
-    let view = kiln_core::projection::disclosure::restrict(
+    let view = kiln_review_core::projection::disclosure::restrict(
         &enumeration,
         scope,
         ceiling,
@@ -113,7 +113,7 @@ pub(super) fn build_restricted_view(
 }
 
 fn cursor_tag(
-    view: &kiln_core::projection::disclosure::AudienceView,
+    view: &kiln_review_core::projection::disclosure::AudienceView,
     query_text: &str,
     offset: usize,
 ) -> blake3::Hash {
@@ -130,7 +130,7 @@ fn cursor_tag(
 }
 
 pub(super) fn encode_cursor(
-    view: &kiln_core::projection::disclosure::AudienceView,
+    view: &kiln_review_core::projection::disclosure::AudienceView,
     query_text: &str,
     offset: usize,
 ) -> Option<String> {
@@ -146,7 +146,7 @@ pub(super) fn encode_cursor(
 
 pub(super) fn decode_cursor(
     token: &str,
-    view: &kiln_core::projection::disclosure::AudienceView,
+    view: &kiln_review_core::projection::disclosure::AudienceView,
     query_text: &str,
 ) -> Option<usize> {
     if token.len() != 8 + 64 {

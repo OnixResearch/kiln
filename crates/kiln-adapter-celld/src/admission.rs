@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
-use kiln_core::domain::State;
-use kiln_core::operations::{JournalRecord, LeaseState, RecoveryAction, classify_recovery, replay};
-use kiln_core::types::{
+use kiln_ci_core::domain::State;
+use kiln_ci_core::operations::{JournalRecord, LeaseState, RecoveryAction, classify_recovery, replay};
+use kiln_types::{
     CONTRACT_VERSION_V1, ContentId, CoreResult, Diagnostic, EffectId, ExternalRef,
     ProviderProfileId,
 };
@@ -401,13 +401,13 @@ mod tests {
             .unwrap_or_else(|_| unreachable!("stream builds"))
     }
 
-    fn event() -> kiln_core::domain::Event {
-        kiln_core::domain::Event::RunStarted {
-            command_id: kiln_core::types::CommandId::new("kiln-command-1")
+    fn event() -> kiln_ci_core::domain::Event {
+        kiln_ci_core::domain::Event::RunStarted {
+            command_id: kiln_types::CommandId::new("kiln-command-1")
                 .unwrap_or_else(|_| unreachable!("builds")),
-            run_id: kiln_core::types::RunId::new("kiln-run-1")
+            run_id: kiln_types::RunId::new("kiln-run-1")
                 .unwrap_or_else(|_| unreachable!("builds")),
-            attempt_id: kiln_core::types::AttemptId::new("kiln-attempt-1")
+            attempt_id: kiln_types::AttemptId::new("kiln-attempt-1")
                 .unwrap_or_else(|_| unreachable!("builds")),
             provider_profile: ProviderProfileId::new("nix")
                 .unwrap_or_else(|_| unreachable!("builds")),
@@ -433,11 +433,11 @@ mod tests {
         let rebuilt = replay_checked(&profile_fixture(), &State::default(), &[record(0)])
             .unwrap_or_else(|_| unreachable!("valid replay"));
         let run_id =
-            kiln_core::types::RunId::new("kiln-run-1").unwrap_or_else(|_| unreachable!("run id"));
+            kiln_types::RunId::new("kiln-run-1").unwrap_or_else(|_| unreachable!("run id"));
         assert_eq!(rebuilt.revision, 1);
         assert_eq!(
             rebuilt.runs.get(&run_id).map(|run| &run.outcome),
-            Some(&kiln_core::domain::Outcome::Pending),
+            Some(&kiln_ci_core::domain::Outcome::Pending),
         );
     }
 

@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use kiln_core::implementation::{
+use kiln_impl_core::{
     campaign::MAX_ID_BYTES,
     continuation::{ContinuationPolicy, WakeHint, WakeKind},
 };
@@ -128,11 +128,11 @@ pub fn wake_cli_args(arguments: &[String]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::implementation::campaign::{
+    use kiln_impl_core::campaign::{
         CAMPAIGN_SCHEMA, CampaignContract, CompletionGoal, MemberBinding, MemberSelector,
         WorkflowProfile,
     };
-    use kiln_core::types::ContentId;
+    use kiln_types::ContentId;
 
     const CAMPAIGN: &str = "continuation";
 

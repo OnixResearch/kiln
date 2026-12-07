@@ -17,12 +17,12 @@ fn is_valid_plan_text(value: &str) -> bool {
 fn build_annotate_command(
     body: &super::notes::PlanFeedbackHttpBody,
     reviewer: &str,
-) -> Result<kiln_core::implementation::PlanReviewCommand, super::super::AdmissionFailure> {
+) -> Result<kiln_impl_core::PlanReviewCommand, super::super::AdmissionFailure> {
     let Some(step_id) = body.step_id.as_deref().filter(|id| is_valid_plan_name(id)) else {
         return Err((400, "plan_feedback_invalid"));
     };
     let note = match body.note_kind.as_deref().unwrap_or("comment") {
-        "delete" => kiln_core::implementation::PlanNote::Delete,
+        "delete" => kiln_impl_core::PlanNote::Delete,
         "replace" => {
             let Some(text) = body
                 .comment
@@ -31,7 +31,7 @@ fn build_annotate_command(
             else {
                 return Err((400, "plan_feedback_invalid"));
             };
-            kiln_core::implementation::PlanNote::Replace {
+            kiln_impl_core::PlanNote::Replace {
                 text: text.to_owned(),
             }
         }
@@ -43,7 +43,7 @@ fn build_annotate_command(
             else {
                 return Err((400, "plan_feedback_invalid"));
             };
-            kiln_core::implementation::PlanNote::Comment {
+            kiln_impl_core::PlanNote::Comment {
                 text: text.to_owned(),
             }
         }
@@ -58,13 +58,13 @@ fn build_annotate_command(
             format!("ann-{prefix}")
         }
     };
-    Ok(kiln_core::implementation::PlanReviewCommand::Annotate {
+    Ok(kiln_impl_core::PlanReviewCommand::Annotate {
         work: body.work_id.clone(),
-        annotation: kiln_core::implementation::PlanAnnotation {
+        annotation: kiln_impl_core::PlanAnnotation {
             id: ann_id,
             plan: body.plan_id.clone(),
             reviewer: reviewer.to_owned(),
-            region: kiln_core::implementation::PlanRegion {
+            region: kiln_impl_core::PlanRegion {
                 step: step_id.to_owned(),
                 span: body.span,
             },
@@ -77,7 +77,7 @@ fn build_annotate_command(
 pub(super) fn build_feedback_command(
     body: &super::notes::PlanFeedbackHttpBody,
     reviewer: &str,
-) -> Result<kiln_core::implementation::PlanReviewCommand, super::super::AdmissionFailure> {
+) -> Result<kiln_impl_core::PlanReviewCommand, super::super::AdmissionFailure> {
     match body.action.as_deref().unwrap_or("annotate") {
         "resolve" => {
             let Some(annotation) = body
@@ -87,9 +87,9 @@ pub(super) fn build_feedback_command(
             else {
                 return Err((400, "plan_feedback_invalid"));
             };
-            Ok(kiln_core::implementation::PlanReviewCommand::Resolve {
+            Ok(kiln_impl_core::PlanReviewCommand::Resolve {
                 work: body.work_id.clone(),
-                resolution: kiln_core::implementation::PlanResolution {
+                resolution: kiln_impl_core::PlanResolution {
                     annotation: annotation.to_owned(),
                     plan: body.plan_id.clone(),
                     reviewer: reviewer.to_owned(),
@@ -145,12 +145,12 @@ fn map_plan_feedback_error(err: &str) -> crate::engine::ApiResponse {
 pub(super) fn apply_plan_feedback(
     database: &std::path::Path,
     body: &super::notes::PlanFeedbackHttpBody,
-    command: &kiln_core::implementation::PlanReviewCommand,
+    command: &kiln_impl_core::PlanReviewCommand,
     context: &crate::server::Context<'_>,
 ) -> crate::engine::ApiResponse {
     let mut implementer = match kiln_implementer::Implementer::open(
         database,
-        kiln_core::implementation::Enrollment {
+        kiln_impl_core::Enrollment {
             repositories: std::collections::BTreeSet::new(),
             actors: std::collections::BTreeSet::new(),
         },

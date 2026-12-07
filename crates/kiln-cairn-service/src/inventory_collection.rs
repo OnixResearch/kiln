@@ -19,7 +19,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     InventoryFragment, InventoryJoins, InventoryKind, InventoryProfile, InventorySnapshot,
     MAX_INVENTORY_ITEMS, MAX_INVENTORY_SOURCES, SourceObservation, admit_snapshot,
     compose_snapshot, isolate_workflow_revisions,

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use kiln_core::types::{CoreResult, Diagnostic};
+use kiln_types::{CoreResult, Diagnostic};
 
 use crate::profile::{
     AdmittedAspenRuntimeProfile, AspenPortPurpose, AspenRuntimeProfile, admit_profile,

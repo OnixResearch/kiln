@@ -7,8 +7,8 @@ use kiln_adapter_github::runbook_routing::{
     CommandRunbookRoute, LabelRunbookRoute, RoutingParamValue, RunbookRoutingMode,
     RunbookRoutingPolicy,
 };
-use kiln_core::implementation::{AcceptanceObligation, Enrollment, TerminalPolicy, WorkBudget};
-use kiln_core::types::ContentId;
+use kiln_impl_core::{AcceptanceObligation, Enrollment, TerminalPolicy, WorkBudget};
+use kiln_types::ContentId;
 use kiln_implementer::{DeliveryQueue, RunbookRoutingStore};
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};

@@ -14,7 +14,7 @@ use std::io::Read as _;
 use std::path::PathBuf;
 
 use kiln_adapter_swarm::{PostOutcome, SwarmClient, SwarmConfig};
-use kiln_core::implementation::swarm::MAX_BODY_BYTES;
+use kiln_impl_core::swarm::MAX_BODY_BYTES;
 
 const STDIN_LIMIT_BYTES: u64 = MAX_BODY_BYTES as u64 + 2;
 

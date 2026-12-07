@@ -22,7 +22,7 @@ fn resolve_start_source(
     project: &crate::profile::ProjectProfile,
     req: &crate::engine::queue::StartRequest,
     dirty_snapshot: Option<&crate::snapshot::SnapshotRecord>,
-) -> Result<kiln_core::source::SourceResolution, Result<crate::engine::ApiResponse, String>> {
+) -> Result<kiln_ci_core::source::SourceResolution, Result<crate::engine::ApiResponse, String>> {
     let result = if let Some(record) = dirty_snapshot {
         crate::engine::model::store::snap::resolve_snapshot(project, record)
     } else {
@@ -184,8 +184,8 @@ impl crate::engine::Engine {
         let request_kind = submission.request_kind;
         let (id, mut record) = self.build_submission_record(submission)?;
         self.attach_untrusted(&mut record)?;
-        record.apply(kiln_core::domain::Command::StartRun {
-            run_id: kiln_core::types::RunId::new(id.clone()).map_err(|_| "run identity invalid")?,
+        record.apply(kiln_ci_core::domain::Command::StartRun {
+            run_id: kiln_types::RunId::new(id.clone()).map_err(|_| "run identity invalid")?,
             attempt_id: record.plan.attempt_id.clone(),
             provider_profile: record.plan.provider_profile.clone(),
             effect_id: record.plan.effect_id.clone(),

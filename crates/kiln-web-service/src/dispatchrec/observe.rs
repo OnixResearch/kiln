@@ -12,7 +12,7 @@ pub struct ResponseRequest<'a> {
 
 fn recovery_status_label(
     transport_route: &str,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     is_started: bool,
     has_exact_seal: bool,
 ) -> &'static str {
@@ -35,9 +35,9 @@ fn recovery_status_label(
 }
 
 fn validate_plan_and_binding(
-    work: Option<&kiln_core::implementation::WorkLedger>,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
-    plan: Option<&kiln_core::implementation::ImplementationDispatchPlan>,
+    work: Option<&kiln_impl_core::WorkLedger>,
+    attempt: &kiln_impl_core::ImplementationAttempt,
+    plan: Option<&kiln_impl_core::ImplementationDispatchPlan>,
 ) -> Result<(), &'static str> {
     let dispatch = attempt.dispatch.as_ref();
     if let Some(binding) = attempt.dispatch_request_binding.as_ref() {
@@ -60,7 +60,7 @@ fn validate_plan_and_binding(
                     .is_ok_and(|identity| identity == attempt.work_identity)
             })
             .ok_or("dispatch_recovery_malformed")?;
-        let digest = kiln_core::implementation::admit_dispatch_plan(work, attempt, plan)
+        let digest = kiln_impl_core::admit_dispatch_plan(work, attempt, plan)
             .map_err(|_| "dispatch_recovery_malformed")?;
         if dispatch.is_none_or(|reserved| {
             reserved.plan != digest || reserved.provider_profile != plan.provider_profile
@@ -72,9 +72,9 @@ fn validate_plan_and_binding(
 }
 
 pub(super) fn observation(
-    work: Option<&kiln_core::implementation::WorkLedger>,
-    ledger: &kiln_core::implementation::AttemptLedger,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    work: Option<&kiln_impl_core::WorkLedger>,
+    ledger: &kiln_impl_core::AttemptLedger,
+    attempt: &kiln_impl_core::ImplementationAttempt,
 ) -> Result<serde_json::Value, &'static str> {
     let is_started = ledger.dispatch_requires_recovery(&attempt.identity);
     let dispatch = attempt.dispatch.as_ref();
@@ -136,9 +136,9 @@ fn parse_post_command(
 fn check_admitted(
     config: &super::RecoveryConfig,
     database: &std::path::Path,
-    work: Option<&kiln_core::implementation::WorkLedger>,
-    ledger: &kiln_core::implementation::AttemptLedger,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    work: Option<&kiln_impl_core::WorkLedger>,
+    ledger: &kiln_impl_core::AttemptLedger,
+    attempt: &kiln_impl_core::ImplementationAttempt,
 ) -> bool {
     let ctx = super::admit::AdmissionContext {
         config,

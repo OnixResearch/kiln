@@ -12,13 +12,13 @@ use bounded_exec::{
     TerminationScope,
 };
 use kiln_adapter_pijul::{LocalPijulAdapter, PijulSourceProfile};
-use kiln_core::domain::{Command, CommandEnvelope, Outcome, State, decide, evolve};
-use kiln_core::source::{PijulEntryKind, PijulSnapshotEntry};
-use kiln_core::types::{
+use kiln_ci_core::domain::{Command, CommandEnvelope, Outcome, State, decide, evolve};
+use kiln_ci_core::source::{PijulEntryKind, PijulSnapshotEntry};
+use kiln_types::{
     Alias, AttemptId, CONTRACT_VERSION_V1, CandidateId, CommandId, ContentId, Diagnostic, EffectId,
     ExternalRef, Limits, PipelineRevisionId, PolicyId, ProviderProfileId, RunId,
 };
-use kiln_core::workflow::{
+use kiln_ci_core::workflow::{
     WorkflowBounds, WorkflowControls, WorkflowEffectClass, WorkflowEffectPlan, WorkflowNode,
     WorkflowNodeObservation, WorkflowNodeState, WorkflowObservation, WorkflowSourceContext,
     WorkflowState, admit_workflow_observation,

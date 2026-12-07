@@ -4,14 +4,14 @@ struct OpPass<'r, 'ra, 'b, 'aa> {
     repo: &'r super::super::model::RestrictedSourceRepo<'ra>,
     payload: &'r [u8],
     access: &'b mut super::super::model::RestrictedSourceAccess<'aa>,
-    operation: kiln_core::projection::authority::SourceViewOperation,
-    ceiling: &'r kiln_core::projection::disclosure::ViewCeiling,
-    denied_subtrees: std::collections::BTreeSet<kiln_core::projection::authority::PathScope>,
+    operation: kiln_review_core::projection::authority::SourceViewOperation,
+    ceiling: &'r kiln_review_core::projection::disclosure::ViewCeiling,
+    denied_subtrees: std::collections::BTreeSet<kiln_review_core::projection::authority::PathScope>,
 }
 
 struct ScopeBatch {
-    scopes: Vec<kiln_core::projection::authority::EffectiveSourceScope>,
-    grant_paths: std::collections::BTreeSet<kiln_core::projection::authority::PathScope>,
+    scopes: Vec<kiln_review_core::projection::authority::EffectiveSourceScope>,
+    grant_paths: std::collections::BTreeSet<kiln_review_core::projection::authority::PathScope>,
 }
 
 impl ScopeBatch {
@@ -22,12 +22,12 @@ impl ScopeBatch {
         }
     }
 
-    fn can_add_path(&self, path: &kiln_core::projection::authority::PathScope) -> bool {
+    fn can_add_path(&self, path: &kiln_review_core::projection::authority::PathScope) -> bool {
         self.grant_paths.contains(path)
-            || self.grant_paths.len() < kiln_core::projection::authority::MAX_SOURCE_GRANTS
+            || self.grant_paths.len() < kiln_review_core::projection::authority::MAX_SOURCE_GRANTS
     }
 
-    fn push(&mut self, scope: kiln_core::projection::authority::EffectiveSourceScope) -> bool {
+    fn push(&mut self, scope: kiln_review_core::projection::authority::EffectiveSourceScope) -> bool {
         if scope.grants().is_empty() {
             return false;
         }
@@ -37,7 +37,7 @@ impl ScopeBatch {
             .filter(|grant| !self.grant_paths.contains(&grant.path))
             .count();
         if self.grant_paths.len().saturating_add(new_count)
-            > kiln_core::projection::authority::MAX_SOURCE_GRANTS
+            > kiln_review_core::projection::authority::MAX_SOURCE_GRANTS
         {
             return false;
         }
@@ -51,14 +51,14 @@ impl ScopeBatch {
     fn collect_for_op(
         &mut self,
         pass: &mut OpPass<'_, '_, '_, '_>,
-        entries: &[kiln_core::projection::SourceEntry],
+        entries: &[kiln_review_core::projection::SourceEntry],
     ) {
-        if pass.operation == kiln_core::projection::authority::SourceViewOperation::ReadContent
+        if pass.operation == kiln_review_core::projection::authority::SourceViewOperation::ReadContent
             && (!pass.ceiling.operations().contains(&pass.operation) || entries.is_empty())
         {
             return;
         }
-        let root = kiln_core::projection::authority::PathScope::root();
+        let root = kiln_review_core::projection::authority::PathScope::root();
         if self.can_add_path(&root)
             && let Some(root_scope) = super::check::authorize_source_op(
                 pass.repo,
@@ -98,13 +98,13 @@ impl ScopeBatch {
     fn collect_entry_scopes(
         &mut self,
         pass: &mut OpPass<'_, '_, '_, '_>,
-        entries: &[kiln_core::projection::SourceEntry],
+        entries: &[kiln_review_core::projection::SourceEntry],
     ) {
         let is_discover =
-            pass.operation == kiln_core::projection::authority::SourceViewOperation::Discover;
+            pass.operation == kiln_review_core::projection::authority::SourceViewOperation::Discover;
         for entry in entries {
             if is_discover
-                && self.grant_paths.len() >= kiln_core::projection::authority::MAX_SOURCE_GRANTS
+                && self.grant_paths.len() >= kiln_review_core::projection::authority::MAX_SOURCE_GRANTS
             {
                 break;
             }
@@ -132,7 +132,7 @@ impl ScopeBatch {
                 .map(|slice| slice.join("/"))
                 .unwrap_or_default();
             let Some(dir_scope) =
-                kiln_core::projection::authority::PathScope::from_path(&prefix, true)
+                kiln_review_core::projection::authority::PathScope::from_path(&prefix, true)
             else {
                 continue;
             };
@@ -161,7 +161,7 @@ impl ScopeBatch {
 
     fn try_exact_entry(&mut self, pass: &mut OpPass<'_, '_, '_, '_>, entry_path: &str) {
         if let Some(entry_scope) =
-            kiln_core::projection::authority::PathScope::from_path(entry_path, false)
+            kiln_review_core::projection::authority::PathScope::from_path(entry_path, false)
             && self.can_add_path(&entry_scope)
             && let Some(scope) = super::check::authorize_source_op(
                 pass.repo,
@@ -181,18 +181,18 @@ pub(super) fn admit_best_discovery_view(
     payload: &[u8],
     access: &mut super::super::model::RestrictedSourceAccess<'_>,
 ) -> Option<(
-    kiln_core::projection::authority::EffectiveSourceScope,
-    kiln_core::projection::disclosure::AudienceView,
-    kiln_core::projection::AdmittedPartialView,
+    kiln_review_core::projection::authority::EffectiveSourceScope,
+    kiln_review_core::projection::disclosure::AudienceView,
+    kiln_review_core::projection::AdmittedPartialView,
 )> {
-    let ceiling = kiln_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
+    let ceiling = kiln_review_core::projection::disclosure::ViewCeiling::from_definition(repo.definition);
     let mut batch = ScopeBatch::new();
     {
         let mut pass = OpPass {
             repo,
             payload,
             access,
-            operation: kiln_core::projection::authority::SourceViewOperation::Discover,
+            operation: kiln_review_core::projection::authority::SourceViewOperation::Discover,
             ceiling: &ceiling,
             denied_subtrees: std::collections::BTreeSet::new(),
         };
@@ -202,23 +202,23 @@ pub(super) fn admit_best_discovery_view(
         return None;
     }
     let disc_scope =
-        kiln_core::projection::authority::EffectiveSourceScope::join(&batch.scopes).ok()?;
+        kiln_review_core::projection::authority::EffectiveSourceScope::join(&batch.scopes).ok()?;
     let disc_selection =
-        kiln_core::projection::disclosure::ScopedSelection::for_holder(&disc_scope, &ceiling);
+        kiln_review_core::projection::disclosure::ScopedSelection::for_holder(&disc_scope, &ceiling);
     let disc_filtered = disc_selection.filter_facts(repo.facts).ok()?;
     {
         let mut pass = OpPass {
             repo,
             payload,
             access,
-            operation: kiln_core::projection::authority::SourceViewOperation::ReadContent,
+            operation: kiln_review_core::projection::authority::SourceViewOperation::ReadContent,
             ceiling: &ceiling,
             denied_subtrees: std::collections::BTreeSet::new(),
         };
         batch.collect_for_op(&mut pass, &disc_filtered.entries);
     }
     let joined =
-        kiln_core::projection::authority::EffectiveSourceScope::join(&batch.scopes).ok()?;
+        kiln_review_core::projection::authority::EffectiveSourceScope::join(&batch.scopes).ok()?;
     let (partial, view) = super::check::build_restricted_view(repo, &joined, &ceiling, access)?;
     Some((joined, view, partial))
 }

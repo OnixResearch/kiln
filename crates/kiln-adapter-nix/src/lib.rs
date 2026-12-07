@@ -16,7 +16,7 @@ mod wire;
 
 use std::path::PathBuf;
 
-use kiln_core::types::EffectId;
+use kiln_types::EffectId;
 use kiln_provider_api::PortResult;
 
 pub use adapter::NixBuildAdapter;

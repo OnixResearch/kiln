@@ -1,7 +1,7 @@
 pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(super) type Planned = std::result::Result<
-    kiln_core::projection::build_inputs::BuildInputPlan,
-    Vec<kiln_core::types::Diagnostic>,
+    kiln_review_core::projection::build_inputs::BuildInputPlan,
+    Vec<kiln_types::Diagnostic>,
 >;
 
 pub const CORPUS_SCHEMA: &str = "kiln.build-input-corpus.v1";
@@ -58,15 +58,15 @@ pub(super) struct CorpusFile {
 #[serde(deny_unknown_fields)]
 pub(super) struct Project {
     pub(super) id: String,
-    pub(super) scope: kiln_core::monorepo::ProjectScope,
+    pub(super) scope: kiln_ci_core::monorepo::ProjectScope,
 }
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Case {
     pub(super) id: String,
-    pub(super) definition: kiln_core::projection::ProjectionDefinition,
-    pub(super) request: kiln_core::projection::build_inputs::BuildRequest,
+    pub(super) definition: kiln_review_core::projection::ProjectionDefinition,
+    pub(super) request: kiln_review_core::projection::build_inputs::BuildRequest,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -91,7 +91,7 @@ pub(super) struct Corpus {
 pub struct Receipt {
     pub schema: &'static str,
     /// BLAKE3 over the corpus document.
-    pub corpus: kiln_core::types::ContentId,
+    pub corpus: kiln_types::ContentId,
     pub revision: String,
     pub toolchain: Toolchain,
     pub cases: Vec<CaseRecord>,
@@ -127,24 +127,24 @@ pub struct CaseRecord {
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum PlanRecord {
     Planned {
-        identity: kiln_core::types::ContentId,
+        identity: kiln_types::ContentId,
         build_root: String,
         packages: Vec<String>,
         inputs: Vec<InputRecord>,
-        external_packages: kiln_core::projection::build_inputs::ExternalPackages,
+        external_packages: kiln_review_core::projection::build_inputs::ExternalPackages,
         /// Identity of the materialized immutable input.
-        materialized: kiln_core::types::ContentId,
+        materialized: kiln_types::ContentId,
     },
     Refused {
         stage: &'static str,
-        diagnostics: Vec<kiln_core::types::Diagnostic>,
+        diagnostics: Vec<kiln_types::Diagnostic>,
     },
 }
 
 #[derive(Debug, serde::Serialize)]
 pub struct InputRecord {
     pub path: String,
-    pub role: kiln_core::projection::build_inputs::InputRole,
+    pub role: kiln_review_core::projection::build_inputs::InputRole,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -169,7 +169,7 @@ pub struct EditRecord {
     /// Origins of the overlay entries the edit changed.
     pub changed: Vec<String>,
     pub projects: Vec<ProjectRecord>,
-    pub decisions: kiln_core::monorepo::AffectedSet,
+    pub decisions: kiln_ci_core::monorepo::AffectedSet,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -190,8 +190,8 @@ pub struct Timing {
 
 /// A planned and materialized case.
 pub(super) struct View {
-    pub(super) complete: kiln_core::projection::CompleteProjection,
-    pub(super) materialized: kiln_core::projection::materialization::MaterializationPlan,
+    pub(super) complete: kiln_review_core::projection::CompleteProjection,
+    pub(super) materialized: kiln_review_core::projection::materialization::MaterializationPlan,
     pub(super) input: std::path::PathBuf,
     pub(super) overlay: std::path::PathBuf,
 }

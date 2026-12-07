@@ -8,8 +8,8 @@ const FIXTURE_EVIDENCE: &[u8] = b"retained canonical observation fixture";
 // actual verifier execution is covered by kiln-implementer's real local fixtures.
 pub(in crate::engine::verify::suite) fn make_record(
     service: &crate::engine::Engine,
-    source: kiln_core::source::SourceResolution,
-    outcome: kiln_core::domain::Outcome,
+    source: kiln_ci_core::source::SourceResolution,
+    outcome: kiln_ci_core::domain::Outcome,
 ) -> Result<crate::engine::model::RunRecord, String> {
     let project = service
         .profile
@@ -26,7 +26,7 @@ pub(in crate::engine::verify::suite) fn make_record(
     ))?;
     let pipeline = crate::engine::identity(&project.workflow)?;
     let plan = build_plan(project, &source, &run_identity, &pipeline)?;
-    let execution = kiln_core::types::ExternalRef::new(
+    let execution = kiln_types::ExternalRef::new(
         "kiln",
         "independent-verification",
         run_identity.as_str(),
@@ -57,17 +57,17 @@ pub(in crate::engine::verify::suite) fn make_record(
 }
 
 fn build_handoff(
-    source: &kiln_core::source::SourceResolution,
-) -> Result<kiln_core::implementation::CandidateHandoff, String> {
+    source: &kiln_ci_core::source::SourceResolution,
+) -> Result<kiln_impl_core::CandidateHandoff, String> {
     let tree = match &source.native_facts {
-        kiln_core::source::SourceNativeFacts::Git(facts) => facts.native_tree.clone(),
-        kiln_core::source::SourceNativeFacts::Jujutsu(_)
-        | kiln_core::source::SourceNativeFacts::Pijul(_) => {
+        kiln_ci_core::source::SourceNativeFacts::Git(facts) => facts.native_tree.clone(),
+        kiln_ci_core::source::SourceNativeFacts::Jujutsu(_)
+        | kiln_ci_core::source::SourceNativeFacts::Pijul(_) => {
             return Err("fixture source must be git".into());
         }
     };
-    Ok(kiln_core::implementation::CandidateHandoff {
-        schema: kiln_core::implementation::CANDIDATE_HANDOFF_SCHEMA.into(),
+    Ok(kiln_impl_core::CandidateHandoff {
+        schema: kiln_impl_core::CANDIDATE_HANDOFF_SCHEMA.into(),
         work_identity: super::harness::content('b')?,
         work_revision: 1,
         attempt_identity: super::harness::content('c')?,
@@ -87,15 +87,15 @@ fn build_handoff(
 
 fn build_plan(
     project: &crate::profile::ProjectProfile,
-    source: &kiln_core::source::SourceResolution,
-    run_identity: &kiln_core::types::ContentId,
-    pipeline: &kiln_core::types::ContentId,
-) -> Result<kiln_core::workflow::WorkflowEffectPlan, String> {
-    let source_context = kiln_core::workflow::WorkflowSourceContext {
-        provider: kiln_core::types::Alias::new("git")
+    source: &kiln_ci_core::source::SourceResolution,
+    run_identity: &kiln_types::ContentId,
+    pipeline: &kiln_types::ContentId,
+) -> Result<kiln_ci_core::workflow::WorkflowEffectPlan, String> {
+    let source_context = kiln_ci_core::workflow::WorkflowSourceContext {
+        provider: kiln_types::Alias::new("git")
             .map_err(crate::engine::verify::proof::debug_text)?,
         repository: source.repository.clone(),
-        revision: kiln_core::types::ExternalRef::new(
+        revision: kiln_types::ExternalRef::new(
             "git",
             "revision",
             source.exact_revision.native_id.as_str(),
@@ -105,7 +105,7 @@ fn build_plan(
     let mut plan =
         crate::engine::model::workflow_plan(project, run_identity, pipeline, Some(source_context))?;
     plan.provider_profile =
-        kiln_core::types::ProviderProfileId::new(crate::engine::verify::proof::VERIFIER_PROVIDER)
+        kiln_types::ProviderProfileId::new(crate::engine::verify::proof::VERIFIER_PROVIDER)
             .map_err(crate::engine::verify::proof::debug_text)?;
     Ok(plan)
 }
@@ -113,7 +113,7 @@ fn build_plan(
 fn attach_evidence(
     service: &crate::engine::Engine,
     record: &mut crate::engine::model::RunRecord,
-    execution: kiln_core::types::ExternalRef,
+    execution: kiln_types::ExternalRef,
     artifact_hash: String,
 ) -> Result<(), String> {
     let artifact_id = crate::engine::identity(&(

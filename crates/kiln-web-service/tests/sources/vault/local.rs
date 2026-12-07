@@ -3,18 +3,18 @@ struct AdmitSpy<A> {
     admit_calls: usize,
 }
 
-impl<A: kiln_core::projection::authority::SourceAuthority>
-    kiln_core::projection::authority::SourceAuthority for AdmitSpy<A>
+impl<A: kiln_review_core::projection::authority::SourceAuthority>
+    kiln_review_core::projection::authority::SourceAuthority for AdmitSpy<A>
 {
     fn admit(
         &mut self,
-        request: &kiln_core::projection::authority::SourceAuthorityRequest,
-        profile: &kiln_core::implementation::authority::AuthorityProfile,
-        current: &kiln_core::projection::authority::SourceCurrentness,
+        request: &kiln_review_core::projection::authority::SourceAuthorityRequest,
+        profile: &kiln_impl_core::authority::AuthorityProfile,
+        current: &kiln_review_core::projection::authority::SourceCurrentness,
         now_unix_s: u64,
     ) -> Result<
-        kiln_core::projection::authority::SourceAuthorityDecision,
-        kiln_core::projection::authority::SourceAuthorityDecision,
+        kiln_review_core::projection::authority::SourceAuthorityDecision,
+        kiln_review_core::projection::authority::SourceAuthorityDecision,
     > {
         self.admit_calls = self.admit_calls.saturating_add(1);
         self.inner.admit(request, profile, current, now_unix_s)
@@ -22,40 +22,40 @@ impl<A: kiln_core::projection::authority::SourceAuthority>
 
     fn revalidate(
         &mut self,
-        session: kiln_core::implementation::authority::AuthoritySessionId,
-        request: &kiln_core::projection::authority::SourceAuthorityRequest,
-        current: &kiln_core::projection::authority::SourceCurrentness,
+        session: kiln_impl_core::authority::AuthoritySessionId,
+        request: &kiln_review_core::projection::authority::SourceAuthorityRequest,
+        current: &kiln_review_core::projection::authority::SourceCurrentness,
         now_unix_s: u64,
-    ) -> Result<(), kiln_core::projection::authority::SourceAuthorityDecision> {
+    ) -> Result<(), kiln_review_core::projection::authority::SourceAuthorityDecision> {
         self.inner.revalidate(session, request, current, now_unix_s)
     }
 
-    fn close(&mut self, session: kiln_core::implementation::authority::AuthoritySessionId) {
+    fn close(&mut self, session: kiln_impl_core::authority::AuthoritySessionId) {
         self.inner.close(session);
     }
 
     fn effective_scope(
         &self,
-        session: kiln_core::implementation::authority::AuthoritySessionId,
-    ) -> Option<&kiln_core::projection::authority::EffectiveSourceScope> {
+        session: kiln_impl_core::authority::AuthoritySessionId,
+    ) -> Option<&kiln_review_core::projection::authority::EffectiveSourceScope> {
         self.inner.effective_scope(session)
     }
 
-    fn decisions(&self) -> &[kiln_core::projection::authority::SourceAuthorityDecision] {
+    fn decisions(&self) -> &[kiln_review_core::projection::authority::SourceAuthorityDecision] {
         self.inner.decisions()
     }
 }
 
 struct OperatorHarness<'a> {
     browser: &'a kiln_web_service::sources::Browser,
-    spy: AdmitSpy<kiln_core::projection::authority::LocalSourceAuthority>,
+    spy: AdmitSpy<kiln_review_core::projection::authority::LocalSourceAuthority>,
     repos: &'a [kiln_web_service::sources::RestrictedSourceRepo<'a>],
-    handle_key: &'a kiln_core::projection::disclosure::HandleKey,
+    handle_key: &'a kiln_review_core::projection::disclosure::HandleKey,
 }
 
 impl OperatorHarness<'_> {
     fn get(&mut self, target: &str) -> kiln_web_service::engine::ApiResponse {
-        let local_profile = kiln_core::implementation::authority::AuthorityProfile::LocalOperator {
+        let local_profile = kiln_impl_core::authority::AuthorityProfile::LocalOperator {
             operator: "operator@host".into(),
         };
         let mut access = kiln_web_service::sources::RestrictedSourceAccess {
@@ -77,17 +77,17 @@ impl OperatorHarness<'_> {
 
 pub fn check_local_authority_collapse(
     browser: &kiln_web_service::sources::Browser,
-    adm: &kiln_core::projection::AdmittedRepository,
+    adm: &kiln_review_core::projection::AdmittedRepository,
     repos: &[kiln_web_service::sources::RestrictedSourceRepo<'_>],
-    handle_key: &kiln_core::projection::disclosure::HandleKey,
+    handle_key: &kiln_review_core::projection::disclosure::HandleKey,
 ) -> crate::helpers::TestResult {
-    let local_auth = kiln_core::projection::authority::LocalSourceAuthority::new(
+    let local_auth = kiln_review_core::projection::authority::LocalSourceAuthority::new(
         "operator@host",
-        kiln_core::projection::authority::LocalSourceGrant {
+        kiln_review_core::projection::authority::LocalSourceGrant {
             repositories: std::collections::BTreeSet::from([adm.identity().clone()]),
             operations: std::collections::BTreeSet::from([
-                kiln_core::projection::authority::SourceViewOperation::Discover,
-                kiln_core::projection::authority::SourceViewOperation::ReadContent,
+                kiln_review_core::projection::authority::SourceViewOperation::Discover,
+                kiln_review_core::projection::authority::SourceViewOperation::ReadContent,
             ]),
         },
     )

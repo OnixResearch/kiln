@@ -46,7 +46,7 @@ fn assert_missing_and_empty_selections(
         "cob_repository_missing",
     )?;
     let oid = "0123456789012345678901234567890123456789";
-    let kind = kiln_core::cob::INITIAL_CAIRN_TYPES
+    let kind = kiln_review_core::cob::INITIAL_CAIRN_TYPES
         .first()
         .copied()
         .ok_or("fixture type absent")?;

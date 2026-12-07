@@ -4,53 +4,53 @@ struct RevalidateSpy<A> {
     should_deny_revalidate: bool,
 }
 
-impl<A: kiln_core::projection::authority::SourceAuthority>
-    kiln_core::projection::authority::SourceAuthority for RevalidateSpy<A>
+impl<A: kiln_review_core::projection::authority::SourceAuthority>
+    kiln_review_core::projection::authority::SourceAuthority for RevalidateSpy<A>
 {
     fn admit(
         &mut self,
-        request: &kiln_core::projection::authority::SourceAuthorityRequest,
-        profile: &kiln_core::implementation::authority::AuthorityProfile,
-        current: &kiln_core::projection::authority::SourceCurrentness,
+        request: &kiln_review_core::projection::authority::SourceAuthorityRequest,
+        profile: &kiln_impl_core::authority::AuthorityProfile,
+        current: &kiln_review_core::projection::authority::SourceCurrentness,
         now_unix_s: u64,
     ) -> Result<
-        kiln_core::projection::authority::SourceAuthorityDecision,
-        kiln_core::projection::authority::SourceAuthorityDecision,
+        kiln_review_core::projection::authority::SourceAuthorityDecision,
+        kiln_review_core::projection::authority::SourceAuthorityDecision,
     > {
         self.inner.admit(request, profile, current, now_unix_s)
     }
 
     fn revalidate(
         &mut self,
-        session: kiln_core::implementation::authority::AuthoritySessionId,
-        request: &kiln_core::projection::authority::SourceAuthorityRequest,
-        current: &kiln_core::projection::authority::SourceCurrentness,
+        session: kiln_impl_core::authority::AuthoritySessionId,
+        request: &kiln_review_core::projection::authority::SourceAuthorityRequest,
+        current: &kiln_review_core::projection::authority::SourceCurrentness,
         now_unix_s: u64,
-    ) -> Result<(), kiln_core::projection::authority::SourceAuthorityDecision> {
+    ) -> Result<(), kiln_review_core::projection::authority::SourceAuthorityDecision> {
         self.revalid_calls = self.revalid_calls.saturating_add(1);
         if self.should_deny_revalidate {
             return Err(
-                kiln_core::projection::authority::SourceAuthorityDecision::deny(
+                kiln_review_core::projection::authority::SourceAuthorityDecision::deny(
                     request,
-                    kiln_core::projection::authority::SourceDenialReason::Revoked,
+                    kiln_review_core::projection::authority::SourceDenialReason::Revoked,
                 ),
             );
         }
         self.inner.revalidate(session, request, current, now_unix_s)
     }
 
-    fn close(&mut self, session: kiln_core::implementation::authority::AuthoritySessionId) {
+    fn close(&mut self, session: kiln_impl_core::authority::AuthoritySessionId) {
         self.inner.close(session);
     }
 
     fn effective_scope(
         &self,
-        session: kiln_core::implementation::authority::AuthoritySessionId,
-    ) -> Option<&kiln_core::projection::authority::EffectiveSourceScope> {
+        session: kiln_impl_core::authority::AuthoritySessionId,
+    ) -> Option<&kiln_review_core::projection::authority::EffectiveSourceScope> {
         self.inner.effective_scope(session)
     }
 
-    fn decisions(&self) -> &[kiln_core::projection::authority::SourceAuthorityDecision] {
+    fn decisions(&self) -> &[kiln_review_core::projection::authority::SourceAuthorityDecision] {
         self.inner.decisions()
     }
 }
@@ -65,16 +65,16 @@ struct SpyHarness<'a> {
 impl SpyHarness<'_> {
     fn get(&mut self, target: &str) -> kiln_web_service::engine::ApiResponse {
         let signer = &self.signer;
-        let sign = |req: &kiln_core::projection::authority::SourceAuthorityRequest| -> Result<
-            kiln_core::implementation::authority::AuthorityProfile,
+        let sign = |req: &kiln_review_core::projection::authority::SourceAuthorityRequest| -> Result<
+            kiln_impl_core::authority::AuthorityProfile,
             String,
         > {
             signer
                 .sign(req)
-                .map(kiln_core::implementation::authority::AuthorityProfile::VerifiedUcan)
+                .map(kiln_impl_core::authority::AuthorityProfile::VerifiedUcan)
                 .map_err(|error| error.message)
         };
-        let handle_key = kiln_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
+        let handle_key = kiln_review_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
         let mut access = kiln_web_service::sources::RestrictedSourceAccess {
             authority: &mut self.spy,
             profile: kiln_web_service::worker::source_auth::RequestProfile::Signer(&sign),
@@ -153,7 +153,7 @@ fn check_denied_diff_defs(
         &["README.md"],
         crate::guard::setup::default_mounts(),
     )?;
-    let handle_key = kiln_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
+    let handle_key = kiln_review_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
     for bad_def in [&def_partial, &def_excluded] {
         let repos = [kiln_web_service::sources::RestrictedSourceRepo {
             policy_id: base.policy_id,
@@ -203,11 +203,11 @@ fn restricted_diff_enforces_full_ceiling_and_empty_excludes_and_inventory_revali
     let fixture = crate::guard::setup::direct_fixture(
         adm.identity(),
         &[(
-            kiln_core::projection::authority::PathScope::root(),
+            kiln_review_core::projection::authority::PathScope::root(),
             vec![
-                kiln_core::projection::authority::SourceViewOperation::Discover,
-                kiln_core::projection::authority::SourceViewOperation::ReadContent,
-                kiln_core::projection::authority::SourceViewOperation::ReadHistory,
+                kiln_review_core::projection::authority::SourceViewOperation::Discover,
+                kiln_review_core::projection::authority::SourceViewOperation::ReadContent,
+                kiln_review_core::projection::authority::SourceViewOperation::ReadHistory,
             ],
         )],
     );

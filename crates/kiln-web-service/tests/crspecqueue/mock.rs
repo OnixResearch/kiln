@@ -1,5 +1,5 @@
 pub(super) struct Execution {
-    pub(super) plan: kiln_core::workflow::WorkflowEffectPlan,
+    pub(super) plan: kiln_ci_core::workflow::WorkflowEffectPlan,
     pub(super) sequence: u64,
     pub(super) succeeded: Option<bool>,
 }
@@ -19,12 +19,12 @@ impl Backend {
 }
 
 pub(super) struct Port {
-    pub(super) profile: kiln_core::provider::CapabilityProfile,
+    pub(super) profile: kiln_ci_core::provider::CapabilityProfile,
     pub(super) backend: std::sync::Arc<parking_lot::Mutex<Backend>>,
 }
 
 fn port_err(code: &str, message: &str) -> kiln_provider_api::PortFailure {
-    kiln_provider_api::PortFailure::Domain(kiln_core::types::Diagnostic::new(
+    kiln_provider_api::PortFailure::Domain(kiln_types::Diagnostic::new(
         code,
         "queue.fixture",
         message,
@@ -35,21 +35,21 @@ fn external_ref(
     provider: &str,
     kind: &str,
     id: &str,
-) -> kiln_provider_api::PortResult<kiln_core::types::ExternalRef> {
-    kiln_core::types::ExternalRef::new(provider, kind, id)
+) -> kiln_provider_api::PortResult<kiln_types::ExternalRef> {
+    kiln_types::ExternalRef::new(provider, kind, id)
         .map_err(|error| port_err("invalid_ref", &format!("fixture failed: {error:?}")))
 }
 
 fn observation(
     execution: &Execution,
-) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
     let plan = &execution.plan;
     let is_terminal = execution.succeeded.is_some();
     let is_success = execution.succeeded == Some(true);
     let node_state = match execution.succeeded {
-        None => kiln_core::workflow::WorkflowNodeState::Running,
-        Some(true) => kiln_core::workflow::WorkflowNodeState::Completed,
-        Some(false) => kiln_core::workflow::WorkflowNodeState::Failed,
+        None => kiln_ci_core::workflow::WorkflowNodeState::Running,
+        Some(true) => kiln_ci_core::workflow::WorkflowNodeState::Completed,
+        Some(false) => kiln_ci_core::workflow::WorkflowNodeState::Failed,
     };
     let mut nodes = Vec::with_capacity(plan.nodes.len());
     for node in &plan.nodes {
@@ -58,7 +58,7 @@ fn observation(
         } else {
             None
         };
-        nodes.push(kiln_core::workflow::WorkflowNodeObservation {
+        nodes.push(kiln_ci_core::workflow::WorkflowNodeObservation {
             node_id: node.id.clone(),
             state: node_state,
             terminal: is_terminal,
@@ -72,7 +72,7 @@ fn observation(
     } else {
         None
     };
-    Ok(kiln_core::workflow::WorkflowObservation {
+    Ok(kiln_ci_core::workflow::WorkflowObservation {
         effect_id: plan.effect_id.clone(),
         attempt_id: plan.attempt_id.clone(),
         candidate_id: plan.candidate_id.clone(),
@@ -84,16 +84,16 @@ fn observation(
         execution: external_ref("lattice", "execution", plan.effect_id.as_str())?,
         sequence: execution.sequence,
         state: match execution.succeeded {
-            None => kiln_core::workflow::WorkflowState::Running,
-            Some(true) => kiln_core::workflow::WorkflowState::Completed,
-            Some(false) => kiln_core::workflow::WorkflowState::Failed,
+            None => kiln_ci_core::workflow::WorkflowState::Running,
+            Some(true) => kiln_ci_core::workflow::WorkflowState::Completed,
+            Some(false) => kiln_ci_core::workflow::WorkflowState::Failed,
         },
         terminal: is_terminal,
         successful: is_success,
         outcome: match execution.succeeded {
-            None => kiln_core::domain::Outcome::Pending,
-            Some(true) => kiln_core::domain::Outcome::Success,
-            Some(false) => kiln_core::domain::Outcome::DomainFailure,
+            None => kiln_ci_core::domain::Outcome::Pending,
+            Some(true) => kiln_ci_core::domain::Outcome::Success,
+            Some(false) => kiln_ci_core::domain::Outcome::DomainFailure,
         },
         nodes,
         logs: Vec::new(),
@@ -109,14 +109,14 @@ fn unsupported() -> kiln_provider_api::PortFailure {
 }
 
 impl kiln_provider_api::WorkflowPort for Port {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.profile
     }
 
     fn dispatch(
         &mut self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut backend = self.backend.lock();
         backend.dispatches += 1;
         let key = plan.effect_id.as_str().to_owned();
@@ -138,8 +138,8 @@ impl kiln_provider_api::WorkflowPort for Port {
 
     fn recover_dispatch(
         &mut self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let backend = self.backend.lock();
         let execution = backend
             .executions
@@ -153,8 +153,8 @@ impl kiln_provider_api::WorkflowPort for Port {
 
     fn observe(
         &mut self,
-        id: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        id: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let backend = self.backend.lock();
         let execution = backend
             .executions
@@ -165,22 +165,22 @@ impl kiln_provider_api::WorkflowPort for Port {
 
     fn reconcile(
         &mut self,
-        id: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        id: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         self.observe(id)
     }
 
     fn control(
         &mut self,
-        _: &kiln_core::workflow::WorkflowControlRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        _: &kiln_ci_core::workflow::WorkflowControlRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         Err(unsupported())
     }
 
     fn read_log(
         &mut self,
-        _: &kiln_core::workflow::WorkflowLogReadRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowLogChunk> {
+        _: &kiln_ci_core::workflow::WorkflowLogReadRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowLogChunk> {
         Err(unsupported())
     }
 }

@@ -1,7 +1,7 @@
 //! Bounded continuation over the real SQLite store and scripted owners.
 use super::*;
 use crate::campaign_operator::{CampaignCommand, apply};
-use kiln_core::implementation::continuation::{
+use kiln_impl_core::continuation::{
     DEFAULT_RESCAN_INTERVAL_MS, DEFAULT_RETRY_BASE_MS, StopReason, WaitReason,
 };
 

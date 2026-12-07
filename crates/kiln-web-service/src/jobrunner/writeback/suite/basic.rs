@@ -5,14 +5,14 @@ fn assert_beta_view_sees_edit(
     other_overlay: &std::path::Path,
 ) {
     let refreshed = super::harness::facts_of(&fixture.repository, sealed);
-    let beta = super::harness::ok(kiln_core::projection::admit_definition(
+    let beta = super::harness::ok(kiln_review_core::projection::admit_definition(
         &super::harness::definition(
             "beta-read",
-            kiln_core::projection::ProjectionProfile::Runnable,
+            kiln_review_core::projection::ProjectionProfile::Runnable,
             &["projects/beta/**", "shared/**"],
         ),
     ));
-    let beta = super::harness::ok(kiln_core::projection::resolve(
+    let beta = super::harness::ok(kiln_review_core::projection::resolve(
         &beta,
         &super::harness::repository_identity(),
         &refreshed,
@@ -27,7 +27,7 @@ fn assert_beta_view_sees_edit(
         super::harness::ok(git2::Oid::hash_object(git2::ObjectType::Blob, edited)).to_string();
     assert!(matches!(
         shared,
-        Some(kiln_core::projection::EntryOrigin::Native { object, .. })
+        Some(kiln_review_core::projection::EntryOrigin::Native { object, .. })
             if object.native_id.as_str() == expected_oid
     ));
     // ...while another attempt's pinned overlay keeps the old one.
@@ -58,7 +58,7 @@ fn a_shared_edit_round_trips_into_one_source_update() {
     let paths: Vec<&str> = candidate
         .operations()
         .iter()
-        .map(kiln_core::projection::writeback::SourceOperation::path)
+        .map(kiln_review_core::projection::writeback::SourceOperation::path)
         .collect();
     assert_eq!(
         paths,
@@ -151,11 +151,11 @@ fn declared_renames_and_forks_seal_exactly_their_paths() {
         &pin,
         &overlay,
         &[
-            kiln_core::projection::writeback::Declaration::Fork {
+            kiln_review_core::projection::writeback::Declaration::Fork {
                 from: "projects/alpha/src/lib.rs".into(),
                 to: "projects/alpha/src/copy.rs".into(),
             },
-            kiln_core::projection::writeback::Declaration::Rename {
+            kiln_review_core::projection::writeback::Declaration::Rename {
                 from: "projects/alpha/LICENSE".into(),
                 to: "projects/alpha/src/LICENSE".into(),
             },
@@ -165,8 +165,8 @@ fn declared_renames_and_forks_seal_exactly_their_paths() {
         .operations()
         .iter()
         .map(|operation| match operation {
-            kiln_core::projection::writeback::SourceOperation::Rename { .. } => "rename",
-            kiln_core::projection::writeback::SourceOperation::Fork { .. } => "fork",
+            kiln_review_core::projection::writeback::SourceOperation::Rename { .. } => "rename",
+            kiln_review_core::projection::writeback::SourceOperation::Fork { .. } => "fork",
             _ => "other",
         })
         .collect();
@@ -212,20 +212,20 @@ fn observation_reports_kinds_and_links_for_capture_to_refuse() {
         .iter()
         .find(|file| file.destination == super::harness::RUN.0)
         .map(|file| file.kind);
-    assert_eq!(run, Some(kiln_core::projection::EntryKind::Executable));
+    assert_eq!(run, Some(kiln_review_core::projection::EntryKind::Executable));
     super::harness::ok(std::os::unix::fs::symlink(
         "lib.rs",
         overlay.join("projects/alpha/src/link.rs"),
     ));
     let observed_with_link =
         super::harness::ok(super::super::observe(&overlay, &obs_req, &mut auth));
-    let refused = kiln_core::projection::writeback::capture(
+    let refused = kiln_review_core::projection::writeback::capture(
         &fixture.definition,
         &fixture.complete,
         &pin,
         &observed_with_link,
         &[],
-        kiln_core::projection::writeback::CurrentAttempt {
+        kiln_review_core::projection::writeback::CurrentAttempt {
             source: &fixture.facts,
             fence: 1,
         },

@@ -11,19 +11,19 @@ use std::path::{Path, PathBuf};
 
 use common::*;
 use kiln_adapter_basalt::test_support::Fixture;
-use kiln_core::change_review::{CiCheck, CiFact};
-use kiln_core::implementation::authority::{
+use kiln_review_core::change_review::{CiCheck, CiFact};
+use kiln_impl_core::authority::{
     AuthorityDecision, AuthorityProvenance, ENTRY_POINTS, IMPLEMENTER_CLI, ProtectedOperation,
     entry_point_roles,
 };
-use kiln_core::implementation::grant::GrantRole;
-use kiln_core::implementation::{
+use kiln_impl_core::grant::GrantRole;
+use kiln_impl_core::{
     CANDIDATE_HANDOFF_SCHEMA, CandidateEvidence, CandidateHandoff, CandidateVerification,
     EvidenceKind, EvidenceOutcome, ImplementationAttempt, ImplementationWork, PUBLICATION_SCHEMA,
     PublicationPlan, VERIFICATION_SCHEMA, admit_candidate_handoff, admit_candidate_verification,
     branch_for,
 };
-use kiln_core::types::{ExternalRef, ProviderProfileId};
+use kiln_types::{ExternalRef, ProviderProfileId};
 use kiln_implementer::Implementer;
 use kiln_implementer::authority_config::ImplementationAuthorityConfig;
 use kiln_implementer::authority_state::{SqliteReplayLedger, authority_state_path};
@@ -117,7 +117,7 @@ fn candidate(name: &str, before: impl FnOnce(&Path)) -> Candidate {
         candidate: reference("commit", "candidate"),
         tree: reference("tree", "tree"),
         changed_paths: vec!["crates/src/lib.rs".to_string()],
-        acceptance_digest: kiln_core::implementation::acceptance_digest(&work)
+        acceptance_digest: kiln_impl_core::acceptance_digest(&work)
             .unwrap_or_else(|_| unreachable!()),
         verification_profile: work.verification_profile.clone(),
         toolchain: id("toolchain"),
@@ -352,7 +352,7 @@ fn the_verifier_role_verifies_with_only_its_own_seed() {
 #[test]
 // r[verify kiln.implementation.authority.selection.scenario.scoped]
 fn the_publisher_role_owns_stack_publication_and_other_roles_cannot_invoke_it() {
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         IntegrationMapping, LAYER_VERIFICATION_SCHEMA, LayerVerification, STACK_INTEGRATION_SCHEMA,
         STACK_PUBLICATION_SCHEMA, STACK_SCHEMA, StackIntegration, StackLayerIntegration,
         StackLayerPlan, StackPlan, StackPublication, admit_layer_verification, layer_branch,
@@ -367,7 +367,7 @@ fn the_publisher_role_owns_stack_publication_and_other_roles_cannot_invoke_it() 
     let config = write_config(dir.path(), &Fixture::direct(), &[]);
     let mut work = work("stack-roles");
     work.base = Some(git("commit", 'b'));
-    work.terminal_policy = kiln_core::implementation::TerminalPolicy::VerifiedIntegrated;
+    work.terminal_policy = kiln_impl_core::TerminalPolicy::VerifiedIntegrated;
     let mut coordinator = ok(open_scoped(&db, &config, &[GrantRole::Coding]));
     ok(coordinator.admit(&work, None));
     let attempt = ok(coordinator.claim_next(T, LEASE_MS)).unwrap_or_else(|| unreachable!());
@@ -396,7 +396,7 @@ fn the_publisher_role_owns_stack_publication_and_other_roles_cannot_invoke_it() 
         candidate: git("commit", '2'),
         tree: git("tree", 'e'),
         changed_paths: vec!["crates/src/lib.rs".to_string()],
-        acceptance_digest: kiln_core::implementation::acceptance_digest(&work)
+        acceptance_digest: kiln_impl_core::acceptance_digest(&work)
             .unwrap_or_else(|_| unreachable!()),
         verification_profile: work.verification_profile.clone(),
         toolchain: id("toolchain"),
@@ -610,7 +610,7 @@ fn the_publisher_role_owns_stack_publication_and_other_roles_cannot_invoke_it() 
 #[test]
 // r[verify kiln.implementation.authority.selection.scenario.scoped]
 fn the_publisher_role_owns_publication_route_probe_and_other_roles_fail_before_transport() {
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         LAYER_VERIFICATION_SCHEMA, LayerVerification, STACK_SCHEMA, StackLayerPlan, StackPlan,
         admit_layer_verification, layer_branch,
     };
@@ -624,7 +624,7 @@ fn the_publisher_role_owns_publication_route_probe_and_other_roles_fail_before_t
     let config = write_config(dir.path(), &fixture, &[]);
     let mut work = work("probe-roles");
     work.base = Some(git("commit", 'b'));
-    work.terminal_policy = kiln_core::implementation::TerminalPolicy::VerifiedIntegrated;
+    work.terminal_policy = kiln_impl_core::TerminalPolicy::VerifiedIntegrated;
     let mut coordinator = ok(open_scoped(&db, &config, &[GrantRole::Coding]));
     ok(coordinator.admit(&work, None));
     let attempt = ok(coordinator.claim_next(T, LEASE_MS)).unwrap_or_else(|| unreachable!());
@@ -653,7 +653,7 @@ fn the_publisher_role_owns_publication_route_probe_and_other_roles_fail_before_t
         candidate: git("commit", '2'),
         tree: git("tree", 'e'),
         changed_paths: vec!["crates/src/lib.rs".to_string()],
-        acceptance_digest: kiln_core::implementation::acceptance_digest(&work)
+        acceptance_digest: kiln_impl_core::acceptance_digest(&work)
             .unwrap_or_else(|_| unreachable!()),
         verification_profile: work.verification_profile.clone(),
         toolchain: id("toolchain"),

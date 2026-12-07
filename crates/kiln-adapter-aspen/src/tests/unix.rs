@@ -8,11 +8,11 @@ use super::support::{admitted, reference};
 const UNIX_TEST_TIMEOUT_SECONDS: u64 = 5;
 
 struct ServerFixture {
-    profile_identity: kiln_core::types::ContentId,
+    profile_identity: kiln_types::ContentId,
     generation: u64,
-    operation_id: kiln_core::types::ExternalRef,
-    trigger_identity: kiln_core::types::ContentId,
-    run_id: kiln_core::types::RunId,
+    operation_id: kiln_types::ExternalRef,
+    trigger_identity: kiln_types::ContentId,
+    run_id: kiln_types::RunId,
 }
 
 fn spawn_exact_server(
@@ -70,7 +70,7 @@ fn unix_aspen_transport_accepts_exact_response_and_denies_missing_endpoint() {
             generation: profile.profile.generation,
             operation_id: ingress.operation_id.clone(),
             trigger_identity: ingress.trigger_identity.clone(),
-            run_id: kiln_core::types::RunId::new("kiln-aspen-unix-run")
+            run_id: kiln_types::RunId::new("kiln-aspen-unix-run")
                 .unwrap_or_else(|_| unreachable!("run id")),
         },
     );

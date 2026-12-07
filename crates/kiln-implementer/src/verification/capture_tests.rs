@@ -1,11 +1,11 @@
 use super::super::tests::TestResult;
 use super::*;
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AcceptanceObligation, AttemptLedger, DEFAULT_LEASE_MS, DISPATCH_PLAN_SCHEMA, DispatchControls,
     DispatchWorkspace, IMPLEMENTATION_WORK_SCHEMA, INTERACTIVE_AGENT_EFFECT, SourceRef,
     TerminalPolicy, WorkBudget, WorkSourceKind, WorkspaceIsolation,
 };
-use kiln_core::types::ProviderProfileId;
+use kiln_types::ProviderProfileId;
 use serde_json::json;
 
 #[test]
@@ -515,7 +515,7 @@ fn unchanged_host_source_reaches_independent_verification_only_under_both_polici
         profile.allow_already_satisfied = allow;
         work.verification_profile = profile.identity()?;
         if !terminal {
-            work.terminal_policy = kiln_core::implementation::TerminalPolicy::VerifiedPullRequest;
+            work.terminal_policy = kiln_impl_core::TerminalPolicy::VerifiedPullRequest;
         }
         let (dispatch, attempt) = dispatched(&work)?;
         let repository = Repository::open(&authority.repository_root)?;

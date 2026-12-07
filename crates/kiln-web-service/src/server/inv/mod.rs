@@ -167,7 +167,7 @@ pub(super) fn admit_request(
     method: &str,
     role: crate::engine::Role,
     target: &str,
-) -> Result<Option<kiln_core::types::ContentId>, AdmissionFailure> {
+) -> Result<Option<kiln_types::ContentId>, AdmissionFailure> {
     if role == crate::engine::Role::Worker {
         return Err((403, "inventory_forbidden"));
     }
@@ -186,7 +186,7 @@ pub(super) fn admit_request(
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         })
         .ok_or((400, "inventory_work_query_invalid"))?;
-    kiln_core::types::ContentId::from_blake3_hex(value)
+    kiln_types::ContentId::from_blake3_hex(value)
         .map(Some)
         .map_err(|_| (400, "inventory_work_query_invalid"))
 }

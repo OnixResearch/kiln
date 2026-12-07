@@ -12,7 +12,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_forge_shell::webhook;
 use kiln_provider_api::PortResult;
 

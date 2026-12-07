@@ -1,7 +1,7 @@
 //! Eager local materialization of planned projection inputs and attempt
 //! overlays (#78).
 //!
-//! `kiln_core::projection::materialization::plan` decides what to write. This
+//! `kiln_review_core::projection::materialization::plan` decides what to write. This
 //! shell verifies every Git blob against its object identity, writes only the
 //! planned entries into a private preparing directory, publishes the immutable
 //! input by a no-replace rename and only then records its binding. An attempt

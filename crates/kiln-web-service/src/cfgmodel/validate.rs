@@ -190,11 +190,11 @@ impl super::ServiceProfile {
                 ));
             }
             entry.1 += 1;
-            if entry.1 > kiln_core::monorepo::MAX_PROJECTS_PER_REPOSITORY {
+            if entry.1 > kiln_ci_core::monorepo::MAX_PROJECTS_PER_REPOSITORY {
                 return Err(format!(
                     "project {} repository_path exceeds {} projects per repository",
                     project.id,
-                    kiln_core::monorepo::MAX_PROJECTS_PER_REPOSITORY
+                    kiln_ci_core::monorepo::MAX_PROJECTS_PER_REPOSITORY
                 ));
             }
             if let Ok(real) = std::fs::canonicalize(&project.repository_path) {

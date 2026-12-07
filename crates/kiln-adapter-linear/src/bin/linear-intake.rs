@@ -41,7 +41,7 @@ fn run(args: Vec<String>) -> Result<(), ()> {
 fn cmd_policy_check(flags: &std::collections::BTreeMap<String, String>) -> Result<(), ()> {
     let result = (|| -> Result<String, String> {
         reject_unknown_flags(flags, &["--enrollment", "--policy"])?;
-        let enrollment: kiln_core::implementation::Enrollment =
+        let enrollment: kiln_impl_core::Enrollment =
             read_json(&required_path(flags, "--enrollment")?)?;
         let policy: kiln_adapter_linear::policy::LinearIntakePolicy =
             read_json(&required_path(flags, "--policy")?)?;
@@ -65,7 +65,7 @@ fn cmd_admit(flags: &std::collections::BTreeMap<String, String>) -> Result<(), (
             ],
         )?;
         let database = required_path(flags, "--database")?;
-        let enrollment: kiln_core::implementation::Enrollment =
+        let enrollment: kiln_impl_core::Enrollment =
             read_json(&required_path(flags, "--enrollment")?)?;
         let policy: kiln_adapter_linear::policy::LinearIntakePolicy =
             read_json(&required_path(flags, "--policy")?)?;
@@ -103,7 +103,7 @@ fn cmd_poll(flags: &std::collections::BTreeMap<String, String>) -> Result<(), ()
             ],
         )?;
         let database = required_path(flags, "--database")?;
-        let enrollment: kiln_core::implementation::Enrollment =
+        let enrollment: kiln_impl_core::Enrollment =
             read_json(&required_path(flags, "--enrollment")?)?;
         let policy: kiln_adapter_linear::policy::LinearIntakePolicy =
             read_json(&required_path(flags, "--policy")?)?;

@@ -14,15 +14,16 @@ use crate::grant_issuance::{
     ensure_attempt_grant_usable, fence_or_revoke_for_attempt, record_denial_if_present,
 };
 use crate::{ATTEMPT_KIND, Implementer, WORK_KIND, diagnostic, load, save, text};
-use kiln_core::fair_admission::*;
-use kiln_core::implementation::FailureClass;
-use kiln_core::implementation::authority::{AuthoritySelection, ProtectedAuthority};
-use kiln_core::implementation::grant::{
+use kiln_ci_core::fair_admission::*;
+use kiln_impl_core::host_owner::is_host_owner_account;
+use kiln_impl_core::FailureClass;
+use kiln_impl_core::authority::{AuthoritySelection, ProtectedAuthority};
+use kiln_impl_core::grant::{
     AttemptAuthorityBinding, AttemptLineage, ChildConcurrencyLimit, ChildGrantRequest,
     CurrentFacts, DelegationFacts, GrantLifecyclePhase, RootFacts, RootGrantRequest, admit_root,
 };
-use kiln_core::implementation::{AttemptLedger, Eligibility, ImplementationAttempt, WorkLedger};
-use kiln_core::types::{ContentId, Diagnostic, ProviderProfileId};
+use kiln_impl_core::{AttemptLedger, Eligibility, ImplementationAttempt, WorkLedger};
+use kiln_types::{ContentId, Diagnostic, ProviderProfileId};
 use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 pub(crate) const ADMISSION_KIND: &str = "fair-admission-v1";
@@ -903,9 +904,9 @@ impl Implementer {
             .as_ref()
             .map_or(attempt.as_str(), |dispatch| dispatch.effect_id.as_str());
         let request = facts.request(
-            kiln_core::implementation::authority::ProtectedOperation::Dispatch,
+            kiln_impl_core::authority::ProtectedOperation::Dispatch,
             effect,
-            kiln_core::implementation::authority::NO_EXPECTED_TARGET,
+            kiln_impl_core::authority::NO_EXPECTED_TARGET,
             &[plan],
             None,
         )?;
@@ -1472,7 +1473,7 @@ fn eligible_inputs(
     ledger: &AdmissionLedger,
     inputs: &[EligibilityInput],
     now_ms: u64,
-    enrollment: &kiln_core::implementation::Enrollment,
+    enrollment: &kiln_impl_core::Enrollment,
     work_scope: Option<&ContentId>,
 ) -> Vec<EligibilityInput> {
     let mut merged = if let Some(scope) = work_scope {
@@ -1567,13 +1568,13 @@ fn authorize_owner_request(
         })
         .ok_or_else(|| refusal("reservation work missing"))?;
     let request = super::authority_bridge::request_for(
-        kiln_core::implementation::authority::ProtectedOperation::Dispatch,
+        kiln_impl_core::authority::ProtectedOperation::Dispatch,
         reservation_work,
         reservation_attempt,
         super::authority_bridge::PayloadBinding {
             incarnation: None,
             effect: reservation.operation.as_str(),
-            expected_target: kiln_core::implementation::authority::NO_EXPECTED_TARGET,
+            expected_target: kiln_impl_core::authority::NO_EXPECTED_TARGET,
         },
         &[reservation.operation.as_str()],
         None,
@@ -1583,7 +1584,7 @@ fn authorize_owner_request(
         authority,
         profile,
         &request,
-        kiln_core::implementation::authority::AttemptCurrentness::Current,
+        kiln_impl_core::authority::AttemptCurrentness::Current,
         now_ms,
     )
     .map_err(|message| refusal(&message))?;
@@ -1591,7 +1592,7 @@ fn authorize_owner_request(
         authority,
         session,
         &request,
-        kiln_core::implementation::authority::AttemptCurrentness::Current,
+        kiln_impl_core::authority::AttemptCurrentness::Current,
         now_ms,
     )
     .map_err(|message| refusal(&message))
@@ -1641,11 +1642,11 @@ pub(crate) fn authorize_claim(
     let request = super::authority_bridge::request_from_ledger(
         work,
         attempt,
-        kiln_core::implementation::authority::ProtectedOperation::ClaimAcquire,
+        kiln_impl_core::authority::ProtectedOperation::ClaimAcquire,
         super::authority_bridge::PayloadBinding {
             incarnation: None,
             effect: attempt.identity.as_str(),
-            expected_target: kiln_core::implementation::authority::NO_EXPECTED_TARGET,
+            expected_target: kiln_impl_core::authority::NO_EXPECTED_TARGET,
         },
         payload,
         None,
@@ -1655,7 +1656,7 @@ pub(crate) fn authorize_claim(
         authority,
         profile,
         &request,
-        kiln_core::implementation::authority::AttemptCurrentness::Current,
+        kiln_impl_core::authority::AttemptCurrentness::Current,
         now_ms,
     )
     .map_err(|message| refusal(&message))?;
@@ -1663,7 +1664,7 @@ pub(crate) fn authorize_claim(
         authority,
         session,
         &request,
-        kiln_core::implementation::authority::AttemptCurrentness::Current,
+        kiln_impl_core::authority::AttemptCurrentness::Current,
         now_ms,
     )
     .map_err(|message| refusal(&message))
@@ -1882,8 +1883,8 @@ fn apply_intend_root_grant(
         Ok(grant) => grant,
         Err(err) => {
             let code = match &err {
-                kiln_core::implementation::grant::LineageError::Invalid(d) => d.code.as_str(),
-                kiln_core::implementation::grant::LineageError::Refused(r) => r.as_str(),
+                kiln_impl_core::grant::LineageError::Invalid(d) => d.code.as_str(),
+                kiln_impl_core::grant::LineageError::Refused(r) => r.as_str(),
             };
             let _ = state.record_grant_denial(&RedactedGrantDenial::redacted(
                 work_id.clone(),

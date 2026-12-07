@@ -2,12 +2,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use bounded_exec::ExecutionLimits;
-use kiln_core::discovery::{
+use kiln_ci_core::discovery::{
     DiscoveryEffectPlan, DiscoveryObservation, DiscoverySourceMode, DiscoveryTerminal,
     GcRootObservation, classify_discovery_terminal, compute_discovery_observation_identity,
     map_task_proposals, validate_discovery_plan,
 };
-use kiln_core::types::Diagnostic;
+use kiln_types::Diagnostic;
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 
@@ -258,7 +258,7 @@ pub fn replace_gc_root_observation(
 pub fn build_observation(
     plan: &DiscoveryEffectPlan,
     stream: StreamAdmission,
-    completion: kiln_core::discovery::DiscoveryCompletionFacts,
+    completion: kiln_ci_core::discovery::DiscoveryCompletionFacts,
     gc_roots: GcRootObservation,
 ) -> PortResult<DiscoveryObservation> {
     let terminal = classify_discovery_terminal(completion);

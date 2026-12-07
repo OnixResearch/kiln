@@ -1,7 +1,7 @@
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
-use kiln_core::types::{CoreResult, Diagnostic};
+use kiln_types::{CoreResult, Diagnostic};
 use serde::{Deserialize, Serialize};
 
 pub const REQUIRED_POSITIVE_CASES: &[&str] = &[

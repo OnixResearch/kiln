@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use kiln_core::semantic_merge::ExhaustionBound;
+use kiln_review_core::semantic_merge::ExhaustionBound;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

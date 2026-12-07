@@ -9,7 +9,7 @@ pub(crate) fn clean_absolute_path(path: &std::path::Path) -> bool {
         })
 }
 
-fn hex64_identity(value: &str) -> Option<kiln_core::types::ContentId> {
+fn hex64_identity(value: &str) -> Option<kiln_types::ContentId> {
     if value.len() != blake3::OUT_LEN * 2
         || !value
             .bytes()
@@ -17,7 +17,7 @@ fn hex64_identity(value: &str) -> Option<kiln_core::types::ContentId> {
     {
         return None;
     }
-    kiln_core::types::ContentId::from_blake3_hex(value.to_owned()).ok()
+    kiln_types::ContentId::from_blake3_hex(value.to_owned()).ok()
 }
 
 fn provider_token(value: &str) -> bool {
@@ -152,7 +152,7 @@ pub fn admit_profile(profile: &super::ExecutionArtifactsProfile) -> Result<(), S
 #[must_use]
 pub fn select_admitted_route<'a>(
     profile: &'a super::ExecutionArtifactsProfile,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
 ) -> super::RouteSelection<'a> {
     let Some(execution) = attempt.workflow.clone() else {
         return super::RouteSelection::Unavailable {

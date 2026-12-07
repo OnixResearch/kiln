@@ -11,12 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
-use kiln_core::forge_projection::{
+use kiln_ci_core::forge_projection::{
     AdmittedCandidate, BindingRefusal, CommitState, DeliveryChannel, EnqueueOutcome, ForgeKind,
     LaneAdvance, OutboxLimits, ProjectedRevisionKind, RepositoryKey, RetryPolicy, RevisionSha,
     StatusContext, StatusOutbox, StatusUpdate,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use sha2::Sha256;
 
@@ -118,7 +118,7 @@ fn outbox() -> StatusOutbox {
 }
 
 fn status_update(
-    binding: &kiln_core::forge_projection::CandidateBinding,
+    binding: &kiln_ci_core::forge_projection::CandidateBinding,
     context: &str,
     sequence: u64,
     state: CommitState,
@@ -300,7 +300,7 @@ fn gitea_server_errors_are_bounded_and_refusals_are_permanent() {
     assert!(sink.port().statuses.is_empty());
     assert_eq!(
         classify_failure(&crate::domain("gitea_status_denied", "status", "denied")),
-        kiln_core::forge_projection::DeliveryResult::Refused
+        kiln_ci_core::forge_projection::DeliveryResult::Refused
     );
     let mut foreign = GiteaOutboxSink::new(ScriptedPort::default(), API_BASE, "octocat", "other")
         .unwrap_or_else(|_| unreachable!());

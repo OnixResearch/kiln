@@ -14,7 +14,7 @@ fn parse_dispatch_request(
 fn build_binding(
     runbook: &crate::runbooks::RunbookDefinition,
     target: &str,
-    source: &kiln_core::source::SourceResolution,
+    source: &kiln_ci_core::source::SourceResolution,
     resolved_params: crate::runbooks::ResolvedParams,
 ) -> crate::runbooks::RunbookRunBinding {
     let mut source_env = std::collections::BTreeMap::new();
@@ -52,7 +52,7 @@ impl crate::engine::Engine {
         Result<
             (
                 crate::profile::ProjectProfile,
-                kiln_core::source::SourceResolution,
+                kiln_ci_core::source::SourceResolution,
             ),
             crate::engine::ApiResponse,
         >,

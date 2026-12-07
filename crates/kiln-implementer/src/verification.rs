@@ -8,17 +8,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use kiln_core::change_review::{CiCheck, CiFact};
-use kiln_core::implementation::proof_evidence::{
+use kiln_review_core::change_review::{CiCheck, CiFact};
+use kiln_impl_core::proof_evidence::{
     ProofBackend, ProofEvidenceManifest, ProofVerificationPolicy, RetainedProofArtifact,
     expected_binding, validate_manifest,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     CandidateHandoff, CandidateVerification, ImplementationAttempt, ImplementationWork, SourceRef,
     TerminalPolicy, VERIFICATION_SCHEMA, WorkSourceKind, admit_candidate_handoff,
     admit_candidate_verification,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -656,14 +656,14 @@ fn proof_policy_error(
         || !safe_relative(&policy.manifest_artifact)
         || !safe_relative(&policy.proof_artifact)
         || policy.required_checks.is_empty()
-        || !kiln_core::implementation::proof_evidence::valid_blake3(
+        || !kiln_impl_core::proof_evidence::valid_blake3(
             &policy.adapter_invocation_blake3,
         )
         || policy.required_checks.len()
-            > kiln_core::implementation::proof_evidence::MAX_PROOF_CHECKS
+            > kiln_impl_core::proof_evidence::MAX_PROOF_CHECKS
         || policy.approved_inputs.is_empty()
         || policy.approved_inputs.len()
-            > kiln_core::implementation::proof_evidence::MAX_PROOF_IDENTITIES
+            > kiln_impl_core::proof_evidence::MAX_PROOF_IDENTITIES
         || policy.approved_inputs.iter().any(|input| {
             !safe_relative(&input.path) || !profile.protected_paths.contains(&input.path)
         })
@@ -1044,7 +1044,7 @@ pub(crate) fn maybe_run_egglog_gate(
 }
 
 fn egglog_receipt_to_check(receipt: &kiln_adapter_egglog::EgglogProofReceipt) -> CiCheck {
-    use kiln_core::semantic_merge::CheckerVerdict;
+    use kiln_review_core::semantic_merge::CheckerVerdict;
     let outcome = match receipt.verdict {
         CheckerVerdict::Verified => "pass",
         CheckerVerdict::Exhausted(_)

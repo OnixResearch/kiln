@@ -10,7 +10,7 @@
 // r[impl kiln.inventory.producers.scenario.serving]
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     FactMeta, FactRef, InventoryFragment, InventoryJoins, InventoryKind, MAX_INVENTORY_ITEMS,
     ModelService, Permission, ServingState, SourceObservation, public_token,
 };

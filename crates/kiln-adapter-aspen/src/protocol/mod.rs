@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 
-use kiln_core::domain::Outcome;
-use kiln_core::types::{ContentId, Diagnostic, EffectId, ExternalRef, ProviderProfileId, RunId};
+use kiln_ci_core::domain::Outcome;
+use kiln_types::{ContentId, Diagnostic, EffectId, ExternalRef, ProviderProfileId, RunId};
 use kiln_provider_api::TriggerRequest;
 use serde::{Deserialize, Serialize};
 

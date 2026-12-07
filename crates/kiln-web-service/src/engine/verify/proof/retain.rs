@@ -1,12 +1,12 @@
 //! Canonical run-record assembly and artifact publication for verified runs.
 
 pub(super) struct RunAssembly {
-    pub(super) source: kiln_core::source::SourceResolution,
-    pub(super) pipeline: kiln_core::types::ContentId,
-    pub(super) plan: kiln_core::workflow::WorkflowEffectPlan,
+    pub(super) source: kiln_ci_core::source::SourceResolution,
+    pub(super) pipeline: kiln_types::ContentId,
+    pub(super) plan: kiln_ci_core::workflow::WorkflowEffectPlan,
     pub(super) observed: super::ingest::wire::ObservedPlan,
     pub(super) error_code: Option<String>,
-    pub(super) independent_receipt: Option<kiln_core::types::ContentId>,
+    pub(super) independent_receipt: Option<kiln_types::ContentId>,
 }
 
 pub(super) fn store_or_match_existing(
@@ -14,7 +14,7 @@ pub(super) fn store_or_match_existing(
     ctx: &super::ingest::ExecutionContext,
     executed: &kiln_implementer::verification::VerificationRun,
     assembly: RunAssembly,
-    checks: (&[kiln_core::change_review::CiCheck], Option<Vec<u8>>),
+    checks: (&[kiln_review_core::change_review::CiCheck], Option<Vec<u8>>),
 ) -> Result<(), String> {
     if let Some(existing) = service.state.runs.get(&ctx.run_id) {
         if existing.plan != assembly.plan
@@ -40,8 +40,8 @@ pub(super) fn store_or_match_existing(
         (&execution, ctx.handoff.candidate.native_id.as_str()),
         (checks.0, checks.1, now),
     )?;
-    record.apply(kiln_core::domain::Command::StartRun {
-        run_id: kiln_core::types::RunId::new(ctx.run_id.clone()).map_err(super::debug_text)?,
+    record.apply(kiln_ci_core::domain::Command::StartRun {
+        run_id: kiln_types::RunId::new(ctx.run_id.clone()).map_err(super::debug_text)?,
         attempt_id: record.plan.attempt_id.clone(),
         provider_profile: record.plan.provider_profile.clone(),
         effect_id: record.plan.effect_id.clone(),
@@ -139,8 +139,8 @@ fn persist_check_artifacts(
     service: &mut crate::engine::Engine,
     record: &mut crate::engine::model::RunRecord,
     executed: &kiln_implementer::verification::VerificationRun,
-    binding: (&kiln_core::types::ExternalRef, &str),
-    items: (&[kiln_core::change_review::CiCheck], Option<Vec<u8>>, u64),
+    binding: (&kiln_types::ExternalRef, &str),
+    items: (&[kiln_review_core::change_review::CiCheck], Option<Vec<u8>>, u64),
 ) -> Result<(), String> {
     let mut total_bytes = service
         .state
@@ -184,7 +184,7 @@ fn persist_check_artifacts(
 
 fn load_check_bytes(
     executed: &kiln_implementer::verification::VerificationRun,
-    check: &kiln_core::change_review::CiCheck,
+    check: &kiln_review_core::change_review::CiCheck,
     native_unmet: &mut Option<Vec<u8>>,
     max_artifact_bytes: usize,
 ) -> Result<Vec<u8>, String> {
@@ -205,8 +205,8 @@ fn load_check_bytes(
 fn publish_check_artifact(
     service: &mut crate::engine::Engine,
     record: &mut crate::engine::model::RunRecord,
-    payload: (&kiln_core::change_review::CiCheck, &[u8], &str),
-    binding: (&kiln_core::types::ExternalRef, &str),
+    payload: (&kiln_review_core::change_review::CiCheck, &[u8], &str),
+    binding: (&kiln_types::ExternalRef, &str),
     now: u64,
 ) -> Result<(), String> {
     let (check, bytes, digest) = payload;

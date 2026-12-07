@@ -13,7 +13,7 @@ impl super::CatalogService {
         };
         let obs = self.observe_without_store(fleet);
         let mut repositories =
-            kiln_core::repository_catalog::reconcile_catalog(&store.records, &obs.all_copies);
+            kiln_ci_core::repository_catalog::reconcile_catalog(&store.records, &obs.all_copies);
         enrich_admissions(&mut repositories, &obs);
 
         let host_list = nodes::build_host_census(
@@ -27,7 +27,7 @@ impl super::CatalogService {
         let non_claims = catalog_non_claims(&repositories);
         let is_truncated = obs.local.truncated
             || obs.fleet.truncated
-            || store.records.len() >= kiln_core::repository_catalog::MAX_CATALOG_REPOS;
+            || store.records.len() >= kiln_ci_core::repository_catalog::MAX_CATALOG_REPOS;
         let sources = self.build_sources_status(store.records.len(), obs);
         Ok(super::RepositoriesResponse {
             schema: super::REPOSITORIES_SCHEMA,
@@ -104,18 +104,18 @@ impl super::CatalogService {
 }
 
 fn catalog_non_claims(
-    repositories: &[kiln_core::repository_catalog::RepositoryRecord],
+    repositories: &[kiln_ci_core::repository_catalog::RepositoryRecord],
 ) -> Vec<String> {
     let has_radicle = repositories.iter().any(|r| {
         r.canonical
             .as_ref()
-            .is_some_and(|c| c.provider == kiln_core::repository_catalog::RemoteProvider::Radicle)
+            .is_some_and(|c| c.provider == kiln_ci_core::repository_catalog::RemoteProvider::Radicle)
             || r.remotes
                 .iter()
-                .any(|ep| ep.provider == kiln_core::repository_catalog::RemoteProvider::Radicle)
+                .any(|ep| ep.provider == kiln_ci_core::repository_catalog::RemoteProvider::Radicle)
     });
     if has_radicle {
-        kiln_core::repository_catalog::default_non_claims(true)
+        kiln_ci_core::repository_catalog::default_non_claims(true)
     } else {
         super::CATALOG_NON_CLAIMS
             .iter()
@@ -166,7 +166,7 @@ fn observe_fleet_repositories(
     };
     let mut valid_copies = Vec::with_capacity(payload.copies.len());
     for copy in payload.copies {
-        if kiln_core::repository_catalog::validate_local_copy(&copy).is_ok() {
+        if kiln_ci_core::repository_catalog::validate_local_copy(&copy).is_ok() {
             valid_copies.push(copy);
         }
     }
@@ -183,15 +183,15 @@ fn observe_fleet_repositories(
 }
 
 fn merge_local_and_fleet_copies(
-    local: &[kiln_core::repository_catalog::FleetLocalCopy],
-    fleet: &[kiln_core::repository_catalog::FleetLocalCopy],
+    local: &[kiln_ci_core::repository_catalog::FleetLocalCopy],
+    fleet: &[kiln_ci_core::repository_catalog::FleetLocalCopy],
 ) -> (
-    Vec<kiln_core::repository_catalog::FleetLocalCopy>,
+    Vec<kiln_ci_core::repository_catalog::FleetLocalCopy>,
     std::collections::BTreeSet<(String, String)>,
 ) {
     let mut merged: std::collections::BTreeMap<
         (String, String),
-        kiln_core::repository_catalog::FleetLocalCopy,
+        kiln_ci_core::repository_catalog::FleetLocalCopy,
     > = std::collections::BTreeMap::new();
     let mut fleet_keys = std::collections::BTreeSet::new();
     let cap = fleet.len().saturating_add(local.len());
@@ -208,8 +208,8 @@ fn merge_local_and_fleet_copies(
         }
         let key = (copy.machine.clone(), copy.path.clone());
         let is_preserved_available = merged.get(&key).is_some_and(|existing| {
-            existing.health == kiln_core::repository_catalog::CopyHealth::Available
-                && copy.health == kiln_core::repository_catalog::CopyHealth::Unavailable
+            existing.health == kiln_ci_core::repository_catalog::CopyHealth::Available
+                && copy.health == kiln_ci_core::repository_catalog::CopyHealth::Unavailable
         });
         if !is_preserved_available {
             merged.insert(key, copy.clone());
@@ -219,7 +219,7 @@ fn merge_local_and_fleet_copies(
 }
 
 pub(super) fn enrich_admissions(
-    records: &mut [kiln_core::repository_catalog::RepositoryRecord],
+    records: &mut [kiln_ci_core::repository_catalog::RepositoryRecord],
     obs: &super::model::CombinedObservation,
 ) {
     for record in records {

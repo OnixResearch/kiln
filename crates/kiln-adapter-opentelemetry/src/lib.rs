@@ -10,10 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kiln_codec::identity_from_bytes;
-use kiln_core::domain::{Metric, Outcome};
-use kiln_core::interchange::{RebuildableProjection, validate_rebuildable_projection};
-use kiln_core::task_ops::safe_diagnostic;
-use kiln_core::types::{
+use kiln_ci_core::domain::{Metric, Outcome};
+use kiln_ci_core::interchange::{RebuildableProjection, validate_rebuildable_projection};
+use kiln_ci_core::task_ops::safe_diagnostic;
+use kiln_types::{
     AttemptId, ContentId, CoreResult, Diagnostic, ExternalRef, ProviderProfileId, RunId, TaskId,
 };
 use serde::{Deserialize, Serialize};
@@ -659,8 +659,8 @@ const fn outcome_name(outcome: Outcome) -> &'static str {
 // r[impl kiln.otel.nonclaims]
 #[cfg(test)]
 mod tests {
-    use kiln_core::domain::State;
-    use kiln_core::types::Alias;
+    use kiln_ci_core::domain::State;
+    use kiln_types::Alias;
 
     use super::*;
 

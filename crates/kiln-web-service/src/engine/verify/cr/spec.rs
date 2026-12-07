@@ -6,36 +6,36 @@ pub(super) struct PlanInput<'a> {
     pub(super) source_run_id: &'a str,
     pub(super) request_id: &'a str,
     pub(super) config: &'a crate::profile::CanonicalNixBuildProfile,
-    pub(super) source: &'a kiln_core::source::SourceResolution,
-    pub(super) candidate_id: &'a kiln_core::types::CandidateId,
-    pub(super) source_context: Option<kiln_core::workflow::WorkflowSourceContext>,
-    pub(super) bounds: kiln_core::workflow::WorkflowBounds,
+    pub(super) source: &'a kiln_ci_core::source::SourceResolution,
+    pub(super) candidate_id: &'a kiln_types::CandidateId,
+    pub(super) source_context: Option<kiln_ci_core::workflow::WorkflowSourceContext>,
+    pub(super) bounds: kiln_ci_core::workflow::WorkflowBounds,
 }
 
 pub(super) struct DerivedBuild {
-    pub(super) profile_identity: kiln_core::types::ContentId,
-    pub(super) operation_identity: kiln_core::types::ContentId,
-    pub(super) pipeline_identity: kiln_core::types::ContentId,
-    pub(super) run_identity: kiln_core::types::ContentId,
+    pub(super) profile_identity: kiln_types::ContentId,
+    pub(super) operation_identity: kiln_types::ContentId,
+    pub(super) pipeline_identity: kiln_types::ContentId,
+    pub(super) run_identity: kiln_types::ContentId,
     pub(super) run_id: String,
-    pub(super) node_id: kiln_core::types::Alias,
-    pub(super) workflow_plan: kiln_core::workflow::WorkflowEffectPlan,
-    pub(super) build_plan: kiln_core::build::BuildEffectPlan,
+    pub(super) node_id: kiln_types::Alias,
+    pub(super) workflow_plan: kiln_ci_core::workflow::WorkflowEffectPlan,
+    pub(super) build_plan: kiln_ci_core::build::BuildEffectPlan,
     pub(super) product_paths: std::collections::BTreeMap<String, String>,
 }
 
 struct BuildIds {
-    profile_identity: kiln_core::types::ContentId,
-    operation_identity: kiln_core::types::ContentId,
-    pipeline_identity: kiln_core::types::ContentId,
-    run_identity: kiln_core::types::ContentId,
-    effect_id: kiln_core::types::EffectId,
-    attempt_id: kiln_core::types::AttemptId,
-    pipeline_revision_id: kiln_core::types::PipelineRevisionId,
-    provider_profile: kiln_core::types::ProviderProfileId,
-    workflow_policy_id: kiln_core::types::PolicyId,
-    platform: kiln_core::types::Alias,
-    node_id: kiln_core::types::Alias,
+    profile_identity: kiln_types::ContentId,
+    operation_identity: kiln_types::ContentId,
+    pipeline_identity: kiln_types::ContentId,
+    run_identity: kiln_types::ContentId,
+    effect_id: kiln_types::EffectId,
+    attempt_id: kiln_types::AttemptId,
+    pipeline_revision_id: kiln_types::PipelineRevisionId,
+    provider_profile: kiln_types::ProviderProfileId,
+    workflow_policy_id: kiln_types::PolicyId,
+    platform: kiln_types::Alias,
+    node_id: kiln_types::Alias,
 }
 
 pub(super) fn derive_build_plan(input: PlanInput<'_>) -> Result<DerivedBuild, String> {
@@ -71,8 +71,8 @@ pub(super) fn derive_build_plan(input: PlanInput<'_>) -> Result<DerivedBuild, St
 fn build_workflow_plan(
     ids: &BuildIds,
     input: &PlanInput<'_>,
-) -> Result<kiln_core::workflow::WorkflowEffectPlan, String> {
-    Ok(kiln_core::workflow::WorkflowEffectPlan {
+) -> Result<kiln_ci_core::workflow::WorkflowEffectPlan, String> {
+    Ok(kiln_ci_core::workflow::WorkflowEffectPlan {
         effect_id: ids.effect_id.clone(),
         attempt_id: ids.attempt_id.clone(),
         candidate_id: input.candidate_id.clone(),
@@ -82,15 +82,15 @@ fn build_workflow_plan(
         idempotency_key: ids.run_identity.clone(),
         platform: ids.platform.clone(),
         source: input.source_context.clone(),
-        nodes: vec![kiln_core::workflow::WorkflowNode {
+        nodes: vec![kiln_ci_core::workflow::WorkflowNode {
             id: ids.node_id.clone(),
-            kind: kiln_core::types::Alias::new("build").map_err(|error| error.message)?,
-            effect_class: kiln_core::workflow::WorkflowEffectClass::Build,
-            adapter_kind: kiln_core::types::Alias::new("nix").map_err(|error| error.message)?,
+            kind: kiln_types::Alias::new("build").map_err(|error| error.message)?,
+            effect_class: kiln_ci_core::workflow::WorkflowEffectClass::Build,
+            adapter_kind: kiln_types::Alias::new("nix").map_err(|error| error.message)?,
             operation_identity: ids.operation_identity.clone(),
         }],
         edges: vec![],
-        controls: kiln_core::workflow::WorkflowControls {
+        controls: kiln_ci_core::workflow::WorkflowControls {
             cancel: false,
             pause: false,
             resume: false,
@@ -102,17 +102,17 @@ fn build_workflow_plan(
 fn build_effect_plan(
     ids: &BuildIds,
     input: &PlanInput<'_>,
-) -> Result<kiln_core::build::BuildEffectPlan, String> {
+) -> Result<kiln_ci_core::build::BuildEffectPlan, String> {
     let required_products = input
         .config
         .profile
         .expected_outputs
         .iter()
         .map(|output| {
-            kiln_core::types::Alias::new(output.name.as_str()).map_err(|error| error.message)
+            kiln_types::Alias::new(output.name.as_str()).map_err(|error| error.message)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(kiln_core::build::BuildEffectPlan {
+    Ok(kiln_ci_core::build::BuildEffectPlan {
         effect_id: ids.effect_id.clone(),
         attempt_id: ids.attempt_id.clone(),
         idempotency_key: ids.run_identity.clone(),
@@ -147,27 +147,27 @@ fn build_identities(input: &PlanInput<'_>) -> Result<BuildIds, String> {
         input.source,
     ))?;
     let effect_id =
-        kiln_core::types::EffectId::new(format!("web-effect-{}", run_identity.as_str()))
+        kiln_types::EffectId::new(format!("web-effect-{}", run_identity.as_str()))
             .map_err(|error| error.message)?;
     let attempt_id =
-        kiln_core::types::AttemptId::new(format!("web-attempt-{}", run_identity.as_str()))
+        kiln_types::AttemptId::new(format!("web-attempt-{}", run_identity.as_str()))
             .map_err(|error| error.message)?;
-    let pipeline_revision_id = kiln_core::types::PipelineRevisionId::new(format!(
+    let pipeline_revision_id = kiln_types::PipelineRevisionId::new(format!(
         "web-pipeline-{}",
         pipeline_identity.as_str()
     ))
     .map_err(|error| error.message)?;
     let provider_profile =
-        kiln_core::types::ProviderProfileId::new(input.config.profile.provider_profile_id.clone())
+        kiln_types::ProviderProfileId::new(input.config.profile.provider_profile_id.clone())
             .map_err(|error| error.message)?;
-    let workflow_policy_id = kiln_core::types::PolicyId::new(format!(
+    let workflow_policy_id = kiln_types::PolicyId::new(format!(
         "nix-build-{}",
         input.config.profile.policy_identity.as_str()
     ))
     .map_err(|error| error.message)?;
-    let platform = kiln_core::types::Alias::new(input.config.profile.platform.clone())
+    let platform = kiln_types::Alias::new(input.config.profile.platform.clone())
         .map_err(|error| error.message)?;
-    let node_id = kiln_core::types::Alias::new(input.config.node_id.clone())
+    let node_id = kiln_types::Alias::new(input.config.node_id.clone())
         .map_err(|error| error.message)?;
     Ok(BuildIds {
         profile_identity,

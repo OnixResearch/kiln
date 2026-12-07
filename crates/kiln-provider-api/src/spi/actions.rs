@@ -182,7 +182,7 @@ pub trait ChangeReviewReadExtensions {
     fn session_traces(
         &self,
         _commit: &str,
-    ) -> crate::spi::patch::ReviewResult<kiln_core::change_review::RevisionSessionTraces> {
+    ) -> crate::spi::patch::ReviewResult<kiln_review_core::change_review::RevisionSessionTraces> {
         Err(crate::spi::patch::ReviewError {
             kind: crate::spi::patch::ReviewErrorKind::Unsupported,
             message: "provider does not read session trace pointers".into(),

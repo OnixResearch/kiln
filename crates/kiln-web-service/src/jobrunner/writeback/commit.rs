@@ -11,8 +11,8 @@ const SEAL_EMAIL: &str = "writeback@kiln.invalid";
 pub fn seal(
     repository: &git2::Repository,
     overlay: &std::path::Path,
-    base: &kiln_core::projection::ProjectionFacts,
-    candidate: &kiln_core::projection::writeback::SealedCandidate,
+    base: &kiln_review_core::projection::ProjectionFacts,
+    candidate: &kiln_review_core::projection::writeback::SealedCandidate,
     auth: &mut crate::worker::source_auth::SourceAuthorization<'_>,
 ) -> Result<git2::Oid, String> {
     let expected = candidate
@@ -57,38 +57,38 @@ type CapturedEntry<'a> = (&'a str, Vec<u8>, git2::FileMode);
 
 fn collect_captured_contents<'a>(
     overlay: &std::path::Path,
-    candidate: &'a kiln_core::projection::writeback::SealedCandidate,
+    candidate: &'a kiln_review_core::projection::writeback::SealedCandidate,
 ) -> Result<Vec<CapturedEntry<'a>>, String> {
-    let max_entries = kiln_core::projection::writeback::MAX_OBSERVED_FILES;
+    let max_entries = kiln_review_core::projection::writeback::MAX_OBSERVED_FILES;
     let mut contents = Vec::new();
     for operation in candidate.operations() {
         let (destination, object, kind) = match operation {
-            kiln_core::projection::writeback::SourceOperation::Edit {
+            kiln_review_core::projection::writeback::SourceOperation::Edit {
                 destination,
                 object,
                 kind,
                 ..
             }
-            | kiln_core::projection::writeback::SourceOperation::Create {
+            | kiln_review_core::projection::writeback::SourceOperation::Create {
                 destination,
                 object,
                 kind,
                 ..
             } => (destination, object, kind),
             // A rename or fork carries its origin's exact bytes to its new path.
-            kiln_core::projection::writeback::SourceOperation::Rename {
+            kiln_review_core::projection::writeback::SourceOperation::Rename {
                 destination,
                 expected,
                 kind,
                 ..
             }
-            | kiln_core::projection::writeback::SourceOperation::Fork {
+            | kiln_review_core::projection::writeback::SourceOperation::Fork {
                 destination,
                 expected,
                 kind,
                 ..
             } => (destination, expected, kind),
-            kiln_core::projection::writeback::SourceOperation::Delete { .. } => continue,
+            kiln_review_core::projection::writeback::SourceOperation::Delete { .. } => continue,
         };
         let bytes =
             super::support::read_file(&overlay.join(super::support::relative(destination)?))?;
@@ -106,7 +106,7 @@ fn collect_captured_contents<'a>(
 fn build_updated_tree<'repo>(
     repository: &'repo git2::Repository,
     base_tree: &git2::Tree<'repo>,
-    candidate: &kiln_core::projection::writeback::SealedCandidate,
+    candidate: &kiln_review_core::projection::writeback::SealedCandidate,
     contents: Vec<(&str, Vec<u8>, git2::FileMode)>,
 ) -> Result<git2::Tree<'repo>, String> {
     let mut update = git2::build::TreeUpdateBuilder::new();
@@ -116,10 +116,10 @@ fn build_updated_tree<'repo>(
     }
     for operation in candidate.operations() {
         match operation {
-            kiln_core::projection::writeback::SourceOperation::Delete { path, .. } => {
+            kiln_review_core::projection::writeback::SourceOperation::Delete { path, .. } => {
                 update.remove(path.as_str());
             }
-            kiln_core::projection::writeback::SourceOperation::Rename { from, .. } => {
+            kiln_review_core::projection::writeback::SourceOperation::Rename { from, .. } => {
                 update.remove(from.as_str());
             }
             _ => {}
@@ -158,58 +158,58 @@ fn changed_paths(
 /// Authorize every `SourceOperation` of `candidate` against `auth` before any
 /// Git blob or tree is written.
 fn authorize_candidate_operations(
-    candidate: &kiln_core::projection::writeback::SealedCandidate,
+    candidate: &kiln_review_core::projection::writeback::SealedCandidate,
     auth: &mut crate::worker::source_auth::SourceAuthorization<'_>,
 ) -> Result<(), String> {
     let request_digest = *blake3::hash(candidate.identity().as_str().as_bytes()).as_bytes();
     for operation in candidate.operations() {
         match operation {
-            kiln_core::projection::writeback::SourceOperation::Edit { path, .. }
-            | kiln_core::projection::writeback::SourceOperation::Delete { path, .. } => {
+            kiln_review_core::projection::writeback::SourceOperation::Edit { path, .. }
+            | kiln_review_core::projection::writeback::SourceOperation::Delete { path, .. } => {
                 authorize_operation_path(
                     candidate,
-                    kiln_core::projection::authority::SourceViewOperation::ModifySource,
+                    kiln_review_core::projection::authority::SourceViewOperation::ModifySource,
                     path,
                     request_digest,
                     auth,
                 )?;
             }
-            kiln_core::projection::writeback::SourceOperation::Create { path, .. } => {
+            kiln_review_core::projection::writeback::SourceOperation::Create { path, .. } => {
                 authorize_operation_path(
                     candidate,
-                    kiln_core::projection::authority::SourceViewOperation::CreateSource,
+                    kiln_review_core::projection::authority::SourceViewOperation::CreateSource,
                     path,
                     request_digest,
                     auth,
                 )?;
             }
-            kiln_core::projection::writeback::SourceOperation::Rename { from, to, .. } => {
+            kiln_review_core::projection::writeback::SourceOperation::Rename { from, to, .. } => {
                 authorize_operation_path(
                     candidate,
-                    kiln_core::projection::authority::SourceViewOperation::ModifySource,
+                    kiln_review_core::projection::authority::SourceViewOperation::ModifySource,
                     from,
                     request_digest,
                     auth,
                 )?;
                 authorize_operation_path(
                     candidate,
-                    kiln_core::projection::authority::SourceViewOperation::CreateSource,
+                    kiln_review_core::projection::authority::SourceViewOperation::CreateSource,
                     to,
                     request_digest,
                     auth,
                 )?;
             }
-            kiln_core::projection::writeback::SourceOperation::Fork { from, to, .. } => {
+            kiln_review_core::projection::writeback::SourceOperation::Fork { from, to, .. } => {
                 authorize_operation_path(
                     candidate,
-                    kiln_core::projection::authority::SourceViewOperation::ReadContent,
+                    kiln_review_core::projection::authority::SourceViewOperation::ReadContent,
                     from,
                     request_digest,
                     auth,
                 )?;
                 authorize_operation_path(
                     candidate,
-                    kiln_core::projection::authority::SourceViewOperation::CreateSource,
+                    kiln_review_core::projection::authority::SourceViewOperation::CreateSource,
                     to,
                     request_digest,
                     auth,
@@ -221,25 +221,25 @@ fn authorize_candidate_operations(
 }
 
 fn authorize_operation_path(
-    candidate: &kiln_core::projection::writeback::SealedCandidate,
-    operation: kiln_core::projection::authority::SourceViewOperation,
+    candidate: &kiln_review_core::projection::writeback::SealedCandidate,
+    operation: kiln_review_core::projection::authority::SourceViewOperation,
     path: &str,
     request_digest: [u8; 32],
     auth: &mut crate::worker::source_auth::SourceAuthorization<'_>,
 ) -> Result<(), String> {
     let (manifest, _definition) = candidate.view();
-    let scope_path = kiln_core::projection::authority::PathScope::from_path(path, false)
+    let scope_path = kiln_review_core::projection::authority::PathScope::from_path(path, false)
         .ok_or_else(|| format!("{path}: unsafe source path in sealed candidate"))?;
-    let request = kiln_core::projection::authority::SourceAuthorityRequest {
+    let request = kiln_review_core::projection::authority::SourceAuthorityRequest {
         operation,
         repository: candidate.repository().clone(),
-        snapshot: kiln_core::projection::authority::SnapshotRule::Exact {
+        snapshot: kiln_review_core::projection::authority::SnapshotRule::Exact {
             revision: candidate.base_revision().clone(),
         },
         view_binding: manifest.clone(),
-        scope: kiln_core::projection::authority::OriginScope::Components { path: scope_path },
+        scope: kiln_review_core::projection::authority::OriginScope::Components { path: scope_path },
         request_digest,
-        attempt: Some(kiln_core::projection::authority::AttemptFence {
+        attempt: Some(kiln_review_core::projection::authority::AttemptFence {
             attempt: candidate.attempt().clone(),
             fence: candidate.fence(),
         }),

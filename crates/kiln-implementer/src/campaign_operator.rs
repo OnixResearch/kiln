@@ -1,5 +1,5 @@
 //! Bounded command-file operator protocol for campaign control.
-use kiln_core::implementation::campaign::{CampaignContract, CampaignState};
+use kiln_impl_core::campaign::{CampaignContract, CampaignState};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
@@ -36,15 +36,15 @@ pub enum CampaignCommand {
     IssueDecision {
         campaign_id: String,
         expected_version: u64,
-        identity: kiln_core::types::ContentId,
+        identity: kiln_types::ContentId,
     },
     ResolveDecision {
         campaign_id: String,
         expected_version: u64,
-        identity: kiln_core::types::ContentId,
-        work_identity: Option<kiln_core::types::ContentId>,
-        policy_identity: kiln_core::types::ContentId,
-        candidate_identity: Option<kiln_core::types::ContentId>,
+        identity: kiln_types::ContentId,
+        work_identity: Option<kiln_types::ContentId>,
+        policy_identity: kiln_types::ContentId,
+        candidate_identity: Option<kiln_types::ContentId>,
         answer: String,
     },
 }
@@ -54,8 +54,8 @@ pub enum CampaignCommand {
 pub struct CampaignCommandResult {
     pub store_version: Option<u64>,
     pub campaign: Option<CampaignState>,
-    pub pending_effects: Vec<kiln_core::implementation::campaign::PendingEffect>,
-    pub decision: Option<kiln_core::implementation::campaign::CampaignDecision>,
+    pub pending_effects: Vec<kiln_impl_core::campaign::PendingEffect>,
+    pub decision: Option<kiln_impl_core::campaign::CampaignDecision>,
 }
 
 /// Apply one bounded operator command. Reconcile is inspection/action planning;

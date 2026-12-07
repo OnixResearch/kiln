@@ -7,7 +7,7 @@ struct PreparedMutation {
     fingerprint: String,
     status: u16,
     action: &'static str,
-    record: kiln_core::repository_catalog::RepositoryRecord,
+    record: kiln_ci_core::repository_catalog::RepositoryRecord,
 }
 
 impl super::CatalogService {
@@ -68,7 +68,7 @@ impl super::CatalogService {
         if let Some(resp) = parse::replay_response(&store, &req.request_id, &fingerprint) {
             return resp;
         }
-        let endpoint = match kiln_core::repository_catalog::normalize_remote(
+        let endpoint = match kiln_ci_core::repository_catalog::normalize_remote(
             req.provider,
             req.role,
             &req.url,
@@ -122,7 +122,7 @@ impl super::CatalogService {
         if let Some(resp) = parse::replay_response(&store, &req.request_id, &fingerprint) {
             return resp;
         }
-        let endpoint = match kiln_core::repository_catalog::normalize_remote(
+        let endpoint = match kiln_ci_core::repository_catalog::normalize_remote(
             req.provider,
             req.role,
             &req.url,

@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use kiln_core::ci_scheduler::{CancelReason, StepExecutionState};
-use kiln_core::types::{Alias, AttemptId, DEFAULT_MAX_ID_BYTES};
+use kiln_ci_core::ci_scheduler::{CancelReason, StepExecutionState};
+use kiln_types::{Alias, AttemptId, DEFAULT_MAX_ID_BYTES};
 
 use crate::jobrunner::exec::cfg::DEFAULT_STEP_CONCURRENCY;
 use crate::jobrunner::slice_and_triage::{

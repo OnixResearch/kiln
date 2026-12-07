@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use kiln_adapter_cairn::implementation::{CairnImplementationPolicy, admit_cairn_snapshot};
-use kiln_core::implementation::Enrollment;
+use kiln_impl_core::Enrollment;
 use kiln_implementer::Implementer;
 
 // r[impl kiln.implementation.contract]

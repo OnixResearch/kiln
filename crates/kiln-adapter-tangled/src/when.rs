@@ -1,14 +1,14 @@
 //! Tangled `when` conditions as #13 trigger filters.
 //!
-//! Each condition becomes one `kiln_core::trigger_filter` filter per event
+//! Each condition becomes one `kiln_ci_core::trigger_filter` filter per event
 //! kind; a workflow runs when any rule matches, as in Tangled. Evaluation is
-//! `kiln_core::trigger_filter::evaluate`, so globs, the branch/tag push rule,
+//! `kiln_ci_core::trigger_filter::evaluate`, so globs, the branch/tag push rule,
 //! default pull request types and unknown changed files behave exactly as for
 //! every other Kiln trigger.
 
-use kiln_core::monorepo::ChangedFiles;
-pub use kiln_core::trigger_filter::{EventKind, PullRequestType, TriggerEvent, TriggerFilter};
-use kiln_core::trigger_filter::{FilterDecision, evaluate};
+use kiln_ci_core::monorepo::ChangedFiles;
+pub use kiln_ci_core::trigger_filter::{EventKind, PullRequestType, TriggerEvent, TriggerFilter};
+use kiln_ci_core::trigger_filter::{FilterDecision, evaluate};
 use serde::{Deserialize, Serialize};
 
 /// One `when` condition for one event kind.

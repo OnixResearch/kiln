@@ -6,7 +6,7 @@ fn review_profile_agent_metadata_must_name_a_declared_agent_with_bounded_text()
     profile.agent_principals = vec![crate::codereview::env::BOB.into()];
     profile.agent_metadata.insert(
         crate::codereview::env::BOB.into(),
-        kiln_core::change_review::AgentIdentity {
+        kiln_review_core::change_review::AgentIdentity {
             harness: "omp".into(),
             model: Some("deepseek".into()),
         },
@@ -15,7 +15,7 @@ fn review_profile_agent_metadata_must_name_a_declared_agent_with_bounded_text()
     profile.agent_metadata.clear();
     profile.agent_metadata.insert(
         crate::codereview::env::CAROL.into(),
-        kiln_core::change_review::AgentIdentity {
+        kiln_review_core::change_review::AgentIdentity {
             harness: "omp".into(),
             model: None,
         },
@@ -25,7 +25,7 @@ fn review_profile_agent_metadata_must_name_a_declared_agent_with_bounded_text()
     for harness in [String::new(), " omp".into(), "omp ".into()] {
         profile.agent_metadata.insert(
             crate::codereview::env::BOB.into(),
-            kiln_core::change_review::AgentIdentity {
+            kiln_review_core::change_review::AgentIdentity {
                 harness,
                 model: None,
             },
@@ -40,7 +40,7 @@ fn merging_access_agent_metadata_is_deduplicated_and_conflict_checked()
 -> crate::codereview::env::TestResult {
     let fixture = crate::codereview::env::Fixture::new()?;
     let mut profile = fixture.profile.clone();
-    let identity = kiln_core::change_review::AgentIdentity {
+    let identity = kiln_review_core::change_review::AgentIdentity {
         harness: "omp".into(),
         model: Some("deepseek".into()),
     };
@@ -58,7 +58,7 @@ fn merging_access_agent_metadata_is_deduplicated_and_conflict_checked()
         profile
             .merge_agent(
                 crate::codereview::env::BOB.into(),
-                kiln_core::change_review::AgentIdentity {
+                kiln_review_core::change_review::AgentIdentity {
                     harness: "other".into(),
                     model: None,
                 },
@@ -72,7 +72,7 @@ fn merging_access_agent_metadata_is_deduplicated_and_conflict_checked()
 fn review_detail_reports_binding_agent_votes() -> crate::codereview::env::TestResult {
     let mut fixture = crate::codereview::env::Fixture::new()?;
     fixture.profile.agent_principals = vec![crate::codereview::env::BOB.into()];
-    fixture.profile.policy.agent_votes = kiln_core::change_review::AgentVotes::Binding;
+    fixture.profile.policy.agent_votes = kiln_review_core::change_review::AgentVotes::Binding;
     let workspace = fixture.workspace()?;
     let change = crate::codereview::rpc::create(&workspace, &fixture, "binding-create")?;
     let change = crate::codereview::rpc::change_after(
@@ -104,8 +104,8 @@ fn review_detail_reports_binding_agent_votes() -> crate::codereview::env::TestRe
     Ok(())
 }
 
-fn ownership_rule(id: &str, project: &str) -> kiln_core::change_review::OwnershipRule {
-    kiln_core::change_review::OwnershipRule {
+fn ownership_rule(id: &str, project: &str) -> kiln_review_core::change_review::OwnershipRule {
+    kiln_review_core::change_review::OwnershipRule {
         id: id.into(),
         paths: vec!["src/**".into()],
         owners: [crate::codereview::env::BOB.into()].into_iter().collect(),
@@ -157,8 +157,8 @@ fn service_rejects_ownership_links_to_unknown_projects() -> crate::codereview::e
         .first_mut()
         .ok_or("fixture rule")?
         .required_evidence
-        .push(kiln_core::change_review::OwnershipEvidence {
-            kind: kiln_core::change_review::OwnershipEvidenceKind::ProjectCi,
+        .push(kiln_review_core::change_review::OwnershipEvidence {
+            kind: kiln_review_core::change_review::OwnershipEvidenceKind::ProjectCi,
             project: "unknown".into(),
         });
     assert!(

@@ -17,12 +17,12 @@ pub(crate) fn expand_fanout_children(
     resolve_ref_source: impl Fn(
         &crate::profile::ProjectProfile,
         &str,
-    ) -> Result<kiln_core::source::SourceResolution, (u16, &'static str)>,
+    ) -> Result<kiln_ci_core::source::SourceResolution, (u16, &'static str)>,
     resolve_sha_source: impl Fn(
         &crate::profile::ProjectProfile,
         &crate::runbooks::RunbookTarget,
         &str,
-    ) -> Result<kiln_core::source::SourceResolution, (u16, &'static str)>,
+    ) -> Result<kiln_ci_core::source::SourceResolution, (u16, &'static str)>,
     allow_ref: impl Fn(&crate::runbooks::RunbookTarget, &str) -> Option<String>,
 ) -> plan::ExpandedFanout {
     plan::expand_fanout_children(req, resolve_ref_source, resolve_sha_source, allow_ref)
@@ -33,7 +33,7 @@ pub(crate) fn derive_write_scope(
     target_rule: &crate::runbooks::RunbookTarget,
     project: &crate::profile::ProjectProfile,
     scope_path: Option<&str>,
-) -> Result<kiln_core::fleet::FleetScope, (u16, &'static str)> {
+) -> Result<kiln_fleet_core::FleetScope, (u16, &'static str)> {
     targets::derive_write_scope(runbook, target_rule, project, scope_path)
 }
 
@@ -64,7 +64,7 @@ pub struct FanoutDispatchRequest {
     #[serde(default = "default_none")]
     pub budget_cap: Option<u64>,
     #[serde(default = "default_none")]
-    pub claim_policy: Option<kiln_core::implementation::FanoutClaimPolicy>,
+    pub claim_policy: Option<kiln_impl_core::FanoutClaimPolicy>,
     #[serde(default = "default_none")]
     pub scope_path: Option<String>,
 }
@@ -92,7 +92,7 @@ pub struct FanoutChildView {
     pub resolved_reference: String,
     pub source_revision: String,
     pub write_scope: Option<String>,
-    pub status: kiln_core::implementation::FanoutChildStatus,
+    pub status: kiln_impl_core::FanoutChildStatus,
     pub run_id: Option<String>,
     pub outcome_detail: Option<String>,
     pub reason: Option<String>,
@@ -105,13 +105,13 @@ pub struct FanoutView {
     pub id: String,
     pub ordinal: u64,
     pub runbook_id: String,
-    pub mode: kiln_core::implementation::FanoutMode,
+    pub mode: kiln_impl_core::FanoutMode,
     pub principal: String,
     pub request_id: String,
     pub target_selectors: Vec<String>,
-    pub claim_policy: kiln_core::implementation::FanoutClaimPolicy,
-    pub admission: kiln_core::implementation::FanoutAdmissionState,
-    pub phase: kiln_core::implementation::FanoutPhase,
+    pub claim_policy: kiln_impl_core::FanoutClaimPolicy,
+    pub admission: kiln_impl_core::FanoutAdmissionState,
+    pub phase: kiln_impl_core::FanoutPhase,
     pub stop_reason: Option<String>,
     pub max_concurrency: u16,
     pub active_children: usize,
@@ -127,7 +127,7 @@ pub struct FanoutView {
     pub params_identity: String,
     pub params: std::collections::BTreeMap<String, serde_json::Value>,
     pub controls: FanoutControlsView,
-    pub counts: kiln_core::implementation::FanoutCounts,
+    pub counts: kiln_impl_core::FanoutCounts,
     pub children: Vec<FanoutChildView>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -163,24 +163,24 @@ pub struct FanoutPage {
 }
 
 #[must_use]
-pub fn fanout_mode(mode: crate::runbooks::RunbookMode) -> kiln_core::implementation::FanoutMode {
+pub fn fanout_mode(mode: crate::runbooks::RunbookMode) -> kiln_impl_core::FanoutMode {
     match mode {
-        crate::runbooks::RunbookMode::ReadOnly => kiln_core::implementation::FanoutMode::ReadOnly,
-        crate::runbooks::RunbookMode::Mutating => kiln_core::implementation::FanoutMode::Mutating,
+        crate::runbooks::RunbookMode::ReadOnly => kiln_impl_core::FanoutMode::ReadOnly,
+        crate::runbooks::RunbookMode::Mutating => kiln_impl_core::FanoutMode::Mutating,
     }
 }
 
 #[must_use]
-pub fn fanout_view(run: &kiln_core::implementation::FanOutRun) -> FanoutView {
+pub fn fanout_view(run: &kiln_impl_core::FanOutRun) -> FanoutView {
     let counts = run.counts();
     let has_open_work = counts.pending > 0 || counts.active > 0;
     let controls = FanoutControlsView {
         pause: has_open_work
-            && run.admission == kiln_core::implementation::FanoutAdmissionState::Open,
+            && run.admission == kiln_impl_core::FanoutAdmissionState::Open,
         can_continue: has_open_work
-            && run.admission == kiln_core::implementation::FanoutAdmissionState::Paused,
+            && run.admission == kiln_impl_core::FanoutAdmissionState::Paused,
         cancel: has_open_work
-            && run.admission != kiln_core::implementation::FanoutAdmissionState::Cancelled,
+            && run.admission != kiln_impl_core::FanoutAdmissionState::Cancelled,
     };
     let children = run
         .children
@@ -195,7 +195,7 @@ pub fn fanout_view(run: &kiln_core::implementation::FanOutRun) -> FanoutView {
             write_scope: child
                 .write_scope
                 .as_ref()
-                .map(kiln_core::fleet::FleetScope::text),
+                .map(kiln_fleet_core::FleetScope::text),
             status: child.status,
             run_id: child.run_id.clone(),
             outcome_detail: child.outcome_detail.clone(),

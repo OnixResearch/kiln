@@ -6,16 +6,15 @@
 #[path = "authority_common/mod.rs"]
 mod authority_common;
 
-use kiln_core::fair_admission::{
-    AdmissionPhase, EligibilityInput, HostOwnerProfile, ReservationState,
-};
-use kiln_core::implementation::{
+use kiln_ci_core::fair_admission::{AdmissionPhase, EligibilityInput, ReservationState};
+use kiln_impl_core::host_owner::HostOwnerProfile;
+use kiln_impl_core::{
     AcceptanceObligation, AttemptUsage, DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace,
     Enrollment, IMPLEMENTATION_WORK_SCHEMA, ImplementationAttempt, ImplementationDispatchPlan,
     ImplementationWork, SourceRef, SupersessionRule, TerminalPolicy, WorkBudget, WorkSourceKind,
     WorkerObservation, WorkerTerminalState, WorkspaceIsolation,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use kiln_implementer::{
     Implementer,
     admission::{AdmissionCommand as Cmd, AdmissionResult},
@@ -130,7 +129,7 @@ fn fresh(i: &mut Implementer, now: u64) -> Vec<EligibilityInput> {
         .filter(|input| input.valid_until_ms > now)
         .collect()
 }
-fn reserved(result: HostOwnerReserved) -> kiln_core::fair_admission::OwnerReservation {
+fn reserved(result: HostOwnerReserved) -> kiln_ci_core::fair_admission::OwnerReservation {
     match result {
         HostOwnerReserved::Committed { reservation } => *reservation,
         HostOwnerReserved::Retained { reservation } => unreachable!("not new: {reservation:?}"),
@@ -270,7 +269,7 @@ fn second_work_beyond_host_capacity_is_refused() {
         observed
             .observations
             .iter()
-            .filter(|input| input.reason == kiln_core::fair_admission::AdmissionReason::Eligible)
+            .filter(|input| input.reason == kiln_ci_core::fair_admission::AdmissionReason::Eligible)
             .count(),
         1
     );
@@ -294,7 +293,7 @@ fn second_work_beyond_host_capacity_is_refused() {
     ));
     // A misregistered two-slot observation invites it; the owner still refuses.
     let mut wide = profile.clone();
-    wide.owner.capacity = BTreeMap::from([(ok(kiln_core::types::Alias::new("worker_slots")), 2)]);
+    wide.owner.capacity = BTreeMap::from([(ok(kiln_types::Alias::new("worker_slots")), 2)]);
     ok(i.host_owner_observe(&wide, NOW + 3));
     let b = claim(&mut i, NOW + 3);
     assert_ne!(a.work_identity, b.work_identity);
@@ -313,7 +312,7 @@ fn second_work_beyond_host_capacity_is_refused() {
         .ok_or(()));
     assert_eq!(
         waiting.reason,
-        kiln_core::fair_admission::AdmissionReason::Waiting
+        kiln_ci_core::fair_admission::AdmissionReason::Waiting
     );
 }
 
@@ -390,7 +389,7 @@ fn restart_replay_neither_duplicates_nor_resets_and_release_needs_observation() 
     assert_eq!(after.quotas, held.quotas);
     // A registration with a larger budget cannot reset the retained root.
     let mut reset = profile.clone();
-    reset.quota = BTreeMap::from([(ok(kiln_core::types::Alias::new("worker_slots")), 9)]);
+    reset.quota = BTreeMap::from([(ok(kiln_types::Alias::new("worker_slots")), 9)]);
     refused(i.host_owner_admit(&reset, NOW + 13), "cannot reset quota");
 
     // Neither restart nor elapsed time releases the slot.
@@ -417,7 +416,7 @@ fn restart_replay_neither_duplicates_nor_resets_and_release_needs_observation() 
     // Cancelled before any dispatch intent: the slot returns without consumption.
     assert_eq!(
         root.available,
-        BTreeMap::from([(ok(kiln_core::types::Alias::new("worker_slots")), 4)])
+        BTreeMap::from([(ok(kiln_types::Alias::new("worker_slots")), 4)])
     );
     assert!(root.consumed.is_empty());
     drop(i);
@@ -431,8 +430,8 @@ fn restart_replay_neither_duplicates_nor_resets_and_release_needs_observation() 
     );
 }
 
-fn slots(n: u64) -> BTreeMap<kiln_core::types::Alias, u64> {
-    BTreeMap::from([(ok(kiln_core::types::Alias::new("worker_slots")), n)])
+fn slots(n: u64) -> BTreeMap<kiln_types::Alias, u64> {
+    BTreeMap::from([(ok(kiln_types::Alias::new("worker_slots")), n)])
 }
 
 /// Admit, observe, claim and reserve one sandbox issue.
@@ -442,7 +441,7 @@ fn reserved_attempt(
     issue: &ImplementationWork,
 ) -> (
     ImplementationAttempt,
-    kiln_core::fair_admission::OwnerReservation,
+    kiln_ci_core::fair_admission::OwnerReservation,
 ) {
     intake(i, &[issue]);
     ok(i.host_owner_admit(profile, NOW));
@@ -499,7 +498,7 @@ fn dispatch(
 
 fn reservation_state(
     i: &mut Implementer,
-    reservation: &kiln_core::fair_admission::OwnerReservation,
+    reservation: &kiln_ci_core::fair_admission::OwnerReservation,
 ) -> ReservationState {
     ok(ok(i.admission_snapshot())
         .reservations
@@ -594,13 +593,13 @@ fn interrupted_reserve_is_resolved_from_its_own_record() {
     ok(i.host_owner_admit(&profile, NOW));
     ok(i.host_owner_observe(&profile, NOW));
     let attempt = claim(&mut i, NOW + 1);
-    let claim_ref = kiln_core::fair_admission::ClaimRef {
+    let claim_ref = kiln_ci_core::fair_admission::ClaimRef {
         attempt: attempt.identity.clone(),
         fence: attempt.fence,
     };
     // Crash after the tentative request committed, before the owner replied.
     let snapshot = ok(i.admission_snapshot());
-    let kiln_core::fair_admission::HostReservationPlan::Request(pending) = ok(profile
+    let kiln_impl_core::host_owner::HostReservationPlan::Request(pending) = ok(profile
         .plan_reservation(
             &snapshot,
             &issue,
@@ -661,7 +660,7 @@ fn plan_for(
             credentials: false,
             projection: None,
         },
-        provider_profile: ok(kiln_core::types::ProviderProfileId::new(
+        provider_profile: ok(kiln_types::ProviderProfileId::new(
             "onix-local-pilot-omp",
         )),
         permitted_paths: vec!["src".to_string()],
@@ -780,7 +779,7 @@ fn observed_failed_run_without_a_candidate_is_released_and_consumed() {
 fn eligible(observed: &kiln_implementer::host_owner::HostOwnerObserved, work: &ContentId) -> bool {
     observed.observations.iter().any(|input| {
         &input.work_version == work
-            && input.reason == kiln_core::fair_admission::AdmissionReason::Eligible
+            && input.reason == kiln_ci_core::fair_admission::AdmissionReason::Eligible
     })
 }
 
@@ -896,8 +895,8 @@ fn plan_id() -> ContentId {
     ok(ContentId::from_blake3_hex("7".repeat(64)))
 }
 
-fn provider() -> kiln_core::types::ProviderProfileId {
-    ok(kiln_core::types::ProviderProfileId::new(
+fn provider() -> kiln_types::ProviderProfileId {
+    ok(kiln_types::ProviderProfileId::new(
         "onix-local-pilot-omp",
     ))
 }
@@ -1016,7 +1015,7 @@ struct Interrupted {
     path: std::path::PathBuf,
     profile: HostOwnerProfile,
     attempt: ImplementationAttempt,
-    pending: kiln_core::fair_admission::OwnerReservation,
+    pending: kiln_ci_core::fair_admission::OwnerReservation,
 }
 
 impl Interrupted {
@@ -1030,12 +1029,12 @@ impl Interrupted {
         ok(i.host_owner_admit(&profile, NOW));
         ok(i.host_owner_observe(&profile, NOW));
         let attempt = claim(&mut i, NOW + 1);
-        let claim_ref = kiln_core::fair_admission::ClaimRef {
+        let claim_ref = kiln_ci_core::fair_admission::ClaimRef {
             attempt: attempt.identity.clone(),
             fence: attempt.fence,
         };
         let snapshot = ok(i.admission_snapshot());
-        let kiln_core::fair_admission::HostReservationPlan::Request(pending) = ok(profile
+        let kiln_impl_core::host_owner::HostReservationPlan::Request(pending) = ok(profile
             .plan_reservation(
                 &snapshot,
                 &issue,
@@ -1125,7 +1124,7 @@ fn a_tentative_owner_request_commits_after_a_fresh_dispatch_decision() {
                 .iter()
                 .any(|decision| decision.allowed
                     && decision.operation
-                        == kiln_core::implementation::authority::ProtectedOperation::Dispatch),
+                        == kiln_impl_core::authority::ProtectedOperation::Dispatch),
             "retained={retained}: the resumed request presented a fresh invocation"
         );
     }
@@ -1134,8 +1133,8 @@ fn a_tentative_owner_request_commits_after_a_fresh_dispatch_decision() {
 #[test]
 // r[verify kiln.implementation.authority.selection.scenario.scoped]
 fn host_owner_release_settles_under_the_verified_profile_without_the_coordinator_seed() {
-    use kiln_core::implementation::authority::{ENTRY_POINTS, IMPLEMENTER_CLI, entry_point_roles};
-    use kiln_core::implementation::grant::GrantRole;
+    use kiln_impl_core::authority::{ENTRY_POINTS, IMPLEMENTER_CLI, entry_point_roles};
+    use kiln_impl_core::grant::GrantRole;
     use kiln_implementer::authority_config::ImplementationAuthorityConfig;
 
     // The cleanup-only commands check no authority, so they load no seed.

@@ -8,12 +8,12 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 use hmac::{Hmac, Mac};
-use kiln_core::forge_projection::{
+use kiln_ci_core::forge_projection::{
     AdmittedCandidate, BindingRefusal, CommitState, ContextKind, DeliveryChannel, EnqueueOutcome,
     ForgeKind, Lane, LaneAdvance, OutboxLimits, ProjectedRevisionKind, RepositoryKey, RetryPolicy,
     RevisionSha, StatusContext, StatusOutbox, StatusUpdate,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_provider_api::{InfrastructureFailure, PortFailure, PortResult};
 use sha2::Sha256;
 
@@ -114,7 +114,7 @@ fn outbox() -> StatusOutbox {
 }
 
 fn status_update(
-    binding: &kiln_core::forge_projection::CandidateBinding,
+    binding: &kiln_ci_core::forge_projection::CandidateBinding,
     context: &str,
     sequence: u64,
     state: CommitState,
@@ -337,14 +337,14 @@ fn server_errors_retry_with_bounded_backoff_then_abandon() {
     // Domain refusals are permanent; unknown write outcomes retry.
     assert_eq!(
         classify_failure(&crate::domain("x", "y", "z")),
-        kiln_core::forge_projection::DeliveryResult::Refused
+        kiln_ci_core::forge_projection::DeliveryResult::Refused
     );
     assert_eq!(
         classify_failure(&PortFailure::Unknown(InfrastructureFailure {
             code: "github_status_response_unknown".into(),
             message: "ambiguous".into(),
         })),
-        kiln_core::forge_projection::DeliveryResult::Transient
+        kiln_ci_core::forge_projection::DeliveryResult::Transient
     );
     // A foreign repository binding is refused before any HTTP effect.
     let mut foreign = GithubOutboxSink::new(ScriptedPort::default(), "octocat", "other")

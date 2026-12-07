@@ -25,6 +25,6 @@ pub(crate) fn resolve_sha_target_source(
     project: &crate::profile::ProjectProfile,
     target_rule: &crate::runbooks::RunbookTarget,
     raw_ref: &str,
-) -> Result<kiln_core::source::SourceResolution, (u16, &'static str)> {
+) -> Result<kiln_ci_core::source::SourceResolution, (u16, &'static str)> {
     ops::binding::resolve_sha_target_source(project, target_rule, raw_ref)
 }

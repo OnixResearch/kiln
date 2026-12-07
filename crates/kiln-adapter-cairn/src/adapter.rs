@@ -3,11 +3,11 @@ use std::ffi::OsString;
 use std::sync::atomic::AtomicBool;
 
 use bounded_exec::ExecutionLimits;
-use kiln_core::gating::{
+use kiln_ci_core::gating::{
     GateEffectPlan, GateEvaluationObservation, GateEvaluationOutcome, LifecycleGateStage,
     admit_gate_evaluation,
 };
-use kiln_core::types::{Diagnostic, EffectId};
+use kiln_types::{Diagnostic, EffectId};
 use kiln_provider_api::{GatePort, PortFailure, PortResult};
 
 use crate::machine::interpret_output;
@@ -159,7 +159,7 @@ impl<R: CairnRuntime> CairnAdapter<R> {
 }
 
 impl<R: CairnRuntime> GatePort for CairnAdapter<R> {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.profile.provider
     }
 

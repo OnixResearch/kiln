@@ -13,81 +13,81 @@ fn unused_port_error() -> kiln_provider_api::PortFailure {
     })
 }
 
-pub(crate) struct DummyWorkflowPort(pub(crate) kiln_core::provider::CapabilityProfile);
+pub(crate) struct DummyWorkflowPort(pub(crate) kiln_ci_core::provider::CapabilityProfile);
 
 impl kiln_provider_api::WorkflowPort for DummyWorkflowPort {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.0
     }
 
     fn dispatch(
         &mut self,
-        _: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        _: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         Err(unused_port_error())
     }
 
     fn recover_dispatch(
         &mut self,
-        _: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        _: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         Err(unused_port_error())
     }
 
     fn observe(
         &mut self,
-        _: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        _: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         Err(unused_port_error())
     }
 
     fn control(
         &mut self,
-        _: &kiln_core::workflow::WorkflowControlRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        _: &kiln_ci_core::workflow::WorkflowControlRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         Err(unused_port_error())
     }
 
     fn reconcile(
         &mut self,
-        _: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        _: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         Err(unused_port_error())
     }
 
     fn read_log(
         &mut self,
-        _: &kiln_core::workflow::WorkflowLogReadRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowLogChunk> {
+        _: &kiln_ci_core::workflow::WorkflowLogReadRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowLogChunk> {
         Err(unused_port_error())
     }
 }
 
-pub(super) fn repeat_hash(ch: &str) -> Result<kiln_core::types::ContentId, String> {
-    kiln_core::types::ContentId::from_blake3_hex(ch.repeat(64)).map_err(|_| "invalid hash".into())
+pub(super) fn repeat_hash(ch: &str) -> Result<kiln_types::ContentId, String> {
+    kiln_types::ContentId::from_blake3_hex(ch.repeat(64)).map_err(|_| "invalid hash".into())
 }
 
 pub(super) fn sample_contract(
     id: &str,
     repository: &str,
-    hash: &kiln_core::types::ContentId,
-) -> kiln_core::implementation::campaign::CampaignContract {
-    kiln_core::implementation::campaign::CampaignContract {
-        schema: kiln_core::implementation::campaign::CAMPAIGN_SCHEMA.to_owned(),
+    hash: &kiln_types::ContentId,
+) -> kiln_impl_core::campaign::CampaignContract {
+    kiln_impl_core::campaign::CampaignContract {
+        schema: kiln_impl_core::campaign::CAMPAIGN_SCHEMA.to_owned(),
         campaign_id: id.to_owned(),
         revision: 1,
         repository: repository.to_owned(),
-        members: vec![kiln_core::implementation::campaign::MemberBinding {
-            selector: kiln_core::implementation::campaign::MemberSelector::WholeChange {
+        members: vec![kiln_impl_core::campaign::MemberBinding {
+            selector: kiln_impl_core::campaign::MemberSelector::WholeChange {
                 change: "chg-1".to_owned(),
             },
             prerequisite_inclusion: false,
-            profile: kiln_core::implementation::campaign::WorkflowProfile::SpecDriven,
+            profile: kiln_impl_core::campaign::WorkflowProfile::SpecDriven,
             profile_version: hash.clone(),
             policy: hash.clone(),
             repository_instructions: hash.clone(),
             integration_policy: hash.clone(),
-            goal: kiln_core::implementation::campaign::CompletionGoal::VerifiedCandidate,
+            goal: kiln_impl_core::campaign::CompletionGoal::VerifiedCandidate,
             required_checks: Vec::new(),
             required_reviews: Vec::new(),
             context: Vec::new(),
@@ -105,9 +105,9 @@ pub(super) fn sample_work(
     title: &str,
     cairn_native_id: &str,
     version_ch: &str,
-) -> Result<kiln_core::implementation::ImplementationWork, Box<dyn std::error::Error>> {
-    Ok(kiln_core::implementation::ImplementationWork {
-        schema: kiln_core::implementation::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
+) -> Result<kiln_impl_core::ImplementationWork, Box<dyn std::error::Error>> {
+    Ok(kiln_impl_core::ImplementationWork {
+        schema: kiln_impl_core::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
         revision: 1,
         actor: "local:operator".to_owned(),
         repository: repository.to_owned(),
@@ -115,14 +115,14 @@ pub(super) fn sample_work(
         base: None,
         title: title.to_owned(),
         requested_outcome: "deliver".to_owned(),
-        acceptance: vec![kiln_core::implementation::AcceptanceObligation {
+        acceptance: vec![kiln_impl_core::AcceptanceObligation {
             id: "a1".into(),
             statement: "test".into(),
         }],
         dependencies: Vec::new(),
-        aliases: vec![kiln_core::implementation::SourceRef {
-            kind: kiln_core::implementation::WorkSourceKind::CairnTask,
-            source: kiln_core::types::ExternalRef::new("cairn", "task", cairn_native_id)
+        aliases: vec![kiln_impl_core::SourceRef {
+            kind: kiln_impl_core::WorkSourceKind::CairnTask,
+            source: kiln_types::ExternalRef::new("cairn", "task", cairn_native_id)
                 .map_err(|err| std::io::Error::other(err.message))?,
             native_id: cairn_native_id.into(),
             version: repeat_hash(version_ch)?,
@@ -130,11 +130,11 @@ pub(super) fn sample_work(
         permitted_paths: vec!["crates".into()],
         permitted_effects: std::collections::BTreeSet::new(),
         verification_profile: repeat_hash("9")?,
-        budget: kiln_core::implementation::WorkBudget {
+        budget: kiln_impl_core::WorkBudget {
             attempts: 2,
             minutes_per_attempt: 60,
         },
-        terminal_policy: kiln_core::implementation::TerminalPolicy::VerifiedPullRequest,
+        terminal_policy: kiln_impl_core::TerminalPolicy::VerifiedPullRequest,
         priority: 1,
     })
 }

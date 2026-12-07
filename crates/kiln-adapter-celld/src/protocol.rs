@@ -1,6 +1,6 @@
 use kiln_codec::identity_from_bytes;
-use kiln_core::domain::Event;
-use kiln_core::types::{ContentId, CoreResult, Diagnostic, ExternalRef};
+use kiln_ci_core::domain::Event;
+use kiln_types::{ContentId, CoreResult, Diagnostic, ExternalRef};
 use kiln_provider_api::{EventAppendRequest, InfrastructureFailure, PortFailure};
 
 use crate::profile::CelldProfile;

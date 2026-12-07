@@ -7,8 +7,8 @@ mod common;
 
 use common::*;
 use kiln_adapter_basalt::test_support::{self, Fixture};
-use kiln_core::implementation::authority::{AuthorityProvenance, ProtectedOperation};
-use kiln_core::implementation::grant::GrantRole;
+use kiln_impl_core::authority::{AuthorityProvenance, ProtectedOperation};
+use kiln_impl_core::grant::GrantRole;
 use kiln_implementer::Implementer;
 use kiln_implementer::admission::AdmissionCommand as Cmd;
 use kiln_implementer::authority_config::ImplementationAuthorityConfig;
@@ -16,7 +16,7 @@ use kiln_implementer::authority_state::{SqliteReplayLedger, authority_state_path
 
 const LEASE_MS: u64 = 400_000;
 
-fn decisions(i: &Implementer) -> Vec<kiln_core::implementation::authority::AuthorityDecision> {
+fn decisions(i: &Implementer) -> Vec<kiln_impl_core::authority::AuthorityDecision> {
     i.persisted_authority_decisions(0..u64::MAX)
         .unwrap_or_else(|error| unreachable!("{error}"))
         .into_iter()

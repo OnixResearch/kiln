@@ -1,4 +1,4 @@
-use kiln_core::types::Diagnostic;
+use kiln_types::Diagnostic;
 use kiln_provider_api::{InfrastructureFailure, PortFailure};
 
 pub(super) fn git_failure(_error: git2::Error) -> PortFailure {

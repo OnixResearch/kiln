@@ -7,7 +7,7 @@ const SCHEDULE_IDENTITY_DOMAIN: &str = "kiln.web-automation.schedule.v1";
 fn branch_matches(patterns: &[String], branch: &str) -> bool {
     patterns
         .iter()
-        .any(|pattern| kiln_core::paths::matches(pattern, branch))
+        .any(|pattern| kiln_ci_core::paths::matches(pattern, branch))
 }
 
 // r[impl kiln.triggers.filter]
@@ -17,25 +17,25 @@ pub(crate) fn admit_trigger(p: &super::TriggerProfile) -> Result<(), String> {
     let invalid = |message: &str| format!("automation trigger {} filter invalid: {message}", p.id);
     let branch = p
         .reference
-        .strip_prefix(kiln_core::trigger_filter::BRANCH_PREFIX);
+        .strip_prefix(kiln_ci_core::trigger_filter::BRANCH_PREFIX);
     let tag = p
         .reference
-        .strip_prefix(kiln_core::trigger_filter::TAG_PREFIX);
+        .strip_prefix(kiln_ci_core::trigger_filter::TAG_PREFIX);
     if p.pull_request {
-        kiln_core::trigger_filter::admit_filter(
-            kiln_core::trigger_filter::EventKind::PullRequest,
+        kiln_ci_core::trigger_filter::admit_filter(
+            kiln_ci_core::trigger_filter::EventKind::PullRequest,
             &p.filter,
         )
         .map_err(|e| invalid(&e.to_string()))?;
     } else if p.push {
-        kiln_core::trigger_filter::admit_filter(
-            kiln_core::trigger_filter::EventKind::Push,
+        kiln_ci_core::trigger_filter::admit_filter(
+            kiln_ci_core::trigger_filter::EventKind::Push,
             &p.filter,
         )
         .map_err(|e| invalid(&e.to_string()))?;
     } else {
-        kiln_core::trigger_filter::admit_filter(
-            kiln_core::trigger_filter::EventKind::PullRequest,
+        kiln_ci_core::trigger_filter::admit_filter(
+            kiln_ci_core::trigger_filter::EventKind::PullRequest,
             &p.filter,
         )
         .map_err(|e| invalid(&e.to_string()))?;
@@ -69,7 +69,7 @@ pub(crate) fn admit_trigger(p: &super::TriggerProfile) -> Result<(), String> {
 fn tag_matches(patterns: &[String], tag: &str) -> bool {
     patterns
         .iter()
-        .any(|pattern| kiln_core::paths::matches(pattern, tag))
+        .any(|pattern| kiln_ci_core::paths::matches(pattern, tag))
 }
 
 /// Whether a registration admits a pull request into `base`: its exact
@@ -99,7 +99,7 @@ pub(crate) fn selects(
         } => {
             state.pull_request
                 && p.reference
-                    .strip_prefix(kiln_core::trigger_filter::BRANCH_PREFIX)
+                    .strip_prefix(kiln_ci_core::trigger_filter::BRANCH_PREFIX)
                     == Some(head_reference.as_str())
                 && base_admitted(p, base_reference)
         }
@@ -130,23 +130,23 @@ pub(crate) fn needs_changed_files(group: &[super::TriggerProfile]) -> bool {
 pub(crate) fn decide(
     p: &super::TriggerProfile,
     selector: &kiln_adapter_github::events::EventSelector,
-    action: Option<kiln_core::trigger_filter::PullRequestType>,
-    changed: &kiln_core::monorepo::ChangedFiles,
-) -> Result<Option<kiln_core::trigger_filter::FilterDecision>, String> {
+    action: Option<kiln_ci_core::trigger_filter::PullRequestType>,
+    changed: &kiln_ci_core::monorepo::ChangedFiles,
+) -> Result<Option<kiln_ci_core::trigger_filter::FilterDecision>, String> {
     let event = match selector {
         kiln_adapter_github::events::EventSelector::Push { reference } => {
-            kiln_core::trigger_filter::TriggerEvent::Push { reference }
+            kiln_ci_core::trigger_filter::TriggerEvent::Push { reference }
         }
         kiln_adapter_github::events::EventSelector::PullRequest { base_reference, .. } => {
-            kiln_core::trigger_filter::TriggerEvent::PullRequest {
+            kiln_ci_core::trigger_filter::TriggerEvent::PullRequest {
                 action: action.ok_or("pull request action missing")?,
                 base_branch: base_reference,
             }
         }
     };
-    let decision = kiln_core::trigger_filter::evaluate(event.kind(), &p.filter, &event, changed);
+    let decision = kiln_ci_core::trigger_filter::evaluate(event.kind(), &p.filter, &event, changed);
     Ok(match decision {
-        kiln_core::trigger_filter::FilterDecision::Run { .. } if p.filter.is_empty() => None,
+        kiln_ci_core::trigger_filter::FilterDecision::Run { .. } if p.filter.is_empty() => None,
         decision => Some(decision),
     })
 }

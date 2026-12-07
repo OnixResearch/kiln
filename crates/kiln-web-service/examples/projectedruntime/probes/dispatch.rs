@@ -11,7 +11,7 @@ pub(in super::super) struct RunContext<'a> {
     pub(in super::super) observations_file: &'a std::path::Path,
     pub(in super::super) route_file: &'a std::path::Path,
     pub(in super::super) routed:
-        &'a kiln_core::projection::materialization::ProjectedWorkspaceRoute,
+        &'a kiln_review_core::projection::materialization::ProjectedWorkspaceRoute,
     pub(in super::super) overlay: &'a std::path::Path,
     pub(in super::super) checkout: &'a std::path::Path,
     pub(in super::super) read_only: &'a str,

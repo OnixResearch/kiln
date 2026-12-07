@@ -7,11 +7,11 @@
     )
 )]
 
-use kiln_core::cob::{
+use kiln_review_core::cob::{
     CobCapability, CobEffectPlan, CobObservation, CobProfile, INITIAL_CAIRN_TYPES,
     admit_cob_freshness, admit_resolution, plan_effect, select_profile,
 };
-use kiln_core::types::{CoreResult, Diagnostic, ExternalRef};
+use kiln_types::{CoreResult, Diagnostic, ExternalRef};
 use kiln_provider_api::{CollaborationMutationOutcome, CollaborationMutationPort, PortResult};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -111,8 +111,8 @@ pub fn cairn_profile_types() -> &'static [&'static str] {
 mod tests {
     use std::collections::BTreeSet;
 
-    use kiln_core::cob::missing_initial_profiles;
-    use kiln_core::types::{
+    use kiln_review_core::cob::missing_initial_profiles;
+    use kiln_types::{
         CobObjectId, CobProfileId, CobSemanticStateId, ContentId, EffectId, PolicyId,
         ProviderProfileId,
     };

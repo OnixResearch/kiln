@@ -12,7 +12,8 @@ nix-live = []
 [dependencies]
 blake3.workspace = true
 bounded-exec.workspace = true
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-types.workspace = true
 kiln-nix-store.workspace = true
 kiln-provider-api.workspace = true
 nix = { version = "=0.30.1", features = ["user"] }

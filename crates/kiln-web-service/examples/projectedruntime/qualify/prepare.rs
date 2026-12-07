@@ -23,22 +23,22 @@ pub(super) fn setup_case(
     let source = super::super::repo::facts(corpus, admitted.identity(), revision, tree, &objects)?;
     let manifests = super::super::repo::manifests(corpus);
     let mut raw_def = case.definition.clone();
-    raw_def.profile = kiln_core::projection::ProjectionProfile::Writable;
+    raw_def.profile = kiln_review_core::projection::ProjectionProfile::Writable;
     raw_def.creation_destinations = writable
         .iter()
         .filter(|path| path.starts_with("projects/"))
         .cloned()
         .collect();
-    let definition = kiln_core::projection::admit_definition(&raw_def)
+    let definition = kiln_review_core::projection::admit_definition(&raw_def)
         .map_err(super::super::repo::diagnostics)?;
     let resolve_for = |operation| {
-        kiln_core::projection::resolve(&definition, &admitted, &source)
+        kiln_review_core::projection::resolve(&definition, &admitted, &source)
             .map_err(super::super::repo::diagnostics)?
             .require_complete(operation)
             .map_err(|incomplete| super::super::repo::diagnostics(incomplete.diagnostics))
     };
-    let build = resolve_for(kiln_core::projection::ProjectionOperation::Build)?;
-    let write = resolve_for(kiln_core::projection::ProjectionOperation::Write)?;
+    let build = resolve_for(kiln_review_core::projection::ProjectionOperation::Build)?;
+    let write = resolve_for(kiln_review_core::projection::ProjectionOperation::Write)?;
     let (graph, build_plan) = plan_build_for_case(case, &build, &source, &manifests)?;
     let work = super::super::repo::work(revision, &case.id, writable)?;
     let (database, enrollment_file, attempt) =
@@ -64,32 +64,32 @@ pub(super) fn setup_case(
 
 fn plan_build_for_case(
     case: &super::super::types::Case,
-    build: &kiln_core::projection::CompleteProjection,
-    source: &kiln_core::projection::ProjectionFacts,
+    build: &kiln_review_core::projection::CompleteProjection,
+    source: &kiln_review_core::projection::ProjectionFacts,
     manifests: &kiln_build_graph::ManifestTree,
 ) -> super::super::types::Result<(
-    kiln_core::monorepo::GraphFacts,
-    kiln_core::projection::build_inputs::BuildInputPlan,
+    kiln_ci_core::monorepo::GraphFacts,
+    kiln_review_core::projection::build_inputs::BuildInputPlan,
 )> {
     let graph = match case.request.profile {
-        kiln_core::projection::build_inputs::BuildProfile::CargoCompatibilityV1 => {
+        kiln_review_core::projection::build_inputs::BuildProfile::CargoCompatibilityV1 => {
             kiln_build_graph::cargo_graph(manifests)
         }
-        kiln_core::projection::build_inputs::BuildProfile::NixCompatibilityV1 => {
+        kiln_review_core::projection::build_inputs::BuildProfile::NixCompatibilityV1 => {
             kiln_build_graph::nix_graph(manifests)
         }
     };
     let build_plan = match case.request.profile {
-        kiln_core::projection::build_inputs::BuildProfile::CargoCompatibilityV1 => {
-            kiln_core::projection::build_inputs::plan_cargo(
+        kiln_review_core::projection::build_inputs::BuildProfile::CargoCompatibilityV1 => {
+            kiln_review_core::projection::build_inputs::plan_cargo(
                 build,
                 source,
                 &kiln_build_graph::cargo_layout(manifests),
                 &case.request,
             )
         }
-        kiln_core::projection::build_inputs::BuildProfile::NixCompatibilityV1 => {
-            kiln_core::projection::build_inputs::plan_nix(build, source, &graph, &case.request)
+        kiln_review_core::projection::build_inputs::BuildProfile::NixCompatibilityV1 => {
+            kiln_review_core::projection::build_inputs::plan_nix(build, source, &graph, &case.request)
         }
     }
     .map_err(super::super::repo::diagnostics)?;
@@ -98,21 +98,21 @@ fn plan_build_for_case(
 
 fn admit_corpus_repo(
     checkout: &std::path::Path,
-) -> super::super::types::Result<kiln_core::projection::AdmittedRepository> {
-    kiln_core::projection::admit_repositories(
-        &[kiln_core::projection::RepositoryEnrollment {
+) -> super::super::types::Result<kiln_review_core::projection::AdmittedRepository> {
+    kiln_review_core::projection::admit_repositories(
+        &[kiln_review_core::projection::RepositoryEnrollment {
             repository_id: "projected-runtime-corpus".into(),
-            binding: kiln_core::projection::ProviderBinding {
-                source_provider: kiln_core::types::ProviderProfileId::new("git-source-v1")
+            binding: kiln_review_core::projection::ProviderBinding {
+                source_provider: kiln_types::ProviderProfileId::new("git-source-v1")
                     .map_err(|e| e.message)?,
-                native_repository: kiln_core::types::ExternalRef::new(
+                native_repository: kiln_types::ExternalRef::new(
                     "git",
                     "repository",
                     "projected-runtime-corpus",
                 )
                 .map_err(|e| e.message)?,
             },
-            locators: vec![kiln_core::projection::RepositoryLocator::LocalPath {
+            locators: vec![kiln_review_core::projection::RepositoryLocator::LocalPath {
                 path: checkout.to_string_lossy().into_owned(),
             }],
         }],

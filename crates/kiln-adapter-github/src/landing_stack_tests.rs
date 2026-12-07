@@ -1,7 +1,7 @@
 //! Read-only recovery of a landed stack, and layer gate states.
 use super::tests::{commit_body, serve, token};
 use super::*;
-use kiln_core::implementation::{
+use kiln_impl_core::{
     LayerGate, STACK_PUBLICATION_SCHEMA, STACK_SCHEMA, StackLayerPlan, layer_branch, stack_gate,
     stack_identity,
 };

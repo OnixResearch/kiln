@@ -218,17 +218,17 @@ fn verify_fanout(
 ) -> Result<(), String> {
     if fanout.default_max_concurrency == 0
         || fanout.default_max_concurrency > fanout.max_concurrency_limit
-        || fanout.max_concurrency_limit > kiln_core::implementation::MAX_FANOUT_CONCURRENCY
+        || fanout.max_concurrency_limit > kiln_impl_core::MAX_FANOUT_CONCURRENCY
     {
         return Err("runbook fanout concurrency bounds invalid".into());
     }
     if fanout.default_budget_cap == 0
         || fanout.default_budget_cap > fanout.max_budget_cap
-        || fanout.max_budget_cap > kiln_core::implementation::MAX_FANOUT_BUDGET_UNITS
+        || fanout.max_budget_cap > kiln_impl_core::MAX_FANOUT_BUDGET_UNITS
     {
         return Err("runbook fanout budget bounds invalid".into());
     }
-    if fanout.max_targets == 0 || fanout.max_targets > kiln_core::implementation::MAX_FANOUT_TARGETS
+    if fanout.max_targets == 0 || fanout.max_targets > kiln_impl_core::MAX_FANOUT_TARGETS
     {
         return Err("runbook fanout max_targets bound invalid".into());
     }

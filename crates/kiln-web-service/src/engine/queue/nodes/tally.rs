@@ -65,7 +65,7 @@ fn collect_project_facts<'a>(
                 facts.project.active_run_ids.push(&run.id);
             }
             facts.is_ambiguous |= run.phase == "unknown"
-                || outcome == kiln_core::domain::Outcome::Unknown
+                || outcome == kiln_ci_core::domain::Outcome::Unknown
                 || run.observation.is_none();
         }
     }

@@ -2,7 +2,7 @@
 //! reconciliation shell for impure workflow effects.
 //!
 //! This shell accepts ONLY a sealed [`AuthorizedEffect`] witness minted by
-//! `kiln_core::nix_ci::authorize_effect` — never a boolean `trusted` flag.
+//! `kiln_ci_core::nix_ci::authorize_effect` — never a boolean `trusted` flag.
 //! Every mutation is durably reserved in SQLite (`TransactionBehavior::Immediate`)
 //! before touching the target transport; recovered reservations enter
 //! `ReconcileOnly` and converge via authoritative target read-back rather than
@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use kiln_core::nix_ci::AuthorizedEffect;
-use kiln_core::types::ContentId;
+use kiln_ci_core::nix_ci::AuthorizedEffect;
+use kiln_types::ContentId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -798,12 +798,12 @@ impl WorkflowEffectTargetPort for MockNonProdEffectTarget {
 mod tests {
     use std::num::NonZeroU32;
 
-    use kiln_core::fleet::claims::{
+    use kiln_fleet_core::claims::{
         DEFAULT_CLAIM_LEASE_MS, FleetAgent, FleetClaimRegistry, ResourceLeaseRequest,
         ResourceLockError, ResourceLockMode, ResourceLockRequest, acquire_resource_leases,
         lease_proofs_for,
     };
-    use kiln_core::nix_ci::{
+    use kiln_ci_core::nix_ci::{
         CandidateDependencyEvidence, DependencyOutcome, EffectApprovalEvidence,
         EffectAuthorizationRequest, EffectDenial, EffectLockMode, EffectSurfaceMetadata,
         RequiredResourceLease, ReviewedPolicyEvidence, ScopedWorkloadIdentity, SourceTrustFact,
@@ -833,7 +833,7 @@ mod tests {
     fn build_auth_request(
         candidate_ch: char,
         effect_name: &str,
-        lease_proofs: Vec<kiln_core::nix_ci::FencedResourceLeaseProof>,
+        lease_proofs: Vec<kiln_ci_core::nix_ci::FencedResourceLeaseProof>,
         required_leases: Vec<RequiredResourceLease>,
         source_trust: SourceTrustFact,
     ) -> EffectAuthorizationRequest {

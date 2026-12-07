@@ -52,8 +52,8 @@ pub(super) fn preflight(profile: &WorkspaceProfile, worker_gid: u32) -> Result<(
 
 pub(super) fn prepare(
     profile: &super::ImplementationCampaignDriveProfile,
-    work: &kiln_core::implementation::ImplementationWork,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    work: &kiln_impl_core::ImplementationWork,
+    attempt: &kiln_impl_core::ImplementationAttempt,
 ) -> Result<PathBuf, String> {
     if work.repository != profile.workspace.repository {
         return Err("workspace source mapping differs from the admitted repository".into());
@@ -66,7 +66,7 @@ pub(super) fn prepare(
     if fs::symlink_metadata(&destination).is_ok() {
         return Err("workspace exists without complete bound request metadata; retain it for reconciliation, never overwrite possible effects".into());
     }
-    let limits = kiln_core::source::GitSnapshotLimits {
+    let limits = kiln_ci_core::source::GitSnapshotLimits {
         max_entries: profile.workspace.max_entries,
         max_path_bytes: profile.workspace.max_path_bytes,
         max_file_bytes: profile.workspace.max_file_bytes,
@@ -146,7 +146,7 @@ pub(super) fn materialize_observation(
                 .into(),
         );
     }
-    let limits = kiln_core::source::GitSnapshotLimits {
+    let limits = kiln_ci_core::source::GitSnapshotLimits {
         max_entries: profile.max_entries,
         max_path_bytes: profile.max_path_bytes,
         max_file_bytes: profile.max_file_bytes,

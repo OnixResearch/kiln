@@ -226,7 +226,7 @@ pub fn run_standalone_dispatch_phase(
     {
         let mut map = backends.lock();
         let entry = map.get_mut("proj-a").ok_or("proj-a backend missing")?;
-        entry.outcome = Some(kiln_core::domain::Outcome::Success);
+        entry.outcome = Some(kiln_ci_core::domain::Outcome::Success);
         entry.sequence = entry.sequence.saturating_add(1);
     }
     engine.poll()?;

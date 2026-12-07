@@ -52,7 +52,7 @@ fn check_source_binding(
     if run.id != run_id
         || (run.phase != "terminal" && run.phase != "unknown")
         || source.phase != "terminal"
-        || source.outcome() != kiln_core::domain::Outcome::Success
+        || source.outcome() != kiln_ci_core::domain::Outcome::Success
         || !source.selected_nodes.is_empty()
         || source.dirty_snapshot.is_some()
         || source.untrusted.is_some()
@@ -102,7 +102,7 @@ fn check_plan_binding(
         || run.plan.nodes.len() != 1
         || workflow_node.id != derived.node_id
         || workflow_node.kind.as_str() != "build"
-        || workflow_node.effect_class != kiln_core::workflow::WorkflowEffectClass::Build
+        || workflow_node.effect_class != kiln_ci_core::workflow::WorkflowEffectClass::Build
         || workflow_node.adapter_kind.as_str() != "nix"
         || workflow_node.operation_identity != derived.operation_identity
         || !run.plan.edges.is_empty()
@@ -118,26 +118,26 @@ fn check_plan_binding(
 fn check_observation_binding(
     run: &crate::engine::model::RunRecord,
     evidence: &crate::engine::PreviewBuildEvidence,
-    profile_identity: &kiln_core::types::ContentId,
+    profile_identity: &kiln_types::ContentId,
 ) -> Result<(), String> {
     let Some(build) = evidence.observation.as_ref() else {
         if run.phase == "unknown"
-            && run.outcome() == kiln_core::domain::Outcome::Unknown
+            && run.outcome() == kiln_ci_core::domain::Outcome::Unknown
             && run.observation.is_none()
         {
             return Ok(());
         }
         return Err("canonical_nix_build_observation_missing".into());
     };
-    kiln_core::build::admit_build_evaluation(&evidence.plan, build)
+    kiln_ci_core::build::admit_build_evaluation(&evidence.plan, build)
         .map_err(|error| error.message)?;
     let expected_workflow =
         super::eval::build_workflow_observation(&run.plan, profile_identity, build)?;
     let expected_outcome = super::eval::build_domain_outcome(build.outcome);
     if run.observation.as_ref() != Some(&expected_workflow)
         || run.outcome() != expected_outcome
-        || (expected_outcome == kiln_core::domain::Outcome::Unknown && run.phase != "unknown")
-        || (expected_outcome != kiln_core::domain::Outcome::Unknown && run.phase != "terminal")
+        || (expected_outcome == kiln_ci_core::domain::Outcome::Unknown && run.phase != "unknown")
+        || (expected_outcome != kiln_ci_core::domain::Outcome::Unknown && run.phase != "terminal")
     {
         return Err("canonical_nix_build_workflow_observation_invalid".into());
     }

@@ -2,15 +2,15 @@
 //! canonical campaign transaction. A request ID makes a retry return the
 //! recorded outcome instead of transitioning twice.
 
-use kiln_core::implementation::campaign::{
+use kiln_impl_core::campaign::{
     CampaignContract, CampaignState, DecisionRequestState, MAX_ID_BYTES,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::{CampaignStore, TransitionFailure, decode, issue_in, start_in, text, transition_in};
-use kiln_core::implementation::continuation::WakeKind;
+use kiln_impl_core::continuation::WakeKind;
 
 pub const OPERATOR_COMMAND_SCHEMA: &str = "kiln.campaign-operator-command.v1";
 /// Retained command records. A full record refuses new commands rather than

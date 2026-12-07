@@ -1,7 +1,7 @@
 use std::fmt::{Display, Formatter};
 use std::io::{self, Write};
 
-use kiln_core::source::{PijulEntryKind, PijulSnapshotEntry, PijulSnapshotLimits};
+use kiln_ci_core::source::{PijulEntryKind, PijulSnapshotEntry, PijulSnapshotLimits};
 use libpijul::output::Archive;
 
 const UNIX_EXECUTABLE_MASK: u16 = 0o111;

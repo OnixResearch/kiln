@@ -3,11 +3,11 @@
 //! Lattice's `host_measured` budget-lineage draw and otherwise stay explicitly
 //! absent (`NotInstrumented`).
 use super::settlement::{ObservedDraw, extract_observed_draw};
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AbsenceReason, AttemptUsage, AuxiliaryCallObservation, ModelTurnObservation, TokenObservation,
     WorkerObservation, WorkerTerminalState,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use serde::Deserialize;
 use serde_json::Value;
 

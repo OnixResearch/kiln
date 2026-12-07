@@ -1,9 +1,9 @@
 use super::agents::InventoryObservation;
 use super::*;
-use kiln_core::implementation::campaign::{
+use kiln_impl_core::campaign::{
     CAMPAIGN_SCHEMA, CampaignContract, Freshness, MemberObservation, PendingEffect, WorkflowProfile,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     Enrollment, IMPLEMENTATION_WORK_SCHEMA, SupersessionRule, WorkBudget,
 };
 use kiln_implementer::native_publication::NATIVE_CAIRN_LIFECYCLE_SCHEMA;
@@ -1134,7 +1134,7 @@ fn open_decisions_count_unissued_and_outstanding_requests_only() {
     ] {
         state.decisions.insert(
             id(byte),
-            kiln_core::implementation::campaign::HumanDecisionRequest {
+            kiln_impl_core::campaign::HumanDecisionRequest {
                 identity: id(byte),
                 kind: DecisionKind::Preference,
                 member: member.into(),
@@ -1234,11 +1234,11 @@ fn pilot_inventory(workflows: &str) -> InventoryObservation {
             collection.documents = vec![workflows.to_owned()];
         }
         let snapshot = set.collect(&fixtures)?;
-        let profile: kiln_core::inventory::InventoryProfile = serde_json::from_slice(
+        let profile: kiln_ci_core::inventory::InventoryProfile = serde_json::from_slice(
             &std::fs::read(fixtures.join("profile.json")).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        kiln_core::inventory::project_inventory(&profile, &snapshot, None, 1_795_237_895_000)
+        kiln_ci_core::inventory::project_inventory(&profile, &snapshot, None, 1_795_237_895_000)
             .map_err(str::to_owned)
     };
     InventoryObservation::Admitted(Box::new(
@@ -1299,19 +1299,19 @@ fn restricted_cairn_observer_omits_hidden_changes_and_redacts_prerequisites() {
     use kiln_adapter_basalt::test_support::{
         COORDINATOR_SEED, EXPIRED_AT_S, EXPIRES_S, GENERATION, SourceFixture, VERIFY_AT_S,
     };
-    use kiln_core::implementation::authority::{AttemptCurrentness, AuthorityProfile};
-    use kiln_core::projection::authority::{
+    use kiln_impl_core::authority::{AttemptCurrentness, AuthorityProfile};
+    use kiln_review_core::projection::authority::{
         PathScope, SnapshotObservation, SourceAuthorityRequest, SourceCurrentness,
         SourceViewOperation,
     };
-    use kiln_core::projection::disclosure::HandleKey;
-    use kiln_core::projection::{
+    use kiln_review_core::projection::disclosure::HandleKey;
+    use kiln_review_core::projection::{
         ComponentVersion, Coverage, EntryKind, GeneratedInputs, Mount, ProjectionDefinition,
         ProjectionFacts, ProjectionProfile, ProviderBinding, RepositoryEnrollment,
         RepositoryLocator, Selection, SourceCapability, SourceEntry, TargetProfile,
         admit_definition, admit_repositories,
     };
-    use kiln_core::types::ProviderProfileId;
+    use kiln_types::ProviderProfileId;
 
     let enrollment = Enrollment {
         repositories: BTreeSet::from([REPOSITORY.to_string()]),
@@ -1372,7 +1372,7 @@ fn restricted_cairn_observer_omits_hidden_changes_and_redacts_prerequisites() {
     .pop()
     .unwrap_or_else(|| unreachable!("admitted repo"));
     let def = admit_definition(&ProjectionDefinition {
-        schema: kiln_core::projection::DEFINITION_SCHEMA.into(),
+        schema: kiln_review_core::projection::DEFINITION_SCHEMA.into(),
         id: "cairn-restricted".into(),
         profile: ProjectionProfile::Runnable,
         selection: Selection {
@@ -1575,14 +1575,14 @@ fn restricted_cairn_fixture(
     use kiln_adapter_basalt::test_support::{
         COORDINATOR_SEED, EXPIRES_S, GENERATION, SourceFixture,
     };
-    use kiln_core::implementation::authority::AttemptCurrentness;
-    use kiln_core::projection::authority::SnapshotObservation;
-    use kiln_core::projection::{
+    use kiln_impl_core::authority::AttemptCurrentness;
+    use kiln_review_core::projection::authority::SnapshotObservation;
+    use kiln_review_core::projection::{
         ComponentVersion, Coverage, EntryKind, GeneratedInputs, Mount, ProjectionDefinition,
         ProjectionProfile, ProviderBinding, RepositoryEnrollment, RepositoryLocator, Selection,
         SourceCapability, SourceEntry, TargetProfile, admit_definition, admit_repositories,
     };
-    use kiln_core::types::ProviderProfileId;
+    use kiln_types::ProviderProfileId;
 
     let admitted_repo = admit_repositories(
         &[RepositoryEnrollment {
@@ -1602,7 +1602,7 @@ fn restricted_cairn_fixture(
     .pop()
     .unwrap_or_else(|| unreachable!("admitted repo"));
     let def = admit_definition(&ProjectionDefinition {
-        schema: kiln_core::projection::DEFINITION_SCHEMA.into(),
+        schema: kiln_review_core::projection::DEFINITION_SCHEMA.into(),
         id: "cairn-restricted".into(),
         profile: ProjectionProfile::Runnable,
         selection: Selection {
@@ -1673,8 +1673,8 @@ fn restricted_cairn_fixture(
 #[test]
 fn restricted_cairn_observer_redacts_missing_dependency_first_blocker_and_block_reasons() {
     use kiln_adapter_basalt::test_support::VERIFY_AT_S;
-    use kiln_core::implementation::authority::AuthorityProfile;
-    use kiln_core::projection::authority::SourceAuthorityRequest;
+    use kiln_impl_core::authority::AuthorityProfile;
+    use kiln_review_core::projection::authority::SourceAuthorityRequest;
 
     let enrollment = Enrollment {
         repositories: BTreeSet::from([REPOSITORY.to_string()]),
@@ -1803,11 +1803,11 @@ fn restricted_cairn_observer_redacts_missing_dependency_first_blocker_and_block_
 #[test]
 fn restricted_cairn_observer_redacts_hidden_membership_dependencies_and_discover_only_text() {
     use kiln_adapter_basalt::test_support::VERIFY_AT_S;
-    use kiln_core::implementation::authority::AuthorityProfile;
-    use kiln_core::implementation::campaign::{
+    use kiln_impl_core::authority::AuthorityProfile;
+    use kiln_impl_core::campaign::{
         DecisionKind, DecisionRequestState, HumanDecisionRequest,
     };
-    use kiln_core::projection::authority::SourceAuthorityRequest;
+    use kiln_review_core::projection::authority::SourceAuthorityRequest;
 
     let enrollment = Enrollment {
         repositories: BTreeSet::from([REPOSITORY.to_string()]),
@@ -1951,8 +1951,8 @@ fn restricted_cairn_observer_redacts_hidden_membership_dependencies_and_discover
 #[test]
 fn restricted_cairn_observer_distinguishes_distinct_hidden_prerequisite_handles() {
     use kiln_adapter_basalt::test_support::VERIFY_AT_S;
-    use kiln_core::implementation::authority::AuthorityProfile;
-    use kiln_core::projection::authority::SourceAuthorityRequest;
+    use kiln_impl_core::authority::AuthorityProfile;
+    use kiln_review_core::projection::authority::SourceAuthorityRequest;
 
     let enrollment = Enrollment {
         repositories: BTreeSet::from([REPOSITORY.to_string()]),
@@ -2092,8 +2092,8 @@ fn restricted_cairn_observer_distinguishes_distinct_hidden_prerequisite_handles(
 #[test]
 fn restricted_index_filters_before_truncation_bound() {
     use kiln_adapter_basalt::test_support::VERIFY_AT_S;
-    use kiln_core::implementation::authority::AuthorityProfile;
-    use kiln_core::projection::authority::SourceAuthorityRequest;
+    use kiln_impl_core::authority::AuthorityProfile;
+    use kiln_review_core::projection::authority::SourceAuthorityRequest;
 
     let enrollment = Enrollment {
         repositories: BTreeSet::from([REPOSITORY.to_string()]),
@@ -2205,8 +2205,8 @@ fn restricted_index_filters_before_truncation_bound() {
 fn restricted_cairn_observer_scales_past_max_source_grants_under_basalt_broad_grant() {
     use kiln_adapter_basalt::test_support::{COORDINATOR_SEED, SourceFixture, VERIFY_AT_S, seed};
     use kiln_adapter_basalt::{SourceHolderKey, SourceSigner};
-    use kiln_core::implementation::authority::AuthorityProfile;
-    use kiln_core::projection::authority::SourceAuthorityRequest;
+    use kiln_impl_core::authority::AuthorityProfile;
+    use kiln_review_core::projection::authority::SourceAuthorityRequest;
 
     let enrollment = Enrollment {
         repositories: BTreeSet::from([REPOSITORY.to_string()]),
@@ -2385,8 +2385,8 @@ fn restricted_cairn_observer_broad_read_and_narrow_grants_under_local_and_basalt
         COORDINATOR_SEED, EXPIRES_S, SourceFixture, VERIFY_AT_S, seed,
     };
     use kiln_adapter_basalt::{SourceHolderKey, SourceSigner};
-    use kiln_core::implementation::authority::AuthorityProfile;
-    use kiln_core::projection::authority::{
+    use kiln_impl_core::authority::AuthorityProfile;
+    use kiln_review_core::projection::authority::{
         LocalSourceAuthority, LocalSourceGrant, SourceAuthorityRequest, SourceDenialReason,
     };
 
@@ -2608,7 +2608,7 @@ fn restricted_cairn_observer_broad_read_and_narrow_grants_under_local_and_basalt
         request_digest: [0x11; 32],
         attempt: None,
     };
-    let static_cred = kiln_core::implementation::authority::AuthorityCredential::new(
+    let static_cred = kiln_impl_core::authority::AuthorityCredential::new(
         "did:key:holder",
         fixture_root.token.clone(),
         [1_u8; 32],
@@ -2627,8 +2627,8 @@ fn restricted_cairn_observer_broad_read_and_narrow_grants_under_local_and_basalt
 #[test]
 fn restricted_cairn_observer_redacts_hidden_campaign_count_in_snapshot_facts() {
     use kiln_adapter_basalt::test_support::VERIFY_AT_S;
-    use kiln_core::implementation::authority::AuthorityProfile;
-    use kiln_core::projection::authority::SourceAuthorityRequest;
+    use kiln_impl_core::authority::AuthorityProfile;
+    use kiln_review_core::projection::authority::SourceAuthorityRequest;
 
     let enrollment = Enrollment {
         repositories: BTreeSet::from([REPOSITORY.to_string(), OTHER_REPOSITORY.to_string()]),
@@ -2720,7 +2720,7 @@ fn restricted_cairn_observer_redacts_hidden_campaign_count_in_snapshot_facts() {
         Box::new(move || {
             let n = nonce_counter.get().checked_add(1)?;
             nonce_counter.set(n);
-            let mut buf = [0_u8; kiln_core::implementation::authority::AUTHORITY_NONCE_BYTES];
+            let mut buf = [0_u8; kiln_impl_core::authority::AUTHORITY_NONCE_BYTES];
             buf[..8].copy_from_slice(&n.to_le_bytes());
             Some(buf)
         }),
@@ -2762,8 +2762,8 @@ fn restricted_cairn_observer_redacts_hidden_campaign_count_in_snapshot_facts() {
 #[test]
 fn restricted_cairn_observer_non_interference_from_hidden_scale_and_obligations() {
     use kiln_adapter_basalt::test_support::VERIFY_AT_S;
-    use kiln_core::implementation::authority::AuthorityProfile;
-    use kiln_core::projection::authority::SourceAuthorityRequest;
+    use kiln_impl_core::authority::AuthorityProfile;
+    use kiln_review_core::projection::authority::SourceAuthorityRequest;
 
     let enrollment = Enrollment {
         repositories: BTreeSet::from([REPOSITORY.to_string()]),
@@ -2846,7 +2846,7 @@ fn restricted_cairn_observer_non_interference_from_hidden_scale_and_obligations(
         Box::new(move || {
             let n = nonce_counter.get().checked_add(1)?;
             nonce_counter.set(n);
-            let mut buf = [0_u8; kiln_core::implementation::authority::AUTHORITY_NONCE_BYTES];
+            let mut buf = [0_u8; kiln_impl_core::authority::AUTHORITY_NONCE_BYTES];
             buf[..8].copy_from_slice(&n.to_le_bytes());
             Some(buf)
         }),

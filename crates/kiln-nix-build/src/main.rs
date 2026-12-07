@@ -4,8 +4,8 @@ use kiln_adapter_nix::{
     BoundedNixBuildRuntime, NixBuildAdapter, NixBuildProfile, NixBuildProfileConfig,
     NixBuildRuntime,
 };
-use kiln_core::build::{BuildEffectPlan, BuildEvaluationObservation, BuildLogReadRequest};
-use kiln_core::discovery::TaskProposal;
+use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationObservation, BuildLogReadRequest};
+use kiln_ci_core::discovery::TaskProposal;
 use kiln_nix_build::{
     NixBuildIntent, NixBuildProfileSource, NixBuildState, admit_task_derivation, build_task,
     plan_for_admitted_task,

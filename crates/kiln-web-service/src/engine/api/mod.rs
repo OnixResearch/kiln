@@ -25,6 +25,6 @@ pub(crate) fn query(target: &str) -> Result<(&str, std::collections::BTreeMap<&s
 
 pub(crate) fn deserialize_execution<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<kiln_core::types::ExternalRef, D::Error> {
+) -> Result<kiln_types::ExternalRef, D::Error> {
     http::wire::deserialize_execution(deserializer)
 }

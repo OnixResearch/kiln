@@ -3,7 +3,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kiln_core::nix_ci::{
+use kiln_ci_core::nix_ci::{
     BuildReuseDisposition, CachedBuildHit, GcRootPlan, ObservedDerivation, plan_build_reuse,
     plan_latest_branch_gc_roots,
 };
@@ -408,7 +408,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use kiln_core::nix_ci::{BuildReuseDisposition, ObservedDerivation};
+    use kiln_ci_core::nix_ci::{BuildReuseDisposition, ObservedDerivation};
     use tempfile::tempdir;
 
     use super::{

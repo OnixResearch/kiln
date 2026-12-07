@@ -2,7 +2,7 @@
 //! r[impl kiln.review.session_traces.scenario.notes]
 use super::{failure, storage};
 use git2::{ObjectType, Repository};
-use kiln_core::change_review::{
+use kiln_review_core::change_review::{
     MAX_SESSION_TRACE_NOTE_BYTES, MAX_SESSION_TRACE_TEXT_BYTES, MAX_SESSION_TRACES,
     RevisionSessionTraces, SessionTraceIdentity, SessionTraceStatus, SessionTraceUnavailable,
 };

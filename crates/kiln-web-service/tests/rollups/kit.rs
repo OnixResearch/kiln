@@ -2,10 +2,10 @@ pub type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>
 
 #[derive(Clone)]
 pub struct ProjectBackend {
-    pub outcome: Option<kiln_core::domain::Outcome>,
+    pub outcome: Option<kiln_ci_core::domain::Outcome>,
     pub should_fail_unknown: bool,
     pub sequence: u64,
-    pub plans: std::collections::BTreeMap<String, kiln_core::workflow::WorkflowEffectPlan>,
+    pub plans: std::collections::BTreeMap<String, kiln_ci_core::workflow::WorkflowEffectPlan>,
 }
 
 impl ProjectBackend {
@@ -23,13 +23,13 @@ pub type BackendMap =
     std::sync::Arc<parking_lot::Mutex<std::collections::BTreeMap<String, ProjectBackend>>>;
 
 pub struct MultiPort {
-    pub profile: kiln_core::provider::CapabilityProfile,
+    pub profile: kiln_ci_core::provider::CapabilityProfile,
     pub project_id: String,
     pub backends: BackendMap,
 }
 
 fn port_domain_err(message: &str) -> kiln_provider_api::PortFailure {
-    kiln_provider_api::PortFailure::Domain(kiln_core::Diagnostic::new(
+    kiln_provider_api::PortFailure::Domain(kiln_types::Diagnostic::new(
         "fixture_error",
         "fixture",
         message,
@@ -47,40 +47,40 @@ fn make_ext_ref(
     provider: &str,
     kind: &str,
     id: &str,
-) -> kiln_provider_api::PortResult<kiln_core::types::ExternalRef> {
-    kiln_core::types::ExternalRef::new(provider, kind, id)
+) -> kiln_provider_api::PortResult<kiln_types::ExternalRef> {
+    kiln_types::ExternalRef::new(provider, kind, id)
         .map_err(kiln_provider_api::PortFailure::Domain)
 }
 
 fn map_states(
-    outcome: kiln_core::domain::Outcome,
+    outcome: kiln_ci_core::domain::Outcome,
 ) -> (
-    kiln_core::workflow::WorkflowNodeState,
-    kiln_core::workflow::WorkflowState,
+    kiln_ci_core::workflow::WorkflowNodeState,
+    kiln_ci_core::workflow::WorkflowState,
 ) {
     match outcome {
-        kiln_core::domain::Outcome::Pending => (
-            kiln_core::workflow::WorkflowNodeState::Running,
-            kiln_core::workflow::WorkflowState::Running,
+        kiln_ci_core::domain::Outcome::Pending => (
+            kiln_ci_core::workflow::WorkflowNodeState::Running,
+            kiln_ci_core::workflow::WorkflowState::Running,
         ),
-        kiln_core::domain::Outcome::Success => (
-            kiln_core::workflow::WorkflowNodeState::Completed,
-            kiln_core::workflow::WorkflowState::Completed,
+        kiln_ci_core::domain::Outcome::Success => (
+            kiln_ci_core::workflow::WorkflowNodeState::Completed,
+            kiln_ci_core::workflow::WorkflowState::Completed,
         ),
-        kiln_core::domain::Outcome::Cancelled => (
-            kiln_core::workflow::WorkflowNodeState::Cancelled,
-            kiln_core::workflow::WorkflowState::Cancelled,
+        kiln_ci_core::domain::Outcome::Cancelled => (
+            kiln_ci_core::workflow::WorkflowNodeState::Cancelled,
+            kiln_ci_core::workflow::WorkflowState::Cancelled,
         ),
-        kiln_core::domain::Outcome::Unknown => (
-            kiln_core::workflow::WorkflowNodeState::Unknown,
-            kiln_core::workflow::WorkflowState::Unknown,
+        kiln_ci_core::domain::Outcome::Unknown => (
+            kiln_ci_core::workflow::WorkflowNodeState::Unknown,
+            kiln_ci_core::workflow::WorkflowState::Unknown,
         ),
-        kiln_core::domain::Outcome::DomainFailure
-        | kiln_core::domain::Outcome::Denied
-        | kiln_core::domain::Outcome::TimedOut
-        | kiln_core::domain::Outcome::ProviderError => (
-            kiln_core::workflow::WorkflowNodeState::Failed,
-            kiln_core::workflow::WorkflowState::Failed,
+        kiln_ci_core::domain::Outcome::DomainFailure
+        | kiln_ci_core::domain::Outcome::Denied
+        | kiln_ci_core::domain::Outcome::TimedOut
+        | kiln_ci_core::domain::Outcome::ProviderError => (
+            kiln_ci_core::workflow::WorkflowNodeState::Failed,
+            kiln_ci_core::workflow::WorkflowState::Failed,
         ),
     }
 }
@@ -88,12 +88,12 @@ fn map_states(
 impl MultiPort {
     fn observation_for(
         &self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
         state: &ProjectBackend,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
-        let outcome = state.outcome.unwrap_or(kiln_core::domain::Outcome::Pending);
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
+        let outcome = state.outcome.unwrap_or(kiln_ci_core::domain::Outcome::Pending);
         let is_terminal = outcome.is_terminal();
-        let is_successful = outcome == kiln_core::domain::Outcome::Success;
+        let is_successful = outcome == kiln_ci_core::domain::Outcome::Success;
         let (node_state, wf_state) = map_states(outcome);
         let mut nodes = Vec::with_capacity(plan.nodes.len());
         for node in &plan.nodes {
@@ -102,7 +102,7 @@ impl MultiPort {
             } else {
                 None
             };
-            nodes.push(kiln_core::workflow::WorkflowNodeObservation {
+            nodes.push(kiln_ci_core::workflow::WorkflowNodeObservation {
                 node_id: node.id.clone(),
                 state: node_state,
                 terminal: is_terminal,
@@ -116,7 +116,7 @@ impl MultiPort {
         } else {
             None
         };
-        Ok(kiln_core::workflow::WorkflowObservation {
+        Ok(kiln_ci_core::workflow::WorkflowObservation {
             effect_id: plan.effect_id.clone(),
             attempt_id: plan.attempt_id.clone(),
             candidate_id: plan.candidate_id.clone(),
@@ -139,14 +139,14 @@ impl MultiPort {
 }
 
 impl kiln_provider_api::WorkflowPort for MultiPort {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.profile
     }
 
     fn dispatch(
         &mut self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut map = self.backends.lock();
         let entry = map
             .entry(self.project_id.clone())
@@ -163,8 +163,8 @@ impl kiln_provider_api::WorkflowPort for MultiPort {
 
     fn recover_dispatch(
         &mut self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let map = self.backends.lock();
         let entry = map
             .get(&self.project_id)
@@ -178,8 +178,8 @@ impl kiln_provider_api::WorkflowPort for MultiPort {
 
     fn observe(
         &mut self,
-        effect_id: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        effect_id: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let map = self.backends.lock();
         let entry = map
             .get(&self.project_id)
@@ -197,24 +197,24 @@ impl kiln_provider_api::WorkflowPort for MultiPort {
 
     fn reconcile(
         &mut self,
-        effect_id: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        effect_id: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         self.observe(effect_id)
     }
 
     fn control(
         &mut self,
-        request: &kiln_core::workflow::WorkflowControlRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        request: &kiln_ci_core::workflow::WorkflowControlRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         self.observe(&request.effect_id)
     }
 
     fn read_log(
         &mut self,
-        _: &kiln_core::workflow::WorkflowLogReadRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowLogChunk> {
+        _: &kiln_ci_core::workflow::WorkflowLogReadRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowLogChunk> {
         Err(kiln_provider_api::PortFailure::Domain(
-            kiln_core::Diagnostic::new("not_supported", "logs", "not supported"),
+            kiln_types::Diagnostic::new("not_supported", "logs", "not supported"),
         ))
     }
 }

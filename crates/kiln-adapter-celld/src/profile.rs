@@ -2,7 +2,7 @@ use crate::{
     CELLD_LICENSE, CELLD_RELEASE, CELLD_REVISION, HMAC_SHA256_ID, HTTPS_SCHEME,
     STORE_SCHEMA_VERSION, WORKER_PROTOCOL_VERSION,
 };
-use kiln_core::types::{CoreResult, Diagnostic};
+use kiln_types::{CoreResult, Diagnostic};
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 

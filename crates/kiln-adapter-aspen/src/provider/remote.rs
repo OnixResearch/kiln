@@ -1,5 +1,5 @@
-use kiln_core::remote::RemoteAction;
-use kiln_core::types::ExternalRef;
+use kiln_ci_core::remote::RemoteAction;
+use kiln_types::ExternalRef;
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, RemoteExecutionPort, RemoteLifecyclePort,
     RemoteTransportObservation,
@@ -242,7 +242,7 @@ fn action_ref(request: &AspenRemoteRequest) -> PortResult<ExternalRef> {
 }
 
 fn domain(code: &str, path: &'static str, message: &str) -> PortFailure {
-    PortFailure::Domain(kiln_core::types::Diagnostic::new(code, path, message))
+    PortFailure::Domain(kiln_types::Diagnostic::new(code, path, message))
 }
 
 fn infrastructure(code: &str, message: &str) -> InfrastructureFailure {

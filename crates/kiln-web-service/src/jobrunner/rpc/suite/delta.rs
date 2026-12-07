@@ -111,7 +111,7 @@ fn execution_log_limits_reserve_both_streams_and_reject_before_upload() -> super
     let bound = super::harness::execution_fixture(&data.source, &data.binding)?;
     let mut stale = bound.clone();
     stale.execution = Some(
-        kiln_core::types::ExternalRef::new("lattice", "execution", "replacement")
+        kiln_types::ExternalRef::new("lattice", "execution", "replacement")
             .map_err(|error| format!("{error:?}"))?,
     );
     let server = super::tls::receiver(vec![(

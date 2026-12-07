@@ -5,7 +5,7 @@
 // r[verify kiln.inventory.workflow]
 // r[verify kiln.inventory.workflow.scenario.mapped]
 // r[verify kiln.inventory.workflow.scenario.refused]
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     FactRef, InventoryJoins, InventoryKind, PinStatus, SelectionKind, SourceObservation,
     WorkflowPin, WorkflowRevisionSlots,
 };
@@ -518,7 +518,7 @@ fn with_pins(pins: Vec<Value>) -> TestResult<Vec<u8>> {
 
 #[test]
 fn a_document_past_the_revision_bound_or_with_an_inexact_generation_is_refused() -> TestResult {
-    let distinct = (0..=kiln_core::inventory::MAX_WORKFLOW_REVISIONS)
+    let distinct = (0..=kiln_ci_core::inventory::MAX_WORKFLOW_REVISIONS)
         .map(|index| pin_on(&format!("{index:064x}"), &format!("session-{index:04}")))
         .collect::<TestResult<Vec<_>>>()?;
     assert_eq!(
@@ -526,20 +526,20 @@ fn a_document_past_the_revision_bound_or_with_an_inexact_generation_is_refused()
         Some("lattice_workflow_revision_bound"),
         "more distinct revisions than core admits"
     );
-    let within = (0..kiln_core::inventory::MAX_WORKFLOW_REVISIONS - 1)
+    let within = (0..kiln_ci_core::inventory::MAX_WORKFLOW_REVISIONS - 1)
         .map(|index| pin_on(&format!("{index:064x}"), &format!("session-{index:04}")))
         .collect::<TestResult<Vec<_>>>()?;
     let fact = only(&with_pins(within)?)?;
     assert_eq!(
         fact.revisions.len(),
-        kiln_core::inventory::MAX_WORKFLOW_REVISIONS,
+        kiln_ci_core::inventory::MAX_WORKFLOW_REVISIONS,
         "the selected revision and 63 pinned ones fill the bound"
     );
     let inexact = edited(
         SECOND,
         &[(
             "/selected_for_new_sessions/rollout_generation",
-            Some(json!(kiln_core::inventory::MAX_EXACT_NUMBER + 1)),
+            Some(json!(kiln_ci_core::inventory::MAX_EXACT_NUMBER + 1)),
         )],
     )?;
     assert_eq!(
@@ -596,7 +596,7 @@ fn streaming_accumulator_collapses_4096_documents_and_enforces_aggregate_bound()
     use super::WorkflowRevisionSlotsAccumulator;
 
     let mut acc = WorkflowRevisionSlotsAccumulator::new(source(), joins())?;
-    for _ in 0..kiln_core::inventory::MAX_INVENTORY_ITEMS {
+    for _ in 0..kiln_ci_core::inventory::MAX_INVENTORY_ITEMS {
         acc.push_document(SECOND).map_err(str::to_owned)?;
     }
     assert_eq!(

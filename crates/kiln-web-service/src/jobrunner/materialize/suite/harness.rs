@@ -15,14 +15,14 @@ pub(super) fn ok<T, E: std::fmt::Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| unreachable!("{error:?}"))
 }
 
-pub(super) fn content(label: &str) -> kiln_core::types::ContentId {
-    ok(kiln_core::types::ContentId::from_blake3_hex(
+pub(super) fn content(label: &str) -> kiln_types::ContentId {
+    ok(kiln_types::ContentId::from_blake3_hex(
         blake3::hash(label.as_bytes()).to_hex().to_string(),
     ))
 }
 
-pub(super) fn external(namespace: &str, kind: &str, id: &str) -> kiln_core::types::ExternalRef {
-    ok(kiln_core::types::ExternalRef::new(namespace, kind, id))
+pub(super) fn external(namespace: &str, kind: &str, id: &str) -> kiln_types::ExternalRef {
+    ok(kiln_types::ExternalRef::new(namespace, kind, id))
 }
 
 pub(super) fn private(path: std::path::PathBuf) -> std::path::PathBuf {
@@ -52,98 +52,98 @@ pub(super) fn fixture() -> Fixture {
     }
 }
 
-pub(super) fn admitted_repository() -> kiln_core::projection::AdmittedRepository {
-    let enrolled = [kiln_core::projection::RepositoryEnrollment {
+pub(super) fn admitted_repository() -> kiln_review_core::projection::AdmittedRepository {
+    let enrolled = [kiln_review_core::projection::RepositoryEnrollment {
         repository_id: "kiln".into(),
-        binding: kiln_core::projection::ProviderBinding {
-            source_provider: ok(kiln_core::types::ProviderProfileId::new("git-source-v1")),
+        binding: kiln_review_core::projection::ProviderBinding {
+            source_provider: ok(kiln_types::ProviderProfileId::new("git-source-v1")),
             native_repository: external("github", "repository", "OnixResearch/kiln"),
         },
-        locators: vec![kiln_core::projection::RepositoryLocator::LocalPath {
+        locators: vec![kiln_review_core::projection::RepositoryLocator::LocalPath {
             path: "/srv/cache/kiln".into(),
         }],
     }];
-    ok(kiln_core::projection::admit_repositories(&enrolled, &[]))
+    ok(kiln_review_core::projection::admit_repositories(&enrolled, &[]))
         .pop()
         .unwrap_or_else(|| unreachable!("one admitted repository"))
 }
 
-pub(super) fn component_version(name: &str) -> kiln_core::projection::ComponentVersion {
-    kiln_core::projection::ComponentVersion {
+pub(super) fn component_version(name: &str) -> kiln_review_core::projection::ComponentVersion {
+    kiln_review_core::projection::ComponentVersion {
         name: name.into(),
         version: "1".into(),
     }
 }
 
 pub(super) fn build_plan(
-    entries: &[(&str, git2::Oid, kiln_core::projection::EntryKind)],
-) -> kiln_core::projection::materialization::MaterializationPlan {
+    entries: &[(&str, git2::Oid, kiln_review_core::projection::EntryKind)],
+) -> kiln_review_core::projection::materialization::MaterializationPlan {
     let repository = admitted_repository();
-    let facts = kiln_core::projection::ProjectionFacts {
+    let facts = kiln_review_core::projection::ProjectionFacts {
         repository: repository.identity().clone(),
         exact_revision: external("git", "commit", &"a".repeat(40)),
         canonical_tree: content("tree"),
         evaluator: component_version("kiln-projection"),
         adapter: component_version("git-source"),
         source_capabilities: vec![
-            kiln_core::projection::SourceCapability::ExactTree,
-            kiln_core::projection::SourceCapability::ExecutableBit,
+            kiln_review_core::projection::SourceCapability::ExactTree,
+            kiln_review_core::projection::SourceCapability::ExecutableBit,
         ],
-        coverage: kiln_core::projection::Coverage::Complete,
+        coverage: kiln_review_core::projection::Coverage::Complete,
         entries: entries
             .iter()
-            .map(|(path, oid, kind)| kiln_core::projection::SourceEntry {
+            .map(|(path, oid, kind)| kiln_review_core::projection::SourceEntry {
                 path: (*path).into(),
                 object: external("git", "blob", &oid.to_string()),
                 kind: *kind,
             })
             .collect(),
-        dependencies: vec![kiln_core::projection::DependencyFact {
+        dependencies: vec![kiln_review_core::projection::DependencyFact {
             name: "workspace-manifest".into(),
-            status: kiln_core::projection::DependencyStatus::Present {
+            status: kiln_review_core::projection::DependencyStatus::Present {
                 identity: content("workspace-manifest"),
             },
         }],
         generated: Vec::new(),
     };
-    let definition: kiln_core::projection::ProjectionDefinition =
+    let definition: kiln_review_core::projection::ProjectionDefinition =
         ok(serde_json::from_str(DEFINITION));
-    let complete = ok(ok(kiln_core::projection::resolve(
-        &ok(kiln_core::projection::admit_definition(&definition)),
+    let complete = ok(ok(kiln_review_core::projection::resolve(
+        &ok(kiln_review_core::projection::admit_definition(&definition)),
         &repository,
         &facts,
     ))
-    .require_complete(kiln_core::projection::ProjectionOperation::Build));
-    let profile = kiln_core::projection::materialization::MaterializerProfile {
-        schema: kiln_core::projection::materialization::MATERIALIZER_PROFILE_SCHEMA.into(),
-        kind: kiln_core::projection::materialization::MaterializerKind::EagerLocalDirectory,
+    .require_complete(kiln_review_core::projection::ProjectionOperation::Build));
+    let profile = kiln_review_core::projection::materialization::MaterializerProfile {
+        schema: kiln_review_core::projection::materialization::MATERIALIZER_PROFILE_SCHEMA.into(),
+        kind: kiln_review_core::projection::materialization::MaterializerKind::EagerLocalDirectory,
         materializer: component_version("kiln-eager-local"),
-        platform: kiln_core::projection::TargetProfile::POSIX,
+        platform: kiln_review_core::projection::TargetProfile::POSIX,
     };
-    ok(kiln_core::projection::materialization::plan(
+    ok(kiln_review_core::projection::materialization::plan(
         &complete, &profile,
     ))
 }
 
 pub(super) fn fixture_plan(
     fixture: &Fixture,
-) -> kiln_core::projection::materialization::MaterializationPlan {
+) -> kiln_review_core::projection::materialization::MaterializationPlan {
     let [cargo, lib, run] = fixture.oids;
     build_plan(&[
         (
             "crates/kiln-core/Cargo.toml",
             cargo,
-            kiln_core::projection::EntryKind::File,
+            kiln_review_core::projection::EntryKind::File,
         ),
         (
             "crates/kiln-core/src/lib.rs",
             lib,
-            kiln_core::projection::EntryKind::File,
+            kiln_review_core::projection::EntryKind::File,
         ),
         (
             "crates/kiln-core/run.sh",
             run,
-            kiln_core::projection::EntryKind::Executable,
+            kiln_review_core::projection::EntryKind::Executable,
         ),
     ])
 }
@@ -189,51 +189,51 @@ pub(super) fn set_mode(path: &std::path::Path, mode: u32) {
 }
 
 pub(super) fn derive_pin(
-    plan: &kiln_core::projection::materialization::MaterializationPlan,
-    attempt: &kiln_core::types::ContentId,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
+    attempt: &kiln_types::ContentId,
     fence: u64,
-) -> kiln_core::projection::materialization::WorkspacePin {
+) -> kiln_review_core::projection::materialization::WorkspacePin {
     ok(plan.pin(attempt, fence))
 }
 
 pub(super) fn local_prepare(
-    plan: &kiln_core::projection::materialization::MaterializationPlan,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
 ) -> (
-    kiln_core::projection::authority::LocalSourceAuthority,
-    kiln_core::implementation::authority::AuthorityProfile,
-    kiln_core::projection::authority::SourceCurrentness,
+    kiln_review_core::projection::authority::LocalSourceAuthority,
+    kiln_impl_core::authority::AuthorityProfile,
+    kiln_review_core::projection::authority::SourceCurrentness,
 ) {
-    let authority = ok(kiln_core::projection::authority::LocalSourceAuthority::new(
+    let authority = ok(kiln_review_core::projection::authority::LocalSourceAuthority::new(
         "materialize-test",
-        kiln_core::projection::authority::LocalSourceGrant {
+        kiln_review_core::projection::authority::LocalSourceGrant {
             repositories: std::collections::BTreeSet::from([plan.repository().clone()]),
             operations: std::collections::BTreeSet::from([
-                kiln_core::projection::authority::SourceViewOperation::PrepareWorkspace,
-                kiln_core::projection::authority::SourceViewOperation::ModifySource,
-                kiln_core::projection::authority::SourceViewOperation::CreateSource,
+                kiln_review_core::projection::authority::SourceViewOperation::PrepareWorkspace,
+                kiln_review_core::projection::authority::SourceViewOperation::ModifySource,
+                kiln_review_core::projection::authority::SourceViewOperation::CreateSource,
             ]),
         },
     ));
-    let profile = kiln_core::implementation::authority::AuthorityProfile::LocalOperator {
+    let profile = kiln_impl_core::authority::AuthorityProfile::LocalOperator {
         operator: "materialize-test".into(),
     };
-    let current = kiln_core::projection::authority::SourceCurrentness {
+    let current = kiln_review_core::projection::authority::SourceCurrentness {
         generation: 0,
         revocation_generation: 0,
-        snapshot: kiln_core::projection::authority::SnapshotObservation {
+        snapshot: kiln_review_core::projection::authority::SnapshotObservation {
             revision: plan.source().clone(),
             ref_name: None,
             previous: None,
             fast_forward: false,
         },
-        attempt: kiln_core::implementation::authority::AttemptCurrentness::Current,
+        attempt: kiln_impl_core::authority::AttemptCurrentness::Current,
     };
     (authority, profile, current)
 }
 
 pub(super) fn prep_input(
     store: &std::path::Path,
-    plan: &kiln_core::projection::materialization::MaterializationPlan,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
     repository: &git2::Repository,
 ) -> Result<std::path::PathBuf, String> {
     let (mut auth, profile, current) = local_prepare(plan);
@@ -248,8 +248,8 @@ pub(super) fn prep_input(
 
 pub(super) fn prep_overlay(
     store: &std::path::Path,
-    plan: &kiln_core::projection::materialization::MaterializationPlan,
-    pin: &kiln_core::projection::materialization::WorkspacePin,
+    plan: &kiln_review_core::projection::materialization::MaterializationPlan,
+    pin: &kiln_review_core::projection::materialization::WorkspacePin,
 ) -> Result<std::path::PathBuf, String> {
     let (mut auth, profile, current) = local_prepare(plan);
     let mut ctx = crate::worker::source_auth::SourceAuthorization {

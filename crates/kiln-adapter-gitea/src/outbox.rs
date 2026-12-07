@@ -20,12 +20,12 @@
 use std::path::Path;
 use std::time::Duration;
 
-use kiln_core::forge_projection::{
+use kiln_ci_core::forge_projection::{
     BindingRefusal, CandidateBinding, CommitState, DeliveryChannel, DeliveryRecord,
     DeliveryRequest, DeliveryResult, ForgeKind, OutboxLimits, OutboxSnapshot, ProjectionError,
     RepositoryKey, SourceHint, StatusContext, StatusOutbox, StatusUpdate, bind_hint,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use kiln_provider_api::{PortFailure, PortResult};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -80,7 +80,7 @@ pub fn source_hint(event: &VerifiedEvent) -> Result<SourceHint, ProjectionError>
 /// See [`BindError`].
 pub fn bind_event(
     event: &VerifiedEvent,
-    admitted: &[kiln_core::forge_projection::AdmittedCandidate],
+    admitted: &[kiln_ci_core::forge_projection::AdmittedCandidate],
 ) -> Result<CandidateBinding, BindError> {
     let hint = source_hint(event).map_err(BindError::Hint)?;
     bind_hint(&hint, admitted).map_err(BindError::Refused)

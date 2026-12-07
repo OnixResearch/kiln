@@ -6,12 +6,13 @@ use super::{
     Backpressure, Blocker, BudgetLineage, CHARGED_DIMENSIONS, LATTICE_REVISION, LINEAGE_SCHEMA,
     LineageRefusal, Route, admitting_gate, derive, dispatched_request, verify_frozen,
 };
-use kiln_core::fair_admission::{
+use kiln_ci_core::fair_admission::{
     AdmissionLedger, AdmissionPhase, AdmissionReason, Amounts, BudgetAccount, ChargeKind, ClaimRef,
-    HostOwnerProfile, OwnerReply, OwnerReservation, QueueItem, ReservationState,
-    ServingAdmissionPolicy, ServingCapacityRule, ServingExplanation,
+    OwnerReply, OwnerReservation, QueueItem, ReservationState, ServingAdmissionPolicy,
+    ServingCapacityRule, ServingExplanation,
 };
-use kiln_core::types::{Alias, ContentId, ProviderProfileId};
+use kiln_impl_core::host_owner::HostOwnerProfile;
+use kiln_types::{Alias, ContentId, ProviderProfileId};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::BTreeMap;

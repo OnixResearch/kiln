@@ -2,7 +2,7 @@
 //! fixture: first run, re-entry and refusals.
 use super::tests::{serve, token};
 use super::*;
-use kiln_core::implementation::{StackLayerPlan, layer_branch};
+use kiln_impl_core::{StackLayerPlan, layer_branch};
 use std::os::unix::fs::symlink;
 
 type Response = (&'static str, String);

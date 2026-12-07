@@ -8,8 +8,8 @@ use std::sync::{
 };
 
 use kiln_adapter_git::{GitSourceProfile, LocalGitAdapter};
-use kiln_core::source::{GitSnapshotLimits, SourceNativeFacts, validate_resolution};
-use kiln_core::workflow::WorkflowEffectPlan;
+use kiln_ci_core::source::{GitSnapshotLimits, SourceNativeFacts, validate_resolution};
+use kiln_ci_core::workflow::WorkflowEffectPlan;
 use kiln_provider_api::{SourceRepositoryPort, WorkflowDispatchBinding};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ pub struct LatticeExecutionRequest {
     pub policy_id: String,
     pub plan: WorkflowEffectPlan,
     pub binding: WorkflowDispatchBinding,
-    pub lattice_execution: kiln_core::types::ExternalRef,
+    pub lattice_execution: kiln_types::ExternalRef,
     pub node_id: String,
 }
 
@@ -189,7 +189,7 @@ fn pipeline_request(
             .binding
             .untrusted
             .as_ref()
-            .map(|gate| kiln_core::untrusted::UntrustedProvenance {
+            .map(|gate| kiln_ci_core::untrusted::UntrustedProvenance {
                 reason: gate.reason,
                 source_commit: gate.source_commit.clone(),
                 approver_id: gate
@@ -325,7 +325,7 @@ impl WebCancelWatch {
             };
             while !watch_stop.load(Ordering::Acquire) {
                 let cancelled = client.execution_binding(&run_id).is_ok_and(|bound| {
-                    bound.cancel_requested || bound.outcome == kiln_core::domain::Outcome::Cancelled
+                    bound.cancel_requested || bound.outcome == kiln_ci_core::domain::Outcome::Cancelled
                 });
                 if cancelled {
                     watch_cancellation.store(true, Ordering::Release);
@@ -532,7 +532,7 @@ fn validate_bound_source(
     policy: &LatticeExecutionPolicy,
     request: &LatticeExecutionRequest,
 ) -> Result<(), String> {
-    kiln_core::workflow::validate_workflow_plan(&request.plan)
+    kiln_ci_core::workflow::validate_workflow_plan(&request.plan)
         .map_err(|_| "Web workflow plan rejected")?;
     if request.plan.workflow_policy_id.as_str() != policy.workflow_policy_id
         || request.node_id != policy.node_id
@@ -550,7 +550,7 @@ fn validate_bound_source(
         || source.repository.native_id.as_str() != policy.web_repository
         || source.exact_revision.provider_namespace.as_str() != "git"
         || source.exact_revision.native_kind.as_str() != "commit"
-        || !kiln_core::untrusted::valid_commit(source.exact_revision.native_id.as_str())
+        || !kiln_ci_core::untrusted::valid_commit(source.exact_revision.native_id.as_str())
     {
         return Err("Web source repository or exact Git revision rejected".into());
     }
@@ -596,7 +596,7 @@ fn verify_web_binding(
     validate_bound_source(policy, request)?;
     if authoritative.phase != "active"
         || authoritative.cancel_requested
-        || authoritative.outcome != kiln_core::domain::Outcome::Pending
+        || authoritative.outcome != kiln_ci_core::domain::Outcome::Pending
         || authoritative.execution.as_ref() != Some(&request.lattice_execution)
         || authoritative.plan != request.plan
         || authoritative.binding != request.binding
@@ -752,8 +752,8 @@ fn materialize(manifest: &[u8], root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::source::{GitEntryKind, GitSnapshotEntry, build_git_snapshot_manifest};
-    use kiln_core::types::ExternalRef;
+    use kiln_ci_core::source::{GitEntryKind, GitSnapshotEntry, build_git_snapshot_manifest};
+    use kiln_types::ExternalRef;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -918,8 +918,8 @@ mod tests {
     }
 
     fn approved_binding() -> (LatticeExecutionPolicy, LatticeExecutionRequest) {
-        use kiln_core::source::{GitObjectFormat, GitResolutionFacts, SourceResolution};
-        use kiln_core::types::{ContentId, ProviderProfileId};
+        use kiln_ci_core::source::{GitObjectFormat, GitResolutionFacts, SourceResolution};
+        use kiln_types::{ContentId, ProviderProfileId};
         let repository =
             ExternalRef::new("git", "repository", "repo").unwrap_or_else(|e| unreachable!("{e:?}"));
         let reference = ExternalRef::new("git", "reference", "refs/heads/main")
@@ -959,15 +959,15 @@ mod tests {
             "edges":[], "controls":{"cancel":true,"pause":false,"resume":false},
             "bounds":{"max_nodes":4,"max_edges":4,"max_log_references":4,"max_log_read_bytes":1024,"max_total_log_bytes":4096}
         })).unwrap_or_else(|e| unreachable!("{e}"));
-        let mut gate = kiln_core::untrusted::UntrustedGate::new(
-            kiln_core::untrusted::UntrustedReason::Fork,
+        let mut gate = kiln_ci_core::untrusted::UntrustedGate::new(
+            kiln_ci_core::untrusted::UntrustedReason::Fork,
             1,
             "fork/repo".into(),
             "a".repeat(40),
             false,
         )
         .unwrap_or_else(|e| unreachable!("{e:?}"));
-        gate.approval = Some(kiln_core::untrusted::UntrustedApproval {
+        gate.approval = Some(kiln_ci_core::untrusted::UntrustedApproval {
             actor_id: "owner".into(),
             actor_label: "Owner".into(),
             source_commit: "a".repeat(40),
@@ -1025,7 +1025,7 @@ mod tests {
             binding: request.binding.clone(),
             execution: Some(request.lattice_execution.clone()),
             phase: "active".into(),
-            outcome: kiln_core::domain::Outcome::Pending,
+            outcome: kiln_ci_core::domain::Outcome::Pending,
             cancel_requested: false,
             log_bounds: kiln_web_service::worker::LogBounds {
                 maximum_chunk_bytes: 1024,
@@ -1036,7 +1036,7 @@ mod tests {
         };
         assert_eq!(verify_web_binding(&policy, &request, &approved), Ok(()));
         let mut wrong = approved.clone();
-        wrong.outcome = kiln_core::domain::Outcome::Success;
+        wrong.outcome = kiln_ci_core::domain::Outcome::Success;
         assert!(verify_web_binding(&policy, &request, &wrong).is_err());
         wrong = approved.clone();
         wrong.cancel_requested = true;
@@ -1052,7 +1052,7 @@ mod tests {
         assert!(verify_web_binding(&policy, &request, &wrong).is_err());
         wrong = approved.clone();
         wrong.binding.source.canonical_tree =
-            kiln_core::types::ContentId::from_blake3_hex("3".repeat(64))
+            kiln_types::ContentId::from_blake3_hex("3".repeat(64))
                 .unwrap_or_else(|e| unreachable!("{e:?}"));
         assert!(verify_web_binding(&policy, &request, &wrong).is_err());
         wrong = approved.clone();
@@ -1061,7 +1061,7 @@ mod tests {
             .nodes
             .first_mut()
             .unwrap_or_else(|| unreachable!("fixture node"))
-            .operation_identity = kiln_core::types::ContentId::from_blake3_hex("3".repeat(64))
+            .operation_identity = kiln_types::ContentId::from_blake3_hex("3".repeat(64))
             .unwrap_or_else(|e| unreachable!("{e:?}"));
         assert!(verify_web_binding(&policy, &request, &wrong).is_err());
         let mut substituted = request.clone();

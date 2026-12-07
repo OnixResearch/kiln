@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::ContentId;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 
 use crate::client::{HerdrAgent, HerdrFailure};

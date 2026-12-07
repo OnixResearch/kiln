@@ -1,22 +1,22 @@
 //! Canonical source mapping, tampering rejection, and provider isolation tests.
 
-fn expected_check_outcome(outcome: kiln_core::domain::Outcome) -> &'static str {
+fn expected_check_outcome(outcome: kiln_ci_core::domain::Outcome) -> &'static str {
     match outcome {
-        kiln_core::domain::Outcome::Success => "pass",
-        kiln_core::domain::Outcome::Unknown => "unknown",
-        kiln_core::domain::Outcome::Pending
-        | kiln_core::domain::Outcome::DomainFailure
-        | kiln_core::domain::Outcome::Denied
-        | kiln_core::domain::Outcome::Cancelled
-        | kiln_core::domain::Outcome::TimedOut
-        | kiln_core::domain::Outcome::ProviderError => "fail",
+        kiln_ci_core::domain::Outcome::Success => "pass",
+        kiln_ci_core::domain::Outcome::Unknown => "unknown",
+        kiln_ci_core::domain::Outcome::Pending
+        | kiln_ci_core::domain::Outcome::DomainFailure
+        | kiln_ci_core::domain::Outcome::Denied
+        | kiln_ci_core::domain::Outcome::Cancelled
+        | kiln_ci_core::domain::Outcome::TimedOut
+        | kiln_ci_core::domain::Outcome::ProviderError => "fail",
     }
 }
 
 fn assert_forged_and_stripped_rejected(
     service: &mut crate::engine::Engine,
     id: &str,
-    native: &kiln_core::types::ExternalRef,
+    native: &kiln_types::ExternalRef,
 ) -> Result<(), String> {
     let current = service.state.runs.get(id).ok_or("run missing")?;
     let project = service
@@ -80,9 +80,9 @@ fn assert_forged_and_stripped_rejected(
 fn canonical_verification_preserves_native_source_and_maps_only_bound_alias() -> Result<(), String>
 {
     for outcome in [
-        kiln_core::domain::Outcome::Success,
-        kiln_core::domain::Outcome::DomainFailure,
-        kiln_core::domain::Outcome::Unknown,
+        kiln_ci_core::domain::Outcome::Success,
+        kiln_ci_core::domain::Outcome::DomainFailure,
+        kiln_ci_core::domain::Outcome::Unknown,
     ] {
         let (_root, mut service, source, _invoked) = super::harness::make_service()?;
         let native = source.repository.clone();
@@ -92,7 +92,7 @@ fn canonical_verification_preserves_native_source_and_maps_only_bound_alias() ->
         let mut record: crate::engine::model::RunRecord =
             serde_json::from_slice(&encoded).map_err(crate::engine::verify::proof::debug_text)?;
         record.restore()?;
-        if outcome == kiln_core::domain::Outcome::Success {
+        if outcome == kiln_ci_core::domain::Outcome::Success {
             let mut missing = record.clone();
             missing.reports.clear();
             assert!(crate::engine::verify::proof::validate_record_provenance(&missing).is_err());
@@ -110,7 +110,7 @@ fn canonical_verification_preserves_native_source_and_maps_only_bound_alias() ->
         let fact = facts.first().ok_or("fact missing")?;
         let check = fact.checks.first().ok_or("check missing")?;
         assert_eq!(fact.repository, "enrolled/repository");
-        assert_eq!(fact.success, outcome == kiln_core::domain::Outcome::Success);
+        assert_eq!(fact.success, outcome == kiln_ci_core::domain::Outcome::Success);
         assert_eq!(check.outcome, expected_check_outcome(outcome));
         assert!(check.artifact_digest.is_some());
         assert_forged_and_stripped_rejected(&mut service, &id, &native)?;
@@ -122,9 +122,9 @@ fn canonical_verification_preserves_native_source_and_maps_only_bound_alias() ->
 fn verifier_unknown_failed_and_success_records_never_poll_retry_or_control_lattice()
 -> Result<(), String> {
     for outcome in [
-        kiln_core::domain::Outcome::Unknown,
-        kiln_core::domain::Outcome::DomainFailure,
-        kiln_core::domain::Outcome::Success,
+        kiln_ci_core::domain::Outcome::Unknown,
+        kiln_ci_core::domain::Outcome::DomainFailure,
+        kiln_ci_core::domain::Outcome::Success,
     ] {
         let (_root, mut service, source, was_invoked) = super::harness::make_service()?;
         let record = super::sample::make_record(&service, source, outcome)?;

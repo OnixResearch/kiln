@@ -5,12 +5,12 @@
 /// only the audience-projected `ProjectedVerificationResult` is surfaced.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct RestrictedResult {
-    pub candidate_identity: kiln_core::types::ContentId,
-    pub operations: Vec<kiln_core::projection::writeback::SourceOperation>,
+    pub candidate_identity: kiln_types::ContentId,
+    pub operations: Vec<kiln_review_core::projection::writeback::SourceOperation>,
     pub omitted_operations: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification:
-        Option<kiln_core::projection::verifier_projection::ProjectedVerificationResult>,
+        Option<kiln_review_core::projection::verifier_projection::ProjectedVerificationResult>,
 }
 
 /// Project a sealed candidate's result for an observer after admitting and
@@ -19,9 +19,9 @@ pub struct RestrictedResult {
 /// # Errors
 /// Returns a redacted message when `RetrieveResult` authority is denied.
 pub fn retrieve_result(
-    candidate: &kiln_core::projection::writeback::SealedCandidate,
-    ceiling: &kiln_core::projection::disclosure::ViewCeiling,
-    scope_path: &kiln_core::projection::authority::PathScope,
+    candidate: &kiln_review_core::projection::writeback::SealedCandidate,
+    ceiling: &kiln_review_core::projection::disclosure::ViewCeiling,
+    scope_path: &kiln_review_core::projection::authority::PathScope,
     auth: &mut crate::worker::source_auth::SourceAuthorization<'_>,
 ) -> Result<RestrictedResult, String> {
     retrieve_result_with_verification(candidate, ceiling, scope_path, auth, None)
@@ -35,30 +35,30 @@ pub fn retrieve_result(
 /// Returns a redacted message when `RetrieveResult` authority is denied, the
 /// ceiling or candidate identity mismatches, or verification projection fails.
 pub fn retrieve_result_with_verification(
-    candidate: &kiln_core::projection::writeback::SealedCandidate,
-    ceiling: &kiln_core::projection::disclosure::ViewCeiling,
-    scope_path: &kiln_core::projection::authority::PathScope,
+    candidate: &kiln_review_core::projection::writeback::SealedCandidate,
+    ceiling: &kiln_review_core::projection::disclosure::ViewCeiling,
+    scope_path: &kiln_review_core::projection::authority::PathScope,
     auth: &mut crate::worker::source_auth::SourceAuthorization<'_>,
     full_verification: Option<
-        &kiln_core::projection::verifier_projection::FullCandidateVerification,
+        &kiln_review_core::projection::verifier_projection::FullCandidateVerification,
     >,
 ) -> Result<RestrictedResult, String> {
     let (manifest, definition) = candidate.view();
     if ceiling.definition() != definition {
         return Err("view ceiling does not match candidate definition".into());
     }
-    let request = kiln_core::projection::authority::SourceAuthorityRequest {
-        operation: kiln_core::projection::authority::SourceViewOperation::RetrieveResult,
+    let request = kiln_review_core::projection::authority::SourceAuthorityRequest {
+        operation: kiln_review_core::projection::authority::SourceViewOperation::RetrieveResult,
         repository: candidate.repository().clone(),
-        snapshot: kiln_core::projection::authority::SnapshotRule::Exact {
+        snapshot: kiln_review_core::projection::authority::SnapshotRule::Exact {
             revision: candidate.base_revision().clone(),
         },
         view_binding: manifest.clone(),
-        scope: kiln_core::projection::authority::OriginScope::Components {
+        scope: kiln_review_core::projection::authority::OriginScope::Components {
             path: scope_path.clone(),
         },
         request_digest: *blake3::hash(candidate.identity().as_str().as_bytes()).as_bytes(),
-        attempt: Some(kiln_core::projection::authority::AttemptFence {
+        attempt: Some(kiln_review_core::projection::authority::AttemptFence {
             attempt: candidate.attempt().clone(),
             fence: candidate.fence(),
         }),
@@ -70,7 +70,7 @@ pub fn retrieve_result_with_verification(
                 return Err("verification result does not match sealed candidate".into());
             }
             Some(
-                kiln_core::projection::verifier_projection::project_for_scope(
+                kiln_review_core::projection::verifier_projection::project_for_scope(
                     full,
                     ceiling,
                     &scope,
@@ -92,35 +92,35 @@ pub fn retrieve_result_with_verification(
 }
 
 fn filter_operations(
-    candidate_ops: &[kiln_core::projection::writeback::SourceOperation],
-    ceiling: &kiln_core::projection::disclosure::ViewCeiling,
-    scope: &kiln_core::projection::authority::EffectiveSourceScope,
+    candidate_ops: &[kiln_review_core::projection::writeback::SourceOperation],
+    ceiling: &kiln_review_core::projection::disclosure::ViewCeiling,
+    scope: &kiln_review_core::projection::authority::EffectiveSourceScope,
 ) -> Result<
     (
-        Vec<kiln_core::projection::writeback::SourceOperation>,
+        Vec<kiln_review_core::projection::writeback::SourceOperation>,
         usize,
     ),
     String,
 > {
-    let max_entries = kiln_core::projection::writeback::MAX_OBSERVED_FILES;
+    let max_entries = kiln_review_core::projection::writeback::MAX_OBSERVED_FILES;
     let mut operations = Vec::new();
     let mut omitted_operations = 0usize;
     for operation in candidate_ops {
         let is_allowed = operation.changed_paths().into_iter().all(|path| {
             ceiling.allows(
-                kiln_core::projection::authority::SourceViewOperation::RetrieveResult,
+                kiln_review_core::projection::authority::SourceViewOperation::RetrieveResult,
                 path,
             ) && scope.permits(
-                kiln_core::projection::authority::SourceViewOperation::RetrieveResult,
+                kiln_review_core::projection::authority::SourceViewOperation::RetrieveResult,
                 path,
             )
         }) && match operation {
-            kiln_core::projection::writeback::SourceOperation::Fork { from, .. } => {
+            kiln_review_core::projection::writeback::SourceOperation::Fork { from, .. } => {
                 ceiling.allows(
-                    kiln_core::projection::authority::SourceViewOperation::RetrieveResult,
+                    kiln_review_core::projection::authority::SourceViewOperation::RetrieveResult,
                     from,
                 ) && scope.permits(
-                    kiln_core::projection::authority::SourceViewOperation::RetrieveResult,
+                    kiln_review_core::projection::authority::SourceViewOperation::RetrieveResult,
                     from,
                 )
             }

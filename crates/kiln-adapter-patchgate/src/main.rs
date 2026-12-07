@@ -8,9 +8,9 @@ use std::sync::atomic::AtomicBool;
 use kiln_adapter_patchgate::{
     PatchgateAdapter, PatchgateProfile, candidate_root, native_binding_identity, policy_identity,
 };
-use kiln_core::gating::{CandidateChange, CandidateSet, DependencyEdge};
-use kiln_core::review::{ReviewEffectPlan, ReviewEvaluationObservation};
-use kiln_core::types::{
+use kiln_ci_core::gating::{CandidateChange, CandidateSet, DependencyEdge};
+use kiln_review_core::review::{ReviewEffectPlan, ReviewEvaluationObservation};
+use kiln_types::{
     CandidateId, ContentId, EffectId, ExternalRef, PipelineRevisionId, PolicyId, ProviderProfileId,
 };
 use kiln_provider_api::PortFailure;

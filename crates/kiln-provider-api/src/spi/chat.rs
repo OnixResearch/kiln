@@ -8,7 +8,7 @@
 //! [`crate::PortFailure::Domain`] before any external side effect is attempted.
 
 /// Contract version for [`crate::spi::relay::MessagingPort`] payloads and capabilities.
-pub const MESSAGING_PORT_CONTRACT_VERSION_V1: u16 = kiln_core::types::CONTRACT_VERSION_V1;
+pub const MESSAGING_PORT_CONTRACT_VERSION_V1: u16 = kiln_types::CONTRACT_VERSION_V1;
 /// Upper bound for channel names in [`ChannelRef`].
 pub const MAX_CHANNEL_NAME_BYTES: usize = 128;
 /// Upper bound for thread/topic keys in [`ThreadKey`].
@@ -27,10 +27,10 @@ pub const MAX_CURSOR_BYTES: usize = 512;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChannelRef {
     Channel {
-        name: kiln_core::types::BoundedText,
+        name: kiln_types::BoundedText,
     },
     Direct {
-        recipients: Vec<kiln_core::types::BoundedText>,
+        recipients: Vec<kiln_types::BoundedText>,
     },
 }
 
@@ -45,14 +45,14 @@ impl ChannelRef {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
             return Err(crate::PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "invalid_channel",
                     "channel.name",
                     "channel name must be non-empty single-line text",
                 ),
             ));
         }
-        let bounded = kiln_core::types::BoundedText::new(
+        let bounded = kiln_types::BoundedText::new(
             trimmed.to_owned(),
             MAX_CHANNEL_NAME_BYTES,
             "channel.name",
@@ -68,7 +68,7 @@ impl ChannelRef {
     pub fn direct(recipients: Vec<String>) -> crate::PortResult<Self> {
         if recipients.is_empty() || recipients.len() > MAX_DIRECT_RECIPIENTS {
             return Err(crate::PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "invalid_direct_recipients",
                     "channel.recipients",
                     "direct message requires between 1 and 32 recipients",
@@ -80,14 +80,14 @@ impl ChannelRef {
             let trimmed = recipient.trim();
             if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
                 return Err(crate::PortFailure::Domain(
-                    kiln_core::types::Diagnostic::new(
+                    kiln_types::Diagnostic::new(
                         "invalid_recipient",
                         "channel.recipients",
                         "direct recipient must be non-empty single-line text",
                     ),
                 ));
             }
-            bounded.push(kiln_core::types::BoundedText::new(
+            bounded.push(kiln_types::BoundedText::new(
                 trimmed.to_owned(),
                 MAX_SENDER_ID_BYTES,
                 "channel.recipients",
@@ -116,7 +116,7 @@ impl ChannelRef {
 
 /// Provider-neutral thread or topic key within a channel.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
-pub struct ThreadKey(kiln_core::types::BoundedText);
+pub struct ThreadKey(kiln_types::BoundedText);
 
 impl ThreadKey {
     /// Construct a validated single-line thread/topic key.
@@ -128,7 +128,7 @@ impl ThreadKey {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
             return Err(crate::PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "invalid_thread_key",
                     "thread",
                     "thread key must be non-empty single-line text",
@@ -136,7 +136,7 @@ impl ThreadKey {
             ));
         }
         let bounded =
-            kiln_core::types::BoundedText::new(trimmed.to_owned(), MAX_THREAD_KEY_BYTES, "thread")?;
+            kiln_types::BoundedText::new(trimmed.to_owned(), MAX_THREAD_KEY_BYTES, "thread")?;
         Ok(Self(bounded))
     }
 
@@ -182,7 +182,7 @@ impl MessagingCapabilities {
             }
             if thread.as_str().len() > self.max_topic_bytes {
                 return Err(crate::PortFailure::Domain(
-                    kiln_core::types::Diagnostic::new(
+                    kiln_types::Diagnostic::new(
                         "topic_bound_exceeded",
                         "outbound.thread",
                         "thread/topic exceeds provider max_topic_bytes",
@@ -199,7 +199,7 @@ impl MessagingCapabilities {
     /// Returns [`crate::PortFailure::Domain`] when editing is unsupported or `body` is invalid.
     pub fn check_edit(
         &self,
-        id: &kiln_core::types::ExternalRef,
+        id: &kiln_types::ExternalRef,
         body: &str,
     ) -> crate::PortResult<()> {
         if !self.supports_edit {
@@ -218,7 +218,7 @@ impl MessagingCapabilities {
     /// Returns [`crate::PortFailure::Domain`] when reactions are unsupported or `emoji` is invalid.
     pub fn check_react(
         &self,
-        id: &kiln_core::types::ExternalRef,
+        id: &kiln_types::ExternalRef,
         emoji: &str,
     ) -> crate::PortResult<()> {
         if !self.supports_reactions {
@@ -236,7 +236,7 @@ impl MessagingCapabilities {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
         {
             return Err(crate::PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "invalid_reaction_emoji",
                     "react.emoji",
                     "emoji must be bounded ASCII `[A-Za-z0-9_+-]`",
@@ -254,11 +254,11 @@ impl MessagingCapabilities {
     pub fn check_poll(
         &self,
         cursor: Option<&crate::spi::relay::MessageCursor>,
-        limit: impl kiln_core::types::ByteBound,
+        limit: impl kiln_types::ByteBound,
     ) -> crate::PortResult<()> {
-        if !kiln_core::types::is_nonzero_bound(limit) {
+        if !kiln_types::is_nonzero_bound(limit) {
             return Err(crate::PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "invalid_poll_limit",
                     "poll.limit",
                     "poll limit must be at least 1",

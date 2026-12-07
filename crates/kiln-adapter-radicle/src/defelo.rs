@@ -1,7 +1,7 @@
 //! Bounded deployed Radicle CI broker adapter protocol.
 
-use kiln_core::trigger::{admit_trigger_poll_bound, admit_trigger_run_observation};
-use kiln_core::types::{Alias, CoreResult, Diagnostic, ExternalRef};
+use kiln_ci_core::trigger::{admit_trigger_poll_bound, admit_trigger_run_observation};
+use kiln_types::{Alias, CoreResult, Diagnostic, ExternalRef};
 use kiln_provider_api::{
     PortResult, TriggerEventKind, TriggerIntakePort, TriggerLifecyclePolicy, TriggerRequest,
     TriggerTerminal, TriggerWaitMode,

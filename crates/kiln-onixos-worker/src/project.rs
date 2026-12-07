@@ -9,10 +9,10 @@ use kiln_adapter_nix_eval::{
     BoundedNixEvalRuntime, NixEvalProcessOutput, NixEvalRuntime, ProcessInvocation,
 };
 use kiln_adapter_radicle::source::RadicleSourceShell;
-use kiln_core::source::{
+use kiln_ci_core::source::{
     GitEntryKind, GitSnapshotEntry, GitSnapshotLimits, build_git_snapshot_manifest,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use kiln_radicle_ci::project::{
     PROJECT_RESULT_FILE, PROJECT_RESULT_SCHEMA, ProjectSourceIntent, ProjectWorkerProfile,
     ProjectWorkerResult, RESOLVED_JOB_FILE, ResolvedWorkerJob, SOURCE_INTENT_FILE, SourceContext,
@@ -133,7 +133,7 @@ pub(super) fn execute(arguments: &[String]) -> Result<bool, String> {
             return Err("completed result changed its reserved source intent".into());
         }
         println!("{}", serde_json::to_string(&result).map_err(crate::text)?);
-        return Ok(outcome == kiln_core::domain::Outcome::Success);
+        return Ok(outcome == kiln_ci_core::domain::Outcome::Success);
     }
     let run_intent = bindings.root.join(PROJECT_INTENT_FILE);
     let job_path = bindings.root.join(RESOLVED_JOB_FILE);
@@ -261,7 +261,7 @@ pub(super) fn execute(arguments: &[String]) -> Result<bool, String> {
     )?;
     crate::store(&result_path, &result)?;
     println!("{}", serde_json::to_string(&result).map_err(crate::text)?);
-    Ok(outcome == kiln_core::domain::Outcome::Success)
+    Ok(outcome == kiln_ci_core::domain::Outcome::Success)
 }
 
 fn job_identity(job: &ResolvedWorkerJob) -> Result<ContentId, String> {

@@ -12,8 +12,8 @@ pub use profile::*;
 pub use replay::*;
 pub use workflow::*;
 
-use kiln_core::trigger::{admit_trigger_poll_bound, admit_trigger_run_observation};
-use kiln_core::types::{Alias, CONTRACT_VERSION_V1, CoreResult, Diagnostic, ExternalRef};
+use kiln_ci_core::trigger::{admit_trigger_poll_bound, admit_trigger_run_observation};
+use kiln_types::{Alias, CONTRACT_VERSION_V1, CoreResult, Diagnostic, ExternalRef};
 use kiln_provider_api::{
     PortResult, TriggerEventKind, TriggerIntakePort, TriggerLifecyclePolicy, TriggerRequest,
     TriggerTerminal, TriggerWaitMode,
@@ -172,7 +172,7 @@ pub fn run_protocol_with_policy<S: TriggerIntakePort>(
 
 #[cfg(test)]
 mod tests {
-    use kiln_core::types::RunId;
+    use kiln_types::RunId;
     use kiln_provider_api::{InfrastructureFailure, PortFailure, TriggerRun};
 
     use super::*;
@@ -299,14 +299,20 @@ mod tests {
     #[test]
     fn production_composition_has_no_fixture_direct_nix_or_core_provider_edge() {
         let main_source = include_str!("main.rs");
-        let core_manifest = include_str!("../../kiln-core/Cargo.toml");
+        let core_manifests = [
+            include_str!("../../kiln-types/Cargo.toml"),
+            include_str!("../../kiln-ci-core/Cargo.toml"),
+            include_str!("../../kiln-review-core/Cargo.toml"),
+        ];
         let provider_manifest = include_str!("../../kiln-provider-api/Cargo.toml");
 
         assert!(!main_source.contains("LocalFixtureService"));
         assert!(!main_source.contains("NixCheckService"));
         assert!(!main_source.contains("std::process::Command"));
-        assert!(!core_manifest.contains("kiln-adapter-radicle"));
-        assert!(!core_manifest.contains("radicle-cob"));
+        for core_manifest in core_manifests {
+            assert!(!core_manifest.contains("kiln-adapter-radicle"));
+            assert!(!core_manifest.contains("radicle-cob"));
+        }
         assert!(!provider_manifest.contains("kiln-adapter-radicle"));
         assert!(!provider_manifest.contains("radicle-cob"));
     }

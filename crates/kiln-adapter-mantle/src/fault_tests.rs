@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use kiln_core::build::{BuildEffectPlan, BuildEvaluationOutcome};
-use kiln_core::types::{
+use kiln_ci_core::build::{BuildEffectPlan, BuildEvaluationOutcome};
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
 use kiln_provider_api::{BuildPort, PortFailure, PortResult};

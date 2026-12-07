@@ -1,10 +1,10 @@
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AbsenceReason, AcceptanceObligation, AttemptUsage, Enrollment, FailureClass,
     IMPLEMENTATION_WORK_SCHEMA, ImplementationWork, ModelTurnObservation, SourceMapping, SourceRef,
     TerminalPolicy, VerificationOutcome, WorkBudget, WorkSourceKind, WorkerObservation,
     WorkerTerminalState,
 };
-use kiln_core::types::{ContentId, ExternalRef, ProviderProfileId};
+use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
 use kiln_implementer::{
     AUTO_COMPACT_SUPERSEDED_THRESHOLD, AUTO_VACUUM_REMOVED_THRESHOLD, Implementer,
 };
@@ -102,7 +102,7 @@ fn duplicate_deliveries_persist_as_one_work_version() {
     assert!(implementer.admit(&linked, Some(&mapping)).is_ok());
     assert!(matches!(
         implementer.admit(&linked, Some(&mapping)),
-        Ok(kiln_core::implementation::AdmissionDecision::Duplicate { .. })
+        Ok(kiln_impl_core::AdmissionDecision::Duplicate { .. })
     ));
     drop(implementer);
     let mut reopened = open(path.as_path());
@@ -116,7 +116,7 @@ fn duplicate_deliveries_persist_as_one_work_version() {
     );
     assert!(matches!(
         reopened.admit(&linked, Some(&mapping)),
-        Ok(kiln_core::implementation::AdmissionDecision::Duplicate { .. })
+        Ok(kiln_impl_core::AdmissionDecision::Duplicate { .. })
     ));
 }
 
@@ -258,7 +258,7 @@ fn stale_fence_is_refused_after_restart_and_replacement() {
         .unwrap_or_else(|| unreachable!());
     assert_eq!(
         stored.phase,
-        kiln_core::implementation::AttemptPhase::CandidateProduced
+        kiln_impl_core::AttemptPhase::CandidateProduced
     );
 }
 
@@ -437,7 +437,7 @@ fn retained_observations_survive_restart_without_rewriting_first_metrics()
     );
     assert_eq!(
         retained.phase,
-        kiln_core::implementation::AttemptPhase::Claimed
+        kiln_impl_core::AttemptPhase::Claimed
     );
     assert_eq!(retained.ended_at_ms, None);
     assert_eq!(retained.verification, None);
@@ -672,8 +672,8 @@ fn consumed_budget_survives_restart() {
 // r[verify kiln.implementation.integration] r[verify kiln.implementation.source_status.scenario.close]
 #[test]
 fn verified_candidate_reaches_integrated_and_source_reconciled() {
-    use kiln_core::change_review::{CiCheck, CiFact};
-    use kiln_core::implementation::{
+    use kiln_review_core::change_review::{CiCheck, CiFact};
+    use kiln_impl_core::{
         CANDIDATE_HANDOFF_SCHEMA, CandidateEvidence, CandidateHandoff, CandidateVerification,
         EvidenceKind, EvidenceOutcome, INTEGRATION_SCHEMA, IntegrationReceipt, PUBLICATION_SCHEMA,
         PublicationPhase, PublicationPlan, SOURCE_STATUS_SCHEMA, SourceAction, SourceStatusPlan,
@@ -722,7 +722,7 @@ fn verified_candidate_reaches_integrated_and_source_reconciled() {
         candidate: reference("commit", "candidate"),
         tree: reference("tree", "tree"),
         changed_paths: vec!["crates/src/lib.rs".to_string()],
-        acceptance_digest: kiln_core::implementation::acceptance_digest(&work)
+        acceptance_digest: kiln_impl_core::acceptance_digest(&work)
             .unwrap_or_else(|_| unreachable!()),
         verification_profile: work.verification_profile.clone(),
         toolchain: content('7'),
@@ -843,7 +843,7 @@ fn verified_candidate_reaches_integrated_and_source_reconciled() {
         merge_commit: merge_commit.clone(),
         base_ref: publication.base_branch.clone(),
         base_head: merge_commit,
-        mapping: kiln_core::implementation::IntegrationMapping {
+        mapping: kiln_impl_core::IntegrationMapping {
             expected_base: publication.base.clone(),
             candidate_tree: publication.tree.clone(),
             landed_tree: publication.tree.clone(),
@@ -928,14 +928,14 @@ fn racing_callbacks(
 ) -> Result<
     (
         ImplementationWork,
-        kiln_core::implementation::ImplementationAttempt,
-        kiln_core::implementation::CandidateHandoff,
-        kiln_core::implementation::CandidateVerification,
+        kiln_impl_core::ImplementationAttempt,
+        kiln_impl_core::CandidateHandoff,
+        kiln_impl_core::CandidateVerification,
     ),
     Box<dyn std::error::Error>,
 > {
-    use kiln_core::change_review::{CiCheck, CiFact};
-    use kiln_core::implementation::{
+    use kiln_review_core::change_review::{CiCheck, CiFact};
+    use kiln_impl_core::{
         CANDIDATE_HANDOFF_SCHEMA, CandidateEvidence, CandidateHandoff, CandidateVerification,
         DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, EvidenceKind, EvidenceOutcome,
         ImplementationDispatchPlan, VERIFICATION_SCHEMA, WorkspaceIsolation,
@@ -1004,7 +1004,7 @@ fn racing_callbacks(
         candidate: reference("commit", "racing-candidate"),
         tree: reference("tree", "racing-tree"),
         changed_paths: vec!["crates/src/lib.rs".into()],
-        acceptance_digest: kiln_core::implementation::acceptance_digest(&work)
+        acceptance_digest: kiln_impl_core::acceptance_digest(&work)
             .map_err(|e| e.message)?,
         verification_profile: work.verification_profile.clone(),
         toolchain: content('7'),
@@ -1056,7 +1056,7 @@ fn racing_callbacks(
 #[test]
 fn completion_before_cancel_retains_exact_evidence_across_restart()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kiln_core::implementation::AttemptPhase;
+    use kiln_impl_core::AttemptPhase;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("implementation.db");
     let (work, attempt, handoff, verification) = racing_callbacks(&path)?;
@@ -1171,7 +1171,7 @@ fn completion_before_cancel_retains_exact_evidence_across_restart()
 #[test]
 fn cancel_before_late_completion_requires_observed_termination_across_restart()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kiln_core::implementation::AttemptPhase;
+    use kiln_impl_core::AttemptPhase;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("implementation.db");
     let (work, attempt, handoff, verification) = racing_callbacks(&path)?;
@@ -1330,7 +1330,7 @@ fn possible_dispatch_requires_recovery_and_unknown_retry_is_fenced()
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("implementation.db");
     let mut store = open(&path);
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, ImplementationDispatchPlan,
         WorkspaceIsolation,
     };
@@ -1438,7 +1438,7 @@ fn possible_dispatch_requires_recovery_and_unknown_retry_is_fenced()
 #[test]
 fn an_older_attempt_writer_cannot_erase_a_recorded_launch() -> Result<(), Box<dyn std::error::Error>>
 {
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         AttemptLedger, DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace,
         ImplementationDispatchPlan, TransportLaunch, TransportStart, WorkspaceIsolation,
     };
@@ -1560,7 +1560,7 @@ struct PublishedLaunches {
 #[test]
 fn the_sent_request_is_recorded_beside_launches_an_older_binary_still_reads()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, FrozenRequest,
         ImplementationDispatchPlan, TransportLaunch, TransportStart, WorkspaceIsolation,
     };
@@ -1708,7 +1708,7 @@ fn the_sent_request_is_recorded_beside_launches_an_older_binary_still_reads()
 #[test]
 fn a_read_only_ledger_reads_the_dispatch_record_and_never_writes()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, FrozenRequest,
         ImplementationDispatchPlan, TransportLaunch, TransportStart, WorkspaceIsolation,
     };
@@ -1861,7 +1861,7 @@ fn a_read_only_ledger_reads_the_dispatch_record_and_never_writes()
 #[test]
 fn before_effect_settlement_survives_restart_without_reconciliation()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         AttemptPhase, DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, FailureClass,
         ImplementationDispatchPlan, WorkspaceIsolation,
     };
@@ -1911,7 +1911,7 @@ fn before_effect_settlement_survives_restart_without_reconciliation()
             .settle_dispatch_without_execution(&attempt.identity, attempt.fence, 1, "refused")
             .is_err()
     );
-    let launch = kiln_core::implementation::TransportLaunch {
+    let launch = kiln_impl_core::TransportLaunch {
         lattice_program: "/nix/store/a-lattice/bin/lattice".into(),
         executable_blake3: content('b'),
         state_directory: "/var/lib/lattice/a".into(),
@@ -1952,7 +1952,7 @@ fn before_effect_settlement_survives_restart_without_reconciliation()
 #[test]
 fn cancelled_and_superseded_attempts_lose_unexpired_authority_atomically()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kiln_core::implementation::{AttemptPhase, SupersessionRule};
+    use kiln_impl_core::{AttemptPhase, SupersessionRule};
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("implementation.db");
     let mut store = open(&path);
@@ -1998,7 +1998,7 @@ fn cancelled_and_superseded_attempts_lose_unexpired_authority_atomically()
 #[test]
 fn finish_active_resolves_only_its_exact_frozen_work_across_restart()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kiln_core::implementation::SupersessionRule;
+    use kiln_impl_core::SupersessionRule;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("work.db");
     let original = work();
@@ -2106,7 +2106,7 @@ fn finish_active_resolves_only_its_exact_frozen_work_across_restart()
 #[test]
 fn abort_active_replaced_and_expired_fences_never_resolve_history()
 -> Result<(), Box<dyn std::error::Error>> {
-    use kiln_core::implementation::SupersessionRule;
+    use kiln_impl_core::SupersessionRule;
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("work.db");
     let original = work();
@@ -2143,7 +2143,7 @@ fn abort_active_replaced_and_expired_fences_never_resolve_history()
 // r[verify kiln.implementation.plan_review.scenario.blocked]
 #[test]
 fn opted_in_work_is_claimed_only_after_its_plan_is_accepted() {
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         ImplementationPlan, PLAN_REVIEW_POLICY_SCHEMA, PLAN_SCHEMA, PlanDecision, PlanGate,
         PlanReviewCommand, PlanReviewPolicy, PlanReviewResult, PlanStep, PlanVerdict,
     };
@@ -2247,7 +2247,7 @@ struct CountingMirror(Arc<std::sync::atomic::AtomicUsize>);
 impl kiln_implementer::MirrorObserver for CountingMirror {
     fn reconcile(
         &mut self,
-        snapshots: &[kiln_core::implementation::swarm::AttemptSnapshot],
+        snapshots: &[kiln_impl_core::swarm::AttemptSnapshot],
         _now_ms: u64,
     ) -> Result<(), String> {
         self.0.fetch_add(

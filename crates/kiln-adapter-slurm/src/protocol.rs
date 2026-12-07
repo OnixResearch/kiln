@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use bounded_exec::ExecutionLimits;
-use kiln_core::domain::Outcome;
-use kiln_core::remote::{RemoteAction, RemoteCapability, RemoteProfile};
-use kiln_core::types::{
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::remote::{RemoteAction, RemoteCapability, RemoteProfile};
+use kiln_types::{
     AttemptId, ContentId, CoreResult, Diagnostic, EffectId, ExternalRef, PipelineRevisionId,
     ProviderProfileId,
 };
@@ -1866,7 +1866,7 @@ fn contains_control_chars_except_newlines(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use kiln_core::types::BLAKE3_HEX_BYTES;
+    use kiln_types::BLAKE3_HEX_BYTES;
 
     use super::*;
 

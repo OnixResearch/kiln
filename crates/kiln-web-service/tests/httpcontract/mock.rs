@@ -1,5 +1,5 @@
 pub struct Backend {
-    pub plan: Option<kiln_core::workflow::WorkflowEffectPlan>,
+    pub plan: Option<kiln_ci_core::workflow::WorkflowEffectPlan>,
     pub dispatches: usize,
     pub recoveries: usize,
     pub observations: usize,
@@ -40,12 +40,12 @@ impl Backend {
 }
 
 struct FakeWorkflow {
-    profile: kiln_core::provider::CapabilityProfile,
+    profile: kiln_ci_core::provider::CapabilityProfile,
     backend: std::sync::Arc<parking_lot::Mutex<Backend>>,
 }
 
 pub fn new_workflow_port(
-    profile: kiln_core::provider::CapabilityProfile,
+    profile: kiln_ci_core::provider::CapabilityProfile,
     backend: std::sync::Arc<parking_lot::Mutex<Backend>>,
 ) -> Box<dyn kiln_provider_api::WorkflowPort + Send> {
     Box::new(FakeWorkflow { profile, backend })
@@ -53,9 +53,9 @@ pub fn new_workflow_port(
 
 fn require_plan(
     state: &Backend,
-) -> kiln_provider_api::PortResult<&kiln_core::workflow::WorkflowEffectPlan> {
+) -> kiln_provider_api::PortResult<&kiln_ci_core::workflow::WorkflowEffectPlan> {
     state.plan.as_ref().ok_or_else(|| {
-        kiln_provider_api::PortFailure::Domain(kiln_core::types::Diagnostic::new(
+        kiln_provider_api::PortFailure::Domain(kiln_types::Diagnostic::new(
             "missing_plan",
             "workflow.plan",
             "Fixture plan absent",
@@ -64,14 +64,14 @@ fn require_plan(
 }
 
 impl kiln_provider_api::WorkflowPort for FakeWorkflow {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.profile
     }
 
     fn dispatch(
         &mut self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut state = self.backend.lock();
         state.dispatches = state.dispatches.saturating_add(1);
         state.plan = Some(plan.clone());
@@ -92,7 +92,7 @@ impl kiln_provider_api::WorkflowPort for FakeWorkflow {
             .is_some_and(|sets| !sets.contains(&selected))
         {
             return Err(kiln_provider_api::PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "route_not_registered",
                     "workflow.nodes",
                     "No exact registered route for selected graph",
@@ -120,13 +120,13 @@ impl kiln_provider_api::WorkflowPort for FakeWorkflow {
 
     fn recover_dispatch(
         &mut self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut state = self.backend.lock();
         state.recoveries = state.recoveries.saturating_add(1);
         if state.plan.as_ref() != Some(plan) {
             return Err(kiln_provider_api::PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "plan_mismatch",
                     "workflow.plan",
                     "Recovered plan differs from dispatched plan",
@@ -138,8 +138,8 @@ impl kiln_provider_api::WorkflowPort for FakeWorkflow {
 
     fn observe(
         &mut self,
-        _: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        _: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut state = self.backend.lock();
         state.observations = state.observations.saturating_add(1);
         let plan = require_plan(&state)?;
@@ -148,13 +148,13 @@ impl kiln_provider_api::WorkflowPort for FakeWorkflow {
 
     fn control(
         &mut self,
-        request: &kiln_core::workflow::WorkflowControlRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        request: &kiln_ci_core::workflow::WorkflowControlRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         let mut state = self.backend.lock();
         state.controls = state.controls.saturating_add(1);
         if request.expected_sequence != state.sequence {
             return Err(kiln_provider_api::PortFailure::Domain(
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "sequence_mismatch",
                     "workflow.control",
                     "Expected control sequence mismatch",
@@ -177,26 +177,26 @@ impl kiln_provider_api::WorkflowPort for FakeWorkflow {
 
     fn reconcile(
         &mut self,
-        id: &kiln_core::types::EffectId,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowObservation> {
+        id: &kiln_types::EffectId,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowObservation> {
         self.observe(id)
     }
 
     fn read_log(
         &mut self,
-        request: &kiln_core::workflow::WorkflowLogReadRequest,
-    ) -> kiln_provider_api::PortResult<kiln_core::workflow::WorkflowLogChunk> {
+        request: &kiln_ci_core::workflow::WorkflowLogReadRequest,
+    ) -> kiln_provider_api::PortResult<kiln_ci_core::workflow::WorkflowLogChunk> {
         let start = request.cursor.max(4);
         let retained = b"line\n";
         let retained_len = u64::try_from(retained.len()).map_err(|_| {
-            kiln_provider_api::PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            kiln_provider_api::PortFailure::Domain(kiln_types::Diagnostic::new(
                 "log_length_overflow",
                 "workflow.log",
                 "Retained log length exceeds u64",
             ))
         })?;
         let offset = usize::try_from(start.saturating_sub(4).min(retained_len)).map_err(|_| {
-            kiln_provider_api::PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            kiln_provider_api::PortFailure::Domain(kiln_types::Diagnostic::new(
                 "log_offset_overflow",
                 "workflow.log",
                 "Retained log offset exceeds usize",
@@ -208,8 +208,8 @@ impl kiln_provider_api::WorkflowPort for FakeWorkflow {
             .copied()
             .take(request.max_bytes)
             .collect();
-        Ok(kiln_core::workflow::WorkflowLogChunk {
-            reference: kiln_core::workflow::WorkflowLogReference {
+        Ok(kiln_ci_core::workflow::WorkflowLogChunk {
+            reference: kiln_ci_core::workflow::WorkflowLogReference {
                 node_id: request.node_id.clone(),
                 stream: request.stream,
                 reference: crate::reply::make_ref("lattice", "log", "native-log")?,

@@ -6,13 +6,11 @@ use std::{
     path::{Component, Path},
 };
 
-use kiln_core::{
-    implementation::campaign::{
-        CampaignState, Freshness, MAX_CONTEXT_ITEMS, MAX_CONTEXT_MANIFEST_BYTES, MemberBinding,
-        PendingEffect, RetainedAttemptContext,
-    },
-    types::ContentId,
+use kiln_impl_core::campaign::{
+    CampaignState, Freshness, MAX_CONTEXT_ITEMS, MAX_CONTEXT_MANIFEST_BYTES, MemberBinding,
+    PendingEffect, RetainedAttemptContext,
 };
+use kiln_types::ContentId;
 use kiln_implementer::campaign::{CampaignObservation, CampaignStore};
 use serde_json::{Value, json};
 
@@ -98,7 +96,7 @@ pub(super) fn retain(
     mut version: u64,
     state: &CampaignState,
     member: &str,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     projections: &Projections,
 ) -> Result<u64, String> {
     let binding = selected_member_binding(&state.contract, member)?;

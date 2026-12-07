@@ -26,7 +26,10 @@ path = "src/bin/implementer.rs"
 lattice-workflow-contract.workspace = true
 
 [dependencies]
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-impl-core.workspace = true
+kiln-review-core.workspace = true
+kiln-types.workspace = true
 kiln-forge-shell.workspace = true
 kiln-implementer.workspace = true
 kiln-provider-api.workspace = true

@@ -1,9 +1,9 @@
 //! Attention item builders for unknown attempt terminations and dispatch recovery.
 
 fn build_unknown_attempt_item(
-    attempt: &kiln_core::implementation::ImplementationAttempt,
-    work: Option<&kiln_core::implementation::ImplementationWork>,
-    campaigns: &[(kiln_core::implementation::campaign::CampaignState, u64)],
+    attempt: &kiln_impl_core::ImplementationAttempt,
+    work: Option<&kiln_impl_core::ImplementationWork>,
+    campaigns: &[(kiln_impl_core::campaign::CampaignState, u64)],
     now_ms: u64,
 ) -> super::super::data::UnifiedAttentionItem {
     let cairn_change = work.and_then(super::super::merge::cairn_change_for_work);
@@ -68,9 +68,9 @@ fn build_unknown_attempt_item(
 }
 
 fn build_dispatch_recovery_item(
-    attempt: &kiln_core::implementation::ImplementationAttempt,
-    work: Option<&kiln_core::implementation::ImplementationWork>,
-    campaigns: &[(kiln_core::implementation::campaign::CampaignState, u64)],
+    attempt: &kiln_impl_core::ImplementationAttempt,
+    work: Option<&kiln_impl_core::ImplementationWork>,
+    campaigns: &[(kiln_impl_core::campaign::CampaignState, u64)],
     now_ms: u64,
 ) -> super::super::data::UnifiedAttentionItem {
     let cairn_change = work.and_then(super::super::merge::cairn_change_for_work);
@@ -132,9 +132,9 @@ fn build_dispatch_recovery_item(
 }
 
 pub(super) fn append_attempt_items(
-    ledger: &kiln_core::implementation::AttemptLedger,
-    work_by_id: &std::collections::BTreeMap<String, &kiln_core::implementation::ImplementationWork>,
-    campaigns: &[(kiln_core::implementation::campaign::CampaignState, u64)],
+    ledger: &kiln_impl_core::AttemptLedger,
+    work_by_id: &std::collections::BTreeMap<String, &kiln_impl_core::ImplementationWork>,
+    campaigns: &[(kiln_impl_core::campaign::CampaignState, u64)],
     now_ms: u64,
     sink: &mut super::super::data::AttentionSink,
 ) {

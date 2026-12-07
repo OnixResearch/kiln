@@ -7,11 +7,11 @@
     )
 )]
 
-use kiln_core::remote::{
+use kiln_ci_core::remote::{
     RemoteAction, RemoteCapability, RemoteObservation, RemoteProfile, admit_action,
     admit_remote_capability, admit_remote_completion, disconnected_remote_observation,
 };
-use kiln_core::types::ExternalRef;
+use kiln_types::ExternalRef;
 use kiln_provider_api::{
     PortResult, RemoteExecutionPort, RemoteLifecyclePort, RemoteTransportObservation,
 };
@@ -96,8 +96,8 @@ pub fn cancel_operation<T: RemoteExecutionPort>(
 mod tests {
     use std::collections::BTreeSet;
 
-    use kiln_core::domain::Outcome;
-    use kiln_core::types::{
+    use kiln_ci_core::domain::Outcome;
+    use kiln_types::{
         AttemptId, ContentId, Diagnostic, EffectId, PipelineRevisionId, ProviderProfileId,
     };
 

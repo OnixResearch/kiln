@@ -1,12 +1,12 @@
 pub(crate) fn dispatch_branch_effect(
     mode: kiln_implementer::native_publication::NativeGitDispatch,
-    plan: &kiln_core::implementation::NativeGitPlan,
+    plan: &kiln_impl_core::NativeGitPlan,
     remote: &kiln_adapter_git::native_publication::NativeRemoteProfile,
     git: (
         &git2::Repository,
         &impl Fn(&str, Option<&str>, git2::CredentialType) -> Result<git2::Cred, git2::Error>,
     ),
-) -> Result<Option<kiln_core::implementation::NativeGitObservation>, String> {
+) -> Result<Option<kiln_impl_core::NativeGitObservation>, String> {
     if mode != kiln_implementer::native_publication::NativeGitDispatch::FirstDispatch {
         return Ok(Some(super::support::read_branch_observation(
             git.0, remote, plan, git.1,
@@ -24,7 +24,7 @@ pub(crate) fn dispatch_branch_effect(
         .map_err(super::support::text)?;
     if remote_target != Some(expected_old) {
         return Ok(Some(
-            kiln_core::implementation::NativeGitObservation::Rejected {
+            kiln_impl_core::NativeGitObservation::Rejected {
                 operation: plan.branch_operation.clone(),
                 code: "target_advanced".into(),
                 reason: "remote target advanced before candidate branch publication".into(),
@@ -48,13 +48,13 @@ pub(crate) fn dispatch_branch_effect(
 
 pub(crate) fn dispatch_target_effect(
     mode: kiln_implementer::native_publication::NativeGitDispatch,
-    plan: &kiln_core::implementation::NativeGitPlan,
+    plan: &kiln_impl_core::NativeGitPlan,
     remote: &kiln_adapter_git::native_publication::NativeRemoteProfile,
     git: (
         &git2::Repository,
         &impl Fn(&str, Option<&str>, git2::CredentialType) -> Result<git2::Cred, git2::Error>,
     ),
-) -> Result<Option<kiln_core::implementation::NativeGitObservation>, String> {
+) -> Result<Option<kiln_impl_core::NativeGitObservation>, String> {
     if let Some(blocked) = super::support::branch_guard_observation(git.0, remote, plan, git.1)? {
         return Ok(Some(blocked));
     }
@@ -88,10 +88,10 @@ pub(crate) fn verify_final_refs(
     remote: &kiln_adapter_git::native_publication::NativeRemoteProfile,
     integration: &mut kiln_implementer::native_publication::NativeGitEffectReservation,
     credential: &impl Fn(&str, Option<&str>, git2::CredentialType) -> Result<git2::Cred, git2::Error>,
-) -> Result<Option<kiln_core::implementation::NativeGitReceipt>, String> {
+) -> Result<Option<kiln_impl_core::NativeGitReceipt>, String> {
     let is_branch_exact = matches!(
         super::support::read_branch_observation(repository, remote, &integration.plan, credential)?,
-        kiln_core::implementation::NativeGitObservation::Branch {
+        kiln_impl_core::NativeGitObservation::Branch {
             ref remote,
             ref branch_ref,
             ref commit,
@@ -101,7 +101,7 @@ pub(crate) fn verify_final_refs(
     );
     let is_target_exact = matches!(
         super::support::read_target_observation(repository, remote, &integration.plan, credential)?,
-        kiln_core::implementation::NativeGitObservation::Target {
+        kiln_impl_core::NativeGitObservation::Target {
             ref remote,
             ref target_ref,
             ref resulting,

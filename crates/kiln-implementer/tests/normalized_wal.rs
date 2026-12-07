@@ -6,25 +6,25 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::thread;
 
-use kiln_core::fleet::drift::{
+use kiln_fleet_core::drift::{
     ConditionStatus, MachineCondition, MachineConditionKind, MachineObservedStatus,
     SpecUpdateRequest,
 };
-use kiln_core::fleet::finalizers::{FinalizerCommand, FinalizerKey, TargetOutcome};
-use kiln_core::fleet::scheduling::{FleetDisruptionBudget, MachineTaint, TaintEffect};
-use kiln_core::fleet::watch::WatchError;
-use kiln_core::fleet::{
+use kiln_fleet_core::finalizers::{FinalizerCommand, FinalizerKey, TargetOutcome};
+use kiln_fleet_core::scheduling::{FleetDisruptionBudget, MachineTaint, TaintEffect};
+use kiln_fleet_core::watch::WatchError;
+use kiln_fleet_core::{
     BoardPostKind, ClaimCommand, ClaimOutcome, FleetAgent, FleetEffect, MentionTarget, Observation,
     Placement, SessionWorkspace, SpawnMemberRequest, SwarmEnvelope, SwarmMemberState, SwarmRole,
     SwarmRunConfig, parse_scope,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AcceptanceObligation, DEFAULT_LEASE_MS, DISPATCH_PLAN_SCHEMA, DispatchControls,
     DispatchWorkspace, Enrollment, IMPLEMENTATION_WORK_SCHEMA, INTERACTIVE_AGENT_EFFECT,
     INTERACTIVE_PROVIDER_PROFILE, ImplementationAttempt, ImplementationDispatchPlan,
     ImplementationWork, SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind, WorkspaceIsolation,
 };
-use kiln_core::types::{ContentId, Diagnostic, ExternalRef, ProviderProfileId};
+use kiln_types::{ContentId, Diagnostic, ExternalRef, ProviderProfileId};
 use kiln_implementer::{DualWriteMode, Implementer};
 
 fn enrollment() -> Enrollment {
@@ -752,9 +752,9 @@ fn full_enrollment() -> Enrollment {
     }
 }
 
-fn sample_work(issue: &str, path: &str, idx: usize) -> Result<kiln_core::implementation::ImplementationWork, String> {
+fn sample_work(issue: &str, path: &str, idx: usize) -> Result<kiln_impl_core::ImplementationWork, String> {
     let ver = ContentId::from_blake3_hex(format!("{idx:064x}")).map_err(diag_str)?;
-    Ok(kiln_core::implementation::ImplementationWork {
+    Ok(kiln_impl_core::ImplementationWork {
         schema: IMPLEMENTATION_WORK_SCHEMA.to_owned(),
         revision: 1,
         actor: "operator".to_owned(),
@@ -1382,7 +1382,7 @@ fn legacy_blob_db_auto_migrates_losslessly_on_first_open() -> Result<(), String>
     let state_after = reopened_again.fleet_state()?;
     assert!(matches!(
         state_after.machine_pauses.get("aspen2"),
-        Some(kiln_core::fleet::scheduling::PauseState::Paused { .. })
+        Some(kiln_fleet_core::scheduling::PauseState::Paused { .. })
     ));
     assert_eq!(state_after.sessions, expected_state.sessions);
     assert_eq!(state_after.decisions, expected_state.decisions);

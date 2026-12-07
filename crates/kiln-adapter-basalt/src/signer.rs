@@ -9,12 +9,12 @@
 use basalt::authority_core::BasaltPolicyRef;
 use basalt::kiln::{Request, Verifier};
 use basalt::ucan_enforcement::bind_enforcement_action;
-use kiln_core::implementation::authority::{
+use kiln_impl_core::authority::{
     AUTHORITY_NONCE_BYTES, AUTHORITY_SIGNATURE_BYTES, AuthorityCredential, AuthorityRequest,
     HolderInvocationSigner,
 };
-use kiln_core::implementation::grant::GrantRole;
-use kiln_core::types::{CoreResult, Diagnostic};
+use kiln_impl_core::grant::GrantRole;
+use kiln_types::{CoreResult, Diagnostic};
 use ucan::{
     AudienceDid, ED25519_SECRET_KEY_BYTES, Ed25519InMemorySigner, HolderInvocationLimits,
     HolderInvocationNonce, HolderInvocationSigningRequest, TokenSigner, VerificationLimits,

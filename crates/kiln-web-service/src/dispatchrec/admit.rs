@@ -1,9 +1,9 @@
 pub(super) struct AdmissionContext<'a> {
     pub(super) config: &'a super::RecoveryConfig,
     pub(super) database: &'a std::path::Path,
-    pub(super) work: Option<&'a kiln_core::implementation::WorkLedger>,
-    pub(super) ledger: &'a kiln_core::implementation::AttemptLedger,
-    pub(super) attempt: &'a kiln_core::implementation::ImplementationAttempt,
+    pub(super) work: Option<&'a kiln_impl_core::WorkLedger>,
+    pub(super) ledger: &'a kiln_impl_core::AttemptLedger,
+    pub(super) attempt: &'a kiln_impl_core::ImplementationAttempt,
 }
 
 pub(super) fn pinned_request_admitted(ctx: &AdmissionContext<'_>) -> bool {
@@ -41,7 +41,7 @@ pub(super) fn pinned_request_admitted(ctx: &AdmissionContext<'_>) -> bool {
                 &ctx.config.request_digest,
             )
             .is_ok()
-        && kiln_core::implementation::admit_dispatch_plan(work, ctx.attempt, plan)
+        && kiln_impl_core::admit_dispatch_plan(work, ctx.attempt, plan)
             .is_ok_and(|identity| identity == reservation.plan)
         && plan.provider_profile == reservation.provider_profile
         && kiln_adapter_lattice::admit_implementation_request(
@@ -65,14 +65,14 @@ pub(super) fn recovery_admitted(ctx: &AdmissionContext<'_>, now_ms: u64) -> bool
             .is_current(&ctx.attempt.identity, ctx.attempt.fence, now_ms)
         && matches!(
             ctx.attempt.phase,
-            kiln_core::implementation::AttemptPhase::Claimed
-                | kiln_core::implementation::AttemptPhase::Executing
+            kiln_impl_core::AttemptPhase::Claimed
+                | kiln_impl_core::AttemptPhase::Executing
         )
         && ctx.attempt.workflow.is_none()
         && ctx.ledger.dispatch_requires_recovery(&ctx.attempt.identity)
 }
 
-pub(super) fn exact_query(target: &str) -> Option<(kiln_core::types::ContentId, u64)> {
+pub(super) fn exact_query(target: &str) -> Option<(kiln_types::ContentId, u64)> {
     let query = target.strip_prefix(super::ROUTE)?.strip_prefix('?')?;
     let (attempt, fence) = query.strip_prefix("attempt=")?.split_once("&fence=")?;
     if attempt.len() != blake3::OUT_LEN * 2
@@ -86,7 +86,7 @@ pub(super) fn exact_query(target: &str) -> Option<(kiln_core::types::ContentId, 
         return None;
     }
     Some((
-        kiln_core::types::ContentId::from_blake3_hex(attempt.to_owned()).ok()?,
+        kiln_types::ContentId::from_blake3_hex(attempt.to_owned()).ok()?,
         fence.parse::<u64>().ok().filter(|fence| *fence > 0)?,
     ))
 }

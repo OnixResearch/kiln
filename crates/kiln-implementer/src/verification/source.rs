@@ -1,5 +1,5 @@
 use super::{VerifierAuthority, process, text};
-use kiln_core::implementation::{CandidateHandoff, ImplementationWork};
+use kiln_impl_core::{CandidateHandoff, ImplementationWork};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;

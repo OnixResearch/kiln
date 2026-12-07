@@ -2,13 +2,13 @@
 //! object on stdout on success, nothing on stdout on refusal, and no write.
 #![cfg(target_os = "linux")]
 
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AcceptanceObligation, DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace, Enrollment,
     FrozenRequest, IMPLEMENTATION_WORK_SCHEMA, ImplementationDispatchPlan, ImplementationWork,
     SourceRef, TerminalPolicy, TransportLaunch, TransportStart, WorkBudget, WorkSourceKind,
     WorkspaceIsolation,
 };
-use kiln_core::types::{ContentId, ExternalRef, ProviderProfileId};
+use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
 use kiln_implementer::Implementer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -115,7 +115,7 @@ fn refused(output: &Output, reason: &str) {
 /// and the query inputs and flags of the report mode under `root`.
 struct Bound {
     owner: Implementer,
-    attempt: kiln_core::implementation::ImplementationAttempt,
+    attempt: kiln_impl_core::ImplementationAttempt,
     reserved: ContentId,
     admitted: Vec<u8>,
     args: Vec<(&'static str, String)>,

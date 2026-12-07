@@ -1,8 +1,8 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
-use kiln_core::domain::{Event, Outcome, State};
-use kiln_core::operations::JournalRecord;
-use kiln_core::types::{
+use kiln_ci_core::domain::{Event, Outcome, State};
+use kiln_ci_core::operations::JournalRecord;
+use kiln_types::{
     AttemptId, CONTRACT_VERSION_V1, CoreResult, Diagnostic, ExternalRef, ProviderProfileId, RunId,
     StreamId,
 };

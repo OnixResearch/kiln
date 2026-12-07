@@ -48,16 +48,16 @@ pub(super) fn normalize_outcome_filter(raw: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn outcome_name(outcome: kiln_core::domain::Outcome) -> &'static str {
+pub(super) fn outcome_name(outcome: kiln_ci_core::domain::Outcome) -> &'static str {
     match outcome {
-        kiln_core::domain::Outcome::Pending => "pending",
-        kiln_core::domain::Outcome::Success => "success",
-        kiln_core::domain::Outcome::DomainFailure => "domain_failure",
-        kiln_core::domain::Outcome::Denied => "denied",
-        kiln_core::domain::Outcome::Cancelled => "cancelled",
-        kiln_core::domain::Outcome::TimedOut => "timed_out",
-        kiln_core::domain::Outcome::ProviderError => "provider_error",
-        kiln_core::domain::Outcome::Unknown => "unknown",
+        kiln_ci_core::domain::Outcome::Pending => "pending",
+        kiln_ci_core::domain::Outcome::Success => "success",
+        kiln_ci_core::domain::Outcome::DomainFailure => "domain_failure",
+        kiln_ci_core::domain::Outcome::Denied => "denied",
+        kiln_ci_core::domain::Outcome::Cancelled => "cancelled",
+        kiln_ci_core::domain::Outcome::TimedOut => "timed_out",
+        kiln_ci_core::domain::Outcome::ProviderError => "provider_error",
+        kiln_ci_core::domain::Outcome::Unknown => "unknown",
     }
 }
 

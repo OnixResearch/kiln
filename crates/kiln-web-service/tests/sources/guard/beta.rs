@@ -148,16 +148,16 @@ fn init_three_commit_repo(
 
 fn check_read_only_fails_closed(
     browser: &kiln_web_service::sources::Browser,
-    adm_a: &kiln_core::projection::AdmittedRepository,
+    adm_a: &kiln_review_core::projection::AdmittedRepository,
     repos: &[kiln_web_service::sources::RestrictedSourceRepo<'_>],
-    handle_key: &kiln_core::projection::disclosure::HandleKey,
+    handle_key: &kiln_review_core::projection::disclosure::HandleKey,
 ) -> crate::helpers::TestResult {
     // ReadContent-only (without Discover) MUST fail closed on file?path=
     let read_only_fix = crate::guard::setup::direct_fixture(
         adm_a.identity(),
         &[(
             crate::guard::setup::path_scope("src/main.rs", false)?,
-            vec![kiln_core::projection::authority::SourceViewOperation::ReadContent],
+            vec![kiln_review_core::projection::authority::SourceViewOperation::ReadContent],
         )],
     );
     let mut ro_session = crate::guard::session::SignedClient::from_fixture(
@@ -198,7 +198,7 @@ fn restricted_file_path_requires_discover_and_read_and_pins_exact_revision_again
         facts_a.exact_revision.clone(),
         Some("refs/heads/main"),
     );
-    let handle_key = kiln_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
+    let handle_key = kiln_review_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
     let repos = [kiln_web_service::sources::RestrictedSourceRepo {
         policy_id: "kiln",
         admitted: &adm_a,
@@ -210,11 +210,11 @@ fn restricted_file_path_requires_discover_and_read_and_pins_exact_revision_again
     let full_fix = crate::guard::setup::direct_fixture(
         adm_a.identity(),
         &[(
-            kiln_core::projection::authority::PathScope::root(),
+            kiln_review_core::projection::authority::PathScope::root(),
             vec![
-                kiln_core::projection::authority::SourceViewOperation::Discover,
-                kiln_core::projection::authority::SourceViewOperation::ReadContent,
-                kiln_core::projection::authority::SourceViewOperation::ReadHistory,
+                kiln_review_core::projection::authority::SourceViewOperation::Discover,
+                kiln_review_core::projection::authority::SourceViewOperation::ReadContent,
+                kiln_review_core::projection::authority::SourceViewOperation::ReadHistory,
             ],
         )],
     );

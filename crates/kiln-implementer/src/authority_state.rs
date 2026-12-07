@@ -15,14 +15,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kiln_adapter_basalt::{REPLAY_DIGEST_BYTES, ReplayLedger, ReplayRecord, RevocationView};
-use kiln_core::implementation::authority::{
+use kiln_impl_core::authority::{
     AttemptCurrentness, AuthorityDecision, AuthorityDenialReason, AuthorityProfile,
     AuthorityRequest, AuthoritySessionId, ProtectedAuthority,
 };
-use kiln_core::implementation::grant::{
+use kiln_impl_core::grant::{
     GrantLifecyclePhase, is_redacted_token, sanitize_redacted_denial_code,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use ucan::{HolderInvocationReplayError, ProofReference, RevocationError};

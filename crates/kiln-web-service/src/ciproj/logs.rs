@@ -1,7 +1,7 @@
 //! Authenticated CI step-log projection (`GET /api/v1/ci/logs`).
 //!
 //! Pure query admission and JSON / Server-Sent Events rendering sit over
-//! `kiln_core::ci_scheduler::step_logs::StepLogBook`; the thin shell loads the
+//! `kiln_ci_core::ci_scheduler::step_logs::StepLogBook`; the thin shell loads the
 //! requested `(attempt_id, step_id)` from the durable `KLOGSEG1` segment
 //! directory under `<state_directory>/step-logs`.
 
@@ -12,12 +12,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
-use kiln_core::ci_scheduler::step_logs::{
+use kiln_ci_core::ci_scheduler::step_logs::{
     LOG_REDACTED_MARKER, LogChannel, LogOffset, LogRangeQuery, LogSequence, LogStreamKey,
     LogTailCursor, MAX_LOG_CHUNK_BYTES, MAX_LOG_READ_BYTES, RedactedChunk, SecretRedactor,
     StepLogBook, StepLogBounds, StepLogError, StepLogKey,
 };
-use kiln_core::types::{Alias, AttemptId};
+use kiln_types::{Alias, AttemptId};
 use serde::{Deserialize, Serialize};
 
 /// Route of the authenticated step-log range / cursor-tail / SSE endpoint.

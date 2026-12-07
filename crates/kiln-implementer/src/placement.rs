@@ -1,15 +1,15 @@
 //! Placement shell on the existing implementation and fleet state owner.
 
-use kiln_core::fleet::placement::{
+use kiln_fleet_core::placement::{
     MovePlan, MoveRequest, SplitPlan, SplitRequest, SplitUnit, plan_move, queued_move_source,
     work_scopes,
 };
-use kiln_core::fleet::{AttemptScope, ClaimCommand, ClaimContext, ClaimOutcome, FleetAgent};
-use kiln_core::implementation::{
+use kiln_fleet_core::{AttemptScope, ClaimCommand, ClaimContext, ClaimOutcome, FleetAgent};
+use kiln_impl_core::{
     AttemptLedger, ImplementationAttempt, ImplementationDispatchPlan, ImplementationWork,
     TransportLaunches, WorkLedger,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 
@@ -406,7 +406,7 @@ impl Implementer {
                 let attempt = attempts
                     .get(identity)
                     .ok_or("fleet_placement_stale: attempt missing")?;
-                kiln_core::fleet::placement::check_split_dependencies(
+                kiln_fleet_core::placement::check_split_dependencies(
                     &work, &attempts, record, attempt,
                 )
                 .map_err(diagnostic)?;
@@ -423,7 +423,7 @@ impl Implementer {
     /// be reconciled by observation only, even after restart or lease loss.
     pub fn fleet_begin_explicit_launch(
         &mut self,
-        session: &kiln_core::fleet::FleetSession,
+        session: &kiln_fleet_core::FleetSession,
         now_ms: u64,
     ) -> Result<bool, String> {
         let transaction = self
@@ -437,7 +437,7 @@ impl Implementer {
         let (moved, _) =
             load::<Option<MovePlan>>(&transaction, &moved_attempt_row(&session.attempt))?;
         let (fleet, _) = load_fleet_with_mode(&transaction, self.dual_write_mode)?;
-        if session.state != kiln_core::fleet::SessionState::Placing
+        if session.state != kiln_fleet_core::SessionState::Placing
             || fleet.sessions.sessions.get(&session.identity) != Some(session)
         {
             return Err("fleet_placement_stale: the native session changed before launch".into());
@@ -458,7 +458,7 @@ impl Implementer {
             }
             ("kiln.fleet-move-herdr-launch.v1", &moved.identity)
         } else if let Some(split) = &split {
-            kiln_core::fleet::placement::check_split_dependencies(
+            kiln_fleet_core::placement::check_split_dependencies(
                 &work, &attempts, record, attempt,
             )
             .map_err(diagnostic)?;
@@ -548,7 +548,7 @@ impl Implementer {
         let mut inputs = Vec::with_capacity(ordered.len());
         for unit in ordered {
             let (work, attempt) =
-                kiln_core::fleet::placement::split_work(&work, &attempts, unit, context.now_ms)
+                kiln_fleet_core::placement::split_work(&work, &attempts, unit, context.now_ms)
                     .map_err(diagnostic)?;
             if launches.recall(&unit.attempt).is_some()
                 || fleet.sessions.for_attempt(&unit.attempt).is_some()
@@ -560,7 +560,7 @@ impl Implementer {
             }
             inputs.push((unit, work, attempt, native(unit, work, attempt)?));
         }
-        let plan = kiln_core::fleet::placement::plan_split(
+        let plan = kiln_fleet_core::placement::plan_split(
             inputs
                 .iter()
                 .map(|(unit, work, attempt, native)| (*unit, *work, *attempt, native)),
@@ -601,7 +601,7 @@ impl Implementer {
                     attempt: Some(unit.attempt.clone()),
                 };
                 let (claims, outcome, _) =
-                    kiln_core::fleet::decide(&fleet.claims, command, &context)
+                    kiln_fleet_core::decide(&fleet.claims, command, &context)
                         .map_err(diagnostic)?;
                 if !matches!(outcome, ClaimOutcome::Granted(_)) {
                     return Err("fleet_placement_overlap: split unit overlaps a live or unresolved execution or fleet claim".into());
@@ -672,7 +672,7 @@ fn explicit_work<'work, 'attempt>(
 
 fn require_native_admission(transaction: &rusqlite::Transaction<'_>) -> Result<(), String> {
     let (admission, _) =
-        load::<kiln_core::fair_admission::AdmissionLedger>(transaction, super::ADMISSION_KIND)?;
+        load::<kiln_ci_core::fair_admission::AdmissionLedger>(transaction, super::ADMISSION_KIND)?;
     if admission.policy.is_some() {
         return Err("fleet_placement_unavailable: the configured admission owner does not expose explicit reservation".into());
     }

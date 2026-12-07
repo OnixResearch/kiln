@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use kiln_core::types::{ContentId, Diagnostic};
+use kiln_types::{ContentId, Diagnostic};
 
 use crate::backend::{Capabilities, NetworkCapability};
 

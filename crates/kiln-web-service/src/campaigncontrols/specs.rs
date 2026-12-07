@@ -1,8 +1,8 @@
-const GOALS: [kiln_core::implementation::campaign::CompletionGoal; 4] = [
-    kiln_core::implementation::campaign::CompletionGoal::VerifiedCandidate,
-    kiln_core::implementation::campaign::CompletionGoal::VerifiedPullRequest,
-    kiln_core::implementation::campaign::CompletionGoal::IntegratedChange,
-    kiln_core::implementation::campaign::CompletionGoal::NativeLifecycleComplete,
+const GOALS: [kiln_impl_core::campaign::CompletionGoal; 4] = [
+    kiln_impl_core::campaign::CompletionGoal::VerifiedCandidate,
+    kiln_impl_core::campaign::CompletionGoal::VerifiedPullRequest,
+    kiln_impl_core::campaign::CompletionGoal::IntegratedChange,
+    kiln_impl_core::campaign::CompletionGoal::NativeLifecycleComplete,
 ];
 
 #[derive(serde::Serialize)]
@@ -11,38 +11,38 @@ struct MemberPreview<'a> {
     change: &'a str,
     tasks: &'a [String],
     prerequisite_inclusion: bool,
-    profile: &'a kiln_core::implementation::campaign::WorkflowProfile,
-    profile_version: &'a kiln_core::types::ContentId,
-    policy: &'a kiln_core::types::ContentId,
-    repository_instructions: &'a kiln_core::types::ContentId,
-    integration_policy: &'a kiln_core::types::ContentId,
-    goal: kiln_core::implementation::campaign::CompletionGoal,
+    profile: &'a kiln_impl_core::campaign::WorkflowProfile,
+    profile_version: &'a kiln_types::ContentId,
+    policy: &'a kiln_types::ContentId,
+    repository_instructions: &'a kiln_types::ContentId,
+    integration_policy: &'a kiln_types::ContentId,
+    goal: kiln_impl_core::campaign::CompletionGoal,
     goal_supported: bool,
     required_checks: &'a [String],
     required_reviews: &'a [String],
-    context: &'a [kiln_core::implementation::campaign::DecisionContextBinding],
+    context: &'a [kiln_impl_core::campaign::DecisionContextBinding],
 }
 
 #[derive(serde::Serialize)]
 struct ExistingCampaign {
     store_version: u64,
-    selection_identity: kiln_core::types::ContentId,
+    selection_identity: kiln_types::ContentId,
     same_selection: bool,
 }
 
 #[derive(serde::Serialize)]
 struct DefinitionPreview<'a> {
-    definition_identity: &'a kiln_core::types::ContentId,
+    definition_identity: &'a kiln_types::ContentId,
     campaign_id: &'a str,
     revision: u64,
     repository: &'a str,
     delivery_route: crate::implementation_campaign::NativeDeliveryRoute,
-    offered_goals: Vec<kiln_core::implementation::campaign::CompletionGoal>,
+    offered_goals: Vec<kiln_impl_core::campaign::CompletionGoal>,
     members: Vec<MemberPreview<'a>>,
     max_concurrency: u16,
     max_outstanding_decisions: u16,
-    parent_budget_id: &'a kiln_core::types::ContentId,
-    agent_definition: &'a kiln_core::types::ContentId,
+    parent_budget_id: &'a kiln_types::ContentId,
+    agent_definition: &'a kiln_types::ContentId,
     require_one_writer_per_repository: bool,
     existing: Option<ExistingCampaign>,
     can_start: bool,
@@ -58,19 +58,19 @@ struct DefinitionsResponse<'a> {
 }
 
 fn member_preview(
-    binding: &kiln_core::implementation::campaign::MemberBinding,
+    binding: &kiln_impl_core::campaign::MemberBinding,
     route: crate::implementation_campaign::NativeDeliveryRoute,
 ) -> MemberPreview<'_> {
     let (change, tasks): (&str, &[String]) = match &binding.selector {
-        kiln_core::implementation::campaign::MemberSelector::WholeChange { change } => {
+        kiln_impl_core::campaign::MemberSelector::WholeChange { change } => {
             (change, &[])
         }
-        kiln_core::implementation::campaign::MemberSelector::Tasks { change, tasks } => {
+        kiln_impl_core::campaign::MemberSelector::Tasks { change, tasks } => {
             (change, tasks)
         }
     };
     MemberPreview {
-        member: kiln_core::implementation::campaign::selector_key(&binding.selector),
+        member: kiln_impl_core::campaign::selector_key(&binding.selector),
         change,
         tasks,
         prerequisite_inclusion: binding.prerequisite_inclusion,

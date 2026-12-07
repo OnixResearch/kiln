@@ -7,18 +7,18 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 fn assert_outcome_persisted(
     mut ledger: kiln_implementer::Implementer,
     database: &std::path::Path,
-    enrollment: kiln_core::implementation::Enrollment,
-    attempt_id: &kiln_core::types::ContentId,
-    expected: kiln_core::implementation::VerificationOutcome,
+    enrollment: kiln_impl_core::Enrollment,
+    attempt_id: &kiln_types::ContentId,
+    expected: kiln_impl_core::VerificationOutcome,
 ) -> TestResult {
-    let is_verified = expected == kiln_core::implementation::VerificationOutcome::Verified;
+    let is_verified = expected == kiln_impl_core::VerificationOutcome::Verified;
     let finished = ledger.attempt(attempt_id)?.ok_or("attempt missing")?;
     assert_eq!(finished.verification_outcome, Some(expected));
     assert_eq!(finished.verification.is_some(), is_verified);
     let expected_phase = if is_verified {
-        kiln_core::implementation::AttemptPhase::Verified
+        kiln_impl_core::AttemptPhase::Verified
     } else {
-        kiln_core::implementation::AttemptPhase::Verifying
+        kiln_impl_core::AttemptPhase::Verifying
     };
     assert_eq!(finished.phase, expected_phase);
     assert!(
@@ -34,13 +34,13 @@ fn assert_outcome_persisted(
             .worker_observation
             .as_ref()
             .map(|worker| worker.terminal),
-        Some(kiln_core::implementation::WorkerTerminalState::Completed)
+        Some(kiln_impl_core::WorkerTerminalState::Completed)
     );
     assert_eq!(restored.verification_outcome, Some(expected));
     Ok(())
 }
 
-fn run_single_outcome(expected: kiln_core::implementation::VerificationOutcome) -> TestResult {
+fn run_single_outcome(expected: kiln_impl_core::VerificationOutcome) -> TestResult {
     let root = tempfile::Builder::new()
         .prefix("kiln-outcomes-")
         .tempdir_in(
@@ -60,7 +60,7 @@ fn run_single_outcome(expected: kiln_core::implementation::VerificationOutcome) 
     let profile = setup::make_profile_for_outcome(expected)?;
     setup::configure_service_project(&mut service, &profile)?;
     let work = setup::make_work_item(&profile, &source)?;
-    let enrollment = kiln_core::implementation::Enrollment {
+    let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from([work.repository.clone()]),
         actors: std::collections::BTreeSet::from([work.actor.clone()]),
     };
@@ -87,7 +87,7 @@ fn run_single_outcome(expected: kiln_core::implementation::VerificationOutcome) 
         &profile,
         &authority,
     );
-    let is_verified = expected == kiln_core::implementation::VerificationOutcome::Verified;
+    let is_verified = expected == kiln_impl_core::VerificationOutcome::Verified;
     assert_eq!(result.is_ok(), is_verified, "{result:?}");
     assert_outcome_persisted(ledger, &database, enrollment, &attempt.identity, expected)
 }
@@ -97,9 +97,9 @@ fn run_single_outcome(expected: kiln_core::implementation::VerificationOutcome) 
 // r[verify kiln.implementation.outcome_metrics.scenario.authority]
 fn completed_worker_keeps_real_controller_outcomes_separate_after_restart() -> TestResult {
     for expected in [
-        kiln_core::implementation::VerificationOutcome::Verified,
-        kiln_core::implementation::VerificationOutcome::Rejected,
-        kiln_core::implementation::VerificationOutcome::Unknown,
+        kiln_impl_core::VerificationOutcome::Verified,
+        kiln_impl_core::VerificationOutcome::Rejected,
+        kiln_impl_core::VerificationOutcome::Unknown,
     ] {
         run_single_outcome(expected)?;
     }

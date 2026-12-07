@@ -5,9 +5,9 @@ pub(super) fn admit_execution_binding(
     bound: &super::types::ExecutionBinding,
     node_id: &str,
 ) -> Result<(), String> {
-    kiln_core::workflow::validate_workflow_plan(&bound.plan)
+    kiln_ci_core::workflow::validate_workflow_plan(&bound.plan)
         .map_err(|_| "worker workflow plan invalid")?;
-    kiln_core::source::validate_resolution(&bound.binding.source)
+    kiln_ci_core::source::validate_resolution(&bound.binding.source)
         .map_err(|_| "worker persisted source binding invalid")?;
     let source = bound
         .plan
@@ -23,7 +23,7 @@ pub(super) fn admit_execution_binding(
         .map_err(|_| "worker native execution invalid")?;
     if bound.phase != "active"
         || bound.cancel_requested
-        || bound.outcome != kiln_core::domain::Outcome::Pending
+        || bound.outcome != kiln_ci_core::domain::Outcome::Pending
         || execution.provider_namespace.as_str() != "lattice"
         || !crate::jobrunner::exec::cfg::component(&bound.binding.run_id)
         || !crate::jobrunner::exec::cfg::component(&bound.binding.project_id)
@@ -47,7 +47,7 @@ pub(super) fn admit_execution_binding(
 // r[impl kiln.web.remote_workers.source.scenario.denied]
 pub fn admit_binding(
     profile: &crate::jobrunner::exec::cfg::WorkerProfile,
-    source: &kiln_core::source::SourceResolution,
+    source: &kiln_ci_core::source::SourceResolution,
     run: &super::types::RunBinding,
 ) -> Result<(), String> {
     if run
@@ -57,13 +57,13 @@ pub fn admit_binding(
     {
         return Err("worker repository reference invalid".into());
     }
-    let repository: kiln_core::types::ExternalRef =
+    let repository: kiln_types::ExternalRef =
         serde::Deserialize::deserialize(&run.repository)
             .map_err(|_| "worker repository reference invalid")?;
     repository
         .validate()
         .map_err(|_| "worker repository reference invalid")?;
-    let execution: kiln_core::types::ExternalRef = serde::Deserialize::deserialize(&run.execution)
+    let execution: kiln_types::ExternalRef = serde::Deserialize::deserialize(&run.execution)
         .map_err(|_| "worker execution reference invalid")?;
     execution
         .validate()
@@ -78,10 +78,10 @@ pub fn admit_binding(
 
 fn validate_run_fields(
     profile: &crate::jobrunner::exec::cfg::WorkerProfile,
-    source: &kiln_core::source::SourceResolution,
+    source: &kiln_ci_core::source::SourceResolution,
     run: &super::types::RunBinding,
-    repository: &kiln_core::types::ExternalRef,
-    execution: &kiln_core::types::ExternalRef,
+    repository: &kiln_types::ExternalRef,
+    execution: &kiln_types::ExternalRef,
 ) -> Result<(), String> {
     if !crate::jobrunner::exec::cfg::component(&run.id)
         || run.project_id != profile.project_id
@@ -131,7 +131,7 @@ fn validate_run_nodes(
 
 fn validate_runbook_env(
     profile: &crate::jobrunner::exec::cfg::WorkerProfile,
-    source: &kiln_core::source::SourceResolution,
+    source: &kiln_ci_core::source::SourceResolution,
     runbook: &crate::runbooks::RunbookRunBinding,
 ) -> Result<(), String> {
     crate::runbooks::validate_stored_binding(runbook)?;

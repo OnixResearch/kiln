@@ -6,10 +6,13 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-kiln-core.workspace = true
+kiln-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 valence-core.workspace = true
+
+[dev-dependencies]
+kiln-ci-core.workspace = true
 
 [lints]
 workspace = true

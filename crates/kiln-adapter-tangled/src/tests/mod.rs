@@ -13,11 +13,11 @@ use std::sync::{Arc, Mutex};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use k256::ecdsa::signature::Signer as _;
-use kiln_core::domain::Outcome;
-use kiln_core::monorepo::{ChangedFallback, ChangedFiles};
-use kiln_core::provider::CapabilityProfile;
-use kiln_core::types::{EffectId, ExternalRef};
-use kiln_core::workflow::{
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::monorepo::{ChangedFallback, ChangedFiles};
+use kiln_ci_core::provider::CapabilityProfile;
+use kiln_types::{EffectId, ExternalRef};
+use kiln_ci_core::workflow::{
     WorkflowBounds, WorkflowControlRequest, WorkflowControls, WorkflowEffectPlan, WorkflowLogChunk,
     WorkflowLogReadRequest, WorkflowNodeObservation, WorkflowNodeState, WorkflowObservation,
     WorkflowState,
@@ -297,13 +297,13 @@ impl FixtureWorkflow {
     pub fn new() -> Self {
         Self {
             profile: CapabilityProfile {
-                contract_version: kiln_core::types::CONTRACT_VERSION_V1,
-                profile_id: ok(kiln_core::types::ProviderProfileId::new("kiln-fixture-v1")),
-                role: kiln_core::provider::ProviderRole::Workflow,
+                contract_version: kiln_types::CONTRACT_VERSION_V1,
+                profile_id: ok(kiln_types::ProviderProfileId::new("kiln-fixture-v1")),
+                role: kiln_ci_core::provider::ProviderRole::Workflow,
                 namespace: ok(ExternalRef::new("fixture", "workflow", "fixture")),
                 operations: std::collections::BTreeSet::new(),
                 outcomes: std::collections::BTreeSet::new(),
-                limits: kiln_core::provider::ProviderLimits {
+                limits: kiln_ci_core::provider::ProviderLimits {
                     max_request_bytes: 65_536,
                     max_result_bytes: 65_536,
                     max_in_flight: 4,

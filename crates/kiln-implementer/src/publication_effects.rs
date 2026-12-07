@@ -4,11 +4,11 @@
 //! transition commit in the same SQLite transaction.
 //! r[impl kiln.publication.exact]
 
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AttemptLedger, ImplementationWork, IntegrationReceipt, PublicationRecord, SourceStatusPlan,
     SourceStatusReceipt, WorkLedger,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -75,7 +75,7 @@ pub enum CairnLifecycleAction {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CairnLifecycleBinding {
-    pub source: kiln_core::implementation::SourceRef,
+    pub source: kiln_impl_core::SourceRef,
     pub handoff: ContentId,
     pub verification: ContentId,
     pub authoritative_completion: ContentId,
@@ -158,7 +158,7 @@ impl Implementer {
         let effect = format!("{}:{kind_label}", plan.handoff.as_str());
         let expected = format!("refs/heads/{}", plan.branch);
         let request = facts.request(
-            kiln_core::implementation::authority::ProtectedOperation::PublicationPublish,
+            kiln_impl_core::authority::ProtectedOperation::PublicationPublish,
             &effect,
             &expected,
             &[
@@ -296,7 +296,7 @@ impl Implementer {
             .as_ref()
             .map_or("absent", |head| head.native_id.as_str());
         let request = facts.request(
-            kiln_core::implementation::authority::ProtectedOperation::PublicationPublish,
+            kiln_impl_core::authority::ProtectedOperation::PublicationPublish,
             reservation.operation.as_str(),
             expected,
             &[&kind_label, reservation.candidate.native_id.as_str()],
@@ -413,7 +413,7 @@ impl Implementer {
         fence: u64,
         binding: &CairnLifecycleBinding,
     ) -> Result<Option<PublicationEffectReservation>, String> {
-        use kiln_core::fair_admission::AdmissionLedger;
+        use kiln_ci_core::fair_admission::AdmissionLedger;
 
         let transaction = self.connection.transaction().map_err(text)?;
         let (ledger, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
@@ -493,17 +493,17 @@ fn current_work(ledger: &WorkLedger, work: &ImplementationWork) -> Result<(), St
 
 fn admit_stage(
     work: &ImplementationWork,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     publication: &PublicationRecord,
     kind: &PublicationEffectKind,
 ) -> Result<(), String> {
-    use kiln_core::implementation::PublicationPhase as P;
+    use kiln_impl_core::PublicationPhase as P;
     let admitted = match kind {
         PublicationEffectKind::Branch => publication.phase == P::Prepared,
         PublicationEffectKind::PullRequest => publication.phase == P::BranchPublished,
         PublicationEffectKind::Integration => publication.phase == P::PullRequestPublished,
         PublicationEffectKind::SourceStatus(plan) => {
-            kiln_core::implementation::admit_source_status_plan(work, attempt, plan)
+            kiln_impl_core::admit_source_status_plan(work, attempt, plan)
                 .map_err(diagnostic)?;
             publication.phase == P::Integrated
         }
@@ -521,7 +521,7 @@ fn admit_stage(
 
 fn admit_lifecycle(
     work: &ImplementationWork,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     publication: &PublicationRecord,
     binding: &CairnLifecycleBinding,
 ) -> Result<(), String> {
@@ -533,7 +533,7 @@ fn admit_lifecycle(
         .integration
         .as_ref()
         .ok_or("Cairn lifecycle requires retained integration")?;
-    kiln_core::implementation::admit_integration(work, attempt, publication, integration)
+    kiln_impl_core::admit_integration(work, attempt, publication, integration)
         .map_err(diagnostic)?;
     let mut matching = verification
         .run
@@ -541,8 +541,8 @@ fn admit_lifecycle(
         .iter()
         .filter(|check| check.name == "cairn-authoritative-completion");
     let accepted = matching.next();
-    if work.terminal_policy != kiln_core::implementation::TerminalPolicy::VerifiedIntegrated
-        || binding.source.kind != kiln_core::implementation::WorkSourceKind::CairnTask
+    if work.terminal_policy != kiln_impl_core::TerminalPolicy::VerifiedIntegrated
+        || binding.source.kind != kiln_impl_core::WorkSourceKind::CairnTask
         || !work.aliases.contains(&binding.source)
         || binding.handoff != publication.plan.handoff
         || binding.verification != publication.plan.verification
@@ -600,7 +600,7 @@ fn load_effect(
     .transpose()
 }
 
-fn diagnostic(error: kiln_core::types::Diagnostic) -> String {
+fn diagnostic(error: kiln_types::Diagnostic) -> String {
     format!("{}: {}", error.code, error.message)
 }
 

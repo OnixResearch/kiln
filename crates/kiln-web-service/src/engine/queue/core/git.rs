@@ -12,8 +12,8 @@ fn acquire_local_commit(
     target: &str,
     profile_error: &'static str,
     unavailable_error: &'static str,
-) -> Result<kiln_core::source::SourceResolution, String> {
-    let provider = kiln_core::types::ProviderProfileId::new(format!("web-git-{}", project.id))
+) -> Result<kiln_ci_core::source::SourceResolution, String> {
+    let provider = kiln_types::ProviderProfileId::new(format!("web-git-{}", project.id))
         .map_err(|_| profile_error)?;
     let adapter = kiln_adapter_git::LocalGitAdapter::new(
         project.repository_path.clone(),
@@ -32,7 +32,7 @@ pub(crate) fn resolve_source(
     project: &crate::profile::ProjectProfile,
     reference: &str,
     exact: Option<&str>,
-) -> Result<kiln_core::source::SourceResolution, String> {
+) -> Result<kiln_ci_core::source::SourceResolution, String> {
     if reference != project.reference && !project.admitted_references.iter().any(|r| r == reference)
     {
         return Err("source_reference_not_admitted".into());

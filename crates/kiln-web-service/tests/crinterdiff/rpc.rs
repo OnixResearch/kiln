@@ -5,7 +5,7 @@ pub(super) fn context(actor: &str) -> kiln_web_service::code_review::RequestCont
         role: kiln_web_service::engine::Role::Viewer,
         principal: actor,
         now_ms: 1000,
-        ci: &[] as &[kiln_core::change_review::CiFact],
+        ci: &[] as &[kiln_review_core::change_review::CiFact],
     }
 }
 

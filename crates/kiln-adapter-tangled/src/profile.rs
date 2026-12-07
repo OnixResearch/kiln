@@ -6,8 +6,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use kiln_codec::encode_and_identify;
-use kiln_core::types::{Alias, ContentId, PolicyId, ProviderProfileId};
-use kiln_core::workflow::{WorkflowBounds, WorkflowControls};
+use kiln_types::{Alias, ContentId, PolicyId, ProviderProfileId};
+use kiln_ci_core::workflow::{WorkflowBounds, WorkflowControls};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Rejection, TangledResult};

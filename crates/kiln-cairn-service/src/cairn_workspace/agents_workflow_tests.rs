@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     InventoryKind, InventoryProfile, InventorySnapshot, PinStatus, SelectionKind, project_inventory,
 };
 

@@ -17,7 +17,7 @@ use iroh_blobs::protocol::{ChunkRangesExt, GetRequest};
 use iroh_blobs::store::IROH_BLOCK_SIZE;
 use iroh_blobs::ticket::BlobTicket;
 use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
-use kiln_core::types::{ContentId, Diagnostic, validate_bounded_line};
+use kiln_types::{ContentId, Diagnostic, validate_bounded_line};
 
 use crate::bao_stream::{
     BaoNarOutboard, CountingWriter, MAX_NAR_BAO_BYTES, content_id_from_blake3, map_decode_error,

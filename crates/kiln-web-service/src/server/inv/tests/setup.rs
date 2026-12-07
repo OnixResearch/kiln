@@ -4,13 +4,13 @@ pub(super) fn seed_attention_store(
     db_path: &std::path::Path,
 ) -> Result<
     (
-        kiln_core::types::ContentId,
-        kiln_core::types::ContentId,
+        kiln_types::ContentId,
+        kiln_types::ContentId,
         kiln_implementer::observation::CanonicalSnapshot,
     ),
     Box<dyn std::error::Error>,
 > {
-    let enrollment = kiln_core::implementation::Enrollment {
+    let enrollment = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from([
             "onix/kiln".to_owned(),
             "onix/other".to_owned(),
@@ -35,7 +35,7 @@ pub(super) fn seed_attention_store(
         &attempt2_id,
         claim2.fence,
         2_000,
-        kiln_core::implementation::FailureClass::Unknown,
+        kiln_impl_core::FailureClass::Unknown,
         "lost",
     )?;
     let plan_id = seed_plan_and_campaign(&mut implementer, db_path, &work_id)?;
@@ -49,22 +49,22 @@ pub(super) fn seed_attention_store(
 fn seed_plan_and_campaign(
     implementer: &mut kiln_implementer::Implementer,
     db_path: &std::path::Path,
-    work_id: &kiln_core::types::ContentId,
-) -> Result<kiln_core::types::ContentId, Box<dyn std::error::Error>> {
-    implementer.plan_review(&kiln_core::implementation::PlanReviewCommand::Configure {
-        policy: Some(kiln_core::implementation::PlanReviewPolicy {
-            schema: kiln_core::implementation::PLAN_REVIEW_POLICY_SCHEMA.to_owned(),
+    work_id: &kiln_types::ContentId,
+) -> Result<kiln_types::ContentId, Box<dyn std::error::Error>> {
+    implementer.plan_review(&kiln_impl_core::PlanReviewCommand::Configure {
+        policy: Some(kiln_impl_core::PlanReviewPolicy {
+            schema: kiln_impl_core::PLAN_REVIEW_POLICY_SCHEMA.to_owned(),
             repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
             reviewers: std::collections::BTreeSet::from(["local:operator".to_owned()]),
         }),
     })?;
-    let plan = kiln_core::implementation::ImplementationPlan {
-        schema: kiln_core::implementation::PLAN_SCHEMA.to_owned(),
+    let plan = kiln_impl_core::ImplementationPlan {
+        schema: kiln_impl_core::PLAN_SCHEMA.to_owned(),
         work_identity: work_id.clone(),
         revision: 1,
         previous: None,
         author: "agent:coder".into(),
-        steps: vec![kiln_core::implementation::PlanStep {
+        steps: vec![kiln_impl_core::PlanStep {
             id: "step-1".into(),
             text: "Implement pure core".into(),
         }],
@@ -72,7 +72,7 @@ fn seed_plan_and_campaign(
     let plan_id = plan
         .identity()
         .map_err(|err| std::io::Error::other(err.message))?;
-    implementer.plan_review(&kiln_core::implementation::PlanReviewCommand::Propose { plan })?;
+    implementer.plan_review(&kiln_impl_core::PlanReviewCommand::Propose { plan })?;
     let hash_a = super::repeat_hash("a")?;
     let hash_d = super::repeat_hash("d")?;
     let mut store = kiln_implementer::campaign::CampaignStore::open(db_path)?;
@@ -80,15 +80,15 @@ fn seed_plan_and_campaign(
     let mut cstate = store.inspect("camp-1")?.ok_or("missing camp-1")?;
     cstate.decisions.insert(
         hash_d.clone(),
-        kiln_core::implementation::campaign::HumanDecisionRequest {
+        kiln_impl_core::campaign::HumanDecisionRequest {
             identity: hash_d,
-            kind: kiln_core::implementation::campaign::DecisionKind::Preference,
+            kind: kiln_impl_core::campaign::DecisionKind::Preference,
             member: "change:chg-1".to_owned(),
             work_identity: Some(work_id.clone()),
             decision_revision: None,
             policy_identity: hash_a,
             candidate_identity: None,
-            state: kiln_core::implementation::campaign::DecisionRequestState::Outstanding,
+            state: kiln_impl_core::campaign::DecisionRequestState::Outstanding,
             created_ms: 1_000,
             question: "Pick path?".to_owned(),
             options: vec!["A".into(), "B".into()],
@@ -114,17 +114,17 @@ pub(super) fn sample_untrusted_run()
         project_id: "kiln".into(),
         source_revision: "a".repeat(40),
         canonical_tree: super::repeat_hash("b")?,
-        repository: kiln_core::types::ExternalRef::new("github", "repo", "onix/kiln")
+        repository: kiln_types::ExternalRef::new("github", "repo", "onix/kiln")
             .map_err(|err| std::io::Error::other(err.message))?,
         revision: 1,
-        attempt_id: kiln_core::types::AttemptId::new("att-1")
+        attempt_id: kiln_types::AttemptId::new("att-1")
             .map_err(|err| std::io::Error::other(err.message))?,
-        outcome: kiln_core::domain::Outcome::Pending,
+        outcome: kiln_ci_core::domain::Outcome::Pending,
         phase: crate::engine::untrusted::AWAITING_APPROVAL.into(),
         execution: None,
         sequence: 0,
         nodes: Vec::new(),
-        controls: kiln_core::workflow::WorkflowControls {
+        controls: kiln_ci_core::workflow::WorkflowControls {
             cancel: true,
             pause: false,
             resume: false,
@@ -152,9 +152,9 @@ pub(super) fn sample_untrusted_run()
         affected: None,
         project_root: None,
         scope_identity: None,
-        untrusted: Some(kiln_core::untrusted::UntrustedSummary {
-            state: kiln_core::untrusted::UntrustedState::AwaitingApproval,
-            reason: kiln_core::untrusted::UntrustedReason::Fork,
+        untrusted: Some(kiln_ci_core::untrusted::UntrustedSummary {
+            state: kiln_ci_core::untrusted::UntrustedState::AwaitingApproval,
+            reason: kiln_ci_core::untrusted::UntrustedReason::Fork,
             pull_request: 99,
             head_repository: "fork/kiln".into(),
             source_commit: "a".repeat(40),
@@ -173,9 +173,9 @@ pub(super) fn sample_untrusted_run()
 fn sample_foreign_claims() -> Vec<super::super::triage::data::ForeignClaimView> {
     vec![
         super::super::triage::data::ForeignClaimView {
-            scope: kiln_core::fleet::FleetScope {
-                target: kiln_core::fleet::FleetTarget::Repository("onix/kiln".into()),
-                path: kiln_core::fleet::ScopePath::Path("crates".into()),
+            scope: kiln_fleet_core::FleetScope {
+                target: kiln_fleet_core::FleetTarget::Repository("onix/kiln".into()),
+                path: kiln_fleet_core::ScopePath::Path("crates".into()),
             },
             scope_text: "onix/kiln crates".into(),
             message_id: "<1@swarm>".into(),
@@ -187,9 +187,9 @@ fn sample_foreign_claims() -> Vec<super::super::triage::data::ForeignClaimView> 
         },
         // Unrelated repo without overlap or local project must not spam inbox.
         super::super::triage::data::ForeignClaimView {
-            scope: kiln_core::fleet::FleetScope {
-                target: kiln_core::fleet::FleetTarget::Repository("unrelated/repo".into()),
-                path: kiln_core::fleet::ScopePath::Whole,
+            scope: kiln_fleet_core::FleetScope {
+                target: kiln_fleet_core::FleetTarget::Repository("unrelated/repo".into()),
+                path: kiln_fleet_core::ScopePath::Whole,
             },
             scope_text: "unrelated/repo .".into(),
             message_id: "<2@swarm>".into(),
@@ -203,7 +203,7 @@ fn sample_foreign_claims() -> Vec<super::super::triage::data::ForeignClaimView> 
 }
 
 pub(super) fn sample_fleet_input(
-    attempt2_id: &kiln_core::types::ContentId,
+    attempt2_id: &kiln_types::ContentId,
     now_ms: u64,
 ) -> Result<super::super::triage::data::FleetAttentionInput, Box<dyn std::error::Error>> {
     Ok(super::super::triage::data::FleetAttentionInput {
@@ -212,7 +212,7 @@ pub(super) fn sample_fleet_input(
             is_available: true,
             error: None,
         },
-        decisions: vec![kiln_core::fleet::Decision {
+        decisions: vec![kiln_fleet_core::Decision {
             identity: super::repeat_hash("e")?,
             session: super::repeat_hash("f")?,
             attempt: attempt2_id.clone(),
@@ -221,13 +221,13 @@ pub(super) fn sample_fleet_input(
             answer: None,
             closed_ms: None,
         }],
-        claims: vec![kiln_core::fleet::FleetClaim {
+        claims: vec![kiln_fleet_core::FleetClaim {
             identity: super::repeat_hash("c")?,
-            scope: kiln_core::fleet::FleetScope {
-                target: kiln_core::fleet::FleetTarget::Repository("onix/kiln".into()),
-                path: kiln_core::fleet::ScopePath::Whole,
+            scope: kiln_fleet_core::FleetScope {
+                target: kiln_fleet_core::FleetTarget::Repository("onix/kiln".into()),
+                path: kiln_fleet_core::ScopePath::Whole,
             },
-            holder: kiln_core::fleet::FleetAgent {
+            holder: kiln_fleet_core::FleetAgent {
                 tool: "omp".into(),
                 host: "aspen3".into(),
                 session: "s1".into(),
@@ -237,10 +237,10 @@ pub(super) fn sample_fleet_input(
             initial_fence: None,
             granted_ms: 1_000,
             expires_ms: now_ms + 60_000,
-            state: kiln_core::fleet::ClaimState::Open,
+            state: kiln_fleet_core::ClaimState::Open,
             attempt: None,
-            claim_mirror: kiln_core::fleet::MirrorStatus::Pending,
-            release_mirror: kiln_core::fleet::MirrorStatus::Pending,
+            claim_mirror: kiln_fleet_core::MirrorStatus::Pending,
+            release_mirror: kiln_fleet_core::MirrorStatus::Pending,
             extra_scopes: Vec::new(),
             touched: Vec::new(),
             pinned: Vec::new(),

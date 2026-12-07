@@ -5,19 +5,19 @@ const PLAN_REVIEW_SCHEMA: &str = "kiln.plan-review-result.v1";
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlanReviewHttpBody {
-    work_id: kiln_core::types::ContentId,
-    plan_id: kiln_core::types::ContentId,
+    work_id: kiln_types::ContentId,
+    plan_id: kiln_types::ContentId,
     #[serde(default = "super::super::no_value")]
     expected_revision: Option<u32>,
-    verdict: kiln_core::implementation::PlanVerdict,
+    verdict: kiln_impl_core::PlanVerdict,
     request_id: String,
 }
 
 pub(super) fn plan_receipt_digest(
-    work_id: &kiln_core::types::ContentId,
-    plan_id: &kiln_core::types::ContentId,
+    work_id: &kiln_types::ContentId,
+    plan_id: &kiln_types::ContentId,
     revision: u32,
-    gate: &kiln_core::implementation::PlanGate,
+    gate: &kiln_impl_core::PlanGate,
 ) -> String {
     let encoded =
         serde_json::to_vec(&(work_id, plan_id, revision, gate)).unwrap_or_else(|_| Vec::new());
@@ -26,9 +26,9 @@ pub(super) fn plan_receipt_digest(
 
 pub(super) fn plan_revision_mismatch_response(
     expected_revision: Option<u32>,
-    expected_plan_id: &kiln_core::types::ContentId,
+    expected_plan_id: &kiln_types::ContentId,
     actual_revision: u32,
-    actual_plan_id: &kiln_core::types::ContentId,
+    actual_plan_id: &kiln_types::ContentId,
 ) -> crate::engine::ApiResponse {
     super::super::json_error_with(
         409,
@@ -45,8 +45,8 @@ pub(super) fn plan_revision_mismatch_response(
 
 pub(super) fn verify_latest_plan(
     database: &std::path::Path,
-    work_id: &kiln_core::types::ContentId,
-    plan_id: &kiln_core::types::ContentId,
+    work_id: &kiln_types::ContentId,
+    plan_id: &kiln_types::ContentId,
     expected_revision: Option<u32>,
 ) -> Result<u32, crate::engine::ApiResponse> {
     let snapshot = kiln_implementer::observation::ImplementationObservation::open(database)
@@ -124,7 +124,7 @@ fn apply_plan_review_decision(
 ) -> crate::engine::ApiResponse {
     let mut implementer = match kiln_implementer::Implementer::open(
         database,
-        kiln_core::implementation::Enrollment {
+        kiln_impl_core::Enrollment {
             repositories: std::collections::BTreeSet::new(),
             actors: std::collections::BTreeSet::new(),
         },
@@ -132,19 +132,19 @@ fn apply_plan_review_decision(
         Ok(implementer) => implementer,
         Err(_) => return crate::server::error_response(503, "implementation_work_unavailable"),
     };
-    let result = implementer.plan_review(&kiln_core::implementation::PlanReviewCommand::Decide {
+    let result = implementer.plan_review(&kiln_impl_core::PlanReviewCommand::Decide {
         work: body.work_id.clone(),
-        decision: kiln_core::implementation::PlanDecision {
+        decision: kiln_impl_core::PlanDecision {
             plan: body.plan_id.clone(),
             reviewer: reviewer.to_owned(),
             verdict: body.verdict,
         },
     });
     let gate = match result {
-        Ok(kiln_core::implementation::PlanReviewResult::Reviewed { gate }) => gate,
+        Ok(kiln_impl_core::PlanReviewResult::Reviewed { gate }) => gate,
         Ok(
-            kiln_core::implementation::PlanReviewResult::Configured
-            | kiln_core::implementation::PlanReviewResult::Proposed { .. },
+            kiln_impl_core::PlanReviewResult::Configured
+            | kiln_impl_core::PlanReviewResult::Proposed { .. },
         ) => return crate::server::error_response(503, "implementation_work_unavailable"),
         Err(err) => return map_plan_review_error(&err),
     };

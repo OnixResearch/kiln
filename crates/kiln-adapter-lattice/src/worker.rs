@@ -4,11 +4,11 @@ use bounded_exec::{
     CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, OutcomePolicy, RunRequest,
     TerminationScope,
 };
-use kiln_core::fair_admission::ClaimRef;
-use kiln_core::implementation::{
+use kiln_ci_core::fair_admission::ClaimRef;
+use kiln_impl_core::{
     Enrollment, FrozenRequest, ImplementationDispatchPlan, TransportLaunch, TransportStart,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use kiln_implementer::Implementer;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -28,7 +28,7 @@ const MAX_OMP_OBSERVATION_BYTES: u64 = 16 * 1024;
 
 fn read_metrics_artifact(
     state: &Path,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     response: &serde_json::Value,
 ) -> Result<Vec<u8>, String> {
     // This is the native producer's per-attempt directory identity. An artifact
@@ -367,7 +367,7 @@ fn blake3_identity(bytes: &[u8]) -> Result<ContentId, String> {
 pub enum RequestSource<'a> {
     /// A first launch: the budget lineage is derived from this snapshot.
     Fresh {
-        ledger: &'a kiln_core::fair_admission::AdmissionLedger,
+        ledger: &'a kiln_ci_core::fair_admission::AdmissionLedger,
         work: &'a ContentId,
         claim: &'a ClaimRef,
         now_ms: u64,
@@ -661,8 +661,8 @@ pub fn run_invocation(invocation: &WorkerInvocation) -> Result<String, String> {
 /// opened.
 #[must_use]
 pub fn worker_holder_roles()
--> std::collections::BTreeSet<kiln_core::implementation::grant::GrantRole> {
-    std::collections::BTreeSet::from([kiln_core::implementation::grant::GrantRole::Coding])
+-> std::collections::BTreeSet<kiln_impl_core::grant::GrantRole> {
+    std::collections::BTreeSet::from([kiln_impl_core::grant::GrantRole::Coding])
 }
 
 // r[impl kiln.implementation.current_authority] r[impl kiln.implementation.unknown_barrier]
@@ -730,21 +730,21 @@ fn run_with(
                 verified, &database, now_ms,
             )
             .map_err(|error| format!("{error}; nothing was dispatched"))?;
-        let current = kiln_core::projection::authority::SourceCurrentness {
+        let current = kiln_review_core::projection::authority::SourceCurrentness {
             generation: verified.generation,
             revocation_generation,
-            snapshot: kiln_core::projection::authority::SnapshotObservation {
+            snapshot: kiln_review_core::projection::authority::SnapshotObservation {
                 revision: pin.source.clone(),
                 ref_name: None,
                 previous: None,
                 fast_forward: false,
             },
-            attempt: kiln_core::implementation::authority::AttemptCurrentness::Current,
+            attempt: kiln_impl_core::authority::AttemptCurrentness::Current,
         };
-        let sign_request = |req: &kiln_core::projection::authority::SourceAuthorityRequest| {
+        let sign_request = |req: &kiln_review_core::projection::authority::SourceAuthorityRequest| {
             source_signer
                 .sign(req)
-                .map(kiln_core::implementation::authority::AuthorityProfile::VerifiedUcan)
+                .map(kiln_impl_core::authority::AuthorityProfile::VerifiedUcan)
                 .map_err(|error| format!("{}: {}", error.code, error.message))
         };
         let mut dispatch_source = crate::projected_workspace::SourceDispatchAuthority {
@@ -820,7 +820,7 @@ fn run_with(
             execution
                 .native_request_profile
                 .as_ref()
-                .map(kiln_core::types::ContentId::as_str)
+                .map(kiln_types::ContentId::as_str)
                 .unwrap_or(execution.requirements.needs.profile_revision.as_str()),
         )
         // Lattice request v3 dropped `network` (Lattice b46deb36).
@@ -840,15 +840,15 @@ fn run_with(
     if !text_matches("verification_profile", work.verification_profile.as_str()) {
         return Err("verification profile changed".into());
     }
-    let acceptance = kiln_core::implementation::acceptance_digest(work)
+    let acceptance = kiln_impl_core::acceptance_digest(work)
         .map_err(|error| format!("{}: {}", error.code, error.message))?;
     if !text_matches("task_spec_digest", acceptance.as_str())
         || !work.aliases.iter().any(|source| {
             let kind = match source.kind {
-                kiln_core::implementation::WorkSourceKind::GitHubIssue => "github_issue",
-                kiln_core::implementation::WorkSourceKind::LinearIssue => "linear_issue",
-                kiln_core::implementation::WorkSourceKind::CairnTask => "cairn_task",
-                kiln_core::implementation::WorkSourceKind::CairnArtifact => "cairn_artifact",
+                kiln_impl_core::WorkSourceKind::GitHubIssue => "github_issue",
+                kiln_impl_core::WorkSourceKind::LinearIssue => "linear_issue",
+                kiln_impl_core::WorkSourceKind::CairnTask => "cairn_task",
+                kiln_impl_core::WorkSourceKind::CairnArtifact => "cairn_artifact",
             };
             text_matches("source_kind", kind)
                 && text_matches("source_id", &source.native_id)
@@ -862,7 +862,7 @@ fn run_with(
         .and_then(serde_json::Value::as_bool)
         == Some(true)
         && work.terminal_policy
-            != kiln_core::implementation::TerminalPolicy::VerifiedOrAlreadySatisfied
+            != kiln_impl_core::TerminalPolicy::VerifiedOrAlreadySatisfied
     {
         return Err("work does not admit an unchanged proposal".into());
     }
@@ -876,7 +876,7 @@ fn run_with(
         );
     }
     // The exact request bytes must bind the plan Kiln reserves below.
-    let plan_identity = kiln_core::implementation::admit_dispatch_plan(work, &attempt, &plan)
+    let plan_identity = kiln_impl_core::admit_dispatch_plan(work, &attempt, &plan)
         .map_err(|error| format!("{}: {}", error.code, error.message))?;
     if !settlement::request_binds_plan(&request, plan_identity.as_str()) {
         return Err(
@@ -912,7 +912,7 @@ fn run_with(
             "bound worker execution requires an explicit owner-grant admission policy".into(),
         );
     }
-    let fresh: Vec<kiln_core::fair_admission::EligibilityInput> = if recovery {
+    let fresh: Vec<kiln_ci_core::fair_admission::EligibilityInput> = if recovery {
         Vec::new()
     } else {
         let item = admission
@@ -1259,7 +1259,7 @@ fn run_with(
 #[cfg(test)]
 mod transport_profile_tests {
     use super::transport_profile_mode_matches;
-    use kiln_core::types::ContentId;
+    use kiln_types::ContentId;
 
     #[test]
     fn profile_generation_and_native_binding_must_be_paired() {
@@ -1347,15 +1347,15 @@ mod launch_environment_tests {
 #[cfg(test)]
 mod credential_ordering_tests {
     use super::run_with;
-    use kiln_core::implementation::{
+    use kiln_impl_core::{
         AcceptanceObligation, DISPATCH_PLAN_SCHEMA, DispatchControls, DispatchWorkspace,
         Enrollment, IMPLEMENTATION_WORK_SCHEMA, ImplementationDispatchPlan, ImplementationWork,
         SourceRef, TerminalPolicy, WorkBudget, WorkSourceKind, WorkspaceIsolation,
     };
-    use kiln_core::projection::materialization::{
+    use kiln_review_core::projection::materialization::{
         WORKSPACE_PIN_SCHEMA, WorkspacePin, overlay_identity,
     };
-    use kiln_core::types::{ContentId, ExternalRef, ProviderProfileId};
+    use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
     use kiln_implementer::Implementer;
     use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
@@ -1575,7 +1575,7 @@ mod credential_ordering_tests {
     /// `projection_enabled` as given. Returns the configuration path.
     fn verified_config(dir: &Path, projection_enabled: bool) -> String {
         use kiln_adapter_basalt::test_support::{self, Fixture};
-        use kiln_core::implementation::grant::GrantRole;
+        use kiln_impl_core::grant::GrantRole;
         use std::os::unix::fs::PermissionsExt;
         let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
         let now_ms = super::clock().unwrap_or_else(|_| unreachable!());
@@ -1853,18 +1853,18 @@ mod credential_ordering_tests {
     fn pinned_projected_route_requires_kiln_source_ucan_grant_before_credential_read() {
         use kiln_adapter_basalt::issue_source_grant;
         use kiln_adapter_basalt::test_support;
-        use kiln_core::projection::authority::{AttemptFence, PathScope, SourceViewOperation};
-        use kiln_core::projection::materialization::{
+        use kiln_review_core::projection::authority::{AttemptFence, PathScope, SourceViewOperation};
+        use kiln_review_core::projection::materialization::{
             MATERIALIZER_PROFILE_SCHEMA, MaterializerKind, MaterializerProfile, RouteRequest,
             plan as plan_materialization, route as derive_route,
         };
-        use kiln_core::projection::{
+        use kiln_review_core::projection::{
             ComponentVersion, Coverage, EntryKind, GeneratedInputs, Mount, ProjectionDefinition,
             ProjectionFacts, ProjectionOperation, ProjectionProfile, ProviderBinding,
             RepositoryEnrollment, RepositoryLocator, Selection, SourceCapability, SourceEntry,
             TargetProfile, admit_definition, admit_repositories, resolve,
         };
-        use kiln_core::types::{ExternalRef, ProviderProfileId};
+        use kiln_types::{ExternalRef, ProviderProfileId};
 
         let directory = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
         let root = std::fs::canonicalize(directory.path()).unwrap_or_else(|_| unreachable!());
@@ -1928,7 +1928,7 @@ mod credential_ordering_tests {
             generated: Vec::new(),
         };
         let def = admit_definition(&ProjectionDefinition {
-            schema: kiln_core::projection::DEFINITION_SCHEMA.into(),
+            schema: kiln_review_core::projection::DEFINITION_SCHEMA.into(),
             id: "worker-route".into(),
             profile: ProjectionProfile::Writable,
             selection: Selection {

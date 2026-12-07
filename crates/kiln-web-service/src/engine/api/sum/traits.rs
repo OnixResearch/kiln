@@ -39,7 +39,7 @@ impl crate::rollups::RollupRunRecord for crate::engine::model::RunRecord {
         &self.project_id
     }
 
-    fn outcome(&self) -> kiln_core::domain::Outcome {
+    fn outcome(&self) -> kiln_ci_core::domain::Outcome {
         self.outcome()
     }
 

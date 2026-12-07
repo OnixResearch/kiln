@@ -8,7 +8,7 @@ const MAX_SCAN_STACK_DIRS: usize = 4096;
 #[derive(Clone, Debug)]
 struct LocalScanTarget {
     path: std::path::PathBuf,
-    hint_kind: Option<kiln_core::repository_catalog::LocalVcs>,
+    hint_kind: Option<kiln_ci_core::repository_catalog::LocalVcs>,
 }
 
 struct TargetCollector {
@@ -46,7 +46,7 @@ pub(super) fn observe_local_checkouts(
     let mut copies = Vec::with_capacity(collector.targets.len());
     for target in &collector.targets {
         let copy = probe::inspect_checkout(machine, &target.path, target.hint_kind, now_ms);
-        if kiln_core::repository_catalog::validate_local_copy(&copy).is_ok() {
+        if kiln_ci_core::repository_catalog::validate_local_copy(&copy).is_ok() {
             copies.push(copy);
         }
     }
@@ -92,9 +92,9 @@ fn collect_configured_targets(
             .source_paths
             .insert(normalized_path_string(&source.path));
         let hint = match source.kind.as_str() {
-            "git" => Some(kiln_core::repository_catalog::LocalVcs::Git),
-            "jj" => Some(kiln_core::repository_catalog::LocalVcs::Jj),
-            "pijul" => Some(kiln_core::repository_catalog::LocalVcs::Pijul),
+            "git" => Some(kiln_ci_core::repository_catalog::LocalVcs::Git),
+            "jj" => Some(kiln_ci_core::repository_catalog::LocalVcs::Jj),
+            "pijul" => Some(kiln_ci_core::repository_catalog::LocalVcs::Pijul),
             _ => None,
         };
         if collector.targets.len() < super::MAX_LOCAL_SCAN
@@ -212,24 +212,24 @@ fn read_child_dirs(dir: &std::path::Path) -> (Vec<std::path::PathBuf>, bool) {
 pub(super) fn normalized_path_string(path: &std::path::Path) -> String {
     super::truncate_text(
         &path.display().to_string(),
-        kiln_core::repository_catalog::MAX_PATH_BYTES,
+        kiln_ci_core::repository_catalog::MAX_PATH_BYTES,
     )
 }
 
 pub(super) fn detect_vcs_kind(
     path: &std::path::Path,
-) -> Option<kiln_core::repository_catalog::LocalVcs> {
+) -> Option<kiln_ci_core::repository_catalog::LocalVcs> {
     if is_plain_dir(&path.join(".jj")) {
-        return Some(kiln_core::repository_catalog::LocalVcs::Jj);
+        return Some(kiln_ci_core::repository_catalog::LocalVcs::Jj);
     }
     if is_plain_dir(&path.join(".pijul")) {
-        return Some(kiln_core::repository_catalog::LocalVcs::Pijul);
+        return Some(kiln_ci_core::repository_catalog::LocalVcs::Pijul);
     }
     if is_plain_dir(&path.join(".git")) || is_plain_file(&path.join(".git")) {
-        return Some(kiln_core::repository_catalog::LocalVcs::Git);
+        return Some(kiln_ci_core::repository_catalog::LocalVcs::Git);
     }
     if is_plain_file(&path.join("HEAD")) && is_plain_dir(&path.join("objects")) {
-        return Some(kiln_core::repository_catalog::LocalVcs::Git);
+        return Some(kiln_ci_core::repository_catalog::LocalVcs::Git);
     }
     None
 }

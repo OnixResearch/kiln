@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::discovery::{CacheAdvisory, DiscoveredJob, DiscoveredJobError, DiscoveredOutput};
-use kiln_core::types::{Alias, ContentId, Diagnostic, ExternalRef};
+use kiln_ci_core::discovery::{CacheAdvisory, DiscoveredJob, DiscoveredJobError, DiscoveredOutput};
+use kiln_types::{Alias, ContentId, Diagnostic, ExternalRef};
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::Deserialize;
 use serde_json::Value;

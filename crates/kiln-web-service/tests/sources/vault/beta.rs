@@ -43,13 +43,13 @@ fn check_root_aliased_mounts(
 
 fn check_narrow_sub_ceiling(
     browser: &kiln_web_service::sources::Browser,
-    adm: &kiln_core::projection::AdmittedRepository,
+    adm: &kiln_review_core::projection::AdmittedRepository,
     repos: &[kiln_web_service::sources::RestrictedSourceRepo<'_>],
-    handle_key: &kiln_core::projection::disclosure::HandleKey,
+    handle_key: &kiln_review_core::projection::disclosure::HandleKey,
 ) -> crate::helpers::TestResult {
     let ops = vec![
-        kiln_core::projection::authority::SourceViewOperation::Discover,
-        kiln_core::projection::authority::SourceViewOperation::ReadContent,
+        kiln_review_core::projection::authority::SourceViewOperation::Discover,
+        kiln_review_core::projection::authority::SourceViewOperation::ReadContent,
     ];
     let fixture = crate::guard::setup::direct_fixture(
         adm.identity(),
@@ -79,9 +79,9 @@ fn check_narrow_sub_ceiling(
 
 fn check_excluded_only_vs_nonexistent(
     browser: &kiln_web_service::sources::Browser,
-    adm: &kiln_core::projection::AdmittedRepository,
+    adm: &kiln_review_core::projection::AdmittedRepository,
     repos: &[kiln_web_service::sources::RestrictedSourceRepo<'_>],
-    handle_key: &kiln_core::projection::disclosure::HandleKey,
+    handle_key: &kiln_review_core::projection::disclosure::HandleKey,
 ) -> crate::helpers::TestResult {
     let call_only = |scope_path: &str| -> crate::helpers::TestResult<(
         kiln_web_service::engine::ApiResponse,
@@ -91,7 +91,7 @@ fn check_excluded_only_vs_nonexistent(
             adm.identity(),
             &[(
                 crate::guard::setup::path_scope(scope_path, false)?,
-                vec![kiln_core::projection::authority::SourceViewOperation::Discover],
+                vec![kiln_review_core::projection::authority::SourceViewOperation::Discover],
             )],
         );
         let mut session =
@@ -114,17 +114,17 @@ fn check_excluded_only_vs_nonexistent(
     Ok(())
 }
 
-fn aliased_mounts() -> Vec<kiln_core::projection::Mount> {
+fn aliased_mounts() -> Vec<kiln_review_core::projection::Mount> {
     vec![
-        kiln_core::projection::Mount {
+        kiln_review_core::projection::Mount {
             source_prefix: "docs".into(),
             destination_prefix: "mounted/docs".into(),
         },
-        kiln_core::projection::Mount {
+        kiln_review_core::projection::Mount {
             source_prefix: "src".into(),
             destination_prefix: "mounted/src".into(),
         },
-        kiln_core::projection::Mount {
+        kiln_review_core::projection::Mount {
             source_prefix: "src/public".into(),
             destination_prefix: "alias/public".into(),
         },
@@ -171,7 +171,7 @@ fn restricted_tree_hides_excluded_directories_uniformly_with_aliased_mounts()
         ],
     )?;
     let cur = crate::guard::setup::make_currentness(facts.exact_revision.clone(), None);
-    let handle_key = kiln_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
+    let handle_key = kiln_review_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
     let repos = [kiln_web_service::sources::RestrictedSourceRepo {
         policy_id: "kiln",
         admitted: &adm,
@@ -182,10 +182,10 @@ fn restricted_tree_hides_excluded_directories_uniformly_with_aliased_mounts()
     let fixture_root = crate::guard::setup::direct_fixture(
         adm.identity(),
         &[(
-            kiln_core::projection::authority::PathScope::root(),
+            kiln_review_core::projection::authority::PathScope::root(),
             vec![
-                kiln_core::projection::authority::SourceViewOperation::Discover,
-                kiln_core::projection::authority::SourceViewOperation::ReadContent,
+                kiln_review_core::projection::authority::SourceViewOperation::Discover,
+                kiln_review_core::projection::authority::SourceViewOperation::ReadContent,
             ],
         )],
     );

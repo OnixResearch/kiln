@@ -2,11 +2,11 @@
 //!
 //! Pure functional core: zero I/O, zero clocks, zero non-deterministic hashing.
 //! Every node, e-class, and saturation round is strictly bounded and fails
-//! closed with [`kiln_core::semantic_merge::ExhaustionBound`] when exceeded.
+//! closed with [`kiln_review_core::semantic_merge::ExhaustionBound`] when exceeded.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kiln_core::semantic_merge::ExhaustionBound;
+use kiln_review_core::semantic_merge::ExhaustionBound;
 
 /// Default maximum saturation rounds before reporting `Exhausted(Steps)`.
 pub const DEFAULT_MAX_ROUNDS: usize = 16;

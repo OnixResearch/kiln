@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use kiln_build_graph::ManifestTree;
-use kiln_core::monorepo::{BuildGraph, GraphFacts, GraphResult};
+use kiln_ci_core::monorepo::{BuildGraph, GraphFacts, GraphResult};
 
 /// Fixture manifests carry a `.fixture` suffix so this repository's own graph
 /// never mistakes them for real manifests.
@@ -87,7 +87,7 @@ pub fn packages(graph: &BuildGraph) -> Vec<(&str, &str)> {
 }
 
 use kiln_build_graph::{CARGO_ROOTS_TOUCHING_ALL, NIX_ROOTS_TOUCHING_ALL, cargo_graph, nix_graph};
-use kiln_core::monorepo::{
+use kiln_ci_core::monorepo::{
     AdmittedScope, ChangedFiles, GraphKind, MAX_GRAPH_PACKAGES, Outcome, ProjectInput,
     ProjectScope, Reason, admit_scope, affected,
 };
@@ -110,7 +110,7 @@ fn scoped(project_id: &str, root: &str, graph: GraphKind) -> ProjectInput {
     }
 }
 
-fn affected_ids(set: &kiln_core::monorepo::AffectedSet) -> Vec<&str> {
+fn affected_ids(set: &kiln_ci_core::monorepo::AffectedSet) -> Vec<&str> {
     set.decisions
         .iter()
         .filter(|decision| decision.is_affected())
@@ -118,7 +118,7 @@ fn affected_ids(set: &kiln_core::monorepo::AffectedSet) -> Vec<&str> {
         .collect()
 }
 
-fn reasons<'a>(set: &'a kiln_core::monorepo::AffectedSet, project_id: &str) -> &'a [Reason] {
+fn reasons<'a>(set: &'a kiln_ci_core::monorepo::AffectedSet, project_id: &str) -> &'a [Reason] {
     match set.decision(project_id).map(|decision| &decision.outcome) {
         Some(Outcome::Affected { reasons }) => reasons,
         other => unreachable!("{project_id} not affected: {other:?}"),

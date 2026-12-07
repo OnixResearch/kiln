@@ -1,7 +1,7 @@
 //! Evidence-based drain projection and post-dispatch safety. No scheduler,
 //! placement allocator, or live-migration qualification is created here.
 use super::{Placement, RetainedSession, RetainedState};
-use kiln_core::types::{ContentId, Diagnostic};
+use kiln_types::{ContentId, Diagnostic};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

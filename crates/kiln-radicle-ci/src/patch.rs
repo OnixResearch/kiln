@@ -9,8 +9,8 @@ use bounded_exec::{
 use kiln_adapter_radicle::job::{
     JobDispatch, JobPlan, JobState, RadicleJobProfile, RadicleJobShell,
 };
-use kiln_core::types::{ContentId, ExternalRef, RunId};
-use kiln_core::untrusted::{
+use kiln_types::{ContentId, ExternalRef, RunId};
+use kiln_ci_core::untrusted::{
     APPROVER_AUTHORITY, ApproveUntrustedRun, UntrustedApproval, UntrustedProvenance,
     UntrustedReason,
 };

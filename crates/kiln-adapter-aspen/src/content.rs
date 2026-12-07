@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use kiln_core::types::{EffectId, ExternalRef};
+use kiln_types::{EffectId, ExternalRef};
 use kiln_provider_api::{InfrastructureFailure, PortFailure};
 
 use crate::identity::{
@@ -68,7 +68,7 @@ impl AspenContentPort for InMemoryAspenContent {
             || reference.native_kind.as_str() != CONTENT_REFERENCE_KIND
             || reference.native_id.as_str() != observed
         {
-            return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_content_identity",
                 "aspen.content.reference",
                 "content reference does not match the exact supplied bytes",
@@ -78,7 +78,7 @@ impl AspenContentPort for InMemoryAspenContent {
         if let Some(existing) = objects.get(reference)
             && existing.as_slice() != bytes
         {
-            return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_content_collision",
                 "aspen.content.reference",
                 "existing content under the same reference has different bytes",
@@ -100,7 +100,7 @@ impl AspenContentPort for InMemoryAspenContent {
     ) -> Result<Vec<u8>, PortFailure> {
         reference.validate().map_err(PortFailure::Domain)?;
         if maximum_bytes == 0 {
-            return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_content_zero_bound",
                 "aspen.content.maximum_bytes",
                 "content read bound must be nonzero",
@@ -114,7 +114,7 @@ impl AspenContentPort for InMemoryAspenContent {
             ))
         })?;
         if bytes.len() > maximum_bytes {
-            return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_content_bound",
                 "aspen.content.maximum_bytes",
                 "Aspen content object exceeds the admitted read bound",
@@ -166,7 +166,7 @@ impl<P: AspenContentPort> AspenContentAdapter<P> {
         producer_effect: Option<EffectId>,
     ) -> Result<MappedContent, PortFailure> {
         if bytes.len() > self.admitted.profile.bounds.max_content_bytes {
-            return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_content_bound",
                 "aspen.content.bytes",
                 "content exceeds the admitted Aspen content bound",
@@ -174,7 +174,7 @@ impl<P: AspenContentPort> AspenContentAdapter<P> {
         }
         if role == KilnArtifactRole::Log && bytes.len() > self.admitted.profile.bounds.max_log_bytes
         {
-            return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_log_bound",
                 "aspen.content.log",
                 "log content exceeds the admitted bounded-log profile",
@@ -204,7 +204,7 @@ impl<P: AspenContentPort> AspenContentAdapter<P> {
         maximum_bytes: usize,
     ) -> Result<Vec<u8>, PortFailure> {
         if maximum_bytes == 0 || maximum_bytes > self.admitted.profile.bounds.max_content_bytes {
-            return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_content_bound",
                 "aspen.content.maximum_bytes",
                 "content read bound must fit the admitted profile",
@@ -213,7 +213,7 @@ impl<P: AspenContentPort> AspenContentAdapter<P> {
         let bytes = self.port.get_exact(&mapped.reference, maximum_bytes)?;
         admit_mapping(&mapped.mapping, &bytes).map_err(PortFailure::Domain)?;
         if mapped.reference.native_id.as_str() != mapped.mapping.aspen.digest {
-            return Err(PortFailure::Domain(kiln_core::types::Diagnostic::new(
+            return Err(PortFailure::Domain(kiln_types::Diagnostic::new(
                 "aspen_content_mapping_drift",
                 "aspen.content.mapping",
                 "content reference does not match its identity mapping receipt",

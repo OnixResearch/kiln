@@ -72,17 +72,17 @@ pub struct SourceRecord {
     pub candidate_identity: Option<String>,
     /// Affected decision of the repository event this source belongs to.
     #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
-    pub affected: Option<kiln_core::monorepo::AffectedSet>,
+    pub affected: Option<kiln_ci_core::monorepo::AffectedSet>,
     /// Changed-file summary behind `affected`.
     #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
-    pub changed: Option<kiln_core::monorepo::ChangedSummary>,
+    pub changed: Option<kiln_ci_core::monorepo::ChangedSummary>,
     /// Blocked untrusted pull-request gate the reserved run is created with.
     #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
-    pub untrusted: Option<kiln_core::untrusted::UntrustedGate>,
+    pub untrusted: Option<kiln_ci_core::untrusted::UntrustedGate>,
     /// Filter decision of a filtered trigger: the matched reasons of a run, or
     /// the filter that excluded the event (`status = "filtered"`).
     #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
-    pub filter: Option<kiln_core::trigger_filter::FilterDecision>,
+    pub filter: Option<kiln_ci_core::trigger_filter::FilterDecision>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

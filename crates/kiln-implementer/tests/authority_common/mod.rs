@@ -5,15 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use kiln_adapter_basalt::test_support::{self, Fixture};
-use kiln_core::fair_admission::*;
-use kiln_core::implementation::authority::{
+use kiln_ci_core::fair_admission::*;
+use kiln_impl_core::authority::{
     AttemptCurrentness, AuthorityDecision, AuthorityProfile, AuthorityRequest, AuthoritySelection,
     AuthoritySessionId, HolderInvocationSigner, ProtectedAuthority,
 };
-use kiln_core::implementation::grant::GrantRole;
-use kiln_core::implementation::*;
-use kiln_core::operations::{FairnessStrategy, TenantUsage, UsageValue};
-use kiln_core::types::{Alias, ContentId, ExternalRef, ProviderProfileId};
+use kiln_impl_core::grant::GrantRole;
+use kiln_impl_core::*;
+use kiln_ci_core::operations::{FairnessStrategy, TenantUsage, UsageValue};
+use kiln_types::{Alias, ContentId, ExternalRef, ProviderProfileId};
 use kiln_implementer::Implementer;
 use kiln_implementer::admission::{AdmissionCommand as Cmd, AdmissionResult};
 use kiln_implementer::authority_config::ImplementationAuthorityConfig;

@@ -5,7 +5,7 @@ use std::path::Component;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use serde::{Deserialize, Serialize};
 
 use super::{AspenServiceIngress, AspenServiceTransport, ServiceTransportOutcome};

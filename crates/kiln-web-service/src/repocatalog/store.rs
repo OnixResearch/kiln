@@ -53,7 +53,7 @@ impl super::CatalogService {
         let store: super::model::CatalogStore = serde_json::from_slice(&bytes)
             .map_err(|_| "catalog store JSON is malformed".to_owned())?;
         if store.schema != super::model::STORE_SCHEMA
-            || store.records.len() > kiln_core::repository_catalog::MAX_CATALOG_REPOS
+            || store.records.len() > kiln_ci_core::repository_catalog::MAX_CATALOG_REPOS
         {
             return Err("catalog store schema or bound rejected".to_owned());
         }
@@ -150,7 +150,7 @@ pub(super) fn resolve_coordinator_machine() -> String {
         .trim()
         .chars()
         .filter(|c| !c.is_control())
-        .take(kiln_core::repository_catalog::MAX_MACHINE_BYTES)
+        .take(kiln_ci_core::repository_catalog::MAX_MACHINE_BYTES)
         .collect();
     if cleaned.is_empty() {
         "coordinator".to_owned()

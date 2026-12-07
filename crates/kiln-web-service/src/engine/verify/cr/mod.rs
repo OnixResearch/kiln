@@ -11,7 +11,7 @@ pub use self::stage::PreviewServerSpec;
 
 pub(crate) fn read_only_code_review_ci(
     profile: &crate::profile::ServiceProfile,
-) -> Result<Vec<kiln_core::change_review::CiFact>, String> {
+) -> Result<Vec<kiln_review_core::change_review::CiFact>, String> {
     let (_store, state) = crate::engine::model::store::Store::open_read_only(profile)?;
     Ok(code_review_ci_from_state(&state, false))
 }
@@ -19,7 +19,7 @@ pub(crate) fn read_only_code_review_ci(
 pub(crate) fn code_review_ci_from_state(
     state: &crate::engine::model::DurableState,
     has_storage_failed: bool,
-) -> Vec<kiln_core::change_review::CiFact> {
+) -> Vec<kiln_review_core::change_review::CiFact> {
     facts::project_ci_from_state(state, has_storage_failed)
 }
 

@@ -32,7 +32,7 @@ pub(crate) fn get(
     workspace: &kiln_web_service::code_review::Workspace,
     path: &str,
     actor: &str,
-    ci: &[kiln_core::change_review::CiFact],
+    ci: &[kiln_review_core::change_review::CiFact],
 ) -> kiln_web_service::engine::ApiResponse {
     workspace.response(
         "GET",
@@ -51,7 +51,7 @@ pub(crate) fn post(
     workspace: &kiln_web_service::code_review::Workspace,
     request: &serde_json::Value,
     actor: &str,
-    ci: &[kiln_core::change_review::CiFact],
+    ci: &[kiln_review_core::change_review::CiFact],
 ) -> super::env::TestResult<kiln_web_service::engine::ApiResponse> {
     Ok(workspace.response(
         "POST",
@@ -125,7 +125,7 @@ pub(crate) fn detail(
     workspace: &kiln_web_service::code_review::Workspace,
     change: &serde_json::Value,
     actor: &str,
-    ci: &[kiln_core::change_review::CiFact],
+    ci: &[kiln_review_core::change_review::CiFact],
 ) -> super::env::TestResult<serde_json::Value> {
     accepted(get(
         workspace,
@@ -139,7 +139,7 @@ pub(crate) struct Step<'a> {
     pub(crate) request: &'a str,
     pub(crate) action: serde_json::Value,
     pub(crate) actor: &'a str,
-    pub(crate) ci: &'a [kiln_core::change_review::CiFact],
+    pub(crate) ci: &'a [kiln_review_core::change_review::CiFact],
 }
 
 pub(crate) fn change_after(

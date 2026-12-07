@@ -1,23 +1,21 @@
 //! Durable selected-campaign state and intent-before-effect controller.
 use std::{path::Path, time::Duration};
 
-use kiln_core::{
-    implementation::{
-        campaign::{
-            CampaignContract, CampaignDecision, CampaignOperation, CampaignState, EffectState,
-            MemberObservation, MemberStage, PendingEffect, SelectionBasis,
-        },
-        continuation::{
-            BatchOutcome, CampaignView, ContinuationPolicy, ContinuationRecord, ContinuationStep,
-            DriveReason, WakeHint, WakeKind,
-        },
+use kiln_impl_core::{
+    campaign::{
+        CampaignContract, CampaignDecision, CampaignOperation, CampaignState, EffectState,
+        MemberObservation, MemberStage, PendingEffect, SelectionBasis,
     },
-    types::ContentId,
+    continuation::{
+        BatchOutcome, CampaignView, ContinuationPolicy, ContinuationRecord, ContinuationStep,
+        DriveReason, WakeHint, WakeKind,
+    },
 };
+use kiln_types::ContentId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 
-use kiln_core::implementation::campaign::{DecisionRequestState, HumanDecisionRequest};
+use kiln_impl_core::campaign::{DecisionRequestState, HumanDecisionRequest};
 const BUSY_TIMEOUT_MS: u64 = 10_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,7 +124,7 @@ impl CampaignStore {
         &mut self,
         campaign_id: &str,
         expected_version: u64,
-        budget: kiln_core::implementation::campaign::CampaignBudgetObservation,
+        budget: kiln_impl_core::campaign::CampaignBudgetObservation,
     ) -> Result<CampaignState, String> {
         self.mutate(campaign_id, expected_version, |mut state| {
             state.observe_budget(budget)?;
@@ -138,7 +136,7 @@ impl CampaignStore {
         &mut self,
         campaign_id: &str,
         expected_version: u64,
-        contexts: Vec<kiln_core::implementation::campaign::RetainedAttemptContext>,
+        contexts: Vec<kiln_impl_core::campaign::RetainedAttemptContext>,
     ) -> Result<CampaignState, String> {
         self.mutate(campaign_id, expected_version, |mut state| {
             for context in contexts {
@@ -154,8 +152,8 @@ impl CampaignStore {
         campaign_id: &str,
         expected_version: u64,
         member: &str,
-        intake: kiln_core::implementation::selected_work::IntakeProfile,
-        observation: kiln_core::implementation::selected_work::SelectedWorkObservation,
+        intake: kiln_impl_core::selected_work::IntakeProfile,
+        observation: kiln_impl_core::selected_work::SelectedWorkObservation,
     ) -> Result<CampaignState, String> {
         self.mutate(campaign_id, expected_version, |mut state| {
             state.observe_selected_work(member, intake, observation)?;
@@ -168,7 +166,7 @@ impl CampaignStore {
         campaign_id: &str,
         expected_version: u64,
         member: &str,
-        contract: kiln_core::implementation::selected_work::AttemptSnapshotContract,
+        contract: kiln_impl_core::selected_work::AttemptSnapshotContract,
     ) -> Result<CampaignState, String> {
         self.mutate(campaign_id, expected_version, |mut state| {
             state.bind_selected_work_attempt(member, contract)?;
@@ -323,14 +321,14 @@ impl CampaignStore {
         };
         self.mutate(campaign_id, expected_version, |mut state| {
             if state.cancelled || state.paused {
-                return Err(kiln_core::types::Diagnostic::new(
+                return Err(kiln_types::Diagnostic::new(
                     "campaign_admission_closed",
                     "campaign",
                     "campaign is cancelled or paused",
                 ));
             }
             if state.pending_effects.contains_key(&effect.effect_id) {
-                return Err(kiln_core::types::Diagnostic::new(
+                return Err(kiln_types::Diagnostic::new(
                     "campaign_effect_already_retained",
                     "effect.identity",
                     "effect identity is already retained; reconcile it instead of redispatching",
@@ -341,7 +339,7 @@ impl CampaignStore {
                 .values()
                 .any(|p| p.member == member && !p.progress_applied)
             {
-                return Err(kiln_core::types::Diagnostic::new(
+                return Err(kiln_types::Diagnostic::new(
                     "campaign_effect_pending",
                     "campaign",
                     "member already has an unapplied effect",
@@ -371,7 +369,7 @@ impl CampaignStore {
         }
         self.mutate(campaign_id, expected_version, |mut state| {
             let effect = state.pending_effects.get_mut(effect_id).ok_or_else(|| {
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "campaign_effect_missing",
                     "effect",
                     "effect intent is not retained",
@@ -379,7 +377,7 @@ impl CampaignStore {
             })?;
             effect.state = observed_state;
             let observation = state.observations.get_mut(&effect.member).ok_or_else(|| {
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "campaign_member_missing",
                     "effect.member",
                     "member observation is not retained",
@@ -410,7 +408,7 @@ impl CampaignStore {
         }
         self.mutate(campaign_id, expected_version, |mut state| {
             let effect = state.pending_effects.get(effect_id).ok_or_else(|| {
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "campaign_effect_missing",
                     "effect",
                     "effect intent is not retained",
@@ -418,7 +416,7 @@ impl CampaignStore {
             })?;
             let effect_member = effect.member.clone();
             let old = state.observations.get(&effect_member).ok_or_else(|| {
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "campaign_member_missing",
                     "effect.member",
                     "member observation is not retained",
@@ -467,7 +465,7 @@ impl CampaignStore {
             }
             state.observe(member)?;
             let effect = state.pending_effects.get_mut(effect_id).ok_or_else(|| {
-                kiln_core::types::Diagnostic::new(
+                kiln_types::Diagnostic::new(
                     "campaign_effect_missing",
                     "effect",
                     "effect disappeared during atomic application",
@@ -563,7 +561,7 @@ impl CampaignStore {
         &mut self,
         campaign_id: &str,
         expected_version: u64,
-        apply: impl FnOnce(CampaignState) -> Result<CampaignState, kiln_core::types::Diagnostic>,
+        apply: impl FnOnce(CampaignState) -> Result<CampaignState, kiln_types::Diagnostic>,
     ) -> Result<CampaignState, String> {
         self.mutate_hinted(campaign_id, expected_version, None, apply)
     }
@@ -574,7 +572,7 @@ impl CampaignStore {
         campaign_id: &str,
         expected_version: u64,
         hint: Option<WakeKind>,
-        apply: impl FnOnce(CampaignState) -> Result<CampaignState, kiln_core::types::Diagnostic>,
+        apply: impl FnOnce(CampaignState) -> Result<CampaignState, kiln_types::Diagnostic>,
     ) -> Result<CampaignState, String> {
         let tx = self
             .connection
@@ -1181,7 +1179,7 @@ enum TransitionFailure {
         current: u64,
     },
     /// The owner's domain rules refused the transition.
-    Owner(kiln_core::types::Diagnostic),
+    Owner(kiln_types::Diagnostic),
     Storage(String),
 }
 
@@ -1205,7 +1203,7 @@ impl From<String> for TransitionFailure {
 }
 
 fn owner_refusal(code: &str, field: &str, message: &str) -> TransitionFailure {
-    TransitionFailure::Owner(kiln_core::types::Diagnostic::new(code, field, message))
+    TransitionFailure::Owner(kiln_types::Diagnostic::new(code, field, message))
 }
 
 /// The campaign at exactly `expected_version`.
@@ -1231,7 +1229,7 @@ fn transition_in(
     campaign_id: &str,
     expected_version: u64,
     hint: Option<WakeKind>,
-    apply: impl FnOnce(CampaignState) -> Result<CampaignState, kiln_core::types::Diagnostic>,
+    apply: impl FnOnce(CampaignState) -> Result<CampaignState, kiln_types::Diagnostic>,
 ) -> Result<CampaignState, TransitionFailure> {
     let (state, version) = current_in(tx, campaign_id, expected_version)?;
     let next = apply(state).map_err(TransitionFailure::Owner)?;
@@ -1357,16 +1355,16 @@ fn effect_id(
 fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-fn diagnostic(e: kiln_core::types::Diagnostic) -> String {
+fn diagnostic(e: kiln_types::Diagnostic) -> String {
     format!("{}: {}", e.code, e.message)
 }
 fn reject_owner_output(
     state: &mut CampaignState,
     effect_id: &ContentId,
     evidence: ContentId,
-) -> Result<(), kiln_core::types::Diagnostic> {
+) -> Result<(), kiln_types::Diagnostic> {
     let effect = state.pending_effects.get_mut(effect_id).ok_or_else(|| {
-        kiln_core::types::Diagnostic::new(
+        kiln_types::Diagnostic::new(
             "campaign_effect_missing",
             "effect",
             "effect intent is not retained",
@@ -1401,7 +1399,7 @@ mod drive_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::implementation::campaign::*;
+    use kiln_impl_core::campaign::*;
     #[test]
     fn campaign_and_intent_survive_reopen_before_effect() {
         let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());

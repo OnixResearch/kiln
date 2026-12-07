@@ -284,7 +284,7 @@ fn run_protocol(
 }
 
 fn argument_error(message: &'static str) -> PortFailure {
-    PortFailure::Domain(kiln_core::types::Diagnostic::new(
+    PortFailure::Domain(kiln_types::Diagnostic::new(
         "radicle_arguments",
         "radicle.arguments",
         message,

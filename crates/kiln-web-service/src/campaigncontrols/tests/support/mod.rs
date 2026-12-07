@@ -10,8 +10,8 @@ static NULL: serde_json::Value = serde_json::Value::Null;
 
 pub(super) type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-pub(super) fn id(byte: char) -> Result<kiln_core::types::ContentId, String> {
-    kiln_core::types::ContentId::from_blake3_hex(byte.to_string().repeat(64))
+pub(super) fn id(byte: char) -> Result<kiln_types::ContentId, String> {
+    kiln_types::ContentId::from_blake3_hex(byte.to_string().repeat(64))
         .map_err(|e| format!("{e:?}"))
 }
 
@@ -27,18 +27,18 @@ pub(super) fn set(value: &mut serde_json::Value, pointer: &str, replacement: ser
 
 pub(super) fn contract(
     campaign_id: &str,
-    goal: kiln_core::implementation::campaign::CompletionGoal,
-) -> Result<kiln_core::implementation::campaign::CampaignContract, String> {
-    Ok(kiln_core::implementation::campaign::CampaignContract {
-        schema: kiln_core::implementation::campaign::CAMPAIGN_SCHEMA.into(),
+    goal: kiln_impl_core::campaign::CompletionGoal,
+) -> Result<kiln_impl_core::campaign::CampaignContract, String> {
+    Ok(kiln_impl_core::campaign::CampaignContract {
+        schema: kiln_impl_core::campaign::CAMPAIGN_SCHEMA.into(),
         campaign_id: campaign_id.into(),
         revision: 1,
         repository: "repo".into(),
-        members: vec![kiln_core::implementation::campaign::MemberBinding {
-            selector: kiln_core::implementation::campaign::MemberSelector::WholeChange {
+        members: vec![kiln_impl_core::campaign::MemberBinding {
+            selector: kiln_impl_core::campaign::MemberSelector::WholeChange {
                 change: "change-a".into(),
             },
-            profile: kiln_core::implementation::campaign::WorkflowProfile::SpecDriven,
+            profile: kiln_impl_core::campaign::WorkflowProfile::SpecDriven,
             profile_version: id('a')?,
             repository_instructions: id('b')?,
             policy: id('a')?,
@@ -59,11 +59,11 @@ pub(super) fn contract(
 
 pub(super) fn verified(
     evidence: char,
-) -> Result<kiln_core::implementation::campaign::MemberObservation, String> {
-    Ok(kiln_core::implementation::campaign::MemberObservation {
+) -> Result<kiln_impl_core::campaign::MemberObservation, String> {
+    Ok(kiln_impl_core::campaign::MemberObservation {
         member: MEMBER.into(),
-        stage: kiln_core::implementation::campaign::MemberStage::VerifiedCandidate,
-        enumeration: kiln_core::implementation::campaign::EnumerationState::Complete,
+        stage: kiln_impl_core::campaign::MemberStage::VerifiedCandidate,
+        enumeration: kiln_impl_core::campaign::EnumerationState::Complete,
         source_identity: Some(id('a')?),
         policy_identity: id('a')?,
         subject_identity: Some(id('a')?),
@@ -78,11 +78,11 @@ pub(super) fn verified(
         attempt_fence: None,
         context_identity: None,
         native_context_identity: None,
-        context_freshness: kiln_core::implementation::campaign::Freshness::NotApplicable,
-        candidate_freshness: kiln_core::implementation::campaign::Freshness::Current,
-        policy_freshness: kiln_core::implementation::campaign::Freshness::Current,
-        verifier_freshness: kiln_core::implementation::campaign::Freshness::Current,
-        target_freshness: kiln_core::implementation::campaign::Freshness::Unknown,
+        context_freshness: kiln_impl_core::campaign::Freshness::NotApplicable,
+        candidate_freshness: kiln_impl_core::campaign::Freshness::Current,
+        policy_freshness: kiln_impl_core::campaign::Freshness::Current,
+        verifier_freshness: kiln_impl_core::campaign::Freshness::Current,
+        target_freshness: kiln_impl_core::campaign::Freshness::Unknown,
         evidence: vec![id(evidence)?],
         blockers: Vec::new(),
         required_checks_satisfied: true,
@@ -98,9 +98,9 @@ pub(super) fn verified(
 
 fn decision(
     identity: char,
-    kind: kiln_core::implementation::campaign::DecisionKind,
-) -> Result<kiln_core::implementation::campaign::HumanDecisionRequest, String> {
-    Ok(kiln_core::implementation::campaign::HumanDecisionRequest {
+    kind: kiln_impl_core::campaign::DecisionKind,
+) -> Result<kiln_impl_core::campaign::HumanDecisionRequest, String> {
+    Ok(kiln_impl_core::campaign::HumanDecisionRequest {
         identity: id(identity)?,
         kind,
         member: MEMBER.into(),
@@ -108,7 +108,7 @@ fn decision(
         decision_revision: None,
         policy_identity: id('a')?,
         candidate_identity: Some(id('c')?),
-        state: kiln_core::implementation::campaign::DecisionRequestState::Outstanding,
+        state: kiln_impl_core::campaign::DecisionRequestState::Outstanding,
         created_ms: 1,
         question: "Approve the verified candidate?".into(),
         options: vec!["approve".into(), "reject".into()],
@@ -131,17 +131,17 @@ pub(super) fn seed(database: &std::path::Path) -> TestResult {
     let mut store = kiln_implementer::campaign::CampaignStore::open(database)?;
     store.start(contract(
         CAMPAIGN,
-        kiln_core::implementation::campaign::CompletionGoal::VerifiedPullRequest,
+        kiln_impl_core::campaign::CompletionGoal::VerifiedPullRequest,
     )?)?;
     store.observe(CAMPAIGN, version(database)?, verified('c')?)?;
     for (identity, kind) in [
         (
             'e',
-            kiln_core::implementation::campaign::DecisionKind::RequiredReview,
+            kiln_impl_core::campaign::DecisionKind::RequiredReview,
         ),
         (
             'f',
-            kiln_core::implementation::campaign::DecisionKind::Preference,
+            kiln_impl_core::campaign::DecisionKind::Preference,
         ),
     ] {
         store.add_decision(CAMPAIGN, version(database)?, decision(identity, kind)?)?;

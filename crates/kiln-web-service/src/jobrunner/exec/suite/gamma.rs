@@ -67,7 +67,7 @@ fn real_artifacts_admit_regular_bytes_and_reject_escape_symlink_hardlink_fifo_an
 
 fn assert_dag_and_peer_bindings(
     profile: &crate::jobrunner::exec::cfg::WorkerProfile,
-    source: &kiln_core::source::SourceResolution,
+    source: &kiln_ci_core::source::SourceResolution,
     binding: &crate::jobrunner::rpc::http::RunBinding,
 ) -> super::setup::TestResult {
     // A full native DAG includes peers executed by separately reviewed jobs.
@@ -107,7 +107,7 @@ fn assert_dag_and_peer_bindings(
 
 fn assert_stale_identity_bindings(
     profile: &crate::jobrunner::exec::cfg::WorkerProfile,
-    source: &kiln_core::source::SourceResolution,
+    source: &kiln_ci_core::source::SourceResolution,
     binding: &crate::jobrunner::rpc::http::RunBinding,
 ) -> super::setup::TestResult {
     let mut stale = binding.clone();
@@ -141,7 +141,7 @@ fn assert_stale_identity_bindings(
 
 fn assert_stale_bounds_and_node_bindings(
     profile: &crate::jobrunner::exec::cfg::WorkerProfile,
-    source: &kiln_core::source::SourceResolution,
+    source: &kiln_ci_core::source::SourceResolution,
     binding: &crate::jobrunner::rpc::http::RunBinding,
 ) -> super::setup::TestResult {
     let mut stale = binding.clone();

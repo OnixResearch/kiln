@@ -11,15 +11,15 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use kiln_core::implementation::authority::{
+use kiln_impl_core::authority::{
     AUTHORITY_NONCE_BYTES, AuthorityCredential, AuthorityRequest, HolderInvocationSigner,
     ProtectedOperation,
 };
-use kiln_core::implementation::grant::GrantRole;
-use kiln_core::projection::authority::{
+use kiln_impl_core::grant::GrantRole;
+use kiln_review_core::projection::authority::{
     AttemptFence, MAX_DELEGATION_DEPTH, PathScope, SourceViewOperation,
 };
-use kiln_core::types::{ContentId, CoreResult};
+use kiln_types::{ContentId, CoreResult};
 use ucan::token::DenyUnknownCaveats;
 use ucan::{
     AudienceDid, CapabilityDocument, CapabilitySet, ED25519_SECRET_KEY_BYTES,

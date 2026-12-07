@@ -18,7 +18,7 @@ pub const MAX_ACTIONS_PER_ENTRY: usize = 32;
 
 fn cob_error(code: &'static str, message: &'static str) -> CobError {
     CobError {
-        diagnostic: kiln_core::types::Diagnostic::new(code, "radicle_job.action", message),
+        diagnostic: kiln_types::Diagnostic::new(code, "radicle_job.action", message),
     }
 }
 

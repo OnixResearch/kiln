@@ -9,7 +9,7 @@ use kiln_adapter_aspen::protocol::{
     HostedCallbackInput, ProtocolError, decode_aspen_native_envelope, decode_hosted_callback_input,
     encode_aspen_native_outcome, encode_callback_outcome,
 };
-use kiln_core::types::ExternalRef;
+use kiln_types::ExternalRef;
 
 use crate::KilnAspenCallback;
 use crate::decision::checkpoint_ref;

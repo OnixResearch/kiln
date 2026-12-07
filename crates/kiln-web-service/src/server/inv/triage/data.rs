@@ -171,7 +171,7 @@ pub(crate) struct AttentionProjection {
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub(crate) struct ForeignClaimView {
-    pub(crate) scope: kiln_core::fleet::FleetScope,
+    pub(crate) scope: kiln_fleet_core::FleetScope,
     #[serde(default = "super::super::empty_string")]
     pub(crate) scope_text: String,
     pub(crate) message_id: String,
@@ -207,8 +207,8 @@ pub(crate) struct FleetAttemptHint {
 #[derive(Clone, Debug)]
 pub(crate) struct FleetAttentionInput {
     pub(crate) health: SourceHealth,
-    pub(crate) decisions: Vec<kiln_core::fleet::Decision>,
-    pub(crate) claims: Vec<kiln_core::fleet::FleetClaim>,
+    pub(crate) decisions: Vec<kiln_fleet_core::Decision>,
+    pub(crate) claims: Vec<kiln_fleet_core::FleetClaim>,
     pub(crate) foreign_claims: Vec<ForeignClaimView>,
     pub(crate) attempt_hints: std::collections::BTreeMap<String, FleetAttemptHint>,
 }

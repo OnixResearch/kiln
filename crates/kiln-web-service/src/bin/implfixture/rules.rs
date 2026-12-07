@@ -1,7 +1,7 @@
 pub(super) fn validate_request_grants(
     request: &serde_json::Value,
     envelope: &serde_json::Map<String, serde_json::Value>,
-    projected: Option<&kiln_core::projection::materialization::ProjectedWorkspaceRoute>,
+    projected: Option<&kiln_review_core::projection::materialization::ProjectedWorkspaceRoute>,
 ) -> Result<String, String> {
     let broker = request
         .pointer("/omp/model_broker")
@@ -81,7 +81,7 @@ fn validate_budget(envelope: &serde_json::Map<String, serde_json::Value>) -> Res
 
 fn check_paths_bound(
     request: &serde_json::Value,
-    projected: Option<&kiln_core::projection::materialization::ProjectedWorkspaceRoute>,
+    projected: Option<&kiln_review_core::projection::materialization::ProjectedWorkspaceRoute>,
 ) -> bool {
     let strings = |field: &str| -> Option<Vec<String>> {
         request

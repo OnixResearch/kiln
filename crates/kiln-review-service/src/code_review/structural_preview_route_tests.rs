@@ -13,13 +13,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use git2::{Oid, Repository, Signature, Time};
-use kiln_core::build::{
+use kiln_ci_core::build::{
     BuildCacheKind, BuildEffectPlan, BuildEvaluationObservation, BuildEvaluationOutcome,
     BuildProductObservation, BuildStoreObjectObservation,
 };
-use kiln_core::change_review::CiFact;
-use kiln_core::preview::PreviewDescriptor;
-use kiln_core::types::{
+use kiln_review_core::change_review::CiFact;
+use kiln_ci_core::preview::PreviewDescriptor;
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, PipelineRevisionId, ProviderProfileId,
 };
 use serde_json::{Value, json};

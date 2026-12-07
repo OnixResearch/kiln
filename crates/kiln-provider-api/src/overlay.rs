@@ -125,10 +125,10 @@ pub trait WorkspaceMountPort {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PijulRecordedChange {
-    pub change_hash: kiln_core::types::ExternalRef,
-    pub channel: kiln_core::types::ExternalRef,
-    pub state_before: kiln_core::types::ExternalRef,
-    pub state_after: kiln_core::types::ExternalRef,
+    pub change_hash: kiln_types::ExternalRef,
+    pub channel: kiln_types::ExternalRef,
+    pub state_before: kiln_types::ExternalRef,
+    pub state_after: kiln_types::ExternalRef,
     pub touched_paths: Vec<String>,
     pub claim_fence: u64,
     pub branch_id: String,
@@ -148,10 +148,10 @@ pub struct PijulComposeRequest {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PijulComposeObservation {
-    pub staging_channel: kiln_core::types::ExternalRef,
-    pub state_hash: kiln_core::types::ExternalRef,
-    pub applied_changes: Vec<kiln_core::types::ExternalRef>,
-    pub entries: Vec<kiln_core::source::PijulSnapshotEntry>,
+    pub staging_channel: kiln_types::ExternalRef,
+    pub state_hash: kiln_types::ExternalRef,
+    pub applied_changes: Vec<kiln_types::ExternalRef>,
+    pub entries: Vec<kiln_ci_core::source::PijulSnapshotEntry>,
 }
 
 /// Declarative split-repository view filter used to project a public subset of
@@ -170,11 +170,11 @@ pub struct SplitViewPolicy {
 #[serde(deny_unknown_fields)]
 pub struct GitViewProjection {
     pub view_name: String,
-    pub source_channel: kiln_core::types::ExternalRef,
-    pub source_state_hash: kiln_core::types::ExternalRef,
+    pub source_channel: kiln_types::ExternalRef,
+    pub source_state_hash: kiln_types::ExternalRef,
     pub git_commit_oid: String,
     pub projected_files: Vec<String>,
-    pub included_changes: Vec<kiln_core::types::ExternalRef>,
+    pub included_changes: Vec<kiln_types::ExternalRef>,
 }
 
 /// Port bridging exported copy-on-write workspace deltas into Pijul changes,

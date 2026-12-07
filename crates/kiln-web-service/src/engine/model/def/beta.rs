@@ -4,8 +4,8 @@ pub struct RunRecord {
     pub id: String,
     pub ordinal: u64,
     pub project_id: String,
-    pub pipeline_identity: kiln_core::types::ContentId,
-    pub source: kiln_core::source::SourceResolution,
+    pub pipeline_identity: kiln_types::ContentId,
+    pub source: kiln_ci_core::source::SourceResolution,
     /// Requested symbolic reference for automation supersession, if supplied.
     #[serde(
         default = "super::alpha::none",
@@ -24,12 +24,12 @@ pub struct RunRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub requested_trigger: Option<String>,
-    pub plan: kiln_core::workflow::WorkflowEffectPlan,
-    pub events: Vec<kiln_core::domain::Event>,
+    pub plan: kiln_ci_core::workflow::WorkflowEffectPlan,
+    pub events: Vec<kiln_ci_core::domain::Event>,
     #[serde(default = "super::alpha::empty_vec")]
     pub event_recorded_at_ms: Vec<Option<u64>>,
     pub phase: String,
-    pub observation: Option<kiln_core::workflow::WorkflowObservation>,
+    pub observation: Option<kiln_ci_core::workflow::WorkflowObservation>,
     pub error_code: Option<String>,
     /// Newer run that caused an automatic supersede, if any.
     #[serde(
@@ -94,7 +94,7 @@ pub struct RunRecord {
         default = "super::alpha::none",
         skip_serializing_if = "Option::is_none"
     )]
-    pub untrusted: Option<kiln_core::untrusted::UntrustedGate>,
+    pub untrusted: Option<kiln_ci_core::untrusted::UntrustedGate>,
     /// Trusted controller-created provenance for exact independent verification.
     /// Historical/ordinary runs have no such mapping.
     #[serde(
@@ -121,13 +121,13 @@ pub struct RunRecord {
     )]
     pub fanout_run_id: Option<String>,
     #[serde(skip, default = "super::alpha::empty_state")]
-    pub state: kiln_core::domain::State,
+    pub state: kiln_ci_core::domain::State,
 }
 
 #[derive(Debug, serde::Serialize)]
 pub struct NodeView {
     pub id: String,
-    pub state: kiln_core::workflow::WorkflowNodeState,
+    pub state: kiln_ci_core::workflow::WorkflowNodeState,
     pub kind: String,
     pub started_at_ms: Option<u64>,
     pub completed_at_ms: Option<u64>,
@@ -139,16 +139,16 @@ pub struct RunView {
     pub id: String,
     pub project_id: String,
     pub source_revision: String,
-    pub canonical_tree: kiln_core::types::ContentId,
-    pub repository: kiln_core::types::ExternalRef,
+    pub canonical_tree: kiln_types::ContentId,
+    pub repository: kiln_types::ExternalRef,
     pub revision: u64,
-    pub attempt_id: kiln_core::types::AttemptId,
-    pub outcome: kiln_core::domain::Outcome,
+    pub attempt_id: kiln_types::AttemptId,
+    pub outcome: kiln_ci_core::domain::Outcome,
     pub phase: String,
-    pub execution: Option<kiln_core::types::ExternalRef>,
+    pub execution: Option<kiln_types::ExternalRef>,
     pub sequence: u64,
     pub nodes: Vec<NodeView>,
-    pub controls: kiln_core::workflow::WorkflowControls,
+    pub controls: kiln_ci_core::workflow::WorkflowControls,
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
@@ -162,7 +162,7 @@ pub struct RunView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_retry: Option<u32>,
     pub selected_nodes: Vec<String>,
-    pub edges: Vec<kiln_core::workflow::WorkflowEdge>,
+    pub edges: Vec<kiln_ci_core::workflow::WorkflowEdge>,
     pub created_at_ms: Option<u64>,
     pub started_at_ms: Option<u64>,
     pub completed_at_ms: Option<u64>,
@@ -179,7 +179,7 @@ pub struct RunView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_identity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub untrusted: Option<kiln_core::untrusted::UntrustedSummary>,
+    pub untrusted: Option<kiln_ci_core::untrusted::UntrustedSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runbook: Option<crate::runbooks::RunbookRunBinding>,
     #[serde(skip_serializing_if = "Option::is_none")]

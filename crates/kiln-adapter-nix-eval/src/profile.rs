@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use kiln_core::discovery::DiscoveryEvaluatorCohort;
-use kiln_core::domain::Outcome;
-use kiln_core::provider::{
+use kiln_ci_core::discovery::DiscoveryEvaluatorCohort;
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::provider::{
     CapabilityProfile, Operation, OperationRequest, ProviderLimits, ProviderRole, admit_operation,
 };
-use kiln_core::types::{
+use kiln_types::{
     BLAKE3_HEX_BYTES, CONTRACT_VERSION_V1, ContentId, DEFAULT_MAX_ID_BYTES, Diagnostic,
     ExternalRef, ProviderProfileId,
 };

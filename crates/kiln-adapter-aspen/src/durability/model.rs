@@ -1,5 +1,5 @@
-use kiln_core::operations::{JournalRecord, OutboxRecord};
-use kiln_core::types::ExternalRef;
+use kiln_ci_core::operations::{JournalRecord, OutboxRecord};
+use kiln_types::ExternalRef;
 use kiln_provider_api::{EventStoreSnapshot, PortFailure};
 use serde::{Deserialize, Serialize};
 

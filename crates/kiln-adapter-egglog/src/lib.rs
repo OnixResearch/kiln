@@ -1,6 +1,6 @@
 //! Bounded equality-saturation (Egglog-style) semantic checker adapter for Kiln.
 //!
-//! Plugs directly behind `kiln_core::semantic_merge` and `kiln_core::implementation::proof_evidence`
+//! Plugs directly behind `kiln_review_core::semantic_merge` and `kiln_impl_core::proof_evidence`
 //! without adding heavy dependencies or provider coupling to `kiln-core`:
 //! - Four-version `(O, A, B, M)` semantic merge checking (`merge`)
 //! - Evaluated Nickel / Lattice workflow refactor equivalence (`equivalence`)
@@ -23,11 +23,11 @@ pub use receipt::{EGGLOG_PROOF_NON_CLAIM, EGGLOG_PROOF_RECEIPT_SCHEMA, EgglogPro
 
 #[cfg(test)]
 mod tests {
-    use kiln_core::semantic_merge::{
+    use kiln_review_core::semantic_merge::{
         CheckerIdentity, CheckerVerdict, EvidenceKind, ExhaustionBound, RequestBinding,
         attempt_binding,
     };
-    use kiln_core::types::{Alias, ContentId, ProviderProfileId};
+    use kiln_types::{Alias, ContentId, ProviderProfileId};
     use serde_json::json;
 
     use super::*;

@@ -6,11 +6,11 @@ use kiln_adapter_nix_eval::{NixEvalProfile, OnixSourceBinding, admit_plan};
 use kiln_adapter_radicle::source::{
     RadicleSourceProfile, RadicleSourceResult, RadicleSourceSelection, admit_source_profile,
 };
-use kiln_core::build::{BuildEvaluationOutcome, admit_build_evaluation};
-use kiln_core::discovery::{DiscoveryEffectPlan, DiscoveryTerminal, admit_discovery_observation};
-use kiln_core::domain::{Outcome, Product};
-use kiln_core::source::validate_resolution;
-use kiln_core::types::{
+use kiln_ci_core::build::{BuildEvaluationOutcome, admit_build_evaluation};
+use kiln_ci_core::discovery::{DiscoveryEffectPlan, DiscoveryTerminal, admit_discovery_observation};
+use kiln_ci_core::domain::{Outcome, Product};
+use kiln_ci_core::source::validate_resolution;
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, EffectId, EvaluationId, ExternalRef, RunId,
 };
 use kiln_nix_build::{NixBuildIntent, plan_for_task};
@@ -222,7 +222,7 @@ pub fn admit_source_intent(
     kiln_radicle_source_contract::admit_receipt(&intent.resolution.receipt).map_err(text)?;
     validate_resolution(&intent.resolution.resolution).map_err(text)?;
     let resolved = &intent.resolution.resolution;
-    let kiln_core::source::SourceNativeFacts::Git(facts) = &resolved.native_facts else {
+    let kiln_ci_core::source::SourceNativeFacts::Git(facts) = &resolved.native_facts else {
         return Err("source intent must retain native Git facts".into());
     };
     if facts.native_tree
@@ -453,7 +453,7 @@ fn text(error: impl std::fmt::Debug) -> String {
 }
 
 #[cfg(test)]
-#[path = "../../kiln-nix-build/tests/support/mod.rs"]
+#[path = "project_build_support.rs"]
 mod build_support;
 
 #[cfg(test)]
@@ -461,12 +461,12 @@ pub(crate) mod tests {
     use super::build_support::{alias, config, content, intent};
     use super::*;
     use kiln_adapter_nix_eval::{NixEvalLimits, NixEvalRuntimeBinding};
-    use kiln_core::build::{BuildCacheKind, BuildEvaluationObservation, BuildProductObservation};
-    use kiln_core::discovery::*;
-    use kiln_core::source::{
+    use kiln_ci_core::build::{BuildCacheKind, BuildEvaluationObservation, BuildProductObservation};
+    use kiln_ci_core::discovery::*;
+    use kiln_ci_core::source::{
         GitObjectFormat, GitResolutionFacts, SourceNativeFacts, SourceResolution,
     };
-    use kiln_core::types::{PipelineRevisionId, PolicyId, ProjectId, ProviderProfileId};
+    use kiln_types::{PipelineRevisionId, PolicyId, ProjectId, ProviderProfileId};
     use kiln_nix_build::plan_for_task;
 
     fn observation(

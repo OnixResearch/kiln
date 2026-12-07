@@ -13,11 +13,11 @@ use std::process::ExitCode;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
-use kiln_core::build::BuildEffectPlan;
-use kiln_core::discovery::{
+use kiln_ci_core::build::BuildEffectPlan;
+use kiln_ci_core::discovery::{
     DiscoveryBounds, DiscoveryEffectPlan, DiscoveryOptions, DiscoverySourceMode,
 };
-use kiln_core::types::{
+use kiln_types::{
     Alias, AttemptId, CandidateId, ContentId, CoreResult, EffectId, EvaluationId, ExternalRef,
     PipelineRevisionId, PolicyId, ProjectId, ProviderProfileId,
 };

@@ -18,11 +18,11 @@ use std::path::{Path, PathBuf};
 use syn::visit::{self, Visit};
 use syn::{ImplItem, TraitItem, Visibility};
 
-use kiln_core::implementation::authority::{
+use kiln_impl_core::authority::{
     ENTRY_POINTS, EntryClass, EntryPoint, IMPLEMENTER_CLI, ProtectedOperation, entry_point_roles,
     validate_entry_points,
 };
-use kiln_core::implementation::grant::GrantRole;
+use kiln_impl_core::grant::GrantRole;
 
 const IMPLEMENTER_SRC: &str = "crates/kiln-implementer/src";
 const CLI: &str = "crates/kiln-adapter-github/src/bin/implementer.rs";
@@ -1111,7 +1111,7 @@ fn every_fleet_route_has_a_reviewed_row_that_matches_its_handler() {
 #[test]
 // r[verify kiln.implementation.authority.selection.scenario.scoped]
 fn every_fleet_route_loads_the_holder_role_of_every_check_it_reaches() {
-    assert_eq!(FLEET_API, kiln_core::implementation::authority::FLEET_API);
+    assert_eq!(FLEET_API, kiln_impl_core::authority::FLEET_API);
     let source = read_rust_tree(FLEET_API_SRC);
     let routes = fleet_routes();
     let shell = fleet_shell_functions(&source);

@@ -27,7 +27,7 @@ fn resolve_batch_limits(
     let max_concurrency_limit = runbook
         .fanout
         .as_ref()
-        .map_or(kiln_core::implementation::MAX_FANOUT_CONCURRENCY, |cfg| {
+        .map_or(kiln_impl_core::MAX_FANOUT_CONCURRENCY, |cfg| {
             cfg.max_concurrency_limit
         });
     if max_concurrency == 0 || max_concurrency > max_concurrency_limit {
@@ -42,7 +42,7 @@ fn resolve_batch_limits(
     let max_budget_cap = runbook
         .fanout
         .as_ref()
-        .map_or(kiln_core::implementation::MAX_FANOUT_BUDGET_UNITS, |cfg| {
+        .map_or(kiln_impl_core::MAX_FANOUT_BUDGET_UNITS, |cfg| {
             cfg.max_budget_cap
         });
     if budget_cap == 0 || budget_cap > max_budget_cap {
@@ -52,13 +52,13 @@ fn resolve_batch_limits(
 }
 
 fn build_batch_target(
-    child: &kiln_core::implementation::FanoutChild,
+    child: &kiln_impl_core::FanoutChild,
     is_mutating: bool,
-    live_claims: &[kiln_core::fleet::FleetClaim],
+    live_claims: &[kiln_fleet_core::FleetClaim],
     now_ms: u64,
 ) -> crate::runbooks::RunbookPreviewTarget {
     let claim_conflict = if is_mutating && let Some(scope) = &child.write_scope {
-        kiln_core::implementation::find_claim_overlap(scope, live_claims, now_ms)
+        kiln_impl_core::find_claim_overlap(scope, live_claims, now_ms)
             .map(|conflict| crate::engine::fanouts::conflict_summary(&conflict))
     } else {
         None
@@ -82,7 +82,7 @@ impl crate::engine::Engine {
     fn live_claims_for_batch(
         &self,
         is_mutating: bool,
-    ) -> Result<Result<&[kiln_core::fleet::FleetClaim], crate::engine::ApiResponse>, String> {
+    ) -> Result<Result<&[kiln_fleet_core::FleetClaim], crate::engine::ApiResponse>, String> {
         if !is_mutating {
             return Ok(Ok(&[]));
         }

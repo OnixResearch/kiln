@@ -148,7 +148,7 @@ fn parse_board_seqs(value: &str) -> Option<String> {
 }
 
 fn validated_cairn_change_param(value: &str) -> Option<&str> {
-    kiln_core::fleet::wire_types::CairnChangeId::parse(value)
+    kiln_fleet_core::wire_types::CairnChangeId::parse(value)
         .ok()
         .map(|_| value)
 }

@@ -19,9 +19,9 @@ use kiln_adapter_basalt::{
     AuthorityServices, BasaltAuthority, BasaltSourceAuthority, HolderKey, RoleSigner,
     SourceHolderKey, SourceSigner, VerifiedAuthorityConfig,
 };
-use kiln_core::implementation::authority::{AuthoritySelection, LocalOperatorAuthority};
-use kiln_core::implementation::grant::GrantRole;
-use kiln_core::projection::authority::MAX_DELEGATION_DEPTH;
+use kiln_impl_core::authority::{AuthoritySelection, LocalOperatorAuthority};
+use kiln_impl_core::grant::GrantRole;
+use kiln_review_core::projection::authority::MAX_DELEGATION_DEPTH;
 use serde::{Deserialize, Serialize};
 use ucan::token::DenyUnknownCaveats;
 use ucan::{HolderInvocationLimits, VerificationLimits};
@@ -449,7 +449,7 @@ impl Implementer {
     ///
     /// `roles` is fixed by the calling entry point: the holder roles of the
     /// operations it authorizes itself (for a reviewed entry point,
-    /// [`entry_point_roles`](kiln_core::implementation::authority::entry_point_roles)).
+    /// [`entry_point_roles`](kiln_impl_core::authority::entry_point_roles)).
     /// The verified profile opens no other seed file and its signer holds no
     /// other key, so an operation of another role is refused before it is
     /// signed. The absent and local-operator profiles load no seed.

@@ -7,7 +7,7 @@
 // r[verify kiln.inventory.producers.scenario.revisions]
 // r[verify kiln.inventory.producers.scenario.wait]
 // r[verify kiln.inventory.producers.scenario.refused]
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     AgentDefinition, EvidenceProvenance, FactRef, InventoryFragment, InventoryJoins, InventoryKind,
     Permission, PinStatus, RevisionManagement, RevisionPin, SourceObservation,
     TaskFamilyQualification, WaitReason, WaitSubject, WorkerInstance, WorkerLifecycle,

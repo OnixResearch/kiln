@@ -2,11 +2,11 @@
 
 #[derive(serde::Serialize)]
 pub(super) struct AdmissionAttemptMetricsView {
-    pub(super) attempt_id: kiln_core::types::ContentId,
+    pub(super) attempt_id: kiln_types::ContentId,
     pub(super) fence: u64,
-    pub(super) work_id: kiln_core::types::ContentId,
+    pub(super) work_id: kiln_types::ContentId,
     pub(super) work_revision: u64,
-    pub(super) phase: kiln_core::implementation::AttemptPhase,
+    pub(super) phase: kiln_impl_core::AttemptPhase,
     #[serde(rename = "open")]
     pub(super) is_open: bool,
     #[serde(rename = "recorded")]
@@ -18,17 +18,17 @@ pub(super) struct AdmissionAttemptMetricsView {
     pub(super) wall_time_ms: Option<u64>,
     pub(super) tokens: Option<u64>,
     pub(super) tokens_status: &'static str,
-    pub(super) tokens_absence_reason: Option<kiln_core::implementation::AbsenceReason>,
+    pub(super) tokens_absence_reason: Option<kiln_impl_core::AbsenceReason>,
     pub(super) model_turns: Option<u64>,
     pub(super) model_turns_status: &'static str,
-    pub(super) model_turns_absence_reason: Option<kiln_core::implementation::AbsenceReason>,
+    pub(super) model_turns_absence_reason: Option<kiln_impl_core::AbsenceReason>,
     pub(super) auxiliary_calls: Option<u32>,
     pub(super) auxiliary_calls_status: &'static str,
-    pub(super) auxiliary_calls_absence_reason: Option<kiln_core::implementation::AbsenceReason>,
+    pub(super) auxiliary_calls_absence_reason: Option<kiln_impl_core::AbsenceReason>,
     pub(super) harness: Option<String>,
     pub(super) model: Option<String>,
-    pub(super) worker_terminal: Option<kiln_core::implementation::WorkerTerminalState>,
-    pub(super) verification_outcome: Option<kiln_core::implementation::VerificationOutcome>,
+    pub(super) worker_terminal: Option<kiln_impl_core::WorkerTerminalState>,
+    pub(super) verification_outcome: Option<kiln_impl_core::VerificationOutcome>,
 }
 
 struct UsageMeta {
@@ -42,45 +42,45 @@ struct UsageMeta {
 struct UsageBreakdown {
     tokens: Option<u64>,
     tokens_status: &'static str,
-    tokens_absence_reason: Option<kiln_core::implementation::AbsenceReason>,
+    tokens_absence_reason: Option<kiln_impl_core::AbsenceReason>,
     model_turns: Option<u64>,
     model_turns_status: &'static str,
-    model_turns_absence_reason: Option<kiln_core::implementation::AbsenceReason>,
+    model_turns_absence_reason: Option<kiln_impl_core::AbsenceReason>,
     auxiliary_calls: Option<u32>,
     auxiliary_calls_status: &'static str,
-    auxiliary_calls_absence_reason: Option<kiln_core::implementation::AbsenceReason>,
+    auxiliary_calls_absence_reason: Option<kiln_impl_core::AbsenceReason>,
     meta: UsageMeta,
 }
 
 fn breakdown_from_usage(
-    usage: &kiln_core::implementation::AttemptUsage,
+    usage: &kiln_impl_core::AttemptUsage,
     meta: UsageMeta,
 ) -> UsageBreakdown {
     let (tokens, tokens_status, tokens_absence_reason) = match usage.tokens {
-        kiln_core::implementation::TokenObservation::Observed { tokens } => {
+        kiln_impl_core::TokenObservation::Observed { tokens } => {
             (Some(tokens), "observed", None)
         }
-        kiln_core::implementation::TokenObservation::Absent { reason } => {
+        kiln_impl_core::TokenObservation::Absent { reason } => {
             (None, "absent", Some(reason))
         }
     };
     let (model_turns, model_turns_status, model_turns_absence_reason) = match usage.model_turns {
-        kiln_core::implementation::ModelTurnObservation::Observed { turns } => {
+        kiln_impl_core::ModelTurnObservation::Observed { turns } => {
             (Some(turns), "observed", None)
         }
-        kiln_core::implementation::ModelTurnObservation::Incomplete { turns, reason } => {
+        kiln_impl_core::ModelTurnObservation::Incomplete { turns, reason } => {
             (Some(turns), "incomplete", Some(reason))
         }
-        kiln_core::implementation::ModelTurnObservation::Absent { reason } => {
+        kiln_impl_core::ModelTurnObservation::Absent { reason } => {
             (None, "absent", Some(reason))
         }
     };
     let (auxiliary_calls, auxiliary_calls_status, auxiliary_calls_absence_reason) =
         match usage.auxiliary_calls {
-            kiln_core::implementation::AuxiliaryCallObservation::Observed { calls } => {
+            kiln_impl_core::AuxiliaryCallObservation::Observed { calls } => {
                 (Some(calls), "observed", None)
             }
-            kiln_core::implementation::AuxiliaryCallObservation::Absent { reason } => {
+            kiln_impl_core::AuxiliaryCallObservation::Absent { reason } => {
                 (None, "absent", Some(reason))
             }
         };
@@ -99,7 +99,7 @@ fn breakdown_from_usage(
 }
 
 fn resolve_usage_breakdown(
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
 ) -> UsageBreakdown {
     if let Some(metrics) = attempt.metrics.as_ref() {
         return breakdown_from_usage(
@@ -131,13 +131,13 @@ fn resolve_usage_breakdown(
     UsageBreakdown {
         tokens: None,
         tokens_status: "absent",
-        tokens_absence_reason: Some(kiln_core::implementation::AbsenceReason::NotReported),
+        tokens_absence_reason: Some(kiln_impl_core::AbsenceReason::NotReported),
         model_turns: None,
         model_turns_status: "absent",
-        model_turns_absence_reason: Some(kiln_core::implementation::AbsenceReason::NotReported),
+        model_turns_absence_reason: Some(kiln_impl_core::AbsenceReason::NotReported),
         auxiliary_calls: None,
         auxiliary_calls_status: "absent",
-        auxiliary_calls_absence_reason: Some(kiln_core::implementation::AbsenceReason::NotReported),
+        auxiliary_calls_absence_reason: Some(kiln_impl_core::AbsenceReason::NotReported),
         meta: UsageMeta {
             telemetry_source: "not_recorded",
             is_recorded: false,
@@ -149,7 +149,7 @@ fn resolve_usage_breakdown(
 }
 
 pub(super) fn project_attempt_metrics(
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    attempt: &kiln_impl_core::ImplementationAttempt,
 ) -> AdmissionAttemptMetricsView {
     let breakdown = resolve_usage_breakdown(attempt);
     AdmissionAttemptMetricsView {

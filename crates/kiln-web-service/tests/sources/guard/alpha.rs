@@ -112,7 +112,7 @@ fn check_handles_expiry_and_revocation(
         Some("fn main() { println!(); }\n")
     );
 
-    let forged = kiln_core::projection::disclosure::OpaqueHandle::from_hex(&"11".repeat(32))
+    let forged = kiln_review_core::projection::disclosure::OpaqueHandle::from_hex(&"11".repeat(32))
         .ok_or("forged handle")?
         .to_hex();
     let forged_resp = session.get(&format!("/api/sources/kiln/file?handle={forged}"));
@@ -156,7 +156,7 @@ fn init_two_repo_commits(
 
 fn run_two_repo_checks(
     browser: &kiln_web_service::sources::Browser,
-    adm_a: &kiln_core::projection::AdmittedRepository,
+    adm_a: &kiln_review_core::projection::AdmittedRepository,
     repos: &[kiln_web_service::sources::RestrictedSourceRepo<'_>],
     head_b: git2::Oid,
 ) -> crate::helpers::TestResult {
@@ -164,16 +164,16 @@ fn run_two_repo_checks(
         adm_a.identity(),
         &[
             (
-                kiln_core::projection::authority::PathScope::root(),
-                vec![kiln_core::projection::authority::SourceViewOperation::Discover],
+                kiln_review_core::projection::authority::PathScope::root(),
+                vec![kiln_review_core::projection::authority::SourceViewOperation::Discover],
             ),
             (
                 crate::guard::setup::path_scope("src/main.rs", false)?,
-                vec![kiln_core::projection::authority::SourceViewOperation::ReadContent],
+                vec![kiln_review_core::projection::authority::SourceViewOperation::ReadContent],
             ),
         ],
     );
-    let handle_key = kiln_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
+    let handle_key = kiln_review_core::projection::disclosure::HandleKey::from_bytes([0x42; 32]);
     let mut session =
         crate::guard::session::SignedClient::from_fixture(browser, &fixture, repos, &handle_key);
     check_inventory_and_hidden_oracles(&mut session, head_b)?;

@@ -22,7 +22,7 @@ fn assert_stale_submit_and_old_rebase_rejected(
     fixture: &crate::codereview::env::Fixture,
     workspace: &kiln_web_service::code_review::Workspace,
     change: &serde_json::Value,
-    ci: kiln_core::change_review::CiFact,
+    ci: kiln_review_core::change_review::CiFact,
 ) -> crate::codereview::env::TestResult {
     assert_eq!(
         crate::codereview::rpc::post(

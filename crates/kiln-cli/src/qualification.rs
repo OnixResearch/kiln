@@ -29,16 +29,16 @@ pub(super) fn qualify(
     artifact_root: &std::path::Path,
 ) -> Result<String, String> {
     let cohort_bytes = read_bounded(cohort_path)?;
-    let cohort: kiln_core::hosting::qualification::HostQualificationCohort =
+    let cohort: kiln_review_core::hosting::qualification::HostQualificationCohort =
         serde_json::from_slice(&cohort_bytes)
             .map_err(|error| format!("qualification cohort JSON failed: {error}"))?;
     let cohort_identity = kiln_codec::identity_from_bytes(&cohort_bytes)
         .map_err(|error| format!("qualification cohort identity failed: {error}"))?;
     let receipt_bytes = read_bounded(receipt_path)?;
-    let receipt: kiln_core::hosting::qualification::HostQualificationReceipt =
+    let receipt: kiln_review_core::hosting::qualification::HostQualificationReceipt =
         serde_json::from_slice(&receipt_bytes)
             .map_err(|error| format!("qualification receipt JSON failed: {error}"))?;
-    kiln_core::hosting::qualification::validate_host_qualification(
+    kiln_review_core::hosting::qualification::validate_host_qualification(
         &cohort,
         &cohort_identity,
         &receipt,

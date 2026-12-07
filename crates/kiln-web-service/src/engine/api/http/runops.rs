@@ -122,7 +122,7 @@ impl crate::engine::Engine {
         let is_cancel_requested = run.events.iter().any(|event| {
             matches!(
                 event,
-                kiln_core::domain::Event::CancellationRequested { attempt_id, .. }
+                kiln_ci_core::domain::Event::CancellationRequested { attempt_id, .. }
                     if *attempt_id == run.plan.attempt_id
             )
         });
@@ -259,7 +259,7 @@ impl crate::engine::Engine {
         let outcome = view.outcome;
         let phase = view.phase.clone();
         let error_code = view.error_code.clone();
-        let is_still_unknown = outcome == kiln_core::domain::Outcome::Unknown || phase == "unknown";
+        let is_still_unknown = outcome == kiln_ci_core::domain::Outcome::Unknown || phase == "unknown";
         let is_reconciled = !is_still_unknown && !was_waiting && !was_engine_owned;
         let note = reconcile_note(
             is_still_unknown,

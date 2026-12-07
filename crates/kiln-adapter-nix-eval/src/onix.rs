@@ -1,9 +1,9 @@
 use std::path::Path;
 
-use kiln_core::discovery::{
+use kiln_ci_core::discovery::{
     DiscoveryEffectPlan, DiscoveryEvaluatorCohort, DiscoveryEvaluatorComponent, DiscoverySourceMode,
 };
-use kiln_core::types::{Alias, BLAKE3_HEX_BYTES, ContentId, Diagnostic, ExternalRef};
+use kiln_types::{Alias, BLAKE3_HEX_BYTES, ContentId, Diagnostic, ExternalRef};
 use kiln_provider_api::{PortFailure, PortResult};
 use serde::{Deserialize, Serialize};
 

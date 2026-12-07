@@ -3,11 +3,11 @@ pub(super) fn assert_valid_and_mismatched_reads(
     loaded: &super::super::ExecutionArtifactsProfile,
     artifact_file: &std::path::Path,
     ids: (
-        &kiln_core::types::ContentId,
-        &kiln_core::types::ContentId,
+        &kiln_types::ContentId,
+        &kiln_types::ContentId,
         u64,
     ),
-    exec: &kiln_core::types::ExternalRef,
+    exec: &kiln_types::ExternalRef,
 ) -> super::support::TestResult {
     let (work, attempt, fence) = ids;
     let target = format!(
@@ -48,11 +48,11 @@ fn assert_valid_read(
     loaded: &super::super::ExecutionArtifactsProfile,
     artifact_file: &std::path::Path,
     ids: (
-        &kiln_core::types::ContentId,
-        &kiln_core::types::ContentId,
+        &kiln_types::ContentId,
+        &kiln_types::ContentId,
         u64,
     ),
-    exec: &kiln_core::types::ExternalRef,
+    exec: &kiln_types::ExternalRef,
 ) -> super::support::TestResult {
     let (work, attempt, fence) = ids;
     let target = format!(

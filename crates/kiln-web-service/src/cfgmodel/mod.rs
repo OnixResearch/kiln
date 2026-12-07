@@ -72,7 +72,7 @@ pub struct ProjectProfile {
     pub reference: String,
     #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
     pub admitted_references: Vec<String>,
-    pub source_limits: kiln_core::source::GitSnapshotLimits,
+    pub source_limits: kiln_ci_core::source::GitSnapshotLimits,
     pub workflow: kiln_adapter_github::profile::WorkflowConfig,
     /// Optional native Nix BuildPort action, admitted from service-owned config.
     #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
@@ -84,7 +84,7 @@ pub struct ProjectProfile {
     pub retry_failed: usize,
     /// Optional monorepo path scope; absent keeps repository-wide behaviour.
     #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
-    pub scope: Option<kiln_core::monorepo::ProjectScope>,
+    pub scope: Option<kiln_ci_core::monorepo::ProjectScope>,
     /// Operator declaration that this project's execution target runs each job
     /// in a per-job microVM without secrets, workload tokens or cache. Approved
     /// untrusted pull-request runs dispatch only to declared projects.
@@ -98,14 +98,14 @@ pub struct ProjectProfile {
         default = "default_private_visibility",
         skip_serializing_if = "is_private_visibility"
     )]
-    pub visibility: kiln_core::forge_projection::RepoVisibility,
+    pub visibility: kiln_ci_core::forge_projection::RepoVisibility,
 }
 
-const fn default_private_visibility() -> kiln_core::forge_projection::RepoVisibility {
-    kiln_core::forge_projection::RepoVisibility::Private
+const fn default_private_visibility() -> kiln_ci_core::forge_projection::RepoVisibility {
+    kiln_ci_core::forge_projection::RepoVisibility::Private
 }
 
-const fn is_private_visibility(value: &kiln_core::forge_projection::RepoVisibility) -> bool {
+const fn is_private_visibility(value: &kiln_ci_core::forge_projection::RepoVisibility) -> bool {
     value.is_private()
 }
 
@@ -122,7 +122,7 @@ pub struct CanonicalNixBuildProfile {
 pub fn canonical_nix_build_operation_identity(
     project_id: &str,
     build: &CanonicalNixBuildProfile,
-) -> Result<kiln_core::ContentId, String> {
+) -> Result<kiln_types::ContentId, String> {
     crate::engine::identity(&(
         "kiln.web.canonical-nix-build.operation.v1",
         project_id,
@@ -195,7 +195,7 @@ impl kiln_review_service::support::ReviewProjectView for ProjectProfile {
     fn has_scope(&self) -> bool {
         self.scope.is_some()
     }
-    fn admitted_scope(&self) -> Result<Option<kiln_core::monorepo::AdmittedScope>, String> {
+    fn admitted_scope(&self) -> Result<Option<kiln_ci_core::monorepo::AdmittedScope>, String> {
         self.admitted_scope()
     }
     fn untrusted_capable(&self) -> bool {
@@ -216,7 +216,7 @@ pub fn worker_target_identity(
     provider_profile_id: &str,
     socket_path: &std::path::Path,
     platform: &str,
-) -> Result<kiln_core::types::ContentId, String> {
+) -> Result<kiln_types::ContentId, String> {
     crate::engine::identity(&(
         "kiln.web-worker-target.v1",
         provider_profile_id,

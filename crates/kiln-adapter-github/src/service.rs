@@ -3,17 +3,17 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use kiln_codec::encode_and_identify;
-use kiln_core::domain::{Command, CommandEnvelope, Event, Outcome, State, decide, evolve};
-use kiln_core::forge_projection::{
+use kiln_ci_core::domain::{Command, CommandEnvelope, Event, Outcome, State, decide, evolve};
+use kiln_ci_core::forge_projection::{
     CandidateBinding, DeliveryRecord, DeliveryResult, EnqueueOutcome, Lane, LaneAdvance,
     OutboxLimits, OutboxPhase, ProjectedRevisionKind, RepositoryKey, RevisionSha, StatusOutbox,
     StatusOutboxKey, StatusVersion,
 };
-use kiln_core::types::{
+use kiln_types::{
     Alias, AttemptId, CONTRACT_VERSION_V1, CandidateId, CommandId, ContentId, EffectId,
     ExternalRef, Limits, PipelineRevisionId, PolicyId, ProviderProfileId, RunId,
 };
-use kiln_core::workflow::{
+use kiln_ci_core::workflow::{
     WorkflowEdge, WorkflowEffectPlan, WorkflowNode, WorkflowObservation, WorkflowSourceContext,
     WorkflowState, admit_workflow_observation, validate_workflow_plan,
 };
@@ -207,7 +207,7 @@ pub fn workflow_plan(
                     )?,
                 })
             })
-            .collect::<Result<_, kiln_core::types::Diagnostic>>()?,
+            .collect::<Result<_, kiln_types::Diagnostic>>()?,
         edges: config
             .edges
             .iter()
@@ -217,7 +217,7 @@ pub fn workflow_plan(
                     target: Alias::new(edge.target.clone())?,
                 })
             })
-            .collect::<Result<_, kiln_core::types::Diagnostic>>()?,
+            .collect::<Result<_, kiln_types::Diagnostic>>()?,
         controls: config.controls,
         bounds: config.bounds,
     };

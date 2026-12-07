@@ -16,7 +16,7 @@ use cairn_core::{
     EvidencePredicateKind, ObligationNodeKind as ProducerNodeKind, ObligationSelectionState,
     verify_obligation_node_facts, verify_predicate_identity,
 };
-use kiln_core::implementation::selected_work::{
+use kiln_impl_core::selected_work::{
     AdmittedSelectedWork, ArtifactStatus, CompletionInputs, ContextEntryFact, ContextFacts,
     DependencyFact, EnumerationFacts, EvidenceKind, EvidenceObservationState, EvidenceRequirement,
     FactState, IntakeProfile, NodeSelection, ObligationEvaluation, ObligationEvidenceObservation,
@@ -26,7 +26,7 @@ use kiln_core::implementation::selected_work::{
     SourceRootKind, StableBlocker, StageReadiness, StageState, UnitState, WorkReference,
     WorkSelection, WorkUnitFact,
 };
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

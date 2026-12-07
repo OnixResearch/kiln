@@ -1,15 +1,15 @@
 fn assert_narrow_and_handle_observe_refused(
     fixture: &super::env::Fixture,
-    pin: &kiln_core::projection::materialization::WorkspacePin,
+    pin: &kiln_review_core::projection::materialization::WorkspacePin,
     overlay: &std::path::Path,
-    candidate: &kiln_core::projection::writeback::SealedCandidate,
-    current: &kiln_core::projection::authority::SourceCurrentness,
+    candidate: &kiln_review_core::projection::writeback::SealedCandidate,
+    current: &kiln_review_core::projection::authority::SourceCurrentness,
 ) {
-    let attempt = kiln_core::projection::authority::AttemptFence {
+    let attempt = kiln_review_core::projection::authority::AttemptFence {
         attempt: candidate.attempt().clone(),
         fence: candidate.fence(),
     };
-    let shared_scope = kiln_core::projection::authority::PathScope::from_path("shared", true)
+    let shared_scope = kiln_review_core::projection::authority::PathScope::from_path("shared", true)
         .unwrap_or_else(|| unreachable!("path"));
     let narrow_fix = kiln_adapter_basalt::test_support::SourceFixture::direct(
         kiln_adapter_basalt::test_support::COORDINATOR_SEED,
@@ -17,16 +17,16 @@ fn assert_narrow_and_handle_observe_refused(
         Some(&attempt),
         &[(
             shared_scope.clone(),
-            vec![kiln_core::projection::authority::SourceViewOperation::RetrieveResult],
+            vec![kiln_review_core::projection::authority::SourceViewOperation::RetrieveResult],
         )],
         kiln_adapter_basalt::test_support::EXPIRES_S,
     );
     let narrow_signer = narrow_fix.signer();
     let mut narrow_auth = narrow_fix.authority();
-    let sign_narrow = |req: &kiln_core::projection::authority::SourceAuthorityRequest| {
+    let sign_narrow = |req: &kiln_review_core::projection::authority::SourceAuthorityRequest| {
         narrow_signer
             .sign(req)
-            .map(kiln_core::implementation::authority::AuthorityProfile::VerifiedUcan)
+            .map(kiln_impl_core::authority::AuthorityProfile::VerifiedUcan)
             .map_err(|err| format!("{}: {}", err.code, err.message))
     };
     let mut narrow_ctx = crate::worker::source_auth::SourceAuthorization {
@@ -39,13 +39,13 @@ fn assert_narrow_and_handle_observe_refused(
     // 1. Narrow request.scope on observe with narrow RetrieveResult grant MUST fail.
     let mut narrow_req = fixture.observe_request(pin);
     narrow_req.scope =
-        kiln_core::projection::authority::OriginScope::Components { path: shared_scope };
+        kiln_review_core::projection::authority::OriginScope::Components { path: shared_scope };
     assert!(super::super::observe(overlay, &narrow_req, &mut narrow_ctx).is_err());
 
     // 2. OriginScope::Handle on observe MUST fail.
     let mut handle_req = fixture.observe_request(pin);
-    handle_req.scope = kiln_core::projection::authority::OriginScope::Handle {
-        handle: kiln_core::projection::disclosure::OpaqueHandle::from_hex(&"11".repeat(32))
+    handle_req.scope = kiln_review_core::projection::authority::OriginScope::Handle {
+        handle: kiln_review_core::projection::disclosure::OpaqueHandle::from_hex(&"11".repeat(32))
             .unwrap_or_else(|| unreachable!("handle")),
     };
     assert!(super::super::observe(overlay, &handle_req, &mut narrow_ctx).is_err());
@@ -60,31 +60,31 @@ fn assert_narrow_and_handle_observe_refused(
 }
 
 fn assert_mismatched_ceiling_refused(
-    candidate: &kiln_core::projection::writeback::SealedCandidate,
-    current: &kiln_core::projection::authority::SourceCurrentness,
+    candidate: &kiln_review_core::projection::writeback::SealedCandidate,
+    current: &kiln_review_core::projection::authority::SourceCurrentness,
 ) {
-    let attempt = kiln_core::projection::authority::AttemptFence {
+    let attempt = kiln_review_core::projection::authority::AttemptFence {
         attempt: candidate.attempt().clone(),
         fence: candidate.fence(),
     };
-    let shared_scope = kiln_core::projection::authority::PathScope::from_path("shared", true)
+    let shared_scope = kiln_review_core::projection::authority::PathScope::from_path("shared", true)
         .unwrap_or_else(|| unreachable!("path"));
     let full_fix = kiln_adapter_basalt::test_support::SourceFixture::direct(
         kiln_adapter_basalt::test_support::COORDINATOR_SEED,
         candidate.repository(),
         Some(&attempt),
         &[(
-            kiln_core::projection::authority::PathScope::root(),
-            vec![kiln_core::projection::authority::SourceViewOperation::RetrieveResult],
+            kiln_review_core::projection::authority::PathScope::root(),
+            vec![kiln_review_core::projection::authority::SourceViewOperation::RetrieveResult],
         )],
         kiln_adapter_basalt::test_support::EXPIRES_S,
     );
     let full_signer = full_fix.signer();
     let mut full_auth = full_fix.authority();
-    let sign_full = |req: &kiln_core::projection::authority::SourceAuthorityRequest| {
+    let sign_full = |req: &kiln_review_core::projection::authority::SourceAuthorityRequest| {
         full_signer
             .sign(req)
-            .map(kiln_core::implementation::authority::AuthorityProfile::VerifiedUcan)
+            .map(kiln_impl_core::authority::AuthorityProfile::VerifiedUcan)
             .map_err(|err| format!("{}: {}", err.code, err.message))
     };
     let mut full_ctx = crate::worker::source_auth::SourceAuthorization {
@@ -93,14 +93,14 @@ fn assert_mismatched_ceiling_refused(
         current,
         now_unix_s: kiln_adapter_basalt::test_support::VERIFY_AT_S,
     };
-    let other_def = super::harness::ok(kiln_core::projection::admit_definition(
+    let other_def = super::harness::ok(kiln_review_core::projection::admit_definition(
         &super::harness::definition(
             "other-ceiling",
-            kiln_core::projection::ProjectionProfile::Runnable,
+            kiln_review_core::projection::ProjectionProfile::Runnable,
             &["shared/**"],
         ),
     ));
-    let other_ceiling = kiln_core::projection::disclosure::ViewCeiling::from_definition(&other_def);
+    let other_ceiling = kiln_review_core::projection::disclosure::ViewCeiling::from_definition(&other_def);
     assert!(
         super::super::retrieve_result(candidate, &other_ceiling, &shared_scope, &mut full_ctx)
             .is_err()

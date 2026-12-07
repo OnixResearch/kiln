@@ -31,7 +31,7 @@ fn parse_wake_campaign_id(target: &str) -> Result<String, super::super::Admissio
         return Err((400, "campaign_id_invalid"));
     };
     if campaign_id.trim().is_empty()
-        || campaign_id.len() > kiln_core::implementation::campaign::MAX_ID_BYTES
+        || campaign_id.len() > kiln_impl_core::campaign::MAX_ID_BYTES
         || campaign_id.chars().any(char::is_control)
         || campaign_id.contains('/')
     {
@@ -43,11 +43,11 @@ fn parse_wake_campaign_id(target: &str) -> Result<String, super::super::Admissio
 fn parse_wake_body(
     raw: &[u8],
 ) -> Result<
-    (WakeBody, kiln_core::implementation::continuation::WakeKind),
+    (WakeBody, kiln_impl_core::continuation::WakeKind),
     super::super::AdmissionFailure,
 > {
     let body: WakeBody = serde_json::from_slice(raw).map_err(|_| (400, "campaign_wake_invalid"))?;
-    let kind = kiln_core::implementation::continuation::WakeKind::parse(&body.kind)
+    let kind = kiln_impl_core::continuation::WakeKind::parse(&body.kind)
         .map_err(|_| (400, "campaign_wake_kind_invalid"))?;
     if body
         .reason
@@ -102,7 +102,7 @@ pub(crate) fn campaign_wake_response(
     };
     let (record, version) = match store.record_wake(
         &campaign_id,
-        kiln_core::implementation::continuation::WakeHint {
+        kiln_impl_core::continuation::WakeHint {
             kind,
             observed_version: body.observed_version,
         },

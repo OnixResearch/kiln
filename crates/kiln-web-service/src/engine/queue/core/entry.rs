@@ -1,8 +1,8 @@
 pub(super) struct IdentityInput<'a> {
     pub(super) service_id: &'a str,
     pub(super) request_id: &'a str,
-    pub(super) source: &'a kiln_core::source::SourceResolution,
-    pub(super) pipeline: &'a kiln_core::types::ContentId,
+    pub(super) source: &'a kiln_ci_core::source::SourceResolution,
+    pub(super) pipeline: &'a kiln_types::ContentId,
     pub(super) parent: &'a Option<String>,
     pub(super) selected: &'a [String],
     pub(super) project_id: &'a str,
@@ -14,15 +14,15 @@ pub(super) struct BaseRecord {
     pub(super) id: String,
     pub(super) ordinal: u64,
     pub(super) project_id: String,
-    pub(super) pipeline_identity: kiln_core::types::ContentId,
-    pub(super) source: kiln_core::source::SourceResolution,
+    pub(super) pipeline_identity: kiln_types::ContentId,
+    pub(super) source: kiln_ci_core::source::SourceResolution,
     pub(super) requested_reference: Option<String>,
     pub(super) requested_pull_request: Option<u64>,
     pub(super) requested_trigger: Option<String>,
     pub(super) dirty_snapshot: Option<crate::snapshot::SnapshotProvenance>,
     pub(super) affected: Option<crate::monorepo::RunAffected>,
     pub(super) scope: Option<crate::monorepo::RunScope>,
-    pub(super) plan: kiln_core::workflow::WorkflowEffectPlan,
+    pub(super) plan: kiln_ci_core::workflow::WorkflowEffectPlan,
     pub(super) parent_run_id: Option<String>,
     pub(super) auto_retry: Option<u32>,
     pub(super) selected_nodes: Vec<String>,
@@ -32,7 +32,7 @@ pub(super) struct BaseRecord {
 
 pub(super) fn compute_run_identity(
     input: &IdentityInput<'_>,
-) -> Result<kiln_core::types::ContentId, String> {
+) -> Result<kiln_types::ContentId, String> {
     // r[impl kiln.monorepo.gating]
     // A scoped project's scope identity (and so its project) enters the run
     // and candidate identity; a changed scope never reuses older results.
@@ -79,12 +79,12 @@ pub(super) fn compute_run_identity(
 }
 
 pub(super) fn build_workflow_context(
-    source: &kiln_core::source::SourceResolution,
-) -> Result<kiln_core::workflow::WorkflowSourceContext, String> {
-    Ok(kiln_core::workflow::WorkflowSourceContext {
-        provider: kiln_core::types::Alias::new("git").map_err(|_| "git alias invalid")?,
+    source: &kiln_ci_core::source::SourceResolution,
+) -> Result<kiln_ci_core::workflow::WorkflowSourceContext, String> {
+    Ok(kiln_ci_core::workflow::WorkflowSourceContext {
+        provider: kiln_types::Alias::new("git").map_err(|_| "git alias invalid")?,
         repository: source.repository.clone(),
-        revision: kiln_core::types::ExternalRef::new(
+        revision: kiln_types::ExternalRef::new(
             "git",
             "revision",
             source.exact_revision.native_id.as_str(),
@@ -130,7 +130,7 @@ pub(super) fn new_run_record(base: BaseRecord) -> Result<crate::engine::model::R
         preview_build: None,
         runbook: base.runbook,
         fanout_run_id: base.fanout_run_id,
-        state: kiln_core::domain::State {
+        state: kiln_ci_core::domain::State {
             revision: 0,
             runs: std::collections::BTreeMap::new(),
             attempts: std::collections::BTreeMap::new(),
@@ -146,7 +146,7 @@ impl crate::engine::Engine {
         project: &crate::profile::ProjectProfile,
         fanout_id: &str,
         child_index: u16,
-        source: kiln_core::source::SourceResolution,
+        source: kiln_ci_core::source::SourceResolution,
         binding: crate::runbooks::RunbookRunBinding,
     ) -> Result<String, String> {
         if self.state.runs.len() >= self.profile.bounds.max_runs {
@@ -190,8 +190,8 @@ impl crate::engine::Engine {
             runbook: Some(binding),
             fanout_run_id: Some(fanout_id.to_owned()),
         })?;
-        record.apply(kiln_core::domain::Command::StartRun {
-            run_id: kiln_core::types::RunId::new(id.clone()).map_err(|_| "run identity invalid")?,
+        record.apply(kiln_ci_core::domain::Command::StartRun {
+            run_id: kiln_types::RunId::new(id.clone()).map_err(|_| "run identity invalid")?,
             attempt_id: plan.attempt_id.clone(),
             provider_profile: plan.provider_profile.clone(),
             effect_id: plan.effect_id.clone(),

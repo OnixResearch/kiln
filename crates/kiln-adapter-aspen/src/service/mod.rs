@@ -1,4 +1,4 @@
-use kiln_core::types::ExternalRef;
+use kiln_types::ExternalRef;
 
 use crate::profile::AdmittedAspenRuntimeProfile;
 use crate::protocol::{

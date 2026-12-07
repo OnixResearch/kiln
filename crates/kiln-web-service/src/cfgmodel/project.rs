@@ -8,11 +8,11 @@ impl super::ProjectProfile {
 
     /// Admitted scope, `None` for an unscoped project. Errors name the
     /// project and the offending field.
-    pub fn admitted_scope(&self) -> Result<Option<kiln_core::monorepo::AdmittedScope>, String> {
+    pub fn admitted_scope(&self) -> Result<Option<kiln_ci_core::monorepo::AdmittedScope>, String> {
         self.scope
             .as_ref()
             .map(|scope| {
-                kiln_core::monorepo::admit_scope(&self.id, scope).map_err(|error| error.to_string())
+                kiln_ci_core::monorepo::admit_scope(&self.id, scope).map_err(|error| error.to_string())
             })
             .transpose()
     }
@@ -43,16 +43,16 @@ impl super::ProjectProfile {
     pub fn execution_capabilities(
         &self,
         maximum_runs: impl core::convert::TryInto<u64>,
-    ) -> Result<kiln_core::provider::CapabilityProfile, String> {
+    ) -> Result<kiln_ci_core::provider::CapabilityProfile, String> {
         Ok(self.lattice(maximum_runs)?.provider)
     }
 
     pub(crate) fn admit_execution_plan(
         &self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
         maximum_runs: usize,
     ) -> Result<(), String> {
-        kiln_core::workflow::validate_workflow_plan(plan).map_err(|_| "workflow plan rejected")?;
+        kiln_ci_core::workflow::validate_workflow_plan(plan).map_err(|_| "workflow plan rejected")?;
         kiln_adapter_lattice::lower_request(&self.lattice(maximum_runs)?, plan)
             .map_err(|_| "workflow lowering rejected")?;
         Ok(())
@@ -60,7 +60,7 @@ impl super::ProjectProfile {
 
     pub(crate) fn request_projection(
         &self,
-        plan: &kiln_core::workflow::WorkflowEffectPlan,
+        plan: &kiln_ci_core::workflow::WorkflowEffectPlan,
         maximum_runs: usize,
     ) -> Result<serde_json::Value, String> {
         let request = kiln_adapter_lattice::lower_request(&self.lattice(maximum_runs)?, plan)
@@ -78,7 +78,7 @@ impl super::ProjectProfile {
             .and_then(|value| usize::try_from(value).ok())
             .ok_or("invalid Lattice profile")?;
         kiln_adapter_lattice::LatticeProfile::pinned(
-            kiln_core::types::ProviderProfileId::new(self.workflow.provider_profile_id.clone())
+            kiln_types::ProviderProfileId::new(self.workflow.provider_profile_id.clone())
                 .map_err(|_| "invalid provider identity")?,
             kiln_adapter_lattice::LatticeAdapterLimits {
                 workflow: self.workflow.bounds,

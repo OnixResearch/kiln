@@ -10,7 +10,8 @@ publish = false
 base64 = "0.22.1"
 blake3.workspace = true
 ed25519-dalek = "=2.2.0"
-kiln-core.workspace = true
+kiln-ci-core.workspace = true
+kiln-types.workspace = true
 kiln-observe-core.workspace = true
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2.2.0"

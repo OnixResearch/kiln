@@ -8,7 +8,9 @@ publish = false
 
 [dependencies]
 blake3.workspace = true
-kiln-core.workspace = true
+kiln-impl-core.workspace = true
+kiln-review-core.workspace = true
+kiln-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

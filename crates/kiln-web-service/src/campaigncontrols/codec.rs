@@ -4,7 +4,7 @@
 pub(super) enum CommandBody {
     Start {
         request_id: String,
-        definition_identity: kiln_core::types::ContentId,
+        definition_identity: kiln_types::ContentId,
     },
     Continue {
         request_id: String,
@@ -25,16 +25,16 @@ pub(super) enum CommandBody {
         request_id: String,
         campaign_id: String,
         expected_version: u64,
-        decision_identity: kiln_core::types::ContentId,
+        decision_identity: kiln_types::ContentId,
     },
     ResolveDecision {
         request_id: String,
         campaign_id: String,
         expected_version: u64,
-        decision_identity: kiln_core::types::ContentId,
-        work_identity: Option<kiln_core::types::ContentId>,
-        policy_identity: kiln_core::types::ContentId,
-        candidate_identity: Option<kiln_core::types::ContentId>,
+        decision_identity: kiln_types::ContentId,
+        work_identity: Option<kiln_types::ContentId>,
+        policy_identity: kiln_types::ContentId,
+        candidate_identity: Option<kiln_types::ContentId>,
         answer: String,
     },
 }

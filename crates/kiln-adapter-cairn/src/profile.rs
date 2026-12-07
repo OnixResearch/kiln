@@ -5,12 +5,12 @@ use cairn_gate_contract::{
     GATE_RECEIPT_SCHEMA, MACHINE_DIAGNOSTIC_SCHEMA, MACHINE_SCHEMA, MAXIMUM_EVIDENCE_IDENTITIES,
     MAXIMUM_FINDINGS, POLICY_SCHEMA, REQUEST_SCHEMA, REQUIRED_NON_CLAIMS, RESULT_SCHEMA,
 };
-use kiln_core::domain::Outcome;
-use kiln_core::gating::LifecycleGateStage;
-use kiln_core::provider::{
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::gating::LifecycleGateStage;
+use kiln_ci_core::provider::{
     CapabilityProfile, Operation, OperationRequest, ProviderLimits, ProviderRole, admit_operation,
 };
-use kiln_core::types::{
+use kiln_types::{
     CONTRACT_VERSION_V1, ContentId, Diagnostic, ExternalRef, ProviderProfileId,
 };
 use kiln_provider_api::{PortFailure, PortResult, role_matches_port};

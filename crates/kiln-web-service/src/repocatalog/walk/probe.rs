@@ -4,9 +4,9 @@ const COMMIT_HEX_MAX: usize = 64;
 pub(super) fn inspect_checkout(
     machine: &str,
     path: &std::path::Path,
-    hint_kind: Option<kiln_core::repository_catalog::LocalVcs>,
+    hint_kind: Option<kiln_ci_core::repository_catalog::LocalVcs>,
     now_ms: u64,
-) -> kiln_core::repository_catalog::FleetLocalCopy {
+) -> kiln_ci_core::repository_catalog::FleetLocalCopy {
     let path_str = super::normalized_path_string(path);
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -33,11 +33,11 @@ pub(super) fn inspect_checkout(
     let vcs = super::detect_vcs_kind(path).or(hint_kind);
     let cairn_count = super::vcs::count_cairn_changes(path);
     match vcs {
-        Some(kiln_core::repository_catalog::LocalVcs::Pijul) => {
-            kiln_core::repository_catalog::FleetLocalCopy {
+        Some(kiln_ci_core::repository_catalog::LocalVcs::Pijul) => {
+            kiln_ci_core::repository_catalog::FleetLocalCopy {
                 machine: machine.to_owned(),
                 path: path_str,
-                vcs: Some(kiln_core::repository_catalog::LocalVcs::Pijul),
+                vcs: Some(kiln_ci_core::repository_catalog::LocalVcs::Pijul),
                 head_commit: None,
                 branch_or_bookmark: super::vcs::read_pijul_channel(path),
                 dirty: None,
@@ -46,13 +46,13 @@ pub(super) fn inspect_checkout(
                 remotes: super::vcs::read_pijul_remotes(path),
                 cairn_count: Some(cairn_count),
                 observed_at_ms: Some(now_ms),
-                health: kiln_core::repository_catalog::CopyHealth::Available,
+                health: kiln_ci_core::repository_catalog::CopyHealth::Available,
                 error: None,
             }
         }
         Some(
-            kind @ (kiln_core::repository_catalog::LocalVcs::Git
-            | kiln_core::repository_catalog::LocalVcs::Jj),
+            kind @ (kiln_ci_core::repository_catalog::LocalVcs::Git
+            | kiln_ci_core::repository_catalog::LocalVcs::Jj),
         ) => inspect_git_checkout(&GitTarget {
             machine,
             path,
@@ -75,15 +75,15 @@ struct GitTarget<'a> {
     machine: &'a str,
     path: &'a std::path::Path,
     path_str: &'a str,
-    kind: kiln_core::repository_catalog::LocalVcs,
+    kind: kiln_ci_core::repository_catalog::LocalVcs,
     cairn_count: u32,
     now_ms: u64,
 }
 
-fn inspect_git_checkout(target: &GitTarget<'_>) -> kiln_core::repository_catalog::FleetLocalCopy {
+fn inspect_git_checkout(target: &GitTarget<'_>) -> kiln_ci_core::repository_catalog::FleetLocalCopy {
     let (git_open_path, is_worktree) = resolve_git_open_path(target.path, target.kind);
     let Some(git_open_path) = git_open_path else {
-        return kiln_core::repository_catalog::FleetLocalCopy {
+        return kiln_ci_core::repository_catalog::FleetLocalCopy {
             machine: target.machine.to_owned(),
             path: target.path_str.to_owned(),
             vcs: Some(target.kind),
@@ -95,7 +95,7 @@ fn inspect_git_checkout(target: &GitTarget<'_>) -> kiln_core::repository_catalog
             remotes: Vec::new(),
             cairn_count: Some(target.cairn_count),
             observed_at_ms: Some(target.now_ms),
-            health: kiln_core::repository_catalog::CopyHealth::Available,
+            health: kiln_ci_core::repository_catalog::CopyHealth::Available,
             error: Some("no git store found for checkout".to_owned()),
         };
     };
@@ -121,7 +121,7 @@ fn inspect_git_checkout(target: &GitTarget<'_>) -> kiln_core::repository_catalog
         None
     };
     let remotes = super::vcs::read_git_remotes(&repo);
-    kiln_core::repository_catalog::FleetLocalCopy {
+    kiln_ci_core::repository_catalog::FleetLocalCopy {
         machine: target.machine.to_owned(),
         path: target.path_str.to_owned(),
         vcs: Some(target.kind),
@@ -133,20 +133,20 @@ fn inspect_git_checkout(target: &GitTarget<'_>) -> kiln_core::repository_catalog
         remotes,
         cairn_count: Some(target.cairn_count),
         observed_at_ms: Some(target.now_ms),
-        health: kiln_core::repository_catalog::CopyHealth::Available,
+        health: kiln_ci_core::repository_catalog::CopyHealth::Available,
         error: None,
     }
 }
 
 fn resolve_git_open_path(
     path: &std::path::Path,
-    kind: kiln_core::repository_catalog::LocalVcs,
+    kind: kiln_ci_core::repository_catalog::LocalVcs,
 ) -> (Option<std::path::PathBuf>, bool) {
     let dot_git = path.join(".git");
     if super::is_plain_dir(&dot_git) {
         return (Some(dot_git), true);
     }
-    if kind == kiln_core::repository_catalog::LocalVcs::Jj {
+    if kind == kiln_ci_core::repository_catalog::LocalVcs::Jj {
         let jj_git = path.join(".jj").join("repo").join("store").join("git");
         if super::is_plain_file(&jj_git.join("HEAD")) {
             return (Some(jj_git), false);
@@ -194,11 +194,11 @@ fn inspect_git_head_and_divergence(
 fn unavailable_copy(
     machine: &str,
     path: &str,
-    vcs: Option<kiln_core::repository_catalog::LocalVcs>,
+    vcs: Option<kiln_ci_core::repository_catalog::LocalVcs>,
     now_ms: u64,
     error: &str,
-) -> kiln_core::repository_catalog::FleetLocalCopy {
-    kiln_core::repository_catalog::FleetLocalCopy {
+) -> kiln_ci_core::repository_catalog::FleetLocalCopy {
+    kiln_ci_core::repository_catalog::FleetLocalCopy {
         machine: machine.to_owned(),
         path: path.to_owned(),
         vcs,
@@ -210,7 +210,7 @@ fn unavailable_copy(
         remotes: Vec::new(),
         cairn_count: None,
         observed_at_ms: Some(now_ms),
-        health: kiln_core::repository_catalog::CopyHealth::Unavailable,
+        health: kiln_ci_core::repository_catalog::CopyHealth::Unavailable,
         error: Some(super::super::truncate_text(
             error,
             super::super::MAX_ERROR_BYTES,

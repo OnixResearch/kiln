@@ -9,7 +9,7 @@ use kiln_adapter_radicle::defelo::{
 use kiln_adapter_radicle::status::{
     RadicleStatusProfile, RadicleStatusShell, StatusDispatch, StatusPlan,
 };
-use kiln_core::domain::Outcome;
+use kiln_ci_core::domain::Outcome;
 use kiln_observe_core::EventWindow;
 use kiln_onixos_pilot::{MAX_CONFIG_BYTES, load_json};
 use kiln_radicle_ci::project::{SourceContext, identity};

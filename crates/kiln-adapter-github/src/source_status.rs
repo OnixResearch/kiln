@@ -7,7 +7,7 @@
 use std::io::Read;
 use std::time::Duration;
 
-use kiln_core::implementation::SourceStatusPlan;
+use kiln_impl_core::SourceStatusPlan;
 use kiln_provider_api::PortResult;
 use serde::Deserialize;
 
@@ -303,8 +303,8 @@ struct RawIssue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::implementation::SourceAction;
-    use kiln_core::types::ContentId;
+    use kiln_impl_core::SourceAction;
+    use kiln_types::ContentId;
     use std::io::Write as _;
     use std::net::TcpListener;
 
@@ -314,7 +314,7 @@ mod tests {
 
     fn plan() -> SourceStatusPlan {
         SourceStatusPlan {
-            schema: kiln_core::implementation::SOURCE_STATUS_SCHEMA.to_string(),
+            schema: kiln_impl_core::SOURCE_STATUS_SCHEMA.to_string(),
             work_identity: ContentId::from_blake3_hex("1".repeat(64))
                 .unwrap_or_else(|_| unreachable!()),
             work_revision: 1,
@@ -322,9 +322,9 @@ mod tests {
             fence: 3,
             integration: ContentId::from_blake3_hex("3".repeat(64))
                 .unwrap_or_else(|_| unreachable!()),
-            source: kiln_core::implementation::SourceRef {
-                kind: kiln_core::implementation::WorkSourceKind::GitHubIssue,
-                source: kiln_core::types::ExternalRef::new(
+            source: kiln_impl_core::SourceRef {
+                kind: kiln_impl_core::WorkSourceKind::GitHubIssue,
+                source: kiln_types::ExternalRef::new(
                     "github",
                     "issue",
                     "octocat/hello-world#7",

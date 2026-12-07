@@ -4,11 +4,11 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use kiln_core::fleet::remediation::{
+use kiln_fleet_core::remediation::{
     FailureSource, MAX_REMEDIATION_PROMPT_BYTES, RemediationAttemptRecord, RemediationDecision,
     RemediationFailureReport, RemediationPolicy, compute_failure_fingerprint,
 };
-use kiln_core::implementation::Enrollment;
+use kiln_impl_core::Enrollment;
 use kiln_implementer::{Implementer, RemediationApplyOutcome};
 
 #[derive(Clone, Copy)]

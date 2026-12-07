@@ -2,7 +2,7 @@
 use std::{ffi::OsString, path::PathBuf};
 
 use blake3::Hasher;
-use kiln_core::types::ContentId;
+use kiln_types::ContentId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

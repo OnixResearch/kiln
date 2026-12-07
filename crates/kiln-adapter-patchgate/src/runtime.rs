@@ -7,8 +7,8 @@ use bounded_exec::{
     CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, Input, Operation as ExecOperation,
     OutcomePolicy, RunError, RunRequest, TerminationScope, run, run_with_cancellation,
 };
-use kiln_core::review::ReviewEffectPlan;
-use kiln_core::types::ContentId;
+use kiln_review_core::review::ReviewEffectPlan;
+use kiln_types::ContentId;
 use kiln_provider_api::{PortFailure, PortResult};
 
 use crate::{PatchgateProfile, domain, failure};

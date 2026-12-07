@@ -96,19 +96,19 @@ pub enum BrowserMode {
 #[derive(Debug)]
 pub struct RestrictedSourceRepo<'a> {
     pub policy_id: &'a str,
-    pub admitted: &'a kiln_core::projection::AdmittedRepository,
-    pub definition: &'a kiln_core::projection::AdmittedDefinition,
-    pub facts: &'a kiln_core::projection::ProjectionFacts,
-    pub current: &'a kiln_core::projection::authority::SourceCurrentness,
+    pub admitted: &'a kiln_review_core::projection::AdmittedRepository,
+    pub definition: &'a kiln_review_core::projection::AdmittedDefinition,
+    pub facts: &'a kiln_review_core::projection::ProjectionFacts,
+    pub current: &'a kiln_review_core::projection::authority::SourceCurrentness,
 }
 
 /// Caller-supplied `SourceAuthority`, credential/signer, repository projections,
 /// handle key, and wall clock for restricted source browsing.
 pub struct RestrictedSourceAccess<'a> {
-    pub authority: &'a mut dyn kiln_core::projection::authority::SourceAuthority,
+    pub authority: &'a mut dyn kiln_review_core::projection::authority::SourceAuthority,
     pub profile: crate::worker::source_auth::RequestProfile<'a>,
     pub repos: &'a [RestrictedSourceRepo<'a>],
-    pub handle_key: &'a kiln_core::projection::disclosure::HandleKey,
+    pub handle_key: &'a kiln_review_core::projection::disclosure::HandleKey,
     pub now_unix_s: u64,
 }
 

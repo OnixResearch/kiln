@@ -1,13 +1,13 @@
 //! Imperative shell for monorepo facts. It reads exact Git objects only: a
 //! bounded tree-to-tree diff between the exact base and candidate commits, and
 //! bounded manifest blobs from the exact candidate tree. The affected decision
-//! itself is the pure `kiln_core::monorepo::affected`.
+//! itself is the pure `kiln_ci_core::monorepo::affected`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use kiln_build_graph::ManifestTree;
-use kiln_core::monorepo::{
+use kiln_ci_core::monorepo::{
     AffectedSet, ChangedFallback, ChangedFiles, ChangedSummary, GraphFacts, GraphKind, GraphResult,
     MAX_CHANGED_PATH_BYTES, MAX_CHANGED_PATHS, Outcome, ProjectInput, Reason,
 };
@@ -270,7 +270,7 @@ fn evaluate_with<P: ReviewProjectView>(
         .flat_map(|scope| scope.graphs().iter().copied())
         .collect();
     let graphs = graph_facts(repository, candidate, &kinds);
-    let set = kiln_core::monorepo::affected(&inputs, changed, &graphs);
+    let set = kiln_ci_core::monorepo::affected(&inputs, changed, &graphs);
     Ok(Evaluation {
         changed: changed.summary(),
         set,
@@ -299,7 +299,7 @@ pub fn manual_affected<P: ReviewProjectView>(project: &P) -> Result<Option<RunAf
     }
     let changed = ChangedFiles::Fallback(ChangedFallback::NoBase);
     let evaluation = Evaluation {
-        set: kiln_core::monorepo::affected(&inputs(&[project])?, &changed, &[]),
+        set: kiln_ci_core::monorepo::affected(&inputs(&[project])?, &changed, &[]),
         changed: changed.summary(),
     };
     Ok(evaluation.run_affected(project.project_id()))

@@ -6,19 +6,19 @@ pub(super) struct TargetSpec<'a> {
 }
 
 pub(super) type ExpandedFanout =
-    Result<(Vec<String>, Vec<kiln_core::implementation::FanoutChild>), (u16, &'static str)>;
+    Result<(Vec<String>, Vec<kiln_impl_core::FanoutChild>), (u16, &'static str)>;
 
 pub(super) fn expand_fanout_children(
     req: super::ExpandTargetRequest<'_>,
     resolve_ref_source: impl Fn(
         &crate::profile::ProjectProfile,
         &str,
-    ) -> Result<kiln_core::source::SourceResolution, (u16, &'static str)>,
+    ) -> Result<kiln_ci_core::source::SourceResolution, (u16, &'static str)>,
     resolve_sha_source: impl Fn(
         &crate::profile::ProjectProfile,
         &crate::runbooks::RunbookTarget,
         &str,
-    ) -> Result<kiln_core::source::SourceResolution, (u16, &'static str)>,
+    ) -> Result<kiln_ci_core::source::SourceResolution, (u16, &'static str)>,
     allow_ref: impl Fn(&crate::runbooks::RunbookTarget, &str) -> Option<String>,
 ) -> ExpandedFanout {
     let max_targets = admit_expansion_bounds(&req)?;
@@ -67,14 +67,14 @@ fn admit_expansion_bounds(
         .runbook
         .fanout
         .as_ref()
-        .map_or(kiln_core::implementation::MAX_FANOUT_TARGETS, |config| {
+        .map_or(kiln_impl_core::MAX_FANOUT_TARGETS, |config| {
             config.max_targets
         })
-        .min(kiln_core::implementation::MAX_FANOUT_TARGETS);
+        .min(kiln_impl_core::MAX_FANOUT_TARGETS);
     if req.targets.len() > max_targets {
         return Err((400, "fanout_targets_bound"));
     }
-    if req.target_globs.len() > kiln_core::implementation::MAX_FANOUT_GLOBS {
+    if req.target_globs.len() > kiln_impl_core::MAX_FANOUT_GLOBS {
         return Err((400, "fanout_glob_invalid"));
     }
     if req.targets.len().saturating_add(req.target_globs.len()) > max_targets {
@@ -144,7 +144,7 @@ fn collect_glob_targets<'a>(
         let mut matched_allowed = 0usize;
         let mut matched_enrolled = 0usize;
         for target_rule in &req.runbook.allowed_targets {
-            if !kiln_core::implementation::glob_matches(
+            if !kiln_impl_core::glob_matches(
                 pattern,
                 &target_rule.repository,
                 &target_rule.project_id,
@@ -203,7 +203,7 @@ fn parse_glob_selector(raw_glob: &str) -> Result<(&str, Option<String>), (u16, &
     } else {
         (raw_glob, None)
     };
-    if !kiln_core::implementation::valid_target_glob(pattern) {
+    if !kiln_impl_core::valid_target_glob(pattern) {
         return Err((400, "fanout_glob_invalid"));
     }
     Ok((pattern, requested_ref))

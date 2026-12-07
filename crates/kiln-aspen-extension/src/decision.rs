@@ -8,8 +8,8 @@ use kiln_adapter_aspen::protocol::{
     CallbackEffectTerminal, CallbackRequest, CallbackState, CallbackStatus, HostedRunPhase,
     HostedRunState, hosted_run_id,
 };
-use kiln_core::domain::Outcome;
-use kiln_core::types::{ContentId, Diagnostic, EffectId, ExternalRef, ProviderProfileId};
+use kiln_ci_core::domain::Outcome;
+use kiln_types::{ContentId, Diagnostic, EffectId, ExternalRef, ProviderProfileId};
 const EFFECT_ID_PREFIX: &str = "kiln-aspen-effect-";
 
 pub(crate) fn validate_request(

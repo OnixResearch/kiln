@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     AgentDefinition, EvidenceProvenance, FactMeta, FactRef, InventoryFragment, InventoryJoins,
     InventoryKind, MAX_INVENTORY_ITEMS, Permission, PinStatus, RevisionManagement, RevisionPin,
     RevisionState, SourceObservation, TaskFamilyQualification, WaitReason, WorkerInstance,

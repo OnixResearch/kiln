@@ -120,15 +120,15 @@ pub(super) fn run_updated(run: &crate::engine::model::RunRecord) -> u64 {
         .unwrap_or(0)
 }
 
-pub(super) fn outcome_label(outcome: kiln_core::domain::Outcome) -> &'static str {
+pub(super) fn outcome_label(outcome: kiln_ci_core::domain::Outcome) -> &'static str {
     match outcome {
-        kiln_core::domain::Outcome::Success => "Success",
-        kiln_core::domain::Outcome::DomainFailure => "Domain failure",
-        kiln_core::domain::Outcome::Denied => "Denied",
-        kiln_core::domain::Outcome::Cancelled => "Cancelled",
-        kiln_core::domain::Outcome::TimedOut => "Timed out",
-        kiln_core::domain::Outcome::ProviderError => "Provider error",
-        kiln_core::domain::Outcome::Pending => "Pending",
-        kiln_core::domain::Outcome::Unknown => "Unknown",
+        kiln_ci_core::domain::Outcome::Success => "Success",
+        kiln_ci_core::domain::Outcome::DomainFailure => "Domain failure",
+        kiln_ci_core::domain::Outcome::Denied => "Denied",
+        kiln_ci_core::domain::Outcome::Cancelled => "Cancelled",
+        kiln_ci_core::domain::Outcome::TimedOut => "Timed out",
+        kiln_ci_core::domain::Outcome::ProviderError => "Provider error",
+        kiln_ci_core::domain::Outcome::Pending => "Pending",
+        kiln_ci_core::domain::Outcome::Unknown => "Unknown",
     }
 }

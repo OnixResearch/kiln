@@ -1,4 +1,4 @@
-use kiln_core::types::{ContentId, CoreResult, Diagnostic};
+use kiln_types::{ContentId, CoreResult, Diagnostic};
 use serde::{Deserialize, Serialize};
 
 pub const ASPEN_RUNTIME_PROFILE_SCHEMA: &str = "kiln.aspen-runtime.profile.v2";

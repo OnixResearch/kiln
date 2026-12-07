@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use kiln_core::types::{ContentId, CoreResult, Diagnostic};
+use kiln_types::{ContentId, CoreResult, Diagnostic};
 
 mod fixture;
 mod model;

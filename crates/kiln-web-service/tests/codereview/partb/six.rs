@@ -29,8 +29,8 @@ fn project_ci(
     ordinal: u64,
     scope_id: Option<String>,
     is_success: bool,
-) -> kiln_core::change_review::CiFact {
-    kiln_core::change_review::CiFact {
+) -> kiln_review_core::change_review::CiFact {
+    kiln_review_core::change_review::CiFact {
         project: project.into(),
         run_id: format!("{project}-{ordinal}"),
         scope_identity: scope_id,
@@ -90,7 +90,7 @@ fn assert_initial_monorepo_state(
 fn assert_docs_state(
     workspace: &kiln_web_service::code_review::Workspace,
     change: &serde_json::Value,
-    ci: &[kiln_core::change_review::CiFact],
+    ci: &[kiln_review_core::change_review::CiFact],
     expected_state: &str,
 ) -> crate::codereview::env::TestResult<serde_json::Value> {
     let detail =
@@ -111,7 +111,7 @@ fn assert_docs_ci_transitions(
     service: &kiln_web_service::profile::ServiceProfile,
     workspace: &kiln_web_service::code_review::Workspace,
     change: &serde_json::Value,
-    mut ci: Vec<kiln_core::change_review::CiFact>,
+    mut ci: Vec<kiln_review_core::change_review::CiFact>,
 ) -> crate::codereview::env::TestResult {
     let docs_scope = project_scope(service, "docs")?;
     ci.push(project_ci(

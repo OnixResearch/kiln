@@ -38,9 +38,9 @@ use kiln_adapter_lattice::{
     recover_implementation_request,
 };
 #[cfg(target_os = "linux")]
-use kiln_core::implementation::{AttemptPhase, Enrollment, ImplementationDispatchPlan};
+use kiln_impl_core::{AttemptPhase, Enrollment, ImplementationDispatchPlan};
 #[cfg(target_os = "linux")]
-use kiln_core::types::ExternalRef;
+use kiln_types::ExternalRef;
 #[cfg(target_os = "linux")]
 use kiln_implementer::Implementer;
 #[cfg(target_os = "linux")]
@@ -182,7 +182,7 @@ fn run() -> Result<(), ()> {
     let Some(reservation) = attempt.dispatch.as_ref() else {
         return fail("dispatch attempt has no reservation");
     };
-    let digest = match kiln_core::implementation::admit_dispatch_plan(&work, &attempt, &dispatch) {
+    let digest = match kiln_impl_core::admit_dispatch_plan(&work, &attempt, &dispatch) {
         Ok(digest) => digest,
         Err(error) => return fail(&format!("{error:?}")),
     };
@@ -249,7 +249,7 @@ fn run() -> Result<(), ()> {
         ) {
             return fail(&error);
         }
-        let fresh: Vec<kiln_core::fair_admission::EligibilityInput> =
+        let fresh: Vec<kiln_ci_core::fair_admission::EligibilityInput> =
             match flags.get("--admission-observations") {
                 Some(path) => match read_json(Path::new(path)) {
                     Ok(fresh) => fresh,
@@ -420,14 +420,14 @@ fn exchange_recovery(flag: Option<&String>, previous: bool) -> Result<bool, &'st
 /// bytes stay exactly as admitted.
 #[cfg(target_os = "linux")]
 fn exchange_lineage_check(
-    admission: &kiln_core::fair_admission::AdmissionLedger,
-    work: &kiln_core::types::ContentId,
-    attempt: &kiln_core::types::ContentId,
+    admission: &kiln_ci_core::fair_admission::AdmissionLedger,
+    work: &kiln_types::ContentId,
+    attempt: &kiln_types::ContentId,
     fence: u64,
     now_ms: u64,
     request_bytes: &[u8],
 ) -> Result<(), String> {
-    let claim = kiln_core::fair_admission::ClaimRef {
+    let claim = kiln_ci_core::fair_admission::ClaimRef {
         attempt: attempt.clone(),
         fence,
     };
@@ -449,10 +449,10 @@ fn exchange_lineage_check(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{exchange_lineage_check, exchange_recovery};
-    use kiln_core::fair_admission::{
+    use kiln_ci_core::fair_admission::{
         AdmissionLedger, AdmissionPolicy, ChargeKind, ClaimRef, OwnerReservation, ReservationState,
     };
-    use kiln_core::types::{ContentId, ProviderProfileId};
+    use kiln_types::{ContentId, ProviderProfileId};
 
     fn content(character: char) -> ContentId {
         ContentId::from_blake3_hex(character.to_string().repeat(64))
@@ -487,7 +487,7 @@ mod tests {
                 max_retry_after_ms: 1,
                 max_children: 1,
                 max_active: 1,
-                strategy: kiln_core::operations::FairnessStrategy::DominantShare,
+                strategy: kiln_ci_core::operations::FairnessStrategy::DominantShare,
                 shares: std::collections::BTreeMap::new(),
                 group_limits: Vec::new(),
                 serving: None,

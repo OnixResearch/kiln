@@ -62,8 +62,8 @@ pub fn fetch_binding_parts(
 pub fn reset_fanout_backends(backends: &super::super::kit::BackendMap) {
     let mut map = backends.lock();
     for (pid, outcome, is_unknown) in [
-        ("proj-a", Some(kiln_core::domain::Outcome::Pending), false),
-        ("proj-b", Some(kiln_core::domain::Outcome::Pending), false),
+        ("proj-a", Some(kiln_ci_core::domain::Outcome::Pending), false),
+        ("proj-b", Some(kiln_ci_core::domain::Outcome::Pending), false),
         ("proj-c", None, true),
     ] {
         map.insert(

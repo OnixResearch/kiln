@@ -1,4 +1,4 @@
-use kiln_core::types::{ContentId, ExternalRef, RunId};
+use kiln_types::{ContentId, ExternalRef, RunId};
 use kiln_provider_api::TriggerRequest;
 use serde::{Deserialize, Serialize};
 

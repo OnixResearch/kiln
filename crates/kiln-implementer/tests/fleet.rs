@@ -1,17 +1,17 @@
-use kiln_core::fleet::{
+use kiln_fleet_core::{
     AgentStatus, AttemptViewState, ClaimCommand, ClaimConflict, ClaimEffect, ClaimOutcome,
     ClaimState, DEFAULT_CLAIM_LEASE_MS, DEFAULT_NUDGE_AFTER_MS, DEFAULT_RENEW_BEFORE_MS,
     FleetAgent, FleetEffect, FleetPolicy, ForeignClaim, MirrorStatus, Observation, Placement,
     SessionState, SessionWorkspace, default_lease_for, parse_scope, parse_scope_text,
 };
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AcceptanceObligation, DEFAULT_LEASE_MS, DISPATCH_PLAN_SCHEMA, DispatchControls,
     DispatchWorkspace, Enrollment, FailureClass, IMPLEMENTATION_WORK_SCHEMA,
     INTERACTIVE_AGENT_EFFECT, INTERACTIVE_PROVIDER_PROFILE, ImplementationAttempt,
     ImplementationDispatchPlan, ImplementationWork, SourceRef, TerminalPolicy, WorkBudget,
     WorkSourceKind, WorkspaceIsolation,
 };
-use kiln_core::types::{ContentId, ExternalRef, ProviderProfileId};
+use kiln_types::{ContentId, ExternalRef, ProviderProfileId};
 use kiln_implementer::{FLEET_STATE_SCHEMA, Implementer};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -730,7 +730,7 @@ fn planned_effects_recorded_as_issued_are_not_repeated() -> TestResult {
     let stale_question = match stale_effects.as_slice() {
         [FleetEffect::RaiseDecision { session, question }]
             if *session == identity
-                && kiln_core::fleet::is_stale_observation_question(question) =>
+                && kiln_fleet_core::is_stale_observation_question(question) =>
         {
             question.clone()
         }

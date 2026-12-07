@@ -20,7 +20,7 @@ use bounded_exec::{
     CommandSpec, Completion, Disposition, EnvironmentMode, ExecutionLimits, ExecutionOutput, Input,
     Operation, OutcomePolicy, RunError, RunRequest, TerminationScope, run, run_with_cancellation,
 };
-use kiln_core::ContentId;
+use kiln_types::ContentId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 

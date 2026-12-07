@@ -1,4 +1,4 @@
-use kiln_core::types::{ContentId, EffectId, ProviderProfileId};
+use kiln_types::{ContentId, EffectId, ProviderProfileId};
 
 use super::super::*;
 use super::support::{TEST_MAXIMUM_BYTES, admitted, reference, status_request};

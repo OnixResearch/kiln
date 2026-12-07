@@ -2,7 +2,7 @@ fn add_and_resolve_blocking_thread(
     fixture: &crate::codereview::env::Fixture,
     workspace: &kiln_web_service::code_review::Workspace,
     change: &serde_json::Value,
-    ci: &kiln_core::change_review::CiFact,
+    ci: &kiln_review_core::change_review::CiFact,
 ) -> crate::codereview::env::TestResult<serde_json::Value> {
     let change = crate::codereview::rpc::change_after(
         workspace,

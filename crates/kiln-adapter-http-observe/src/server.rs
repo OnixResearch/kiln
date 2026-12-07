@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use kiln_core::domain::State;
+use kiln_ci_core::domain::State;
 use kiln_observe_core::{
     EventWindow, LogWindow, ObservationRequest, ObservationWindow, ReviewWindow, ViewRequest,
     project_observation,
@@ -600,7 +600,7 @@ fn write_frame<W: Write>(
         .map_err(|_| ObserveError::new("response_write", "SSE frame could not be written"))
 }
 
-fn projection_error(error: &kiln_core::types::Diagnostic) -> HttpError {
+fn projection_error(error: &kiln_types::Diagnostic) -> HttpError {
     match error.code.as_str() {
         "view_not_admitted" => HttpError::new(
             404,

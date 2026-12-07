@@ -5,7 +5,7 @@
 // r[verify kiln.inventory.workflow.scenario.mapped]
 use std::path::{Path, PathBuf};
 
-use kiln_core::inventory::{
+use kiln_ci_core::inventory::{
     InventoryProfile, InventorySnapshot, ObservationState, WorkNeeds, explain_readiness,
     project_inventory,
 };
@@ -316,14 +316,14 @@ fn collect_input_isolates_slots_core_would_refuse() -> TestResult {
             .map_err(|e| e.to_string())?;
     write_json(
         &base.join("lattice-workflows/too-many-revisions.json"),
-        &distinct_revisions(&capture, kiln_core::inventory::MAX_WORKFLOW_REVISIONS + 1)?,
+        &distinct_revisions(&capture, kiln_ci_core::inventory::MAX_WORKFLOW_REVISIONS + 1)?,
     )?;
     write_json(
         &base.join("lattice-workflows/inexact-generation.json"),
         &edited(
             &capture,
             "/selected_for_new_sessions/rollout_generation",
-            json!(kiln_core::inventory::MAX_EXACT_NUMBER + 1),
+            json!(kiln_ci_core::inventory::MAX_EXACT_NUMBER + 1),
         )?,
     )?;
     let good = collect_input(&manifest_naming(base, Some(CAPTURE))?, &profile_path)?;
@@ -384,7 +384,7 @@ fn collect_input_isolates_workflow_source_kind_mismatch_as_unavailable() -> Test
     let mut mismatched_profile = profile()?;
     for policy in &mut mismatched_profile.sources {
         if policy.source == SOURCE {
-            policy.kind = kiln_core::inventory::InventoryKind::Agents;
+            policy.kind = kiln_ci_core::inventory::InventoryKind::Agents;
         }
     }
     let profile_path = base.join("mismatched-profile.json");

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
-use kiln_core::domain::Outcome;
-use kiln_core::types::{CoreResult, Diagnostic, ExternalRef, RunId};
+use kiln_ci_core::domain::Outcome;
+use kiln_types::{CoreResult, Diagnostic, ExternalRef, RunId};
 use serde::{Deserialize, Serialize};
 
 use super::reducer::{JobAction, JobReason, JobRun};

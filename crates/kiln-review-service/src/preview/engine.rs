@@ -1,5 +1,6 @@
 //! Content-pinning adapter for the already-built TryNix Linux browser engine.
-use kiln_core::{Alias, ContentId, preview::PreviewEngine};
+use kiln_ci_core::preview::PreviewEngine;
+use kiln_types::{Alias, ContentId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

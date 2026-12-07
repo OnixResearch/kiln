@@ -3,10 +3,10 @@ use std::str::FromStr;
 
 use git2::{Oid, Repository};
 use kiln_codec::identity_from_bytes;
-use kiln_core::source::{
+use kiln_ci_core::source::{
     GitObjectFormat, GitResolutionFacts, SourceNativeFacts, SourceResolution, validate_resolution,
 };
-use kiln_core::types::{Alias, ExternalRef};
+use kiln_types::{Alias, ExternalRef};
 use kiln_provider_api::{
     PortResult, SourceRepositoryBackend, SourceRepositoryObservation, SourceRepositoryPort,
     SourceResolutionObservation,

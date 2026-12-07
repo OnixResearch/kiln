@@ -13,7 +13,7 @@ struct PageQuery {
     order: String,
     limit: usize,
     runbook_filter: Option<String>,
-    admission_filter: Option<kiln_core::implementation::FanoutAdmissionState>,
+    admission_filter: Option<kiln_impl_core::FanoutAdmissionState>,
     fingerprint: String,
 }
 
@@ -44,7 +44,7 @@ impl crate::engine::Engine {
         let items = collect_matching_runs(self, &query, snapshot, cursor.as_ref());
         let total = items.total;
         let has_more = items.remaining.len() > query.limit;
-        let page_items: Vec<&kiln_core::implementation::FanOutRun> =
+        let page_items: Vec<&kiln_impl_core::FanOutRun> =
             items.remaining.into_iter().take(query.limit).collect();
         let next_cursor =
             build_next_cursor(has_more, page_items.last().copied(), snapshot, &query)?;
@@ -79,7 +79,7 @@ impl crate::engine::Engine {
 
 struct MatchingRuns<'a> {
     total: usize,
-    remaining: Vec<&'a kiln_core::implementation::FanOutRun>,
+    remaining: Vec<&'a kiln_impl_core::FanOutRun>,
 }
 
 fn collect_matching_runs<'a>(
@@ -88,7 +88,7 @@ fn collect_matching_runs<'a>(
     snapshot: u64,
     cursor: Option<&PageCursor>,
 ) -> MatchingRuns<'a> {
-    let mut items: Vec<&kiln_core::implementation::FanOutRun> = engine
+    let mut items: Vec<&kiln_impl_core::FanOutRun> = engine
         .state
         .fanouts
         .values()
@@ -208,15 +208,15 @@ fn decode_query_values<'a>(
 
 fn parse_admission_filter(
     raw: Option<&str>,
-) -> Result<Option<kiln_core::implementation::FanoutAdmissionState>, ()> {
+) -> Result<Option<kiln_impl_core::FanoutAdmissionState>, ()> {
     match raw {
         None => Ok(None),
-        Some("open") => Ok(Some(kiln_core::implementation::FanoutAdmissionState::Open)),
+        Some("open") => Ok(Some(kiln_impl_core::FanoutAdmissionState::Open)),
         Some("paused") => Ok(Some(
-            kiln_core::implementation::FanoutAdmissionState::Paused,
+            kiln_impl_core::FanoutAdmissionState::Paused,
         )),
         Some("cancelled") => Ok(Some(
-            kiln_core::implementation::FanoutAdmissionState::Cancelled,
+            kiln_impl_core::FanoutAdmissionState::Cancelled,
         )),
         Some(_) => Err(()),
     }
@@ -257,7 +257,7 @@ fn decode_page_cursor(
 
 fn build_next_cursor(
     has_more: bool,
-    last_item: Option<&kiln_core::implementation::FanOutRun>,
+    last_item: Option<&kiln_impl_core::FanOutRun>,
     snapshot: u64,
     query: &PageQuery,
 ) -> Result<Option<String>, String> {

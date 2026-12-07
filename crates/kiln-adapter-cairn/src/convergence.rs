@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 
 use blake3::Hasher;
-use kiln_core::convergence::{EvidenceRow, EvidenceState};
-use kiln_core::types::{ContentId, Diagnostic};
+use kiln_ci_core::convergence::{EvidenceRow, EvidenceState};
+use kiln_types::{ContentId, Diagnostic};
 use serde::Deserialize;
 use serde_json::Value;
 

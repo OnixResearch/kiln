@@ -63,7 +63,7 @@ pub(crate) fn resolve_sha_target_source(
     project: &crate::profile::ProjectProfile,
     target_rule: &crate::runbooks::RunbookTarget,
     raw_ref: &str,
-) -> Result<kiln_core::source::SourceResolution, (u16, &'static str)> {
+) -> Result<kiln_ci_core::source::SourceResolution, (u16, &'static str)> {
     let mut is_unavailable = false;
     let mut last_error = "source_revision_unreachable";
     for candidate_ref in &target_rule.references {
@@ -89,7 +89,7 @@ pub(super) fn resolve_target_source(
     project: &crate::profile::ProjectProfile,
     target_rule: &crate::runbooks::RunbookTarget,
     raw_ref: &str,
-) -> Result<Result<(String, kiln_core::source::SourceResolution), crate::engine::ApiResponse>, String>
+) -> Result<Result<(String, kiln_ci_core::source::SourceResolution), crate::engine::ApiResponse>, String>
 {
     if crate::runbooks::is_hex40(raw_ref) {
         if !target_rule.allow_commit_sha {

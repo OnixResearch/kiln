@@ -1,7 +1,7 @@
 struct LogQuery<'a> {
     node: String,
     stream_name: &'a str,
-    stream: kiln_core::workflow::WorkflowLogStream,
+    stream: kiln_ci_core::workflow::WorkflowLogStream,
     cursor: u64,
     max: usize,
     raw_search: Option<&'a str>,
@@ -31,9 +31,9 @@ fn parse_log_query<'a>(
         Err(_) => return Ok(Err(crate::engine::api::error(400, "node_invalid")?)),
     };
     let stream = match *stream_name {
-        "stdout" => kiln_core::workflow::WorkflowLogStream::Stdout,
-        "stderr" => kiln_core::workflow::WorkflowLogStream::Stderr,
-        "diagnostic" => kiln_core::workflow::WorkflowLogStream::Diagnostic,
+        "stdout" => kiln_ci_core::workflow::WorkflowLogStream::Stdout,
+        "stderr" => kiln_ci_core::workflow::WorkflowLogStream::Stderr,
+        "diagnostic" => kiln_ci_core::workflow::WorkflowLogStream::Diagnostic,
         _ => return Ok(Err(crate::engine::api::error(400, "stream_invalid")?)),
     };
     let cursor = match cursor_text.parse::<u64>() {
@@ -57,11 +57,11 @@ fn parse_log_query<'a>(
 fn format_diagnostic_chunk(
     node: &str,
     stream_name: &str,
-    stream: kiln_core::workflow::WorkflowLogStream,
+    stream: kiln_ci_core::workflow::WorkflowLogStream,
     cursor: u64,
     max: usize,
-    request: &kiln_core::workflow::WorkflowLogReadRequest,
-    chunk: &kiln_core::workflow::WorkflowLogChunk,
+    request: &kiln_ci_core::workflow::WorkflowLogReadRequest,
+    chunk: &kiln_ci_core::workflow::WorkflowLogChunk,
 ) -> Result<crate::engine::ApiResponse, String> {
     if chunk.bytes.len() > max
         || chunk.reference.node_id != request.node_id
@@ -119,7 +119,7 @@ impl crate::engine::Engine {
                 Ok(v) if !v.is_empty() && v.len() <= 256 => v,
                 _ => return crate::engine::api::error(400, "log_search_invalid"),
             };
-            if parsed.stream == kiln_core::workflow::WorkflowLogStream::Diagnostic {
+            if parsed.stream == kiln_ci_core::workflow::WorkflowLogStream::Diagnostic {
                 return crate::engine::api::error(400, "diagnostic_search_unavailable");
             }
             if query_text.len() > parsed.max {
@@ -134,7 +134,7 @@ impl crate::engine::Engine {
                 query: &query_text,
             });
         }
-        if parsed.stream != kiln_core::workflow::WorkflowLogStream::Diagnostic {
+        if parsed.stream != kiln_ci_core::workflow::WorkflowLogStream::Diagnostic {
             return self.captured_logs(
                 id,
                 &parsed.node,
@@ -156,10 +156,10 @@ impl crate::engine::Engine {
             return crate::engine::api::error(409, "execution_unavailable").map(Err);
         };
         let port = self.port_handle(&run.project_id)?;
-        let request = kiln_core::workflow::WorkflowLogReadRequest {
+        let request = kiln_ci_core::workflow::WorkflowLogReadRequest {
             effect_id: run.plan.effect_id.clone(),
             execution: observation.execution.clone(),
-            node_id: kiln_core::types::Alias::new(parsed.node.clone())
+            node_id: kiln_types::Alias::new(parsed.node.clone())
                 .map_err(|_| "node alias invalid")?,
             stream: parsed.stream,
             cursor: parsed.cursor,
@@ -217,7 +217,7 @@ impl crate::engine::Engine {
             return Ok(None);
         };
         if parsed.raw_search.is_some()
-            || parsed.stream != kiln_core::workflow::WorkflowLogStream::Diagnostic
+            || parsed.stream != kiln_ci_core::workflow::WorkflowLogStream::Diagnostic
         {
             return Ok(None);
         }

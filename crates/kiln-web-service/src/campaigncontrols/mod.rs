@@ -136,7 +136,7 @@ fn inbox_campaign(query: &str) -> Result<String, ()> {
     let value = query
         .strip_prefix("campaign=")
         .filter(|value| {
-            value.len() <= kiln_core::implementation::campaign::MAX_ID_BYTES * 3
+            value.len() <= kiln_impl_core::campaign::MAX_ID_BYTES * 3
                 && !value.contains('&')
         })
         .ok_or(())?;

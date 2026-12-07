@@ -89,7 +89,7 @@ fn listed(
                 .filter(|head| head.commit == revision.commit && head.change_id.is_none())
             {
                 head.change_id =
-                    observed(revision).filter(|id| kiln_core::source::valid_jujutsu_change_id(id));
+                    observed(revision).filter(|id| kiln_ci_core::source::valid_jujutsu_change_id(id));
             }
             Ok(Some(commits))
         }
@@ -159,7 +159,7 @@ pub(super) fn select(
         if from.number >= revision.number {
             return reject(400, "review_interdiff_order");
         }
-        if narrowed.is_some_and(|id| !kiln_core::source::valid_jujutsu_change_id(id)) {
+        if narrowed.is_some_and(|id| !kiln_ci_core::source::valid_jujutsu_change_id(id)) {
             return reject(400, "review_change_id_invalid");
         }
         let request = |(old_base, old_commit, new_base, new_commit)| InterdiffRequest {

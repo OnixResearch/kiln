@@ -58,7 +58,7 @@ fn valid_principal(value: &str) -> bool {
 
 pub(super) fn valid_campaign_id(value: &str) -> bool {
     !value.trim().is_empty()
-        && value.len() <= kiln_core::implementation::campaign::MAX_ID_BYTES
+        && value.len() <= kiln_impl_core::campaign::MAX_ID_BYTES
         && !value.chars().any(char::is_control)
 }
 
@@ -147,9 +147,9 @@ impl Grant {
 
 /// One frozen definition read for this request.
 pub(super) struct LoadedDefinition {
-    pub(super) contract: kiln_core::implementation::campaign::CampaignContract,
+    pub(super) contract: kiln_impl_core::campaign::CampaignContract,
     pub(super) route: crate::implementation_campaign::NativeDeliveryRoute,
-    pub(super) identity: kiln_core::types::ContentId,
+    pub(super) identity: kiln_types::ContentId,
 }
 
 impl LoadedDefinition {
@@ -169,7 +169,7 @@ pub(super) fn read_definitions(profile: &Profile) -> Result<Vec<LoadedDefinition
             let bytes =
                 crate::worker::files::regular(&definition.contract, MAX_CONTRACT_BYTES, false)
                     .map_err(|_| "campaign definition unavailable or unsafe")?;
-            let contract: kiln_core::implementation::campaign::CampaignContract =
+            let contract: kiln_impl_core::campaign::CampaignContract =
                 serde_json::from_slice(&bytes).map_err(|_| "campaign definition malformed")?;
             let identity = contract
                 .identity()

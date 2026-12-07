@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use kiln_core::domain::Outcome;
-use kiln_core::types::{CoreResult, Diagnostic, ExternalRef, RunId};
+use kiln_ci_core::domain::Outcome;
+use kiln_types::{CoreResult, Diagnostic, ExternalRef, RunId};
 use kiln_provider_api::{PortFailure, PortResult};
 
 use super::plan::{
@@ -367,7 +367,7 @@ fn revision_is_mandatory_and_must_name_an_exact_radicle_commit() {
 #[test]
 fn legacy_status_profile_is_rejected() {
     let mut legacy = profile();
-    legacy.id = kiln_core::types::ProviderProfileId::new("radicle-status-v1")
+    legacy.id = kiln_types::ProviderProfileId::new("radicle-status-v1")
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(
         domain_code(port_error(admit_profile(&legacy))),

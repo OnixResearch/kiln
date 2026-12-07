@@ -10,9 +10,9 @@ use bounded_exec::{
     CommandSpec, Disposition, EnvironmentMode, ExecutionLimits, ExecutionOutput, Input,
     Operation as ExecOperation, OutcomePolicy, RunError, RunRequest, TerminationScope, run,
 };
-use kiln_core::domain::Outcome;
-use kiln_core::remote::{RemoteAction, RemoteCapability, RemoteObservation, RemoteProfile};
-use kiln_core::types::{Diagnostic, EffectId, ExternalRef};
+use kiln_ci_core::domain::Outcome;
+use kiln_ci_core::remote::{RemoteAction, RemoteCapability, RemoteObservation, RemoteProfile};
+use kiln_types::{Diagnostic, EffectId, ExternalRef};
 use kiln_provider_api::{
     InfrastructureFailure, PortFailure, PortResult, RemoteExecutionPort, RemoteLifecyclePort,
     RemoteTransportObservation,

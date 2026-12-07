@@ -15,7 +15,7 @@ use basalt::kiln::{
     Denied, ImplementationFraming, Invocation, LegacyFraming, Operation, Request, Session, Verifier,
 };
 use basalt::ucan_enforcement::UcanEnforcementBoundaries;
-use kiln_core::implementation::authority::{
+use kiln_impl_core::authority::{
     AttemptCurrentness, AuthorityCredential, AuthorityDecision, AuthorityDenialReason,
     AuthorityProfile, AuthorityProvenance, AuthorityRequest, AuthoritySessionId,
     IMPLEMENTATION_AUTHORITY_DECISION_SCHEMA, MAX_AUTHORITY_DECISIONS, MAX_AUTHORITY_FIELD_BYTES,
@@ -716,9 +716,9 @@ fn basalt_request(
 }
 
 const fn basalt_operation(
-    operation: kiln_core::implementation::authority::ProtectedOperation,
+    operation: kiln_impl_core::authority::ProtectedOperation,
 ) -> Operation {
-    use kiln_core::implementation::authority::ProtectedOperation as Protected;
+    use kiln_impl_core::authority::ProtectedOperation as Protected;
     match operation {
         Protected::ClaimAcquire => Operation::ClaimAcquire,
         Protected::ClaimRenew => Operation::ClaimRenew,
@@ -765,7 +765,7 @@ fn valid_operator_text(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kiln_core::implementation::authority::{
+    use kiln_impl_core::authority::{
         AUTHORITY_DIGEST_BYTES, ProtectedOperation, coverage,
     };
     use std::sync::Arc;
@@ -1019,8 +1019,8 @@ mod tests {
         let credential = AuthorityCredential::new(
             "did:key:zHolder",
             "not-a-compact-token",
-            [0; kiln_core::implementation::authority::AUTHORITY_NONCE_BYTES],
-            [0; kiln_core::implementation::authority::AUTHORITY_SIGNATURE_BYTES],
+            [0; kiln_impl_core::authority::AUTHORITY_NONCE_BYTES],
+            [0; kiln_impl_core::authority::AUTHORITY_SIGNATURE_BYTES],
         )
         .unwrap_or_else(|error| unreachable!("{error:?}"));
         let decision = authority

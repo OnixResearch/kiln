@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
-use kiln_core::source::{PijulEntryKind, PijulSnapshotEntry, SourceCapability, SourceNativeFacts};
-use kiln_core::types::{Diagnostic, ExternalRef};
+use kiln_ci_core::source::{PijulEntryKind, PijulSnapshotEntry, SourceCapability, SourceNativeFacts};
+use kiln_types::{Diagnostic, ExternalRef};
 use kiln_provider_api::{
     InfrastructureFailure, PijulReadObservation, PijulReadRequest, PijulRepositoryPort,
     PortFailure, PortResult,
@@ -69,7 +69,7 @@ fn fixture(observation: PijulReadObservation) -> FixtureRepository {
 fn resolve(
     repository: &FixtureRepository,
     profile: &PijulSourceProfile,
-) -> PortResult<kiln_core::source::SourceResolution> {
+) -> PortResult<kiln_ci_core::source::SourceResolution> {
     super::resolve_and_acquire(
         repository,
         external("channel", "main"),
@@ -238,7 +238,9 @@ fn missing_busy_and_damaged_provider_failures_remain_distinct() {
 fn core_standalone_and_cli_remain_independent_of_pijul_runtime() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     for relative in [
-        "crates/kiln-core/Cargo.toml",
+        "crates/kiln-types/Cargo.toml",
+        "crates/kiln-ci-core/Cargo.toml",
+        "crates/kiln-review-core/Cargo.toml",
         "crates/kiln-provider-api/Cargo.toml",
         "crates/kiln-standalone/Cargo.toml",
         "crates/kiln-cli/Cargo.toml",
@@ -300,7 +302,7 @@ fn pinned_profile_refuses_every_forbidden_source_capability() {
     ];
     for capability in forbidden {
         assert_eq!(
-            kiln_core::source::admit_source_capability(&admitted, capability, &profile.id)
+            kiln_ci_core::source::admit_source_capability(&admitted, capability, &profile.id)
                 .map_err(|diagnostic| diagnostic.code),
             Err("source_capability_missing".to_string()),
             "{capability:?}"

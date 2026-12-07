@@ -9,10 +9,10 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signer, SigningKey};
-use kiln_core::domain::{AttemptState, Event, Outcome, RunState, State};
-use kiln_core::operations::JournalRecord;
-use kiln_core::task_ops::LogStreamMeta;
-use kiln_core::types::{AttemptId, CommandId, ExternalRef, ProviderProfileId, RunId, StreamId};
+use kiln_ci_core::domain::{AttemptState, Event, Outcome, RunState, State};
+use kiln_ci_core::operations::JournalRecord;
+use kiln_ci_core::task_ops::LogStreamMeta;
+use kiln_types::{AttemptId, CommandId, ExternalRef, ProviderProfileId, RunId, StreamId};
 use kiln_observe_core::{
     LogWindow, ObservationRequest, ObservationView, ObservationWindow, ReviewWindow, ViewBody,
     ViewRequest, project_observation,

@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::retained::{ControlStatus, OwnerToken, Placement, RetainedSession, RetainedState};
-use kiln_core::types::{ContentId, Diagnostic, ExternalRef};
+use kiln_types::{ContentId, Diagnostic, ExternalRef};
 
 pub const CHECKPOINT_SCHEMA: &str = "kiln.checkpoint-manifest.v2";
 pub const HANDOFF_SCHEMA: &str = "kiln.paused-handoff.v3";

@@ -3,7 +3,7 @@
 //! `lattice workflow-intent compile` run. Neither is live qualification.
 use std::path::Path;
 
-use kiln_core::implementation::selected_work::{NodeSelection, ObligationSection, bind_attempt};
+use kiln_impl_core::selected_work::{NodeSelection, ObligationSection, bind_attempt};
 
 use super::*;
 

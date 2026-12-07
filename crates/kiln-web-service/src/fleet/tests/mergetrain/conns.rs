@@ -178,17 +178,17 @@ const HC_WINDOWS_REJECTED: &[(&str, &str)] = &[
 #[test]
 fn hc_connections_routes_are_strictly_allowlisted() {
     for route in [
-        kiln_core::fleet::routes::FleetRpcId::HcConnectionsList,
-        kiln_core::fleet::routes::FleetRpcId::HcConnectionsRegister,
-        kiln_core::fleet::routes::FleetRpcId::HcConnectionsRemove,
+        kiln_fleet_core::routes::FleetRpcId::HcConnectionsList,
+        kiln_fleet_core::routes::FleetRpcId::HcConnectionsRegister,
+        kiln_fleet_core::routes::FleetRpcId::HcConnectionsRemove,
     ] {
         assert_eq!(
             route.id_param_kind(),
-            kiln_core::fleet::routes::IdParamKind::None
+            kiln_fleet_core::routes::IdParamKind::None
         );
         assert_eq!(
             route.query_kind(),
-            kiln_core::fleet::routes::QueryKind::None
+            kiln_fleet_core::routes::QueryKind::None
         );
     }
     super::super::assert_allowed(HC_CONNECTIONS_ALLOWED);
@@ -197,8 +197,8 @@ fn hc_connections_routes_are_strictly_allowlisted() {
 
 #[test]
 fn hc_connection_query_validation_covers_windows_routes() {
-    let max_conn = "a".repeat(kiln_core::fleet::wire_types::HcConnectionId::MAX_BYTES);
-    let max_owner = "u".repeat(kiln_core::fleet::wire_types::TenantId::MAX_BYTES);
+    let max_conn = "a".repeat(kiln_fleet_core::wire_types::HcConnectionId::MAX_BYTES);
+    let max_owner = "u".repeat(kiln_fleet_core::wire_types::TenantId::MAX_BYTES);
     super::super::assert_allowed(HC_WINDOWS_ALLOWED);
     super::super::assert_allowed(&[
         (
@@ -225,8 +225,8 @@ fn hc_connection_query_validation_covers_windows_routes() {
 }
 
 fn assert_hc_connection_rejections() {
-    let oversized_conn = "a".repeat(kiln_core::fleet::wire_types::HcConnectionId::MAX_BYTES + 1);
-    let oversized_owner = "u".repeat(kiln_core::fleet::wire_types::TenantId::MAX_BYTES + 1);
+    let oversized_conn = "a".repeat(kiln_fleet_core::wire_types::HcConnectionId::MAX_BYTES + 1);
+    let oversized_owner = "u".repeat(kiln_fleet_core::wire_types::TenantId::MAX_BYTES + 1);
     for bad in [
         "",
         "../bad",

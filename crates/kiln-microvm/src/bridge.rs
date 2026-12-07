@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::retained::Placement;
-use kiln_core::types::{ContentId, Diagnostic};
+use kiln_types::{ContentId, Diagnostic};
 
 pub const BRIDGE_SCHEMA: &str = "kiln.migration-bridge.v2";
 pub const MAX_SOCKET_BYTES: usize = 107;

@@ -31,7 +31,7 @@ pub struct SignedClient<'a> {
     authority: kiln_adapter_basalt::BasaltSourceAuthority,
     signer: kiln_adapter_basalt::SourceSigner,
     repos: &'a [kiln_web_service::sources::RestrictedSourceRepo<'a>],
-    handle_key: &'a kiln_core::projection::disclosure::HandleKey,
+    handle_key: &'a kiln_review_core::projection::disclosure::HandleKey,
 }
 
 impl<'a> SignedClient<'a> {
@@ -39,7 +39,7 @@ impl<'a> SignedClient<'a> {
         browser: &'a kiln_web_service::sources::Browser,
         fixture: &kiln_adapter_basalt::test_support::SourceFixture,
         repos: &'a [kiln_web_service::sources::RestrictedSourceRepo<'a>],
-        handle_key: &'a kiln_core::projection::disclosure::HandleKey,
+        handle_key: &'a kiln_review_core::projection::disclosure::HandleKey,
     ) -> Self {
         Self {
             browser,
@@ -54,7 +54,7 @@ impl<'a> SignedClient<'a> {
         browser: &'a kiln_web_service::sources::Browser,
         fixture: &kiln_adapter_basalt::test_support::SourceFixture,
         repos: &'a [kiln_web_service::sources::RestrictedSourceRepo<'a>],
-        handle_key: &'a kiln_core::projection::disclosure::HandleKey,
+        handle_key: &'a kiln_review_core::projection::disclosure::HandleKey,
     ) -> crate::helpers::TestResult<Self> {
         Ok(Self {
             browser,
@@ -72,13 +72,13 @@ impl<'a> SignedClient<'a> {
         now_unix_s: u64,
     ) -> kiln_web_service::engine::ApiResponse {
         let signer = &self.signer;
-        let sign = |req: &kiln_core::projection::authority::SourceAuthorityRequest| -> Result<
-            kiln_core::implementation::authority::AuthorityProfile,
+        let sign = |req: &kiln_review_core::projection::authority::SourceAuthorityRequest| -> Result<
+            kiln_impl_core::authority::AuthorityProfile,
             String,
         > {
             signer
                 .sign(req)
-                .map(kiln_core::implementation::authority::AuthorityProfile::VerifiedUcan)
+                .map(kiln_impl_core::authority::AuthorityProfile::VerifiedUcan)
                 .map_err(|error| error.message)
         };
         let mut access = kiln_web_service::sources::RestrictedSourceAccess {

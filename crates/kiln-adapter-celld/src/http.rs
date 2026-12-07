@@ -2,7 +2,7 @@ use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::time::Duration;
 
-use kiln_core::types::{ContentId, Diagnostic};
+use kiln_types::{ContentId, Diagnostic};
 use kiln_provider_api::{EventStoreSnapshot, InfrastructureFailure, PortFailure};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -221,8 +221,8 @@ struct LookupReply {
 #[derive(Deserialize)]
 struct ReadReply {
     status: String,
-    records: Vec<kiln_core::operations::JournalRecord>,
-    outbox: Vec<kiln_core::operations::OutboxRecord>,
+    records: Vec<kiln_ci_core::operations::JournalRecord>,
+    outbox: Vec<kiln_ci_core::operations::OutboxRecord>,
 }
 
 #[derive(Deserialize)]

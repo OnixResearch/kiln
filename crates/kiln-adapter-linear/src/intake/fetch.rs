@@ -103,16 +103,16 @@ pub fn admit_linear_into_implementer(
     for admission in admissions {
         match admission {
             super::LinearIssueAdmission::Work(work) => match implementer.admit(work, None) {
-                Ok(kiln_core::implementation::AdmissionDecision::Admitted { .. }) => {
+                Ok(kiln_impl_core::AdmissionDecision::Admitted { .. }) => {
                     summary.admitted += 1;
                 }
-                Ok(kiln_core::implementation::AdmissionDecision::Duplicate { .. }) => {
+                Ok(kiln_impl_core::AdmissionDecision::Duplicate { .. }) => {
                     summary.duplicate += 1;
                 }
-                Ok(kiln_core::implementation::AdmissionDecision::Superseded { .. }) => {
+                Ok(kiln_impl_core::AdmissionDecision::Superseded { .. }) => {
                     summary.superseded += 1;
                 }
-                Ok(kiln_core::implementation::AdmissionDecision::Stale { .. }) => {
+                Ok(kiln_impl_core::AdmissionDecision::Stale { .. }) => {
                     summary.stale += 1
                 }
                 Err(error) => {

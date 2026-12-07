@@ -27,8 +27,8 @@ fn fixture() -> TestResult<(tempfile::TempDir, git2::Repository, String)> {
     Ok((root, repository, base.to_string()))
 }
 
-fn limits() -> kiln_core::source::GitSnapshotLimits {
-    kiln_core::source::GitSnapshotLimits {
+fn limits() -> kiln_ci_core::source::GitSnapshotLimits {
+    kiln_ci_core::source::GitSnapshotLimits {
         max_entries: 100,
         max_path_bytes: 4096,
         max_file_bytes: kiln_web_service::snapshot::MAX_SNAPSHOT_BYTES,

@@ -7,7 +7,7 @@ use std::io;
 use git2::{Oid, Repository};
 use heartwood_canonical::identity::Did;
 use kiln_adapter_radicle::source::{RadicleSourceProfile, RadicleSourceShell};
-use kiln_core::types::{Alias, ExternalRef};
+use kiln_types::{Alias, ExternalRef};
 use kiln_provider_api::{PortFailure, SourceRepositoryPort};
 use kiln_radicle_source_contract::{
     CONTRACT_SCHEMA_VERSION, CanonicalRequest, SnapshotLimits, SourceRequest,

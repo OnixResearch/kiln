@@ -3,9 +3,9 @@ use base64::Engine as _;
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Upload {
-    attempt_id: kiln_core::types::AttemptId,
+    attempt_id: kiln_types::AttemptId,
     #[serde(deserialize_with = "crate::engine::api::deserialize_execution")]
-    execution: kiln_core::types::ExternalRef,
+    execution: kiln_types::ExternalRef,
     source_revision: String,
     node_id: String,
     stream: String,
@@ -23,7 +23,7 @@ fn is_active_binding(run: &crate::engine::model::RunRecord, upload: &Upload) -> 
         && run.observation.as_ref().is_some_and(|observation| {
             observation.execution == upload.execution
                 && !observation.terminal
-                && observation.state != kiln_core::workflow::WorkflowState::Unknown
+                && observation.state != kiln_ci_core::workflow::WorkflowState::Unknown
         })
         && run
             .plan

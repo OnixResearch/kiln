@@ -7,8 +7,8 @@ use kiln_adapter_aspen::{
 };
 use kiln_adapter_radicle::source::RadicleSourceShell;
 use kiln_adapter_radicle::status::{RadicleStatusProfile, RadicleStatusShell, StatusDispatch};
-use kiln_core::ContentId;
-use kiln_core::domain::State;
+use kiln_types::ContentId;
+use kiln_ci_core::domain::State;
 use kiln_onixos_pilot::{JournalLock, MAX_CONFIG_BYTES, load_json};
 use kiln_provider_api::TriggerRequest;
 use serde::{Deserialize, Serialize};

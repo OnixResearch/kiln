@@ -3,7 +3,7 @@ pub(super) fn build_host_census(
     now_ms: u64,
     local: &super::super::model::LocalObservation,
     fleet: &super::super::model::FleetObservation,
-    all_copies: &[kiln_core::repository_catalog::FleetLocalCopy],
+    all_copies: &[kiln_ci_core::repository_catalog::FleetLocalCopy],
 ) -> Vec<super::super::HostCensusSummary> {
     let mut per_machine: std::collections::BTreeMap<String, super::super::HostCensusSummary> =
         std::collections::BTreeMap::new();
@@ -21,9 +21,9 @@ fn seed_coordinator_host(
 ) {
     if !local.copies.is_empty() || local.error.is_some() {
         let health = if local.error.is_some() && local.copies.is_empty() {
-            kiln_core::repository_catalog::CopyHealth::Unavailable
+            kiln_ci_core::repository_catalog::CopyHealth::Unavailable
         } else {
-            kiln_core::repository_catalog::CopyHealth::Available
+            kiln_ci_core::repository_catalog::CopyHealth::Available
         };
         per_machine.insert(
             coordinator_machine.to_owned(),
@@ -56,8 +56,8 @@ fn merge_fleet_hosts(
                 observed_at_ms: fleet.observed_at_ms,
             }
         });
-        if host.health == kiln_core::repository_catalog::CopyHealth::Unavailable {
-            entry.health = kiln_core::repository_catalog::CopyHealth::Unavailable;
+        if host.health == kiln_ci_core::repository_catalog::CopyHealth::Unavailable {
+            entry.health = kiln_ci_core::repository_catalog::CopyHealth::Unavailable;
             if entry.error.is_none() {
                 entry.error = host.error.clone();
             }
@@ -67,7 +67,7 @@ fn merge_fleet_hosts(
 
 fn tally_copy_hosts(
     per_machine: &mut std::collections::BTreeMap<String, super::super::HostCensusSummary>,
-    all_copies: &[kiln_core::repository_catalog::FleetLocalCopy],
+    all_copies: &[kiln_ci_core::repository_catalog::FleetLocalCopy],
 ) {
     for copy in all_copies {
         let entry = per_machine.entry(copy.machine.clone()).or_insert_with(|| {
@@ -88,10 +88,10 @@ fn tally_copy_hosts(
         entry.cairn_count = entry
             .cairn_count
             .saturating_add(copy.cairn_count.unwrap_or(0));
-        if copy.health == kiln_core::repository_catalog::CopyHealth::Unavailable
+        if copy.health == kiln_ci_core::repository_catalog::CopyHealth::Unavailable
             && entry.copy_count == 1
         {
-            entry.health = kiln_core::repository_catalog::CopyHealth::Unavailable;
+            entry.health = kiln_ci_core::repository_catalog::CopyHealth::Unavailable;
             if entry.error.is_none() {
                 entry.error = copy.error.clone();
             }
@@ -100,7 +100,7 @@ fn tally_copy_hosts(
 }
 
 pub(super) fn summarize_repositories(
-    repositories: &[kiln_core::repository_catalog::RepositoryRecord],
+    repositories: &[kiln_ci_core::repository_catalog::RepositoryRecord],
 ) -> super::super::CatalogSummary {
     let mut summary = super::super::CatalogSummary {
         total: repositories.len(),
@@ -114,19 +114,19 @@ pub(super) fn summarize_repositories(
     };
     for repo in repositories {
         match repo.sync_status {
-            kiln_core::repository_catalog::FleetSyncStatus::Synced => {
+            kiln_ci_core::repository_catalog::FleetSyncStatus::Synced => {
                 summary.synced = summary.synced.saturating_add(1);
             }
-            kiln_core::repository_catalog::FleetSyncStatus::Diverged => {
+            kiln_ci_core::repository_catalog::FleetSyncStatus::Diverged => {
                 summary.diverged = summary.diverged.saturating_add(1);
             }
-            kiln_core::repository_catalog::FleetSyncStatus::Dirty => {
+            kiln_ci_core::repository_catalog::FleetSyncStatus::Dirty => {
                 summary.dirty = summary.dirty.saturating_add(1);
             }
-            kiln_core::repository_catalog::FleetSyncStatus::Unknown => {
+            kiln_ci_core::repository_catalog::FleetSyncStatus::Unknown => {
                 summary.unknown = summary.unknown.saturating_add(1);
             }
-            kiln_core::repository_catalog::FleetSyncStatus::LocalOnly => {
+            kiln_ci_core::repository_catalog::FleetSyncStatus::LocalOnly => {
                 summary.local_only = summary.local_only.saturating_add(1);
             }
         }

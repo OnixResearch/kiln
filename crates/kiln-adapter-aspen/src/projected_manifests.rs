@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use kiln_core::projection::authority::{PathScope, SourceViewOperation};
-use kiln_core::projection::manifest_store::{
+use kiln_review_core::projection::authority::{PathScope, SourceViewOperation};
+use kiln_review_core::projection::manifest_store::{
     AdmittedBrokerRead, BackendEvictOutcome, BackendWriteOutcome, BrokerDenial,
     BrokerDownloadTicket, BrokerRevocationState, BrokerTargetKind, BrokerTicketRequest,
     BrokerTicketScope, CasCondition, CasWriteRequest, EvictionCandidate, EvictionDecision,
@@ -16,11 +16,11 @@ use kiln_core::projection::manifest_store::{
     admit_broker_download, admit_broker_ticket_issue, admit_cas_write, admit_eviction,
     apply_cas_write_outcome, apply_eviction_outcome, plan_read_tier, verify_envelope,
 };
-use kiln_core::projection::{
+use kiln_review_core::projection::{
     EntryOrigin, ExpectedProjection, MANIFEST_SCHEMA, ManifestEntry, ResolvedProjectionManifest,
     verify_manifest,
 };
-use kiln_core::types::{ContentId, Diagnostic, EffectId, ExternalRef};
+use kiln_types::{ContentId, Diagnostic, EffectId, ExternalRef};
 use kiln_provider_api::{InfrastructureFailure, PortFailure};
 use serde::{Deserialize, Serialize};
 
@@ -1446,7 +1446,7 @@ impl<P: MoltenEvictPort, S: ConditionalObjectStorePort> ProjectedManifestStore<P
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AuthorizedManifestEntry {
     pub destination: String,
-    pub kind: kiln_core::projection::EntryKind,
+    pub kind: kiln_review_core::projection::EntryKind,
     pub object_digest: Option<ContentId>,
 }
 

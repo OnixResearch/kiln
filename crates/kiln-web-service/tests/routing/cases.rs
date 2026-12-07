@@ -110,7 +110,7 @@ pub fn run_end_to_end() -> super::TestResult {
     let mut dispatcher = build_dispatcher(&fixture.origin, &fixture.op_token)?;
     let mut store = kiln_implementer::RunbookRoutingStore::open(&fixture.routing_path, 32)
         .map_err(|err| format!("routing store: {err:?}"))?;
-    let enrolled = kiln_core::implementation::Enrollment {
+    let enrolled = kiln_impl_core::Enrollment {
         repositories: std::collections::BTreeSet::from(["onixresearch/kiln".into()]),
         actors: std::collections::BTreeSet::from(["maintainer".into()]),
     };

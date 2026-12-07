@@ -16,10 +16,10 @@ pub(super) fn bind_execution(
     }
     super::exact_flags(flags, &expected)?;
     let projected = load_projected_route(flags, ROUTE)?;
-    let enrollment: kiln_core::implementation::Enrollment =
+    let enrollment: kiln_impl_core::Enrollment =
         super::read_json(&super::required(flags, "--enrollment")?)?;
     let attempt_raw = flags.get("--attempt").ok_or("--attempt required")?;
-    let attempt = kiln_core::types::ContentId::from_blake3_hex(attempt_raw.clone())
+    let attempt = kiln_types::ContentId::from_blake3_hex(attempt_raw.clone())
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
     let fence = flags
         .get("--fence")
@@ -59,10 +59,10 @@ pub(super) fn bind_execution(
 fn load_projected_route(
     flags: &std::collections::BTreeMap<String, String>,
     route_flag: &str,
-) -> Result<Option<kiln_core::projection::materialization::ProjectedWorkspaceRoute>, String> {
+) -> Result<Option<kiln_review_core::projection::materialization::ProjectedWorkspaceRoute>, String> {
     match flags.get(route_flag) {
         Some(path) => {
-            let route: kiln_core::projection::materialization::ProjectedWorkspaceRoute =
+            let route: kiln_review_core::projection::materialization::ProjectedWorkspaceRoute =
                 super::read_json(std::path::Path::new(path))?;
             route.verify().map_err(|diagnostics| {
                 format!("projected workspace route is invalid: {diagnostics:?}")
@@ -75,9 +75,9 @@ fn load_projected_route(
 
 fn validate_worker_request(
     request: &serde_json::Value,
-    work: &kiln_core::implementation::ImplementationWork,
-    actual: &kiln_core::implementation::ImplementationAttempt,
-    projected: Option<&kiln_core::projection::materialization::ProjectedWorkspaceRoute>,
+    work: &kiln_impl_core::ImplementationWork,
+    actual: &kiln_impl_core::ImplementationAttempt,
+    projected: Option<&kiln_review_core::projection::materialization::ProjectedWorkspaceRoute>,
     now: u64,
 ) -> Result<String, String> {
     if request.get("schema").and_then(serde_json::Value::as_str)
@@ -113,10 +113,10 @@ fn validate_worker_request(
 
 fn validate_request_envelope(
     envelope: &serde_json::Map<String, serde_json::Value>,
-    work: &kiln_core::implementation::ImplementationWork,
-    actual: &kiln_core::implementation::ImplementationAttempt,
+    work: &kiln_impl_core::ImplementationWork,
+    actual: &kiln_impl_core::ImplementationAttempt,
 ) -> Result<(), String> {
-    let acceptance = kiln_core::implementation::acceptance_digest(work)
+    let acceptance = kiln_impl_core::acceptance_digest(work)
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
     for (key, expected) in [
         ("work_id", actual.work_identity.as_str().to_owned()),
@@ -147,7 +147,7 @@ fn validate_request_envelope(
     let source = work
         .aliases
         .iter()
-        .find(|s| matches!(s.kind, kiln_core::implementation::WorkSourceKind::CairnTask))
+        .find(|s| matches!(s.kind, kiln_impl_core::WorkSourceKind::CairnTask))
         .ok_or("scripted fixture requires canonical Cairn source")?;
     for (key, val) in [
         ("source_kind", "cairn_task".to_owned()),
@@ -170,9 +170,9 @@ fn validate_request_envelope(
 
 fn bind_policy_digest(
     owner: &mut kiln_implementer::Implementer,
-    work: &kiln_core::implementation::ImplementationWork,
+    work: &kiln_impl_core::ImplementationWork,
     request: &mut serde_json::Value,
-) -> Result<kiln_core::types::ContentId, String> {
+) -> Result<kiln_types::ContentId, String> {
     let admission = owner.admission_snapshot()?;
     if admission.policy.as_ref() != Some(&super::admit::local_policy(work)?) {
         return Err("current admission policy is not the synthetic fixture policy".into());

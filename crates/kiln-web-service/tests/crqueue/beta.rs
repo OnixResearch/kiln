@@ -116,7 +116,7 @@ fn assert_monorepo_scope_facts(
     primary_id: &str,
 ) -> super::env::TestResult {
     let fact = |project: &str, run: &str, ordinal: u64, scope: Option<String>| {
-        kiln_core::change_review::CiFact {
+        kiln_review_core::change_review::CiFact {
             project: project.into(),
             repository: h.fixture.review.provider.repository_id.clone(),
             revision: candidate.to_owned(),

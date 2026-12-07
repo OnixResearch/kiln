@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use kiln_core::types::{Diagnostic, EffectId};
-use kiln_core::workflow::{
+use kiln_types::{Diagnostic, EffectId};
+use kiln_ci_core::workflow::{
     WorkflowControlAction, WorkflowControlRequest, WorkflowEffectPlan, WorkflowLogChunk,
     WorkflowLogReadRequest, WorkflowObservation,
 };
@@ -209,7 +209,7 @@ impl<T: WorkflowExchangePort> LatticeAdapter<T> {
 }
 
 impl<T: WorkflowExchangePort> WorkflowPort for LatticeAdapter<T> {
-    fn profile(&self) -> &kiln_core::provider::CapabilityProfile {
+    fn profile(&self) -> &kiln_ci_core::provider::CapabilityProfile {
         &self.profile.provider
     }
 

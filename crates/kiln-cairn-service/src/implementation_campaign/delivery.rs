@@ -1,13 +1,11 @@
 //! Selected native publication, integration, and lifecycle campaign owner.
 use std::{ffi::OsString, io::Read, path::PathBuf};
 
-use kiln_core::{
-    implementation::{
-        AttemptPhase,
-        campaign::{CampaignOperation, EffectState, MemberStage, RecoveryDisposition},
-    },
-    types::ContentId,
+use kiln_impl_core::{
+    AttemptPhase,
+    campaign::{CampaignOperation, EffectState, MemberStage, RecoveryDisposition},
 };
+use kiln_types::ContentId;
 use kiln_implementer::{
     campaign::CampaignOwnerObservation, campaign_consumer::CanonicalCampaignLedgers,
 };
@@ -73,7 +71,7 @@ pub(super) struct NativeGitDeliveryProfile {
     pub change_id: String,
     pub remote: kiln_adapter_git::native_publication::NativeRemoteProfile,
     pub provider_profile: String,
-    pub expected_old_target: kiln_core::types::ExternalRef,
+    pub expected_old_target: kiln_types::ExternalRef,
     pub target_ref: String,
     pub authoritative_report_directory: PathBuf,
     pub lifecycle_action: kiln_implementer::publication_effects::CairnLifecycleAction,
@@ -132,10 +130,10 @@ pub(super) fn validate(profile: &super::ImplementationCampaignDriveProfile) -> R
     validate_secret_file(&selected.secret_file, selected.publisher.uid)?;
     if selected.publication_policy.base_branch.trim().is_empty()
         || selected.publication_policy.base_branch.len()
-            > kiln_core::implementation::MAX_BRANCH_BYTES
+            > kiln_impl_core::MAX_BRANCH_BYTES
         || selected.publication_policy.title.trim().is_empty()
-        || selected.publication_policy.title.len() > kiln_core::implementation::MAX_TITLE_BYTES
-        || selected.publication_policy.body.len() > kiln_core::implementation::MAX_BODY_BYTES
+        || selected.publication_policy.title.len() > kiln_impl_core::MAX_TITLE_BYTES
+        || selected.publication_policy.body.len() > kiln_impl_core::MAX_BODY_BYTES
         || selected.landing_policy.required_approvals > 16
         || selected.landing_policy.required_checks.len() > 64
         || selected
@@ -288,7 +286,7 @@ fn validate_secret_file(path: &std::path::Path, uid: u32) -> Result<(), String> 
 
 pub(super) fn consume(
     profile: &super::ImplementationCampaignDriveProfile,
-    effect: &kiln_core::implementation::campaign::PendingEffect,
+    effect: &kiln_impl_core::campaign::PendingEffect,
     reconciliation: bool,
     review_authority: Option<super::NativeReviewAuthorityFn>,
 ) -> Result<Option<CampaignOwnerObservation>, String> {
@@ -360,9 +358,9 @@ pub(super) fn consume(
 }
 pub fn route_supports_goal(
     route: NativeDeliveryRoute,
-    goal: kiln_core::implementation::campaign::CompletionGoal,
+    goal: kiln_impl_core::campaign::CompletionGoal,
 ) -> bool {
-    use kiln_core::implementation::campaign::CompletionGoal as Goal;
+    use kiln_impl_core::campaign::CompletionGoal as Goal;
     match route {
         NativeDeliveryRoute::GithubPullRequest => {
             matches!(goal, Goal::VerifiedCandidate | Goal::VerifiedPullRequest)
@@ -377,9 +375,9 @@ pub fn route_supports_goal(
 fn goal_allows_delivery(
     route: NativeDeliveryRoute,
     operation: CampaignOperation,
-    goal: kiln_core::implementation::campaign::CompletionGoal,
+    goal: kiln_impl_core::campaign::CompletionGoal,
 ) -> bool {
-    use kiln_core::implementation::campaign::CompletionGoal as Goal;
+    use kiln_impl_core::campaign::CompletionGoal as Goal;
     matches!(
         (route, operation, goal),
         (
@@ -400,8 +398,8 @@ fn goal_allows_delivery(
 
 fn consume_github(
     profile: &super::ImplementationCampaignDriveProfile,
-    effect: &kiln_core::implementation::campaign::PendingEffect,
-    work: &kiln_core::implementation::ImplementationWork,
+    effect: &kiln_impl_core::campaign::PendingEffect,
+    work: &kiln_impl_core::ImplementationWork,
     attempt: &ContentId,
     fence: u64,
     reconciliation: bool,
@@ -508,9 +506,9 @@ fn consume_github(
 
 fn consume_native_git(
     profile: &super::ImplementationCampaignDriveProfile,
-    effect: &kiln_core::implementation::campaign::PendingEffect,
-    work: &kiln_core::implementation::ImplementationWork,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    effect: &kiln_impl_core::campaign::PendingEffect,
+    work: &kiln_impl_core::ImplementationWork,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     fence: u64,
     reconciliation: bool,
     review_authority: Option<super::NativeReviewAuthorityFn>,
@@ -593,7 +591,7 @@ fn current_member_policy(
 fn selected_goal(
     profile: &super::ImplementationCampaignDriveProfile,
     member: &str,
-) -> Result<kiln_core::implementation::campaign::CompletionGoal, String> {
+) -> Result<kiln_impl_core::campaign::CompletionGoal, String> {
     let observer =
         kiln_implementer::campaign::CampaignObservation::open(&profile.campaign_database)?;
     let (state, _) = observer
@@ -604,10 +602,10 @@ fn selected_goal(
         .members
         .iter()
         .find(|binding| match &binding.selector {
-            kiln_core::implementation::campaign::MemberSelector::WholeChange { change } => {
+            kiln_impl_core::campaign::MemberSelector::WholeChange { change } => {
                 member == format!("{change}/*")
             }
-            kiln_core::implementation::campaign::MemberSelector::Tasks { change, tasks } => {
+            kiln_impl_core::campaign::MemberSelector::Tasks { change, tasks } => {
                 member == format!("{change}/{}", tasks.join(","))
             }
         })
@@ -618,11 +616,11 @@ fn selected_goal(
 fn ensure_publication_plan(
     profile: &super::ImplementationCampaignDriveProfile,
     config: &GitHubDeliveryProfile,
-    work: &kiln_core::implementation::ImplementationWork,
+    work: &kiln_impl_core::ImplementationWork,
     attempt_id: &ContentId,
     fence: u64,
     reconciliation: bool,
-    effect: &kiln_core::implementation::campaign::PendingEffect,
+    effect: &kiln_impl_core::campaign::PendingEffect,
 ) -> Result<PathBuf, String> {
     let ledgers = CanonicalCampaignLedgers::read(&profile.implementation_database)?;
     let attempt = ledgers
@@ -638,9 +636,9 @@ fn ensure_publication_plan(
         .verification
         .as_ref()
         .ok_or("canonical verification is absent")?;
-    let handoff_id = kiln_core::implementation::admit_candidate_handoff(work, attempt, handoff)
+    let handoff_id = kiln_impl_core::admit_candidate_handoff(work, attempt, handoff)
         .map_err(super::show)?;
-    let verification_id = kiln_core::implementation::admit_candidate_verification(
+    let verification_id = kiln_impl_core::admit_candidate_verification(
         work,
         attempt,
         handoff,
@@ -667,12 +665,12 @@ fn ensure_publication_plan(
             .base
             .clone()
             .ok_or("verified handoff has no publication base")?;
-        let branch = kiln_core::implementation::branch_for(
+        let branch = kiln_impl_core::branch_for(
             &work.identity().map_err(super::show)?,
             attempt_id,
         );
-        let plan = kiln_core::implementation::PublicationPlan {
-            schema: kiln_core::implementation::PUBLICATION_SCHEMA.into(),
+        let plan = kiln_impl_core::PublicationPlan {
+            schema: kiln_impl_core::PUBLICATION_SCHEMA.into(),
             work_identity: work.identity().map_err(super::show)?,
             work_revision: work.revision,
             attempt: attempt_id.clone(),
@@ -688,13 +686,13 @@ fn ensure_publication_plan(
             title: config.publication_policy.title.clone(),
             body: config.publication_policy.body.clone(),
         };
-        let enrollment: kiln_core::implementation::Enrollment =
+        let enrollment: kiln_impl_core::Enrollment =
             read_bounded_json(&config.enrollment)?;
         let mut owner =
             kiln_implementer::Implementer::open(&profile.implementation_database, enrollment)?;
         profile.configure_authority(
             &mut owner,
-            kiln_core::implementation::grant::GrantRole::Publication,
+            kiln_impl_core::grant::GrantRole::Publication,
         )?;
         owner.prepare_publication(
             work,
@@ -720,7 +718,7 @@ fn ensure_publication_plan(
     let path = bound_path(profile, attempt_id, "publication");
     let bytes = serde_json::to_vec(&plan).map_err(super::text)?;
     if reconciliation {
-        let enrollment: kiln_core::implementation::Enrollment =
+        let enrollment: kiln_impl_core::Enrollment =
             read_bounded_json(&config.enrollment)?;
         let mut owner =
             kiln_implementer::Implementer::open(&profile.implementation_database, enrollment)?;
@@ -766,7 +764,7 @@ fn ensure_landing_plan(
     profile: &super::ImplementationCampaignDriveProfile,
     config: &GitHubDeliveryProfile,
     attempt_id: &ContentId,
-    effect: &kiln_core::implementation::campaign::PendingEffect,
+    effect: &kiln_impl_core::campaign::PendingEffect,
     reconciliation: bool,
 ) -> Result<PathBuf, String> {
     let ledgers = CanonicalCampaignLedgers::read(&profile.implementation_database)?;
@@ -824,8 +822,8 @@ fn ensure_landing_plan(
 fn ensure_native_request(
     profile: &super::ImplementationCampaignDriveProfile,
     config: &NativeGitDeliveryProfile,
-    work: &kiln_core::implementation::ImplementationWork,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    work: &kiln_impl_core::ImplementationWork,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     fence: u64,
     reconciliation: bool,
     review_authority: Option<super::NativeReviewAuthorityFn>,
@@ -838,16 +836,16 @@ fn ensure_native_request(
         .verification
         .as_ref()
         .ok_or("native-Git attempt has no canonical verification")?;
-    let handoff_id = kiln_core::implementation::admit_candidate_handoff(work, attempt, handoff)
+    let handoff_id = kiln_impl_core::admit_candidate_handoff(work, attempt, handoff)
         .map_err(super::show)?;
-    let verification_id = kiln_core::implementation::admit_candidate_verification(
+    let verification_id = kiln_impl_core::admit_candidate_verification(
         work,
         attempt,
         handoff,
         verification,
     )
     .map_err(super::show)?;
-    let enrollment: kiln_core::implementation::Enrollment = read_bounded_json(&config.enrollment)?;
+    let enrollment: kiln_impl_core::Enrollment = read_bounded_json(&config.enrollment)?;
     let mut owner =
         kiln_implementer::Implementer::open(&profile.implementation_database, enrollment)?;
     let policy = owner
@@ -858,7 +856,7 @@ fn ensure_native_request(
         .map_err(super::show)?;
     let remote_identity = kiln_adapter_git::native_publication::remote_identity(&config.remote)
         .map_err(super::text)?;
-    let branch = kiln_core::implementation::branch_for(
+    let branch = kiln_impl_core::branch_for(
         &work.identity().map_err(super::show)?,
         &attempt.identity,
     );
@@ -870,8 +868,8 @@ fn ensure_native_request(
         &config.change_id,
         &work.actor,
     )?;
-    let mut plan = kiln_core::implementation::NativeGitPlan {
-        schema: kiln_core::implementation::NATIVE_GIT_SCHEMA.into(),
+    let mut plan = kiln_impl_core::NativeGitPlan {
+        schema: kiln_impl_core::NATIVE_GIT_SCHEMA.into(),
         work_identity: work.identity().map_err(super::show)?,
         work_revision: work.revision,
         attempt: attempt.identity.clone(),
@@ -894,9 +892,9 @@ fn ensure_native_request(
         integration_operation: attempt.identity.clone(),
     };
     plan.branch_operation =
-        kiln_core::implementation::native_branch_operation_id(&plan).map_err(super::show)?;
+        kiln_impl_core::native_branch_operation_id(&plan).map_err(super::show)?;
     plan.integration_operation =
-        kiln_core::implementation::native_integration_operation_id(&plan).map_err(super::show)?;
+        kiln_impl_core::native_integration_operation_id(&plan).map_err(super::show)?;
     if reconciliation {
         if let Some((retained, _)) = owner.native_git_plan(&attempt.identity)? {
             if !same_native_plan_route(&plan, &retained) {
@@ -970,15 +968,15 @@ fn ensure_native_request(
 fn ensure_native_lifecycle_request(
     profile: &super::ImplementationCampaignDriveProfile,
     config: &NativeGitDeliveryProfile,
-    work: &kiln_core::implementation::ImplementationWork,
-    attempt: &kiln_core::implementation::ImplementationAttempt,
+    work: &kiln_impl_core::ImplementationWork,
+    attempt: &kiln_impl_core::ImplementationAttempt,
     fence: u64,
     reconciliation: bool,
 ) -> Result<PathBuf, String> {
     let source = work
         .aliases
         .iter()
-        .find(|source| source.kind == kiln_core::implementation::WorkSourceKind::CairnTask)
+        .find(|source| source.kind == kiln_impl_core::WorkSourceKind::CairnTask)
         .ok_or("native lifecycle work has no retained Cairn task alias")?;
     if attempt.work_identity != work.identity().map_err(super::show)? || attempt.fence != fence {
         return Err("native lifecycle request differs from canonical work or fence".into());
@@ -1017,8 +1015,8 @@ fn ensure_native_lifecycle_request(
 }
 
 fn same_native_plan_route(
-    a: &kiln_core::implementation::NativeGitPlan,
-    b: &kiln_core::implementation::NativeGitPlan,
+    a: &kiln_impl_core::NativeGitPlan,
+    b: &kiln_impl_core::NativeGitPlan,
 ) -> bool {
     a.schema == b.schema
         && a.work_identity == b.work_identity
@@ -1052,7 +1050,7 @@ fn retained_identity(
 fn lifecycle_inputs(
     profile: &super::ImplementationCampaignDriveProfile,
     config: &GitHubDeliveryProfile,
-    work: &kiln_core::implementation::ImplementationWork,
+    work: &kiln_impl_core::ImplementationWork,
     attempt: &ContentId,
     fence: u64,
 ) -> Result<(Vec<u8>, PathBuf, String), String> {
@@ -1092,12 +1090,12 @@ fn lifecycle_inputs(
         source: work
             .aliases
             .iter()
-            .find(|source| source.kind == kiln_core::implementation::WorkSourceKind::CairnTask)
+            .find(|source| source.kind == kiln_impl_core::WorkSourceKind::CairnTask)
             .cloned()
             .ok_or("lifecycle work has no retained Cairn task alias")?,
-        handoff: kiln_core::implementation::admit_candidate_handoff(work, row, handoff)
+        handoff: kiln_impl_core::admit_candidate_handoff(work, row, handoff)
             .map_err(super::show)?,
-        verification: kiln_core::implementation::admit_candidate_verification(
+        verification: kiln_impl_core::admit_candidate_verification(
             work,
             row,
             handoff,
@@ -1194,7 +1192,7 @@ fn write_bound_exact(
 
 fn readback(
     profile: &super::ImplementationCampaignDriveProfile,
-    effect: &kiln_core::implementation::campaign::PendingEffect,
+    effect: &kiln_impl_core::campaign::PendingEffect,
     work: &ContentId,
     attempt_id: &ContentId,
     fence: u64,
@@ -1221,9 +1219,9 @@ fn readback(
         .verification
         .as_ref()
         .ok_or("delivery readback lost canonical verification")?;
-    kiln_core::implementation::admit_candidate_handoff(work_row, attempt, handoff)
+    kiln_impl_core::admit_candidate_handoff(work_row, attempt, handoff)
         .map_err(super::show)?;
-    kiln_core::implementation::admit_candidate_verification(
+    kiln_impl_core::admit_candidate_verification(
         work_row,
         attempt,
         handoff,
@@ -1265,17 +1263,17 @@ fn readback(
         .find(|a| {
             matches!(
                 a.kind,
-                kiln_core::implementation::WorkSourceKind::CairnTask
-                    | kiln_core::implementation::WorkSourceKind::CairnArtifact
+                kiln_impl_core::WorkSourceKind::CairnTask
+                    | kiln_impl_core::WorkSourceKind::CairnArtifact
             )
         })
         .map(|a| a.version.clone());
     member.stage = if attempt.publication.as_ref().is_some_and(|p| {
         matches!(
             p.phase,
-            kiln_core::implementation::PublicationPhase::PullRequestPublished
-                | kiln_core::implementation::PublicationPhase::Integrated
-                | kiln_core::implementation::PublicationPhase::SourceReconciled
+            kiln_impl_core::PublicationPhase::PullRequestPublished
+                | kiln_impl_core::PublicationPhase::Integrated
+                | kiln_impl_core::PublicationPhase::SourceReconciled
         )
     }) {
         MemberStage::VerifiedPullRequest
@@ -1285,14 +1283,14 @@ fn readback(
         MemberStage::Blocked
     };
     member.candidate_freshness = if attempt.handoff.is_some() {
-        kiln_core::implementation::campaign::Freshness::Current
+        kiln_impl_core::campaign::Freshness::Current
     } else {
-        kiln_core::implementation::campaign::Freshness::Unknown
+        kiln_impl_core::campaign::Freshness::Unknown
     };
     member.verifier_freshness = if attempt.verification.is_some() {
-        kiln_core::implementation::campaign::Freshness::Current
+        kiln_impl_core::campaign::Freshness::Current
     } else {
-        kiln_core::implementation::campaign::Freshness::Unknown
+        kiln_impl_core::campaign::Freshness::Unknown
     };
     let native_integration = native_git_evidence(profile, attempt_id, fence, work);
     let native_lifecycle = native_lifecycle_evidence(
@@ -1352,9 +1350,9 @@ fn readback(
         CampaignOperation::Publish => attempt.publication.as_ref().is_some_and(|p| {
             matches!(
                 p.phase,
-                kiln_core::implementation::PublicationPhase::PullRequestPublished
-                    | kiln_core::implementation::PublicationPhase::Integrated
-                    | kiln_core::implementation::PublicationPhase::SourceReconciled
+                kiln_impl_core::PublicationPhase::PullRequestPublished
+                    | kiln_impl_core::PublicationPhase::Integrated
+                    | kiln_impl_core::PublicationPhase::SourceReconciled
             )
         }),
         CampaignOperation::Integrate => {
@@ -1391,7 +1389,7 @@ fn native_lifecycle_evidence(
     integration: Option<&ContentId>,
 ) -> Option<ContentId> {
     let config = profile.delivery.native_git.as_ref()?;
-    let enrollment: kiln_core::implementation::Enrollment =
+    let enrollment: kiln_impl_core::Enrollment =
         read_bounded_json(&config.enrollment).ok()?;
     let mut owner =
         kiln_implementer::Implementer::open(&profile.implementation_database, enrollment).ok()?;
@@ -1411,7 +1409,7 @@ fn native_lifecycle_evidence(
 
 fn github_lifecycle_evidence(
     profile: &super::ImplementationCampaignDriveProfile,
-    work: &kiln_core::implementation::ImplementationWork,
+    work: &kiln_impl_core::ImplementationWork,
     attempt: &ContentId,
     fence: u64,
 ) -> Option<ContentId> {
@@ -1419,7 +1417,7 @@ fn github_lifecycle_evidence(
     let (binding_bytes, _, _) = lifecycle_inputs(profile, config, work, attempt, fence).ok()?;
     let binding: kiln_implementer::publication_effects::CairnLifecycleBinding =
         serde_json::from_slice(&binding_bytes).ok()?;
-    let enrollment: kiln_core::implementation::Enrollment =
+    let enrollment: kiln_impl_core::Enrollment =
         read_bounded_json(&config.enrollment).ok()?;
     let mut owner =
         kiln_implementer::Implementer::open(&profile.implementation_database, enrollment).ok()?;
@@ -1442,7 +1440,7 @@ pub(super) fn native_git_evidence(
     work: &ContentId,
 ) -> Option<ContentId> {
     let config = profile.delivery.native_git.as_ref()?;
-    let enrollment: kiln_core::implementation::Enrollment =
+    let enrollment: kiln_impl_core::Enrollment =
         read_bounded_json(&config.enrollment).ok()?;
     let mut owner =
         kiln_implementer::Implementer::open(&profile.implementation_database, enrollment).ok()?;
@@ -1463,8 +1461,8 @@ pub(super) fn native_git_evidence(
     let handoff = attempt_row.handoff.as_ref()?;
     let verification = attempt_row.verification.as_ref()?;
     let handoff_id =
-        kiln_core::implementation::admit_candidate_handoff(work_row, attempt_row, handoff).ok()?;
-    let verification_id = kiln_core::implementation::admit_candidate_verification(
+        kiln_impl_core::admit_candidate_handoff(work_row, attempt_row, handoff).ok()?;
+    let verification_id = kiln_impl_core::admit_candidate_verification(
         work_row,
         attempt_row,
         handoff,
@@ -1543,7 +1541,7 @@ mod tests {
     }
     #[test]
     fn selected_route_never_upgrades_a_weaker_completion_goal() {
-        use kiln_core::implementation::campaign::CompletionGoal as Goal;
+        use kiln_impl_core::campaign::CompletionGoal as Goal;
         assert!(!goal_allows_delivery(
             NativeDeliveryRoute::NativeGit,
             CampaignOperation::Publish,

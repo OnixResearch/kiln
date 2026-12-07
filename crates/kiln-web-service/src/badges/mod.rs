@@ -1,7 +1,7 @@
 //! Pure Rust SSR embeddable SVG build status badges.
 //!
 //! Two routes share one visibility decision from the pure core
-//! (`kiln_core::forge_projection`):
+//! (`kiln_ci_core::forge_projection`):
 //!
 //! * `GET /api/v1/ci/badge/{owner}/{repo}.svg` is canonical. Unknown
 //!   repositories and private repositories without an authorized principal
@@ -15,8 +15,8 @@
 #[cfg(test)]
 mod tests;
 
-pub use kiln_core::forge_projection::BadgeStatus;
-use kiln_core::forge_projection::{
+pub use kiln_ci_core::forge_projection::BadgeStatus;
+use kiln_ci_core::forge_projection::{
     BadgeAuthDecision, RepoVisibility, ViewerAccess, decide_badge_access,
 };
 
@@ -25,7 +25,7 @@ pub const MAX_SEGMENT_BYTES: usize = 64;
 /// Maximum byte length admitted for the optional `?branch=` query value.
 pub const MAX_BRANCH_BYTES: usize = 128;
 /// Maximum character count rendered in the badge left-hand label.
-pub const MAX_LABEL_CHARS: usize = kiln_core::forge_projection::MAX_BADGE_LABEL_CHARS;
+pub const MAX_LABEL_CHARS: usize = kiln_ci_core::forge_projection::MAX_BADGE_LABEL_CHARS;
 /// Legacy embeddable badge route prefix.
 pub const LEGACY_BADGE_PREFIX: &str = "/badges/";
 /// Canonical visibility-aware badge route prefix.
@@ -133,7 +133,7 @@ const fn hex_nibble(byte: u8) -> Option<u8> {
 /// Delegates to the shared pure core so every badge surface renders identically.
 #[must_use]
 pub fn render_svg_badge(label: &str, status: BadgeStatus) -> String {
-    kiln_core::forge_projection::render_badge_svg(label, status)
+    kiln_ci_core::forge_projection::render_badge_svg(label, status)
 }
 
 fn badge_label(owner: &str, repo: &str, branch: Option<&str>) -> String {
@@ -168,7 +168,7 @@ pub fn badge_response(
     svg_response(
         &badge_label(owner, repo, branch),
         status,
-        kiln_core::forge_projection::BADGE_PUBLIC_CACHE_CONTROL,
+        kiln_ci_core::forge_projection::BADGE_PUBLIC_CACHE_CONTROL,
     )
 }
 
@@ -200,7 +200,7 @@ pub struct ProjectVisibility {
 #[must_use]
 pub fn repository_visibility(
     projects: &[ProjectVisibility],
-    facts: &[kiln_core::change_review::CiFact],
+    facts: &[kiln_review_core::change_review::CiFact],
     owner: &str,
     repo: &str,
 ) -> Option<RepoVisibility> {
@@ -252,7 +252,7 @@ pub struct BadgeRequest<'a> {
     pub branch: Option<&'a str>,
     pub viewer: ViewerAccess,
     pub projects: &'a [ProjectVisibility],
-    pub facts: &'a [kiln_core::change_review::CiFact],
+    pub facts: &'a [kiln_review_core::change_review::CiFact],
 }
 
 /// Canonical `GET /api/v1/ci/badge/{owner}/{repo}.svg` response.
@@ -294,7 +294,7 @@ pub fn legacy_badge_response(request: &BadgeRequest<'_>) -> crate::engine::ApiRe
         BadgeAuthDecision::Unauthenticated | BadgeAuthDecision::NotFound => svg_response(
             &label,
             BadgeStatus::Unknown,
-            kiln_core::forge_projection::BADGE_DENIED_CACHE_CONTROL,
+            kiln_ci_core::forge_projection::BADGE_DENIED_CACHE_CONTROL,
         ),
     }
 }
@@ -304,7 +304,7 @@ pub fn legacy_badge_response(request: &BadgeRequest<'_>) -> crate::engine::ApiRe
 pub fn status_from_ci_facts(
     owner: &str,
     repo: &str,
-    facts: &[kiln_core::change_review::CiFact],
+    facts: &[kiln_review_core::change_review::CiFact],
 ) -> BadgeStatus {
     let latest = facts
         .iter()

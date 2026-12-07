@@ -8,11 +8,11 @@
 
 use std::collections::BTreeSet;
 
-use kiln_core::implementation::{
+use kiln_impl_core::{
     AcceptanceObligation, IMPLEMENTATION_WORK_SCHEMA, ImplementationWork, SourceRef,
     TerminalPolicy, WorkBudget, WorkSourceKind,
 };
-use kiln_core::types::{ContentId, ExternalRef};
+use kiln_types::{ContentId, ExternalRef};
 use kiln_provider_api::PortResult;
 use serde::Deserialize;
 
@@ -212,7 +212,7 @@ struct Repository {
 ///
 /// Returns `None` for unrelated events or unsupported actions. Duplicate,
 /// out-of-order and linked-work deduplication belong to
-/// [`kiln_core::implementation::WorkLedger`].
+/// [`kiln_impl_core::WorkLedger`].
 // r[impl kiln.implementation.contract] r[impl kiln.implementation.issue_intake] r[impl kiln.github.authentication]
 pub fn admit_implementation_issue(
     policy: &ImplementationIssuePolicy,
