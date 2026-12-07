@@ -20,6 +20,15 @@
 //! remaining registry or Git dependencies. In a graph those outside paths are
 //! ignored; in a layout they are counted, so a plan can refuse them.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation
+    )
+)]
+
 mod affected;
 mod cargo;
 mod nix;
@@ -194,7 +203,7 @@ fn bounded(detail: &str) -> String {
     let line = detail.lines().next().unwrap_or_default();
     let mut end = line.len().min(MAX_REASON_DETAIL_BYTES);
     while !line.is_char_boundary(end) {
-        end -= 1;
+        end = end.saturating_sub(1);
     }
     line.get(..end).unwrap_or_default().to_string()
 }

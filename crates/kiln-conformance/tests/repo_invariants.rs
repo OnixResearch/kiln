@@ -877,6 +877,24 @@ const REQUIRED_COMPILE_TIME_SAFETY_DENIES: &[&str] = &[
     "clippy::cast_possible_truncation",
 ];
 
+/// The compile-time safety floor: the four Wave 4A cores plus the eight
+/// foundational crates added by the shared-engine adoption change. Shrinking
+/// this list fails `negative_core_safety_denies_and_octet_scope_fail_closed`.
+const SAFETY_FLOOR_CRATES: &[&str] = &[
+    "kiln-ci-core",
+    "kiln-review-core",
+    "kiln-impl-core",
+    "kiln-fleet-core",
+    "kiln-types",
+    "kiln-codec",
+    "kiln-observe-core",
+    "kiln-build-graph",
+    "kiln-nix-store",
+    "kiln-provider-api",
+    "kiln-forge-shell",
+    "kiln-http-shell",
+];
+
 fn check_crate_safety_denies(rel: &str, src: &str) -> Result<(), String> {
     for &required in REQUIRED_COMPILE_TIME_SAFETY_DENIES {
         if !src.contains(required) {
@@ -919,6 +937,12 @@ fn check_octet_scope_covers_packages(
 #[test]
 fn foundational_crates_keep_compile_time_safety_denies() -> Result<(), String> {
     let root = workspace_root()?;
+    for krate in SAFETY_FLOOR_CRATES {
+        let rel = format!("crates/{krate}/src/lib.rs");
+        let src = fs::read_to_string(root.join(&rel))
+            .map_err(|err| format!("failed to read {rel}: {err}"))?;
+        check_crate_safety_denies(&rel, &src)?;
+    }
     for rel in [
         "crates/kiln-types/src/lib.rs",
         "crates/kiln-ci-core/src/lib.rs",
@@ -999,6 +1023,31 @@ fn negative_core_safety_denies_and_octet_scope_fail_closed() {
         deny_err.contains("clippy::cast_possible_truncation"),
         "expected missing deny diagnostic, got `{deny_err}`"
     );
+
+    assert_eq!(
+        SAFETY_FLOOR_CRATES.len(),
+        12,
+        "the safety floor covers the four Wave 4A cores and eight foundational crates"
+    );
+    let root = workspace_root().unwrap_or_default();
+    for krate in SAFETY_FLOOR_CRATES {
+        let rel = format!("crates/{krate}/src/lib.rs");
+        let src = fs::read_to_string(root.join(&rel)).unwrap_or_default();
+        assert!(
+            check_crate_safety_denies(&rel, &src).is_ok(),
+            "{rel} must satisfy the safety floor before it is mutated"
+        );
+        for &required in REQUIRED_COMPILE_TIME_SAFETY_DENIES {
+            let stripped = src.replace(required, "clippy::removed");
+            let err = check_crate_safety_denies(&rel, &stripped)
+                .err()
+                .unwrap_or_default();
+            assert!(
+                err.contains(required) && err.contains(&rel),
+                "{rel} without `{required}` must fail closed, got `{err}`"
+            );
+        }
+    }
 
     let expected = BTreeSet::from([
         String::from("kiln-ci-core"),

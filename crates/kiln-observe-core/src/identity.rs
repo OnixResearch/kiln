@@ -1,9 +1,10 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
+use content_identity_core::{Domain, IdentityError, IdentityHasher};
 use kiln_ci_core::domain::{Event, Outcome};
 use kiln_ci_core::operations::JournalRecord;
 use kiln_ci_core::task_ops::LogStreamMeta;
-use kiln_types::{ContentId, CoreResult, ExternalRef};
+use kiln_types::{ContentId, CoreResult, Diagnostic, ExternalRef};
 
 use crate::model::{
     AttemptDetailView, AttemptSummaryView, EventPageInfo, EventProjection, EventRecordView,
@@ -18,14 +19,15 @@ use crate::review::{
 };
 use kiln_review_core::change_review::AuthorshipClass;
 
-const PROFILE_IDENTITY_TAG: &[u8] = b"kiln.observe.profile.v1\0";
-const VIEW_IDENTITY_TAG: &[u8] = b"kiln.observe.view.v1\0";
+const PROFILE_IDENTITY_DOMAIN: &str = "kiln.observe.profile.v1";
+const VIEW_IDENTITY_DOMAIN: &str = "kiln.observe.view.v1";
+/// Historical identity inputs separate the domain label from the body with one NUL.
+const DOMAIN_TERMINATOR: &[u8] = b"\0";
 
 pub(crate) fn profile_identity(profile: &ObservationProfile) -> CoreResult<ContentId> {
     let mut output = Vec::new();
-    output.extend_from_slice(PROFILE_IDENTITY_TAG);
     encode_profile(&mut output, profile);
-    digest(&output)
+    digest(PROFILE_IDENTITY_DOMAIN, &output)
 }
 
 pub(crate) fn view_identity(
@@ -36,14 +38,13 @@ pub(crate) fn view_identity(
     body_bytes: &[u8],
 ) -> CoreResult<ContentId> {
     let mut output = Vec::new();
-    output.extend_from_slice(VIEW_IDENTITY_TAG);
     encode_content_id(&mut output, profile_identity);
     push_u64(&mut output, request.state_revision);
     encode_request(&mut output, request);
     encode_window(&mut output, window);
     encode_field_set(&mut output, redacted);
     push_bytes(&mut output, body_bytes);
-    digest(&output)
+    digest(VIEW_IDENTITY_DOMAIN, &output)
 }
 
 pub(crate) fn encode_view_body(body: &ViewBody) -> Vec<u8> {
@@ -52,9 +53,29 @@ pub(crate) fn encode_view_body(body: &ViewBody) -> Vec<u8> {
     output
 }
 
-fn digest(bytes: &[u8]) -> CoreResult<ContentId> {
-    let digest = blake3::hash(bytes).to_hex();
-    ContentId::from_blake3_hex(digest.as_str())
+/// Hash `DOMAIN || NUL || body` through the shared identity framing. The byte
+/// stream is identical to the previous direct BLAKE3 call, so persisted view
+/// identities do not change.
+fn digest(domain: &str, body: &[u8]) -> CoreResult<ContentId> {
+    let domain = Domain::new(domain).map_err(identity_diagnostic)?;
+    let mut hasher = IdentityHasher::new(domain);
+    hasher.update_raw(DOMAIN_TERMINATOR).update_raw(body);
+    ContentId::from_blake3_hex(hasher.finish().to_hex())
+}
+
+fn identity_diagnostic(error: IdentityError) -> Diagnostic {
+    let code = match error {
+        IdentityError::EmptyDomain => "identity_domain_empty",
+        IdentityError::UnversionedDomain { .. } => "identity_domain_unversioned",
+        IdentityError::SecuritySensitiveDomain { .. } => "identity_domain_security_sensitive",
+        IdentityError::LengthOverflow => "identity_length_overflow",
+        IdentityError::DuplicateMapKey { .. } => "identity_duplicate_map_key",
+    };
+    Diagnostic::new(
+        code,
+        "identity_domain",
+        "content identity framing rejected the input",
+    )
 }
 
 fn push_u64(output: &mut Vec<u8>, value: u64) {

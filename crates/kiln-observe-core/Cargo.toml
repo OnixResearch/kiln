@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-blake3 = { version = "1.8.2", default-features = false }
+content-identity-core = { path = "../../vendor/molten-cores/deps/content-identity-core" }
 kiln-ci-core.workspace = true
 kiln-review-core.workspace = true
 kiln-types.workspace = true

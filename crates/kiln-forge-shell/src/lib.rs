@@ -4,6 +4,15 @@
 //! Consolidates the security-critical secret handling previously duplicated
 //! between `kiln-adapter-github` and `kiln-adapter-gitea`.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation
+    )
+)]
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -253,7 +262,7 @@ pub fn resolve_secret(
             code: format!("{prefix}_secret_timeout"),
             message: "SecretSpec resolution exceeded its deadline".into(),
         })),
-        _ => Err(domain_err(
+        Disposition::ExitFailed | Disposition::Cancelled | Disposition::OutputLimitExceeded(_) => Err(domain_err(
             &format!("{prefix}_secret_unresolved"),
             "secret",
             "SecretSpec resolution failed or exceeded its output bound",
@@ -302,8 +311,8 @@ pub mod webhook {
     #[must_use]
     pub const fn hex_digit(byte: u8) -> Option<u8> {
         match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
+            b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
             _ => None,
         }
     }
@@ -373,7 +382,7 @@ pub mod webhook {
             let (Some(high), Some(low)) = (hex_digit(*high), hex_digit(*low)) else {
                 return false;
             };
-            *output = high * 16 + low;
+            *output = high.saturating_mul(16).saturating_add(low);
         }
         let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret) else {
             return false;

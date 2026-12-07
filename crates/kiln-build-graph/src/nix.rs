@@ -143,8 +143,8 @@ impl<'a> Lock<'a> {
                 .ok_or_else(|| format!("lock {} references missing input {input:?}", self.path))?;
             node = match target {
                 Value::String(name) => name.as_str(),
-                Value::Array(follows) => self.resolve_input_path(follows, depth + 1)?,
-                _ => {
+                Value::Array(follows) => self.resolve_input_path(follows, depth.saturating_add(1))?,
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => {
                     return Err(format!(
                         "lock {} has a malformed input {input:?}",
                         self.path
@@ -185,7 +185,7 @@ impl<'a> Lock<'a> {
             Some(Value::Array(parent)) if parent.is_empty() => {
                 return Ok(Some(self.dir.to_string()));
             }
-            Some(Value::Array(parent)) => self.resolve_input_path(parent, depth + 1)?,
+            Some(Value::Array(parent)) => self.resolve_input_path(parent, depth.saturating_add(1))?,
             Some(_) => {
                 return Err(format!(
                     "lock {} node {name:?} has a malformed parent",
@@ -193,7 +193,7 @@ impl<'a> Lock<'a> {
                 ));
             }
         };
-        self.node_dir(parent, depth + 1)
+        self.node_dir(parent, depth.saturating_add(1))
     }
 
     /// `(declaring_dir, resolved_dir)` for a local path input inside the repository.

@@ -1010,3 +1010,41 @@ fn profile_identity_is_stable_and_binds_non_claims() {
     changed.non_claims.push(String::from("changed"));
     assert_ne!(first.identity().ok(), changed.identity().ok());
 }
+
+/// Golden digests pinned from the hand-rolled `blake3::hash` implementation
+/// before `content-identity-core` framing was adopted. Any drift here is an
+/// identity break for every persisted observation view.
+const GOLDEN_PROFILE_IDENTITY: &str =
+    "8026d72d938588f1753dc9199e43a4a3a5bbc70b1d7b99335c8eb37c228514ad";
+const GOLDEN_REDACTED_PROFILE_IDENTITY: &str =
+    "7cb372ae8b1ec2474a35591eebee963d275fd8bcd2b6844259c6582e77c2e9e4";
+const GOLDEN_STATE_SUMMARY_VIEW_IDENTITY: &str =
+    "56de56faebd2b03c680c33a3da0f54e3afbebf7512d13ffc2a55c14d5c582ad7";
+
+// r[verify kiln.observe.projection]
+#[test]
+fn identities_match_pre_adoption_golden_digests() {
+    let profile = fixture_profile();
+    let summary = project(
+        &profile,
+        &fixture_state(),
+        &request(ViewRequest::StateSummary),
+        &ObservationWindow::empty(),
+    );
+    let actual = (
+        profile.identity().ok().map(|id| String::from(id.as_str())),
+        redacted_profile()
+            .identity()
+            .ok()
+            .map(|id| String::from(id.as_str())),
+        String::from(summary.identity.as_str()),
+    );
+    assert_eq!(
+        actual,
+        (
+            Some(String::from(GOLDEN_PROFILE_IDENTITY)),
+            Some(String::from(GOLDEN_REDACTED_PROFILE_IDENTITY)),
+            String::from(GOLDEN_STATE_SUMMARY_VIEW_IDENTITY),
+        )
+    );
+}

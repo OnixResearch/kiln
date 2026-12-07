@@ -4372,7 +4372,7 @@ dependencies = [
 name = "kiln-observe-core"
 version = "0.1.0"
 dependencies = [
- "blake3",
+ "content-identity-core",
  "kiln-ci-core",
  "kiln-review-core",
  "kiln-types",
