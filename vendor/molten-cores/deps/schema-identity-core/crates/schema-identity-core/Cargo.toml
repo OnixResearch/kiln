@@ -1,0 +1,28 @@
+[package]
+name = "schema-identity-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT"
+publish = false
+repository = "https://seed.radicle.garden/z6gGpUJtzdVBCCtZTzh4cV1skv4H.git"
+description = "Product-neutral schema lineage, exact identity, and compatibility decisions"
+
+[dependencies]
+content-identity-core = { path = "../../../content-identity-core", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+module_name_repetitions = "allow"

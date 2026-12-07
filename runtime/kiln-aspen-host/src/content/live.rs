@@ -2,8 +2,8 @@ use kiln_core::types::ExternalRef;
 use kiln_provider_api::PortFailure;
 use molten::chunk_store::read_manifest_with_root;
 use molten::content_store_adapter::{
-    ContentOperation, LiveIrohIdentity, assemble_verified_content, execute_live_iroh_stream_get,
-    manifest_descriptor, publish_live_iroh_chunks,
+    ContentOperation, Identity, StreamGetInput, assemble_verified, fetch_stream,
+    manifest_descriptor, publish_chunks,
 };
 
 use super::MoltenContentPort;
@@ -14,7 +14,7 @@ impl MoltenContentPort {
     pub async fn publish_live(
         &mut self,
         reference: &ExternalRef,
-        identity: LiveIrohIdentity<'_>,
+        identity: Identity<'_>,
     ) -> Result<(), PortFailure> {
         Self::verify_reference_shape(reference)?;
         let digest = reference.native_id.as_str();
@@ -27,7 +27,7 @@ impl MoltenContentPort {
         let stored = read_manifest_with_root(&self.root, manifest_ref)
             .map_err(molten_failure("aspen_content_manifest"))?;
         let manifest = manifest_descriptor(&stored);
-        let publication = publish_live_iroh_chunks(
+        let publication = publish_chunks(
             &self.live_profile,
             &self.root,
             &manifest.manifest_ref,
@@ -70,17 +70,17 @@ impl MoltenContentPort {
         let digest = reference.native_id.as_str();
         let command =
             self.command_for(&self.live_profile, ContentOperation::Get, manifest, digest)?;
-        let execution = execute_live_iroh_stream_get(
-            &self.live_profile,
+        let execution = fetch_stream(StreamGetInput {
+            profile: &self.live_profile,
             publication,
-            &command,
-            1,
-            None,
-            std::time::Duration::from_secs(10),
-        )
+            command: &command,
+            generation: 1,
+            retained: None,
+            timeout: std::time::Duration::from_secs(10),
+        })
         .await
         .map_err(molten_failure("aspen_content_live_get"))?;
-        let bytes = assemble_verified_content(
+        let bytes = assemble_verified(
             manifest,
             &execution.state.artifact,
             &execution.verified_chunks,

@@ -5,8 +5,8 @@ use molten::chunk_store::{
     open_capability_chunk_root, put_bytes_with_root, read_manifest_with_root,
 };
 use molten::content_store_adapter::{
-    ContentAdapterClass, ContentCommandInput, ContentOperation, LiveIrohIdentity,
-    assemble_verified_content, content_command, manifest_descriptor, publish_live_iroh_chunks,
+    ContentAdapterClass, ContentCommandInput, ContentOperation, Identity, StreamGetInput,
+    assemble_verified, content_command, fetch_stream, manifest_descriptor, publish_chunks,
 };
 
 use super::support::build_profile_for;
@@ -100,15 +100,15 @@ fn test_ref(domain: &str) -> String {
 
 struct LiveIdentity {
     _directory: tempfile::TempDir,
-    namespace: molten::node_state::NodeStateNamespace,
+    namespace: molten::node_state::Scope,
     endpoint_id: String,
     handle_ref: String,
     backend_ref: String,
 }
 
 impl LiveIdentity {
-    fn view(&self) -> LiveIrohIdentity<'_> {
-        LiveIrohIdentity {
+    fn view(&self) -> Identity<'_> {
+        Identity {
             namespace: &self.namespace,
             endpoint_id: &self.endpoint_id,
             handle_ref: &self.handle_ref,
@@ -121,13 +121,13 @@ fn live_identity() -> LiveIdentity {
     let Ok(directory) = tempfile::tempdir() else {
         unreachable!("identity fixture directory");
     };
-    let Ok(namespace) = molten::node_state::NodeStateNamespace::open(
-        molten::node_state::NodeStateNamespaceKind::Identity,
+    let Ok(namespace) = molten::node_state::Scope::open(
+        molten::node_state::NamespaceKind::Identity,
         directory.path(),
     ) else {
         unreachable!("identity namespace");
     };
-    let Ok(crypto_profile) = molten::fabric_crypto_identity::canonical_crypto_profile(
+    let Ok(crypto_profile) = molten::fabric_crypto_identity::profile(
         &molten::fabric_crypto_identity::production_ed25519_profile(
             molten::preserves_rail::content_ref_from_bytes(
                 b"molten.node.transport.crypto-profile.v1",
@@ -138,7 +138,7 @@ fn live_identity() -> LiveIdentity {
         unreachable!("crypto profile");
     };
     let backend_ref = test_ref("kiln-live-identity-backend");
-    let Ok(adapter) = molten::fabric_crypto_identity::IrohEd25519FileAdapter::new(
+    let Ok(adapter) = molten::fabric_crypto_identity::IrohEd25519::new(
         &namespace,
         crypto_profile,
         backend_ref.clone(),
@@ -183,9 +183,7 @@ async fn live_iroh_blobs_transfer_preserves_exact_identity() {
     };
 
     let publication =
-        match publish_live_iroh_chunks(&profile, &root, &manifest.manifest_ref, identity.view())
-            .await
-        {
+        match publish_chunks(&profile, &root, &manifest.manifest_ref, identity.view()).await {
             Ok(publication) => publication,
             Err(error) => unreachable!("live Iroh publication: {error:?}"),
         };
@@ -207,19 +205,19 @@ async fn live_iroh_blobs_transfer_preserves_exact_identity() {
     ) else {
         unreachable!("live Iroh get command");
     };
-    let Ok(execution) = molten::content_store_adapter::execute_live_iroh_stream_get(
-        &profile,
-        &publication,
-        &command,
-        1,
-        None,
-        std::time::Duration::from_secs(10),
-    )
+    let Ok(execution) = fetch_stream(StreamGetInput {
+        profile: &profile,
+        publication: &publication,
+        command: &command,
+        generation: 1,
+        retained: None,
+        timeout: std::time::Duration::from_secs(10),
+    })
     .await
     else {
         unreachable!("live Iroh stream");
     };
-    let Ok(assembled) = assemble_verified_content(
+    let Ok(assembled) = assemble_verified(
         publication.manifest(),
         &execution.state.artifact,
         &execution.verified_chunks,

@@ -12,10 +12,10 @@ const NATIVE_JOURNAL_RECORD_MAXIMUM_BYTES: u64 = 1_048_576;
 pub(super) fn profile(
     host_profile: &AdmittedAspenRuntimeProfile,
     cohort_identity: &str,
-) -> Result<CanonicalDurableProfile> {
+) -> Result<DurableProfile> {
     let (maximum_log_records, maximum_namespace_bytes) = bounds(host_profile)?;
     let declaration_ref = role_ref(cohort_identity, "native-journal-profile");
-    canonical_durable_profile(&DurableStateProfile {
+    durable_profile(&DurableStateProfile {
         schema: DURABLE_STATE_PROFILE_SCHEMA.to_string(),
         profile_id: "kiln-aspen-native-journal-v1".to_string(),
         profile_ref: declaration_ref,

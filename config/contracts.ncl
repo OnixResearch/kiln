@@ -265,7 +265,7 @@ let AspenProfileId =
 in
 let AspenRevision =
   std.contract.from_predicate (fun value =>
-    std.is_string value && value == "22f8ded26ca1907c29948e08b53f35df23080733"
+    std.is_string value && value == "a81dc0322abc71c67e16c78816112a4741cdbf99"
   )
 in
 let BoundedExecRevision =

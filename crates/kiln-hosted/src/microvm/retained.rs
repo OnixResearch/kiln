@@ -19,7 +19,8 @@ use serde_json::{Value, json};
 use super::{API_RESPONSE_BYTES, API_TIMEOUT, Runner, observe_confinement};
 use crate::execution::{Backend, Config, cleanup_unit, manager_request, unit_command};
 
-pub const SELECTED_MOLTEN_REVISION: &str = "22f8ded26ca1907c29948e08b53f35df23080733";
+// r[impl kiln.aspen_molten.host_cohort_port]
+pub const SELECTED_MOLTEN_REVISION: &str = "a81dc0322abc71c67e16c78816112a4741cdbf99";
 const CPU_FACT_BYTES: u64 = 1_048_576;
 const MAX_DIAGNOSTIC_CHARS: usize = 512;
 

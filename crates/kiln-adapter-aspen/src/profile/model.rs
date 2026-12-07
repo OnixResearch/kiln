@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 pub const ASPEN_RUNTIME_PROFILE_SCHEMA: &str = "kiln.aspen-runtime.profile.v2";
 pub const ASPEN_RUNTIME_PROFILE_ID: &str = "aspen-runtime-v2";
 pub const ASPEN_SOURCE: &str = "ssh://git@github.com/brittonr/aspen.git";
-pub const ASPEN_REVISION: &str = "22f8ded26ca1907c29948e08b53f35df23080733";
+// r[impl kiln.aspen_molten.host_cohort_port]
+pub const ASPEN_REVISION: &str = "a81dc0322abc71c67e16c78816112a4741cdbf99";
 pub const BOUNDED_EXEC_SOURCE: &str = "https://git.onix.computer/z2CpqLFpdP36fZXYUK5ZNWxMibpCo.git";
 pub const BOUNDED_EXEC_REVISION: &str = "29dac88ecded94457572db3fdfaaaab95fa91525";
 pub const ASPEN_NATIVE_HOST_PROFILE_SCHEMA: &str = "molten.system-extension.native-host-profile.v2";

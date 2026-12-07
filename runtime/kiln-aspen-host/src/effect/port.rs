@@ -4,7 +4,7 @@ use kiln_adapter_aspen::protocol::{
     HOSTED_PROVIDER_COMPLETION_SCHEMA, HostedProviderCompletion, encode_hosted_provider_completion,
 };
 use kiln_provider_api::PortFailure;
-use molten::fabric::{CanonicalFabricPortBinding, FabricPortError, FabricPortResult};
+use molten::fabric::{CanonicalPortBinding, FabricPortError, FabricPortResult};
 use molten::system_extension::{
     FabricEffectPort, NativeCallbackValue, PortEffectOutput, TypedEffectRequest,
 };
@@ -17,7 +17,7 @@ impl FabricEffectPort for LatticeEffectPort {
     // r[impl kiln.aspen_host.lattice]
     fn route(
         &mut self,
-        binding: &CanonicalFabricPortBinding,
+        binding: &CanonicalPortBinding,
         effect: &TypedEffectRequest,
     ) -> FabricPortResult<PortEffectOutput> {
         let transport = self

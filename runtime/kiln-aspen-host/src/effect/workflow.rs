@@ -3,8 +3,8 @@ use kiln_adapter_radicle::plan_trigger;
 use kiln_core::types::{EffectId, ExternalRef};
 use kiln_core::workflow::WorkflowObservation;
 use kiln_provider_api::{TriggerRequest, WorkflowPort};
-use molten::fabric::{CanonicalFabricPortBinding, FabricPortError, FabricPortResult};
-use molten::system_extension::{CanonicalEffectCompletion, TypedEffectRequest};
+use molten::fabric::{CanonicalPortBinding, FabricPortError, FabricPortResult};
+use molten::system_extension::{EffectCompletion, TypedEffectRequest};
 
 use super::LatticeEffectPort;
 use super::completion::recovered_effect_completion;
@@ -15,7 +15,7 @@ use crate::error::{HostBridgeError, Result};
 impl LatticeEffectPort {
     pub(super) fn route_workflow(
         &mut self,
-        binding: &CanonicalFabricPortBinding,
+        binding: &CanonicalPortBinding,
         effect: &TypedEffectRequest,
         plan: &CallbackEffectPlan,
     ) -> FabricPortResult<WorkflowObservation> {
@@ -123,7 +123,7 @@ impl LatticeEffectPort {
     pub fn reconcile_completion(
         &mut self,
         record: &DurableOperationRecord,
-    ) -> Result<Option<CanonicalEffectCompletion>> {
+    ) -> Result<Option<EffectCompletion>> {
         if record.state == DurableOperationState::Terminal {
             return Ok(None);
         }

@@ -4,7 +4,7 @@ use kiln_adapter_aspen::protocol::{
 };
 use kiln_core::workflow::WorkflowObservation;
 use molten::system_extension::{
-    CanonicalEffectCompletion, NativeCallbackValue, SYSTEM_EXTENSION_EFFECT_COMPLETION_SCHEMA,
+    EffectCompletion, NativeCallbackValue, SYSTEM_EXTENSION_EFFECT_COMPLETION_SCHEMA,
 };
 
 use crate::durability::DurableEffectIntent;
@@ -24,7 +24,7 @@ pub(super) fn recovered_effect_completion(
     profile: &AdmittedAspenRuntimeProfile,
     intent: &DurableEffectIntent,
     observation: WorkflowObservation,
-) -> Result<CanonicalEffectCompletion> {
+) -> Result<EffectCompletion> {
     if !observation.terminal || observation.effect_id != intent.plan.effect_id {
         return Err(HostBridgeError::State(
             "recovered provider observation is not the exact terminal effect".to_string(),
@@ -51,7 +51,7 @@ pub(super) fn recovered_effect_completion(
     let value = completion_value(intent, &output_ref, &materialized_output);
     let completion_ref = molten::preserves_rail::canonical_hash(&value)
         .map_err(|error| HostBridgeError::State(error.to_string()))?;
-    Ok(CanonicalEffectCompletion {
+    Ok(EffectCompletion {
         completion_ref,
         callback_receipt_ref: intent.callback_receipt_ref.clone(),
         binding_ref: intent.binding_ref.clone(),

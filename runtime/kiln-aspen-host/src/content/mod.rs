@@ -15,7 +15,7 @@ use kiln_provider_api::PortFailure;
 use molten::chunk_store::{CapabilityChunkRoot, open_capability_chunk_root};
 use molten::content_store_adapter::{
     ContentAdapterClass, ContentAdapterProfile, ContentCommandInput, ContentOperation,
-    LiveIrohPublication, content_command,
+    Publication, content_command,
 };
 
 #[cfg(test)]
@@ -56,7 +56,7 @@ pub struct MoltenContentPort {
     index_failure: Option<fault::IndexFailure>,
     profile: ContentAdapterProfile,
     live_profile: ContentAdapterProfile,
-    live: Option<LiveIrohPublication>,
+    live: Option<Publication>,
 }
 
 impl std::fmt::Debug for MoltenContentPort {

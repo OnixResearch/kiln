@@ -1,0 +1,29 @@
+[package]
+name = "schema-migration-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT"
+publish = false
+repository = "https://seed.radicle.garden/z1C4YVMgDGyVdQa72uPNj3UDS5cY.git"
+description = "Product-neutral bounded schema migration planning core"
+
+[dependencies]
+content-identity-core = { path = "../../../content-identity-core", default-features = false }
+schema-identity-core = { path = "../../../schema-identity-core/crates/schema-identity-core", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+module_name_repetitions = "allow"

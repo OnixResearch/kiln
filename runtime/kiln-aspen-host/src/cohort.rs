@@ -17,8 +17,8 @@ mod profile;
 use execution::{TemplateInput, executable_evidence, execution_template};
 use profile::{admitted_manifest, execution_profile_descriptor, native_profile};
 
-pub type HostExecutionPort = LiveExecutionAdapter<HashingOutputPublisher>;
-pub type HostService = NativeSystemExtensionService<HostExecutionPort, HostJournal>;
+pub type HostExecutionPort = Adapter<HashingOutputPublisher>;
+pub type HostService = Supervisor<HostExecutionPort, HostJournal>;
 
 pub const EXTENSION_RUNTIME_PROFILE_ARGUMENT: &str = "--runtime-profile";
 pub const EXTENSION_RUNTIME_PROFILE_IDENTITY_ARGUMENT: &str = "--runtime-profile-identity";
@@ -33,13 +33,13 @@ pub struct HostPaths {
 #[derive(Clone)]
 pub struct HostCohort {
     pub profile: AdmittedAspenRuntimeProfile,
-    pub admitted: CanonicalAdmittedSystemExtensionManifest,
+    pub admitted: AdmittedManifest,
     pub executable: AdmittedNativeExecutable,
-    pub execution_profile: CanonicalExecutionProfile,
+    pub execution_profile: Profile,
     pub native_profile: AdmittedNativeHostProfile,
-    pub template: NativeExecutionTemplate,
+    pub template: ExecutionTemplate,
     pub journal: SharedHostJournal,
-    pub values: SharedNativeCallbackValuePort,
+    pub values: SharedCallbackValuePort,
     pub ledger: Arc<Mutex<OperationLedger>>,
     pub state_mode: HostStateMode,
     instance_id: String,
@@ -71,10 +71,9 @@ impl HostCohort {
         let executable_bytes_ref =
             molten::preserves_rail::content_ref_from_bytes(&executable_bytes);
         let execution_profile =
-            canonical_admit_execution_profile(&execution_profile_descriptor(&profile, &refs)?)
-                .map_err(|error| {
-                    HostBridgeError::Admission(format!("execution profile: {error:?}"))
-                })?;
+            admit_profile(&execution_profile_descriptor(&profile, &refs)?).map_err(|error| {
+                HostBridgeError::Admission(format!("execution profile: {error:?}"))
+            })?;
         let admitted = admitted_manifest(&profile, &refs)?;
         let host_profile = native_profile(&profile, &execution_profile, &refs)?;
         let native_profile = admit_native_host_profile(&host_profile).map_err(|issues| {
@@ -126,16 +125,16 @@ impl HostCohort {
     }
 
     pub fn open_service(&self) -> Result<HostService> {
-        let port =
-            LiveExecutionAdapter::new(self.execution_profile.clone(), HashingOutputPublisher)
-                .map_err(|error| {
-                    HostBridgeError::Admission(format!("live execution adapter: {error:?}"))
-                })?;
+        let port = Adapter::new(self.execution_profile.clone(), HashingOutputPublisher).map_err(
+            |error| HostBridgeError::Admission(format!("live execution adapter: {error:?}")),
+        )?;
         match self.state_mode {
-            HostStateMode::Fresh => NativeSystemExtensionService::install(
-                self.native_profile.clone(),
-                self.executable.clone(),
-                self.admitted.clone(),
+            HostStateMode::Fresh => Supervisor::install(
+                AdmissionSet {
+                    profile: self.native_profile.clone(),
+                    executable: self.executable.clone(),
+                    admitted: self.admitted.clone(),
+                },
                 port,
                 self.journal.clone(),
                 self.values.clone(),
@@ -163,7 +162,7 @@ impl HostCohort {
                         )
                     })?;
                 let instance = Arc::new(Mutex::new(instance));
-                let executor = NativeProcessSystemExtensionExecutor::new(
+                let executor = Process::new(
                     port,
                     self.journal.clone(),
                     self.values.clone(),
@@ -173,10 +172,12 @@ impl HostCohort {
                 .map_err(|error| {
                     HostBridgeError::State(format!("recover native executor: {error:?}"))
                 })?;
-                NativeSystemExtensionService::from_recovered(
-                    self.native_profile.clone(),
-                    self.executable.clone(),
-                    self.admitted.clone(),
+                Supervisor::from_recovered(
+                    AdmissionSet {
+                        profile: self.native_profile.clone(),
+                        executable: self.executable.clone(),
+                        admitted: self.admitted.clone(),
+                    },
                     executor,
                     self.journal.clone(),
                     instance,
@@ -245,12 +246,12 @@ impl ExecutionOutputPublisher for HashingOutputPublisher {
     fn publish(
         &mut self,
         operation_ref: &str,
-        stream: &RetainedExecutionStream,
-    ) -> std::result::Result<PublishedExecutionStream, ExecutionOutputPublicationError> {
+        stream: &RetainedStream,
+    ) -> std::result::Result<PublishedStream, OutputPublicationError> {
         let content_ref = molten::preserves_rail::content_ref_from_bytes(&stream.retained_bytes);
         let publication_receipt_ref =
             role_ref(operation_ref, &format!("{}\0{content_ref}", stream.role));
-        Ok(PublishedExecutionStream {
+        Ok(PublishedStream {
             content_ref,
             publication_receipt_ref,
         })

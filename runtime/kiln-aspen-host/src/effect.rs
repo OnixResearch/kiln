@@ -8,7 +8,7 @@ use kiln_adapter_aspen::transport::{AspenServiceIngress, canonical_trigger_ident
 use kiln_adapter_lattice::{LatticeAdapter, UnixWorkflowExchange};
 use kiln_adapter_radicle::RadicleShellConfig;
 use molten::fabric::{FabricPortError, FabricPortResult};
-use molten::system_extension::{SharedNativeCallbackValuePort, TypedEffectRequest};
+use molten::system_extension::{SharedCallbackValuePort, TypedEffectRequest};
 
 use crate::durability::OperationLedger;
 use crate::error::{HostBridgeError, Result};
@@ -34,7 +34,7 @@ pub struct LatticeEffectPortOptions {
     pub profile: AdmittedAspenRuntimeProfile,
     pub radicle: RadicleShellConfig,
     pub lattice: LatticeAdapter<UnixWorkflowExchange>,
-    pub values: SharedNativeCallbackValuePort,
+    pub values: SharedCallbackValuePort,
     pub ledger: Arc<Mutex<OperationLedger>>,
     pub observation_poll_interval: Duration,
     pub observation_pacer: Arc<dyn ObservationPacer>,
@@ -56,7 +56,7 @@ pub struct LatticeEffectPort {
     profile: AdmittedAspenRuntimeProfile,
     radicle: RadicleShellConfig,
     lattice: LatticeAdapter<UnixWorkflowExchange>,
-    values: SharedNativeCallbackValuePort,
+    values: SharedCallbackValuePort,
     ledger: Arc<Mutex<OperationLedger>>,
     maximum_polls: usize,
     observation_poll_interval: Duration,

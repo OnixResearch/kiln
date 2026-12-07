@@ -10,8 +10,8 @@ use kiln_adapter_aspen::protocol::decode_callback_outcome;
 use kiln_adapter_aspen::service::build_service_ack;
 use kiln_adapter_aspen::transport::AspenServiceDecision;
 use molten::system_extension::{
-    NativeCallbackValue, NativeValuePortFailure, NativeValuePortFailureKind,
-    NativeValuePublicationReceipt, admit_native_callback_value,
+    NativeCallbackValue, ValuePortFailure, ValuePortFailureKind, ValuePublicationReceipt,
+    admit_callback_value,
 };
 
 use super::OperationLedger;
@@ -79,7 +79,7 @@ impl DurableCallbackValuePort {
         root: PathBuf,
         limits: DurableValueStoreLimits,
         ledger: Arc<Mutex<OperationLedger>>,
-    ) -> Result<Self, NativeValuePortFailure> {
+    ) -> Result<Self, ValuePortFailure> {
         if limits.maximum_values == 0
             || limits.maximum_value_bytes == 0
             || limits.maximum_total_bytes == 0
@@ -87,7 +87,7 @@ impl DurableCallbackValuePort {
             || limits.maximum_effects == 0
         {
             return Err(failure(
-                NativeValuePortFailureKind::RejectedBeforeAcceptance,
+                ValuePortFailureKind::RejectedBeforeAcceptance,
                 "durable callback value store requires positive bounds",
             ));
         }
@@ -107,8 +107,8 @@ impl DurableCallbackValuePort {
     fn publish_value(
         &mut self,
         value: &NativeCallbackValue,
-    ) -> Result<NativeValuePublicationReceipt, NativeValuePortFailure> {
-        admit_native_callback_value(value, self.limits.maximum_value_bytes)?;
+    ) -> Result<ValuePublicationReceipt, ValuePortFailure> {
+        admit_callback_value(value, self.limits.maximum_value_bytes)?;
         let leaf = leaf_from_value_ref(&value.value_ref)?;
         let existing_path = self.root.join(&leaf);
         if std::fs::symlink_metadata(&existing_path).is_ok() {
@@ -116,7 +116,7 @@ impl DurableCallbackValuePort {
                 self.read_value(&leaf, &value.value_ref, self.limits.maximum_value_bytes)?;
             if existing != *value {
                 return Err(failure(
-                    NativeValuePortFailureKind::IdentityMismatch,
+                    ValuePortFailureKind::IdentityMismatch,
                     "callback value reference already names different bytes",
                 ));
             }
@@ -126,13 +126,13 @@ impl DurableCallbackValuePort {
         self.admit_capacity(value)?;
         let directory = File::open(&self.root).map_err(|error| {
             failure(
-                NativeValuePortFailureKind::RejectedBeforeAcceptance,
+                ValuePortFailureKind::RejectedBeforeAcceptance,
                 format!("open callback value directory: {error}"),
             )
         })?;
         let mut publication = LinuxDirectory::from_open_directory(directory).map_err(|error| {
             failure(
-                NativeValuePortFailureKind::RejectedBeforeAcceptance,
+                ValuePortFailureKind::RejectedBeforeAcceptance,
                 format!("admit callback value directory: {error}"),
             )
         })?;
@@ -150,7 +150,7 @@ impl DurableCallbackValuePort {
         let classification = publish_one_file(&mut publication, &mut names, &request, &value.bytes)
             .map_err(|error| {
                 failure(
-                    NativeValuePortFailureKind::UnknownAfterAcceptance,
+                    ValuePortFailureKind::UnknownAfterAcceptance,
                     format!("publish callback value: {error:?}"),
                 )
             })?;
@@ -162,43 +162,43 @@ impl DurableCallbackValuePort {
     fn admit_capacity(
         &mut self,
         value: &NativeCallbackValue,
-    ) -> Result<(), NativeValuePortFailure> {
+    ) -> Result<(), ValuePortFailure> {
         let existing = self.scan_values()?;
         let current_bytes = existing.iter().try_fold(0_u64, |total, item| {
             let byte_count = u64::try_from(item.bytes.len()).map_err(|_| {
                 failure(
-                    NativeValuePortFailureKind::BoundExceeded,
+                    ValuePortFailureKind::BoundExceeded,
                     "callback value byte count does not fit u64",
                 )
             })?;
             total.checked_add(byte_count).ok_or_else(|| {
                 failure(
-                    NativeValuePortFailureKind::BoundExceeded,
+                    ValuePortFailureKind::BoundExceeded,
                     "callback value store byte count overflow",
                 )
             })
         })?;
         let next_count = existing.len().checked_add(1).ok_or_else(|| {
             failure(
-                NativeValuePortFailureKind::BoundExceeded,
+                ValuePortFailureKind::BoundExceeded,
                 "callback value count overflow",
             )
         })?;
         let value_bytes = u64::try_from(value.bytes.len()).map_err(|_| {
             failure(
-                NativeValuePortFailureKind::BoundExceeded,
+                ValuePortFailureKind::BoundExceeded,
                 "callback value byte count does not fit u64",
             )
         })?;
         let next_bytes = current_bytes.checked_add(value_bytes).ok_or_else(|| {
             failure(
-                NativeValuePortFailureKind::BoundExceeded,
+                ValuePortFailureKind::BoundExceeded,
                 "callback value total byte count overflow",
             )
         })?;
         if next_count > self.limits.maximum_values || next_bytes > self.limits.maximum_total_bytes {
             return Err(failure(
-                NativeValuePortFailureKind::BoundExceeded,
+                ValuePortFailureKind::BoundExceeded,
                 "callback value store reached its admitted capacity",
             ));
         }
@@ -210,7 +210,7 @@ impl DurableCallbackValuePort {
         disposition: PublicationDisposition,
         request: &PublicationRequest,
         value: &NativeCallbackValue,
-    ) -> Result<(), NativeValuePortFailure> {
+    ) -> Result<(), ValuePortFailure> {
         match disposition {
             PublicationDisposition::CommittedAndParentSynchronized => Ok(()),
             PublicationDisposition::DestinationExists { .. } => {
@@ -223,18 +223,18 @@ impl DurableCallbackValuePort {
                     Ok(())
                 } else {
                     Err(failure(
-                        NativeValuePortFailureKind::IdentityMismatch,
+                        ValuePortFailureKind::IdentityMismatch,
                         "callback value destination contains conflicting bytes",
                     ))
                 }
             }
             PublicationDisposition::NotCommitted { .. } => Err(failure(
-                NativeValuePortFailureKind::RejectedBeforeAcceptance,
+                ValuePortFailureKind::RejectedBeforeAcceptance,
                 "callback value publication did not commit",
             )),
             PublicationDisposition::CommittedVisibilityOnly
             | PublicationDisposition::CommittedDurabilityUnknown => Err(failure(
-                NativeValuePortFailureKind::UnknownAfterAcceptance,
+                ValuePortFailureKind::UnknownAfterAcceptance,
                 "callback value durability is unknown after visibility",
             )),
         }
@@ -243,7 +243,7 @@ impl DurableCallbackValuePort {
     fn observe_callback_ack(
         &mut self,
         value: &NativeCallbackValue,
-    ) -> Result<(), NativeValuePortFailure> {
+    ) -> Result<(), ValuePortFailure> {
         let Ok(outcome) = decode_callback_outcome(
             &value.bytes,
             maximum_as_usize(self.limits.maximum_value_bytes)?,
@@ -256,13 +256,13 @@ impl DurableCallbackValuePort {
         }
         let mut ledger = self.ledger.lock().map_err(|_| {
             failure(
-                NativeValuePortFailureKind::UnknownAfterAcceptance,
+                ValuePortFailureKind::UnknownAfterAcceptance,
                 "operation ledger lock is unavailable",
             )
         })?;
         let Some(record) = ledger.operation(&outcome.operation_id).map_err(|error| {
             failure(
-                NativeValuePortFailureKind::UnknownAfterAcceptance,
+                ValuePortFailureKind::UnknownAfterAcceptance,
                 error.to_string(),
             )
         })?
@@ -272,7 +272,7 @@ impl DurableCallbackValuePort {
         let acknowledgement =
             build_service_ack(&record.ingress, &outcome, &value.bytes).map_err(|error| {
                 failure(
-                    NativeValuePortFailureKind::IdentityMismatch,
+                    ValuePortFailureKind::IdentityMismatch,
                     format!("build durable service acknowledgement: {error}"),
                 )
             })?;
@@ -284,7 +284,7 @@ impl DurableCallbackValuePort {
             .map(|_| ())
             .map_err(|error| {
                 failure(
-                    NativeValuePortFailureKind::UnknownAfterAcceptance,
+                    ValuePortFailureKind::UnknownAfterAcceptance,
                     error.to_string(),
                 )
             })

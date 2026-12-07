@@ -161,6 +161,7 @@ exclude = [
   "vendor/durable-authority-state",
   "vendor/differential-execution-harness",
   "vendor/host-control",
+  "vendor/molten-cores",
   "verification/chaoscontrol",
 ]
 resolver = "3"
@@ -241,6 +242,14 @@ replay-ledger-core = { path = "vendor/durable-authority-state/crates/replay-ledg
 revocation-view-core = { path = "vendor/durable-authority-state/crates/revocation-view-core" }
 differential-execution-core = { path = "vendor/differential-execution-harness/crates/differential-execution-core" }
 host-control-core = { path = "vendor/host-control/crates/host-control-core" }
+molten-preserves-core = { path = "vendor/molten-cores/crates/molten-preserves-core", default-features = false }
+molten-core = { path = "vendor/molten-cores/crates/molten-core", default-features = false }
+molten-runtime-admission-core = { path = "vendor/molten-cores/crates/molten-runtime-admission-core", default-features = false }
+molten-raft-core = { path = "vendor/molten-cores/crates/molten-raft-core", default-features = false }
+molten-coordination-core = { path = "vendor/molten-cores/crates/molten-coordination-core", default-features = false }
+molten-job-dag-core = { path = "vendor/molten-cores/crates/molten-job-dag-core", default-features = false }
+molten-dataspace-core = { path = "vendor/molten-cores/crates/molten-dataspace-core", default-features = false }
+molten-capability-authority-core = { path = "vendor/molten-cores/crates/molten-capability-authority-core", default-features = false }
 # Package `onix-kiln-core`; the key and the library name stay `kiln-core`/`kiln_core`.
 kiln-types = { path = "crates/kiln-types" }
 kiln-ci-core = { path = "crates/kiln-ci-core" }

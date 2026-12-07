@@ -84,9 +84,10 @@ pub(super) fn infrastructure(code: &str, message: impl Into<String>) -> PortFail
     })
 }
 
+// r[impl kiln.aspen_molten.host_cohort_port]
 pub(super) fn molten_failure(
     code: &'static str,
-) -> impl Fn(molten::error::MoltenError) -> PortFailure {
+) -> impl Fn(molten::error::Failure) -> PortFailure {
     move |error| infrastructure(code, error.to_string())
 }
 

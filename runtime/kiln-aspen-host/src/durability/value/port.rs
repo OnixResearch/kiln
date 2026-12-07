@@ -1,6 +1,6 @@
 use molten::system_extension::{
-    NativeCallbackValue, NativeCallbackValuePort, NativeValuePortFailure,
-    NativeValuePortFailureKind, NativeValuePublicationReceipt, admit_native_callback_value,
+    NativeCallbackValue, NativeCallbackValuePort, ValuePortFailure,
+    ValuePortFailureKind, ValuePublicationReceipt, admit_callback_value,
 };
 
 use super::DurableCallbackValuePort;
@@ -11,7 +11,7 @@ impl NativeCallbackValuePort for DurableCallbackValuePort {
         &mut self,
         value_ref: &str,
         maximum_bytes: u64,
-    ) -> Result<NativeCallbackValue, NativeValuePortFailure> {
+    ) -> Result<NativeCallbackValue, ValuePortFailure> {
         let admitted_maximum = maximum_bytes.min(self.limits.maximum_value_bytes);
         let leaf = leaf_from_value_ref(value_ref)?;
         self.read_value(&leaf, value_ref, admitted_maximum)
@@ -21,11 +21,11 @@ impl NativeCallbackValuePort for DurableCallbackValuePort {
         &mut self,
         value: &NativeCallbackValue,
         maximum_bytes: u64,
-    ) -> Result<NativeValuePublicationReceipt, NativeValuePortFailure> {
-        admit_native_callback_value(value, maximum_bytes)?;
+    ) -> Result<ValuePublicationReceipt, ValuePortFailure> {
+        admit_callback_value(value, maximum_bytes)?;
         if maximum_bytes > self.limits.maximum_value_bytes {
             return Err(failure(
-                NativeValuePortFailureKind::BoundExceeded,
+                ValuePortFailureKind::BoundExceeded,
                 "requested callback publication bound exceeds the durable profile",
             ));
         }

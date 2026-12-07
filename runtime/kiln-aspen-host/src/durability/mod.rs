@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use kiln_adapter_aspen::profile::AdmittedAspenRuntimeProfile;
 use molten::system_extension::{
-    DurableNativeHostJournal, SharedNativeCallbackValuePort, shared_native_callback_value_port,
+    Durable, SharedCallbackValuePort, shared_callback_value_port,
 };
 
 pub use ledger::OperationLedger;
@@ -26,7 +26,7 @@ const LEDGER_RECORD_OVERHEAD_BYTES: usize = 65_536;
 const CALLBACK_LIFECYCLE_VALUE_ALLOWANCE: usize = 64;
 const CALLBACK_STAGE_ATTEMPTS: usize = 8;
 
-pub type HostJournal = DurableNativeHostJournal;
+pub type HostJournal = Durable;
 pub type SharedHostJournal = Arc<Mutex<HostJournal>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,7 +39,7 @@ pub struct HostDurability {
     pub mode: HostStateMode,
     pub ledger: Arc<Mutex<OperationLedger>>,
     pub journal: SharedHostJournal,
-    pub values: SharedNativeCallbackValuePort,
+    pub values: SharedCallbackValuePort,
 }
 
 impl std::fmt::Debug for HostDurability {
@@ -113,7 +113,7 @@ impl HostDurability {
             descriptor,
         )
         .map_err(|error| HostBridgeError::State(format!("open native host journal: {error}")))?;
-        let journal = Arc::new(Mutex::new(DurableNativeHostJournal::new(adapter)));
+        let journal = Arc::new(Mutex::new(Durable::new(adapter)));
         let values = open_values(profile, value_root, ledger.clone())?;
 
         if mode == HostStateMode::Fresh {
@@ -142,7 +142,7 @@ fn open_values(
     profile: &AdmittedAspenRuntimeProfile,
     root: std::path::PathBuf,
     ledger: Arc<Mutex<OperationLedger>>,
-) -> Result<SharedNativeCallbackValuePort> {
+) -> Result<SharedCallbackValuePort> {
     let maximum_values = profile
         .profile
         .bounds
@@ -176,5 +176,5 @@ fn open_values(
     .map_err(|error| {
         HostBridgeError::State(format!("open callback value store: {}", error.message))
     })?;
-    Ok(shared_native_callback_value_port(values))
+    Ok(shared_callback_value_port(values))
 }

@@ -3,8 +3,8 @@ use kiln_core::types::ExternalRef;
 use kiln_provider_api::PortFailure;
 use molten::chunk_store::{put_bytes_with_root, read_manifest_with_root};
 use molten::content_store_adapter::{
-    ContentOperation, assemble_verified_content, execute_local_stream_get,
-    execute_local_stream_put, manifest_descriptor,
+    ContentOperation, StreamPutInput, assemble_verified, execute_stream_get, execute_stream_put,
+    manifest_descriptor,
 };
 
 use super::support::{domain, infrastructure, molten_failure, verification_receipt};
@@ -46,14 +46,14 @@ impl AspenContentPort for MoltenContentPort {
                 .map_err(molten_failure("aspen_content_manifest"))?;
             let manifest = manifest_descriptor(&stored);
             let command = self.command(ContentOperation::Put, &manifest, &digest)?;
-            execute_local_stream_put(
-                &self.profile,
-                &self.root,
-                &command,
-                &manifest,
-                OBJECT_KIND,
+            execute_stream_put(StreamPutInput {
+                profile: &self.profile,
+                root: &self.root,
+                command: &command,
+                expected_manifest: &manifest,
+                object_kind: OBJECT_KIND,
                 bytes,
-            )
+            })
             .map_err(molten_failure("aspen_content_put_verified"))?;
             self.index.insert(digest, put.manifest_ref);
             self.index_pending = true;
@@ -98,9 +98,9 @@ impl AspenContentPort for MoltenContentPort {
             ));
         }
         let command = self.command(ContentOperation::Get, &manifest, digest)?;
-        let execution = execute_local_stream_get(&self.profile, &self.root, &command, 1, None)
+        let execution = execute_stream_get(&self.profile, &self.root, &command, 1, None)
             .map_err(molten_failure("aspen_content_get_verified"))?;
-        let bytes = assemble_verified_content(
+        let bytes = assemble_verified(
             &execution.manifest,
             &execution.state.artifact,
             &execution.verified_chunks,

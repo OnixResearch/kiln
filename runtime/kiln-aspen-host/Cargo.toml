@@ -51,8 +51,8 @@ kiln-adapter-radicle = { git = "https://seed.radicle.garden/z2wsvXm5S2sJGvuV1k5J
 kiln-aspen-extension = { git = "https://seed.radicle.garden/z2wsvXm5S2sJGvuV1k5JHiwi1PbKE.git", rev = "69afc2697f4330005797256135ae81b2722a125c", optional = true }
 kiln-core = { git = "https://seed.radicle.garden/z2wsvXm5S2sJGvuV1k5JHiwi1PbKE.git", rev = "69afc2697f4330005797256135ae81b2722a125c" }
 kiln-provider-api = { git = "https://seed.radicle.garden/z2wsvXm5S2sJGvuV1k5JHiwi1PbKE.git", rev = "69afc2697f4330005797256135ae81b2722a125c" }
-molten = { git = "https://github.com/brittonr/aspen.git", rev = "22f8ded26ca1907c29948e08b53f35df23080733" }
-preserves = "=5.0.0-rc.8"
+molten = { git = "https://github.com/brittonr/aspen.git", rev = "a81dc0322abc71c67e16c78816112a4741cdbf99" }
+preserves = "=5.0.0-rc.10"
 rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { version = "1.0.228", features = ["derive"] }

@@ -1,0 +1,73 @@
+//! Pure transport-port contracts and deterministic session transition laws.
+//!
+//! This module owns no sockets, executors, clocks, randomness, or simulator
+//! runtime. Adapter shells submit explicit commands and observed adapter facts.
+
+mod intake;
+mod interprocess;
+mod lan;
+mod model;
+mod transition;
+mod validation;
+
+pub use intake::*;
+pub use interprocess::*;
+pub use lan::*;
+pub use model::*;
+pub use transition::*;
+pub use validation::*;
+
+pub const TRANSPORT_PROFILE_SCHEMA: &str = "molten.fabric.transport.profile.v1";
+pub const TRANSPORT_PROTOCOL_SCHEMA: &str = "molten.fabric.transport.protocol.v1";
+pub const TRANSPORT_COMMAND_SCHEMA: &str = "molten.fabric.transport.command.v1";
+pub const TRANSPORT_EVENT_SCHEMA: &str = "molten.fabric.transport.event.v1";
+pub const TRANSPORT_STATUS_SCHEMA: &str = "molten.fabric.transport.status.v1";
+
+pub const MAX_TRANSPORT_TEXT_BYTES: usize = 256;
+pub const MAX_TRANSPORT_COLLECTION_ITEMS: usize = 4_096;
+const ADJACENT_PAIR_WIDTH: usize = 2;
+const REQUIRED_NON_CLAIM_COUNT: usize = 9;
+
+pub const REQUIRED_TRANSPORT_NON_CLAIMS: [TransportNonClaim; REQUIRED_NON_CLAIM_COUNT] = [
+    TransportNonClaim::NoDurableDelivery,
+    TransportNonClaim::NoExactlyOnce,
+    TransportNonClaim::NoTransactionalMessaging,
+    TransportNonClaim::NoGlobalOrdering,
+    TransportNonClaim::NoAutomaticRetry,
+    TransportNonClaim::NoMembership,
+    TransportNonClaim::NoConsensus,
+    TransportNonClaim::NoProtocolCompatibility,
+    TransportNonClaim::NoApplicationAuthority,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TransportNonClaim {
+    NoDurableDelivery,
+    NoExactlyOnce,
+    NoTransactionalMessaging,
+    NoGlobalOrdering,
+    NoAutomaticRetry,
+    NoMembership,
+    NoConsensus,
+    NoProtocolCompatibility,
+    NoApplicationAuthority,
+}
+
+impl TransportNonClaim {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoDurableDelivery => "does-not-prove-durable-delivery",
+            Self::NoExactlyOnce => "does-not-prove-exactly-once-delivery",
+            Self::NoTransactionalMessaging => "does-not-prove-transactional-messaging",
+            Self::NoGlobalOrdering => "does-not-prove-global-ordering",
+            Self::NoAutomaticRetry => "does-not-provide-automatic-retry-safety",
+            Self::NoMembership => "does-not-grant-membership",
+            Self::NoConsensus => "does-not-prove-consensus",
+            Self::NoProtocolCompatibility => "does-not-prove-protocol-compatibility",
+            Self::NoApplicationAuthority => "does-not-grant-application-authority",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

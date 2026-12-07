@@ -17,8 +17,8 @@ const LOGICAL_DEADLINE_TICKS: u64 = 10_000;
 const ACCEPTED_EXIT_CODE: i32 = 0;
 
 pub(super) fn executable_evidence(
-    admitted: &CanonicalAdmittedSystemExtensionManifest,
-    execution: &CanonicalExecutionProfile,
+    admitted: &AdmittedManifest,
+    execution: &Profile,
     executable_bytes_ref: &str,
     refs: &RoleRefs,
 ) -> NativeExecutableEvidence {
@@ -46,10 +46,10 @@ pub(super) struct TemplateInput<'a> {
     pub(super) profile: &'a AdmittedAspenRuntimeProfile,
     pub(super) native_profile: &'a AdmittedNativeHostProfile,
     pub(super) executable: &'a AdmittedNativeExecutable,
-    pub(super) execution: &'a CanonicalExecutionProfile,
+    pub(super) execution: &'a Profile,
     pub(super) paths: &'a HostPaths,
     pub(super) instance_id: String,
-    pub(super) admitted: &'a CanonicalAdmittedSystemExtensionManifest,
+    pub(super) admitted: &'a AdmittedManifest,
     pub(super) refs: &'a RoleRefs,
 }
 
@@ -57,7 +57,7 @@ pub(super) struct TemplateInput<'a> {
     tigerstyle::function_length,
     reason = "the execution template binds one closed Aspen authority and resource contract"
 )]
-pub(super) fn execution_template(input: TemplateInput<'_>) -> Result<NativeExecutionTemplate> {
+pub(super) fn execution_template(input: TemplateInput<'_>) -> Result<ExecutionTemplate> {
     let TemplateInput {
         profile,
         native_profile,
@@ -106,7 +106,7 @@ pub(super) fn execution_template(input: TemplateInput<'_>) -> Result<NativeExecu
         HostBridgeError::Admission("execution capture bound overflow".to_string())
     })?;
     let memory_bytes = input_output_bytes.max(capture_bytes);
-    Ok(NativeExecutionTemplate {
+    Ok(ExecutionTemplate {
         host_profile: native_profile.clone(),
         executable: executable.clone(),
         admitted: admitted.clone(),
@@ -176,7 +176,7 @@ pub(super) fn execution_template(input: TemplateInput<'_>) -> Result<NativeExecu
             concurrency_units: CONCURRENCY_UNITS,
             queue_units: QUEUE_UNITS,
         },
-        resolved: ResolvedExecutionContext {
+        resolved: ResolvedContext {
             executable_path: paths.extension_executable.clone(),
             executable_artifact_ref: executable.executable.executable_ref.clone(),
             executable_identity_ref: executable.executable.executable_bytes_ref.clone(),
@@ -185,7 +185,7 @@ pub(super) fn execution_template(input: TemplateInput<'_>) -> Result<NativeExecu
             stdin_ref: None,
             stdin_bytes: None,
         },
-        context: NativeCallbackContext {
+        context: CallbackContext {
             manifest_ref: admitted.manifest_ref().to_string(),
             executable_ref: executable.executable.executable_ref.clone(),
             instance_id,

@@ -18,7 +18,7 @@ let ResourceRef = "kiln-aspen-resources-v1" in
   profile_id = "aspen-runtime-v2",
   cohort = {
     source = "ssh://git@github.com/brittonr/aspen.git",
-    revision = "22f8ded26ca1907c29948e08b53f35df23080733",
+    revision = "a81dc0322abc71c67e16c78816112a4741cdbf99",
     bounded_exec_source = "https://git.onix.computer/z2CpqLFpdP36fZXYUK5ZNWxMibpCo.git",
     bounded_exec_revision = "29dac88ecded94457572db3fdfaaaab95fa91525",
   },

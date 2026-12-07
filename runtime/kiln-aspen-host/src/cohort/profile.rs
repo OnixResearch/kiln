@@ -71,7 +71,7 @@ pub(super) fn execution_profile_descriptor(
 
 pub(super) fn native_profile(
     profile: &AdmittedAspenRuntimeProfile,
-    execution: &CanonicalExecutionProfile,
+    execution: &Profile,
     refs: &RoleRefs,
 ) -> Result<NativeHostProfile> {
     Ok(NativeHostProfile {
@@ -116,7 +116,7 @@ pub(super) fn native_profile(
 pub(super) fn admitted_manifest(
     profile: &AdmittedAspenRuntimeProfile,
     refs: &RoleRefs,
-) -> Result<CanonicalAdmittedSystemExtensionManifest> {
+) -> Result<AdmittedManifest> {
     let descriptors = profile
         .profile
         .ports
@@ -145,7 +145,7 @@ pub(super) fn admitted_manifest(
     })
     .map_err(|error| HostBridgeError::Admission(format!("extension tier: {error:?}")))?;
     let bounds = &profile.profile.bounds;
-    canonical_admit_system_extension_manifest(
+    admit_manifest(
         &SystemExtensionManifestInput {
             schema: SYSTEM_EXTENSION_MANIFEST_SCHEMA.to_string(),
             extension_id: KILN_EXTENSION_ID.to_string(),
@@ -182,6 +182,8 @@ pub(super) fn admitted_manifest(
                 max_restart_attempts: MAX_RESTART_ATTEMPTS,
                 overload_policy: OverloadPolicy::UpstreamBackpressure,
             },
+            // r[impl kiln.aspen_molten.host_cohort_port]
+            recovery_group: None,
             execution_profile: ExecutionProfile::NativeProcess,
             state_schema: EXTENSION_STATE_SCHEMA.to_string(),
             compatible_state_schemas: vec![EXTENSION_STATE_SCHEMA.to_string()],

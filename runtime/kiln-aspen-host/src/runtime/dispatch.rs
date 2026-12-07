@@ -2,7 +2,7 @@ use kiln_adapter_aspen::protocol::decode_callback_outcome;
 use kiln_adapter_aspen::service::build_service_ack;
 use kiln_adapter_aspen::transport::{AspenServiceIngress, ServiceTransportOutcome, admit_ingress};
 use kiln_core::types::ExternalRef;
-use molten::system_extension::{CanonicalCallbackReceipt, HostDispatchResult};
+use molten::system_extension::{CallbackReceipt, DispatchResult};
 
 use super::{KilnAspenHostRuntime, disconnected_after_acceptance, terminal_outcome};
 use crate::durability::DurableOperationRecord;
@@ -130,7 +130,7 @@ impl KilnAspenHostRuntime {
     fn route_completions(
         &mut self,
         ingress: &AspenServiceIngress,
-        callback_receipt: &CanonicalCallbackReceipt,
+        callback_receipt: &CallbackReceipt,
     ) -> Option<(kiln_adapter_aspen::protocol::CallbackOutcome, Vec<u8>)> {
         let completions = match self
             .service
@@ -194,17 +194,17 @@ impl KilnAspenHostRuntime {
 
     pub(super) fn decode_dispatch(
         &self,
-        dispatch: HostDispatchResult,
+        dispatch: DispatchResult,
     ) -> Result<(
-        CanonicalCallbackReceipt,
+        CallbackReceipt,
         kiln_adapter_aspen::protocol::CallbackOutcome,
         Vec<u8>,
     )> {
         let (receipt, outcome) = match dispatch {
-            HostDispatchResult::Executed {
+            DispatchResult::Executed {
                 receipt, outcome, ..
             } => (receipt, outcome),
-            HostDispatchResult::Deferred { .. } | HostDispatchResult::Failed { .. } => {
+            DispatchResult::Deferred { .. } | DispatchResult::Failed { .. } => {
                 return Err(HostBridgeError::Protocol(
                     "Aspen callback did not produce an executed outcome".to_string(),
                 ));

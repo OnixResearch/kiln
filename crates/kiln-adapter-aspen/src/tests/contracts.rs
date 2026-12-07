@@ -158,13 +158,14 @@ struct ExpectedProducerFixture {
 }
 
 // r[verify kiln.aspen_runtime.callback] r[verify kiln.aspen_runtime.identity]
+// r[verify kiln.aspen_molten.host_cohort_port]
 #[test]
 fn independent_consumer_accepts_the_static_producer_fixture() {
     const PRODUCER: &[u8] = include_bytes!(
-        "../../../../fixtures/aspen/runtime/22f8ded26ca1907c29948e08b53f35df23080733/producer-callback-request.preserves"
+        "../../../../fixtures/aspen/runtime/a81dc0322abc71c67e16c78816112a4741cdbf99/producer-callback-request.preserves"
     );
     const EXPECTED: &str = include_str!(
-        "../../../../fixtures/aspen/runtime/22f8ded26ca1907c29948e08b53f35df23080733/consumer-expected.json"
+        "../../../../fixtures/aspen/runtime/a81dc0322abc71c67e16c78816112a4741cdbf99/consumer-expected.json"
     );
     let expected: ExpectedProducerFixture =
         serde_json::from_str(EXPECTED).unwrap_or_else(|_| unreachable!("expected fixture"));
@@ -173,6 +174,7 @@ fn independent_consumer_accepts_the_static_producer_fixture() {
     assert_eq!(request.schema, expected.callback_request_schema);
     assert_eq!(request.protocol_schema, expected.protocol_schema);
     assert_eq!(request.generation, expected.generation);
+    assert_eq!(request.profile_identity, admitted().profile_identity);
     assert_eq!(
         request.operation_id.native_id.as_str(),
         expected.operation_native_id
@@ -185,6 +187,147 @@ fn independent_consumer_accepts_the_static_producer_fixture() {
             _ => "unexpected",
         }
     );
+}
+
+// r[verify kiln.aspen_molten.host_cohort_port]
+// r[verify kiln.aspen_molten.host_cohort_port.scenario]
+#[test]
+fn ported_cohort_admits_a81dc0322_and_rejects_stale_revisions_fail_closed() -> Result<(), String> {
+    const EXPECTED_REV: &str = "a81dc0322abc71c67e16c78816112a4741cdbf99";
+    const STALE_REVS: [&str; 3] = [
+        "22f8ded26ca1907c29948e08b53f35df23080733",
+        "171f25b5a9e878390af8f20b9797f6096cca5097",
+        "mutable-main",
+    ];
+    const PROFILE_NCL: &str = include_str!("../../../../config/aspen-runtime-profile.ncl");
+    const CONTRACTS_NCL: &str = include_str!("../../../../config/contracts.ncl");
+
+    assert_eq!(ASPEN_REVISION, EXPECTED_REV);
+    assert!(PROFILE_NCL.contains(EXPECTED_REV));
+    assert!(CONTRACTS_NCL.contains(EXPECTED_REV));
+
+    let aligned = profile_fixture();
+    let admitted_profile =
+        admit_profile(&aligned).map_err(|err| format!("aligned cohort must admit: {err:?}"))?;
+    assert_eq!(admitted_profile.profile().source_revision, EXPECTED_REV);
+    let composed = compose_application(
+        RuntimeSelection::AspenV2,
+        Some(aligned.clone()),
+        Some(exact_availability()),
+    )
+    .map_err(|err| format!("aligned composition must succeed: {err:?}"))?;
+    assert!(matches!(composed.runtime, RuntimeComposition::Aspen { .. }));
+
+    for stale in STALE_REVS {
+        let mut drifted = aligned.clone();
+        drifted.source_revision = stale.to_string();
+        let err = admit_profile(&drifted)
+            .err()
+            .ok_or_else(|| format!("stale revision `{stale}` must fail closed"))?;
+        assert_eq!(err.code, "aspen_profile_drift");
+        assert_eq!(err.field, "profile.source_revision");
+        assert!(
+            compose_application(
+                RuntimeSelection::AspenV2,
+                Some(drifted),
+                Some(exact_availability()),
+            )
+            .is_err(),
+            "stale revision `{stale}` must fail closed before binding"
+        );
+    }
+    Ok(())
+}
+
+// r[verify kiln.aspen_molten.host_cohort_port]
+#[test]
+fn vendored_molten_core_cohort_links_and_executes_under_stable_rust() -> Result<(), String> {
+    // 1. molten-preserves-core: canonical packed encoding, decoding, and BLAKE3 identity.
+    let packed = molten_preserves_core::build::record(
+        "kiln-cohort-check",
+        vec![molten_preserves_core::build::string(ASPEN_REVISION)],
+    );
+    let canonical = molten_preserves_core::writer::encode_canonical(&packed);
+    let decoded = molten_preserves_core::reader::decode_canonical(
+        &canonical,
+        &molten_preserves_core::reader::DecodeLimits::IN_MEMORY,
+    )
+    .map_err(|err| format!("preserves decode failed: {err:?}"))?;
+    assert_eq!(decoded, packed);
+    let commit_ref = molten_preserves_core::build::content_ref_from_bytes(&canonical);
+    assert!(commit_ref.starts_with("blake3:"));
+
+    // 2. molten-core: fabric schema contract stays linked in #![no_std] mode.
+    assert_eq!(
+        molten_core::fabric::FABRIC_PORT_DESCRIPTOR_SCHEMA,
+        "molten.fabric.port-descriptor.v1"
+    );
+
+    // 3. molten-runtime-admission-core: empty capability context fails closed.
+    let admission_policy = molten_runtime_admission_core::ingress::AdmissionPolicy::<String>::allow_all();
+    let empty_caps = molten_runtime_admission_core::ingress::CapabilityContext::from_grants(Vec::new());
+    let admission_req = molten_runtime_admission_core::ingress::AdmissionRequest {
+        actor: "kiln-worker".to_string(),
+        action: molten_runtime_admission_core::ingress::AdmissionAction::Assert,
+        target: Some("claim-unit".to_string()),
+        value: Some(ASPEN_REVISION.to_string()),
+        upper: None,
+    };
+    assert!(matches!(
+        admission_policy.decide_with_capabilities(&empty_caps, &admission_req),
+        molten_runtime_admission_core::ingress::AdmissionDecision::Deny { .. }
+    ));
+
+    // 4. molten-raft-core: consensus vocabulary and static bounds link cleanly.
+    assert_eq!(molten_raft_core::model::ReadMode::Linearizable.as_str(), "linearizable");
+    assert_eq!(molten_raft_core::model::ReplicaRole::Follower.as_str(), "follower");
+    assert!(molten_raft_core::model::MAX_REPLICA_LOG_ENTRIES > 0);
+
+    // 5. molten-coordination-core: monotonic fencing token encodes and parses canonically.
+    let token_val = molten_coordination_core::tokens::fencing_token_value(
+        "kiln-claim-unit",
+        "britton-desktop",
+        1,
+        1,
+        &commit_ref,
+    )
+    .map_err(|err| format!("fencing token build failed: {err:?}"))?;
+    let parsed_token = molten_coordination_core::tokens::parse_fencing_token(&token_val)
+        .map_err(|err| format!("fencing token parse failed: {err:?}"))?;
+    assert_eq!(parsed_token.token, 1);
+    assert_eq!(parsed_token.commit_receipt_ref, commit_ref);
+
+    // 6. molten-job-dag-core: bounded DAG count enforcement allows in-bound and denies overflow.
+    molten_job_dag_core::limits::ensure_count_at_most(
+        1_usize,
+        molten_job_dag_core::limits::MAX_JOB_NODES,
+        "job nodes",
+    )
+    .map_err(|err| format!("in-bound job count failed: {err:?}"))?;
+    assert!(
+        molten_job_dag_core::limits::ensure_count_at_most(
+            molten_job_dag_core::limits::MAX_JOB_NODES.saturating_add(1),
+            molten_job_dag_core::limits::MAX_JOB_NODES,
+            "job nodes",
+        )
+        .is_err()
+    );
+
+    // 7. molten-dataspace-core: RuntimeValue identity agrees byte-for-byte with molten-preserves-core.
+    let runtime_value = molten_dataspace_core::value::RuntimeValue::new(packed);
+    assert_eq!(runtime_value.canonical_bytes(), canonical.as_slice());
+    assert_eq!(runtime_value.value_ref(), commit_ref);
+
+    // 8. molten-capability-authority-core: capability taxonomy and token schema link cleanly.
+    assert_eq!(
+        molten_capability_authority_core::credential::tokens::CAPABILITY_TOKEN_SCHEMA,
+        "molten.capability-token.v1"
+    );
+    assert!(
+        !molten_capability_authority_core::credential::tokens::capability_taxonomy().is_empty()
+    );
+
+    Ok(())
 }
 
 // r[verify kiln.aspen_runtime.boundary] r[verify kiln.aspen_runtime.composition]
