@@ -118,7 +118,9 @@ impl SourceOperation {
     pub fn changed_paths(&self) -> Vec<&str> {
         match self {
             Self::Rename { from, to, .. } => alloc::vec![from.as_str(), to.as_str()],
-            _ => alloc::vec![self.path()],
+            Self::Edit { .. } | Self::Create { .. } | Self::Delete { .. } | Self::Fork { .. } => {
+                alloc::vec![self.path()]
+            }
         }
     }
 
@@ -656,7 +658,7 @@ fn declare<'a>(
                     Declaration::Fork { .. } => {
                         states.iter().all(|state| unchanged(origin, *state))
                     }
-                    _ => origin
+                    Declaration::AliasChange { .. } | Declaration::MembershipChange { .. } => origin
                         .destinations
                         .iter()
                         .zip(&states)
@@ -702,7 +704,9 @@ fn declare<'a>(
                         expected,
                         kind,
                     },
-                    _ => SourceOperation::Fork {
+                    Declaration::Fork { .. }
+                    | Declaration::AliasChange { .. }
+                    | Declaration::MembershipChange { .. } => SourceOperation::Fork {
                         from,
                         to,
                         destination,
@@ -921,7 +925,8 @@ pub fn capture(
                 | SourceOperation::Rename { .. }
                 | SourceOperation::Fork { .. }
         ) {
-            *targets.entry(operation.path()).or_default() += 1;
+            let entry = targets.entry(operation.path()).or_default();
+            *entry = entry.saturating_add(1);
         }
     }
     for (path, count) in &targets {

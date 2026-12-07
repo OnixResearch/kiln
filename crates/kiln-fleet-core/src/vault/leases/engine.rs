@@ -71,7 +71,15 @@ pub fn decide(
             },
             context.now_ms,
         ),
-        other => decide_lifecycle(registry, other, context),
+        other @ (super::ClaimCommand::RegisterWaiter { .. }
+        | super::ClaimCommand::Renew { .. }
+        | super::ClaimCommand::Release { .. }
+        | super::ClaimCommand::Widen { .. }
+        | super::ClaimCommand::Narrow { .. }
+        | super::ClaimCommand::Sweep
+        | super::ClaimCommand::MirrorObserved { .. }) => {
+            decide_lifecycle(registry, other, context)
+        }
     }
 }
 

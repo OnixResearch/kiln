@@ -7,8 +7,8 @@ const fn u8_to_usize(value: u8) -> usize {
     let mut result = 0_usize;
     let mut step = 0_u8;
     while step < value {
-        result += 1;
-        step += 1;
+        result = result.saturating_add(1);
+        step = step.saturating_add(1);
     }
     result
 }

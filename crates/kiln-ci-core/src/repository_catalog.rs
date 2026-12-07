@@ -231,7 +231,7 @@ pub fn validate_remote_set(remotes: &[RemoteEndpoint]) -> CoreResult<()> {
             ));
         }
         if endpoint.role == RemoteRole::Canonical {
-            canonical_count += 1;
+            canonical_count = canonical_count.saturating_add(1);
             if canonical_count > 1 {
                 return Err(Diagnostic::new(
                     "duplicate_canonical_remote",
@@ -315,7 +315,7 @@ pub fn build_repository_record(
     label: Option<String>,
     admission: RepositoryAdmission,
 ) -> CoreResult<RepositoryRecord> {
-    let mut remotes = Vec::with_capacity(1 + mirrors.len());
+    let mut remotes = Vec::with_capacity(1usize.saturating_add(mirrors.len()));
     remotes.push(primary);
     remotes.extend(mirrors);
     validate_remote_set(&remotes)?;
@@ -1243,7 +1243,7 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> String {
     }
     let mut end = 0usize;
     for (idx, ch) in input.char_indices() {
-        let next = idx + ch.len_utf8();
+        let next = idx.saturating_add(ch.len_utf8());
         if next > max_bytes {
             break;
         }

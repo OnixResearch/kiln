@@ -185,7 +185,7 @@ pub fn validate_coverage(entries: &[CoverageEntry]) -> crate::types::CoreResult<
     }
     for (index, entry) in entries.iter().enumerate() {
         validate_entry(entry)?;
-        validate_uniqueness(entry, entries.get(index + 1..).unwrap_or(&[]))?;
+        validate_uniqueness(entry, entries.get(index.saturating_add(1)..).unwrap_or(&[]))?;
     }
     for (position, operation) in kiln_ci_core::authority_types::ProtectedOperation::ALL
         .iter()

@@ -138,7 +138,7 @@ fn validate_approved_inputs(
     policy: &super::model::ProofVerificationPolicy,
 ) -> crate::types::CoreResult<()> {
     let mut input_ids = alloc::collections::BTreeSet::new();
-    if policy.approved_inputs.len() != policy.semantic_dependencies.len() + 2
+    if policy.semantic_dependencies.len().checked_add(2) != Some(policy.approved_inputs.len())
         || policy.approved_inputs.iter().any(|input| {
             input.id.is_empty()
                 || input.id.len() > super::model::MAX_PROOF_LABEL_BYTES

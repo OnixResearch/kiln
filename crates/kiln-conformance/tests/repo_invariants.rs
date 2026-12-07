@@ -871,11 +871,60 @@ fn negative_stale_doc_scanner_rejects_52_crates_claim() {
     assert!(validate_doc_has_no_stale_tier_claims("README.md", "All 52 crates remain.").is_err());
 }
 
+const REQUIRED_COMPILE_TIME_SAFETY_DENIES: &[&str] = &[
+    "clippy::wildcard_enum_match_arm",
+    "clippy::arithmetic_side_effects",
+    "clippy::cast_possible_truncation",
+];
+
+fn check_crate_safety_denies(rel: &str, src: &str) -> Result<(), String> {
+    for &required in REQUIRED_COMPILE_TIME_SAFETY_DENIES {
+        if !src.contains(required) {
+            return Err(format!(
+                "{rel} must keep compile-time deny for `{required}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_octet_scope_covers_packages(
+    expected_packages: &BTreeSet<String>,
+    default_scope: &[String],
+) -> Result<(), String> {
+    let mut covered = BTreeSet::new();
+    let mut iter = default_scope.iter();
+    while let Some(arg) = iter.next() {
+        if (arg == "-p" || arg == "--package")
+            && let Some(pkg) = iter.next()
+        {
+            covered.insert(pkg.clone());
+        }
+    }
+    let missing: Vec<&str> = expected_packages
+        .iter()
+        .filter(|pkg| !covered.contains(pkg.as_str()))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "[workspace.metadata.octet].default_scope is missing workspace default-members: {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+// r[verify kiln.assurance.core_safety_denies]
 #[test]
 fn foundational_crates_keep_compile_time_safety_denies() -> Result<(), String> {
     let root = workspace_root()?;
     for rel in [
         "crates/kiln-types/src/lib.rs",
+        "crates/kiln-ci-core/src/lib.rs",
+        "crates/kiln-review-core/src/lib.rs",
+        "crates/kiln-impl-core/src/lib.rs",
+        "crates/kiln-fleet-core/src/lib.rs",
         "crates/kiln-core/src/lib.rs",
         "crates/kiln-observe-core/src/lib.rs",
         "crates/kiln-provider-api/src/lib.rs",
@@ -901,19 +950,68 @@ fn foundational_crates_keep_compile_time_safety_denies() -> Result<(), String> {
     ] {
         let src = fs::read_to_string(root.join(rel))
             .map_err(|err| format!("failed to read {rel}: {err}"))?;
-        for required in [
-            "clippy::wildcard_enum_match_arm",
-            "clippy::arithmetic_side_effects",
-            "clippy::cast_possible_truncation",
-        ] {
-            if !src.contains(required) {
-                return Err(format!(
-                    "{rel} must keep compile-time deny for `{required}`"
-                ));
-            }
-        }
+        check_crate_safety_denies(rel, &src)?;
     }
     Ok(())
+}
+
+// r[verify kiln.assurance.core_safety_denies]
+#[test]
+fn octet_default_scope_covers_all_default_members() -> Result<(), String> {
+    let root = workspace_root()?;
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|err| format!("failed to read root Cargo.toml: {err}"))?;
+    let default_members = parse_toml_string_array(&cargo_toml, "workspace", "default-members")?;
+    let default_scope = parse_toml_string_array(
+        &cargo_toml,
+        "workspace.metadata.octet",
+        "default_scope",
+    )?;
+    let mut expected_packages = BTreeSet::new();
+    for member in &default_members {
+        let member_toml_path = root.join(member).join("Cargo.toml");
+        let member_toml = fs::read_to_string(&member_toml_path)
+            .map_err(|err| format!("failed to read {}: {err}", member_toml_path.display()))?;
+        let pkg_kv = parse_toml_section_kv(&member_toml, "package");
+        let pkg_name = pkg_kv
+            .iter()
+            .find(|(k, _)| k == "name")
+            .map(|(_, v)| v.clone())
+            .ok_or_else(|| {
+                format!(
+                    "{} is missing [package] name",
+                    member_toml_path.display()
+                )
+            })?;
+        expected_packages.insert(pkg_name);
+    }
+    check_octet_scope_covers_packages(&expected_packages, &default_scope)
+}
+
+// r[verify kiln.assurance.core_safety_denies.scenario]
+#[test]
+fn negative_core_safety_denies_and_octet_scope_fail_closed() {
+    let missing_deny = "#![no_std]\n#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm, clippy::arithmetic_side_effects))]\n";
+    let deny_err = check_crate_safety_denies("crates/kiln-ci-core/src/lib.rs", missing_deny)
+        .err()
+        .unwrap_or_default();
+    assert!(
+        deny_err.contains("clippy::cast_possible_truncation"),
+        "expected missing deny diagnostic, got `{deny_err}`"
+    );
+
+    let expected = BTreeSet::from([
+        String::from("kiln-ci-core"),
+        String::from("kiln-review-core"),
+    ]);
+    let partial_scope = vec![String::from("-p"), String::from("kiln-ci-core")];
+    let scope_err = check_octet_scope_covers_packages(&expected, &partial_scope)
+        .err()
+        .unwrap_or_default();
+    assert!(
+        scope_err.contains("kiln-review-core"),
+        "expected uncovered default-member diagnostic, got `{scope_err}`"
+    );
 }
 
 // r[impl kiln.lattice.runtime_pin]

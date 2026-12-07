@@ -46,12 +46,12 @@ pub(super) fn admit_holder_bounds(
     let mut whole_machine = 0usize;
     for claim in registry.live(now_ms) {
         if claim.holder == *holder && replacing != Some(&claim.identity) {
-            total += 1;
+            total = total.saturating_add(1);
             if claim.scope.is_whole() {
-                whole += 1;
+                whole = whole.saturating_add(1);
             }
             if claim.scope.is_whole_machine() {
-                whole_machine += 1;
+                whole_machine = whole_machine.saturating_add(1);
             }
         }
     }
@@ -117,7 +117,9 @@ pub(super) fn release_effect(
     let reason = match &claim.state {
         super::ClaimState::Released { note, .. } if !note.is_empty() => note.as_str(),
         super::ClaimState::Expired { .. } => super::EXPIRED_RELEASE_REASON,
-        _ => super::DEFAULT_RELEASE_REASON,
+        super::ClaimState::Open | super::ClaimState::Released { .. } => {
+            super::DEFAULT_RELEASE_REASON
+        }
     };
     let body = crate::implementation::swarm::format_fleet_release_body(
         &crate::implementation::swarm::FleetReleaseBodyFacts {

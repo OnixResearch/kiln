@@ -1053,10 +1053,10 @@ pub fn evaluate_periodic_ticks(
             "observed time regressed before last_observed_utc_secs",
         ));
     }
-    let offset_secs = i64::from(schedule.timezone.utc_offset_minutes) * 60;
+    let offset_secs = i64::from(schedule.timezone.utc_offset_minutes).saturating_mul(60);
     let interval = schedule.interval_seconds;
-    let last_local = i128::from(last_observed_utc_secs) + i128::from(offset_secs);
-    let now_local = i128::from(now_utc_secs) + i128::from(offset_secs);
+    let last_local = i128::from(last_observed_utc_secs).saturating_add(i128::from(offset_secs));
+    let now_local = i128::from(now_utc_secs).saturating_add(i128::from(offset_secs));
     let interval_i = i128::from(interval);
 
     let last_slot = last_local.div_euclid(interval_i);
@@ -1067,9 +1067,9 @@ pub fn evaluate_periodic_ticks(
             skipped_windows: 0,
         });
     }
-    let total_crossed = u64::try_from(now_slot - last_slot).unwrap_or(u64::MAX);
-    let latest_local = now_slot * interval_i;
-    let latest_utc_i = latest_local - i128::from(offset_secs);
+    let total_crossed = u64::try_from(now_slot.saturating_sub(last_slot)).unwrap_or(u64::MAX);
+    let latest_local = now_slot.saturating_mul(interval_i);
+    let latest_utc_i = latest_local.saturating_sub(i128::from(offset_secs));
     let latest_utc = u64::try_from(latest_utc_i).map_err(|_| {
         Diagnostic::new(
             "window_underflow",
@@ -1100,13 +1100,13 @@ pub fn evaluate_nightly_ticks(
             "observed time regressed before last_observed_utc_secs",
         ));
     }
-    let offset_secs = i128::from(schedule.timezone.utc_offset_minutes) * 60;
-    let last_local = i128::from(last_observed_utc_secs) + offset_secs;
-    let now_local = i128::from(now_utc_secs) + offset_secs;
+    let offset_secs = i128::from(schedule.timezone.utc_offset_minutes).saturating_mul(60);
+    let last_local = i128::from(last_observed_utc_secs).saturating_add(offset_secs);
+    let now_local = i128::from(now_utc_secs).saturating_add(offset_secs);
 
     let start_day = last_local.div_euclid(i128::from(SECONDS_PER_DAY));
     let end_day = now_local.div_euclid(i128::from(SECONDS_PER_DAY));
-    let span_days = u64::try_from(end_day - start_day).unwrap_or(u64::MAX);
+    let span_days = u64::try_from(end_day.saturating_sub(start_day)).unwrap_or(u64::MAX);
     if span_days > MAX_MISSED_NIGHTLY_SCAN_DAYS {
         return Err(Diagnostic::new(
             "nightly_scan_bound_exceeded",
@@ -1115,22 +1115,25 @@ pub fn evaluate_nightly_ticks(
         ));
     }
 
-    let time_of_day_secs = i128::from(schedule.hour) * i128::from(SECONDS_PER_HOUR)
-        + i128::from(schedule.minute) * i128::from(SECONDS_PER_MINUTE);
+    let time_of_day_secs = i128::from(schedule.hour)
+        .saturating_mul(i128::from(SECONDS_PER_HOUR))
+        .saturating_add(i128::from(schedule.minute).saturating_mul(i128::from(SECONDS_PER_MINUTE)));
 
     let mut total_crossed: u64 = 0;
     let mut latest_utc: Option<u64> = None;
 
     for day in start_day..=end_day {
         // 1970-01-01 (day 0) was Thursday (bit 3 in Monday=0..Sunday=6).
-        let weekday = u8::try_from((day + 3).rem_euclid(7)).unwrap_or(0);
+        let weekday = u8::try_from(day.saturating_add(3).rem_euclid(7)).unwrap_or(0);
         let mask_bit = 1_u8 << weekday;
         if (schedule.day_of_week_mask & mask_bit) == 0 {
             continue;
         }
-        let candidate_local = day * i128::from(SECONDS_PER_DAY) + time_of_day_secs;
+        let candidate_local = day
+            .saturating_mul(i128::from(SECONDS_PER_DAY))
+            .saturating_add(time_of_day_secs);
         if candidate_local > last_local && candidate_local <= now_local {
-            let candidate_utc_i = candidate_local - offset_secs;
+            let candidate_utc_i = candidate_local.saturating_sub(offset_secs);
             let candidate_utc = u64::try_from(candidate_utc_i).map_err(|_| {
                 Diagnostic::new(
                     "window_underflow",

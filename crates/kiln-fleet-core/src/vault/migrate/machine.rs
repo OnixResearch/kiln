@@ -99,7 +99,12 @@ impl super::GuestMoveState {
             {
                 None
             }
-            _ => Some(next),
+            super::GuestMoveStepKind::Pause
+            | super::GuestMoveStepKind::Checkpoint
+            | super::GuestMoveStepKind::Transfer
+            | super::GuestMoveStepKind::Restore
+            | super::GuestMoveStepKind::Reconnect
+            | super::GuestMoveStepKind::RetireSource => Some(next),
         }
     }
 

@@ -58,7 +58,11 @@ fn parse_metadata(
         .map_err(|_| super::GitAiNoteError::new("git ai note metadata is not valid JSON"))?;
     let metadata = match metadata_value {
         serde_json::Value::Object(map) => map,
-        _ => {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_)
+        | serde_json::Value::Array(_) => {
             return Err(super::GitAiNoteError::new(
                 "git ai note metadata must be a JSON object",
             ));
@@ -130,10 +134,10 @@ fn split_sections(text: &str) -> Result<(&str, &str), super::GitAiNoteError> {
         let stripped = line.trim_end_matches(['\r', '\n']);
         if stripped == "---" {
             divider_start = Some(offset);
-            divider_end = Some(offset + line.len());
+            divider_end = Some(offset.saturating_add(line.len()));
             break;
         }
-        offset += line.len();
+        offset = offset.saturating_add(line.len());
     }
     let (Some(start), Some(end)) = (divider_start, divider_end) else {
         return Err(super::GitAiNoteError::new(

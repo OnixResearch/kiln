@@ -184,13 +184,17 @@ pub fn validate_descriptor(descriptor: &PreviewDescriptor, now: u64) -> CoreResu
             "preview expiry, retention or resource bounds are inadmissible",
         ));
     }
+    let bin_name = d
+        .executable
+        .strip_prefix(&d.root_path)
+        .and_then(|rest| rest.strip_prefix("/bin/"));
     if !store_path(&d.root_path)
-        || !d.executable.starts_with(&d.root_path)
-        || !d.executable[d.root_path.len()..].starts_with("/bin/")
-        || !d.executable[d.root_path.len() + 5..]
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"+-._".contains(&b))
-        || d.executable.len() <= d.root_path.len() + 5
+        || bin_name.is_none_or(|name| {
+            name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-._".contains(&b))
+        })
         || d.arguments.len() > MAX_PREVIEW_ARGS
         || d.arguments
             .iter()

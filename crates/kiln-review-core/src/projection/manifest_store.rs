@@ -1313,7 +1313,7 @@ pub fn admit_broker_ticket_issue(
     manifest_identity.validate()?;
     validate_scope(&scope)?;
     if expires_at_unix_s <= issued_at_unix_s
-        || expires_at_unix_s - issued_at_unix_s > MAX_BROKER_TICKET_TTL_SECS
+        || expires_at_unix_s.saturating_sub(issued_at_unix_s) > MAX_BROKER_TICKET_TTL_SECS
     {
         return Err(Diagnostic::new(
             "invalid_ticket_ttl",
@@ -1420,7 +1420,10 @@ pub fn admit_broker_download(
         return Err(BrokerDenial::TicketInvalid);
     }
     if ticket.expires_at_unix_s <= ticket.issued_at_unix_s
-        || ticket.expires_at_unix_s - ticket.issued_at_unix_s > MAX_BROKER_TICKET_TTL_SECS
+        || ticket
+            .expires_at_unix_s
+            .saturating_sub(ticket.issued_at_unix_s)
+            > MAX_BROKER_TICKET_TTL_SECS
         || now_unix_s < ticket.issued_at_unix_s
         || now_unix_s >= ticket.expires_at_unix_s
     {

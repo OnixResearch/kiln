@@ -1480,7 +1480,7 @@ fn revision_valid(
         || revision.base.is_empty()
         || revision.author != actor
         || revision.created_ms != facts.now_ms
-        || revision.number as usize != change.revisions.len() + 1
+        || change.revisions.len().checked_add(1) != Some(revision.number as usize)
         || revision.files.iter().any(|file| file.is_empty())
         || revision.files.iter().collect::<BTreeSet<_>>().len() != revision.files.len()
         || change
@@ -1826,7 +1826,7 @@ fn checklist_at(
             let value = match vote.value {
                 VoteValue::Veto => "veto",
                 VoteValue::NeedsRevision => "needs_revision",
-                _ => continue,
+                VoteValue::Approve | VoteValue::Abstain => continue,
             };
             items.push(AdvisoryItem {
                 key: "agent_veto".into(),

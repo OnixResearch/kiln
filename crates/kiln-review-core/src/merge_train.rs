@@ -1202,7 +1202,7 @@ impl MergeTrainState {
             .iter()
             .enumerate()
             .map(|(index, entry)| QueuedEntryView {
-                position: index + 1,
+                position: index.saturating_add(1),
                 entry: entry.clone(),
             })
             .collect();
@@ -1236,7 +1236,10 @@ impl MergeTrainState {
     pub fn record_event(&mut self, event: MergeTrainEvent) {
         self.recent_events.push(event);
         if self.recent_events.len() > MAX_RECENT_MERGE_TRAIN_EVENTS {
-            let overflow = self.recent_events.len() - MAX_RECENT_MERGE_TRAIN_EVENTS;
+            let overflow = self
+                .recent_events
+                .len()
+                .saturating_sub(MAX_RECENT_MERGE_TRAIN_EVENTS);
             self.recent_events.drain(..overflow);
         }
     }
@@ -1277,7 +1280,9 @@ impl MergeTrainState {
     /// Returns total active PRs across queued, in-flight batch, and bisection pools.
     #[must_use]
     pub fn active_entry_count(&self) -> usize {
-        self.queued.len() + self.in_flight_entries().len()
+        self.queued
+            .len()
+            .saturating_add(self.in_flight_entries().len())
     }
 
     /// Returns `true` if `pr_number` is currently queued, in-flight, or under bisection.
@@ -1296,7 +1301,7 @@ impl MergeTrainState {
         self.queued
             .iter()
             .position(|entry| entry.pr_number == pr_number)
-            .map(|idx| idx + 1)
+            .map(|idx| idx.saturating_add(1))
     }
 
     /// Applies one [`MergeTrainCommand`] atomically: on error, `self` is unchanged.
@@ -1862,7 +1867,7 @@ impl MergeTrainState {
         }
         if let Some(current_idx) = self.queued.iter().position(|e| e.pr_number == pr_number) {
             let entry = self.queued.remove(current_idx);
-            self.queued.insert(new_position - 1, entry);
+            self.queued.insert(new_position.saturating_sub(1), entry);
             let queue_len = self.queued.len();
             return Ok(CommandOutcome {
                 effects: vec![MergeTrainEffect::CommentPosition {
@@ -2168,7 +2173,25 @@ impl MergeTrainState {
                 MergeTrainError::InvalidPolicy { field, reason } => {
                     MergeTrainError::InvalidInput { field, reason }
                 }
-                other => other,
+                other @ (MergeTrainError::InvalidInput { .. }
+                | MergeTrainError::TargetBranchForbidden { .. }
+                | MergeTrainError::TargetMismatch { .. }
+                | MergeTrainError::NotReviewed { .. }
+                | MergeTrainError::MissingGreenCi { .. }
+                | MergeTrainError::StaleGreenCi { .. }
+                | MergeTrainError::DuplicateEntry { .. }
+                | MergeTrainError::QueueFull { .. }
+                | MergeTrainError::EntryNotFound { .. }
+                | MergeTrainError::PositionOutOfRange { .. }
+                | MergeTrainError::EmptyActor
+                | MergeTrainError::ReasonTooLong { .. }
+                | MergeTrainError::NoActiveBatch
+                | MergeTrainError::BatchNotFound { .. }
+                | MergeTrainError::BatchAlreadyInFlight { .. }
+                | MergeTrainError::StaleBatchBase { .. }
+                | MergeTrainError::TrainPaused
+                | MergeTrainError::ConflictLimitExceeded { .. }
+                | MergeTrainError::InvalidConflictPath { .. }) => other,
             })?;
             canonical.insert(path);
         }

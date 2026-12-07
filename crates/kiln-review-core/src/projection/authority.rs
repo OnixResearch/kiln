@@ -345,7 +345,12 @@ impl PathScope {
             ));
         }
         if self.components.len() > MAX_PATH_COMPONENTS
-            || self.components.iter().map(|c| c.len() + 1).sum::<usize>() > MAX_TARGET_PATH_BYTES
+            || self
+                .components
+                .iter()
+                .map(|c| c.len().saturating_add(1))
+                .sum::<usize>()
+                > MAX_TARGET_PATH_BYTES
         {
             return Err(Diagnostic::new(
                 "source_scope_bound",

@@ -55,15 +55,18 @@ pub fn mention_graph(run: &super::super::model::SwarmRun, up_to_seq: Option<u64>
     > = alloc::collections::BTreeMap::new();
 
     for post in run.board.posts.iter().filter(|post| post.seq <= cutoff) {
-        *post_counts.entry(post.sender.clone()).or_insert(0) += 1;
+        let post_count = post_counts.entry(post.sender.clone()).or_insert(0);
+        *post_count = post_count.saturating_add(1);
         let targets = resolve_targets(run, &post.sender, &post.mentions);
         for target in targets {
-            *mentions_out.entry(post.sender.clone()).or_insert(0) += 1;
-            *mentions_in.entry(target.clone()).or_insert(0) += 1;
+            let out_count = mentions_out.entry(post.sender.clone()).or_insert(0);
+            *out_count = out_count.saturating_add(1);
+            let in_count = mentions_in.entry(target.clone()).or_insert(0);
+            *in_count = in_count.saturating_add(1);
             let entry = edge_acc
                 .entry((post.sender.clone(), target))
                 .or_insert_with(|| (0, 0, alloc::vec::Vec::with_capacity(MAX_BOARD_POST_KINDS)));
-            entry.0 += 1;
+            entry.0 = entry.0.saturating_add(1);
             entry.1 = entry.1.max(post.seq);
             if !entry.2.contains(&post.kind) && entry.2.len() < MAX_BOARD_POST_KINDS {
                 entry.2.push(post.kind);

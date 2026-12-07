@@ -79,9 +79,9 @@ fn scopes_overlap(
 #[must_use]
 pub fn from_address(from: &str) -> &str {
     match (from.find('<'), from.rfind('>')) {
-        (Some(start), Some(end)) if end > start => {
-            from.get(start + 1..end).unwrap_or_else(|| from.trim())
-        }
+        (Some(start), Some(end)) if end > start => from
+            .get(start.saturating_add(1)..end)
+            .unwrap_or_else(|| from.trim()),
         _ => from.trim(),
     }
 }
@@ -113,9 +113,11 @@ pub fn parse_rfc2822_ms(value: &str) -> Option<u64> {
         return None;
     }
     let days = days_since_epoch(year, month, day)?;
-    let seconds = days
-        .checked_mul(86_400)?
-        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    let time_of_day = hour
+        .checked_mul(3_600)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?;
+    let seconds = days.checked_mul(86_400)?.checked_add(time_of_day)?;
     let adjusted = i64::try_from(seconds)
         .ok()?
         .checked_sub(zone_offset_seconds(zone)?)?;
@@ -141,7 +143,10 @@ fn zone_offset_seconds(zone: &str) -> Option<i64> {
             if hours > 23 || minutes > 59 {
                 return None;
             }
-            Some(sign * (hours * 3_600 + minutes * 60))
+            let offset = hours
+                .checked_mul(3_600)?
+                .checked_add(minutes.checked_mul(60)?)?;
+            sign.checked_mul(offset)
         }
     }
 }
@@ -177,17 +182,18 @@ fn days_since_epoch(year: u64, month: u64, day: u64) -> Option<u64> {
     }
     let mut days = 0_u64;
     for year_index in 1970..year {
-        days += if is_leap_year(year_index) { 366 } else { 365 };
+        days = days.checked_add(if is_leap_year(year_index) { 366 } else { 365 })?;
     }
     for month_index in 1..month {
-        days += match month_index {
+        let month_len = match month_index {
             1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
             4 | 6 | 9 | 11 => 30,
             _ if is_leap_year(year) => 29,
             _ => 28,
         };
+        days = days.checked_add(month_len)?;
     }
-    days.checked_add(day - 1)
+    days.checked_add(day.checked_sub(1)?)
 }
 
 const fn is_leap_year(year: u64) -> bool {

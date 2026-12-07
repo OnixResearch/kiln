@@ -36,7 +36,11 @@ impl super::schema::HostOwnerProfile {
                 item.order,
             )
         });
-        let mut rows = alloc::vec::Vec::with_capacity(held.len() + usable.len() + idle.len());
+        let mut rows = alloc::vec::Vec::with_capacity(
+            held.len()
+                .saturating_add(usable.len())
+                .saturating_add(idle.len()),
+        );
         rows.extend(held.into_iter().map(|item| (item, true)));
         for item in usable {
             let is_eligible = self.take(&mut free);

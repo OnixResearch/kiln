@@ -16,7 +16,7 @@ pub fn work_scopes(
                 .split('/')
                 .take_while(|segment| !segment.contains(['*', '?', '[', '{', '\\']));
             let end = prefix
-                .map(|segment| segment.len() + 1)
+                .map(|segment| segment.len().saturating_add(1))
                 .sum::<usize>()
                 .saturating_sub(1);
             path.get(..end)

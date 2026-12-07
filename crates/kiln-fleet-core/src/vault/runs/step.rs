@@ -14,8 +14,11 @@ pub fn plan_tick(
         .iter()
         .filter(|view| view.is_placeable(now_ms) && ledger.for_attempt(&view.attempt).is_none())
         .collect();
-    let mut effects =
-        alloc::vec::Vec::with_capacity(1 + unplaced.len() + ledger.sessions.len() * 2);
+    let mut effects = alloc::vec::Vec::with_capacity(
+        1usize
+            .saturating_add(unplaced.len())
+            .saturating_add(ledger.sessions.len().saturating_mul(2)),
+    );
 
     let starting = ledger
         .sessions

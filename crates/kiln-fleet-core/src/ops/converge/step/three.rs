@@ -15,7 +15,7 @@ pub(super) fn build_terminal_observation(
     if !crate::support::bounded_line(receipt, super::one::MAX_ROLLOUT_TEXT_BYTES) {
         return Err(super::one::RolloutReconcileError::InvalidInput("receipt"));
     }
-    let mut all_parts = alloc::vec::Vec::with_capacity(parts.len() + 1);
+    let mut all_parts = alloc::vec::Vec::with_capacity(parts.len().saturating_add(1));
     all_parts.extend_from_slice(parts);
     all_parts.push(receipt.as_bytes());
     let receipt_id = super::one::derive_rollout_identity(domain, &all_parts)?;

@@ -224,7 +224,7 @@ impl<'de> Deserialize<'de> for ViewCursor {
 
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(bytes.len() * 2);
+    let mut text = String::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
         for nibble in [byte >> 4, byte & 0x0f] {
             if let Some(digit) = DIGITS.get(usize::from(nibble)) {
@@ -237,9 +237,9 @@ fn hex(bytes: &[u8]) -> String {
 
 fn hex_digit(byte: u8) -> Option<u8> {
     match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
+        b'0'..=b'9' => Some(byte.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(byte.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Some(byte.saturating_sub(b'A').saturating_add(10)),
         _ => None,
     }
 }
@@ -1497,7 +1497,7 @@ fn restrict_bounded(
             undisplayed.push((visible, slot));
         }
     }
-    let total = displayed.len() + undisplayed.len();
+    let total = displayed.len().saturating_add(undisplayed.len());
     let enumeration_complete = manifest.coverage == Coverage::Complete;
     let coverage = if total > bound || !enumeration_complete {
         VisibleCoverage::Truncated {

@@ -57,14 +57,19 @@ const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
     let b_lo = b & LOW_MASK;
     let b_hi = b >> 64;
 
-    let lo_lo = a_lo * b_lo;
-    let lo_hi = a_lo * b_hi;
-    let hi_lo = a_hi * b_lo;
-    let hi_hi = a_hi * b_hi;
+    let lo_lo = a_lo.saturating_mul(b_lo);
+    let lo_hi = a_lo.saturating_mul(b_hi);
+    let hi_lo = a_hi.saturating_mul(b_lo);
+    let hi_hi = a_hi.saturating_mul(b_hi);
 
-    let mid = (lo_lo >> 64) + (lo_hi & LOW_MASK) + (hi_lo & LOW_MASK);
+    let mid = (lo_lo >> 64)
+        .saturating_add(lo_hi & LOW_MASK)
+        .saturating_add(hi_lo & LOW_MASK);
     let lo = (lo_lo & LOW_MASK) | (mid << 64);
-    let hi = hi_hi + (lo_hi >> 64) + (hi_lo >> 64) + (mid >> 64);
+    let hi = hi_hi
+        .saturating_add(lo_hi >> 64)
+        .saturating_add(hi_lo >> 64)
+        .saturating_add(mid >> 64);
     (hi, lo)
 }
 

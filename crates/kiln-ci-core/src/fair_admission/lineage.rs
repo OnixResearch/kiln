@@ -76,9 +76,15 @@ impl LineageProfile {
                 .get(account.parent.as_str())
                 .cloned()
                 .ok_or_else(|| err("admission_lineage_profile", "unknown or later parent"))?;
+            let next_depth = depth
+                .checked_add(1)
+                .ok_or_else(|| err("admission_lineage_profile", "account depth overflow"))?;
+            let next_children = children
+                .checked_add(1)
+                .ok_or_else(|| err("admission_lineage_profile", "account fan-out overflow"))?;
             if nodes.contains_key(&name)
-                || depth + 1 > self.max_depth
-                || children + 1 > self.max_children
+                || next_depth > self.max_depth
+                || next_children > self.max_children
                 || account.deadline_ms == 0
                 || account.deadline_ms > deadline
             {
@@ -90,12 +96,12 @@ impl LineageProfile {
             let left = subtract(&remaining, &account.allocation)?;
             nodes.insert(
                 account.parent.as_str().to_string(),
-                (depth, deadline, left, children + 1),
+                (depth, deadline, left, next_children),
             );
             nodes.insert(
                 name,
                 (
-                    depth + 1,
+                    next_depth,
                     account.deadline_ms,
                     account.allocation.clone(),
                     0,
@@ -164,7 +170,7 @@ impl AdmissionLedger {
         let mut newly = 0_u32;
         for member in self.descendants(account).into_keys() {
             if self.revoked.insert(member) {
-                newly += 1;
+                newly = newly.saturating_add(1);
             }
         }
         Ok(newly)
@@ -202,7 +208,19 @@ impl AdmissionLedger {
                         return Ok(Some(AdmissionReason::Cancelled));
                     }
                     AdmissionReason::Expired => return Ok(Some(AdmissionReason::Expired)),
-                    _ => {}
+                    AdmissionReason::Waiting
+                    | AdmissionReason::QueueFull
+                    | AdmissionReason::Denied
+                    | AdmissionReason::Incomplete
+                    | AdmissionReason::ProviderRejected
+                    | AdmissionReason::ProviderFailure
+                    | AdmissionReason::Unknown
+                    | AdmissionReason::Eligible
+                    | AdmissionReason::BudgetExhausted
+                    | AdmissionReason::Incompatible
+                    | AdmissionReason::Stale
+                    | AdmissionReason::ConcurrencyFull
+                    | AdmissionReason::Overloaded => {}
                 }
             }
             match &current.parent {
@@ -229,14 +247,20 @@ impl AdmissionLedger {
             .cloned()
             .ok_or_else(|| err("admission_lineage", "root allocation missing"))?;
         let members = self.descendants(root);
-        let mut usage = LineageUsage {
-            root: root.clone(),
-            accounts: members.len() as u32,
-            max_depth: members.values().copied().max().unwrap_or(0),
-            revoked: members
+        let account_count = u32::try_from(members.len())
+            .map_err(|_| err("admission_lineage", "lineage account count overflow"))?;
+        let revoked_count = u32::try_from(
+            members
                 .keys()
                 .filter(|id| self.revoked.contains(*id))
-                .count() as u32,
+                .count(),
+        )
+        .map_err(|_| err("admission_lineage", "revoked account count overflow"))?;
+        let mut usage = LineageUsage {
+            root: root.clone(),
+            accounts: account_count,
+            max_depth: members.values().copied().max().unwrap_or(0),
+            revoked: revoked_count,
             allocated,
             available: Amounts::new(),
             tentative: Amounts::new(),
@@ -264,7 +288,7 @@ impl AdmissionLedger {
                 ReservationState::Tentative => &mut usage.tentative,
                 ReservationState::Committed => &mut usage.held,
                 ReservationState::Unknown => {
-                    usage.unknown_operations += 1;
+                    usage.unknown_operations = usage.unknown_operations.saturating_add(1);
                     &mut usage.unknown
                 }
                 ReservationState::Rejected
@@ -314,7 +338,7 @@ impl AdmissionLedger {
             match &current.parent {
                 Some(parent) => {
                     cursor = parent;
-                    depth += 1;
+                    depth = depth.saturating_add(1);
                 }
                 None => {
                     return Ok(LineageExplanation {
@@ -339,7 +363,7 @@ impl AdmissionLedger {
                 if let Some(parent) = candidate.parent.as_ref().filter(|p| frontier.contains(*p))
                     && !members.contains_key(id)
                 {
-                    let depth = members.get(parent).copied().unwrap_or(0) + 1;
+                    let depth = members.get(parent).copied().unwrap_or(0).saturating_add(1);
                     members.insert(id.clone(), depth);
                     next.insert(id.clone());
                 }

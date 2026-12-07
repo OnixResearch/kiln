@@ -190,7 +190,7 @@ impl SelectedWorkHistory {
             SelectedWorkObservation::Unavailable { reason, refusal } => {
                 Some(refusal.clone().unwrap_or_else(|| reason.clone()))
             }
-            _ => None,
+            SelectedWorkObservation::NotObserved | SelectedWorkObservation::Admitted { .. } => None,
         };
         Ok(SelectedWorkSurface {
             intake: self.intake,

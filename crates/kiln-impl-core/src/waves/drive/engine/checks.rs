@@ -190,7 +190,11 @@ impl crate::waves::drive::schema::MemberObservation {
                     crate::selected_work::HoldReason::IncompleteEnumeration => {
                         crate::waves::drive::schema::EnumerationState::IncompleteLimit
                     }
-                    _ => crate::waves::drive::schema::EnumerationState::Complete,
+                    crate::selected_work::HoldReason::PhaseBlocked
+                    | crate::selected_work::HoldReason::UnitBlocked
+                    | crate::selected_work::HoldReason::DependencyBlocked => {
+                        crate::waves::drive::schema::EnumerationState::Complete
+                    }
                 };
                 if !(is_legacy_artifact && reason == crate::selected_work::HoldReason::PhaseBlocked)
                 {

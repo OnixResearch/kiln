@@ -140,12 +140,24 @@ impl crate::waves::batch::model::FanOutRun {
         };
         for child in &self.children {
             match child.status {
-                crate::waves::batch::model::FanoutChildStatus::Pending => counts.pending += 1,
-                crate::waves::batch::model::FanoutChildStatus::Active => counts.active += 1,
-                crate::waves::batch::model::FanoutChildStatus::Success => counts.success += 1,
-                crate::waves::batch::model::FanoutChildStatus::Failure => counts.failure += 1,
-                crate::waves::batch::model::FanoutChildStatus::Unknown => counts.unknown += 1,
-                crate::waves::batch::model::FanoutChildStatus::Skipped => counts.skipped += 1,
+                crate::waves::batch::model::FanoutChildStatus::Pending => {
+                    counts.pending = counts.pending.saturating_add(1);
+                }
+                crate::waves::batch::model::FanoutChildStatus::Active => {
+                    counts.active = counts.active.saturating_add(1);
+                }
+                crate::waves::batch::model::FanoutChildStatus::Success => {
+                    counts.success = counts.success.saturating_add(1);
+                }
+                crate::waves::batch::model::FanoutChildStatus::Failure => {
+                    counts.failure = counts.failure.saturating_add(1);
+                }
+                crate::waves::batch::model::FanoutChildStatus::Unknown => {
+                    counts.unknown = counts.unknown.saturating_add(1);
+                }
+                crate::waves::batch::model::FanoutChildStatus::Skipped => {
+                    counts.skipped = counts.skipped.saturating_add(1);
+                }
             }
         }
         counts

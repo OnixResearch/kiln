@@ -253,7 +253,17 @@ fn preference(reason: AdmissionReason) -> u8 {
         AdmissionReason::Waiting => 2,
         AdmissionReason::Stale => 3,
         AdmissionReason::Incomplete => 4,
-        _ => 5,
+        AdmissionReason::QueueFull
+        | AdmissionReason::Expired
+        | AdmissionReason::Denied
+        | AdmissionReason::ProviderRejected
+        | AdmissionReason::ProviderFailure
+        | AdmissionReason::Unknown
+        | AdmissionReason::CancellationRequested
+        | AdmissionReason::Cancelled
+        | AdmissionReason::BudgetExhausted
+        | AdmissionReason::Incompatible
+        | AdmissionReason::ConcurrencyFull => 5,
     }
 }
 
@@ -264,7 +274,7 @@ fn gate(
 ) -> AdmissionReason {
     if observation.readiness == ServingReadiness::Stale
         || observation.observed_at_ms > now_ms
-        || now_ms - observation.observed_at_ms > policy.max_snapshot_age_ms
+        || now_ms.saturating_sub(observation.observed_at_ms) > policy.max_snapshot_age_ms
         || now_ms >= observation.valid_until_ms
     {
         return AdmissionReason::Stale;
@@ -272,7 +282,11 @@ fn gate(
     match observation.readiness {
         ServingReadiness::Ready => {}
         ServingReadiness::Absent => return AdmissionReason::Incompatible,
-        _ => return AdmissionReason::Waiting,
+        ServingReadiness::Unknown
+        | ServingReadiness::Loading
+        | ServingReadiness::Draining
+        | ServingReadiness::Unavailable
+        | ServingReadiness::Stale => return AdmissionReason::Waiting,
     }
     let trusted = observation.origin != ServingOrigin::HostProbe;
     let slots = observation.remaining_slots.filter(|_| trusted);

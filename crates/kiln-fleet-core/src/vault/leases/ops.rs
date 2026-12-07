@@ -25,7 +25,7 @@ pub fn pending_mirror_effects(
     registry: &super::FleetClaimRegistry,
     coordinator: &str,
 ) -> crate::types::CoreResult<alloc::vec::Vec<super::ClaimEffect>> {
-    let mut effects = alloc::vec::Vec::with_capacity(registry.claims.len() * 2);
+    let mut effects = alloc::vec::Vec::with_capacity(registry.claims.len().saturating_mul(2));
     for claim in registry.claims.values() {
         if claim.claim_mirror == super::MirrorStatus::Pending {
             effects.push(super::checks::claim_effect(claim, coordinator)?);

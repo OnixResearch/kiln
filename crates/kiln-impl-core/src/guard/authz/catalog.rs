@@ -89,7 +89,7 @@ pub fn validate_entry_points(entries: &[EntryPoint]) -> crate::types::CoreResult
                 "entry point path and item must be bounded non-empty trimmed text",
             ));
         }
-        if entries.iter().skip(index + 1).any(|other| {
+        if entries.iter().skip(index.saturating_add(1)).any(|other| {
             other.path == entry.path && other.item == entry.item && other.class == entry.class
         }) {
             return Err(crate::types::Diagnostic::new(

@@ -771,7 +771,8 @@ fn derive_operation_id(
     active_leases: &[FencedResourceLeaseProof],
 ) -> Result<ContentId, EffectDenial> {
     let fence_bytes = highest_fence.to_be_bytes();
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(8 + active_leases.len() * 2);
+    let mut parts: Vec<&[u8]> =
+        Vec::with_capacity(8usize.saturating_add(active_leases.len().saturating_mul(2)));
     parts.push(request.repository.as_bytes());
     parts.push(canonical_ref.as_bytes());
     parts.push(request.candidate_id.as_str().as_bytes());

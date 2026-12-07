@@ -474,7 +474,21 @@ impl AdmissionLedger {
                 "admission_lineage_blocked",
                 match blocker {
                     AdmissionReason::Denied => "parent lineage budget is revoked",
-                    _ => "parent lineage is cancelled or expired",
+                    AdmissionReason::Waiting
+                    | AdmissionReason::QueueFull
+                    | AdmissionReason::Expired
+                    | AdmissionReason::Incomplete
+                    | AdmissionReason::ProviderRejected
+                    | AdmissionReason::ProviderFailure
+                    | AdmissionReason::Unknown
+                    | AdmissionReason::CancellationRequested
+                    | AdmissionReason::Cancelled
+                    | AdmissionReason::Eligible
+                    | AdmissionReason::BudgetExhausted
+                    | AdmissionReason::Incompatible
+                    | AdmissionReason::Stale
+                    | AdmissionReason::ConcurrencyFull
+                    | AdmissionReason::Overloaded => "parent lineage is cancelled or expired",
                 },
             ));
         }
@@ -504,7 +518,7 @@ impl AdmissionLedger {
             .get_mut(parent)
             .ok_or_else(|| err("admission_parent", "parent missing"))?;
         source.available = remaining;
-        source.children += 1;
+        source.children = source.children.saturating_add(1);
         self.quotas
             .insert(child.identity.clone(), child.available.clone());
         self.accounts.insert(child.identity.clone(), child);
@@ -554,7 +568,7 @@ impl AdmissionLedger {
                 .values()
                 .filter(|i| item_group(i, group.scope) == &group.group)
             {
-                count += 1;
+                count = count.saturating_add(1);
                 bytes = bytes
                     .checked_add(prior.bytes)
                     .ok_or_else(|| err("admission_arithmetic", "group byte overflow"))?;
@@ -1253,7 +1267,7 @@ impl AdmissionLedger {
         let policy = self.policy()?;
         if reply
             .retry_at_ms
-            .is_some_and(|at| at < now_ms || at - now_ms > policy.max_retry_after_ms)
+            .is_some_and(|at| at < now_ms || at.saturating_sub(now_ms) > policy.max_retry_after_ms)
         {
             return Err(err(
                 "admission_retry_after",
@@ -1465,7 +1479,9 @@ impl AdmissionLedger {
         now_ms: u64,
     ) -> CoreResult<AdmissionReason> {
         let policy = self.policy()?;
-        if retry_at_ms.is_some_and(|at| at < now_ms || at - now_ms > policy.max_retry_after_ms) {
+        if retry_at_ms
+            .is_some_and(|at| at < now_ms || at.saturating_sub(now_ms) > policy.max_retry_after_ms)
+        {
             return Err(err(
                 "admission_retry_after",
                 "eligibility delay exceeds policy",
@@ -1741,17 +1757,20 @@ impl AdmissionLedger {
                 AdmissionPhase::PreClaim | AdmissionPhase::PostClaim
             ) {
                 Some(
-                    self.items
-                        .values()
-                        .filter(|i| {
-                            i.campaign == item.campaign
-                                && i.order < item.order
-                                && matches!(
-                                    i.phase,
-                                    AdmissionPhase::PreClaim | AdmissionPhase::PostClaim
-                                )
-                        })
-                        .count() as u32,
+                    u32::try_from(
+                        self.items
+                            .values()
+                            .filter(|i| {
+                                i.campaign == item.campaign
+                                    && i.order < item.order
+                                    && matches!(
+                                        i.phase,
+                                        AdmissionPhase::PreClaim | AdmissionPhase::PostClaim
+                                    )
+                            })
+                            .count(),
+                    )
+                    .unwrap_or(u32::MAX),
                 )
             } else {
                 None

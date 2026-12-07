@@ -127,7 +127,7 @@ fn append_narrow_scopes(
             updated.extra_scopes.push(scope);
         }
     }
-    if 1 + updated.extra_scopes.len() > super::super::MAX_SCOPES_PER_CLAIM {
+    if 1usize.saturating_add(updated.extra_scopes.len()) > super::super::MAX_SCOPES_PER_CLAIM {
         return Err(crate::support::refusal(
             "fleet_claim_scopes",
             "scopes",

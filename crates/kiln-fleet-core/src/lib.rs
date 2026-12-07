@@ -1,4 +1,12 @@
 #![no_std]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation
+    )
+)]
 //! Fleet orchestration of interactive coding agents, pure rules.
 //!
 //! Kiln is the claim authority for the agent fleet: it grants fenced, leased

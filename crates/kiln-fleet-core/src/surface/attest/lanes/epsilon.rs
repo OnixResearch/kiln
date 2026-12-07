@@ -50,7 +50,15 @@ pub fn prove_slurm_cairn_dag_launch(
             total_active_nodes,
             ..
         } => (launchable_nodes, total_active_nodes),
-        other => return Err(crate::surface::attest::ActionBlock::CairnDag(other)),
+        other @ (crate::cairn_dag::CairnDagLaunchability::RepositoryEmpty
+        | crate::cairn_dag::CairnDagLaunchability::NoActiveChanges
+        | crate::cairn_dag::CairnDagLaunchability::RootNotFound
+        | crate::cairn_dag::CairnDagLaunchability::RootArchived
+        | crate::cairn_dag::CairnDagLaunchability::RootAlreadyCompleted { .. }
+        | crate::cairn_dag::CairnDagLaunchability::AllTasksCompleted { .. }
+        | crate::cairn_dag::CairnDagLaunchability::DependencyCycle) => {
+            return Err(crate::surface::attest::ActionBlock::CairnDag(other));
+        }
     };
     let readiness = input
         .slurm

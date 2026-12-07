@@ -196,7 +196,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> alloc::string::String {
     }
     let mut end = max_bytes;
     while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+        end = end.saturating_sub(1);
     }
     alloc::string::String::from(text.get(..end).unwrap_or(""))
 }

@@ -1865,7 +1865,11 @@ fn explain_admitted_readiness(
                 let code = match model.state {
                     ServingState::Loading => "model_loading",
                     ServingState::Saturated => "inference_saturated",
-                    _ => "model_not_ready",
+                    ServingState::Configured
+                    | ServingState::ArtifactCached
+                    | ServingState::Warm
+                    | ServingState::Unavailable
+                    | ServingState::Unknown => "model_not_ready",
                 };
                 reasons.push(blocker(
                     code,

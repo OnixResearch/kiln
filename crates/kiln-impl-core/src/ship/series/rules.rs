@@ -167,7 +167,8 @@ fn validate_plan_layer(
     layer: &super::model::StackLayerPlan,
 ) -> crate::types::CoreResult<()> {
     let count = input.plan.layers.len();
-    let position = u32::try_from(index + 1).map_err(|_| super::order::layer_refusal())?;
+    let next_index = index.checked_add(1).ok_or_else(super::order::layer_refusal)?;
+    let position = u32::try_from(next_index).map_err(|_| super::order::layer_refusal())?;
     let (parent, base_branch) = match index
         .checked_sub(1)
         .and_then(|below| input.plan.layers.get(below))
@@ -175,7 +176,7 @@ fn validate_plan_layer(
         None => (&input.plan.base, &input.plan.trunk_branch),
         Some(below) => (&below.candidate, &below.branch),
     };
-    let is_verified = if index + 1 == count {
+    let is_verified = if next_index == count {
         layer.candidate == input.handoff.candidate
             && layer.tree == input.handoff.tree
             && layer.verification == *verification_identity

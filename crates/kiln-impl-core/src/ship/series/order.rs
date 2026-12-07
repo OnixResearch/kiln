@@ -80,7 +80,10 @@ pub fn stack_gate(
     let mut has_landed_below = true;
     let mut gates = alloc::vec::Vec::with_capacity(states.len());
     for (index, state) in states.iter().enumerate() {
-        let layer = u32::try_from(index + 1).map_err(|_| layer_refusal())?;
+        let layer = index
+            .checked_add(1)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(layer_refusal)?;
         let own = match state {
             super::model::LayerState::Integrated if has_landed_below => {
                 super::model::LayerGate::Integrated
@@ -140,7 +143,10 @@ pub fn admit_stack_integration(
         .zip(&publication.pull_requests)
         .enumerate()
     {
-        let position = u32::try_from(index + 1).map_err(|_| integration_refusal())?;
+        let position = index
+            .checked_add(1)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(integration_refusal)?;
         if landed.position != position
             || &landed.pull_request != pull
             || landed.candidate != layer.candidate

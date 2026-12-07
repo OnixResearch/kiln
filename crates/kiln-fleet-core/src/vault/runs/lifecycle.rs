@@ -119,7 +119,16 @@ fn apply_observation(
                     cause: cause("start failed", &reason)?,
                 }
             }
-            _ => return Err(transition("only a starting session can fail to start")),
+            super::SessionState::Prompted
+            | super::SessionState::Working
+            | super::SessionState::Blocked { .. }
+            | super::SessionState::Ready { .. }
+            | super::SessionState::HandoffReceived { .. }
+            | super::SessionState::Captured
+            | super::SessionState::Failed { .. }
+            | super::SessionState::Cancelled { .. } => {
+                return Err(transition("only a starting session can fail to start"));
+            }
         },
         super::Observation::Prompted => {
             if !matches!(state, super::SessionState::Starting) && !state.promptable() {
@@ -138,9 +147,17 @@ fn apply_observation(
             | super::SessionState::Ready { .. } => super::SessionState::Failed {
                 cause: "agent gone before handoff".to_string(),
             },
-            _ => state.clone(),
+            super::SessionState::HandoffReceived { .. }
+            | super::SessionState::Captured
+            | super::SessionState::Failed { .. }
+            | super::SessionState::Cancelled { .. } => state.clone(),
         },
-        other => return apply_terminal_observation(next_session, state, other),
+        other @ (super::Observation::Handoff { .. }
+        | super::Observation::Captured
+        | super::Observation::CaptureFailed { .. }
+        | super::Observation::Cancelled { .. }) => {
+            return apply_terminal_observation(next_session, state, other);
+        }
     };
     Ok(ObservationStep::Transition(next_state))
 }
@@ -165,10 +182,20 @@ fn apply_terminal_observation(
                 {
                     return Ok(ObservationStep::Unchanged);
                 }
-                state if state.promptable() => {
+                super::SessionState::Prompted
+                | super::SessionState::Working
+                | super::SessionState::Blocked { .. }
+                | super::SessionState::Ready { .. } => {
                     super::SessionState::HandoffReceived { commit: handed_off }
                 }
-                _ => return Err(transition("the session cannot hand off")),
+                super::SessionState::Placing
+                | super::SessionState::Starting
+                | super::SessionState::HandoffReceived { .. }
+                | super::SessionState::Captured
+                | super::SessionState::Failed { .. }
+                | super::SessionState::Cancelled { .. } => {
+                    return Err(transition("the session cannot hand off"));
+                }
             }
         }
         super::Observation::Captured => match state {
@@ -177,7 +204,16 @@ fn apply_terminal_observation(
                 super::SessionState::Captured
             }
             super::SessionState::Captured => return Ok(ObservationStep::Unchanged),
-            _ => return Err(transition("only a received handoff can be captured")),
+            super::SessionState::Placing
+            | super::SessionState::Starting
+            | super::SessionState::Prompted
+            | super::SessionState::Working
+            | super::SessionState::Blocked { .. }
+            | super::SessionState::Ready { .. }
+            | super::SessionState::Failed { .. }
+            | super::SessionState::Cancelled { .. } => {
+                return Err(transition("only a received handoff can be captured"));
+            }
         },
         super::Observation::CaptureFailed { reason } => match state {
             super::SessionState::HandoffReceived { .. } => {
@@ -186,18 +222,38 @@ fn apply_terminal_observation(
                     cause: cause("capture failed", &reason)?,
                 }
             }
-            _ => return Err(transition("only a received handoff can fail capture")),
+            super::SessionState::Placing
+            | super::SessionState::Starting
+            | super::SessionState::Prompted
+            | super::SessionState::Working
+            | super::SessionState::Blocked { .. }
+            | super::SessionState::Ready { .. }
+            | super::SessionState::Captured
+            | super::SessionState::Failed { .. }
+            | super::SessionState::Cancelled { .. } => {
+                return Err(transition("only a received handoff can fail capture"));
+            }
         },
         super::Observation::Cancelled { cause: reason } => match state {
             super::SessionState::Cancelled { .. } => return Ok(ObservationStep::Unchanged),
             super::SessionState::Captured | super::SessionState::Failed { .. } => {
                 return Err(transition("the session has already ended"));
             }
-            _ => super::SessionState::Cancelled {
+            super::SessionState::Placing
+            | super::SessionState::Starting
+            | super::SessionState::Prompted
+            | super::SessionState::Working
+            | super::SessionState::Blocked { .. }
+            | super::SessionState::Ready { .. }
+            | super::SessionState::HandoffReceived { .. } => super::SessionState::Cancelled {
                 cause: cause("cancelled", &reason)?,
             },
         },
-        _ => state.clone(),
+        super::Observation::Started { .. }
+        | super::Observation::StartFailed { .. }
+        | super::Observation::Prompted
+        | super::Observation::Status { .. }
+        | super::Observation::Gone => state.clone(),
     };
     Ok(ObservationStep::Transition(next_state))
 }

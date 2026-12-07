@@ -207,7 +207,14 @@ impl ContinuationRecord {
                 self.next_eligible_ms =
                     now_ms.saturating_add(policy.backoff_ms(self.consecutive_failures));
             }
-            _ => {
+            super::model::BatchOutcome::OperationLimit
+            | super::model::BatchOutcome::Waiting
+            | super::model::BatchOutcome::AwaitingOwner
+            | super::model::BatchOutcome::AdmissionRefused
+            | super::model::BatchOutcome::Paused
+            | super::model::BatchOutcome::NeedsReplan
+            | super::model::BatchOutcome::Cancelled
+            | super::model::BatchOutcome::Complete => {
                 self.last_store_version = Some(store_version);
                 self.consecutive_failures = 0;
                 self.next_eligible_ms = 0;

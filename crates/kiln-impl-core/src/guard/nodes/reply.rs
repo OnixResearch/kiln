@@ -161,7 +161,7 @@ impl super::schema::HostOwnerProfile {
         }
         for (dimension, amount) in &self.per_work {
             if let Some(left) = free.get_mut(dimension) {
-                *left -= amount;
+                *left = left.saturating_sub(*amount);
             }
         }
         true

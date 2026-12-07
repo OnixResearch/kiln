@@ -24,21 +24,21 @@ pub(super) fn segment_matches(pattern: &str, text: &str) -> bool {
     while let Some(&tb) = txt.get(ti) {
         if pat.get(pi) == Some(&b'*') {
             star_pi = Some(pi);
-            pi += 1;
+            pi = pi.saturating_add(1);
             star_ti = ti;
         } else if pat.get(pi) == Some(&tb) || pat.get(pi) == Some(&b'?') {
-            pi += 1;
-            ti += 1;
+            pi = pi.saturating_add(1);
+            ti = ti.saturating_add(1);
         } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
+            pi = sp.saturating_add(1);
+            star_ti = star_ti.saturating_add(1);
             ti = star_ti;
         } else {
             return false;
         }
     }
     while pat.get(pi) == Some(&b'*') {
-        pi += 1;
+        pi = pi.saturating_add(1);
     }
     pi == pat.len()
 }
@@ -52,23 +52,23 @@ fn segments_match(pat: &[&str], path: &[&str], allow_prefix: bool) -> bool {
     while let Some(&seg) = path.get(ti) {
         if pat.get(pi) == Some(&"**") {
             star_pi = Some(pi);
-            pi += 1;
+            pi = pi.saturating_add(1);
             star_ti = ti;
         } else if pat.get(pi).is_some_and(|p| segment_matches(p, seg)) {
-            pi += 1;
-            ti += 1;
+            pi = pi.saturating_add(1);
+            ti = ti.saturating_add(1);
         } else if allow_prefix && pi == pat.len() {
             return true;
         } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
+            pi = sp.saturating_add(1);
+            star_ti = star_ti.saturating_add(1);
             ti = star_ti;
         } else {
             return false;
         }
     }
     while pat.get(pi) == Some(&"**") {
-        pi += 1;
+        pi = pi.saturating_add(1);
     }
     pi == pat.len()
 }
