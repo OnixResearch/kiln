@@ -28,6 +28,7 @@ pub const PINNED_REPOSITORY_FORMAT_VERSION: i64 = 0;
 /// Highest `core.repositoryformatversion` admitted; version 1 only with allowlisted extensions.
 pub const MAX_ADMITTED_REPOSITORY_FORMAT_VERSION: i64 = 1;
 const EXTENSIONS_ENTRY_PATTERN: &str = "^extensions\\.";
+const FORMAT_VERSION_ENTRY_PATTERN: &str = "^core\\.repositoryformatversion$";
 const EXTENSIONS_NAME_PREFIX: &str = "extensions.";
 const EXTENSION_RELATIVE_WORKTREES: &str = "relativeworktrees";
 const EXTENSION_OBJECT_FORMAT: &str = "objectformat";
@@ -222,17 +223,7 @@ impl LocalGitAdapter {
         // from the repository-local config; global/system layers are ignored.
         let local = local_config(repository)?;
         let format_version = match local.as_ref() {
-            Some(config) => match config.get_i64("core.repositoryformatversion") {
-                Ok(value) => value,
-                Err(error) if error.code() == ErrorCode::NotFound => {
-                    PINNED_REPOSITORY_FORMAT_VERSION
-                }
-                Err(_) => {
-                    return Err(feature_rejection(
-                        "Git repository format version is not an integer",
-                    ));
-                }
-            },
+            Some(config) => read_format_version(config)?,
             None => PINNED_REPOSITORY_FORMAT_VERSION,
         };
         admit_format_version(format_version).map_err(feature_rejection)?;
@@ -240,7 +231,7 @@ impl LocalGitAdapter {
             Some(config) => read_extension_entries(config)?,
             None => Vec::new(),
         };
-        admit_extensions(&extensions).map_err(feature_rejection)?;
+        admit_extensions(format_version, &extensions).map_err(feature_rejection)?;
         let replacement_objects = repository
             .references_glob("refs/replace/*")
             .map_err(git_failure)?
@@ -443,12 +434,18 @@ fn local_config(repository: &Repository) -> PortResult<Option<Config>> {
     }
 }
 
-fn read_extension_entries(config: &Config) -> PortResult<Vec<ExtensionEntry>> {
+/// Raw entries of the repository-local file matching `pattern`. Entries pulled in through
+/// `[include]`/`[includeIf]` are skipped: Git validates the format from the raw
+/// `.git/config` without following includes.
+fn read_local_entries(config: &Config, pattern: &str) -> PortResult<Vec<ExtensionEntry>> {
     let mut entries = Vec::new();
     config
-        .entries(Some(EXTENSIONS_ENTRY_PATTERN))
+        .entries(Some(pattern))
         .map_err(git_failure)?
         .for_each(|entry| {
+            if entry.include_depth() > 0 {
+                return;
+            }
             entries.push(ExtensionEntry {
                 name: String::from_utf8_lossy(entry.name_bytes()).into_owned(),
                 value: entry
@@ -458,6 +455,30 @@ fn read_extension_entries(config: &Config) -> PortResult<Vec<ExtensionEntry>> {
         })
         .map_err(git_failure)?;
     Ok(entries)
+}
+
+fn read_extension_entries(config: &Config) -> PortResult<Vec<ExtensionEntry>> {
+    read_local_entries(config, EXTENSIONS_ENTRY_PATTERN)
+}
+
+/// `core.repositoryformatversion` from the repository-local file; absent means the pinned
+/// default. Valueless, non-integer, or conflicting duplicate entries are rejected.
+fn read_format_version(config: &Config) -> PortResult<i64> {
+    let mut version: Option<i64> = None;
+    for entry in read_local_entries(config, FORMAT_VERSION_ENTRY_PATTERN)? {
+        let parsed = entry
+            .value
+            .as_deref()
+            .and_then(|value| Config::parse_i64(value).ok())
+            .ok_or_else(|| feature_rejection("Git repository format version is not an integer"))?;
+        if version.is_some_and(|previous| previous != parsed) {
+            return Err(feature_rejection(
+                "Git repository format version has conflicting values",
+            ));
+        }
+        version = Some(parsed);
+    }
+    Ok(version.unwrap_or(PINNED_REPOSITORY_FORMAT_VERSION))
 }
 
 /// Format 0, or format 1 whose `[extensions]` are validated by [`admit_extensions`].
@@ -471,12 +492,15 @@ fn admit_format_version(version: i64) -> Result<(), &'static str> {
     }
 }
 
-/// Admits only extensions this read-only adapter handles correctly:
-/// `relativeworktrees` (boolean; the adapter reads objects and refs through the
-/// common directory, which libgit2 resolves for relative worktree links) and
-/// `objectformat = sha1`. Everything else, valueless or conflicting entries
-/// included, is rejected.
-fn admit_extensions(entries: &[ExtensionEntry]) -> Result<(), &'static str> {
+/// Admits only extensions this read-only adapter handles correctly, and only for format
+/// version 1 (Git rejects `extensions.*` in version 0 repositories): `relativeworktrees`
+/// (boolean; the adapter reads objects and refs through the common directory, which
+/// libgit2 resolves for relative worktree links) and `objectformat = sha1`. Everything
+/// else, valueless or conflicting entries included, is rejected.
+fn admit_extensions(format_version: i64, entries: &[ExtensionEntry]) -> Result<(), &'static str> {
+    if format_version == 0 && !entries.is_empty() {
+        return Err("Git repository declares an extension in a version 0 repository");
+    }
     let mut relative_worktrees: Option<bool> = None;
     for entry in entries {
         let lowered = entry.name.to_ascii_lowercase();
@@ -957,17 +981,45 @@ mod tests {
         fs::remove_dir_all(path).unwrap_or_else(|_| unreachable!());
     }
 
-    fn assert_rejected(label: &str, version: &str, extensions: &str) {
+    fn failure_code(failure: &PortFailure) -> &str {
+        match failure {
+            PortFailure::Domain(diagnostic) => &diagnostic.code,
+            PortFailure::Infrastructure(failure)
+            | PortFailure::Retryable(failure)
+            | PortFailure::TimedOut(failure)
+            | PortFailure::Cancelled(failure)
+            | PortFailure::Unknown(failure) => &failure.code,
+        }
+    }
+
+    fn assert_rejected_with(label: &str, version: &str, extensions: &str, code: &str) {
         let (path, repository, _commit) = fixture(label);
         drop(repository);
         configure_format(&path, version, extensions);
         let adapter = adapter_for(&path);
-        assert!(adapter.observe().is_err(), "{label}: observe admitted");
-        assert!(
-            resolve_and_acquire(&adapter, profile().id).is_err(),
-            "{label}: resolve_and_acquire admitted"
+        let observed = adapter
+            .observe()
+            .err()
+            .unwrap_or_else(|| unreachable!("{label}: observe admitted"));
+        assert_eq!(
+            failure_code(&observed),
+            code,
+            "{label}: observe {observed:?}"
+        );
+        let resolved = resolve_and_acquire(&adapter, profile().id)
+            .err()
+            .unwrap_or_else(|| unreachable!("{label}: resolve_and_acquire admitted"));
+        assert_eq!(
+            failure_code(&resolved),
+            code,
+            "{label}: acquire {resolved:?}"
         );
         fs::remove_dir_all(path).unwrap_or_else(|_| unreachable!());
+    }
+
+    /// Rejections enforced by the adapter itself, not by libgit2 refusing to open.
+    fn assert_rejected(label: &str, version: &str, extensions: &str) {
+        assert_rejected_with(label, version, extensions, "git_repository_feature");
     }
 
     #[test]
@@ -989,27 +1041,12 @@ mod tests {
     #[test]
     fn unsupported_format_versions_and_extensions_fail_closed() {
         for (label, version, extensions) in [
-            ("v2", "2", "\trelativeworktrees = true\n"),
-            ("v2-bare", "2", ""),
             ("v-negative", "-1", ""),
-            ("v-text", "one", ""),
-            ("partialclone", "1", "\tpartialclone = origin\n"),
-            ("reftable", "1", "\trefstorage = reftable\n"),
-            ("unknown", "1", "\tunknownext = true\n"),
+            ("v0-unknown", "0", "\tunknownext = true\n"),
+            ("v0-relative", "0", "\trelativeworktrees = true\n"),
+            ("v0-sha1", "0", "\tobjectformat = sha1\n"),
             ("precious", "1", "\tpreciousobjects = true\n"),
             ("worktreeconfig", "1", "\tworktreeconfig = true\n"),
-            ("sha256", "1", "\tobjectformat = sha256\n"),
-            (
-                "sha256-with-relative",
-                "1",
-                "\tobjectformat = sha256\n\trelativeworktrees = true\n",
-            ),
-            (
-                "unknown-beside-allowed",
-                "1",
-                "\trelativeworktrees = true\n\tunknownext = true\n",
-            ),
-            ("v0-unknown", "0", "\tunknownext = true\n"),
             ("valueless", "1", "\trelativeworktrees\n"),
             ("non-boolean", "1", "\trelativeworktrees = maybe\n"),
             (
@@ -1017,28 +1054,116 @@ mod tests {
                 "1",
                 "\trelativeworktrees = true\n\trelativeworktrees = false\n",
             ),
+        ] {
+            assert_rejected(label, version, extensions);
+        }
+    }
+
+    /// Configurations libgit2 refuses to open; the adapter never sees them, so the
+    /// adapter's own admission of the same shapes is covered by the pure-function tests.
+    #[test]
+    fn libgit2_refusals_surface_as_infrastructure_failures() {
+        for (label, version, extensions) in [
+            ("v2", "2", "\trelativeworktrees = true\n"),
+            ("v2-bare", "2", ""),
+            ("v-text", "one", ""),
+            ("partialclone", "1", "\tpartialclone = origin\n"),
+            ("reftable", "1", "\trefstorage = reftable\n"),
+            ("sha256", "1", "\tobjectformat = sha256\n"),
+            (
+                "sha256-with-relative",
+                "1",
+                "\tobjectformat = sha256\n\trelativeworktrees = true\n",
+            ),
             (
                 "sha256-after-sha1",
                 "1",
                 "\tobjectformat = sha1\n\tobjectformat = sha256\n",
             ),
             ("subsection", "1", "[extensions \"x\"]\n\tfoo = true\n"),
+            ("unknown", "1", "\tunknownext = true\n"),
+            (
+                "unknown-beside-allowed",
+                "1",
+                "\trelativeworktrees = true\n\tunknownext = true\n",
+            ),
         ] {
-            assert_rejected(label, version, extensions);
+            assert_rejected_with(label, version, extensions, "git_infrastructure");
         }
+    }
+
+    fn append_include(path: &Path, included: &str) {
+        fs::write(path.join(".git/included.config"), included).unwrap_or_else(|_| unreachable!());
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(path.join(".git/config"))
+            .unwrap_or_else(|_| unreachable!());
+        file.write_all(b"[include]\n\tpath = included.config\n")
+            .unwrap_or_else(|_| unreachable!());
+    }
+
+    #[test]
+    fn included_format_version_cannot_lift_local_version() {
+        let (path, repository, _commit) = fixture("include-version");
+        drop(repository);
+        configure_format(&path, "2", "");
+        append_include(&path, "[core]\n\trepositoryformatversion = 1\n");
+        let adapter = adapter_for(&path);
+        let observed = adapter
+            .observe()
+            .err()
+            .unwrap_or_else(|| unreachable!("include-version: observe admitted"));
+        assert_eq!(
+            failure_code(&observed),
+            "git_repository_feature",
+            "{observed:?}"
+        );
+        fs::remove_dir_all(path).unwrap_or_else(|_| unreachable!());
+    }
+
+    #[test]
+    fn included_entries_are_skipped_when_reading_local_format() {
+        let (path, repository, _commit) = fixture("include-skip");
+        configure_format(&path, "2", "");
+        append_include(
+            &path,
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tunknownext = true\n",
+        );
+        let config = local_config(&repository)
+            .unwrap_or_else(|_| unreachable!())
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(read_format_version(&config).ok(), Some(2));
+        assert_eq!(read_extension_entries(&config).ok(), Some(Vec::new()));
+        drop(config);
+        drop(repository);
+        fs::remove_dir_all(path).unwrap_or_else(|_| unreachable!());
     }
 
     #[test]
     fn extension_allowlist_is_exact() {
-        assert_eq!(admit_extensions(&[]), Ok(()));
+        assert_eq!(admit_extensions(0, &[]), Ok(()));
+        assert_eq!(admit_extensions(1, &[]), Ok(()));
         assert_eq!(
-            admit_extensions(&[
-                entry("extensions.objectformat", Some("SHA1")),
-                entry("extensions.relativeworktrees", Some("true")),
-                entry("extensions.relativeworktrees", Some("yes")),
-            ]),
+            admit_extensions(
+                1,
+                &[
+                    entry("extensions.objectformat", Some("SHA1")),
+                    entry("extensions.relativeworktrees", Some("true")),
+                    entry("extensions.relativeworktrees", Some("yes")),
+                ]
+            ),
             Ok(())
         );
+        for version_zero_rejected in [
+            vec![entry("extensions.relativeworktrees", Some("true"))],
+            vec![entry("extensions.objectformat", Some("sha1"))],
+            vec![entry("extensions.unknownext", Some("true"))],
+        ] {
+            assert!(
+                admit_extensions(0, &version_zero_rejected).is_err(),
+                "{version_zero_rejected:?}"
+            );
+        }
         for rejected in [
             vec![entry("extensions.objectformat", Some("sha256"))],
             vec![entry("extensions.objectformat", None)],
@@ -1055,7 +1180,7 @@ mod tests {
             vec![entry("extensions.relativeworktrees.sub", Some("true"))],
             vec![entry("core.relativeworktrees", Some("true"))],
         ] {
-            assert!(admit_extensions(&rejected).is_err(), "{rejected:?}");
+            assert!(admit_extensions(1, &rejected).is_err(), "{rejected:?}");
         }
     }
 
