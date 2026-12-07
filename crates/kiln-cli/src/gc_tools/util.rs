@@ -9,9 +9,51 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_VEIN_DIR: &str = "/home/brittonr/git/OnixResearch/vein";
-pub const DEFAULT_VEIN_FALLBACK: &str = "/home/brittonr/git/OnixResearch/vein/target/release/vein";
 pub const SHA256_HEX_LEN: usize = 64;
+
+/// Resolve the user's home directory from `$HOME`.
+pub fn resolve_home_dir() -> Option<PathBuf> {
+    resolve_home_dir_from(std::env::var_os("HOME"))
+}
+
+fn resolve_home_dir_from(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    home.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Resolve the `vein` repository directory from explicit arg, `VEIN_DIR`,
+/// `ONIX_RESEARCH_DIR`, or `$HOME/git/OnixResearch/vein`.
+pub fn resolve_vein_dir(explicit: Option<&str>) -> Option<PathBuf> {
+    resolve_vein_dir_with(explicit, |key| std::env::var_os(key))
+}
+
+fn resolve_vein_dir_with<F>(explicit: Option<&str>, get_env: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    if let Some(dir) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = get_env("VEIN_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(research_dir) = get_env("ONIX_RESEARCH_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(research_dir).join("vein"));
+    }
+    resolve_home_dir_from(get_env("HOME"))
+        .map(|home| home.join("git").join("OnixResearch").join("vein"))
+}
+
+/// Resolve the fallback `vein` binary path inside `resolve_vein_dir(None)`.
+pub fn resolve_vein_fallback() -> Option<PathBuf> {
+    resolve_vein_fallback_with(|key| std::env::var_os(key))
+}
+
+fn resolve_vein_fallback_with<F>(get_env: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    resolve_vein_dir_with(None, get_env).map(|dir| dir.join("target/release/vein"))
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -687,7 +729,8 @@ pub fn resolve_or_build_vein(
     if let Some(hit) = resolve_vein_bin(vein_bin_opt) {
         return Ok(hit);
     }
-    let vdir = PathBuf::from(vein_dir_opt.unwrap_or(DEFAULT_VEIN_DIR));
+    let vdir = resolve_vein_dir(vein_dir_opt)
+        .ok_or_else(|| String::from("vein binary not found and VEIN_DIR/HOME is not set"))?;
     let rel_bin = vdir.join("target/release/vein");
     if is_executable_file(&rel_bin) {
         return Ok(fs::canonicalize(&rel_bin).unwrap_or(rel_bin));
@@ -740,8 +783,9 @@ pub fn resolve_vein_bin(explicit: Option<&str>) -> Option<PathBuf> {
     if let Some(hit) = which_executable("vein") {
         return Some(hit);
     }
-    let fallback = PathBuf::from(DEFAULT_VEIN_FALLBACK);
-    if is_executable_file(&fallback) {
+    if let Some(fallback) = resolve_vein_fallback()
+        && is_executable_file(&fallback)
+    {
         return fs::canonicalize(&fallback).ok().or(Some(fallback));
     }
     None
@@ -1278,5 +1322,54 @@ mod tests {
         assert_eq!(s.total_failed, 0);
         assert!(!s.any_failed_status);
         assert_eq!(s.matched_blocks, 2);
+    }
+
+    #[test]
+    fn resolve_vein_dir_uses_home_relative_default_and_env_overrides() {
+        use std::ffi::OsString;
+
+        let default_dir = resolve_vein_dir_with(None, |key| match key {
+            "HOME" => Some(OsString::from("/tmp/alice-home")),
+            _ => None,
+        });
+        assert_eq!(
+            default_dir,
+            Some(PathBuf::from("/tmp/alice-home/git/OnixResearch/vein"))
+        );
+
+        let research_override = resolve_vein_dir_with(None, |key| match key {
+            "HOME" => Some(OsString::from("/tmp/alice-home")),
+            "ONIX_RESEARCH_DIR" => Some(OsString::from("/srv/OnixResearch")),
+            _ => None,
+        });
+        assert_eq!(
+            research_override,
+            Some(PathBuf::from("/srv/OnixResearch/vein"))
+        );
+
+        let vein_override = resolve_vein_dir_with(None, |key| match key {
+            "HOME" => Some(OsString::from("/tmp/alice-home")),
+            "ONIX_RESEARCH_DIR" => Some(OsString::from("/srv/OnixResearch")),
+            "VEIN_DIR" => Some(OsString::from("/opt/vein")),
+            _ => None,
+        });
+        assert_eq!(vein_override, Some(PathBuf::from("/opt/vein")));
+
+        let explicit = resolve_vein_dir_with(Some("/custom/vein"), |key| match key {
+            "VEIN_DIR" => Some(OsString::from("/opt/vein")),
+            _ => None,
+        });
+        assert_eq!(explicit, Some(PathBuf::from("/custom/vein")));
+
+        let fallback = resolve_vein_fallback_with(|key| match key {
+            "HOME" => Some(OsString::from("/tmp/alice-home")),
+            _ => None,
+        });
+        assert_eq!(
+            fallback,
+            Some(PathBuf::from(
+                "/tmp/alice-home/git/OnixResearch/vein/target/release/vein"
+            ))
+        );
     }
 }

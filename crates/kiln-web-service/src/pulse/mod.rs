@@ -36,9 +36,8 @@ const CURRENT_SYSTEM_SYMLINK: &str = "/run/current-system";
 const ETC_HOSTNAME_PATH: &str = "/etc/hostname";
 const PROC_ROOT: &str = "/proc";
 const DRM_SYSFS_ROOT: &str = "/sys/class/drm";
-const DEFAULT_DEPLOY_RECEIPT_FALLBACK: &str = "/home/brittonr/.local/state/kiln-deploy/receipts";
-const DEFAULT_LATTICE_BIN_FALLBACK: &str = "/home/brittonr/.local/bin/lattice";
-const DEFAULT_WORKFLOWS_DIR_FALLBACK: &str = "/home/brittonr/git/OnixResearch/kiln/workflows";
+const RELATIVE_DEPLOY_RECEIPT_DIR: &str = ".local/state/kiln-deploy/receipts";
+const RELATIVE_WORKFLOWS_DIR: &str = "workflows";
 const DEFAULT_UNDERCLASS_MONITOR_SOCK: &str = "/run/underclass/monitor.sock";
 const DEFAULT_SWARM_NEWS_GROUP: &str = "bots.announce";
 const DEFAULT_SYSTEM_BIN_DIRS: &[&str] = &["/run/current-system/sw/bin", "/usr/bin", "/bin"];
@@ -375,23 +374,33 @@ pub(crate) fn scan_deploy_receipt_dir(dir: &Path) -> Vec<core::DeployReceiptSumm
     core::parse_and_sort_deploy_receipts(&raw_inputs)
 }
 
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    crate::host::env_var(key).and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    })
+}
+
 fn resolve_deploy_receipt_dir() -> PathBuf {
-    if let Some(dir) = crate::host::env_var("KILN_DEPLOY_RECEIPT_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    if let Some(dir) = non_empty_env_path("KILN_DEPLOY_RECEIPTS_DIR")
+        .or_else(|| non_empty_env_path("KILN_DEPLOY_RECEIPT_DIR"))
+    {
+        return dir;
+    }
+    if let Some(xdg_state) = non_empty_env_path("XDG_STATE_HOME") {
+        let candidate = xdg_state.join("kiln-deploy/receipts");
+        if candidate.is_dir() {
+            return candidate;
         }
     }
-    if let Some(home) = crate::host::env_var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            let candidate = PathBuf::from(trimmed).join(".local/state/kiln-deploy/receipts");
-            if candidate.is_dir() {
-                return candidate;
-            }
+    if let Some(home) = non_empty_env_path("HOME") {
+        let candidate = home.join(RELATIVE_DEPLOY_RECEIPT_DIR);
+        if candidate.is_dir() {
+            return candidate;
         }
+        return candidate;
     }
-    PathBuf::from(DEFAULT_DEPLOY_RECEIPT_FALLBACK)
+    PathBuf::from(RELATIVE_DEPLOY_RECEIPT_DIR)
 }
 
 fn collect_lattice_runs() -> Vec<core::LatticeRunSummary> {
@@ -432,30 +441,21 @@ fn fetch_lattice_runs_cli_bounded() -> Vec<core::LatticeRunSummary> {
 }
 
 fn find_lattice_executable() -> Option<PathBuf> {
-    if let Some(configured) = crate::host::env_var("KILN_LATTICE_BIN") {
-        let trimmed = configured.trim();
-        if !trimmed.is_empty() {
-            let path = PathBuf::from(trimmed);
-            if path.is_file() {
-                return Some(path);
-            }
+    for env_key in ["LATTICE_BIN", "KILN_LATTICE_BIN"] {
+        if let Some(path) = non_empty_env_path(env_key)
+            && path.is_file()
+        {
+            return Some(path);
         }
     }
     if let Some(found) = find_executable("lattice") {
         return Some(found);
     }
-    if let Some(home) = crate::host::env_var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            let candidate = PathBuf::from(trimmed).join(".local/bin/lattice");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    if let Some(home) = non_empty_env_path("HOME") {
+        let candidate = home.join(".local/bin/lattice");
+        if candidate.is_file() {
+            return Some(candidate);
         }
-    }
-    let fallback = PathBuf::from(DEFAULT_LATTICE_BIN_FALLBACK);
-    if fallback.is_file() {
-        return Some(fallback);
     }
     None
 }
@@ -529,14 +529,19 @@ fn load_workflow_node_titles(workflow: &str) -> BTreeMap<u32, String> {
 
 fn resolve_workflow_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(configured) = crate::host::env_var("KILN_WORKFLOWS_DIR") {
-        let trimmed = configured.trim();
-        if !trimmed.is_empty() {
-            dirs.push(PathBuf::from(trimmed));
-        }
+    if let Some(configured) = non_empty_env_path("KILN_WORKFLOWS_DIR") {
+        dirs.push(configured);
     }
-    dirs.push(PathBuf::from("workflows"));
-    dirs.push(PathBuf::from(DEFAULT_WORKFLOWS_DIR_FALLBACK));
+    dirs.push(PathBuf::from(RELATIVE_WORKFLOWS_DIR));
+    if let Some(workspace_root) = non_empty_env_path("KILN_WORKSPACE_ROOT") {
+        dirs.push(workspace_root.join(RELATIVE_WORKFLOWS_DIR));
+    }
+    if let Some(xdg_data) = non_empty_env_path("XDG_DATA_HOME") {
+        dirs.push(xdg_data.join("kiln/workflows"));
+    }
+    if let Some(home) = non_empty_env_path("HOME") {
+        dirs.push(home.join(".local/share/kiln/workflows"));
+    }
     dirs
 }
 
@@ -731,23 +736,23 @@ pub(crate) fn scan_lattice_runs_dir(dir: &Path) -> Vec<core::LatticeRunSummary> 
 }
 
 fn resolve_lattice_runs_dir() -> Option<PathBuf> {
-    if let Some(dir) = crate::host::env_var("KILN_LATTICE_RUNS_DIR") {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
+    if let Some(dir) = non_empty_env_path("KILN_LATTICE_RUNS_DIR") {
+        return Some(dir);
+    }
+    if let Some(xdg_state) = non_empty_env_path("XDG_STATE_HOME") {
+        for rel in ["lattice/runs", "kiln-lattice/runs"] {
+            let candidate = xdg_state.join(rel);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
         }
     }
-    let home = crate::host::env_var("HOME")?;
-    let trimmed = home.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let base = PathBuf::from(trimmed);
+    let home = non_empty_env_path("HOME")?;
     for rel in [
         ".local/state/lattice/runs",
         ".local/state/kiln-lattice/runs",
     ] {
-        let candidate = base.join(rel);
+        let candidate = home.join(rel);
         if candidate.is_dir() {
             return Some(candidate);
         }

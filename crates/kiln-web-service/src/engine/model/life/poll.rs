@@ -49,6 +49,10 @@ impl crate::engine::Engine {
         }
         let mut notifications = self.tick_automation()?;
         notifications.extend(self.tick_runbook_summary_notifications()?);
+        if let Err(error) = self.store.flush_expired_log_chunks() {
+            self.storage_failed = true;
+            return Err(error);
+        }
         Ok(notifications)
     }
 

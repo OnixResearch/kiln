@@ -115,6 +115,32 @@ pub(crate) fn publish_retained(
     Ok(())
 }
 
+/// Verify retained blob existence, ownership, permissions, link count, and exact
+/// byte length without reading or BLAKE3-hashing the retained contents.
+pub(crate) fn verify_retained_metadata(
+    directory: &std::path::Path,
+    id: &str,
+    length: usize,
+    digest: &str,
+) -> Result<(), String> {
+    if !hex_identity(id) || !hex_identity(digest) {
+        return Err("retained metadata invalid".into());
+    }
+    let meta = std::fs::symlink_metadata(directory.join(id))
+        .map_err(|_| "retained bytes unavailable")?;
+    let expected_len = u64::try_from(length).map_err(|_| "retained size invalid")?;
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.uid() != nix::unistd::geteuid().as_raw()
+        || meta.nlink() != 1
+        || meta.mode() & 0o777 != 0o600
+        || meta.len() != expected_len
+    {
+        return Err("retained ownership or size conflict".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn read_retained(
     directory: &std::path::Path,
     id: &str,

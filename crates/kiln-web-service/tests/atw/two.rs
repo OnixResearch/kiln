@@ -20,7 +20,7 @@ fn spawn_sse_subscriber(
             .await
             .map_err(super::support::err)?;
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: localhost:9443\r\nAuthorization: Bearer {}\r\n\r\n",
             spec.path, spec.token
         );
         stream

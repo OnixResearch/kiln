@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
@@ -12,7 +12,40 @@ use super::common::{
     sanitize_single_line, sha256_hex, shell_join, shell_quote, shell_split,
 };
 
-pub const DEFAULT_REPO: &str = "/home/brittonr/git/onix-core";
+pub const DEFAULT_REPO: &str = "~/git/onix-core";
+
+/// Resolve the user's home directory from `$HOME`.
+#[must_use]
+pub fn resolve_home_dir() -> Option<PathBuf> {
+    resolve_home_dir_from(std::env::var_os("HOME"))
+}
+
+fn resolve_home_dir_from(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    home.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Resolve the default `onix-core` repository path via `ONIX_CORE_DIR`,
+/// `ONIX_CORE_REPO`, and `$HOME`-relative discovery (`$HOME/git/onix-core`).
+#[must_use]
+pub fn resolve_default_repo() -> PathBuf {
+    resolve_default_repo_with(|key| std::env::var_os(key))
+}
+
+fn resolve_default_repo_with<F>(get_env: F) -> PathBuf
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    if let Some(dir) = get_env("ONIX_CORE_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(repo) = get_env("ONIX_CORE_REPO").filter(|v| !v.is_empty()) {
+        return PathBuf::from(repo);
+    }
+    if let Some(home) = resolve_home_dir_from(get_env("HOME")) {
+        return home.join("git").join("onix-core");
+    }
+    PathBuf::from(DEFAULT_REPO)
+}
 pub const DEFAULT_CLAIMS_URL: &str = "http://127.0.0.1:8095";
 pub const DEFAULT_LEASE_MINUTES: i64 = 30;
 pub const MIN_LEASE_MINUTES: i64 = 1;
@@ -182,7 +215,7 @@ pub fn is_local_host(host: &str, local_hostname: &str) -> bool {
 /// Read `deploy.targetHost` for `host` from `inventory/core/machines.ncl` if present.
 #[must_use]
 pub fn lookup_inventory_target_host(repo: &str, host: &str) -> Option<String> {
-    let machines_ncl = Path::new(repo)
+    let machines_ncl = expand_tilde(repo)
         .join("inventory")
         .join("core")
         .join("machines.ncl");
@@ -1056,4 +1089,37 @@ pub fn format_dry_run_plan(input: &DryRunPlanInput<'_>) -> String {
     }
 
     format!("{}\n", lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn resolve_default_repo_uses_home_relative_default() {
+        let repo = resolve_default_repo_with(|key| match key {
+            "HOME" => Some(OsString::from("/tmp/alice-home")),
+            _ => None,
+        });
+        assert_eq!(repo, PathBuf::from("/tmp/alice-home/git/onix-core"));
+    }
+
+    #[test]
+    fn resolve_default_repo_honors_env_overrides() {
+        let repo_dir = resolve_default_repo_with(|key| match key {
+            "HOME" => Some(OsString::from("/tmp/alice-home")),
+            "ONIX_CORE_DIR" => Some(OsString::from("/srv/onix-core")),
+            "ONIX_CORE_REPO" => Some(OsString::from("/srv/ignored")),
+            _ => None,
+        });
+        assert_eq!(repo_dir, PathBuf::from("/srv/onix-core"));
+
+        let repo_legacy = resolve_default_repo_with(|key| match key {
+            "HOME" => Some(OsString::from("/tmp/alice-home")),
+            "ONIX_CORE_REPO" => Some(OsString::from("/srv/onix-core-legacy")),
+            _ => None,
+        });
+        assert_eq!(repo_legacy, PathBuf::from("/srv/onix-core-legacy"));
+    }
 }

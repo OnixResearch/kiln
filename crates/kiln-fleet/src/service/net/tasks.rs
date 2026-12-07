@@ -51,31 +51,41 @@ impl SseTaskTracker {
     }
 }
 
-/// Lifecycle handle for a background Tokio runtime serving [`super::serve_async`].
+/// Lifecycle handle for a background Tokio runtime serving [`super::serve_async`]
+/// or [`super::serve_async_many_with_config`].
 #[derive(Debug)]
 pub struct AsyncRuntimeHandle {
-    local_addr: std::net::SocketAddr,
+    primary_addr: std::net::SocketAddr,
+    local_addrs: Vec<std::net::SocketAddr>,
     stop_tx: tokio::sync::watch::Sender<bool>,
     thread: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
 
 impl AsyncRuntimeHandle {
     pub(super) const fn new(
-        local_addr: std::net::SocketAddr,
+        primary_addr: std::net::SocketAddr,
+        local_addrs: Vec<std::net::SocketAddr>,
         stop_tx: tokio::sync::watch::Sender<bool>,
         thread: std::thread::JoinHandle<Result<(), String>>,
     ) -> Self {
         Self {
-            local_addr,
+            primary_addr,
+            local_addrs,
             stop_tx,
             thread: Some(thread),
         }
     }
 
-    /// Bound socket address of the async listener.
+    /// Primary bound socket address of the async listener.
     #[must_use]
     pub const fn local_addr(&self) -> std::net::SocketAddr {
-        self.local_addr
+        self.primary_addr
+    }
+
+    /// All bound socket addresses served by this shared async runtime.
+    #[must_use]
+    pub fn local_addrs(&self) -> &[std::net::SocketAddr] {
+        &self.local_addrs
     }
 
     /// Signal the background runtime to begin graceful shutdown.

@@ -55,6 +55,19 @@ pub(super) fn rewrite_watch_replay_params(raw: &str) -> String {
     parts.join("&")
 }
 
+pub(super) fn extract_watch_repo_filter(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    for pair in raw.split('&').filter(|part| !part.is_empty()) {
+        if let Some(("repo", val)) = pair.split_once('=') {
+            let decoded = val.replace("%2F", "/").replace("%2f", "/");
+            if !decoded.is_empty() {
+                return Some(decoded.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn into_shell_response(
     response: crate::http::Response,
 ) -> kiln_http_shell::HttpResponse {

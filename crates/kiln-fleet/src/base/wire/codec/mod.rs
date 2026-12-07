@@ -229,6 +229,7 @@ impl Response {
         kiln_http_shell::HttpResponse {
             status: self.status,
             body: self.body.clone(),
+            raw_json: None,
             html: self.html.clone(),
             text: self.text.clone(),
             sse: self.sse.clone(),

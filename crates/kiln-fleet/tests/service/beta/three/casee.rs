@@ -50,13 +50,30 @@ fn work_and_snapshot_endpoints_expose_exhausted_lattice_and_totals()
     let fixture = crate::support::harness::fixture()?;
     seed_exhausted_and_lattice_work(&fixture)?;
 
-    for path in ["/v1/work", "/v1/snapshot"] {
-        let resp = fixture.call(crate::support::harness::PEER, "GET", path, None);
-        assert_eq!(resp.status, 200, "{path}: {}", resp.body);
-        let work_obj = if path == "/v1/snapshot" {
-            resp.body.get("work").ok_or("missing work in snapshot")?
+    // Default /v1/snapshot omits inline work rows while preserving exact counts.
+    let slim_resp = fixture.call(crate::support::harness::PEER, "GET", "/v1/snapshot", None);
+    assert_eq!(slim_resp.status, 200, "{}", slim_resp.body);
+    let slim_work = slim_resp
+        .body
+        .get("work")
+        .ok_or("missing work in slim snapshot")?;
+    assert_eq!(slim_work.get("slim"), Some(&serde_json::json!(true)));
+    assert_eq!(slim_work.get("total_ranked"), Some(&serde_json::json!(2)));
+    assert_eq!(slim_work.get("total_blocked"), Some(&serde_json::json!(1)));
+    assert_eq!(slim_work.get("work_total"), Some(&serde_json::json!(3)));
+    assert_eq!(slim_work.get("ready_unclaimed"), Some(&serde_json::json!(1)));
+    assert!(slim_work.get("ranked").is_none());
+    assert!(slim_work.get("blocked").is_none());
+
+    for path in ["/v1/work", "/v1/snapshot?slim=false"] {
+        let work_obj = if path.starts_with("/v1/snapshot") {
+            let resp = fixture.call(crate::support::harness::PEER, "GET", path, None);
+            assert_eq!(resp.status, 200, "{path}: {}", resp.body);
+            resp.body.get("work").cloned().ok_or("missing work in snapshot")?
         } else {
-            &resp.body
+            let resp = fixture.call(crate::support::harness::PEER, "GET", path, None);
+            assert_eq!(resp.status, 200, "{path}: {}", resp.body);
+            resp.body
         };
         assert_eq!(work_obj.get("total_ranked"), Some(&serde_json::json!(2)));
         assert_eq!(work_obj.get("total_blocked"), Some(&serde_json::json!(1)));

@@ -276,12 +276,4 @@ impl ServiceContext {
             stop: &self.stop,
         }
     }
-
-    pub(crate) fn expected_host(&self) -> &str {
-        self.profile
-            .origin
-            .strip_prefix("https://")
-            .or_else(|| self.profile.origin.strip_prefix("http://"))
-            .unwrap_or("localhost")
-    }
 }

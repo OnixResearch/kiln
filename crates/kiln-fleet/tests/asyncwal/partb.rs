@@ -98,11 +98,31 @@ async fn assert_live_sse_watch(
     assert_eq!(claim_status, 201);
 
     sse_one
-        .read_until_contains("/v1/claims", std::time::Duration::from_secs(2))
+        .read_until_contains("sse-writer", std::time::Duration::from_secs(2))
         .await?;
+    assert!(
+        sse_one.text().contains("\"resource\":\"claim\""),
+        "{}",
+        sse_one.text()
+    );
+    assert!(
+        sse_one.text().contains("\"kind\":\"added\""),
+        "{}",
+        sse_one.text()
+    );
     sse_two
-        .read_until_contains("/v1/claims", std::time::Duration::from_secs(2))
+        .read_until_contains("sse-writer", std::time::Duration::from_secs(2))
         .await?;
+    assert!(
+        sse_two.text().contains("\"resource\":\"claim\""),
+        "{}",
+        sse_two.text()
+    );
+    assert!(
+        sse_two.text().contains("\"kind\":\"added\""),
+        "{}",
+        sse_two.text()
+    );
     Ok(())
 }
 

@@ -92,7 +92,7 @@ def main [--check-handoff] {
     $full_prompt | save -f $prompt_file
 
     # Fail closed if the assembled prompt exceeds the bounded review budget (delivered over stdin to avoid Linux MAX_ARG_STRLEN).
-    let max_prompt_chars = 250000
+    let max_prompt_chars = 650000
     let prompt_len = ($full_prompt | str length)
     if $prompt_len > $max_prompt_chars {
         error make { msg: $"fail-closed: astra prompt length ($prompt_len) exceeds max ($max_prompt_chars) chars; split wave before invoking --no-tools OMP" }

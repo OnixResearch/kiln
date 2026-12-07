@@ -24,11 +24,12 @@ pub(super) async fn route_async_request(
     }
 
     let is_read = super::query::is_read_method(&request.method);
-    let method = request.method.clone();
-    let path = request.path.clone();
     let peer_ip = peer.ip();
     let service = std::sync::Arc::clone(&ctx.service);
 
+    // Note: `service.handle` invokes `service.notify_watch()` on non-GET 2xx
+    // responses, publishing real typed `WatchEvent` deltas from `fleet_watch_log`
+    // onto the shared `WatchHub`.
     let outcome = if is_read {
         ctx.pool
             .read(move || service.handle(peer_ip, &request))
@@ -40,26 +41,9 @@ pub(super) async fn route_async_request(
     };
 
     match outcome {
-        Ok(response) => {
-            if !is_read
-                && (200..300).contains(&response.status)
-                && ctx.watch_hub.active_subscribers() > 0
-            {
-                let payload = serde_json::json!({
-                    "method": method,
-                    "path": path,
-                    "status": response.status,
-                })
-                .to_string();
-                let published = ctx.watch_hub.publish(payload);
-                if published == 0 {
-                    // Subscribers disconnected between the check and publish.
-                }
-            }
-            kiln_http_shell::async_server::AsyncHttpResponse::Buffered(
-                super::query::into_shell_response(response),
-            )
-        }
+        Ok(response) => kiln_http_shell::async_server::AsyncHttpResponse::Buffered(
+            super::query::into_shell_response(response),
+        ),
         Err(pool_error) => kiln_http_shell::async_server::AsyncHttpResponse::Buffered(
             pool_error.into_http_response(),
         ),
@@ -80,6 +64,7 @@ async fn handle_live_sse_watch(
         }
     };
 
+    let repo_filter = super::query::extract_watch_repo_filter(request.query.as_deref());
     let replay_request = crate::http::Request {
         method: request.method,
         path: request.path,
@@ -114,6 +99,11 @@ async fn handle_live_sse_watch(
     }
 
     let replay_events = extract_replay_events(&replay_response.body);
+    let head_rv = replay_response
+        .body
+        .get("head_rv")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
     let bookmark_json = replay_response
         .body
         .get("bookmark")
@@ -127,6 +117,8 @@ async fn handle_live_sse_watch(
         ctx.sse_shutdown,
         replay_events,
         bookmark_json,
+        head_rv,
+        repo_filter,
     ));
     ctx.sse_tasks.track(task);
 
@@ -145,12 +137,39 @@ fn extract_replay_events(body: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn should_forward_live_event(
+    payload: &str,
+    last_sent_rv: &mut u64,
+    repo_filter: Option<&str>,
+) -> bool {
+    let Ok(event) = serde_json::from_str::<kiln_fleet_core::watch::WatchEvent>(payload) else {
+        return true;
+    };
+    if event.rv <= *last_sent_rv {
+        return false;
+    }
+    *last_sent_rv = event.rv;
+    match repo_filter {
+        Some(needle) => {
+            event.key.to_ascii_lowercase().contains(needle)
+                || event
+                    .payload_json
+                    .as_deref()
+                    .is_some_and(|json| json.to_ascii_lowercase().contains(needle))
+        }
+        None => true,
+    }
+}
+
+// r[impl kiln.fleet.watch_log_delta_stream]
 async fn run_watch_sse_task(
     sender: kiln_http_shell::async_server::SseStreamSender,
     mut subscription: kiln_http_shell::watch_hub::WatchSubscription<String>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     replay_events: Vec<String>,
     bookmark_json: Option<String>,
+    mut last_sent_rv: u64,
+    repo_filter: Option<String>,
 ) {
     for event_json in replay_events {
         if sender.send_event(Some("watch"), &event_json).await.is_err() {
@@ -173,7 +192,9 @@ async fn run_watch_sse_task(
         };
         match next_item {
             Some(kiln_http_shell::watch_hub::WatchItem::Event(payload)) => {
-                if sender.send_event(Some("watch"), &payload).await.is_err() {
+                if should_forward_live_event(&payload, &mut last_sent_rv, repo_filter.as_deref())
+                    && sender.send_event(Some("watch"), &payload).await.is_err()
+                {
                     break;
                 }
             }

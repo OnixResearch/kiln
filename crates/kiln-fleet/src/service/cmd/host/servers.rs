@@ -139,17 +139,6 @@ pub(super) fn run_legacy_listeners(
     Ok(())
 }
 
-fn shutdown_async_handles(handles: Vec<crate::server::AsyncRuntimeHandle>) {
-    for handle in handles {
-        if let Err(shutdown_error) = handle.shutdown() {
-            crate::log::warn(
-                "server.shutdown_failed",
-                serde_json::json!({ "error": shutdown_error }),
-            );
-        }
-    }
-}
-
 pub(super) fn run_async_listeners(
     addresses: &[std::net::SocketAddr],
     service: &std::sync::Arc<crate::api::Service>,
@@ -157,21 +146,18 @@ pub(super) fn run_async_listeners(
     has_wal: bool,
 ) -> Result<(), String> {
     let limits = default_async_limits();
-    let mut async_handles = Vec::with_capacity(addresses.len());
-    for address in addresses {
-        match crate::server::spawn_async_runtime(*address, std::sync::Arc::clone(service), limits) {
-            Ok(handle) => async_handles.push(handle),
-            Err(error) => {
-                shutdown_async_handles(async_handles);
-                return Err(error);
-            }
-        }
-    }
+    let runtime_handle =
+        crate::server::spawn_async_listeners(addresses, std::sync::Arc::clone(service), limits)?;
     crate::log::info(
         "service.started",
         serde_json::json!({
             "machine": service.config.machine,
             "listen": service.config.listen,
+            "bound": runtime_handle
+                .local_addrs()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
             "dispatch": service.config.dispatch.enabled,
             "transport": "async",
             "wal": has_wal,
@@ -180,6 +166,11 @@ pub(super) fn run_async_listeners(
     if dispatch.join().is_err() {
         crate::log::warn("dispatch.thread_panicked", serde_json::json!({}));
     }
-    shutdown_async_handles(async_handles);
+    if let Err(shutdown_error) = runtime_handle.shutdown() {
+        crate::log::warn(
+            "server.shutdown_failed",
+            serde_json::json!({ "error": shutdown_error }),
+        );
+    }
     Ok(())
 }

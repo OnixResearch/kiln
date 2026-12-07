@@ -97,24 +97,42 @@ pub(in crate::gateway) fn find_work_repository(
 pub(in crate::gateway) fn parse_work_list_query(
     query: Option<&str>,
     principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
-) -> Result<Option<crate::gateway::core::WorkFilter>, crate::gateway::core::ReplyErr> {
+) -> Result<crate::gateway::core::WorkListQuery, crate::gateway::core::ReplyErr> {
     let Some(raw) = query else {
-        return Ok(None);
+        return Ok(crate::gateway::core::WorkListQuery::default());
     };
     if raw.is_empty() {
-        return Ok(None);
+        return Ok(crate::gateway::core::WorkListQuery::default());
     }
     let mut filter = crate::gateway::core::WorkFilter::empty();
+    let mut has_seen_filter = false;
     let mut has_seen_mine = false;
+    let mut limit: Option<usize> = None;
+    let mut cursor: Option<usize> = None;
     for pair in raw.split('&').filter(|part| !part.is_empty()) {
-        apply_work_query_param(&mut filter, &mut has_seen_mine, pair, principal)?;
+        apply_work_query_param(
+            &mut filter,
+            &mut has_seen_filter,
+            &mut has_seen_mine,
+            &mut limit,
+            &mut cursor,
+            pair,
+            principal,
+        )?;
     }
-    Ok(Some(filter))
+    Ok(crate::gateway::core::WorkListQuery {
+        filter: has_seen_filter.then_some(filter),
+        limit,
+        cursor,
+    })
 }
 
 fn apply_work_query_param(
     filter: &mut crate::gateway::core::WorkFilter,
+    has_seen_filter: &mut bool,
     has_seen_mine: &mut bool,
+    limit: &mut Option<usize>,
+    cursor: &mut Option<usize>,
     pair: &str,
     principal: &kiln_fleet_core::multi_user::PrincipalIdentity,
 ) -> Result<(), crate::gateway::core::ReplyErr> {
@@ -127,6 +145,7 @@ fn apply_work_query_param(
     };
     match key {
         "repo" if filter.repo.is_none() => {
+            *has_seen_filter = true;
             filter.repo = Some(crate::gateway::core::diag::decode_query_repo(value)?);
         }
         "owner" if filter.owner.is_none() => {
@@ -138,15 +157,18 @@ fn apply_work_query_param(
                     "owner must be non-empty single-line text within 128 bytes",
                 ));
             }
+            *has_seen_filter = true;
             filter.owner = Some(value.to_owned());
         }
         "tenant" if filter.tenant.is_none() => {
             let parsed = kiln_fleet_core::wire_types::TenantId::parse(value)
                 .map_err(|msg| crate::gateway::core::err_reply(400, "fleet_query", msg))?;
+            *has_seen_filter = true;
             filter.tenant = Some(parsed.into_inner());
         }
         "mine" if !*has_seen_mine => {
             *has_seen_mine = true;
+            *has_seen_filter = true;
             match value {
                 "true" => filter.mine_principal = Some(principal.display_name()),
                 "false" => {}
@@ -158,6 +180,43 @@ fn apply_work_query_param(
                     ));
                 }
             }
+        }
+        "limit" if limit.is_none() => {
+            let parsed = value.parse::<usize>().map_err(|_| {
+                crate::gateway::core::err_reply(
+                    400,
+                    "fleet_query",
+                    "limit must be a positive integer",
+                )
+            })?;
+            if parsed == 0 || parsed > crate::gateway::core::MAX_LISTED_WORK {
+                return Err(crate::gateway::core::err_reply(
+                    400,
+                    "fleet_query",
+                    format!(
+                        "limit must be within 1..={}",
+                        crate::gateway::core::MAX_LISTED_WORK
+                    ),
+                ));
+            }
+            *limit = Some(parsed);
+        }
+        "cursor" if cursor.is_none() => {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(crate::gateway::core::err_reply(
+                    400,
+                    "fleet_query",
+                    "cursor must be an unsigned integer offset",
+                ));
+            }
+            let parsed = value.parse::<usize>().map_err(|_| {
+                crate::gateway::core::err_reply(
+                    400,
+                    "fleet_query",
+                    "cursor must be an unsigned integer offset",
+                )
+            })?;
+            *cursor = Some(parsed);
         }
         _ => {
             return Err(crate::gateway::core::err_reply(

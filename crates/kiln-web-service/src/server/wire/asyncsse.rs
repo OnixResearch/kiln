@@ -57,8 +57,14 @@ pub(crate) struct SseDispatchInput {
 pub(crate) async fn handle_async_sse_route(
     input: SseDispatchInput,
 ) -> kiln_http_shell::async_server::AsyncHttpResponse {
-    let request =
-        super::asyncnet::convert::shell_request_to_internal(input.http_req, &input.context);
+    let request = match super::asyncnet::convert::shell_request_to_internal(input.http_req) {
+        Ok(request) => request,
+        Err(response) => {
+            return kiln_http_shell::async_server::AsyncHttpResponse::Buffered(
+                super::asyncnet::convert::api_response_to_shell(response),
+            );
+        }
+    };
     let is_cockpit_stream = matches!(input.sse_route, AsyncSseRoute::CockpitEvents);
     let ctx_for_auth = std::sync::Arc::clone(&input.context);
 
@@ -116,29 +122,51 @@ pub(crate) async fn handle_async_sse_route(
     kiln_http_shell::async_server::AsyncHttpResponse::SseStream(stream_handle)
 }
 
+// r[impl kiln.transport.async_sse_offload]
+async fn run_cockpit_snapshot_offloaded<F, T>(collect: F) -> Option<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(collect).await.ok()
+}
+
+async fn collect_cockpit_snapshot(
+    context: std::sync::Arc<super::state::ServiceContext>,
+) -> Option<(crate::server::bus::sse::CockpitEventFrames, String)> {
+    run_cockpit_snapshot_offloaded(move || {
+        let observed_at_ms = crate::host::wall_ms();
+        let mantle = context.mantle.status_snapshot(context.fleet.as_ref());
+        let pulse = crate::pulse::collect_pulse_snapshot(
+            context.fleet.as_ref(),
+            &mantle,
+            observed_at_ms,
+        );
+        let pulse_payload = crate::server::bus::sse::encode_fleet_pulse_payload(&pulse);
+        let (ci_ver, fleet_ver) = context.events.versions_snapshot();
+        let frames = crate::server::bus::sse::build_cockpit_event_frames(
+            &mantle,
+            context.fleet.is_some(),
+            ci_ver,
+            fleet_ver.as_deref(),
+            observed_at_ms,
+        );
+        (frames, pulse_payload)
+    })
+    .await
+}
+
 async fn pump_cockpit_sse_stream(
     sender: kiln_http_shell::async_server::SseStreamSender,
     context: std::sync::Arc<super::state::ServiceContext>,
     mut subscription: kiln_http_shell::watch_hub::WatchSubscription<String>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    let emit_snapshot = |ctx: &super::state::ServiceContext| {
-        let observed_at_ms = crate::host::wall_ms();
-        let mantle = ctx.mantle.status_snapshot(ctx.fleet.as_ref());
-        let pulse =
-            crate::pulse::collect_pulse_snapshot(ctx.fleet.as_ref(), &mantle, observed_at_ms);
-        let pulse_payload = crate::server::bus::sse::encode_fleet_pulse_payload(&pulse);
-        let (ci_ver, fleet_ver) = ctx.events.versions_snapshot();
-        let frames = crate::server::bus::sse::build_cockpit_event_frames(
-            &mantle,
-            ctx.fleet.is_some(),
-            ci_ver,
-            fleet_ver.as_deref(),
-            observed_at_ms,
-        );
-        (frames, pulse_payload)
+    let Some((initial, initial_pulse)) =
+        collect_cockpit_snapshot(std::sync::Arc::clone(&context)).await
+    else {
+        return;
     };
-    let (initial, initial_pulse) = emit_snapshot(&context);
     if sender
         .send_event(Some("mantle_status"), &initial.mantle_status)
         .await
@@ -170,7 +198,11 @@ async fn pump_cockpit_sse_stream(
             item = subscription.recv() => {
                 match item {
                     Some(_) => {
-                        let (frames, pulse_payload) = emit_snapshot(&context);
+                        let Some((frames, pulse_payload)) =
+                            collect_cockpit_snapshot(std::sync::Arc::clone(&context)).await
+                        else {
+                            break;
+                        };
                         if sender.send_event(Some("mantle_status"), &frames.mantle_status).await.is_err()
                             || sender.send_event(Some("fleet_summary"), &frames.fleet_summary).await.is_err()
                             || sender.send_event(Some(crate::pulse::PULSE_SSE_EVENT), &pulse_payload).await.is_err()
@@ -182,7 +214,11 @@ async fn pump_cockpit_sse_stream(
                 }
             }
             _ = heartbeat.tick() => {
-                let (frames, pulse_payload) = emit_snapshot(&context);
+                let Some((frames, pulse_payload)) =
+                    collect_cockpit_snapshot(std::sync::Arc::clone(&context)).await
+                else {
+                    break;
+                };
                 if sender.send_event(Some(crate::pulse::PULSE_SSE_EVENT), &pulse_payload).await.is_err()
                     || sender.send_event(Some("heartbeat"), &frames.heartbeat).await.is_err()
                 {
@@ -382,5 +418,74 @@ fn build_sse_ready_payload(
             ready_payload: String::new(),
             event_name: "mantle_status",
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // r[verify kiln.transport.async_sse_offload]
+    // r[verify kiln.transport.async_sse_offload.scenario]
+    #[test]
+    fn slow_cockpit_snapshot_offload_does_not_block_async_reactor() -> Result<(), String> {
+        // Use a single-threaded Tokio reactor so any synchronous sleep on the reactor thread
+        // would stall concurrent async HTTP work for the entire 300ms snapshot window.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("build runtime: {err}"))?;
+        rt.block_on(async {
+            let reactor_thread = std::thread::current().id();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+            let snapshot_task = tokio::spawn(super::run_cockpit_snapshot_offloaded(move || {
+                let worker_thread = std::thread::current().id();
+                let _ = started_tx.send(worker_thread);
+                // Block synchronously on the blocking thread pool until released (bounded 5s safety cap).
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                "cockpit_snapshot_ready"
+            }));
+
+            let worker_thread = tokio::time::timeout(std::time::Duration::from_secs(2), started_rx)
+                .await
+                .map_err(|_| "snapshot offload never started".to_owned())?
+                .map_err(|_| "snapshot offload dropped startup channel".to_owned())?;
+            assert_ne!(
+                worker_thread, reactor_thread,
+                "cockpit snapshot must execute off the Tokio reactor thread"
+            );
+
+            // While the blocking snapshot is parked indefinitely, concurrent async reactor work
+            // (simulating /api/health & /api/runs requests) must complete immediately.
+            let t0 = std::time::Instant::now();
+            let mut completed = 0_usize;
+            for idx in 0..8_usize {
+                let val = tokio::spawn(async move {
+                    tokio::task::yield_now().await;
+                    idx
+                })
+                .await
+                .map_err(|err| format!("reactor task join: {err}"))?;
+                assert_eq!(val, idx);
+                completed += 1;
+            }
+            assert_eq!(completed, 8);
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(150),
+                "reactor tasks stalled behind blocked snapshot: {:?}",
+                t0.elapsed()
+            );
+
+            // Release the blocked snapshot and confirm clean completion.
+            release_tx
+                .send(())
+                .map_err(|_| "failed to release snapshot".to_owned())?;
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), snapshot_task)
+                .await
+                .map_err(|_| "snapshot did not finish after release".to_owned())?
+                .map_err(|err| format!("snapshot join: {err}"))?;
+            assert_eq!(result, Some("cockpit_snapshot_ready"));
+            Ok(())
+        })
     }
 }

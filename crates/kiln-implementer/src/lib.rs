@@ -198,6 +198,26 @@ CREATE INDEX IF NOT EXISTS idx_fleet_claims_state_expires
     ON fleet_claims (state, expires_ms);
 CREATE INDEX IF NOT EXISTS idx_fleet_claims_scope_state
     ON fleet_claims (target, scope_path, state);
+CREATE TABLE IF NOT EXISTS fleet_claim_waiters (
+    ordinal INTEGER PRIMARY KEY,
+    waiter_id TEXT NOT NULL,
+    claim_id TEXT NOT NULL,
+    requested_at_ms INTEGER NOT NULL,
+    auto_carve_at_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fleet_claim_waiters_claim
+    ON fleet_claim_waiters (claim_id, auto_carve_at_ms);
+CREATE TABLE IF NOT EXISTS fleet_resource_leases (
+    lease_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    fence INTEGER NOT NULL,
+    expires_ms INTEGER NOT NULL,
+    holder_tool TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fleet_resource_leases_state_expires
+    ON fleet_resource_leases (state, expires_ms);
 CREATE TABLE IF NOT EXISTS fleet_machine_specs (
     host TEXT PRIMARY KEY,
     spec_generation INTEGER NOT NULL,
@@ -237,6 +257,79 @@ CREATE TABLE IF NOT EXISTS fleet_finalizers (
 );
 CREATE INDEX IF NOT EXISTS idx_fleet_finalizers_status_retry
     ON fleet_finalizers (status, next_retry_ms);
+CREATE TABLE IF NOT EXISTS fleet_sessions (
+    session_id TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL,
+    fence INTEGER NOT NULL,
+    work_id TEXT NOT NULL,
+    machine TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    state_tag TEXT NOT NULL,
+    ended INTEGER NOT NULL,
+    observed_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fleet_sessions_attempt
+    ON fleet_sessions (attempt_id, fence);
+CREATE INDEX IF NOT EXISTS idx_fleet_sessions_ended_observed
+    ON fleet_sessions (ended, observed_ms);
+CREATE TABLE IF NOT EXISTS fleet_session_placing (
+    attempt_id TEXT PRIMARY KEY,
+    fence INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fleet_decisions (
+    decision_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    is_open INTEGER NOT NULL,
+    raised_ms INTEGER NOT NULL,
+    closed_ms INTEGER,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fleet_decisions_session_open
+    ON fleet_decisions (session_id, is_open, raised_ms);
+CREATE TABLE IF NOT EXISTS fleet_swarms (
+    swarm_id TEXT PRIMARY KEY,
+    phase TEXT NOT NULL,
+    repair_round INTEGER NOT NULL,
+    board_next_seq INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fleet_swarms_phase_updated
+    ON fleet_swarms (phase, updated_ms);
+CREATE TABLE IF NOT EXISTS fleet_swarm_members (
+    swarm_id TEXT NOT NULL,
+    member_name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    state_label TEXT NOT NULL,
+    last_read_seq INTEGER NOT NULL,
+    observed_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (swarm_id, member_name)
+);
+CREATE INDEX IF NOT EXISTS idx_fleet_swarm_members_state
+    ON fleet_swarm_members (swarm_id, state_label);
+CREATE TABLE IF NOT EXISTS fleet_swarm_posts (
+    swarm_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    sender TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    posted_ms INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (swarm_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_fleet_swarm_posts_kind_ms
+    ON fleet_swarm_posts (swarm_id, kind, posted_ms);
+CREATE TABLE IF NOT EXISTS fleet_disruption_budgets (
+    ordinal INTEGER PRIMARY KEY,
+    budget_name TEXT NOT NULL,
+    max_unavailable INTEGER NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_fleet_disruption_budgets_name
+    ON fleet_disruption_budgets (budget_name);
 CREATE TABLE IF NOT EXISTS fleet_meta (
     meta_key TEXT PRIMARY KEY,
     meta_value TEXT NOT NULL
@@ -405,7 +498,7 @@ impl Implementer {
     /// Open or create the durable ledger. The caller owns single-writer
     /// placement; conditional claims still serialize through SQLite.
     pub fn open(path: &Path, enrollment: Enrollment) -> Result<Self, String> {
-        let connection = Connection::open(path).map_err(text)?;
+        let mut connection = Connection::open(path).map_err(text)?;
         connection
             .busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))
             .map_err(text)?;
@@ -413,6 +506,7 @@ impl Implementer {
             .pragma_update(None, "temp_store", "MEMORY")
             .map_err(text)?;
         connection.execute_batch(SCHEMA).map_err(text)?;
+        fleet::auto_migrate_legacy_fleet_if_needed(&mut connection)?;
         Ok(Self::with_connection(connection, path, enrollment))
     }
 
@@ -426,7 +520,7 @@ impl Implementer {
     /// WAL mode, or initialize the schema.
     // r[impl kiln.storage.wal_writer]
     pub fn open_wal(path: &Path, enrollment: Enrollment) -> Result<Self, String> {
-        let connection = Connection::open(path).map_err(text)?;
+        let mut connection = Connection::open(path).map_err(text)?;
         connection
             .busy_timeout(Duration::from_millis(WAL_BUSY_TIMEOUT_MS))
             .map_err(text)?;
@@ -451,6 +545,7 @@ impl Implementer {
             .pragma_update(None, "temp_store", "MEMORY")
             .map_err(text)?;
         connection.execute_batch(SCHEMA).map_err(text)?;
+        fleet::auto_migrate_legacy_fleet_if_needed(&mut connection)?;
         Ok(Self::with_connection(connection, path, enrollment))
     }
 
@@ -597,7 +692,7 @@ impl Implementer {
             authority_profile: AuthoritySelection::Absent,
             authority_last: None,
             clock_ms: None,
-            dual_write_mode: DualWriteMode::Enabled,
+            dual_write_mode: DualWriteMode::NormalizedOnly,
         }
     }
 

@@ -117,25 +117,14 @@ fn tamper_log_metadata(
 ) -> crate::support::TestResult {
     let database = rusqlite::Connection::open(profile.state_directory.join("service.sqlite"))
         .map_err(crate::support::err)?;
-    let bytes: Vec<u8> = database
-        .query_row("SELECT state FROM service_state WHERE id=1", [], |row| {
-            row.get(0)
-        })
-        .map_err(crate::support::err)?;
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(crate::support::err)?;
     let run_id = crate::support::client::str_field(run, "id")?;
-    let pointer = format!("/runs/{run_id}/logs/0/truncated");
-    *state
-        .pointer_mut(&pointer)
-        .ok_or_else(|| "stored chunk missing".to_owned())? = serde_json::json!(true);
-    let encoded = serde_json::to_vec(&state).map_err(crate::support::err)?;
-    database
+    let changed = database
         .execute(
-            "UPDATE service_state SET state=?1 WHERE id=1",
-            rusqlite::params![encoded],
+            "UPDATE run_log_chunks SET truncated=1 WHERE run_id=?1 AND seq=0",
+            rusqlite::params![run_id],
         )
         .map_err(crate::support::err)?;
+    assert_eq!(changed, 1, "expected relational log chunk row for {run_id}");
     Ok(())
 }
 
@@ -184,10 +173,20 @@ fn assert_tamper_case(tamper: &str) -> crate::support::TestResult {
     if tamper == "metadata" {
         tamper_log_metadata(&profile, &run)?;
     }
-    assert!(
-        crate::support::env::try_open(profile, backend).is_err(),
-        "recovered {tamper}"
-    );
+    if tamper == "bytes" {
+        // Same-length byte corruption is deferred from boot hashing and caught fail-closed on read/verify.
+        let mut reopened = crate::support::env::open(profile, backend)?;
+        assert!(reopened.verify_retained_blobs().is_err());
+        assert_eq!(
+            crate::support::chunks::read_capture(&mut reopened, &path, "stdout", 0, 6)?.status,
+            503
+        );
+    } else {
+        assert!(
+            crate::support::env::try_open(profile, backend).is_err(),
+            "recovered {tamper}"
+        );
+    }
     Ok(())
 }
 

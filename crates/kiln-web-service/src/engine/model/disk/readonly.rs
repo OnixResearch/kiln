@@ -49,7 +49,7 @@ pub(super) fn read_state_snapshot(
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|_| "database version unavailable")?;
-    if version != 1 {
+    if !matches!(version, 1 | 2) {
         return Err("service database schema version unsupported".into());
     }
     let state_length: i64 = connection
@@ -78,6 +78,8 @@ pub(super) fn read_state_snapshot(
     }
     let mut state: crate::engine::model::DurableState =
         serde_json::from_slice(&bytes).map_err(|_| "durable state is malformed")?;
+    let rehydrated = super::db::rehydrate_relational_media(connection, &mut state)?;
+    state.version = state.version.saturating_add(rehydrated);
     super::audit::bounds::validate(&state, &profile.bounds)?;
     if state
         .enrolled

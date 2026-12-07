@@ -21,7 +21,8 @@ pub fn validate_rpc_query(
     }
     let is_empty_allowed = matches!(
         spec.id,
-        "fleet.watch"
+        "fleet.snapshot"
+            | "fleet.watch"
             | "fleet.version"
             | "fleet.swarms.board.read"
             | "fleet.swarms.graph"
@@ -37,7 +38,8 @@ pub fn validate_rpc_query(
     }
     let should_skip_empty_pairs = matches!(
         spec.id,
-        "fleet.watch"
+        "fleet.snapshot"
+            | "fleet.watch"
             | "fleet.version"
             | "fleet.work.list"
             | "fleet.windows.list"

@@ -50,6 +50,7 @@ impl crate::gateway::core::Service {
         seed::seed_initial_scheduling_state(&config, &store);
         let (workload_identity_key_path, workload_issuer) = seed::build_workload_issuer(&config)?;
         let initial_live_policy = seed::initial_live_policy(&config);
+        let initial_watch_rv = initial_head_rv(&store);
         let slurm =
             std::sync::Arc::new(crate::slurm::SlurmClusterBridge::new(config.slurm.clone()));
         let slurm_provisioner = std::sync::Arc::new(
@@ -74,6 +75,8 @@ impl crate::gateway::core::Service {
                 std::sync::Mutex::new(0),
                 std::sync::Condvar::new(),
             )),
+            watch_hub: std::sync::RwLock::new(kiln_http_shell::watch_hub::WatchHub::new()),
+            watch_publish_rv: std::sync::Mutex::new(initial_watch_rv),
             workload_issuer: std::sync::Mutex::new(workload_issuer),
             workload_identity_key_path,
             live_policy: std::sync::RwLock::new(initial_live_policy),
@@ -196,4 +199,18 @@ impl crate::gateway::core::Service {
             None => Ok(Vec::new()),
         }
     }
+}
+
+fn initial_head_rv(store: &crate::store::Store) -> u64 {
+    if !store.database.exists() {
+        return 0;
+    }
+    if let Some(rv) = store.fleet_head_rv_read_only() {
+        return rv;
+    }
+    store
+        .open_route("GET /v1/watch")
+        .ok()
+        .and_then(|mut pool| pool.implementer_mut().ok().and_then(|imp| imp.fleet_head_rv().ok()))
+        .unwrap_or(0)
 }

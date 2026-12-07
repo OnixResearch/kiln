@@ -356,14 +356,14 @@ def main [] {
             error make { msg: $"fail-closed: jj diff --git failed [rc=($raw.exit_code)]" }
         }
         let lines_all = ($raw.stdout | lines)
-        let max_lines = 2800
+        let max_lines = 15000
         if ($lines_all | length) > $max_lines {
-            # For large multi-crate implementation waves, emit a bounded excerpt plus full per-file diff stat
+            # For extra-large multi-crate implementation waves, emit a bounded excerpt plus full per-file diff stat
             # so the review stays under the stdin prompt budget while preserving full file/symbol visibility.
             let stat_code = (^jj diff -r "@" --stat ...$code_files | complete)
-            let head_part = ($lines_all | first 1800 | str join "\n")
-            let tail_part = ($lines_all | last 400 | str join "\n")
-            $"# Code Diff Stat [($lines_all | length) total lines across ($code_files | length) files]\n($stat_code.stdout | str trim)\n\n# First 1800 Diff Lines\n($head_part)\n\n# ...[($lines_all | length) total lines; omitted middle; see full stat & test logs]...\n\n# Last 400 Diff Lines\n($tail_part)"
+            let head_part = ($lines_all | first 6000 | str join "\n")
+            let tail_part = ($lines_all | last 2000 | str join "\n")
+            $"# Code Diff Stat [($lines_all | length) total lines across ($code_files | length) files]\n($stat_code.stdout | str trim)\n\n# First 6000 Diff Lines\n($head_part)\n\n# ...[($lines_all | length) total lines; omitted middle; see full stat & test logs]...\n\n# Last 2000 Diff Lines\n($tail_part)"
         } else {
             $lines_all | str join "\n"
         }
@@ -501,9 +501,32 @@ def main [] {
     let targeted_res = (^cargo test --locked ...$pkg_args | complete)
     let conf_res = (^cargo test --locked -p kiln-conformance --test repo_invariants --test cairn_policy_drift | complete)
 
-    let targeted_tail = ($"($targeted_res.stdout)($targeted_res.stderr)" | lines | last 60 | str join "\n")
-    let conf_tail = ($"($conf_res.stdout)($conf_res.stderr)" | lines | last 60 | str join "\n")
-    let inv_tail = ($"($inv_ratchet.stdout)($inv_ratchet.stderr)" | lines | last 30 | str join "\n")
+    let targeted_stdout_lines = (
+        $targeted_res.stdout
+        | lines
+        | where {|l| ($l | str starts-with "running ") or ($l | str starts-with "test ") or ($l | str contains "FAILED") or ($l | str contains "failures:") }
+    )
+    let targeted_summary_lines = ($targeted_stdout_lines | where {|l| ($l | str starts-with "running ") or ($l | str starts-with "test result:") or ($l | str contains "FAILED") })
+    let targeted_named_lines = (
+        if ($targeted_stdout_lines | length) <= 1600 {
+            $targeted_stdout_lines
+        } else {
+            $targeted_stdout_lines | first 1200 | append ["...(truncated middle test lines; all test result summaries preserved above)..."] | append ($targeted_stdout_lines | last 400)
+        }
+    )
+    let targeted_stderr_tail = ($targeted_res.stderr | lines | where {|l| ($l | str contains "Running ") or ($l | str contains "error") or ($l | str contains "Doc-tests") } | last 80)
+    let targeted_tail = ([
+        "### Test Suite Summaries (all binaries)"
+        ($targeted_summary_lines | str join "\n")
+        ""
+        "### Cargo Test Binaries (stderr)"
+        ($targeted_stderr_tail | str join "\n")
+        ""
+        "### Named Test Results (stdout)"
+        ($targeted_named_lines | str join "\n")
+    ] | str join "\n")
+    let conf_tail = ($"($conf_res.stdout)\n($conf_res.stderr)" | lines | where {|l| not ($l | str trim | is-empty) } | last 80 | str join "\n")
+    let inv_tail = ($"($inv_ratchet.stdout)\n($inv_ratchet.stderr)" | lines | where {|l| not ($l | str trim | is-empty) } | last 40 | str join "\n")
 
     # Re-read jj commit_id AFTER all checks to prove the working tree never drifted during verification.
     let commit_after_res = (^jj log -r "@" -n 1 --no-graph -T "commit_id" | complete)

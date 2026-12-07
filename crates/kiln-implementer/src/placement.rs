@@ -14,7 +14,7 @@ use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 
 use crate::authority_bridge::DispatchGate;
-use crate::fleet::{FLEET_STATE_KIND, FLEET_STATE_SCHEMA, FleetState};
+use crate::fleet::{FleetState, load_fleet_with_mode, save_fleet_with_mode};
 use crate::{
     ATTEMPT_KIND, Implementer, TRANSPORT_LAUNCH_KIND, WORK_KIND, authorize_reservation, diagnostic,
     load, save, text,
@@ -217,10 +217,7 @@ impl Implementer {
         if launches.recall(attempt_id).is_some() {
             return Ok(false);
         }
-        let (fleet, _) = load::<FleetState>(&tx, FLEET_STATE_KIND)?;
-        if fleet.schema != FLEET_STATE_SCHEMA {
-            return Err("fleet_state_schema: fleet state schema is unsupported".into());
-        }
+        let (fleet, _) = load_fleet_with_mode(&tx, self.dual_write_mode)?;
         if fleet.sessions.for_attempt(attempt_id).is_some() {
             return Ok(false);
         }
@@ -260,7 +257,7 @@ impl Implementer {
         let (plan, _) = load::<Option<MovePlan>>(&tx, &move_row(identity))?;
         let result = if let Some(plan) = plan {
             let (attempts, _) = load::<AttemptLedger>(&tx, ATTEMPT_KIND)?;
-            let (fleet, _) = load::<FleetState>(&tx, FLEET_STATE_KIND)?;
+            let (fleet, _) = load_fleet_with_mode(&tx, self.dual_write_mode)?;
             Some(move_status(plan, &attempts, &fleet, now_ms))
         } else {
             None
@@ -293,10 +290,7 @@ impl Implementer {
             })
             .map_err(text)?;
         let (mut attempts, version) = load::<AttemptLedger>(&tx, ATTEMPT_KIND)?;
-        let (fleet, _) = load::<FleetState>(&tx, FLEET_STATE_KIND)?;
-        if fleet.schema != FLEET_STATE_SCHEMA {
-            return Err("fleet_state_schema: fleet state schema is unsupported".into());
-        }
+        let (fleet, _) = load_fleet_with_mode(&tx, self.dual_write_mode)?;
         let receipt = expected.map(move_row);
         if let Some(key) = &receipt {
             let (plan, _) = load::<Option<MovePlan>>(&tx, key)?;
@@ -379,7 +373,7 @@ impl Implementer {
         let (plan, _) = load::<Option<SplitPlan>>(&transaction, &row(identity))?;
         let result = if let Some(plan) = plan {
             let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
-            let (fleet, _) = load::<FleetState>(&transaction, FLEET_STATE_KIND)?;
+            let (fleet, _) = load_fleet_with_mode(&transaction, self.dual_write_mode)?;
             Some(status(plan, &attempts, &fleet, now_ms))
         } else {
             None
@@ -442,7 +436,7 @@ impl Implementer {
         let (split, _) = load::<Option<ContentId>>(&transaction, &unit_row(&session.attempt))?;
         let (moved, _) =
             load::<Option<MovePlan>>(&transaction, &moved_attempt_row(&session.attempt))?;
-        let (fleet, _) = load::<FleetState>(&transaction, FLEET_STATE_KIND)?;
+        let (fleet, _) = load_fleet_with_mode(&transaction, self.dual_write_mode)?;
         if session.state != kiln_core::fleet::SessionState::Placing
             || fleet.sessions.sessions.get(&session.identity) != Some(session)
         {
@@ -530,10 +524,8 @@ impl Implementer {
             })
             .map_err(text)?;
         let (mut attempts, version) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
-        let (mut fleet, fleet_version) = load::<FleetState>(&transaction, FLEET_STATE_KIND)?;
-        if fleet.schema != FLEET_STATE_SCHEMA {
-            return Err("fleet_state_schema: fleet state schema is unsupported".into());
-        }
+        let (mut fleet, fleet_version) = load_fleet_with_mode(&transaction, self.dual_write_mode)?;
+        let before_fleet = fleet.clone();
         let receipt_row = expected.map(row);
         if let Some(key) = &receipt_row {
             let (plan, _) = load::<Option<SplitPlan>>(&transaction, key)?;
@@ -631,7 +623,13 @@ impl Implementer {
         }
         if let Some(key) = receipt_row {
             save(&transaction, ATTEMPT_KIND, version, &attempts)?;
-            save(&transaction, FLEET_STATE_KIND, fleet_version, &fleet)?;
+            save_fleet_with_mode(
+                &transaction,
+                fleet_version,
+                &before_fleet,
+                &fleet,
+                self.dual_write_mode,
+            )?;
             save(&transaction, &key, 0, &plan)?;
             for unit in &plan.units {
                 save(&transaction, &unit_row(&unit.attempt), 0, &plan.identity)?;

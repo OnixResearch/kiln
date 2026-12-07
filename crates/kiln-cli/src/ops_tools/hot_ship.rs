@@ -18,8 +18,21 @@ pub const MANTLE_BUNDLES_DIR: &str = "/var/lib/kiln-mantle/bundles";
 pub const RUST_CACHE_SOCK: &str = "/run/mantle-rust-cache/daemon.sock";
 pub const DEFAULT_CAS_ENDPOINT: &str = "http://100.110.43.11:7780";
 pub const DEFAULT_HOST: &str = "britton-desktop";
-pub const DEFAULT_KILN_DIR: &str = "/home/brittonr/git/OnixResearch/kiln";
+pub const DEFAULT_KILN_DIR: &str = "~/git/OnixResearch/kiln";
 pub const HOT_SHIP_SCHEMA: &str = "kiln.hot-ship.v1";
+
+/// Resolve the default Kiln checkout directory from `KILN_REPO_DIR`,
+/// `ONIX_RESEARCH_DIR`, or `$HOME/git/OnixResearch/kiln`.
+#[must_use]
+pub fn resolve_default_kiln_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("KILN_REPO_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(research) = env::var_os("ONIX_RESEARCH_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(research).join("kiln");
+    }
+    expand_tilde(DEFAULT_KILN_DIR)
+}
 
 /// Static specification of a hot-shippable component.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -594,7 +607,7 @@ enum ParseResult {
 fn parse_args(argv: &[String]) -> Result<ParseResult, String> {
     let mut raw_targets: Vec<String> = Vec::new();
     let mut no_cas = false;
-    let mut kiln_dir = PathBuf::from(DEFAULT_KILN_DIR);
+    let mut kiln_dir = resolve_default_kiln_dir();
     let mut json = false;
     let mut dry_run = false;
 

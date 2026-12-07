@@ -142,7 +142,7 @@ fn exhaust_work_item(
     let snapshot = item.call(
         crate::support::harness::COORDINATOR,
         "GET",
-        "/v1/snapshot",
+        "/v1/snapshot?slim=false",
         None,
     );
     assert_eq!(snapshot.status, 200);

@@ -661,6 +661,32 @@ where
         }
     }
 
+    let mut headers: Vec<(String, String)> = Vec::with_capacity(req.headers().len());
+    for (name, value) in req.headers() {
+        let Ok(raw) = value.to_str() else {
+            return build_hyper_response(
+                HttpError::Malformed("malformed header value")
+                    .response()
+                    .into(),
+            );
+        };
+        let trimmed = raw.trim();
+        if trimmed.chars().any(char::is_control) {
+            return build_hyper_response(
+                HttpError::Malformed("malformed header value")
+                    .response()
+                    .into(),
+            );
+        }
+        headers.push((name.as_str().to_ascii_lowercase(), trimmed.to_owned()));
+    }
+    if req.version() == Version::HTTP_2
+        && !headers.iter().any(|(name, _)| name == "host")
+        && let Some(authority) = req.uri().authority()
+    {
+        headers.push(("host".to_owned(), authority.as_str().to_owned()));
+    }
+
     let method = req.method().as_str().to_owned();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(str::to_owned);
@@ -689,6 +715,7 @@ where
         path,
         query,
         body: collected.to_bytes().to_vec(),
+        headers,
         authorization,
         if_none_match,
         keep_alive,
@@ -745,25 +772,35 @@ fn build_hyper_response(response: AsyncHttpResponse) -> Response<ResponseBody> {
                     .unwrap_or_else(|_| fallback_internal_error_response());
             }
 
-            let (content_type, body, csp) = match (&response.html, &response.text, &response.sse) {
-                (Some(document), _, _) => (
+            let (content_type, body, csp) = match (
+                response.html,
+                response.text,
+                response.sse,
+                response.raw_json,
+            ) {
+                (Some(document), _, _, _) => (
                     HeaderValue::from_static("text/html; charset=utf-8"),
-                    Bytes::from(document.as_bytes().to_vec()),
+                    Bytes::from(document.into_bytes()),
                     Some(HeaderValue::from_static(
                         "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'",
                     )),
                 ),
-                (None, Some(text), _) => (
+                (None, Some(text), _, _) => (
                     HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-                    Bytes::from(text.as_bytes().to_vec()),
+                    Bytes::from(text.into_bytes()),
                     None,
                 ),
-                (None, None, Some(sse)) => (
+                (None, None, Some(sse), _) => (
                     HeaderValue::from_static("text/event-stream; charset=utf-8"),
-                    Bytes::from(sse.as_bytes().to_vec()),
+                    Bytes::from(sse.into_bytes()),
                     None,
                 ),
-                (None, None, None) => (
+                (None, None, None, Some(raw)) => (
+                    HeaderValue::from_static("application/json"),
+                    Bytes::from(*raw),
+                    None,
+                ),
+                (None, None, None, None) => (
                     HeaderValue::from_static("application/json"),
                     Bytes::from(
                         serde_json::to_vec(&response.body).unwrap_or_else(|_| b"{}".to_vec()),

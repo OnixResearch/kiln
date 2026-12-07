@@ -66,6 +66,8 @@ pub struct HttpRequest {
     /// Optional raw query string (after `?`).
     pub query: Option<String>,
     pub body: Vec<u8>,
+    /// Bounded lowercased inbound header pairs `(name, trimmed_value)`.
+    pub headers: Vec<(String, String)>,
     /// Trimmed `Authorization` header value when present.
     pub authorization: Option<String>,
     /// Trimmed `If-None-Match` header value when present.
@@ -74,11 +76,13 @@ pub struct HttpRequest {
     pub keep_alive: bool,
 }
 
-/// One HTTP response payload (JSON, HTML, Prometheus/plain text, or SSE).
+/// One HTTP response payload (JSON, raw pre-serialized JSON, HTML, Prometheus/plain text, or SSE).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HttpResponse {
     pub status: u16,
     pub body: Value,
+    /// Pre-serialized raw JSON bytes (`application/json`), avoiding `Value` round-tripping.
+    pub raw_json: Option<Box<Vec<u8>>>,
     pub html: Option<String>,
     pub text: Option<String>,
     pub sse: Option<String>,
@@ -92,6 +96,21 @@ impl HttpResponse {
         Self {
             status,
             body,
+            raw_json: None,
+            html: None,
+            text: None,
+            sse: None,
+            location: None,
+            etag: None,
+        }
+    }
+
+    #[must_use]
+    pub fn raw_json(status: u16, bytes: Vec<u8>) -> Self {
+        Self {
+            status,
+            body: Value::Null,
+            raw_json: Some(Box::new(bytes)),
             html: None,
             text: None,
             sse: None,
@@ -105,6 +124,7 @@ impl HttpResponse {
         Self {
             status: 304,
             body: Value::Null,
+            raw_json: None,
             html: None,
             text: None,
             sse: None,
@@ -124,6 +144,7 @@ impl HttpResponse {
         Self {
             status,
             body: Value::Null,
+            raw_json: None,
             html: Some(document),
             text: None,
             sse: None,
@@ -137,6 +158,7 @@ impl HttpResponse {
         Self {
             status: 303,
             body: Value::Null,
+            raw_json: None,
             html: Some(document),
             text: None,
             sse: None,
@@ -150,6 +172,7 @@ impl HttpResponse {
         Self {
             status,
             body: Value::Null,
+            raw_json: None,
             html: None,
             text: Some(body),
             sse: None,
@@ -163,6 +186,7 @@ impl HttpResponse {
         Self {
             status: 200,
             body: Value::Null,
+            raw_json: None,
             html: None,
             text: None,
             sse: Some(body),
@@ -285,6 +309,7 @@ pub fn read_request_buffered(
         None => (target.to_owned(), None),
     };
     let mut content_length: Option<usize> = None;
+    let mut headers: Vec<(String, String)> = Vec::new();
     let mut authorization: Option<String> = None;
     let mut if_none_match: Option<String> = None;
     let mut keep_alive = version == "HTTP/1.1";
@@ -330,6 +355,9 @@ pub fn read_request_buffered(
                 if_none_match = Some(value.to_owned());
             }
         }
+        if value.chars().any(char::is_control) {
+            return Err(HttpError::Malformed("malformed header value"));
+        }
         if name.eq_ignore_ascii_case("content-length") {
             let length = value
                 .parse::<usize>()
@@ -339,6 +367,7 @@ pub fn read_request_buffered(
             }
             content_length = Some(length);
         }
+        headers.push((name.to_ascii_lowercase(), value.to_owned()));
     }
 
     let length = match content_length {
@@ -377,6 +406,7 @@ pub fn read_request_buffered(
         path,
         query,
         body: remaining_buf,
+        headers,
         authorization,
         if_none_match,
         keep_alive,
@@ -413,23 +443,29 @@ pub fn write_response(
         )?;
         return writer.flush();
     }
-    let (content_type, body, policy) = match (&response.html, &response.text, &response.sse) {
-        (Some(document), _, _) => (
+    let (content_type, body, policy) = match (
+        &response.html,
+        &response.text,
+        &response.sse,
+        &response.raw_json,
+    ) {
+        (Some(document), _, _, _) => (
             "text/html; charset=utf-8",
             document.as_bytes().to_vec(),
             "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'\r\n",
         ),
-        (None, Some(text), _) => (
+        (None, Some(text), _, _) => (
             "text/plain; version=0.0.4; charset=utf-8",
             text.as_bytes().to_vec(),
             "",
         ),
-        (None, None, Some(sse)) => (
+        (None, None, Some(sse), _) => (
             "text/event-stream; charset=utf-8",
             sse.as_bytes().to_vec(),
             "",
         ),
-        (None, None, None) => (
+        (None, None, None, Some(raw)) => ("application/json", (**raw).clone(), ""),
+        (None, None, None, None) => (
             "application/json",
             serde_json::to_vec(&response.body).unwrap_or_else(|_| b"{}".to_vec()),
             "",
@@ -673,5 +709,37 @@ mod tests {
             ),
             Err(HttpError::Malformed("malformed Authorization header"))
         );
+    }
+
+    #[test]
+    fn preserves_inbound_headers_and_writes_raw_json_without_reencoding() {
+        let limits = HttpLimits::default();
+        let req = read_request(
+            &mut Cursor::new(
+                b"POST /api/triggers/t1 HTTP/1.1\r\nHost: localhost:9443\r\nOrigin: https://localhost:9443\r\nContent-Type: application/json\r\nX-GitHub-Event: push\r\nX-Hub-Signature-256: sha256=abc\r\nContent-Length: 2\r\n\r\n{}"
+                    .to_vec(),
+            ),
+            limits,
+        )
+        .unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert!(
+            req.headers
+                .contains(&("origin".to_owned(), "https://localhost:9443".to_owned()))
+        );
+        assert!(
+            req.headers
+                .contains(&("x-github-event".to_owned(), "push".to_owned()))
+        );
+        assert!(
+            req.headers
+                .contains(&("x-hub-signature-256".to_owned(), "sha256=abc".to_owned()))
+        );
+
+        let raw = b"{  \"z\": 1, \"a\": 2 }".to_vec();
+        let resp = HttpResponse::raw_json(200, raw.clone());
+        let mut wire = Vec::new();
+        write_response(&mut wire, &resp, false).unwrap_or_else(|e| unreachable!("{e:?}"));
+        let wire_text = String::from_utf8(wire).unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert!(wire_text.ends_with("{  \"z\": 1, \"a\": 2 }"), "{wire_text}");
     }
 }

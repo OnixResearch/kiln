@@ -16,10 +16,46 @@ use serde_json::Value;
 
 use super::common::{expand_tilde, resolve_path_lossy};
 
-pub const DEFAULT_ROOTS: &[&str] = &[
-    "/home/brittonr/git/onix-core",
-    "/home/brittonr/git/OnixResearch",
-];
+pub const DEFAULT_ROOTS: &[&str] = &["~/git/onix-core", "~/git/OnixResearch"];
+
+/// Resolve the user's home directory from `$HOME`.
+#[must_use]
+pub fn resolve_home_dir() -> Option<PathBuf> {
+    resolve_home_dir_from(env::var_os("HOME"))
+}
+
+fn resolve_home_dir_from(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    home.filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// Resolve canonical repository roots using `ONIX_CORE_DIR`, `ONIX_RESEARCH_DIR`,
+/// and `$HOME`-relative discovery (`$HOME/git/onix-core`, `$HOME/git/OnixResearch`).
+#[must_use]
+pub fn resolve_default_roots() -> Vec<PathBuf> {
+    resolve_default_roots_with(|key| env::var_os(key))
+}
+
+fn resolve_default_roots_with<F>(get_env: F) -> Vec<PathBuf>
+where
+    F: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    let home = resolve_home_dir_from(get_env("HOME"));
+    let onix_core = get_env("ONIX_CORE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| match &home {
+            Some(h) => h.join("git").join("onix-core"),
+            None => PathBuf::from("~/git/onix-core"),
+        });
+    let onix_research = get_env("ONIX_RESEARCH_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| match &home {
+            Some(h) => h.join("git").join("OnixResearch"),
+            None => PathBuf::from("~/git/OnixResearch"),
+        });
+    vec![onix_core, onix_research]
+}
 pub const DEFAULT_CLAIMS_URL: &str = "http://127.0.0.1:8095/v1/claims";
 pub const DEFAULT_WORKTREE_ROOT: &str = "~/.local/state/worktrees";
 const CLAIMS_HTTP_TIMEOUT_SECS: u64 = 3;
@@ -1001,8 +1037,7 @@ fn find_canonical_repo(org: &str, repo: &str, roots: &[PathBuf]) -> Option<PathB
             return Some(candidate.clone());
         }
     }
-    if let Ok(home) = env::var("HOME") {
-        let home_path = PathBuf::from(home);
+    if let Some(home_path) = resolve_home_dir() {
         for fb in [
             home_path.join("git").join(org).join(repo),
             home_path.join("git").join(repo),
@@ -1149,7 +1184,7 @@ Subcommands:
 ";
 
 fn default_roots_vec() -> Vec<PathBuf> {
-    DEFAULT_ROOTS.iter().map(PathBuf::from).collect()
+    resolve_default_roots()
 }
 
 fn parse_cli(raw_argv: &[String]) -> Result<ParsedCli, String> {
@@ -1458,3 +1493,41 @@ pub fn main_entry() -> ExitCode {
 #[cfg(test)]
 #[path = "worktree_gc_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod portable_path_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn resolve_default_roots_uses_home_relative_defaults() {
+        let roots = resolve_default_roots_with(|key| match key {
+            "HOME" => Some(OsString::from("/tmp/alice-home")),
+            _ => None,
+        });
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/tmp/alice-home/git/onix-core"),
+                PathBuf::from("/tmp/alice-home/git/OnixResearch"),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_default_roots_honors_env_overrides() {
+        let roots = resolve_default_roots_with(|key| match key {
+            "HOME" => Some(OsString::from("/tmp/alice-home")),
+            "ONIX_CORE_DIR" => Some(OsString::from("/srv/repos/onix-core")),
+            "ONIX_RESEARCH_DIR" => Some(OsString::from("/srv/repos/OnixResearch")),
+            _ => None,
+        });
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/srv/repos/onix-core"),
+                PathBuf::from("/srv/repos/OnixResearch"),
+            ]
+        );
+    }
+}

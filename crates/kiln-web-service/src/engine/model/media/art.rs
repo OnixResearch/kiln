@@ -139,6 +139,9 @@ impl crate::engine::Engine {
         ))?
         .as_str()
         .to_string();
+        if self.storage_failed {
+            return Err("durable state is unavailable; restart requires recovery".into());
+        }
         let directory = self.profile.state_directory.join("artifacts");
         if crate::engine::model::store::publish_retained(&directory, &artifact_id, bytes).is_err() {
             self.storage_failed = true;
@@ -153,13 +156,21 @@ impl crate::engine::Engine {
             blake3: upload.blake3,
             download_path: format!("/api/runs/{id}/artifacts/{artifact_id}"),
         };
+        self.state.version = self
+            .state
+            .version
+            .checked_add(1)
+            .ok_or("live version exhausted")?;
+        if let Err(error) = self.store.record_artifact(id, &view) {
+            self.storage_failed = true;
+            return Err(error);
+        }
         self.state
             .runs
             .get_mut(id)
             .ok_or("run missing")?
             .artifacts
             .push(view.clone());
-        self.persist()?;
         crate::engine::api::json_response(201, view)
     }
 

@@ -8,6 +8,7 @@ struct RankedInputs<'a> {
 }
 
 impl crate::gateway::core::Service {
+    #[cfg(test)]
     pub(in crate::gateway) fn build_work_payload(
         &self,
         ledger: &kiln_impl_core::WorkLedger,
@@ -15,16 +16,24 @@ impl crate::gateway::core::Service {
         ready_unclaimed: u32,
         now_ms: u64,
     ) -> serde_json::Value {
-        self.build_work_payload_filtered(ledger, attempts_ledger, ready_unclaimed, now_ms, None)
+        self.build_work_payload_with_options(
+            ledger,
+            attempts_ledger,
+            ready_unclaimed,
+            now_ms,
+            None,
+            crate::gateway::core::WorkPayloadOptions::default(),
+        )
     }
 
-    pub(in crate::gateway) fn build_work_payload_filtered(
+    pub(in crate::gateway) fn build_work_payload_with_options(
         &self,
         ledger: &kiln_impl_core::WorkLedger,
         attempts_ledger: &kiln_impl_core::AttemptLedger,
         ready_unclaimed: u32,
         now_ms: u64,
         filter: Option<&crate::gateway::core::WorkFilter>,
+        options: crate::gateway::core::WorkPayloadOptions,
     ) -> serde_json::Value {
         let inputs = RankedInputs {
             ledger,
@@ -32,17 +41,92 @@ impl crate::gateway::core::Service {
             now_ms,
             filter,
         };
-        let (total_ranked, ranked) = self.project_ranked_work(&inputs);
-        let (total_blocked, blocked_rows) = self.project_blocked_work(ledger, filter);
-        let is_truncated = total_ranked > crate::gateway::core::MAX_LISTED_WORK
-            || total_blocked > crate::gateway::core::MAX_LISTED_WORK;
+        let effective_limit = if options.slim {
+            options.limit.unwrap_or(0)
+        } else {
+            options.limit.unwrap_or(crate::gateway::core::MAX_LISTED_WORK)
+        }
+        .min(crate::gateway::core::MAX_LISTED_WORK);
+
+        if options.cursor.is_some() || (options.include_cursor && options.limit.is_some()) {
+            return self.build_paginated_work_payload(
+                &inputs,
+                ready_unclaimed,
+                options.cursor.unwrap_or(0),
+                effective_limit,
+            );
+        }
+
+        let (total_ranked, ranked) =
+            self.project_ranked_work(&inputs, 0, effective_limit, options.slim);
+        let (total_blocked, blocked_rows) =
+            self.project_blocked_work(ledger, filter, 0, effective_limit, options.slim);
+        let work_total = total_ranked.saturating_add(total_blocked);
+        let is_truncated = total_ranked > effective_limit || total_blocked > effective_limit;
+
+        if options.slim && options.limit.is_none() {
+            return serde_json::json!({
+                "ready_unclaimed": ready_unclaimed,
+                "total_ranked": total_ranked,
+                "total_blocked": total_blocked,
+                "work_total": work_total,
+                "truncated": total_ranked > 0 || total_blocked > 0,
+                "slim": true,
+            });
+        }
+        let mut payload = serde_json::json!({
+            "ready_unclaimed": ready_unclaimed,
+            "total_ranked": total_ranked,
+            "total_blocked": total_blocked,
+            "work_total": work_total,
+            "ranked": ranked,
+            "blocked": blocked_rows,
+            "truncated": is_truncated,
+        });
+        if options.slim
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("slim".to_owned(), serde_json::Value::Bool(true));
+        }
+        payload
+    }
+
+    fn build_paginated_work_payload(
+        &self,
+        inputs: &RankedInputs<'_>,
+        ready_unclaimed: u32,
+        cursor: usize,
+        limit: usize,
+    ) -> serde_json::Value {
+        let total_ranked = self.count_matching_ranked(inputs);
+        let total_blocked = self.count_matching_blocked(inputs.ledger, inputs.filter);
+        let work_total = total_ranked.saturating_add(total_blocked);
+        let offset = cursor.min(work_total);
+        let end = offset.saturating_add(limit).min(work_total);
+
+        let ranked_skip = offset.min(total_ranked);
+        let ranked_end = end.min(total_ranked);
+        let ranked_take = ranked_end.saturating_sub(ranked_skip);
+
+        let blocked_skip = offset.saturating_sub(total_ranked);
+        let blocked_end = end.saturating_sub(total_ranked).min(total_blocked);
+        let blocked_take = blocked_end.saturating_sub(blocked_skip);
+
+        let (_, ranked) = self.project_ranked_work(inputs, ranked_skip, ranked_take, false);
+        let (_, blocked_rows) =
+            self.project_blocked_work(inputs.ledger, inputs.filter, blocked_skip, blocked_take, false);
+        let next_cursor = (end < work_total).then(|| end.to_string());
+        let is_truncated = offset > 0 || end < work_total;
+
         serde_json::json!({
             "ready_unclaimed": ready_unclaimed,
             "total_ranked": total_ranked,
             "total_blocked": total_blocked,
+            "work_total": work_total,
             "ranked": ranked,
             "blocked": blocked_rows,
             "truncated": is_truncated,
+            "next_cursor": next_cursor,
         })
     }
 
@@ -52,7 +136,7 @@ impl crate::gateway::core::Service {
         request: &crate::http::Request,
         now_ms: u64,
     ) -> crate::gateway::core::Handled {
-        let filter = super::index::parse_work_list_query(request.query.as_deref(), principal)?;
+        let parsed = super::index::parse_work_list_query(request.query.as_deref(), principal)?;
         let mut pool = self.open("GET /v1/work")?;
         let implementer = crate::gateway::core::checked_out_mut(&mut pool)?;
         let head_rv = implementer
@@ -67,12 +151,19 @@ impl crate::gateway::core::Service {
         let ready_unclaimed = implementer
             .fleet_ready_work(now_ms)
             .map_err(|error| crate::gateway::core::diag::store_error(&error))?;
-        let payload = self.build_work_payload_filtered(
+        let options = crate::gateway::core::WorkPayloadOptions {
+            limit: parsed.limit,
+            cursor: parsed.cursor,
+            include_cursor: parsed.limit.is_some() || parsed.cursor.is_some(),
+            slim: false,
+        };
+        let payload = self.build_work_payload_with_options(
             &ledger,
             &attempts,
             ready_unclaimed,
             now_ms,
-            filter.as_ref(),
+            parsed.filter.as_ref(),
+            options,
         );
         let etag = crate::gateway::core::diag::compute_json_etag("rv", head_rv, &payload);
         if request.matches_etag(&etag) {
@@ -115,22 +206,101 @@ impl crate::gateway::core::Service {
         deferrals
     }
 
-    fn project_ranked_work(&self, inputs: &RankedInputs<'_>) -> (usize, Vec<serde_json::Value>) {
+    fn count_matching_ranked(&self, inputs: &RankedInputs<'_>) -> usize {
+        inputs
+            .ledger
+            .ranked()
+            .iter()
+            .filter(|row| {
+                let Some(work) = inputs.ledger.get(&row.canonical_key) else {
+                    return false;
+                };
+                let (owner, tenant) = self.resolve_work_owner_tenant(
+                    row.identity.as_str(),
+                    &work.repository,
+                    &work.actor,
+                );
+                inputs.filter.is_none_or(|active_filter| {
+                    super::index::work_matches_filter(
+                        active_filter,
+                        &work.repository,
+                        &owner,
+                        &work.actor,
+                        &tenant,
+                    )
+                })
+            })
+            .count()
+    }
+
+    fn count_matching_blocked(
+        &self,
+        ledger: &kiln_impl_core::WorkLedger,
+        filter: Option<&crate::gateway::core::WorkFilter>,
+    ) -> usize {
+        ledger
+            .current()
+            .filter(|work| {
+                let Some(key) = work.canonical_key().ok() else {
+                    return false;
+                };
+                if !matches!(
+                    ledger.eligibility_of(&key),
+                    Some(kiln_impl_core::Eligibility::Blocked { .. })
+                ) {
+                    return false;
+                }
+                let Some(identity) = work.identity().ok() else {
+                    return false;
+                };
+                let (owner, tenant) = self.resolve_work_owner_tenant(
+                    identity.as_str(),
+                    &work.repository,
+                    &work.actor,
+                );
+                filter.is_none_or(|active_filter| {
+                    super::index::work_matches_filter(
+                        active_filter,
+                        &work.repository,
+                        &owner,
+                        &work.actor,
+                        &tenant,
+                    )
+                })
+            })
+            .count()
+    }
+
+    fn project_ranked_work(
+        &self,
+        inputs: &RankedInputs<'_>,
+        skip: usize,
+        limit: usize,
+        slim: bool,
+    ) -> (usize, Vec<serde_json::Value>) {
         let ready = inputs.ledger.ranked();
         let attempt_counts = collect_attempt_counts(inputs.attempts_ledger);
         let deferrals = self.collect_tick_deferrals();
         let mut probe = inputs.attempts_ledger.clone();
-        let all_ranked: Vec<serde_json::Value> = ready
-            .iter()
-            .filter_map(|row| {
-                self.project_ranked_row(inputs, (&attempt_counts, &deferrals), &mut probe, row)
-            })
-            .collect();
-        let total_ranked = all_ranked.len();
-        let ranked = all_ranked
-            .into_iter()
-            .take(crate::gateway::core::MAX_LISTED_WORK)
-            .collect();
+        let mut total_ranked = 0_usize;
+        let mut ranked = Vec::with_capacity(limit.min(ready.len()));
+        for row in ready {
+            let should_emit = total_ranked >= skip && ranked.len() < limit;
+            let Some(projected) = self.project_ranked_row(
+                inputs,
+                (&attempt_counts, &deferrals),
+                &mut probe,
+                &row,
+                slim,
+                should_emit,
+            ) else {
+                continue;
+            };
+            total_ranked = total_ranked.saturating_add(1);
+            if let Some(item) = projected {
+                ranked.push(item);
+            }
+        }
         (total_ranked, ranked)
     }
 
@@ -143,7 +313,9 @@ impl crate::gateway::core::Service {
         ),
         probe: &mut kiln_impl_core::AttemptLedger,
         row: &kiln_impl_core::RankedWork,
-    ) -> Option<serde_json::Value> {
+        slim: bool,
+        include_row: bool,
+    ) -> Option<Option<serde_json::Value>> {
         let (attempt_counts, deferrals) = counts;
         let work = inputs.ledger.get(&row.canonical_key)?;
         let (owner, tenant) =
@@ -159,6 +331,9 @@ impl crate::gateway::core::Service {
         {
             return None;
         }
+        if !include_row {
+            return Some(None);
+        }
         let is_interactive = work
             .permitted_effects
             .contains(kiln_impl_core::INTERACTIVE_AGENT_EFFECT);
@@ -168,6 +343,17 @@ impl crate::gateway::core::Service {
         );
         let attempt_count = attempt_counts.get(&row.canonical_key).copied().unwrap_or(0);
         let dispatch_target = if is_interactive { "fleet" } else { "lattice" };
+        if slim {
+            return Some(Some(serde_json::json!({
+                "identity": row.identity,
+                "priority": row.priority,
+                "repository": work.repository,
+                "title": work.title,
+                "dispatch_target": dispatch_target,
+                "exhausted": is_exhausted,
+                "attempt_count": attempt_count,
+            })));
+        }
         let deferral_reason = deferrals
             .get(row.identity.as_str())
             .cloned()
@@ -177,7 +363,7 @@ impl crate::gateway::core::Service {
                     .then(|| "work does not permit interactive_agent; left for Lattice".to_owned())
             });
         let source_kind = work.aliases.first().map(|alias| alias.kind.as_str());
-        Some(serde_json::json!({
+        Some(Some(serde_json::json!({
             "identity": row.identity,
             "priority": row.priority,
             "repository": work.repository,
@@ -195,65 +381,76 @@ impl crate::gateway::core::Service {
             "deferral_reason": deferral_reason,
             "tenant": tenant,
             "owner": owner,
-        }))
+        })))
     }
 
     fn project_blocked_work(
         &self,
         ledger: &kiln_impl_core::WorkLedger,
         filter: Option<&crate::gateway::core::WorkFilter>,
+        skip: usize,
+        limit: usize,
+        slim: bool,
     ) -> (usize, Vec<serde_json::Value>) {
-        let all_blocked: Vec<_> = ledger
-            .current()
-            .filter_map(|work| {
-                let key = work.canonical_key().ok()?;
-                match ledger.eligibility_of(&key)? {
-                    kiln_impl_core::Eligibility::Blocked { reasons } => {
-                        let identity = work.identity().ok()?;
-                        let (owner, tenant) = self.resolve_work_owner_tenant(
-                            identity.as_str(),
-                            &work.repository,
-                            &work.actor,
-                        );
-                        if let Some(active_filter) = filter
-                            && !super::index::work_matches_filter(
-                                active_filter,
-                                &work.repository,
-                                &owner,
-                                &work.actor,
-                                &tenant,
-                            )
-                        {
-                            return None;
-                        }
-                        Some((identity, work, reasons, owner, tenant))
-                    }
-                    kiln_impl_core::Eligibility::Ready => None,
+        let mut total_blocked = 0_usize;
+        let mut blocked_rows = Vec::with_capacity(limit.min(32));
+        for work in ledger.current() {
+            let Some(key) = work.canonical_key().ok() else {
+                continue;
+            };
+            let Some(kiln_impl_core::Eligibility::Blocked { reasons }) = ledger.eligibility_of(&key)
+            else {
+                continue;
+            };
+            let Some(identity) = work.identity().ok() else {
+                continue;
+            };
+            let (owner, tenant) = self.resolve_work_owner_tenant(
+                identity.as_str(),
+                &work.repository,
+                &work.actor,
+            );
+            if let Some(active_filter) = filter
+                && !super::index::work_matches_filter(
+                    active_filter,
+                    &work.repository,
+                    &owner,
+                    &work.actor,
+                    &tenant,
+                )
+            {
+                continue;
+            }
+            let current_idx = total_blocked;
+            total_blocked = total_blocked.saturating_add(1);
+            if current_idx >= skip && blocked_rows.len() < limit {
+                if slim {
+                    blocked_rows.push(serde_json::json!({
+                        "identity": identity,
+                        "priority": work.priority,
+                        "repository": work.repository,
+                        "title": work.title,
+                        "reasons": reasons,
+                    }));
+                } else {
+                    let source_kind = work.aliases.first().map(|alias| alias.kind.as_str());
+                    blocked_rows.push(serde_json::json!({
+                        "identity": identity,
+                        "priority": work.priority,
+                        "repository": work.repository,
+                        "title": work.title,
+                        "requested_outcome": work.requested_outcome,
+                        "revision": work.revision,
+                        "permitted_paths": work.permitted_paths,
+                        "source_kind": source_kind,
+                        "sources": work.aliases,
+                        "reasons": reasons,
+                        "tenant": tenant,
+                        "owner": owner,
+                    }));
                 }
-            })
-            .collect();
-        let total_blocked = all_blocked.len();
-        let blocked_rows: Vec<serde_json::Value> = all_blocked
-            .into_iter()
-            .take(crate::gateway::core::MAX_LISTED_WORK)
-            .map(|(identity, work, reasons, owner, tenant)| {
-                let source_kind = work.aliases.first().map(|alias| alias.kind.as_str());
-                serde_json::json!({
-                    "identity": identity,
-                    "priority": work.priority,
-                    "repository": work.repository,
-                    "title": work.title,
-                    "requested_outcome": work.requested_outcome,
-                    "revision": work.revision,
-                    "permitted_paths": work.permitted_paths,
-                    "source_kind": source_kind,
-                    "sources": work.aliases,
-                    "reasons": reasons,
-                    "tenant": tenant,
-                    "owner": owner,
-                })
-            })
-            .collect();
+            }
+        }
         (total_blocked, blocked_rows)
     }
 }
@@ -269,4 +466,156 @@ fn collect_attempt_counts(
             .or_insert(0) += 1;
     }
     attempt_counts
+}
+
+#[cfg(test)]
+mod tests {
+    fn content(ch: char) -> Result<kiln_types::ContentId, String> {
+        kiln_types::ContentId::from_blake3_hex(ch.to_string().repeat(64))
+            .map_err(|err| err.message)
+    }
+
+    fn work_item(
+        title: &str,
+        priority: u8,
+        dependency: Option<kiln_types::ContentId>,
+        seed: char,
+    ) -> Result<kiln_impl_core::ImplementationWork, String> {
+        Ok(kiln_impl_core::ImplementationWork {
+            schema: kiln_impl_core::IMPLEMENTATION_WORK_SCHEMA.to_owned(),
+            revision: 1,
+            actor: "operator".to_owned(),
+            repository: "onix/kiln".to_owned(),
+            project: "kiln".to_owned(),
+            base: Some(
+                kiln_types::ExternalRef::new("git", "commit", &"a".repeat(40))
+                    .map_err(|err| err.message)?,
+            ),
+            title: title.to_owned(),
+            requested_outcome: format!("{title} outcome"),
+            acceptance: vec![kiln_impl_core::AcceptanceObligation {
+                id: "case".to_owned(),
+                statement: format!("{title} passes"),
+            }],
+            dependencies: dependency.into_iter().collect(),
+            permitted_paths: vec!["crates/kiln-fleet".to_owned()],
+            permitted_effects: std::collections::BTreeSet::from([
+                kiln_impl_core::INTERACTIVE_AGENT_EFFECT.to_owned(),
+            ]),
+            verification_profile: content('b')?,
+            budget: kiln_impl_core::WorkBudget {
+                attempts: 2,
+                minutes_per_attempt: 15,
+            },
+            terminal_policy: kiln_impl_core::TerminalPolicy::VerifiedPullRequest,
+            priority,
+            aliases: vec![kiln_impl_core::SourceRef {
+                kind: kiln_impl_core::WorkSourceKind::CairnTask,
+                source: kiln_types::ExternalRef::new("cairn", "task", title)
+                    .map_err(|err| err.message)?,
+                native_id: title.to_owned(),
+                version: content(seed)?,
+            }],
+        })
+    }
+
+    fn test_service(root: &std::path::Path) -> Result<crate::gateway::core::Service, String> {
+        let enrollment = kiln_impl_core::Enrollment {
+            repositories: std::collections::BTreeSet::from(["onix/kiln".to_owned()]),
+            actors: std::collections::BTreeSet::from(["operator".to_owned()]),
+        };
+        let enrollment_path = root.join("enrollment.json");
+        std::fs::write(
+            &enrollment_path,
+            serde_json::to_vec(&enrollment).map_err(|err| err.to_string())?,
+        )
+        .map_err(|err| err.to_string())?;
+        let doc = serde_json::json!({
+            "schema": "kiln.fleet.v1",
+            "machine": "britton-desktop",
+            "listen": ["127.0.0.1:8095"],
+            "peers": {},
+            "operators": ["britton-desktop"],
+            "tailscale": root.join("tailscale"),
+            "implementer": {
+                "database": root.join("implementer.sqlite"),
+                "enrollment": enrollment_path,
+            },
+            "inventory": root.join("inventory.json"),
+            "swarm": null,
+            "capture": null,
+            "policy": {},
+            "dispatch": { "enabled": false, "kinds": [] },
+            "authority_operator": "britton-desktop",
+        });
+        let config = crate::config::FleetConfig::from_json(
+            &serde_json::to_vec(&doc).map_err(|err| err.to_string())?,
+        )?;
+        crate::gateway::core::Service::new(config)
+    }
+
+    #[test]
+    // r[verify kiln.storage.snapshot_slim_pagination]
+    fn work_cursor_pagination_walks_ranked_and_blocked_across_pages() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|err| err.to_string())?;
+        let service = test_service(dir.path())?;
+        {
+            let mut store = service.store.open_coordinator()?;
+            for (title, priority, seed) in [("r-1", 30, '1'), ("r-2", 20, '2'), ("r-3", 10, '3')] {
+                store.admit(&work_item(title, priority, None, seed)?, None)?;
+            }
+            for (title, priority, seed) in [("b-1", 15, '4'), ("b-2", 5, '5')] {
+                store.admit(&work_item(title, priority, Some(content('d')?), seed)?, None)?;
+            }
+        }
+
+        let mut cursor: Option<String> = None;
+        let mut collected_ranked = Vec::new();
+        let mut collected_blocked = Vec::new();
+        let mut pages = 0_usize;
+        let mut prev_etag: Option<String> = None;
+
+        loop {
+            pages = pages.saturating_add(1);
+            let query = match &cursor {
+                Some(c) => format!("limit=2&cursor={c}"),
+                None => "limit=2".to_owned(),
+            };
+            let resp = service.route(
+                "britton-desktop",
+                &crate::http::Request::new("GET".into(), "/v1/work".into(), Some(query), Vec::new()),
+                5_000,
+            );
+            assert_eq!(resp.status, 200, "{}", resp.body);
+            assert_eq!(resp.body.get("work_total"), Some(&serde_json::json!(5)));
+            if let Some(prev) = &prev_etag {
+                assert_ne!(resp.etag.as_deref(), Some(prev.as_str()));
+            }
+            prev_etag = resp.etag.clone();
+
+            if let Some(arr) = resp.body.get("ranked").and_then(serde_json::Value::as_array) {
+                for item in arr {
+                    if let Some(title) = item.get("title").and_then(serde_json::Value::as_str) {
+                        collected_ranked.push(title.to_owned());
+                    }
+                }
+            }
+            if let Some(arr) = resp.body.get("blocked").and_then(serde_json::Value::as_array) {
+                for item in arr {
+                    if let Some(title) = item.get("title").and_then(serde_json::Value::as_str) {
+                        collected_blocked.push(title.to_owned());
+                    }
+                }
+            }
+            match resp.body.get("next_cursor").and_then(serde_json::Value::as_str) {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+
+        assert_eq!(pages, 3);
+        assert_eq!(collected_ranked, vec!["r-1", "r-2", "r-3"]);
+        assert_eq!(collected_blocked.len(), 2);
+        Ok(())
+    }
 }

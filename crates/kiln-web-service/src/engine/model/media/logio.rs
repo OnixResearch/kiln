@@ -128,6 +128,7 @@ fn check_cursor_and_retention(
 
 impl crate::engine::Engine {
     // r[impl kiln.web.worker]
+    // r[impl kiln.storage.web_batched_log_ingest]
     pub(crate) fn upload_log(
         &mut self,
         id: &str,
@@ -152,7 +153,6 @@ impl crate::engine::Engine {
         if !is_active_binding(run, &upload) {
             return crate::engine::api::error(409, "log_stale_identity");
         }
-        validate(run)?;
         let bytes = match decode_log_bytes(&upload, run.plan.bounds.max_log_read_bytes) {
             Ok(bytes) => bytes,
             Err(code) => return crate::engine::api::error(400, code),
@@ -204,9 +204,21 @@ impl crate::engine::Engine {
         if let Err(code) = check_cursor_and_retention(run, &chunk, bytes.len())? {
             return crate::engine::api::error(409, code);
         }
+        if self.storage_failed {
+            return Err("durable state is unavailable; restart requires recovery".into());
+        }
         if crate::engine::model::store::publish_retained(&directory, &chunk.id, &bytes).is_err() {
             self.storage_failed = true;
             return crate::engine::api::error(503, "log_storage_unavailable");
+        }
+        self.state.version = self
+            .state
+            .version
+            .checked_add(1)
+            .ok_or("live version exhausted")?;
+        if let Err(error) = self.store.append_log_chunk(id, &chunk) {
+            self.storage_failed = true;
+            return Err(error);
         }
         self.state
             .runs
@@ -214,7 +226,6 @@ impl crate::engine::Engine {
             .ok_or("run missing")?
             .logs
             .push(chunk);
-        self.persist()?;
         crate::engine::api::json_response(201, serde_json::json!({"next_cursor": next}))
     }
 }

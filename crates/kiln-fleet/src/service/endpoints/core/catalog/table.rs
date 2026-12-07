@@ -28,6 +28,24 @@ pub struct QueryParamSpec {
     pub bound: QueryParamBound,
 }
 
+const SNAPSHOT_QUERY_BOUNDS: &[QueryParamSpec] = &[
+    QueryParamSpec {
+        key: "include_expired",
+        bound: QueryParamBound::Enum(&["true", "false"]),
+    },
+    QueryParamSpec {
+        key: "work_limit",
+        bound: QueryParamBound::UnsignedRange {
+            min: 0,
+            max: crate::gateway::core::MAX_LISTED_WORK as u64,
+        },
+    },
+    QueryParamSpec {
+        key: "slim",
+        bound: QueryParamBound::Enum(&["true", "false"]),
+    },
+];
+
 const WATCH_QUERY_BOUNDS: &[QueryParamSpec] = &[
     QueryParamSpec {
         key: "since",
@@ -69,6 +87,17 @@ const WORK_LIST_QUERY_BOUNDS: &[QueryParamSpec] = &[
     QueryParamSpec {
         key: "mine",
         bound: QueryParamBound::Enum(&["true", "false"]),
+    },
+    QueryParamSpec {
+        key: "limit",
+        bound: QueryParamBound::UnsignedRange {
+            min: 1,
+            max: crate::gateway::core::MAX_LISTED_WORK as u64,
+        },
+    },
+    QueryParamSpec {
+        key: "cursor",
+        bound: QueryParamBound::NonEmptyText { max_bytes: 64 },
     },
 ];
 
@@ -124,10 +153,27 @@ const VERSION_QUERY_BOUNDS: &[QueryParamSpec] = &[
     },
 ];
 
-const CLAIMS_QUERY_BOUNDS: &[QueryParamSpec] = &[QueryParamSpec {
-    key: "include",
-    bound: QueryParamBound::CommaSet(&["foreign", "expired"]),
-}];
+const CLAIMS_QUERY_BOUNDS: &[QueryParamSpec] = &[
+    QueryParamSpec {
+        key: "include",
+        bound: QueryParamBound::CommaSet(&["foreign", "expired"]),
+    },
+    QueryParamSpec {
+        key: "state",
+        bound: QueryParamBound::Enum(&["live", "expired", "all"]),
+    },
+    QueryParamSpec {
+        key: "limit",
+        bound: QueryParamBound::UnsignedRange {
+            min: 1,
+            max: crate::gateway::core::MAX_LISTED_WORK as u64,
+        },
+    },
+    QueryParamSpec {
+        key: "cursor",
+        bound: QueryParamBound::NonEmptyText { max_bytes: 64 },
+    },
+];
 
 const PANE_QUERY_BOUNDS: &[QueryParamSpec] = &[QueryParamSpec {
     key: "lines",
@@ -234,6 +280,9 @@ const CLAIMS_UNITS_QUERY_BOUNDS: &[QueryParamSpec] = &[
 /// Declarative query parameter bounds for one registered Fleet RPC identifier.
 #[must_use]
 pub fn rpc_query_bounds(rpc_id: &str) -> &'static [QueryParamSpec] {
+    if rpc_id == "fleet.snapshot" {
+        return SNAPSHOT_QUERY_BOUNDS;
+    }
     let Some(route) = kiln_fleet_core::routes::FleetRpcId::from_spec_id(rpc_id) else {
         return &[];
     };

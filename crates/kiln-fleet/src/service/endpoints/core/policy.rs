@@ -187,8 +187,94 @@ impl crate::gateway::core::Service {
         issuer.rotate_key(self.workload_identity_key_path.as_deref())
     }
 
-    /// Wake all threads long-polling `/v1/watch` or `/v1/version`.
+    /// Shared `WatchHub` delivering typed `fleet_watch_log` delta JSON strings.
+    #[must_use]
+    pub fn watch_hub(&self) -> kiln_http_shell::watch_hub::WatchHub<String> {
+        match self.watch_hub.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Replace the active `WatchHub` (e.g. when `serve_async_with_config` or
+    /// `run_async_listeners` binds a shared hub with explicit capacity bounds).
+    pub fn set_watch_hub(&self, hub: kiln_http_shell::watch_hub::WatchHub<String>) {
+        match self.watch_hub.write() {
+            Ok(mut guard) => *guard = hub,
+            Err(mut poisoned) => **poisoned.get_mut() = hub,
+        }
+    }
+
+    fn publish_pending_watch_events(&self) {
+        if !self.store.database.exists() {
+            return;
+        }
+        let Ok(mut last_rv) = self.watch_publish_rv.lock() else {
+            return;
+        };
+        let hub = self.watch_hub();
+        if hub.active_subscribers() == 0 {
+            if let Some(head_rv) = self.read_head_rv_fast() {
+                *last_rv = (*last_rv).max(head_rv);
+            }
+            return;
+        }
+        let Ok(mut pool) = self.open("GET /v1/watch") else {
+            return;
+        };
+        let Ok(implementer) = crate::gateway::core::checked_out_mut(&mut pool) else {
+            return;
+        };
+        let outcome = match implementer.fleet_watch_since(*last_rv) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                crate::log::warn("watch.publish_failed", serde_json::json!({ "error": error }));
+                return;
+            }
+        };
+        match outcome {
+            Ok((head_rv, events)) => {
+                publish_watch_batch(&hub, &mut last_rv, head_rv, &events);
+            }
+            Err(kiln_fleet_core::watch::WatchError::TooOld {
+                oldest_rv,
+                current_head_rv,
+                ..
+            }) => {
+                let fallback_cursor = oldest_rv.saturating_sub(1);
+                if let Ok(Ok((head_rv, events))) = implementer.fleet_watch_since(fallback_cursor) {
+                    publish_watch_batch(&hub, &mut last_rv, head_rv, &events);
+                } else {
+                    *last_rv = (*last_rv).max(current_head_rv);
+                }
+            }
+            Err(kiln_fleet_core::watch::WatchError::CursorAhead {
+                current_head_rv, ..
+            }) => {
+                *last_rv = current_head_rv;
+            }
+            Err(kiln_fleet_core::watch::WatchError::InvalidEvent { field, message }) => {
+                crate::log::warn(
+                    "watch.publish_failed",
+                    serde_json::json!({ "field": field, "error": message }),
+                );
+            }
+        }
+    }
+
+    fn read_head_rv_fast(&self) -> Option<u64> {
+        if let Some(rv) = self.store.fleet_head_rv_read_only() {
+            return Some(rv);
+        }
+        let mut pool = self.open("GET /v1/watch").ok()?;
+        let implementer = crate::gateway::core::checked_out_mut(&mut pool).ok()?;
+        implementer.fleet_head_rv().ok()
+    }
+
+    /// Wake all threads long-polling `/v1/watch` or `/v1/version`, and publish
+    /// committed `fleet_watch_log` delta events onto the shared `WatchHub`.
     pub fn notify_watch(&self) {
+        self.publish_pending_watch_events();
         let (lock, cvar) = &*self.watch_notifier;
         if let Ok(mut epoch) = lock.lock() {
             *epoch = epoch.wrapping_add(1);
@@ -219,4 +305,27 @@ impl crate::gateway::core::Service {
         };
         (*guard != seen).then_some(*guard)
     }
+}
+
+fn publish_watch_batch(
+    hub: &kiln_http_shell::watch_hub::WatchHub<String>,
+    last_rv: &mut u64,
+    head_rv: u64,
+    events: &[kiln_fleet_core::watch::WatchEvent],
+) {
+    for event in events {
+        match serde_json::to_string(event) {
+            Ok(encoded) => {
+                let _delivered = hub.publish(encoded);
+            }
+            Err(error) => {
+                crate::log::warn(
+                    "watch.encode_failed",
+                    serde_json::json!({ "rv": event.rv, "error": error.to_string() }),
+                );
+            }
+        }
+    }
+    let max_event_rv = events.last().map_or(head_rv, |ev| ev.rv);
+    *last_rv = (*last_rv).max(head_rv).max(max_event_rv);
 }

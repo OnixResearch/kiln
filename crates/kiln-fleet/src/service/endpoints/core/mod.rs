@@ -98,6 +98,21 @@ impl WorkFilter {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::gateway) struct WorkPayloadOptions {
+    pub(in crate::gateway) limit: Option<usize>,
+    pub(in crate::gateway) cursor: Option<usize>,
+    pub(in crate::gateway) include_cursor: bool,
+    pub(in crate::gateway) slim: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(in crate::gateway) struct WorkListQuery {
+    pub(in crate::gateway) filter: Option<WorkFilter>,
+    pub(in crate::gateway) limit: Option<usize>,
+    pub(in crate::gateway) cursor: Option<usize>,
+}
+
 /// Verified parameters returned by [`Service::authorize_pane_stream`] for the
 /// async SSE PTY streamer in `server.rs`.
 #[derive(Clone, Debug)]
@@ -223,6 +238,9 @@ pub struct Service {
     pub(in crate::gateway) last_tick: std::sync::Mutex<Option<crate::controls::TickSummary>>,
     pub(in crate::gateway) watch_notifier:
         std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    pub(in crate::gateway) watch_hub:
+        std::sync::RwLock<kiln_http_shell::watch_hub::WatchHub<String>>,
+    pub(in crate::gateway) watch_publish_rv: std::sync::Mutex<u64>,
     pub(in crate::gateway) workload_issuer:
         std::sync::Mutex<crate::workload_identity::WorkloadIdentityIssuer>,
     pub(in crate::gateway) workload_identity_key_path: Option<std::path::PathBuf>,

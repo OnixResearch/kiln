@@ -27,12 +27,13 @@ use kiln_core::fleet::watch::{
 };
 use kiln_core::fleet::{
     self, AttemptScope, AttemptView, AttemptViewState, BoardPost, BoardPostKind, BoardReadResult,
-    ClaimCommand, ClaimContext, ClaimEffect, ClaimOutcome, ClaimState, Decision, DecisionLedger,
-    FleetClaim, FleetClaimRegistry, FleetEffect, FleetPolicy, FleetSession, ForeignClaim,
-    MentionGraph, MentionTarget, Observation, Placement, QuotaFailoverRequest, SessionLedger,
-    SpawnMemberRequest, SwarmLedger, SwarmMember, SwarmMemberState, SwarmRun, SwarmRunConfig,
-    TickInput, VerdictDecision, VerdictOutcome, VerifierVerdict, WHOLE_REPOSITORY_PATH,
-    WatchdogAction,
+    ClaimCommand, ClaimContext, ClaimEffect, ClaimOutcome, ClaimState, ClaimWaiter, Decision,
+    DecisionLedger, FleetClaim, FleetClaimRegistry, FleetEffect, FleetPolicy, FleetSession,
+    ForeignClaim, MentionGraph, MentionTarget, Observation, Placement, QuotaFailoverRequest,
+    ResourceLease, ResourceLeaseState, SessionLedger, SessionState, SpawnMemberRequest, SwarmBoard,
+    SwarmBudget, SwarmLedger, SwarmMember, SwarmMemberState, SwarmRun, SwarmRunConfig,
+    SwarmRunPhase, TickInput, VerdictDecision, VerdictOutcome, VerifierVerdict,
+    WHOLE_REPOSITORY_PATH, WatchdogAction,
 };
 use kiln_core::implementation::{
     AttemptLedger, DEFAULT_LEASE_MS, INTERACTIVE_PROVIDER_PROFILE, ImplementationAttempt,
@@ -67,13 +68,25 @@ const META_KEY_OLDEST_RETAINED_RV: &str = "oldest_retained_rv";
 const META_KEY_BACKFILLED_AT_MS: &str = "backfilled_at_ms";
 const META_KEY_MIGRATED_FROM_BLOB: &str = "migrated_from_blob";
 const META_KEY_NEXT_FENCE: &str = "next_fence";
+const META_KEY_STATE_VERSION: &str = "state_version";
+const META_KEY_NORMALIZATION_VERSION: &str = "normalization_version";
+const NORMALIZATION_VERSION_V2: &str = "2";
 
-const NORMALIZED_FLEET_TABLES: [&str; 7] = [
+const NORMALIZED_FLEET_TABLES: [&str; 16] = [
     "fleet_claims",
+    "fleet_claim_waiters",
+    "fleet_resource_leases",
+    "fleet_sessions",
+    "fleet_session_placing",
+    "fleet_decisions",
+    "fleet_swarms",
+    "fleet_swarm_members",
+    "fleet_swarm_posts",
     "fleet_machine_specs",
     "fleet_machine_statuses",
     "fleet_pauses",
     "fleet_taints",
+    "fleet_disruption_budgets",
     "fleet_finalizers",
     "fleet_meta",
 ];
@@ -81,12 +94,12 @@ const NORMALIZED_FLEET_TABLES: [&str; 7] = [
 /// Controls whether fleet mutations mirror state into both the legacy
 /// `implementation_state` `"fleet"` blob and the normalized SQLite tables, or
 /// write only the normalized tables.
-// r[impl kiln.storage.dual_write]
+// r[impl kiln.storage.dual_write] r[impl kiln.storage.retire_blob_dual_write]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DualWriteMode {
-    #[default]
     Enabled,
+    #[default]
     NormalizedOnly,
 }
 
@@ -97,6 +110,14 @@ pub struct NormalizedBackfillReport {
     pub head_rv: u64,
     pub backfilled_at_ms: u64,
     pub claims: usize,
+    #[serde(default)]
+    pub sessions: usize,
+    #[serde(default)]
+    pub decisions: usize,
+    #[serde(default)]
+    pub swarms: usize,
+    #[serde(default)]
+    pub disruption_budgets: usize,
     pub machine_specs: usize,
     pub machine_statuses: usize,
     pub pauses: usize,
@@ -121,6 +142,14 @@ pub struct NormalizedParityReport {
     pub legacy_head_rv: u64,
     pub normalized_head_rv: u64,
     pub claims_count: usize,
+    #[serde(default)]
+    pub sessions_count: usize,
+    #[serde(default)]
+    pub decisions_count: usize,
+    #[serde(default)]
+    pub swarms_count: usize,
+    #[serde(default)]
+    pub disruption_budgets_count: usize,
     pub machine_specs_count: usize,
     pub machine_statuses_count: usize,
     pub pauses_count: usize,
@@ -231,24 +260,28 @@ impl Implementer {
         self.dual_write_mode
     }
 
-    /// Idempotently backfill all 7 normalized fleet tables (`fleet_claims`,
+    /// Idempotently backfill all normalized fleet tables (`fleet_claims`,
+    /// `fleet_sessions`, `fleet_session_placing`, `fleet_decisions`,
+    /// `fleet_swarms`, `fleet_swarm_members`, `fleet_swarm_posts`,
     /// `fleet_machine_specs`, `fleet_machine_statuses`, `fleet_pauses`,
-    /// `fleet_taints`, `fleet_finalizers`, `fleet_meta`) and any unmirrored
-    /// watch ring entries from the legacy `implementation_state` (`kind = 'fleet'`)
-    /// blob in a single `IMMEDIATE` SQLite transaction.
+    /// `fleet_taints`, `fleet_disruption_budgets`, `fleet_finalizers`,
+    /// `fleet_meta`) and any unmirrored watch ring entries from the legacy
+    /// `implementation_state` (`kind = 'fleet'`) blob in a single `IMMEDIATE`
+    /// SQLite transaction.
     ///
     /// # Errors
     /// Returns a store or schema diagnostic if the legacy blob is unsupported,
     /// normalized tables are missing, or row counts exceed bounds.
     // r[impl kiln.storage.migration] r[impl kiln.storage.normalized_tables]
+    // r[impl kiln.storage.fleet_full_normalization] r[impl kiln.storage.fleet_row_delta]
     pub fn backfill_normalized_fleet_tables(&mut self) -> Result<NormalizedBackfillReport, String> {
         let now_ms = self.now_ms();
         let transaction = begin(&mut self.connection, Access::Write)?;
         ensure_normalized_tables_exist(&transaction)?;
-        let (fleet, _) = load_fleet(&transaction)?;
+        let (fleet, legacy_version) = load_fleet(&transaction)?;
         let already_migrated =
             read_fleet_meta(&transaction, META_KEY_MIGRATED_FROM_BLOB)?.as_deref() == Some("1");
-        let counts = sync_normalized_fleet_tables(&transaction, &fleet)?;
+        let counts = reconcile_normalized_fleet_tables(&transaction, &fleet)?;
         let mut watch_events: usize = 0;
         for event in &fleet.watch.events {
             let inserted = insert_watch_log_row_if_missing(&transaction, event)?;
@@ -256,14 +289,30 @@ impl Implementer {
                 watch_events = watch_events.saturating_add(1);
             }
         }
+        if read_meta_u64(&transaction, META_KEY_STATE_VERSION)?.is_none() {
+            upsert_fleet_meta(
+                &transaction,
+                META_KEY_STATE_VERSION,
+                &legacy_version.to_string(),
+            )?;
+        }
         upsert_fleet_meta(&transaction, META_KEY_BACKFILLED_AT_MS, &now_ms.to_string())?;
         upsert_fleet_meta(&transaction, META_KEY_MIGRATED_FROM_BLOB, "1")?;
+        upsert_fleet_meta(
+            &transaction,
+            META_KEY_NORMALIZATION_VERSION,
+            NORMALIZATION_VERSION_V2,
+        )?;
         transaction.commit().map_err(text)?;
         Ok(NormalizedBackfillReport {
             schema: fleet.schema,
             head_rv: fleet.watch.head_rv(),
             backfilled_at_ms: now_ms,
             claims: counts.claims,
+            sessions: counts.sessions,
+            decisions: counts.decisions,
+            swarms: counts.swarms,
+            disruption_budgets: counts.disruption_budgets,
             machine_specs: counts.machine_specs,
             machine_statuses: counts.machine_statuses,
             pauses: counts.pauses,
@@ -278,9 +327,10 @@ impl Implementer {
     /// blob and all normalized fleet tables inside one consistent read
     /// transaction.
     ///
-    /// Checks claims (and `next_fence`), machine specs, machine statuses,
-    /// pauses, taints, finalizers, indexed columns against `payload_json`,
-    /// and `head_rv`.
+    /// Checks claims (and `next_fence`), sessions, placing, decisions, swarms
+    /// (runs, members, posts), disruption budgets, machine specs, machine
+    /// statuses, pauses, taints, finalizers, indexed columns against
+    /// `payload_json`, and `head_rv`.
     ///
     /// # Errors
     /// Returns a store or schema diagnostic when normalized tables are missing
@@ -310,8 +360,9 @@ impl Implementer {
     /// # Errors
     /// Returns the store diagnostic.
     pub fn fleet_version(&mut self) -> Result<u64, String> {
+        let mode = self.dual_write_mode;
         let transaction = begin(&mut self.connection, Access::Read)?;
-        let version = load_version(&transaction, FLEET_STATE_KIND)?;
+        let version = load_fleet_version(&transaction, mode)?;
         transaction.commit().map_err(text)?;
         Ok(version)
     }
@@ -324,8 +375,9 @@ impl Implementer {
     /// # Errors
     /// Returns the store diagnostic.
     pub fn fleet_observation_version(&mut self) -> Result<String, String> {
+        let mode = self.dual_write_mode;
         let transaction = begin(&mut self.connection, Access::Read)?;
-        let fleet = load_version(&transaction, FLEET_STATE_KIND)?;
+        let fleet = load_fleet_version(&transaction, mode)?;
         let work = load_version(&transaction, WORK_KIND)?;
         let attempts = load_version(&transaction, ATTEMPT_KIND)?;
         transaction.commit().map_err(text)?;
@@ -371,6 +423,7 @@ impl Implementer {
     /// # Errors
     /// Returns the store diagnostic.
     pub fn fleet_head_rv(&mut self) -> Result<u64, String> {
+        let mode = self.dual_write_mode;
         let transaction = begin(&mut self.connection, Access::Read)?;
         if let Some((_, head_rv)) = watch_log_bounds(&transaction)? {
             transaction.commit().map_err(text)?;
@@ -382,6 +435,14 @@ impl Implementer {
         {
             transaction.commit().map_err(text)?;
             return Ok(meta_head);
+        }
+        if mode == DualWriteMode::NormalizedOnly
+            && read_fleet_meta(&transaction, META_KEY_NORMALIZATION_VERSION)?.as_deref()
+                == Some(NORMALIZATION_VERSION_V2)
+        {
+            let head_rv = read_meta_u64(&transaction, META_KEY_HEAD_RV)?.unwrap_or(0);
+            transaction.commit().map_err(text)?;
+            return Ok(head_rv);
         }
         let (fleet, _) = load_fleet(&transaction)?;
         transaction.commit().map_err(text)?;
@@ -398,6 +459,7 @@ impl Implementer {
         &mut self,
         cursor_rv: u64,
     ) -> Result<Result<(u64, Vec<WatchEvent>), WatchError>, String> {
+        let mode = self.dual_write_mode;
         let transaction = begin(&mut self.connection, Access::Read)?;
         let Some((log_oldest_rv, log_head_rv)) = watch_log_bounds(&transaction)? else {
             if let Some(meta_oldest) = read_meta_u64(&transaction, META_KEY_OLDEST_RETAINED_RV)?
@@ -418,6 +480,20 @@ impl Implementer {
                     return Ok(Err(WatchError::TooOld {
                         cursor_rv,
                         oldest_rv: meta_oldest,
+                        current_head_rv: head_rv,
+                    }));
+                }
+                return Ok(Ok((head_rv, Vec::new())));
+            }
+            if mode == DualWriteMode::NormalizedOnly
+                && read_fleet_meta(&transaction, META_KEY_NORMALIZATION_VERSION)?.as_deref()
+                    == Some(NORMALIZATION_VERSION_V2)
+            {
+                let head_rv = read_meta_u64(&transaction, META_KEY_HEAD_RV)?.unwrap_or(0);
+                transaction.commit().map_err(text)?;
+                if cursor_rv > head_rv {
+                    return Ok(Err(WatchError::CursorAhead {
+                        cursor_rv,
                         current_head_rv: head_rv,
                     }));
                 }
@@ -1513,8 +1589,9 @@ impl Implementer {
         let mode = self.dual_write_mode;
         let transaction = begin(&mut self.connection, access)?;
         let (mut state, version) = load_fleet_with_mode(&transaction, mode)?;
+        let before = (access == Access::Write).then(|| state.clone());
         let result = apply(&transaction, &mut state)?;
-        finish(transaction, access, version, &state, mode)?;
+        finish(transaction, access, version, before.as_ref(), &state, mode)?;
         Ok(result)
     }
 
@@ -1536,8 +1613,9 @@ impl Implementer {
         let (work, _) = load::<WorkLedger>(&transaction, WORK_KIND)?;
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         let (mut state, version) = load_fleet_with_mode(&transaction, mode)?;
+        let before = (access == Access::Write).then(|| state.clone());
         let result = apply(&transaction, &Ledgers { work, attempts }, &mut state)?;
-        finish(transaction, access, version, &state, mode)?;
+        finish(transaction, access, version, before.as_ref(), &state, mode)?;
         Ok(result)
     }
 
@@ -1562,6 +1640,7 @@ impl Implementer {
         let (attempts, _) = load::<AttemptLedger>(&transaction, ATTEMPT_KIND)?;
         let (launches, _) = load::<TransportLaunches>(&transaction, TRANSPORT_LAUNCH_KIND)?;
         let (mut state, version) = load_fleet_with_mode(&transaction, mode)?;
+        let before = (access == Access::Write).then(|| state.clone());
         let mut gate = DispatchGate {
             authority: &mut self.authority,
             profile: &self.authority_profile,
@@ -1575,7 +1654,7 @@ impl Implementer {
             &mut state,
             &mut gate,
         )?;
-        finish(transaction, access, version, &state, mode)?;
+        finish(transaction, access, version, before.as_ref(), &state, mode)?;
         Ok(result)
     }
 }
@@ -1592,29 +1671,144 @@ fn finish(
     transaction: Transaction<'_>,
     access: Access,
     version: u64,
+    before: Option<&FleetState>,
     state: &FleetState,
     mode: DualWriteMode,
 ) -> Result<(), String> {
-    if access == Access::Write {
-        if all_normalized_tables_exist(&transaction)? {
-            let _ = sync_normalized_fleet_tables(&transaction, state)?;
-        }
-        if mode == DualWriteMode::Enabled {
-            save(&transaction, FLEET_STATE_KIND, version, state)?;
-        }
+    if access == Access::Write
+        && let Some(before) = before
+    {
+        save_fleet_with_mode(&transaction, version, before, state, mode)?;
     }
     transaction.commit().map_err(text)
 }
 
-fn load_fleet_with_mode(
+pub(crate) fn save_fleet_with_mode(
+    transaction: &Transaction<'_>,
+    version: u64,
+    before: &FleetState,
+    state: &FleetState,
+    mode: DualWriteMode,
+) -> Result<(), String> {
+    if all_normalized_tables_exist(transaction)? {
+        let _ = sync_normalized_fleet_tables_delta(transaction, before, state)?;
+    }
+    if mode == DualWriteMode::Enabled {
+        save(transaction, FLEET_STATE_KIND, version, state)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn load_fleet_with_mode(
     transaction: &Transaction<'_>,
     mode: DualWriteMode,
 ) -> Result<(FleetState, u64), String> {
-    let (mut state, version) = load_fleet(transaction)?;
+    if mode == DualWriteMode::NormalizedOnly
+        && all_normalized_tables_exist(transaction)?
+        && read_fleet_meta(transaction, META_KEY_NORMALIZATION_VERSION)?.as_deref()
+            == Some(NORMALIZATION_VERSION_V2)
+    {
+        let normalized = load_normalized_domain_rows(transaction)?;
+        let version = load_fleet_version(transaction, mode)?;
+        let mut state = FleetState::default();
+        if let Some(schema) = read_fleet_meta(transaction, META_KEY_SCHEMA)? {
+            if schema != FLEET_STATE_SCHEMA {
+                return Err(diagnostic(Diagnostic::new(
+                    "fleet_state_schema",
+                    "fleet.schema",
+                    "fleet state schema is unsupported",
+                )));
+            }
+            state.schema = schema;
+        }
+        apply_normalized_domain_rows(&mut state, normalized);
+        return Ok((state, version));
+    }
+
+    let (mut state, legacy_version) = load_fleet(transaction)?;
     if mode == DualWriteMode::NormalizedOnly && all_normalized_tables_exist(transaction)? {
         overlay_normalized_fleet_tables(transaction, &mut state)?;
     }
+    let version = if mode == DualWriteMode::NormalizedOnly {
+        read_meta_u64(transaction, META_KEY_STATE_VERSION)?.unwrap_or(legacy_version)
+    } else {
+        legacy_version
+    };
     Ok((state, version))
+}
+
+fn load_fleet_version(transaction: &Transaction<'_>, mode: DualWriteMode) -> Result<u64, String> {
+    if mode == DualWriteMode::NormalizedOnly
+        && let Some(version) = read_meta_u64(transaction, META_KEY_STATE_VERSION)?
+    {
+        return Ok(version);
+    }
+    let legacy_version = load_version(transaction, FLEET_STATE_KIND)?;
+    if legacy_version > 0 {
+        return Ok(legacy_version);
+    }
+    Ok(read_meta_u64(transaction, META_KEY_STATE_VERSION)?.unwrap_or(0))
+}
+
+pub(crate) fn auto_migrate_legacy_fleet_if_needed(
+    connection: &mut rusqlite::Connection,
+) -> Result<(), String> {
+    {
+        let transaction = begin(connection, Access::Read)?;
+        if !all_normalized_tables_exist(&transaction)? {
+            transaction.commit().map_err(text)?;
+            return Ok(());
+        }
+        if read_fleet_meta(&transaction, META_KEY_NORMALIZATION_VERSION)?.as_deref()
+            == Some(NORMALIZATION_VERSION_V2)
+        {
+            transaction.commit().map_err(text)?;
+            return Ok(());
+        }
+        let legacy_version = load_version(&transaction, FLEET_STATE_KIND)?;
+        transaction.commit().map_err(text)?;
+        if legacy_version == 0 {
+            return Ok(());
+        }
+    }
+
+    let transaction = begin(connection, Access::Write)?;
+    if !all_normalized_tables_exist(&transaction)?
+        || read_fleet_meta(&transaction, META_KEY_NORMALIZATION_VERSION)?.as_deref()
+            == Some(NORMALIZATION_VERSION_V2)
+    {
+        transaction.commit().map_err(text)?;
+        return Ok(());
+    }
+    let (mut target, legacy_version) = load_fleet(&transaction)?;
+    if legacy_version == 0 {
+        transaction.commit().map_err(text)?;
+        return Ok(());
+    }
+
+    if read_fleet_meta(&transaction, META_KEY_SCHEMA)?.is_some() {
+        overlay_normalized_fleet_tables(&transaction, &mut target)?;
+    }
+
+    let _ = reconcile_normalized_fleet_tables(&transaction, &target)?;
+    for event in &target.watch.events {
+        let _ = insert_watch_log_row_if_missing(&transaction, event)?;
+    }
+    if read_meta_u64(&transaction, META_KEY_STATE_VERSION)?.is_none() {
+        upsert_fleet_meta(
+            &transaction,
+            META_KEY_STATE_VERSION,
+            &legacy_version.max(1).to_string(),
+        )?;
+    }
+    upsert_fleet_meta(&transaction, META_KEY_MIGRATED_FROM_BLOB, "1")?;
+    upsert_fleet_meta(
+        &transaction,
+        META_KEY_NORMALIZATION_VERSION,
+        NORMALIZATION_VERSION_V2,
+    )?;
+    transaction.commit().map_err(text)?;
+    Ok(())
 }
 
 fn load_fleet(transaction: &Transaction<'_>) -> Result<(FleetState, u64), String> {
@@ -1939,11 +2133,48 @@ fn insert_watch_log_row_if_missing(
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct NormalizedSyncCounts {
     claims: usize,
+    sessions: usize,
+    decisions: usize,
+    swarms: usize,
+    disruption_budgets: usize,
     machine_specs: usize,
     machine_statuses: usize,
     pauses: usize,
     taints: usize,
     finalizers: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct SwarmRunHeader {
+    identity: ContentId,
+    config: SwarmRunConfig,
+    budget: SwarmBudget,
+    phase: SwarmRunPhase,
+    board_next_seq: u64,
+    verdicts: Vec<VerifierVerdict>,
+    repair_round: u32,
+    approved_commit: Option<String>,
+    escalation_reason: Option<String>,
+    created_ms: u64,
+    updated_ms: u64,
+}
+
+impl SwarmRunHeader {
+    fn from_run(run: &SwarmRun) -> Self {
+        Self {
+            identity: run.identity.clone(),
+            config: run.config.clone(),
+            budget: run.budget,
+            phase: run.phase,
+            board_next_seq: run.board.next_seq,
+            verdicts: run.verdicts.clone(),
+            repair_round: run.repair_round,
+            approved_commit: run.approved_commit.clone(),
+            escalation_reason: run.escalation_reason.clone(),
+            created_ms: run.created_ms,
+            updated_ms: run.updated_ms,
+        }
+    }
 }
 
 fn table_exists(transaction: &Transaction<'_>, name: &str) -> Result<bool, String> {
@@ -1989,6 +2220,18 @@ fn upsert_fleet_meta(transaction: &Transaction<'_>, key: &str, value: &str) -> R
     Ok(())
 }
 
+fn upsert_fleet_meta_if_changed(
+    transaction: &Transaction<'_>,
+    key: &str,
+    value: &str,
+) -> Result<bool, String> {
+    if read_fleet_meta(transaction, key)?.as_deref() == Some(value) {
+        return Ok(false);
+    }
+    upsert_fleet_meta(transaction, key, value)?;
+    Ok(true)
+}
+
 fn read_fleet_meta(transaction: &Transaction<'_>, key: &str) -> Result<Option<String>, String> {
     if !table_exists(transaction, "fleet_meta")? {
         return Ok(None);
@@ -2019,6 +2262,39 @@ const fn claim_state_tag(state: &ClaimState) -> &'static str {
         ClaimState::Open => "open",
         ClaimState::Released { .. } => "released",
         ClaimState::Expired { .. } => "expired",
+    }
+}
+
+const fn resource_lease_state_tag(state: &ResourceLeaseState) -> &'static str {
+    match state {
+        ResourceLeaseState::Open => "open",
+        ResourceLeaseState::Released { .. } => "released",
+        ResourceLeaseState::Expired { .. } => "expired",
+    }
+}
+
+const fn session_state_tag(state: &SessionState) -> &'static str {
+    match state {
+        SessionState::Placing => "placing",
+        SessionState::Starting => "starting",
+        SessionState::Prompted => "prompted",
+        SessionState::Working => "working",
+        SessionState::Blocked { .. } => "blocked",
+        SessionState::Ready { .. } => "ready",
+        SessionState::HandoffReceived { .. } => "handoff_received",
+        SessionState::Captured => "captured",
+        SessionState::Failed { .. } => "failed",
+        SessionState::Cancelled { .. } => "cancelled",
+    }
+}
+
+const fn swarm_phase_tag(phase: SwarmRunPhase) -> &'static str {
+    match phase {
+        SwarmRunPhase::Active => "active",
+        SwarmRunPhase::ReadyForPublication => "ready_for_publication",
+        SwarmRunPhase::Escalated => "escalated",
+        SwarmRunPhase::Completed => "completed",
+        SwarmRunPhase::Cancelled => "cancelled",
     }
 }
 
@@ -2071,206 +2347,987 @@ fn check_normalized_bound(table: &str, count: usize) -> Result<(), String> {
     Ok(())
 }
 
-// r[impl kiln.storage.normalized_tables]
-fn sync_normalized_fleet_tables(
+fn diff_map_delta<K: Ord, V: PartialEq>(
+    before: &BTreeMap<K, V>,
+    after: &BTreeMap<K, V>,
+    force_keys: Option<&BTreeSet<K>>,
+    mut delete_one: impl FnMut(&K) -> Result<(), String>,
+    mut upsert_one: impl FnMut(&K, &V) -> Result<(), String>,
+) -> Result<bool, String> {
+    let mut changed = false;
+    for key in before.keys() {
+        if !after.contains_key(key) {
+            delete_one(key)?;
+            changed = true;
+        }
+    }
+    for (key, value) in after {
+        let forced = force_keys.is_some_and(|keys| keys.contains(key));
+        if forced || before.get(key) != Some(value) {
+            upsert_one(key, value)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+#[derive(Default)]
+struct CorruptedKeys {
+    claims: BTreeSet<ContentId>,
+    claim_waiters: BTreeSet<usize>,
+    resource_leases: BTreeSet<ContentId>,
+    sessions: BTreeSet<ContentId>,
+    decisions: BTreeSet<ContentId>,
+    swarms: BTreeSet<ContentId>,
+    swarm_members: BTreeSet<(ContentId, String)>,
+    swarm_posts: BTreeSet<(ContentId, u64)>,
+    machine_specs: BTreeSet<String>,
+    machine_statuses: BTreeSet<String>,
+    machine_pauses: BTreeSet<String>,
+    taint_hosts: BTreeSet<String>,
+    disruption_budgets: BTreeSet<usize>,
+    finalizers: BTreeSet<String>,
+}
+
+// r[impl kiln.storage.normalized_tables] r[impl kiln.storage.fleet_full_normalization]
+// r[impl kiln.storage.fleet_row_delta]
+fn sync_normalized_fleet_tables_delta(
     transaction: &Transaction<'_>,
-    state: &FleetState,
+    before: &FleetState,
+    after: &FleetState,
 ) -> Result<NormalizedSyncCounts, String> {
-    let total_taints: usize = state.machine_taints.values().map(Vec::len).sum();
-    check_normalized_bound("fleet_claims", state.claims.claims.len())?;
-    check_normalized_bound("fleet_machine_specs", state.machine_specs.len())?;
-    check_normalized_bound("fleet_machine_statuses", state.machine_statuses.len())?;
-    check_normalized_bound("fleet_pauses", state.machine_pauses.len())?;
-    check_normalized_bound("fleet_taints", total_taints)?;
-    check_normalized_bound("fleet_finalizers", state.finalizers.len())?;
+    sync_normalized_fleet_tables_with_corrupted(transaction, before, after, None)
+}
 
-    transaction
-        .execute("DELETE FROM fleet_claims", [])
-        .map_err(text)?;
-    {
-        let mut stmt = transaction
-            .prepare(
-                "INSERT INTO fleet_claims (
-                    claim_id, target, scope_path, state, fence, expires_ms, holder_tool, payload_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )
-            .map_err(text)?;
-        for (claim_id, claim) in &state.claims.claims {
-            let payload_json = serde_json::to_string(claim).map_err(text)?;
-            stmt.execute(rusqlite::params![
-                claim_id.as_str(),
-                claim.scope.target_text(),
-                claim.scope.path_text(),
-                claim_state_tag(&claim.state),
-                u64_to_i64(claim.fence)?,
-                u64_to_i64(claim.expires_ms)?,
-                claim.holder.tool,
-                payload_json,
-            ])
-            .map_err(text)?;
+fn reconcile_normalized_fleet_tables(
+    transaction: &Transaction<'_>,
+    target: &FleetState,
+) -> Result<NormalizedSyncCounts, String> {
+    let mut normalized = load_normalized_domain_rows(transaction)?;
+    let corrupted = std::mem::take(&mut normalized.corrupted);
+    let mut current = FleetState::default();
+    apply_normalized_domain_rows(&mut current, normalized);
+    sync_normalized_fleet_tables_with_corrupted(transaction, &current, target, Some(&corrupted))
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct TaintRowKey {
+    key: String,
+    effect: &'static str,
+    value: String,
+    ordinal: i64,
+}
+
+fn taint_row_key(ordinal: usize, taint: &MachineTaint) -> Result<TaintRowKey, String> {
+    Ok(TaintRowKey {
+        key: taint.key.clone(),
+        effect: taint_effect_tag(taint.effect),
+        value: taint.value.clone(),
+        ordinal: i64::try_from(ordinal).map_err(text)?,
+    })
+}
+
+fn sync_taints_delta(
+    transaction: &Transaction<'_>,
+    before: &BTreeMap<String, Vec<MachineTaint>>,
+    after: &BTreeMap<String, Vec<MachineTaint>>,
+    forced_hosts: Option<&BTreeSet<String>>,
+) -> Result<bool, String> {
+    let mut hosts: BTreeSet<&String> = before.keys().collect();
+    hosts.extend(after.keys());
+    let mut changed = false;
+
+    for host in hosts {
+        let prev = before.get(host).map(Vec::as_slice).unwrap_or(&[]);
+        let next = after.get(host).map(Vec::as_slice).unwrap_or(&[]);
+        let forced = forced_hosts.is_some_and(|set| set.contains(host));
+        if !forced && prev == next {
+            continue;
         }
-    }
+        changed = true;
 
-    transaction
-        .execute("DELETE FROM fleet_machine_specs", [])
-        .map_err(text)?;
-    {
-        let mut stmt = transaction
-            .prepare(
-                "INSERT INTO fleet_machine_specs (
-                    host, spec_generation, target_rev, payload_json
-                 ) VALUES (?1, ?2, ?3, ?4)",
-            )
-            .map_err(text)?;
-        for (host, spec) in &state.machine_specs {
-            let payload_json = serde_json::to_string(spec).map_err(text)?;
-            stmt.execute(rusqlite::params![
-                host,
-                u64_to_i64(spec.spec_generation)?,
-                spec.target_rev,
-                payload_json,
-            ])
-            .map_err(text)?;
+        if forced {
+            transaction
+                .execute(
+                    "DELETE FROM fleet_taints WHERE host = ?1",
+                    rusqlite::params![host],
+                )
+                .map_err(text)?;
+            if !next.is_empty() {
+                let mut stmt = transaction
+                    .prepare(
+                        "INSERT INTO fleet_taints (
+                            host, taint_key, taint_effect, taint_value, ordinal, payload_json
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )
+                    .map_err(text)?;
+                for (ordinal, taint) in next.iter().enumerate() {
+                    let row_key = taint_row_key(ordinal, taint)?;
+                    let payload_json = serde_json::to_string(taint).map_err(text)?;
+                    stmt.execute(rusqlite::params![
+                        host,
+                        row_key.key,
+                        row_key.effect,
+                        row_key.value,
+                        row_key.ordinal,
+                        payload_json,
+                    ])
+                    .map_err(text)?;
+                }
+            }
+            continue;
         }
-    }
 
-    transaction
-        .execute("DELETE FROM fleet_machine_statuses", [])
-        .map_err(text)?;
-    {
-        let mut stmt = transaction
-            .prepare(
-                "INSERT INTO fleet_machine_statuses (
-                    host, observed_generation, observed_rev, updated_ms, payload_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
-            )
-            .map_err(text)?;
-        for (host, status) in &state.machine_statuses {
-            let payload_json = serde_json::to_string(status).map_err(text)?;
-            stmt.execute(rusqlite::params![
-                host,
-                u64_to_i64(status.observed_generation)?,
-                status.observed_rev,
-                u64_to_i64(status.reported_ms)?,
-                payload_json,
-            ])
-            .map_err(text)?;
+        let mut prev_keys = BTreeSet::new();
+        for (ordinal, taint) in prev.iter().enumerate() {
+            prev_keys.insert(taint_row_key(ordinal, taint)?);
         }
-    }
+        let mut next_entries = Vec::with_capacity(next.len());
+        let mut next_keys = BTreeSet::new();
+        for (ordinal, taint) in next.iter().enumerate() {
+            let row_key = taint_row_key(ordinal, taint)?;
+            next_keys.insert(row_key.clone());
+            next_entries.push((row_key, taint));
+        }
 
-    transaction
-        .execute("DELETE FROM fleet_pauses", [])
-        .map_err(text)?;
-    {
-        let mut stmt = transaction
-            .prepare(
-                "INSERT INTO fleet_pauses (
-                    host, paused, updated_ms, payload_json
-                 ) VALUES (?1, ?2, ?3, ?4)",
-            )
-            .map_err(text)?;
-        for (host, pause) in &state.machine_pauses {
-            let (paused, updated_ms) = match pause {
-                PauseState::Active => (0_i64, 0_i64),
-                PauseState::Paused { since_ms, .. } => (1_i64, u64_to_i64(*since_ms)?),
-            };
-            let payload_json = serde_json::to_string(pause).map_err(text)?;
-            stmt.execute(rusqlite::params![host, paused, updated_ms, payload_json])
+        for old_key in prev_keys.difference(&next_keys) {
+            transaction
+                .execute(
+                    "DELETE FROM fleet_taints
+                     WHERE host = ?1 AND taint_key = ?2 AND taint_effect = ?3
+                       AND taint_value = ?4 AND ordinal = ?5",
+                    rusqlite::params![
+                        host,
+                        old_key.key,
+                        old_key.effect,
+                        old_key.value,
+                        old_key.ordinal,
+                    ],
+                )
                 .map_err(text)?;
         }
-    }
 
-    transaction
-        .execute("DELETE FROM fleet_taints", [])
-        .map_err(text)?;
-    {
-        let mut stmt = transaction
-            .prepare(
-                "INSERT INTO fleet_taints (
-                    host, taint_key, taint_effect, taint_value, ordinal, payload_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )
-            .map_err(text)?;
-        for (host, taints) in &state.machine_taints {
-            for (ordinal, taint) in taints.iter().enumerate() {
-                let ordinal_i64 = i64::try_from(ordinal).map_err(text)?;
+        let mut insert_stmt: Option<rusqlite::Statement<'_>> = None;
+        for (row_key, taint) in next_entries {
+            if prev_keys.contains(&row_key) {
+                continue;
+            }
+            if insert_stmt.is_none() {
+                insert_stmt = Some(
+                    transaction
+                        .prepare(
+                            "INSERT INTO fleet_taints (
+                                host, taint_key, taint_effect, taint_value, ordinal, payload_json
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                             ON CONFLICT(host, taint_key, taint_effect, taint_value, ordinal)
+                             DO UPDATE SET payload_json = excluded.payload_json",
+                        )
+                        .map_err(text)?,
+                );
+            }
+            if let Some(stmt) = insert_stmt.as_mut() {
                 let payload_json = serde_json::to_string(taint).map_err(text)?;
                 stmt.execute(rusqlite::params![
                     host,
-                    taint.key,
-                    taint_effect_tag(taint.effect),
-                    taint.value,
-                    ordinal_i64,
+                    row_key.key,
+                    row_key.effect,
+                    row_key.value,
+                    row_key.ordinal,
                     payload_json,
                 ])
                 .map_err(text)?;
             }
         }
     }
+    Ok(changed)
+}
 
-    transaction
-        .execute("DELETE FROM fleet_finalizers", [])
-        .map_err(text)?;
-    {
-        let mut stmt = transaction
-            .prepare(
-                "INSERT INTO fleet_finalizers (
-                    attempt_id, status, attempt_count, next_retry_ms, payload_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
-            )
-            .map_err(text)?;
-        for (attempt_id, finalizer) in &state.finalizers {
-            let (status, attempt_count, next_retry_ms) = finalizer_index_fields(finalizer);
-            let payload_json = serde_json::to_string(finalizer).map_err(text)?;
-            stmt.execute(rusqlite::params![
-                attempt_id,
-                status,
-                attempt_count,
-                next_retry_ms,
-                payload_json,
-            ])
-            .map_err(text)?;
+fn sync_swarms_delta(
+    transaction: &Transaction<'_>,
+    before: &BTreeMap<ContentId, SwarmRun>,
+    after: &BTreeMap<ContentId, SwarmRun>,
+    corrupted: Option<&CorruptedKeys>,
+) -> Result<bool, String> {
+    let mut changed = false;
+
+    for swarm_id in before.keys() {
+        if !after.contains_key(swarm_id) {
+            let id_str = swarm_id.as_str();
+            transaction
+                .execute(
+                    "DELETE FROM fleet_swarm_posts WHERE swarm_id = ?1",
+                    rusqlite::params![id_str],
+                )
+                .map_err(text)?;
+            transaction
+                .execute(
+                    "DELETE FROM fleet_swarm_members WHERE swarm_id = ?1",
+                    rusqlite::params![id_str],
+                )
+                .map_err(text)?;
+            transaction
+                .execute(
+                    "DELETE FROM fleet_swarms WHERE swarm_id = ?1",
+                    rusqlite::params![id_str],
+                )
+                .map_err(text)?;
+            changed = true;
         }
     }
 
-    upsert_fleet_meta(transaction, META_KEY_SCHEMA, &state.schema)?;
-    upsert_fleet_meta(
+    for (swarm_id, next_run) in after {
+        let prev_opt = before.get(swarm_id);
+        let forced_header = corrupted.is_some_and(|c| c.swarms.contains(swarm_id));
+        let forced_members = corrupted
+            .map(|c| {
+                c.swarm_members
+                    .iter()
+                    .filter(|(id, _)| id == swarm_id)
+                    .map(|(_, name)| name.clone())
+                    .collect::<BTreeSet<String>>()
+            })
+            .filter(|set| !set.is_empty());
+        let forced_posts = corrupted
+            .map(|c| {
+                c.swarm_posts
+                    .iter()
+                    .filter(|(id, _)| id == swarm_id)
+                    .map(|(_, seq)| *seq)
+                    .collect::<BTreeSet<u64>>()
+            })
+            .filter(|set| !set.is_empty());
+
+        if !forced_header
+            && forced_members.is_none()
+            && forced_posts.is_none()
+            && prev_opt == Some(next_run)
+        {
+            continue;
+        }
+
+        let next_header = SwarmRunHeader::from_run(next_run);
+        let header_changed = forced_header
+            || prev_opt.is_none_or(|prev| SwarmRunHeader::from_run(prev) != next_header);
+        if header_changed {
+            let payload_json = serde_json::to_string(&next_header).map_err(text)?;
+            transaction
+                .execute(
+                    "INSERT INTO fleet_swarms (
+                        swarm_id, phase, repair_round, board_next_seq, created_ms, updated_ms, payload_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(swarm_id) DO UPDATE SET
+                        phase = excluded.phase,
+                        repair_round = excluded.repair_round,
+                        board_next_seq = excluded.board_next_seq,
+                        created_ms = excluded.created_ms,
+                        updated_ms = excluded.updated_ms,
+                        payload_json = excluded.payload_json",
+                    rusqlite::params![
+                        swarm_id.as_str(),
+                        swarm_phase_tag(next_run.phase),
+                        i64::from(next_run.repair_round),
+                        u64_to_i64(next_run.board.next_seq)?,
+                        u64_to_i64(next_run.created_ms)?,
+                        u64_to_i64(next_run.updated_ms)?,
+                        payload_json,
+                    ],
+                )
+                .map_err(text)?;
+            changed = true;
+        }
+
+        let empty_members = BTreeMap::new();
+        let prev_members = prev_opt.map_or(&empty_members, |prev| &prev.members);
+        if diff_map_delta(
+            prev_members,
+            &next_run.members,
+            forced_members.as_ref(),
+            |member_name| {
+                transaction
+                    .execute(
+                        "DELETE FROM fleet_swarm_members WHERE swarm_id = ?1 AND member_name = ?2",
+                        rusqlite::params![swarm_id.as_str(), member_name],
+                    )
+                    .map_err(text)?;
+                Ok(())
+            },
+            |member_name, member| {
+                let payload_json = serde_json::to_string(member).map_err(text)?;
+                transaction
+                    .execute(
+                        "INSERT INTO fleet_swarm_members (
+                            swarm_id, member_name, role, state_label, last_read_seq, observed_ms, payload_json
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(swarm_id, member_name) DO UPDATE SET
+                            role = excluded.role,
+                            state_label = excluded.state_label,
+                            last_read_seq = excluded.last_read_seq,
+                            observed_ms = excluded.observed_ms,
+                            payload_json = excluded.payload_json",
+                        rusqlite::params![
+                            swarm_id.as_str(),
+                            member_name,
+                            member.role.as_str(),
+                            member.state.label(),
+                            u64_to_i64(member.last_read_seq)?,
+                            u64_to_i64(member.observed_ms)?,
+                            payload_json,
+                        ],
+                    )
+                    .map_err(text)?;
+                Ok(())
+            },
+        )? {
+            changed = true;
+        }
+
+        let prev_posts_slice = prev_opt.map_or(&[][..], |prev| prev.board.posts.as_slice());
+        let next_posts_slice = next_run.board.posts.as_slice();
+        if forced_posts.is_some() || prev_posts_slice != next_posts_slice {
+            let prev_posts_map: BTreeMap<u64, &BoardPost> =
+                prev_posts_slice.iter().map(|p| (p.seq, p)).collect();
+            let next_posts_map: BTreeMap<u64, &BoardPost> =
+                next_posts_slice.iter().map(|p| (p.seq, p)).collect();
+            if diff_map_delta(
+                &prev_posts_map,
+                &next_posts_map,
+                forced_posts.as_ref(),
+                |seq| {
+                    transaction
+                        .execute(
+                            "DELETE FROM fleet_swarm_posts WHERE swarm_id = ?1 AND seq = ?2",
+                            rusqlite::params![swarm_id.as_str(), u64_to_i64(*seq)?],
+                        )
+                        .map_err(text)?;
+                    Ok(())
+                },
+                |seq, post| {
+                    let payload_json = serde_json::to_string(post).map_err(text)?;
+                    transaction
+                        .execute(
+                            "INSERT INTO fleet_swarm_posts (
+                                swarm_id, seq, sender, kind, posted_ms, payload_json
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                             ON CONFLICT(swarm_id, seq) DO UPDATE SET
+                                sender = excluded.sender,
+                                kind = excluded.kind,
+                                posted_ms = excluded.posted_ms,
+                                payload_json = excluded.payload_json",
+                            rusqlite::params![
+                                swarm_id.as_str(),
+                                u64_to_i64(*seq)?,
+                                post.sender,
+                                post.kind.as_str(),
+                                u64_to_i64(post.posted_ms)?,
+                                payload_json,
+                            ],
+                        )
+                        .map_err(text)?;
+                    Ok(())
+                },
+            )? {
+                changed = true;
+            }
+        }
+    }
+
+    Ok(changed)
+}
+
+fn sync_disruption_budgets_delta(
+    transaction: &Transaction<'_>,
+    before: &[FleetDisruptionBudget],
+    after: &[FleetDisruptionBudget],
+    forced_ordinals: Option<&BTreeSet<usize>>,
+) -> Result<bool, String> {
+    let mut changed = false;
+    if after.len() < before.len() {
+        let cutoff = i64::try_from(after.len()).map_err(text)?;
+        let deleted = transaction
+            .execute(
+                "DELETE FROM fleet_disruption_budgets WHERE ordinal >= ?1",
+                rusqlite::params![cutoff],
+            )
+            .map_err(text)?;
+        if deleted > 0 {
+            changed = true;
+        }
+    }
+    for (ordinal, budget) in after.iter().enumerate() {
+        let forced = forced_ordinals.is_some_and(|set| set.contains(&ordinal));
+        if !forced && before.get(ordinal) == Some(budget) {
+            continue;
+        }
+        let payload_json = serde_json::to_string(budget).map_err(text)?;
+        transaction
+            .execute(
+                "INSERT INTO fleet_disruption_budgets (
+                    ordinal, budget_name, max_unavailable, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(ordinal) DO UPDATE SET
+                    budget_name = excluded.budget_name,
+                    max_unavailable = excluded.max_unavailable,
+                    payload_json = excluded.payload_json",
+                rusqlite::params![
+                    i64::try_from(ordinal).map_err(text)?,
+                    budget.name,
+                    i64::try_from(budget.max_unavailable).map_err(text)?,
+                    payload_json,
+                ],
+            )
+            .map_err(text)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn sync_claim_waiters_delta(
+    transaction: &Transaction<'_>,
+    before: &[ClaimWaiter],
+    after: &[ClaimWaiter],
+    forced_ordinals: Option<&BTreeSet<usize>>,
+) -> Result<bool, String> {
+    let mut changed = false;
+    if after.len() < before.len() {
+        let cutoff = i64::try_from(after.len()).map_err(text)?;
+        let deleted = transaction
+            .execute(
+                "DELETE FROM fleet_claim_waiters WHERE ordinal >= ?1",
+                rusqlite::params![cutoff],
+            )
+            .map_err(text)?;
+        if deleted > 0 {
+            changed = true;
+        }
+    }
+    for (ordinal, waiter) in after.iter().enumerate() {
+        let forced = forced_ordinals.is_some_and(|set| set.contains(&ordinal));
+        if !forced && before.get(ordinal) == Some(waiter) {
+            continue;
+        }
+        let payload_json = serde_json::to_string(waiter).map_err(text)?;
+        transaction
+            .execute(
+                "INSERT INTO fleet_claim_waiters (
+                    ordinal, waiter_id, claim_id, requested_at_ms, auto_carve_at_ms, payload_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(ordinal) DO UPDATE SET
+                    waiter_id = excluded.waiter_id,
+                    claim_id = excluded.claim_id,
+                    requested_at_ms = excluded.requested_at_ms,
+                    auto_carve_at_ms = excluded.auto_carve_at_ms,
+                    payload_json = excluded.payload_json",
+                rusqlite::params![
+                    i64::try_from(ordinal).map_err(text)?,
+                    waiter.id.as_str(),
+                    waiter.claim_identity.as_str(),
+                    u64_to_i64(waiter.requested_at_ms)?,
+                    u64_to_i64(waiter.auto_carve_at_ms)?,
+                    payload_json,
+                ],
+            )
+            .map_err(text)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn sync_normalized_fleet_tables_with_corrupted(
+    transaction: &Transaction<'_>,
+    before: &FleetState,
+    after: &FleetState,
+    corrupted: Option<&CorruptedKeys>,
+) -> Result<NormalizedSyncCounts, String> {
+    let total_taints: usize = after.machine_taints.values().map(Vec::len).sum();
+    let total_swarm_members: usize = after.swarms.runs.values().map(|r| r.members.len()).sum();
+    let total_swarm_posts: usize = after.swarms.runs.values().map(|r| r.board.posts.len()).sum();
+    check_normalized_bound("fleet_claims", after.claims.claims.len())?;
+    check_normalized_bound("fleet_claim_waiters", after.claims.waiters.len())?;
+    check_normalized_bound("fleet_resource_leases", after.claims.resource_leases.len())?;
+    check_normalized_bound("fleet_sessions", after.sessions.sessions.len())?;
+    check_normalized_bound("fleet_session_placing", after.sessions.placing.len())?;
+    check_normalized_bound("fleet_decisions", after.decisions.decisions.len())?;
+    check_normalized_bound("fleet_swarms", after.swarms.runs.len())?;
+    check_normalized_bound("fleet_swarm_members", total_swarm_members)?;
+    check_normalized_bound("fleet_swarm_posts", total_swarm_posts)?;
+    check_normalized_bound("fleet_machine_specs", after.machine_specs.len())?;
+    check_normalized_bound("fleet_machine_statuses", after.machine_statuses.len())?;
+    check_normalized_bound("fleet_pauses", after.machine_pauses.len())?;
+    check_normalized_bound("fleet_taints", total_taints)?;
+    check_normalized_bound("fleet_disruption_budgets", after.disruption_budgets.len())?;
+    check_normalized_bound("fleet_finalizers", after.finalizers.len())?;
+
+    let mut any_changed = false;
+
+    if diff_map_delta(
+        &before.claims.claims,
+        &after.claims.claims,
+        corrupted.map(|c| &c.claims),
+        |claim_id| {
+            transaction
+                .execute(
+                    "DELETE FROM fleet_claims WHERE claim_id = ?1",
+                    rusqlite::params![claim_id.as_str()],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+        |claim_id, claim| {
+            let payload_json = serde_json::to_string(claim).map_err(text)?;
+            transaction
+                .execute(
+                    "INSERT INTO fleet_claims (
+                        claim_id, target, scope_path, state, fence, expires_ms, holder_tool, payload_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(claim_id) DO UPDATE SET
+                        target = excluded.target,
+                        scope_path = excluded.scope_path,
+                        state = excluded.state,
+                        fence = excluded.fence,
+                        expires_ms = excluded.expires_ms,
+                        holder_tool = excluded.holder_tool,
+                        payload_json = excluded.payload_json",
+                    rusqlite::params![
+                        claim_id.as_str(),
+                        claim.scope.target_text(),
+                        claim.scope.path_text(),
+                        claim_state_tag(&claim.state),
+                        u64_to_i64(claim.fence)?,
+                        u64_to_i64(claim.expires_ms)?,
+                        claim.holder.tool,
+                        payload_json,
+                    ],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+    )? {
+        any_changed = true;
+    }
+
+    if sync_claim_waiters_delta(
+        transaction,
+        &before.claims.waiters,
+        &after.claims.waiters,
+        corrupted.map(|c| &c.claim_waiters),
+    )? {
+        any_changed = true;
+    }
+
+    if diff_map_delta(
+        &before.claims.resource_leases,
+        &after.claims.resource_leases,
+        corrupted.map(|c| &c.resource_leases),
+        |lease_id| {
+            transaction
+                .execute(
+                    "DELETE FROM fleet_resource_leases WHERE lease_id = ?1",
+                    rusqlite::params![lease_id.as_str()],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+        |lease_id, lease| {
+            let payload_json = serde_json::to_string(lease).map_err(text)?;
+            transaction
+                .execute(
+                    "INSERT INTO fleet_resource_leases (
+                        lease_id, state, fence, expires_ms, holder_tool, payload_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(lease_id) DO UPDATE SET
+                        state = excluded.state,
+                        fence = excluded.fence,
+                        expires_ms = excluded.expires_ms,
+                        holder_tool = excluded.holder_tool,
+                        payload_json = excluded.payload_json",
+                    rusqlite::params![
+                        lease_id.as_str(),
+                        resource_lease_state_tag(&lease.state),
+                        u64_to_i64(lease.fence)?,
+                        u64_to_i64(lease.expires_ms)?,
+                        lease.holder.tool,
+                        payload_json,
+                    ],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+    )? {
+        any_changed = true;
+    }
+
+    if diff_map_delta(
+        &before.sessions.sessions,
+        &after.sessions.sessions,
+        corrupted.map(|c| &c.sessions),
+        |session_id| {
+            transaction
+                .execute(
+                    "DELETE FROM fleet_sessions WHERE session_id = ?1",
+                    rusqlite::params![session_id.as_str()],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+        |session_id, session| {
+            let payload_json = serde_json::to_string(session).map_err(text)?;
+            transaction
+                .execute(
+                    "INSERT INTO fleet_sessions (
+                        session_id, attempt_id, fence, work_id, machine, kind, state_tag, ended, observed_ms, payload_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(session_id) DO UPDATE SET
+                        attempt_id = excluded.attempt_id,
+                        fence = excluded.fence,
+                        work_id = excluded.work_id,
+                        machine = excluded.machine,
+                        kind = excluded.kind,
+                        state_tag = excluded.state_tag,
+                        ended = excluded.ended,
+                        observed_ms = excluded.observed_ms,
+                        payload_json = excluded.payload_json",
+                    rusqlite::params![
+                        session_id.as_str(),
+                        session.attempt.as_str(),
+                        u64_to_i64(session.fence)?,
+                        session.work.as_str(),
+                        session.machine,
+                        session.kind,
+                        session_state_tag(&session.state),
+                        i64::from(session.state.is_ended()),
+                        u64_to_i64(session.observed_ms)?,
+                        payload_json,
+                    ],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+    )? {
+        any_changed = true;
+    }
+
+    if diff_map_delta(
+        &before.sessions.placing,
+        &after.sessions.placing,
+        None,
+        |attempt_id| {
+            transaction
+                .execute(
+                    "DELETE FROM fleet_session_placing WHERE attempt_id = ?1",
+                    rusqlite::params![attempt_id.as_str()],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+        |attempt_id, fence| {
+            transaction
+                .execute(
+                    "INSERT INTO fleet_session_placing (attempt_id, fence)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(attempt_id) DO UPDATE SET fence = excluded.fence",
+                    rusqlite::params![attempt_id.as_str(), u64_to_i64(*fence)?],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+    )? {
+        any_changed = true;
+    }
+
+    if diff_map_delta(
+        &before.decisions.decisions,
+        &after.decisions.decisions,
+        corrupted.map(|c| &c.decisions),
+        |decision_id| {
+            transaction
+                .execute(
+                    "DELETE FROM fleet_decisions WHERE decision_id = ?1",
+                    rusqlite::params![decision_id.as_str()],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+        |decision_id, decision| {
+            let payload_json = serde_json::to_string(decision).map_err(text)?;
+            let closed_ms = decision.closed_ms.map(u64_to_i64).transpose()?;
+            transaction
+                .execute(
+                    "INSERT INTO fleet_decisions (
+                        decision_id, session_id, attempt_id, is_open, raised_ms, closed_ms, payload_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(decision_id) DO UPDATE SET
+                        session_id = excluded.session_id,
+                        attempt_id = excluded.attempt_id,
+                        is_open = excluded.is_open,
+                        raised_ms = excluded.raised_ms,
+                        closed_ms = excluded.closed_ms,
+                        payload_json = excluded.payload_json",
+                    rusqlite::params![
+                        decision_id.as_str(),
+                        decision.session.as_str(),
+                        decision.attempt.as_str(),
+                        i64::from(decision.is_open()),
+                        u64_to_i64(decision.raised_ms)?,
+                        closed_ms,
+                        payload_json,
+                    ],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+    )? {
+        any_changed = true;
+    }
+
+    if sync_swarms_delta(transaction, &before.swarms.runs, &after.swarms.runs, corrupted)? {
+        any_changed = true;
+    }
+
+    if diff_map_delta(
+        &before.machine_specs,
+        &after.machine_specs,
+        corrupted.map(|c| &c.machine_specs),
+        |host| {
+            transaction
+                .execute(
+                    "DELETE FROM fleet_machine_specs WHERE host = ?1",
+                    rusqlite::params![host],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+        |host, spec| {
+            let payload_json = serde_json::to_string(spec).map_err(text)?;
+            transaction
+                .execute(
+                    "INSERT INTO fleet_machine_specs (
+                        host, spec_generation, target_rev, payload_json
+                     ) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(host) DO UPDATE SET
+                        spec_generation = excluded.spec_generation,
+                        target_rev = excluded.target_rev,
+                        payload_json = excluded.payload_json",
+                    rusqlite::params![
+                        host,
+                        u64_to_i64(spec.spec_generation)?,
+                        spec.target_rev,
+                        payload_json,
+                    ],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+    )? {
+        any_changed = true;
+    }
+
+    if diff_map_delta(
+        &before.machine_statuses,
+        &after.machine_statuses,
+        corrupted.map(|c| &c.machine_statuses),
+        |host| {
+            transaction
+                .execute(
+                    "DELETE FROM fleet_machine_statuses WHERE host = ?1",
+                    rusqlite::params![host],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+        |host, status| {
+            let payload_json = serde_json::to_string(status).map_err(text)?;
+            transaction
+                .execute(
+                    "INSERT INTO fleet_machine_statuses (
+                        host, observed_generation, observed_rev, updated_ms, payload_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(host) DO UPDATE SET
+                        observed_generation = excluded.observed_generation,
+                        observed_rev = excluded.observed_rev,
+                        updated_ms = excluded.updated_ms,
+                        payload_json = excluded.payload_json",
+                    rusqlite::params![
+                        host,
+                        u64_to_i64(status.observed_generation)?,
+                        status.observed_rev,
+                        u64_to_i64(status.reported_ms)?,
+                        payload_json,
+                    ],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+    )? {
+        any_changed = true;
+    }
+
+    if diff_map_delta(
+        &before.machine_pauses,
+        &after.machine_pauses,
+        corrupted.map(|c| &c.machine_pauses),
+        |host| {
+            transaction
+                .execute(
+                    "DELETE FROM fleet_pauses WHERE host = ?1",
+                    rusqlite::params![host],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+        |host, pause| {
+            let (paused, updated_ms) = match pause {
+                PauseState::Active => (0_i64, 0_i64),
+                PauseState::Paused { since_ms, .. } => (1_i64, u64_to_i64(*since_ms)?),
+            };
+            let payload_json = serde_json::to_string(pause).map_err(text)?;
+            transaction
+                .execute(
+                    "INSERT INTO fleet_pauses (
+                        host, paused, updated_ms, payload_json
+                     ) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(host) DO UPDATE SET
+                        paused = excluded.paused,
+                        updated_ms = excluded.updated_ms,
+                        payload_json = excluded.payload_json",
+                    rusqlite::params![host, paused, updated_ms, payload_json],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+    )? {
+        any_changed = true;
+    }
+
+    if sync_taints_delta(
+        transaction,
+        &before.machine_taints,
+        &after.machine_taints,
+        corrupted.map(|c| &c.taint_hosts),
+    )? {
+        any_changed = true;
+    }
+
+    if sync_disruption_budgets_delta(
+        transaction,
+        &before.disruption_budgets,
+        &after.disruption_budgets,
+        corrupted.map(|c| &c.disruption_budgets),
+    )? {
+        any_changed = true;
+    }
+
+    if diff_map_delta(
+        &before.finalizers,
+        &after.finalizers,
+        corrupted.map(|c| &c.finalizers),
+        |attempt_id| {
+            transaction
+                .execute(
+                    "DELETE FROM fleet_finalizers WHERE attempt_id = ?1",
+                    rusqlite::params![attempt_id],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+        |attempt_id, finalizer| {
+            let (status, attempt_count, next_retry_ms) = finalizer_index_fields(finalizer);
+            let payload_json = serde_json::to_string(finalizer).map_err(text)?;
+            transaction
+                .execute(
+                    "INSERT INTO fleet_finalizers (
+                        attempt_id, status, attempt_count, next_retry_ms, payload_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(attempt_id) DO UPDATE SET
+                        status = excluded.status,
+                        attempt_count = excluded.attempt_count,
+                        next_retry_ms = excluded.next_retry_ms,
+                        payload_json = excluded.payload_json",
+                    rusqlite::params![
+                        attempt_id,
+                        status,
+                        attempt_count,
+                        next_retry_ms,
+                        payload_json,
+                    ],
+                )
+                .map_err(text)?;
+            Ok(())
+        },
+    )? {
+        any_changed = true;
+    }
+
+    let _ = upsert_fleet_meta_if_changed(transaction, META_KEY_SCHEMA, &after.schema)?;
+    if upsert_fleet_meta_if_changed(
         transaction,
         META_KEY_HEAD_RV,
-        &state.watch.head_rv().to_string(),
-    )?;
-    upsert_fleet_meta(
+        &after.watch.head_rv().to_string(),
+    )? {
+        any_changed = true;
+    }
+    if upsert_fleet_meta_if_changed(
         transaction,
         META_KEY_NEXT_FENCE,
-        &state.claims.next_fence.to_string(),
+        &after.claims.next_fence.to_string(),
+    )? {
+        any_changed = true;
+    }
+    let _ = upsert_fleet_meta_if_changed(
+        transaction,
+        META_KEY_NORMALIZATION_VERSION,
+        NORMALIZATION_VERSION_V2,
     )?;
 
+    let current_version = read_meta_u64(transaction, META_KEY_STATE_VERSION)?;
+    if any_changed {
+        let next_version = current_version
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("fleet state version exhausted")?;
+        upsert_fleet_meta(transaction, META_KEY_STATE_VERSION, &next_version.to_string())?;
+    } else if current_version.is_none() {
+        upsert_fleet_meta(transaction, META_KEY_STATE_VERSION, "0")?;
+    }
+
     Ok(NormalizedSyncCounts {
-        claims: state.claims.claims.len(),
-        machine_specs: state.machine_specs.len(),
-        machine_statuses: state.machine_statuses.len(),
-        pauses: state.machine_pauses.len(),
+        claims: after.claims.claims.len(),
+        sessions: after.sessions.sessions.len(),
+        decisions: after.decisions.decisions.len(),
+        swarms: after.swarms.runs.len(),
+        disruption_budgets: after.disruption_budgets.len(),
+        machine_specs: after.machine_specs.len(),
+        machine_statuses: after.machine_statuses.len(),
+        pauses: after.machine_pauses.len(),
         taints: total_taints,
-        finalizers: state.finalizers.len(),
+        finalizers: after.finalizers.len(),
     })
 }
 
 struct NormalizedDomainRows {
     claims: BTreeMap<ContentId, FleetClaim>,
+    claim_waiters: Vec<ClaimWaiter>,
+    resource_leases: BTreeMap<ContentId, ResourceLease>,
+    sessions: BTreeMap<ContentId, FleetSession>,
+    session_placing: BTreeMap<ContentId, u64>,
+    decisions: BTreeMap<ContentId, Decision>,
+    swarms: BTreeMap<ContentId, SwarmRun>,
     machine_specs: BTreeMap<String, MachineSpec>,
     machine_statuses: BTreeMap<String, MachineObservedStatus>,
     machine_pauses: BTreeMap<String, PauseState>,
     machine_taints: BTreeMap<String, Vec<MachineTaint>>,
+    disruption_budgets: Vec<FleetDisruptionBudget>,
     finalizers: BTreeMap<String, FinalizerState>,
     head_rv: Option<u64>,
     next_fence: Option<u64>,
     index_mismatches: Vec<NormalizedParityMismatch>,
+    corrupted: CorruptedKeys,
 }
 
 fn load_normalized_domain_rows(
     transaction: &Transaction<'_>,
 ) -> Result<NormalizedDomainRows, String> {
     let mut index_mismatches = Vec::new();
+    let mut corrupted = CorruptedKeys::default();
 
     let mut claims = BTreeMap::new();
     {
@@ -2300,6 +3357,7 @@ fn load_normalized_domain_rows(
                 || expires_ms != claim.expires_ms
                 || holder_tool != claim.holder.tool
             {
+                corrupted.claims.insert(claim.identity.clone());
                 index_mismatches.push(NormalizedParityMismatch {
                     domain: "fleet_claims".to_owned(),
                     detail: format!(
@@ -2308,6 +3366,327 @@ fn load_normalized_domain_rows(
                 });
             }
             claims.insert(claim.identity.clone(), claim);
+        }
+    }
+
+    let mut claim_waiters = Vec::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT ordinal, waiter_id, claim_id, requested_at_ms, auto_carve_at_ms, payload_json
+                 FROM fleet_claim_waiters
+                 ORDER BY ordinal ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let ordinal = usize::try_from(row.get::<_, i64>(0).map_err(text)?).map_err(text)?;
+            let waiter_id_raw: String = row.get(1).map_err(text)?;
+            let claim_id_raw: String = row.get(2).map_err(text)?;
+            let requested_at_ms = i64_to_u64(row.get::<_, i64>(3).map_err(text)?)?;
+            let auto_carve_at_ms = i64_to_u64(row.get::<_, i64>(4).map_err(text)?)?;
+            let payload_json: String = row.get(5).map_err(text)?;
+            let waiter: ClaimWaiter = serde_json::from_str(&payload_json).map_err(text)?;
+            if ordinal != claim_waiters.len()
+                || waiter_id_raw != waiter.id.as_str()
+                || claim_id_raw != waiter.claim_identity.as_str()
+                || requested_at_ms != waiter.requested_at_ms
+                || auto_carve_at_ms != waiter.auto_carve_at_ms
+            {
+                corrupted.claim_waiters.insert(ordinal);
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_claim_waiters".to_owned(),
+                    detail: format!(
+                        "indexed columns disagree with payload_json for waiter `{waiter_id_raw}`"
+                    ),
+                });
+            }
+            claim_waiters.push(waiter);
+        }
+    }
+
+    let mut resource_leases = BTreeMap::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT lease_id, state, fence, expires_ms, holder_tool, payload_json
+                 FROM fleet_resource_leases
+                 ORDER BY lease_id ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let lease_id_raw: String = row.get(0).map_err(text)?;
+            let state_tag: String = row.get(1).map_err(text)?;
+            let fence = i64_to_u64(row.get::<_, i64>(2).map_err(text)?)?;
+            let expires_ms = i64_to_u64(row.get::<_, i64>(3).map_err(text)?)?;
+            let holder_tool: String = row.get(4).map_err(text)?;
+            let payload_json: String = row.get(5).map_err(text)?;
+            let lease: ResourceLease = serde_json::from_str(&payload_json).map_err(text)?;
+            if lease_id_raw != lease.identity.as_str()
+                || state_tag != resource_lease_state_tag(&lease.state)
+                || fence != lease.fence
+                || expires_ms != lease.expires_ms
+                || holder_tool != lease.holder.tool
+            {
+                corrupted.resource_leases.insert(lease.identity.clone());
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_resource_leases".to_owned(),
+                    detail: format!(
+                        "indexed columns disagree with payload_json for resource lease `{lease_id_raw}`"
+                    ),
+                });
+            }
+            resource_leases.insert(lease.identity.clone(), lease);
+        }
+    }
+
+    let mut sessions = BTreeMap::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT session_id, attempt_id, fence, work_id, machine, kind, state_tag, ended, observed_ms, payload_json
+                 FROM fleet_sessions
+                 ORDER BY session_id ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let session_id_raw: String = row.get(0).map_err(text)?;
+            let attempt_id_raw: String = row.get(1).map_err(text)?;
+            let fence = i64_to_u64(row.get::<_, i64>(2).map_err(text)?)?;
+            let work_id_raw: String = row.get(3).map_err(text)?;
+            let machine: String = row.get(4).map_err(text)?;
+            let kind: String = row.get(5).map_err(text)?;
+            let state_tag: String = row.get(6).map_err(text)?;
+            let ended: i64 = row.get(7).map_err(text)?;
+            let observed_ms = i64_to_u64(row.get::<_, i64>(8).map_err(text)?)?;
+            let payload_json: String = row.get(9).map_err(text)?;
+            let session: FleetSession = serde_json::from_str(&payload_json).map_err(text)?;
+            if session_id_raw != session.identity.as_str()
+                || attempt_id_raw != session.attempt.as_str()
+                || fence != session.fence
+                || work_id_raw != session.work.as_str()
+                || machine != session.machine
+                || kind != session.kind
+                || state_tag != session_state_tag(&session.state)
+                || ended != i64::from(session.state.is_ended())
+                || observed_ms != session.observed_ms
+            {
+                corrupted.sessions.insert(session.identity.clone());
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_sessions".to_owned(),
+                    detail: format!(
+                        "indexed columns disagree with payload_json for session `{session_id_raw}`"
+                    ),
+                });
+            }
+            sessions.insert(session.identity.clone(), session);
+        }
+    }
+
+    let mut session_placing = BTreeMap::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT attempt_id, fence
+                 FROM fleet_session_placing
+                 ORDER BY attempt_id ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let attempt_id_raw: String = row.get(0).map_err(text)?;
+            let fence = i64_to_u64(row.get::<_, i64>(1).map_err(text)?)?;
+            let attempt_id = ContentId::from_blake3_hex(attempt_id_raw).map_err(diagnostic)?;
+            session_placing.insert(attempt_id, fence);
+        }
+    }
+
+    let mut decisions = BTreeMap::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT decision_id, session_id, attempt_id, is_open, raised_ms, closed_ms, payload_json
+                 FROM fleet_decisions
+                 ORDER BY decision_id ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let decision_id_raw: String = row.get(0).map_err(text)?;
+            let session_id_raw: String = row.get(1).map_err(text)?;
+            let attempt_id_raw: String = row.get(2).map_err(text)?;
+            let is_open: i64 = row.get(3).map_err(text)?;
+            let raised_ms = i64_to_u64(row.get::<_, i64>(4).map_err(text)?)?;
+            let closed_ms = row
+                .get::<_, Option<i64>>(5)
+                .map_err(text)?
+                .map(i64_to_u64)
+                .transpose()?;
+            let payload_json: String = row.get(6).map_err(text)?;
+            let decision: Decision = serde_json::from_str(&payload_json).map_err(text)?;
+            if decision_id_raw != decision.identity.as_str()
+                || session_id_raw != decision.session.as_str()
+                || attempt_id_raw != decision.attempt.as_str()
+                || is_open != i64::from(decision.is_open())
+                || raised_ms != decision.raised_ms
+                || closed_ms != decision.closed_ms
+            {
+                corrupted.decisions.insert(decision.identity.clone());
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_decisions".to_owned(),
+                    detail: format!(
+                        "indexed columns disagree with payload_json for decision `{decision_id_raw}`"
+                    ),
+                });
+            }
+            decisions.insert(decision.identity.clone(), decision);
+        }
+    }
+
+    let mut swarms = BTreeMap::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT swarm_id, phase, repair_round, board_next_seq, created_ms, updated_ms, payload_json
+                 FROM fleet_swarms
+                 ORDER BY swarm_id ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let swarm_id_raw: String = row.get(0).map_err(text)?;
+            let phase: String = row.get(1).map_err(text)?;
+            let repair_round = u32::try_from(row.get::<_, i64>(2).map_err(text)?).map_err(text)?;
+            let board_next_seq = i64_to_u64(row.get::<_, i64>(3).map_err(text)?)?;
+            let created_ms = i64_to_u64(row.get::<_, i64>(4).map_err(text)?)?;
+            let updated_ms = i64_to_u64(row.get::<_, i64>(5).map_err(text)?)?;
+            let payload_json: String = row.get(6).map_err(text)?;
+            let header: SwarmRunHeader = serde_json::from_str(&payload_json).map_err(text)?;
+            if swarm_id_raw != header.identity.as_str()
+                || phase != swarm_phase_tag(header.phase)
+                || repair_round != header.repair_round
+                || board_next_seq != header.board_next_seq
+                || created_ms != header.created_ms
+                || updated_ms != header.updated_ms
+            {
+                corrupted.swarms.insert(header.identity.clone());
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_swarms".to_owned(),
+                    detail: format!(
+                        "indexed columns disagree with payload_json for swarm `{swarm_id_raw}`"
+                    ),
+                });
+            }
+            let run = SwarmRun {
+                identity: header.identity.clone(),
+                config: header.config,
+                budget: header.budget,
+                phase: header.phase,
+                members: BTreeMap::new(),
+                board: SwarmBoard {
+                    next_seq: header.board_next_seq,
+                    posts: Vec::new(),
+                },
+                verdicts: header.verdicts,
+                repair_round: header.repair_round,
+                approved_commit: header.approved_commit,
+                escalation_reason: header.escalation_reason,
+                created_ms: header.created_ms,
+                updated_ms: header.updated_ms,
+            };
+            swarms.insert(header.identity, run);
+        }
+    }
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT swarm_id, member_name, role, state_label, last_read_seq, observed_ms, payload_json
+                 FROM fleet_swarm_members
+                 ORDER BY swarm_id ASC, member_name ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let swarm_id_raw: String = row.get(0).map_err(text)?;
+            let member_name: String = row.get(1).map_err(text)?;
+            let role: String = row.get(2).map_err(text)?;
+            let state_label: String = row.get(3).map_err(text)?;
+            let last_read_seq = i64_to_u64(row.get::<_, i64>(4).map_err(text)?)?;
+            let observed_ms = i64_to_u64(row.get::<_, i64>(5).map_err(text)?)?;
+            let payload_json: String = row.get(6).map_err(text)?;
+            let member: SwarmMember = serde_json::from_str(&payload_json).map_err(text)?;
+            let swarm_id = ContentId::from_blake3_hex(swarm_id_raw.clone()).map_err(diagnostic)?;
+            if member_name != member.name
+                || role != member.role.as_str()
+                || state_label != member.state.label()
+                || last_read_seq != member.last_read_seq
+                || observed_ms != member.observed_ms
+            {
+                corrupted
+                    .swarm_members
+                    .insert((swarm_id.clone(), member.name.clone()));
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_swarm_members".to_owned(),
+                    detail: format!(
+                        "indexed columns disagree with payload_json for swarm `{swarm_id_raw}` member `{member_name}`"
+                    ),
+                });
+            }
+            if let Some(run) = swarms.get_mut(&swarm_id) {
+                run.members.insert(member.name.clone(), member);
+            } else {
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_swarm_members".to_owned(),
+                    detail: format!(
+                        "orphan member `{member_name}` references missing swarm `{swarm_id_raw}`"
+                    ),
+                });
+            }
+        }
+    }
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT swarm_id, seq, sender, kind, posted_ms, payload_json
+                 FROM fleet_swarm_posts
+                 ORDER BY swarm_id ASC, seq ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let swarm_id_raw: String = row.get(0).map_err(text)?;
+            let seq = i64_to_u64(row.get::<_, i64>(1).map_err(text)?)?;
+            let sender: String = row.get(2).map_err(text)?;
+            let kind: String = row.get(3).map_err(text)?;
+            let posted_ms = i64_to_u64(row.get::<_, i64>(4).map_err(text)?)?;
+            let payload_json: String = row.get(5).map_err(text)?;
+            let post: BoardPost = serde_json::from_str(&payload_json).map_err(text)?;
+            let swarm_id = ContentId::from_blake3_hex(swarm_id_raw.clone()).map_err(diagnostic)?;
+            if seq != post.seq
+                || sender != post.sender
+                || kind != post.kind.as_str()
+                || posted_ms != post.posted_ms
+            {
+                corrupted.swarm_posts.insert((swarm_id.clone(), post.seq));
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_swarm_posts".to_owned(),
+                    detail: format!(
+                        "indexed columns disagree with payload_json for swarm `{swarm_id_raw}` seq `{seq}`"
+                    ),
+                });
+            }
+            if let Some(run) = swarms.get_mut(&swarm_id) {
+                run.board.posts.push(post);
+            } else {
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_swarm_posts".to_owned(),
+                    detail: format!(
+                        "orphan post seq `{seq}` references missing swarm `{swarm_id_raw}`"
+                    ),
+                });
+            }
         }
     }
 
@@ -2331,6 +3710,7 @@ fn load_normalized_domain_rows(
                 || spec_generation != spec.spec_generation
                 || target_rev != spec.target_rev
             {
+                corrupted.machine_specs.insert(host.clone());
                 index_mismatches.push(NormalizedParityMismatch {
                     domain: "fleet_machine_specs".to_owned(),
                     detail: format!("indexed columns disagree with payload_json for host `{host}`"),
@@ -2363,6 +3743,7 @@ fn load_normalized_domain_rows(
                 || observed_rev != status.observed_rev
                 || updated_ms != status.reported_ms
             {
+                corrupted.machine_statuses.insert(host.clone());
                 index_mismatches.push(NormalizedParityMismatch {
                     domain: "fleet_machine_statuses".to_owned(),
                     detail: format!("indexed columns disagree with payload_json for host `{host}`"),
@@ -2393,6 +3774,7 @@ fn load_normalized_domain_rows(
                 PauseState::Paused { since_ms, .. } => (1_i64, since_ms),
             };
             if paused != expected_paused || updated_ms != expected_updated_ms {
+                corrupted.machine_pauses.insert(host.clone());
                 index_mismatches.push(NormalizedParityMismatch {
                     domain: "fleet_pauses".to_owned(),
                     detail: format!("indexed columns disagree with payload_json for host `{host}`"),
@@ -2423,6 +3805,7 @@ fn load_normalized_domain_rows(
                 || taint_effect != taint_effect_tag(taint.effect)
                 || taint_value != taint.value
             {
+                corrupted.taint_hosts.insert(host.clone());
                 index_mismatches.push(NormalizedParityMismatch {
                     domain: "fleet_taints".to_owned(),
                     detail: format!(
@@ -2431,6 +3814,39 @@ fn load_normalized_domain_rows(
                 });
             }
             machine_taints.entry(host).or_default().push(taint);
+        }
+    }
+
+    let mut disruption_budgets = Vec::new();
+    {
+        let mut stmt = transaction
+            .prepare(
+                "SELECT ordinal, budget_name, max_unavailable, payload_json
+                 FROM fleet_disruption_budgets
+                 ORDER BY ordinal ASC",
+            )
+            .map_err(text)?;
+        let mut rows = stmt.query([]).map_err(text)?;
+        while let Some(row) = rows.next().map_err(text)? {
+            let ordinal = usize::try_from(row.get::<_, i64>(0).map_err(text)?).map_err(text)?;
+            let budget_name: String = row.get(1).map_err(text)?;
+            let max_unavailable =
+                usize::try_from(row.get::<_, i64>(2).map_err(text)?).map_err(text)?;
+            let payload_json: String = row.get(3).map_err(text)?;
+            let budget: FleetDisruptionBudget = serde_json::from_str(&payload_json).map_err(text)?;
+            if ordinal != disruption_budgets.len()
+                || budget_name != budget.name
+                || max_unavailable != budget.max_unavailable
+            {
+                corrupted.disruption_budgets.insert(ordinal);
+                index_mismatches.push(NormalizedParityMismatch {
+                    domain: "fleet_disruption_budgets".to_owned(),
+                    detail: format!(
+                        "indexed columns disagree with payload_json for budget `{budget_name}`"
+                    ),
+                });
+            }
+            disruption_budgets.push(budget);
         }
     }
 
@@ -2450,6 +3866,7 @@ fn load_normalized_domain_rows(
             let payload_json: String = row.get(2).map_err(text)?;
             let finalizer: FinalizerState = serde_json::from_str(&payload_json).map_err(text)?;
             if status != finalizer_phase_tag(&finalizer.phase) {
+                corrupted.finalizers.insert(attempt_id.clone());
                 index_mismatches.push(NormalizedParityMismatch {
                     domain: "fleet_finalizers".to_owned(),
                     detail: format!(
@@ -2466,15 +3883,47 @@ fn load_normalized_domain_rows(
 
     Ok(NormalizedDomainRows {
         claims,
+        claim_waiters,
+        resource_leases,
+        sessions,
+        session_placing,
+        decisions,
+        swarms,
         machine_specs,
         machine_statuses,
         machine_pauses,
         machine_taints,
+        disruption_budgets,
         finalizers,
         head_rv,
         next_fence,
         index_mismatches,
+        corrupted,
     })
+}
+
+fn apply_normalized_domain_rows(state: &mut FleetState, normalized: NormalizedDomainRows) {
+    state.claims.claims = normalized.claims;
+    state.claims.waiters = normalized.claim_waiters;
+    state.claims.resource_leases = normalized.resource_leases;
+    if let Some(next_fence) = normalized.next_fence {
+        state.claims.next_fence = next_fence;
+    }
+    state.sessions.sessions = normalized.sessions;
+    state.sessions.placing = normalized.session_placing;
+    state.decisions.decisions = normalized.decisions;
+    state.swarms.runs = normalized.swarms;
+    state.machine_specs = normalized.machine_specs;
+    state.machine_statuses = normalized.machine_statuses;
+    state.machine_pauses = normalized.machine_pauses;
+    state.machine_taints = normalized.machine_taints;
+    state.disruption_budgets = normalized.disruption_budgets;
+    state.finalizers = normalized.finalizers;
+    if let Some(head_rv) = normalized.head_rv
+        && head_rv > state.watch.head_rv
+    {
+        state.watch.head_rv = head_rv;
+    }
 }
 
 fn overlay_normalized_fleet_tables(
@@ -2485,6 +3934,12 @@ fn overlay_normalized_fleet_tables(
         return Ok(());
     }
     let normalized = load_normalized_domain_rows(transaction)?;
+    let is_v2 = read_fleet_meta(transaction, META_KEY_NORMALIZATION_VERSION)?.as_deref()
+        == Some(NORMALIZATION_VERSION_V2);
+    if is_v2 {
+        apply_normalized_domain_rows(state, normalized);
+        return Ok(());
+    }
     state.claims.claims = normalized.claims;
     if let Some(next_fence) = normalized.next_fence {
         state.claims.next_fence = next_fence;
@@ -2519,6 +3974,26 @@ fn compute_normalized_parity(
             ),
         });
     }
+    if legacy.claims.waiters != normalized.claim_waiters {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_claim_waiters".to_owned(),
+            detail: format!(
+                "claim waiters differ (legacy={}, normalized={})",
+                legacy.claims.waiters.len(),
+                normalized.claim_waiters.len()
+            ),
+        });
+    }
+    if legacy.claims.resource_leases != normalized.resource_leases {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_resource_leases".to_owned(),
+            detail: format!(
+                "resource leases differ (legacy={}, normalized={})",
+                legacy.claims.resource_leases.len(),
+                normalized.resource_leases.len()
+            ),
+        });
+    }
     if let Some(normalized_next_fence) = normalized.next_fence
         && normalized_next_fence != legacy.claims.next_fence
     {
@@ -2527,6 +4002,56 @@ fn compute_normalized_parity(
             detail: format!(
                 "next_fence differs (legacy={}, normalized={normalized_next_fence})",
                 legacy.claims.next_fence
+            ),
+        });
+    }
+    if legacy.sessions.sessions != normalized.sessions {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_sessions".to_owned(),
+            detail: format!(
+                "sessions differ (legacy={}, normalized={})",
+                legacy.sessions.sessions.len(),
+                normalized.sessions.len()
+            ),
+        });
+    }
+    if legacy.sessions.placing != normalized.session_placing {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_session_placing".to_owned(),
+            detail: format!(
+                "session placing differs (legacy={}, normalized={})",
+                legacy.sessions.placing.len(),
+                normalized.session_placing.len()
+            ),
+        });
+    }
+    if legacy.decisions.decisions != normalized.decisions {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_decisions".to_owned(),
+            detail: format!(
+                "decisions differ (legacy={}, normalized={})",
+                legacy.decisions.decisions.len(),
+                normalized.decisions.len()
+            ),
+        });
+    }
+    if legacy.swarms.runs != normalized.swarms {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_swarms".to_owned(),
+            detail: format!(
+                "swarms differ (legacy={}, normalized={})",
+                legacy.swarms.runs.len(),
+                normalized.swarms.len()
+            ),
+        });
+    }
+    if legacy.disruption_budgets != normalized.disruption_budgets {
+        mismatches.push(NormalizedParityMismatch {
+            domain: "fleet_disruption_budgets".to_owned(),
+            detail: format!(
+                "disruption budgets differ (legacy={}, normalized={})",
+                legacy.disruption_budgets.len(),
+                normalized.disruption_budgets.len()
             ),
         });
     }
@@ -2604,6 +4129,10 @@ fn compute_normalized_parity(
         legacy_head_rv,
         normalized_head_rv,
         claims_count: normalized.claims.len(),
+        sessions_count: normalized.sessions.len(),
+        decisions_count: normalized.decisions.len(),
+        swarms_count: normalized.swarms.len(),
+        disruption_budgets_count: normalized.disruption_budgets.len(),
         machine_specs_count: normalized.machine_specs.len(),
         machine_statuses_count: normalized.machine_statuses.len(),
         pauses_count: normalized.machine_pauses.len(),
@@ -2966,6 +4495,7 @@ mod watch_log_tests {
         let dir = tempfile::tempdir().map_err(text)?;
         let db_path = dir.path().join("ledger.sqlite");
         let mut implementer = Implementer::open(&db_path, test_enrollment())?;
+        implementer.set_dual_write_mode(DualWriteMode::Enabled);
 
         let _ = implementer.fleet_set_machine_spec(
             &SpecUpdateRequest {

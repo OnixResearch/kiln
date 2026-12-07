@@ -86,7 +86,20 @@ async fn assert_watch_fanout_and_snapshot(
         let item =
             tokio::time::timeout(std::time::Duration::from_secs(2), watch_sub.recv()).await?;
         if let Some(kiln_http_shell::watch_hub::WatchItem::Event(payload)) = item {
-            assert!(payload.contains("/v1/claims"), "{payload}");
+            let event: kiln_fleet_core::watch::WatchEvent = serde_json::from_str(&payload)?;
+            assert_eq!(event.kind, kiln_fleet_core::watch::WatchEventKind::Added);
+            assert_eq!(
+                event.resource,
+                kiln_fleet_core::watch::WatchResourceKind::Claim
+            );
+            assert!(event.rv >= 1, "{payload}");
+            assert!(
+                event
+                    .payload_json
+                    .as_deref()
+                    .is_some_and(|json| json.contains("onixresearch/kiln")),
+                "{payload}"
+            );
             watch_notifications = watch_notifications.saturating_add(1);
         }
     }

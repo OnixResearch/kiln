@@ -7,7 +7,7 @@ async fn assert_badges_and_projects(
     // Positive: public SVG badge does not require Authorization.
     let (status, _head, body) = super::support::send_http(
         addr,
-        "GET /badges/OnixResearch/kiln.svg HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "GET /badges/OnixResearch/kiln.svg HTTP/1.1\r\nHost: localhost:9443\r\nConnection: close\r\n\r\n",
     )
     .await?;
     assert_eq!(status, 200);
@@ -17,7 +17,7 @@ async fn assert_badges_and_projects(
     // Negative: unauthenticated /api/projects is rejected with 401.
     let (status, _head, body) = super::support::send_http(
         addr,
-        "GET /api/projects HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "GET /api/projects HTTP/1.1\r\nHost: localhost:9443\r\nConnection: close\r\n\r\n",
     )
     .await?;
     assert_eq!(status, 401);
@@ -31,7 +31,7 @@ async fn assert_badges_and_projects(
     let (status, _head, body) = super::support::send_http(
         addr,
         &format!(
-            "GET /api/projects HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {operator_token}\r\nConnection: close\r\n\r\n"
+            "GET /api/projects HTTP/1.1\r\nHost: localhost:9443\r\nAuthorization: Bearer {operator_token}\r\nConnection: close\r\n\r\n"
         ),
     )
     .await?;
@@ -51,6 +51,30 @@ async fn assert_badges_and_projects(
             .is_some(),
         "expected enrolled array, got: {body}"
     );
+
+    // Negative: POST without Origin MUST fail CSRF admission (never forged by shell_request_to_internal).
+    let post_body = r#"{"project_id":"fixture","request_id":"csrf-check"}"#;
+    let (status, _head, body) = super::support::send_http(
+        addr,
+        &format!(
+            "POST /api/projects HTTP/1.1\r\nHost: localhost:9443\r\nAuthorization: Bearer {operator_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{post_body}",
+            post_body.len()
+        ),
+    )
+    .await?;
+    assert_eq!(status, 403);
+    assert!(body.contains("origin_required"), "unexpected body: {body}");
+
+    // Positive: POST with matching Origin and Host succeeds.
+    let (status, _head, _body) = super::support::send_http(
+        addr,
+        &format!(
+            "POST /api/projects HTTP/1.1\r\nHost: localhost:9443\r\nOrigin: https://localhost:9443\r\nAuthorization: Bearer {operator_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{post_body}",
+            post_body.len()
+        ),
+    )
+    .await?;
+    assert_eq!(status, 200);
     Ok(())
 }
 
@@ -62,7 +86,7 @@ async fn assert_events_and_watch_denials(
     // Negative: unauthenticated /api/events and worker-role /api/events are rejected.
     let (status, _head, _body) = super::support::send_http(
         addr,
-        "GET /api/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "GET /api/events HTTP/1.1\r\nHost: localhost:9443\r\nConnection: close\r\n\r\n",
     )
     .await?;
     assert_eq!(status, 401);
@@ -70,7 +94,7 @@ async fn assert_events_and_watch_denials(
     let (status, _head, body) = super::support::send_http(
         addr,
         &format!(
-            "GET /api/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {worker_token}\r\nConnection: close\r\n\r\n"
+            "GET /api/events HTTP/1.1\r\nHost: localhost:9443\r\nAuthorization: Bearer {worker_token}\r\nConnection: close\r\n\r\n"
         ),
     )
     .await?;
@@ -81,7 +105,7 @@ async fn assert_events_and_watch_denials(
     let (status, _head, body) = super::support::send_http(
         addr,
         &format!(
-            "GET /api/fleet/watch?format=xml HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {operator_token}\r\nConnection: close\r\n\r\n"
+            "GET /api/fleet/watch?format=xml HTTP/1.1\r\nHost: localhost:9443\r\nAuthorization: Bearer {operator_token}\r\nConnection: close\r\n\r\n"
         ),
     )
     .await?;
