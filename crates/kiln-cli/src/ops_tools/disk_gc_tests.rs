@@ -89,8 +89,10 @@ fn root_rejects_filesystem_root_and_low_min_age() {
         AllowedRoot::new(Path::new("/"), TMP_SAFE_PATTERNS, 24 * HOURS).err(),
         Some(GcRefusal::RootIsFilesystemRoot)
     );
-    let dir = TestDir::new("low-age").map(|d| d.path.clone());
-    let dir = dir.as_deref().unwrap_or(Path::new("/tmp"));
+    let dir = TestDir::new("low-age").unwrap_or_else(|_| TestDir {
+        path: PathBuf::from("/tmp"),
+    });
+    let dir = dir.path.as_path();
     assert_eq!(
         AllowedRoot::new(dir, TMP_SAFE_PATTERNS, 0).err(),
         Some(GcRefusal::MinAgeTooLow)
@@ -349,6 +351,39 @@ fn parse_args_defaults_and_validation() -> Result<(), String> {
     assert!(parse_args(&args(&["--max-age-hours"])).is_err());
     assert!(parse_args(&args(&["--rm-rf"])).is_err());
     assert!(matches!(parse_args(&args(&["--help"]))?, ParsedArgs::Help));
+    Ok(())
+}
+
+#[test]
+fn no_default_cargo_roots_scans_zero_cargo_roots_even_with_home_set() -> Result<(), String> {
+    // Baseline: with HOME set, the default fallback yields exactly one cargo root.
+    let home_set = std::env::var_os("HOME").is_some();
+    let ParsedArgs::Run(default_cfg) = parse_args(&[])? else {
+        return Err(String::from("expected run"));
+    };
+    if home_set {
+        assert_eq!(default_cfg.cargo_target_roots.len(), 1);
+    }
+    let ParsedArgs::Run(cfg) = parse_args(&args(&["--no-default-cargo-roots"]))? else {
+        return Err(String::from("expected run"));
+    };
+    assert!(cfg.cargo_target_roots.is_empty());
+    assert_eq!(cfg.tmp_roots, vec![PathBuf::from("/tmp")]);
+    assert!(
+        build_specs(&cfg)
+            .iter()
+            .all(|spec| spec.label == "tmp-scratch")
+    );
+
+    let ParsedArgs::Run(cfg) = parse_args(&args(&[
+        "--no-default-cargo-roots",
+        "--no-default-tmp-roots",
+    ]))?
+    else {
+        return Err(String::from("expected run"));
+    };
+    assert!(cfg.cargo_target_roots.is_empty() && cfg.tmp_roots.is_empty());
+    assert!(build_specs(&cfg).is_empty());
     Ok(())
 }
 

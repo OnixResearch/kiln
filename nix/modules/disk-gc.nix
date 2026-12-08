@@ -24,6 +24,8 @@ let
     ]
     ++ rootArgs "--tmp-root" cfg.tmpRoots
     ++ rootArgs "--cargo-target-root" cfg.cargoTargetRoots
+    ++ lib.optional (cfg.tmpRoots == [ ]) "--no-default-tmp-roots"
+    ++ lib.optional (cfg.cargoTargetRoots == [ ]) "--no-default-cargo-roots"
     ++ lib.optional cfg.pruneDebugDeps "--prune-debug-deps"
     ++ lib.optional cfg.runWorktreeGc "--worktree-gc";
 in
@@ -104,6 +106,21 @@ in
       description = "Also run `onix-worktree-gc --apply` and record its result in the report.";
     };
 
+    worktreeWritablePaths = lib.mkOption {
+      type = lib.types.listOf lib.types.path;
+      default = [ ];
+      example = [
+        "/home/alice/.local/state/worktrees"
+        "/home/alice/git"
+      ];
+      description = ''
+        Absolute paths made writable to the service for `runWorktreeGc`
+        (worktree state directory and repository gitdirs). Required, with a
+        non-root `user`, when `runWorktreeGc` is enabled because the unit runs
+        under `ProtectSystem = "strict"`.
+      '';
+    };
+
     user = lib.mkOption {
       type = lib.types.str;
       default = "root";
@@ -116,6 +133,14 @@ in
       {
         assertion = lib.all (root: lib.hasPrefix "/" (toString root)) (cfg.tmpRoots ++ cfg.cargoTargetRoots);
         message = "services.kiln.diskGc roots must be absolute paths";
+      }
+      {
+        assertion = lib.all (p: lib.hasPrefix "/" (toString p)) cfg.worktreeWritablePaths;
+        message = "services.kiln.diskGc.worktreeWritablePaths must be absolute paths";
+      }
+      {
+        assertion = !cfg.runWorktreeGc || (cfg.user != "root" && cfg.worktreeWritablePaths != [ ]);
+        message = "services.kiln.diskGc.runWorktreeGc requires a non-root services.kiln.diskGc.user and non-empty services.kiln.diskGc.worktreeWritablePaths (the unit runs under ProtectSystem=strict)";
       }
     ];
 
@@ -137,7 +162,9 @@ in
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = false;
-        ReadWritePaths = map toString (cfg.tmpRoots ++ cfg.cargoTargetRoots);
+        ReadWritePaths = map (p: "-${toString p}") (
+          cfg.tmpRoots ++ cfg.cargoTargetRoots ++ lib.optionals cfg.runWorktreeGc cfg.worktreeWritablePaths
+        );
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
         ProtectControlGroups = true;

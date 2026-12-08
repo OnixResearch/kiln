@@ -87,6 +87,9 @@ options:
   --min-free-gib N                under pressure (free space below N GiB on a root's
                                   filesystem) lower that root's age threshold to 1 hour
   --worktree-gc                   also run `onix-worktree-gc` (with --apply iff --apply)
+  --no-default-tmp-roots          do not fall back to /tmp when no --tmp-root is given
+  --no-default-cargo-roots        do not fall back to ~/.cargo-target when no
+                                  --cargo-target-root is given (scan zero cargo roots)
   -h, --help                      print this text";
 
 /// Why a candidate was refused.
@@ -550,6 +553,8 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         min_free_gib: 0,
         worktree_gc: false,
     };
+    let mut no_default_tmp = false;
+    let mut no_default_cargo = false;
     let mut idx = 0usize;
     while let Some(arg) = args.get(idx) {
         let value = args.get(idx.saturating_add(1));
@@ -570,6 +575,14 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             }
             "--worktree-gc" => {
                 cfg.worktree_gc = true;
+                consumed = 1;
+            }
+            "--no-default-tmp-roots" => {
+                no_default_tmp = true;
+                consumed = 1;
+            }
+            "--no-default-cargo-roots" => {
+                no_default_cargo = true;
                 consumed = 1;
             }
             "--tmp-root" => cfg.tmp_roots.push(PathBuf::from(
@@ -593,10 +606,10 @@ pub fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         }
         idx = idx.saturating_add(consumed);
     }
-    if cfg.tmp_roots.is_empty() {
+    if cfg.tmp_roots.is_empty() && !no_default_tmp {
         cfg.tmp_roots.push(PathBuf::from(DEFAULT_TMP_ROOT));
     }
-    if cfg.cargo_target_roots.is_empty() {
+    if cfg.cargo_target_roots.is_empty() && !no_default_cargo {
         cfg.cargo_target_roots
             .push(expand_tilde(DEFAULT_CARGO_TARGET_ROOT));
     }
